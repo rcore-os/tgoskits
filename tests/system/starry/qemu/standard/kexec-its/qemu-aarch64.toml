@@ -1,4 +1,5 @@
 args = [
+    "-no-reboot",
     "-nic",
     "none",
     "-nographic",
@@ -23,3 +24,6 @@ shell_check_steps = [
 ]
 fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
 timeout = 300
+
+[axbuild]
+requires = ["../kexec-abi/c/src/main.c", "../kexec-abi/c/tools/make_target.py"]

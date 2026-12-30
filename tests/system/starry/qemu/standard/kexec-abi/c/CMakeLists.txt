@@ -11,7 +11,7 @@ else()
     message(FATAL_ERROR "kexec-abi only supports aarch64 and riscv64")
 endif()
 
-set(KEXEC_VARIANTS target wrong-machine duplicate-note rela-outside-file
+set(KEXEC_VARIANTS target wrong-machine wrong-name duplicate-note rela-outside-file
     rela-unaligned-write entry-unaligned entry-truncated)
 if(KEXEC_FIXTURE_ARCH STREQUAL "riscv64")
     list(APPEND KEXEC_VARIANTS entry-compressed entry-long)

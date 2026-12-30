@@ -2,15 +2,23 @@
 //!
 //! Firmware context and target entry validation remain owned by someboot.
 
-/// Checks whether this CPU and the bound devices support terminal handoff.
-/// Call while the old system can still reject the transition. The actual
-/// shutdown must still drain requests and confirm device quiescence.
+/// Checks terminal handoff admission without closing I/O. Call in task context
+/// before loading an image and again before committing the transition.
+/// Userspace kernels require a fixed platform topology whose sole admitted
+/// endpoint is the shutdown-capable physical root disk. Other kernels retain
+/// the general bound-device policy. Actual shutdown must still drain requests
+/// and confirm device quiescence.
 pub fn supported() -> bool {
-    #[cfg(feature = "fs")]
-    if !ax_block::block::runtime::BlockRuntime::handoff_supported() {
+    if ax_percpu::cpu_num() != 1 || !crate::devices::supports_shutdown() {
         return false;
     }
-    ax_percpu::cpu_num() == 1 && crate::devices::supports_shutdown()
+    cfg_select! {
+        all(feature = "uspace", feature = "fs") => ax_plat::boot::uspace_handoff_device()
+            .is_some_and(ax_fs_ng::root::block_handoff_supported),
+        feature = "uspace" => false,
+        feature = "fs" => ax_block::block::runtime::BlockRuntime::handoff_supported(),
+        _ => true,
+    }
 }
 
 /// Protects the current task's actual stack/TLS backing and all frames of the

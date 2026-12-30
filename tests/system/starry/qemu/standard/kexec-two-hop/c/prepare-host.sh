@@ -11,18 +11,21 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tomllib
 
 arch = os.environ['AX_ARCH']
 target = os.environ['AX_TARGET']
 assets = Path(os.environ['AXBUILD_HOST_ASSETS'])
 standard = Path.cwd().parents[1]
-workspace = standard.parents[3]
 config = (standard / f'build-{target}.toml').read_text()
-if config.splitlines().count('log = "Warn"') != 1:
-    raise SystemExit('Expected the standard Warn kernel configuration')
+cold_level = tomllib.loads(config)['log']
+log_setting = f'log = "{cold_level}"'
+if cold_level in ('Debug', 'Trace') or config.splitlines().count(log_setting) != 1:
+    raise SystemExit('Expected a distinct standard kernel log level')
 
 # Keep Cargo intermediates out of the per-run asset hash. Let Cargo resolve
 # target-dir overrides and isolate B/C from the running case's kernel A.
+workspace = standard.parents[4]
 target_dir = json.loads(subprocess.check_output(
     ['cargo', 'metadata', '--no-deps', '--format-version=1'], cwd=workspace,
 ))['target_directory']
@@ -38,7 +41,7 @@ env.pop('AX_BUILTIN_INITRAMFS', None)
 def build(stage, level):
     # The kernel prints the compiled log level before parsing boot arguments.
     path = assets / f'{stage}.toml'
-    path.write_text(config.replace('log = "Warn"', f'log = "{level}"'))
+    path.write_text(config.replace(log_setting, f'log = "{level}"'))
     result = subprocess.run(
         ['cargo', 'xtask', 'starry', 'build', '--arch', arch, '--config', path],
         cwd=workspace, env=env, stdout=subprocess.PIPE, text=True)
@@ -49,7 +52,7 @@ def build(stage, level):
     if len(reports) != 1:
         raise SystemExit(f'Expected one ELF report for {stage}, got {len(reports)}')
     elf = (workspace / reports[0]).resolve(strict=True)
-    if cargo_dir not in elf.parents or not elf.is_file():
+    if cargo_dir not in elf.parents or elf.name != 'starry' or not elf.is_file():
         raise SystemExit(f'Invalid or non-isolated {stage} ELF: {elf}')
     with elf.open('rb') as kernel:
         header = kernel.read(64)
@@ -64,8 +67,8 @@ def build(stage, level):
 # Serialize only writers to this case/target's private compilation cache.
 with (cache / 'build.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    build('first', 'Info')
-    build('second', 'Debug')
+    build('first', 'Debug')
+    build('second', 'Trace')
 if filecmp.cmp(assets / 'first.elf', assets / 'second.elf', shallow=False):
     raise SystemExit('Expected two distinct target artifacts')
 

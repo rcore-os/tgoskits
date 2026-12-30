@@ -3,12 +3,13 @@
 The reviewed fw_cfg_dma_mem_write calls fw_cfg_dma_transfer synchronously:
 descriptor, data copy and status write complete inline in both target ELFs.
 https://github.com/qemu/qemu/blob/v11.1.2/hw/nvram/fw_cfg.c#L334-L465
-11.1.1 has byte-identical hw/nvram/fw_cfg.c. A version banner alone does not
-establish this property. Review it again before accepting a different package.
+Nix pins the reviewed binaries. Container builds use the repository's
+warm-handoff matrix and installation receipts, not a version banner alone.
 """
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -42,17 +43,16 @@ def verify_digest(path, expected):
 
 
 def container_package(name):
-    # container/Dockerfile verifies the upstream source tarball. Compiled
-    # outputs are not bit-reproducible across container rebuilds.
     found = shutil.which(name)
-    if found:
-        candidate = Path(found).resolve(strict=True)
-        for version in ("11.1.1", "11.1.2"):
-            root = Path(f"/opt/qemu-{version}")
-            if candidate == root / "bin" / name:
-                return root, version
-    raise ValueError(f"{name}: expected the reviewed Nix output or repository "
-                     f"container QEMU 11.1.1/11.1.2, found {found!r}")
+    if not found or not re.fullmatch(rf"/opt/qemu-[^/]+/bin/{re.escape(name)}", found):
+        raise ValueError(f"{name}: expected the reviewed Nix output or repository "
+                         f"container QEMU, found {found!r}")
+    # Use the policy in this checkout, not the one in a possibly older image.
+    # The checker verifies PATH and digests before probing any QEMU banner.
+    checker = Path(__file__).resolve().parents[4] / "tools/containers/check-qemu.sh"
+    subprocess.run(["/bin/bash", checker, "--require-warm-handoff"], check=True,
+                   stdout=subprocess.DEVNULL, env={"PATH": os.environ["PATH"]})
+    return Path(found).parents[1]
 
 
 def verify_version(executable, version):
@@ -74,29 +74,36 @@ def resolve(arch):
     except FileNotFoundError:
         nix = False
     if nix:
-        root, version = NIX_ROOT, "11.1.2"
+        root = NIX_ROOT
         checked_file(root, f"bin/{name}", nix=True)
         name = f".{name}-wrapped"
     else:
-        root, version = container_package(name)
+        root = container_package(name)
     executable = checked_file(root, f"bin/{name}", nix=nix)
     tools = {"executable": str(executable)}
     if arch == "riscv64":
         tools["firmware"] = str(checked_file(root, OPENSBI, nix=nix))
-    verify_version(executable, version)
+    if nix:
+        verify_version(executable, "11.1.2")
     return tools
 
 
-def check_boot(arch, boot):
+def check_boot(arch, boot, *, unbound_pci=False):
     if boot["uefi"] or not boot["to_bin"]:
         raise ValueError("expected raw direct boot")
-    roots = [arg for arg in (boot["cmdline"] or "").split() if arg.startswith("root=")]
-    if roots != ["root=/dev/nvme0n1"]:
-        raise ValueError("expected a single NVMe root")
+    cmdline = (boot["cmdline"] or "").split()
+    roots = [arg for arg in cmdline if arg.startswith("root=")]
+    if roots != ["root=/dev/nvme0n1"] or cmdline.count("kexec") != 1:
+        raise ValueError("expected a single NVMe root and kexec admission token")
 
     # Check the effective profile, including runner changes, without rebuilding
     # or overriding argv. Reject duplicate options and extra endpoints.
-    args = iter(boot["args"])
+    arguments = boot["args"]
+    if unbound_pci:
+        if arch != "riscv64" or arguments[-2:] != ["-device", "pci-testdev"]:
+            raise ValueError("expected the unbound RISC-V PCI test endpoint")
+        arguments = arguments[:-2]
+    args = iter(arguments)
     options = {}
     for key in args:
         if key in options:
@@ -122,11 +129,14 @@ def check_boot(arch, boot):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) not in (2, 3):
-            raise ValueError("usage: verify_host.py ARCH [BOOT_JSON]")
-        target = sys.argv[1]
-        if len(sys.argv) == 3:
-            check_boot(target, json.loads(sys.argv[2]))
+        if len(sys.argv) < 3 or sys.argv[1:-2] not in ([], ["--unbound-pci"]):
+            raise ValueError("usage: verify_host.py [--unbound-pci] ARCH BOOT_JSON")
+        target, options = sys.argv[-2:]
+        check_boot(target, json.loads(options), unbound_pci=len(sys.argv) == 4)
+        # Only the foreground xtask service inherits the per-run isolated PATH.
+        run = os.environ.get("TG_EXECUTION_DIR")
+        if not run or os.environ.get("OSTOOL_SERVICE_DIR") != str(Path(run) / "service"):
+            raise ValueError("use cargo xtask with its private foreground QEMU service")
         print(json.dumps(resolve(target)))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(f"Starry QEMU fw_cfg preflight: {error}")

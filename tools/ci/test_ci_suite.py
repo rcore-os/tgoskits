@@ -660,6 +660,28 @@ class SystemLayoutMigrationRoutingTests(unittest.TestCase):
 
 
 class ClassifiedStarryRoutingTests(unittest.TestCase):
+    def test_preflight_inputs_route_only_their_consumers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            qemu = Path("tests/system/starry/qemu")
+            wrapper = root / qemu / "standard"
+            wrapper.mkdir(parents=True)
+            (wrapper / "build-aarch64-unknown-none-softfloat.toml").write_text('target="aarch64-unknown-none-softfloat"\n')
+            script = qemu / "check.py"
+            (root / script).write_text("")
+            for case in ("checked", "other"):
+                (wrapper / case).mkdir()
+                preflight = f'qemu_preflight = ["python3", "{script}"]\n' if case == "checked" else ""
+                (wrapper / case / "qemu-aarch64.toml").write_text("args=[]\n" + preflight)
+            checks = [{"id": "fixture-arm", "name": "Fixture", "command": "fixture",
+                       "suite": [{"kind": "starry-qemu", "arch": "aarch64"}]}]
+            for path, case in ((script, "checked"), (qemu / "policy.json", "checked"),
+                               (qemu / "standard/other/input.c", "other")):
+                with self.subTest(path=path):
+                    (root / path).touch()
+                    row, = ci_suite.resolve_suite_selections(root, checks, [str(path)])
+                    self.assertIn(f"--test-case qemu/{case}", row.command)
+
     def test_removed_arm_boot_path_routes_to_the_retained_composite(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

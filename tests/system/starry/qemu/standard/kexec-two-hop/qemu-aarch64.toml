@@ -1,4 +1,4 @@
-qemu_preflight = ["python3", "-I", "test-suit/starryos/qemu/verify_host.py"]
+qemu_preflight = ["python3", "-I", "tests/system/starry/qemu/verify_host.py"]
 args = [
     "-no-user-config", "-nodefaults",
     "-machine", "virt,gic-version=2,its=off,secure=off,virtualization=off,acpi=off",
@@ -17,7 +17,7 @@ args = [
 uefi = false
 to_bin = true
 cmdline = "root=/dev/nvme0n1 rw kexec console=ttyAMA0 starry.test.kexec=cold init=/usr/bin/kexec-two-hop"
-fail_regex = ['TWO_HOP_FAILED:', 'runtime_handoff_failed:', 'rsext4 event: Recovery\(Required\)', '(?i)panic', '(?m)^lockdep fatal violation\s*$']
+fail_regex = ['TWO_HOP_FAILED:', 'runtime_handoff_failed:', 'invalid kexec handoff record:', 'rsext4 event: Recovery\(Required\)', '(?i)panic', '(?m)^lockdep fatal violation\s*$']
 timeout = 300
 
 # Each step matches within the runner's bounded boundary window, so the two
@@ -32,13 +32,16 @@ success_regex = ['(?m)^runtime_handoff_devices_stopped\r*$']
 success_regex = ['(?m)^AArch64 kexec entry\.\r*$']
 
 [[shell_check_steps]]
-success_regex = ['(?m)^log_level = info\r*$']
+success_regex = ['(?m)^log_level = debug\r*$']
 
 [[shell_check_steps]]
-success_regex = ['kexec admitted [1-9][0-9]* of [0-9]+ bytes at 0x[0-9a-f]+']
+success_regex = ['kexec admitted [1-9][0-9]* of [1-9][0-9]* bytes at 0x[0-9a-f]+']
 
 [[shell_check_steps]]
 success_regex = ['host initramfs unpacked: UnpackReport \{ archives: 1, entries: 2 \}']
+
+[[shell_check_steps]]
+success_regex = ['rsext4 event: Mount\(Succeeded\)']
 
 [[shell_check_steps]]
 success_regex = ['(?m)^TWO_HOP_SWITCH_2\r*$']
@@ -49,22 +52,22 @@ success_regex = ['(?m)^runtime_handoff_devices_stopped\r*$']
 # The second hop must never report initramfs handling; each window of the
 # second boot is guarded so no gap can hide a reclaimed or taken archive.
 [[shell_check_steps]]
-fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']
+fail_regex = ['host initramfs (unpacked|reclaim|pages retained|returned to resource arena)']
 success_regex = ['(?m)^AArch64 kexec entry\.\r*$']
 
 [[shell_check_steps]]
-fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']
-success_regex = ['(?m)^log_level = debug\r*$']
+fail_regex = ['host initramfs (unpacked|reclaim|pages retained|returned to resource arena)']
+success_regex = ['(?m)^log_level = trace\r*$']
 
 [[shell_check_steps]]
-fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']
-success_regex = ['kexec admitted [1-9][0-9]* of [0-9]+ bytes at 0x[0-9a-f]+']
+fail_regex = ['host initramfs (unpacked|reclaim|pages retained|returned to resource arena)']
+success_regex = ['kexec admitted [1-9][0-9]* of [1-9][0-9]* bytes at 0x[0-9a-f]+']
 
-# The debug kernel must mount the same root without journal recovery.
+# Both targets must mount the same root without journal recovery.
 [[shell_check_steps]]
-fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)', 'rsext4 event: Recovery\(Required\)']
+fail_regex = ['host initramfs (unpacked|reclaim|pages retained|returned to resource arena)']
 success_regex = ['rsext4 event: Mount\(Succeeded\)']
 
 [[shell_check_steps]]
-fail_regex = ['host initramfs (unpacked|reclaimed|pages retained)']
+fail_regex = ['host initramfs (unpacked|reclaim|pages retained|returned to resource arena)']
 success_regex = ['(?m)^KEXEC_SECOND_HOP_OK\r*$']

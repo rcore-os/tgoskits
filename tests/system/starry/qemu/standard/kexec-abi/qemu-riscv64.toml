@@ -1,4 +1,4 @@
-qemu_preflight = ["python3", "-I", "test-suit/starryos/qemu/verify_host.py"]
+qemu_preflight = ["python3", "-I", "tests/system/starry/qemu/verify_host.py"]
 args = [
     "-no-user-config", "-nodefaults",
     "-machine", "virt,aia=none,acpi=off",
@@ -23,3 +23,6 @@ shell_check_steps = [
 ]
 fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
 timeout = 300
+
+[axbuild]
+requires = ["c"]

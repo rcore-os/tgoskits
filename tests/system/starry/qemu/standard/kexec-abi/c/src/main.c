@@ -155,7 +155,7 @@ static long reboot_kexec(void)
 static void check_malformed_targets(void)
 {
     static const char *const names[] = {
-        "wrong-machine", "duplicate-note", "rela-outside-file",
+        "wrong-machine", "wrong-name", "duplicate-note", "rela-outside-file",
         "rela-unaligned-write", "entry-unaligned", "entry-truncated",
 #ifdef __riscv
         "entry-long",
@@ -172,6 +172,13 @@ static void check_malformed_targets(void)
 
         CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
               "install Ready before malformed replacement");
+        if (strcmp(names[i], "rela-outside-file") == 0) {
+            CHECK(kexec_file_load(fd, -1, 0, NULL, 0) == -1 && errno == EBADF,
+                  "initrd fd is checked before deferred RELA validation");
+        } else if (strcmp(names[i], "wrong-name") == 0) {
+            CHECK(kexec_file_load(fd, -1, 0, NULL, 0) == -1 && errno == ENOEXEC,
+                  "private note name is rejected before the initrd fd");
+        }
         CHECK(kexec_file_load(fd, initrd_fd, 0, NULL, 0) == -1 && errno == ENOEXEC,
               names[i]);
         long retained = meminfo_kb("MemFree:");

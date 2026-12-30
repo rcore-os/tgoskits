@@ -686,6 +686,10 @@ impl BlockController for LifecycleController {
         test_queue_info().device
     }
 
+    fn handoff_device_id(&self) -> Option<u64> {
+        Some(42)
+    }
+
     fn max_io_queues(&self) -> usize {
         1
     }

@@ -140,6 +140,14 @@ pub trait BootIf {
         None
     }
 
+    /// Returns the unique device registration ID admitted for a userspace
+    /// kernel handoff. The platform must establish the boot source, fixed
+    /// topology and absence of unaccounted devices, including unbound ones.
+    /// The runtime separately verifies root ownership and shutdown capability.
+    fn uspace_handoff_device() -> Option<u64> {
+        None
+    }
+
     /// Offers retired execution pages once. Platforms without inherited pages
     /// have nothing to transfer. Only a successful transfer permits later reuse.
     ///

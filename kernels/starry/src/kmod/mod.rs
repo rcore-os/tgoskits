@@ -282,7 +282,7 @@ pub fn init_module(elf: &[u8], params: Option<&str>) -> StarryResult<()> {
         return Err(StarryError::AlreadyExists);
     }
 
-    #[cfg(all(feature = "kexec", target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(starry_kexec)]
     crate::kexec::admit_module_activation()?;
 
     let ret = owner

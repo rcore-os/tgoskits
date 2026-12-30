@@ -146,13 +146,17 @@ pub fn sys_reboot(
 ) -> crate::StarryResult<isize> {
     // Linux scopes `reboot(CMD_KEXEC)` to the owner user namespace of the
     // active PID namespace, not to the caller's current user namespace.
-    if cmd == LINUX_REBOOT_CMD_KEXEC {
-        let pid_ns = current.as_thread().active_pid_namespace();
-        if !pid_ns.capable_sys_boot(current.as_thread()) {
-            return Err(crate::StarryError::from(crate::Errno::EPERM));
-        }
-    } else if !current.as_thread().cred().has_cap_sys_boot() {
-        return Err(crate::StarryError::from(crate::Errno::EPERM));
+    let thread = current.as_thread();
+    let capable = if cmd == LINUX_REBOOT_CMD_KEXEC {
+        thread.cred().has_cap_in(
+            thread.active_pid_namespace().user_namespace(),
+            linux_raw_sys::general::CAP_SYS_BOOT,
+        )
+    } else {
+        thread.cred().has_cap_sys_boot()
+    };
+    if !capable {
+        return Err(StarryError::OperationNotPermitted);
     }
 
     if magic != LINUX_REBOOT_MAGIC1
@@ -167,11 +171,9 @@ pub fn sys_reboot(
         return Err(StarryError::from(Errno::EINVAL));
     }
 
-    if cmd == LINUX_REBOOT_CMD_KEXEC {
-        return crate::kexec::sys_reboot_kexec(current);
-    }
-
     match cmd {
+        #[cfg(starry_kexec)]
+        LINUX_REBOOT_CMD_KEXEC => crate::kexec::sys_reboot_kexec(current),
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
         // Linux's reboot(2) contract does not synchronize or unmount file
         // systems; callers such as systemctl perform sync before entering

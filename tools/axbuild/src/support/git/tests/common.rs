@@ -118,15 +118,7 @@ pub(super) fn test_workspace() -> (tempfile::TempDir, Metadata, Vec<Package>) {
 
 pub(super) fn run_git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
-        .args([
-            "-c",
-            "init.defaultBranch=fixture-base",
-            // Host signing config must not break fixture tag/commit creation.
-            "-c",
-            "tag.gpgSign=false",
-            "-c",
-            "commit.gpgSign=false",
-        ])
+        .args(["-c", "init.defaultBranch=fixture-base"])
         .arg("-C")
         .arg(root)
         .args(args)
@@ -142,7 +134,6 @@ pub(super) fn run_git(root: &Path, args: &[&str]) {
 
 pub(super) fn git_stdout(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
-        .args(["-c", "tag.gpgSign=false", "-c", "commit.gpgSign=false"])
         .arg("-C")
         .arg(root)
         .args(args)

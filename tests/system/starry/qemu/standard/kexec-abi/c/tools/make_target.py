@@ -44,8 +44,8 @@ for index, (tag, value) in enumerate(dynamic):
     struct.pack_into("<QQ", image, data_offset + index * 16, tag, value)
 struct.pack_into("<QQq", image, rela_offset, base + data_offset + 0x80, relative, 0)
 
-# One PT_NOTE descriptor with the StarryOS hot-entry magic.
-name = b"StarryOS\x00"
+# Only the negative fixture carries the retired, private vendor name.
+name = b"StarryOS\x00" if variant == "wrong-name" else b"Someboot\x00"
 note = struct.pack("<III", len(name), 24, 0x53544B58)
 note += name + bytes((-len(name)) % 4)
 note += struct.pack(
@@ -67,8 +67,10 @@ image[strtab + 1:strtab + 17] = b"__rela_dyn_begin"
 image[strtab + 17] = 0
 image[strtab + 18:strtab + 32] = b"__rela_dyn_end"
 image[strtab + 32] = 0
-struct.pack_into("<IBBHQQ", image, symtab + 24, 1, 0, 0, 0, base + rela_offset, 0)
-struct.pack_into("<IBBHQQ", image, symtab + 48, 18, 0, 0, 0, base + rela_offset + 24, 0)
+# Linker-defined absolute symbols, not SHN_UNDEF imports.
+SHN_ABS = 0xFFF1
+struct.pack_into("<IBBHQQ", image, symtab + 24, 1, 0, 0, SHN_ABS, base + rela_offset, 0)
+struct.pack_into("<IBBHQQ", image, symtab + 48, 18, 0, 0, SHN_ABS, base + rela_offset + 24, 0)
 # Section 1: SHT_SYMTAB linked to section 2 (SHT_STRTAB).
 struct.pack_into("<IIQQQQIIQQ", image, shdrs + 64,
                  0, 2, 0, 0, symtab, 72, 2, 0, 8, 24)
@@ -95,7 +97,7 @@ elif variant == "entry-compressed" and arch == "riscv64":
     image[entry_offset:entry_offset + 2] = b"\x82\x80"  # C.JR ra
 elif variant == "entry-long" and arch == "riscv64":
     image[entry_offset:entry_offset + 2] = b"\x1f\x00"  # 48-bit prefix
-elif variant != "target":
+elif variant not in ("target", "wrong-name"):
     raise ValueError(f"unknown fixture {variant} for {arch}")
 
 with open(output, "wb") as file:
