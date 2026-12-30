@@ -298,7 +298,11 @@ impl FileLike for Card1File {
     fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         let _operation = self.operation.lock();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        Ok(Some(self.gem(handle)?.buffer.gem_mapping()))
+        let buffer = self.gem(handle)?.buffer;
+        if buffer.is_quarantined() {
+            return Err(StarryError::Io);
+        }
+        Ok(Some(buffer.gem_mapping()))
     }
 
     fn open_flags(&self) -> u32 {
@@ -770,6 +774,9 @@ impl Card1File {
         }
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
+        if buf.is_quarantined() {
+            return Err(VfsError::Io);
+        }
         // Match Linux `drm_gem_prime_fd_to_handle`: re-importing the same
         // dma-buf on one open file returns its existing local handle without
         // arming a rollback guard that could destroy it on copy-out failure.

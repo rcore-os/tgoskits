@@ -59,8 +59,13 @@ impl DmaMemoryAccess {
         self.state.store(GATE_QUARANTINED, Ordering::Release);
     }
 
+    /// Whether the backend has permanently quarantined this storage gate.
+    pub fn is_quarantined(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GATE_QUARANTINED
+    }
+
     pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {
-        if self.state.load(Ordering::Acquire) == GATE_QUARANTINED {
+        if self.is_quarantined() {
             return Err(DmaAccessError::Quarantined);
         }
         Ok(())
@@ -343,6 +348,7 @@ impl DmaMapping {
         if !scope.same_scope(backing.device()) {
             return Err(DmaAccessError::WrongOwner);
         }
+        backing.access_gate().check_not_quarantined()?;
         let info = scope.info();
         let cache = CacheMaintenance::derive(backing.cpu_memory_type(), info.coherency());
         let len = validate_segments(info.constraints(), backing.segments())?;
@@ -422,6 +428,11 @@ impl DmaMapping {
     /// and does not grant access.
     pub fn shares_access_gate(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
+    }
+
+    /// Whether the mapping's shared access gate has been quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.0.gate.is_quarantined()
     }
 
     pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {

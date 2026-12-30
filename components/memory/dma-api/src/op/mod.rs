@@ -57,8 +57,12 @@ pub trait DmaOp: Sync + Send + 'static {
     /// Failed installation must undo the installed prefix and synchronize its
     /// invalidation before releasing the pages or IOVA. On failure to undo
     /// installation or invalidate, the record must remain in quarantine.
-    /// The backend must validate the physical extents it will actually expose,
-    /// including any padding required by its page granule.
+    /// Device address mask, segment boundary, and segment-size constraints
+    /// apply to the device-visible logical length (`pages.len()`). IOVA
+    /// reservation rounds up to whole pages covering `pages.len()`, trailing
+    /// padding pages beyond that coverage must not be mapped or exposed to the
+    /// device, and the published segment length must equal `pages.len()`.
+    /// Physical-limit checks must cover every physical page actually mapped.
     /// Direct capabilities use verified windows instead of this hook.
     fn map_shared(
         self: Arc<Self>,

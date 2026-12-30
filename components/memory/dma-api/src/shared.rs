@@ -137,6 +137,10 @@ impl SharedPages {
         self.memory_type
     }
 
+    pub(crate) fn access_gate(&self) -> Arc<DmaMemoryAccess> {
+        Arc::clone(&self.access)
+    }
+
     fn check_phys_limit(&self, limit: u64) -> Result<(), DmaAccessError> {
         for run in &self.runs {
             if run_last_byte(run)? > limit {
@@ -212,6 +216,8 @@ impl DeviceDma {
         pages: SharedPages,
         direction: DmaDirection,
     ) -> Result<SharedBinding, DmaAccessError> {
+        let access = pages.access_gate();
+        access.check_not_quarantined()?;
         let len = pages.len();
         let constraints = self.info().constraints();
         let binding = match self.info().domain() {
@@ -228,6 +234,10 @@ impl DeviceDma {
                 "shared binding does not exactly cover the logical buffer",
             ));
         }
+        // If another backend quarantined the storage while this binding was
+        // being installed, drop this unpublished binding via normal release
+        // instead of publishing a new view or reverse-quarantining.
+        access.check_not_quarantined()?;
         Ok(binding)
     }
 

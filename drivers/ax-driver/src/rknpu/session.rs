@@ -140,6 +140,9 @@ impl Session {
         snapshot: &mut Vec<Arc<RegisteredBuffer>>,
     ) -> Result<Arc<RegisteredBuffer>, Error> {
         let candidate = mapping.as_ref().ok_or(Error::InvalidData)?;
+        if candidate.is_quarantined() {
+            return Err(Error::Quarantined);
+        }
         let segment = self.registration_segment(candidate)?;
         self.stats
             .mapping_candidates
@@ -154,6 +157,9 @@ impl Session {
             // Identity of a gate alone does not establish equal bounds,
             // permissions or device-visible bytes.
             if existing.segment == segment {
+                if existing.mapping().is_quarantined() {
+                    return Err(Error::Quarantined);
+                }
                 return Ok(existing.clone());
             }
             return Err(Error::Busy);

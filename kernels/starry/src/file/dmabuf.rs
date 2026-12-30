@@ -182,10 +182,16 @@ impl DmaBufFile {
     /// the direction, so only the individual accesses narrow permissions.
     #[cfg(feature = "jpeg")]
     pub(crate) fn jpeg_mapping(&self, dma: &DeviceDma) -> Result<DmaMapping, DmaAccessError> {
+        if self.is_quarantined() {
+            return Err(DmaAccessError::Quarantined);
+        }
         let mut slot = self.jpeg.lock();
         if let Some((device, mapping)) = slot.as_ref() {
             if !equivalent_dma(device, dma) {
                 return Err(DmaAccessError::WrongOwner);
+            }
+            if mapping.is_quarantined() {
+                return Err(DmaAccessError::Quarantined);
             }
             return Ok(mapping.clone());
         }
@@ -194,6 +200,11 @@ impl DmaBufFile {
             .attach_with_owner(dma, DmaDirection::Bidirectional, self.alloc.clone())?;
         *slot = Some((dma.clone(), mapping.clone()));
         Ok(mapping)
+    }
+
+    /// Whether the underlying shared storage gate has entered terminal quarantine.
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.alloc.buffer.access_gate().is_quarantined()
     }
 
     /// Size of the allocation in bytes (page-rounded up from the request).
@@ -356,6 +367,9 @@ impl FileLike for DmaBufFile {
             action,
             fence_direction,
         } = decode_cpu_sync(flags)?;
+        if phase == CpuAccessPhase::Begin && self.is_quarantined() {
+            return Err(map_access_error(DmaAccessError::Quarantined).into());
+        }
         // PRIME importers publish fences on this same reservation object.
         // No file or allocator lock is held across an interruptible wait.
         let owner = self.export_buffer()?;
@@ -429,6 +443,9 @@ impl FileLike for DmaBufFile {
     }
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        if self.is_quarantined() {
+            return Err(map_access_error(DmaAccessError::Quarantined).into());
+        }
         // Retain the allocation for the lifetime of the mapping so the pages are
         // not freed if userspace closes the fd while it is still mapped.
         Ok(Some(SharedMapping::shared_buffer(

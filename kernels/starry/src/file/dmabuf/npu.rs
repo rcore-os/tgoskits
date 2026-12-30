@@ -46,6 +46,9 @@ impl DmaBufFile {
         // concurrent imports do not allocate a second device view. The device
         // never acquires this mutex or retains a strong reference through it.
         let mut registration = self.alloc.npu.lock();
+        if self.is_quarantined() {
+            return Err(map_access_error(dma_api::DmaAccessError::Quarantined));
+        }
         let dma = rknpu::dma().map_err(map_rknpu_error)?;
         let token = match registration.token {
             Some(token) => token,

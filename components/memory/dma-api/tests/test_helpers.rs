@@ -77,6 +77,7 @@ pub struct TrackingDmaOp {
     map_allocations: Arc<Mutex<HashMap<usize, core::alloc::Layout>>>,
     fail_coherent_release: Arc<AtomicBool>,
     fail_shared_release: Arc<AtomicBool>,
+    quarantine_on_map_shared: Arc<AtomicBool>,
     quarantined_shared: Arc<Mutex<Vec<SharedPages>>>,
 }
 
@@ -98,6 +99,7 @@ impl TrackingDmaOp {
             map_allocations: Arc::new(Mutex::new(HashMap::new())),
             fail_coherent_release: Arc::new(AtomicBool::new(false)),
             fail_shared_release: Arc::new(AtomicBool::new(false)),
+            quarantine_on_map_shared: Arc::new(AtomicBool::new(false)),
             quarantined_shared: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -132,6 +134,10 @@ impl TrackingDmaOp {
 
     pub fn fail_shared_release(&self) {
         self.fail_shared_release.store(true, Ordering::SeqCst);
+    }
+
+    pub fn quarantine_on_map_shared(&self) {
+        self.quarantine_on_map_shared.store(true, Ordering::SeqCst);
     }
 
     pub fn quarantined_shared_count(&self) -> usize {
@@ -246,6 +252,9 @@ impl DmaOp for TrackingDmaOp {
                 direction,
                 constraints,
             });
+        if self.quarantine_on_map_shared.load(Ordering::SeqCst) {
+            pages.quarantine();
+        }
         // SAFETY: The model's device range represents the retained storage.
         // No hardware observes the translation, so no invalidation is needed.
         let release = SharedReleaseLease {

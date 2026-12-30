@@ -212,6 +212,53 @@ fn failed_shared_release_quarantines_gate_without_clearing_live_leases() {
         Err(DmaAccessError::Quarantined)
     ));
 
+    // New bindings and imports over the quarantined gate must be refused
+    // without installing a new translation on either translated or direct views.
+    let (rebind_dev, rebind_tracker) =
+        translated_device(Some(physical + 0xfff), segment(0x6000, 64));
+    assert!(matches!(
+        rebind_dev.bind_shared(
+            modeled_pages(&runs, 64, owner.clone(), access.clone()),
+            DmaDirection::ToDevice,
+        ),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(rebind_tracker.operations().is_empty());
+
+    let direct_windows = DirectWindows::new(vec![window(physical, 0x2000)]).unwrap();
+    let direct_tracker = Box::leak(Box::new(
+        TrackingDmaOp::new().with_direct_windows(direct_windows),
+    ));
+    let direct_dev = device(u32::MAX as u64, DmaCoherency::Coherent, direct_tracker);
+    assert!(matches!(
+        direct_dev.bind_shared(
+            modeled_pages(&runs, 64, owner.clone(), access.clone()),
+            DmaDirection::ToDevice,
+        ),
+        Err(DmaAccessError::Quarantined)
+    ));
+
+    assert!(matches!(
+        try_shared_gate_view(&rebind_dev, access.clone(), segment(0x6000, 64)),
+        Err(DmaAccessError::Quarantined)
+    ));
+
+    // A concurrent quarantine occurring while the backend installs a binding
+    // must reject publication and drop the unpublished binding normally without
+    // turning a successful backend release into a quarantine error.
+    let race_access = Arc::new(DmaMemoryAccess::default());
+    let (race_dev, race_tracker) = translated_device(Some(physical + 0xfff), segment(0x7000, 64));
+    race_tracker.quarantine_on_map_shared();
+    assert!(matches!(
+        race_dev.bind_shared(
+            modeled_pages(&runs, 64, owner.clone(), race_access.clone()),
+            DmaDirection::ToDevice,
+        ),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert_eq!(race_tracker.quarantined_shared_count(), 0);
+    assert!(race_access.try_cpu_access().is_err());
+
     // Dropping an exclusive reservation after quarantine must also keep the
     // gate quarantined.
     let exclusive_access = Arc::new(DmaMemoryAccess::default());
@@ -278,6 +325,14 @@ fn shared_gate_view(
     gate: Arc<DmaMemoryAccess>,
     segment: DmaSegment,
 ) -> DmaMapping {
+    try_shared_gate_view(device, gate, segment).unwrap()
+}
+
+fn try_shared_gate_view(
+    device: &DeviceDma,
+    gate: Arc<DmaMemoryAccess>,
+    segment: DmaSegment,
+) -> Result<DmaMapping, DmaAccessError> {
     struct Backing {
         device: DeviceDma,
         gate: Arc<DmaMemoryAccess>,
@@ -320,7 +375,6 @@ fn shared_gate_view(
             }),
         )
     }
-    .unwrap()
 }
 
 fn segment(addr: u64, len: usize) -> DmaSegment {
