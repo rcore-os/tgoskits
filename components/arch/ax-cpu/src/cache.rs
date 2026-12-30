@@ -184,6 +184,10 @@ impl CacheRange {
     pub(crate) fn for_each_line(self, size: usize, operation: impl FnMut(usize)) {
         self.0.for_each_line(size, operation);
     }
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn plan_invalidate(self, line_size: usize) -> [Option<InvalidateRegion>; 3] {
+        self.0.plan_invalidate(line_size)
+    }
 }
 
 /// A checked physical byte range for physical-address cache instructions.

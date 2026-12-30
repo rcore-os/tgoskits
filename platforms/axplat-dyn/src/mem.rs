@@ -199,11 +199,6 @@ impl MemIf for Memory {
     }
 
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize) {
-        #[cfg(target_arch = "aarch64")]
-        if op == DCacheOp::Invalidate {
-            invalidate_aarch64_range(addr.as_usize(), size);
-            return;
-        }
         somehal::cache::dcache_range(to_somehal_dcache_op(op), addr.as_usize() as *const u8, size);
     }
 
@@ -221,38 +216,6 @@ impl MemIf for Memory {
             all(target_arch = "riscv64", feature = "thead-mae")
         ))
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn invalidate_aarch64_range(start: usize, size: usize) {
-    for region in ax_cpu::cache::plan_dcache_invalidate(start, size, aarch64_dcache_line_size())
-        .into_iter()
-        .flatten()
-    {
-        let op = match region.action {
-            ax_cpu::cache::InvalidateAction::Invalidate => DCacheOp::Invalidate,
-            ax_cpu::cache::InvalidateAction::CleanInvalidate => DCacheOp::CleanInvalidate,
-        };
-        somehal::cache::dcache_range(
-            to_somehal_dcache_op(op),
-            region.start as *const u8,
-            region.len,
-        );
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn aarch64_dcache_line_size() -> usize {
-    let ctr: usize;
-    // SAFETY: `CTR_EL0` is readable at the platform's kernel exception level.
-    unsafe {
-        core::arch::asm!(
-            "mrs {ctr}, ctr_el0",
-            ctr = out(reg) ctr,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    4usize << ((ctr >> 16) & 0xf)
 }
 
 fn to_somehal_dcache_op(op: DCacheOp) -> somehal::cache::DCacheOp {
