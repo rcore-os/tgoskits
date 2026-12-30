@@ -302,6 +302,7 @@ impl DmaAccessPool {
         direction: DmaDirection,
     ) -> Result<(), DmaAccessError> {
         self.check_open()?;
+        mapping.check_not_quarantined()?;
         if !mapping.belongs_to(&self.scope) {
             return Err(DmaAccessError::WrongOwner);
         }
@@ -516,6 +517,9 @@ impl DmaAccessPool {
             unsafe { mapping.sync_for_device(direction) };
             Some(reservation)
         };
+        // Recheck after maintenance so a concurrent quarantine cannot admit a
+        // new lease in the reader-epoch reuse branch.
+        mapping.check_not_quarantined()?;
         let id = DmaAccessId {
             scope: Arc::clone(&self.scope),
             serial,

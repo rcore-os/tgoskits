@@ -193,6 +193,15 @@ fn failed_shared_release_quarantines_gate_without_clearing_live_leases() {
         Err(DmaAccessError::Quarantined)
     ));
     assert!(matches!(
+        pool_a.validate_mapping(&view, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+    // SAFETY: test validates refusal before any address can be registered.
+    assert!(matches!(
+        unsafe { pool_a.registration_segments(&view, DmaDirection::ToDevice) },
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
         pool_b.begin_access(&view, DmaDirection::FromDevice),
         Err(DmaAccessError::Quarantined)
     ));

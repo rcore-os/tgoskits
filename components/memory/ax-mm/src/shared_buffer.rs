@@ -544,24 +544,10 @@ impl SharedBuffer {
     }
 
     fn shared_pages(&self, owner: Arc<dyn Send + Sync>) -> Result<SharedPages, DmaAccessError> {
-        let mut runs = Vec::new();
-        runs.try_reserve_exact(self.segments().count())
-            .map_err(|_| DmaError::NoMemory)?;
-        for segment in self.segments() {
-            let bytes = segment
-                .page_count
-                .get()
-                .checked_mul(PAGE_SIZE_4K)
-                .ok_or(DmaAccessError::LengthOverflow)?;
-            let len = NonZeroUsize::new(bytes).ok_or(DmaAccessError::LengthOverflow)?;
-            runs.push(DmaPhysRun {
-                start: DmaPhysAddr::new(segment.physical_start.as_usize() as u64),
-                len,
-            });
-        }
-        // SAFETY: this buffer owns every page in the ordered run list, has
-        // initialized the complete mapped ranges, and the owner retains both
-        // this buffer and its exporter for the binding's lifetime.
+        let runs = shared_page_runs(self.segments(), self.len.get())?;
+        // SAFETY: this buffer owns every page in the trimmed run prefix covering
+        // `self.len`, has initialized the complete mapped ranges, and the owner
+        // retains both this buffer and its exporter for the binding's lifetime.
         unsafe {
             SharedPages::new(
                 runs.into_boxed_slice(),
@@ -763,6 +749,9 @@ impl SharedBuffer {
     /// CPU/device users while the cache operation runs.
     pub fn sync_range(&self, action: CpuSync, range: ByteRange) -> Result<(), DmaAccessError> {
         let range = checked_buffer_range(range, self.len.get())?;
+        if self.access.is_quarantined() {
+            return Err(DmaAccessError::Quarantined);
+        }
         if range.is_empty() {
             return Ok(());
         }
@@ -882,6 +871,39 @@ unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> 
         // proves the device stopped.
         self.owner.buffer.maintain(DCacheOp::Invalidate);
     }
+}
+
+/// Trims owned page segments to the minimum whole-page prefix covering `logical_len`.
+fn shared_page_runs(
+    segments: impl Iterator<Item = PageSegment>,
+    logical_len: usize,
+) -> Result<Vec<DmaPhysRun>, DmaAccessError> {
+    let mut remaining = logical_len
+        .checked_next_multiple_of(PAGE_SIZE_4K)
+        .ok_or(DmaAccessError::LengthOverflow)?;
+    let mut runs = Vec::new();
+    for segment in segments {
+        if remaining == 0 {
+            break;
+        }
+        let bytes = segment
+            .page_count
+            .get()
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(DmaAccessError::LengthOverflow)?;
+        let take = bytes.min(remaining);
+        let len = NonZeroUsize::new(take).ok_or(DmaAccessError::LengthOverflow)?;
+        runs.try_reserve(1).map_err(|_| DmaError::NoMemory)?;
+        runs.push(DmaPhysRun {
+            start: DmaPhysAddr::new(segment.physical_start.as_usize() as u64),
+            len,
+        });
+        remaining -= take;
+    }
+    if remaining != 0 {
+        return Err(DmaAccessError::LengthOverflow);
+    }
+    Ok(runs)
 }
 
 fn range_intersection(
@@ -1059,5 +1081,23 @@ mod tests {
         ));
         let empty = ByteRange::new(8, 0, 12).expect("empty range fits its original limit");
         assert_eq!(checked_buffer_range(empty, 8).unwrap().offset(), 8);
+    }
+
+    #[test]
+    fn shared_page_runs_trim_to_the_logical_page_prefix() {
+        let segments = [
+            segment(0x20_0000, PAGE_SIZE_4K, 2),
+            segment(0x30_0000, PAGE_SIZE_4K, 3),
+        ];
+        let trimmed = shared_page_runs(segments.into_iter(), PAGE_SIZE_4K + 128).unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].start.as_u64(), 0x20_0000);
+        assert_eq!(trimmed[0].len.get(), 2 * PAGE_SIZE_4K);
+
+        let cross = shared_page_runs(segments.into_iter(), 2 * PAGE_SIZE_4K + 1).unwrap();
+        assert_eq!(cross.len(), 2);
+        assert_eq!(cross[0].len.get(), 2 * PAGE_SIZE_4K);
+        assert_eq!(cross[1].start.as_u64(), 0x30_0000);
+        assert_eq!(cross[1].len.get(), PAGE_SIZE_4K);
     }
 }
