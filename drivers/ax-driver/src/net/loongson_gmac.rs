@@ -660,7 +660,7 @@ impl NetPollControl for GmacNet {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         let _irq = PreemptIrqSaveGuard::new();
         let inner = &self.inner;
         inner.regs.disable_irq();

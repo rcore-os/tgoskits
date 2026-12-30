@@ -56,10 +56,6 @@ pub fn irq_has_link_change(value: u32) -> bool {
     value & INTR::LINK_CHANGE::SET.value != 0
 }
 
-pub fn irq_has_rx_overflow(value: u32) -> bool {
-    value & (INTR::RX_OVERFLOW::SET.value | INTR::RX_FIFO_OVERFLOW::SET.value) != 0
-}
-
 register_structs! {
     Registers {
         (0x0000 => mac0: ReadWrite<u32>),
@@ -113,6 +109,7 @@ register_structs! {
 
 register_bitfields! {u8,
     CHIP_CMD [
+        STOP_REQ OFFSET(7) NUMBITS(1) [],
         RESET OFFSET(4) NUMBITS(1) [],
         RX_ENABLE OFFSET(3) NUMBITS(1) [],
         TX_ENABLE OFFSET(2) NUMBITS(1) []
@@ -252,8 +249,22 @@ impl Regs {
         self.regs().cfg9346.set(CONFIG_WRITE_ENABLE_LOCKED);
     }
 
+    pub fn close_rx(&self) {
+        let config = &self.regs().rx_config;
+        config.set(config.get() & !0x3f);
+    }
+
+    pub fn request_stop(&self) {
+        self.regs().chip_cmd.modify(CHIP_CMD::STOP_REQ::SET);
+    }
+
+    pub fn rtl8125b_fifo_empty(&self) -> bool {
+        // On MAC version 63 IntrMitigate also reports FIFO status.
+        self.regs().intr_mitigate.get() & 0x0103 == 0x0103
+    }
+
     pub fn request_reset(&self) {
-        self.regs().chip_cmd.modify(CHIP_CMD::RESET::SET);
+        self.regs().chip_cmd.write(CHIP_CMD::RESET::SET);
     }
 
     pub fn reset_pending(&self) -> bool {
@@ -644,5 +655,17 @@ impl Regs {
         }
         // Two queues, 128 indirection entries, TCP/UDP and IPv4/IPv6.
         self.write32_at(0x4500, (1 << 16) | (7 << 11) | (7 << 8) | 0x3f);
+    }
+}
+
+#[cfg(test)]
+impl Regs {
+    pub(super) fn simulate_fifo_status(&self, mcu: u8, intr_mitigate: u16) {
+        self.regs().mcu.set(mcu);
+        self.regs().intr_mitigate.set(intr_mitigate);
+    }
+
+    pub(super) fn simulate_reset_complete(&self) {
+        self.regs().chip_cmd.set(0);
     }
 }

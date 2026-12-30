@@ -1,10 +1,10 @@
 //! PCI resources retained from network probe until IRQ synchronization and
 //! queue shutdown. Only the probe writes the queue selector or MSI-X mapping.
 
-use alloc::{format, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 
 use ax_virtio_pci::{Doorbell, Pci};
-use pcie::CommandRegister;
+use rd_net::{NetError, NetInterruptGate};
 use rdrive::probe::{
     OnProbeError,
     pci::{EndpointRc, PciInfo},
@@ -15,7 +15,7 @@ use super::{
     EndpointConfigAccess, PciIrqLease, VirtioPciIntxControl, probe, remember_taken_endpoint_config,
     take_virtio_pci_endpoint,
 };
-use crate::{BindingInfo, PciIrqRequirement, binding_info_from_pci, net::interrupts::Interrupts};
+use crate::{BindingInfo, PciIrqRequirement, binding_info_from_pci, net::interrupts::NetMsix};
 
 pub(crate) struct VirtioNetInterrupts {
     access: EndpointConfigAccess,
@@ -116,12 +116,7 @@ impl VirtioNetInterrupts {
                 }
             }
         }
-        let command = endpoint.command() | CommandRegister::BUS_MASTER_ENABLE;
-        endpoint.write(4, command.bits().into());
-        if !endpoint
-            .command()
-            .contains(CommandRegister::BUS_MASTER_ENABLE)
-        {
+        if !probe::set_bus_master(endpoint, true) {
             return Err(OnProbeError::other(
                 "VirtIO network bus mastering was refused",
             ));
@@ -141,18 +136,29 @@ impl VirtioNetInterrupts {
         })
     }
 
-    pub(crate) fn bind(self) -> Result<(Interrupts, BindingInfo), OnProbeError> {
-        let (interrupts, binding) = if let Some(lease) = self.lease {
+    pub(crate) fn bind(self) -> Result<(Box<dyn NetInterruptGate>, BindingInfo), OnProbeError> {
+        if let Some(lease) = self.lease {
             let binding = lease.binding_info();
-            (Interrupts::msix(lease, &binding), binding)
+            remember_taken_endpoint_config(&self.access);
+            Ok((Box::new(NetMsix::new(lease, &binding)), binding))
         } else {
             let binding = binding_info_from_pci(self.info, PciIrqRequirement::Required)?;
-            (
-                Interrupts::Intx(VirtioPciIntxControl(self.access.clone_for_handoff())),
-                binding,
-            )
-        };
-        remember_taken_endpoint_config(&self.access);
-        Ok((interrupts, binding))
+            remember_taken_endpoint_config(&self.access);
+            Ok((Box::new(VirtioPciIntxControl(self.access)), binding))
+        }
+    }
+}
+
+impl NetInterruptGate for VirtioPciIntxControl {
+    fn enable(&mut self) -> Result<(), NetError> {
+        self.set_enabled(true)
+            .then_some(())
+            .ok_or(NetError::IrqUnavailable)
+    }
+
+    fn disable(&mut self) -> Result<(), NetError> {
+        self.set_enabled(false)
+            .then_some(())
+            .ok_or(NetError::IrqUnavailable)
     }
 }

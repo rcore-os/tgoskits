@@ -28,7 +28,8 @@ pub trait NetInterruptGate: Send + 'static {
     fn enable(&mut self) -> Result<(), NetError>;
     /// Mask this device's sources, including after a partial enable attempt.
     /// Repeated calls must be harmless.
-    fn disable(&mut self);
+    /// An error prevents the routes and queue backing from being recycled.
+    fn disable(&mut self) -> Result<(), NetError>;
 }
 
 /// DMA allocation pool shared with one queue ownership pipeline.

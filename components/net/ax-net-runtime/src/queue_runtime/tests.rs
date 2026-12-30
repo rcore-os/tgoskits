@@ -46,14 +46,18 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
     impl rd_net::NetInterruptGate for Gate {
         fn enable(&mut self) -> Result<(), NetError> {
             self.events.lock_irqsave().push(Open(self.id));
-            if self.fail == Open(self.id) {
+            if self.fail == Open(self.id) || self.fail == Mask(self.id) {
                 return Err(NetError::IrqUnavailable);
             }
             Ok(())
         }
 
-        fn disable(&mut self) {
+        fn disable(&mut self) -> Result<(), NetError> {
             self.events.lock_irqsave().push(Mask(self.id));
+            if self.fail == Mask(self.id) {
+                return Err(NetError::IrqUnavailable);
+            }
+            Ok(())
         }
     }
 
@@ -157,6 +161,25 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
                 Release(1),
             ],
         ),
+        (
+            Mask(2),
+            None,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Enable(1),
+                Enable(2),
+                Enable(3),
+                Open(1),
+                Open(2),
+                Mask(2),
+                Mask(1),
+                Synchronize(3),
+                Synchronize(2),
+                Synchronize(1),
+            ],
+        ),
     ] {
         let controller = Controller {
             fail,
@@ -195,7 +218,7 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
         else {
             panic!("failed IRQ startup must prevent publication")
         };
-        assert!(failure.synchronized);
+        assert_eq!(failure.synchronized, fail != Mask(2));
         match error {
             Some(error) => assert!(
                 matches!(failure.error, NetworkRuntimeError::IrqRegistration(e) if e == error)
@@ -207,4 +230,33 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
         }
         assert_eq!(*controller.events.lock_irqsave(), expected);
     }
+}
+
+#[axtest::axtest]
+fn first_arm_and_rearm_preserve_concurrent_work() {
+    let group = PollGroupState::new(
+        NetQueueIdentity {
+            discovery_order: 0,
+            group_id: NetPollGroupId::new(0),
+            owner_cpu: ax_percpu::this_cpu_id(),
+        },
+        Arc::new(QueueNotification::new()),
+        Some(false),
+        None,
+    );
+    // Startup IRQs wake the control state machine but cannot run data queues.
+    group.schedule_irq(None);
+    assert!(!group.claim());
+    group.activate().unwrap();
+    group.schedule_irq(None);
+    assert!(group.claim());
+    group.schedule_irq(None);
+    assert!(!group.begin_rearm());
+    assert!(group.claim());
+    assert!(group.begin_rearm());
+    group.schedule_irq(None);
+    assert!(group.claim());
+    group.disable();
+    assert!(group.activate().is_err());
+    assert!(!group.claim());
 }

@@ -72,7 +72,11 @@ pub(crate) fn probe_memory_bars(
     result
 }
 
-#[cfg(feature = "intel-hda")]
+#[cfg(any(
+    feature = "intel-hda",
+    feature = "realtek-rtl8125",
+    feature = "virtio-net"
+))]
 pub(crate) fn set_bus_master(endpoint: &mut Endpoint, enabled: bool) -> bool {
     let mut command = endpoint.command();
     command.set(CommandRegister::BUS_MASTER_ENABLE, enabled);

@@ -50,7 +50,12 @@ mod iommu_dma;
 pub mod ivshmem;
 /// PCI MSI and MSI-X target discovery and vector allocation leases.
 pub mod msi;
-#[cfg(any(feature = "intel-hda", feature = "virtio-snd", feature = "virtio-net"))]
+#[cfg(any(
+    feature = "intel-hda",
+    feature = "virtio-snd",
+    feature = "virtio-net",
+    feature = "realtek-rtl8125"
+))]
 pub(crate) mod probe;
 #[cfg(feature = "virtio-net")]
 mod virtio_net;
@@ -1522,18 +1527,29 @@ pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
     feature = "virtio-net"
 ))]
 impl VirtioPciIntxControl {
-    pub(crate) fn enable(&mut self) {
-        self.0.update_command(|mut command| {
-            command.remove(CommandRegister::INTERRUPT_DISABLE);
-            command
-        });
+    #[cfg(any(
+        feature = "virtio-input",
+        feature = "virtio-socket",
+        feature = "virtio-gpu-base"
+    ))]
+    pub(crate) fn enable(&mut self) -> bool {
+        self.set_enabled(true)
     }
 
-    pub(crate) fn disable(&mut self) {
-        self.0.update_command(|mut command| {
-            command.insert(CommandRegister::INTERRUPT_DISABLE);
-            command
-        });
+    pub(crate) fn disable(&mut self) -> bool {
+        self.set_enabled(false)
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        let endpoint = raw_lock(&self.0.endpoint);
+        let mut command = endpoint.command();
+        command.set(CommandRegister::INTERRUPT_DISABLE, !enabled);
+        // Only write the command half. Status in the upper half is W1C.
+        endpoint.write(4, command.bits().into());
+        endpoint
+            .command()
+            .contains(CommandRegister::INTERRUPT_DISABLE)
+            != enabled
     }
 }
 

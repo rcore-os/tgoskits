@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering, fence};
 
 use ax_sync::RawSpinLock;
 use dma_api::CoherentArray;
-use log::{Level, debug, info, warn};
+use log::{Level, info, warn};
 use mbarrier::wmb;
 use rdif_eth::{
     DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
@@ -12,12 +12,11 @@ use rdif_eth::{
 
 use crate::{
     DMA_ALIGN, LINK_DOWN_DROP_LOG_INTERVAL, MAX_PACKET, QUEUE_SIZE, RX_BUF_SIZE,
-    RX_IDLE_LOG_INTERVAL, RX_OVERFLOW_REARM_IDLE_POLLS, RX_QUEUE_CONFIG_SIZE,
-    RX_RECLAIM_LOG_INTERVAL, RX_START_THRESHOLD, RxFilter, TX_RECLAIM_LOG_INTERVAL,
-    TX_SUBMIT_LOG_INTERVAL,
+    RX_QUEUE_CONFIG_SIZE, RX_RECLAIM_LOG_INTERVAL, RX_START_THRESHOLD, RxFilter,
+    TX_RECLAIM_LOG_INTERVAL, TX_SUBMIT_LOG_INTERVAL,
     descriptor::{RxDesc, TxDesc},
     read_status,
-    registers::{Regs, irq_has_rx_overflow},
+    registers::Regs,
 };
 
 pub(crate) type QueueStart = Arc<RawSpinLock<QueueStartState>>;
@@ -51,7 +50,7 @@ pub(crate) struct QueueStartState {
     pub(crate) bases: [(Option<u64>, u64); 2],
     pub(crate) rss: bool,
     pub(crate) rx_ready: u8,
-    pub(crate) shutdown: Option<bool>,
+    pub(crate) shutdown: Option<crate::Shutdown>,
     pub(crate) started: bool,
 }
 
@@ -235,21 +234,12 @@ impl Rtl8125TxQueue {
         self.regs.poll_tx(self.index);
     }
 
-    fn observe_link_before_tx(&mut self, len: usize) -> bool {
+    fn observe_link_before_tx(&self, len: usize) -> bool {
         if self.link_up.load(AtomicOrdering::Acquire) {
             return true;
         }
 
-        let link_up = self.regs.link_up();
-        let changed = self.link_up.swap(link_up, AtomicOrdering::AcqRel) != link_up;
-
-        if link_up {
-            if changed {
-                let status = read_status(self.regs);
-                info!("RTL8125 tx link up before submit: len={len}, status={status:?}");
-            }
-        } else if changed
-            || self.link_down_drops == 0
+        if self.link_down_drops == 0
             || self
                 .link_down_drops
                 .is_multiple_of(LINK_DOWN_DROP_LOG_INTERVAL)
@@ -261,7 +251,7 @@ impl Rtl8125TxQueue {
             );
         }
 
-        link_up
+        false
     }
 }
 
@@ -276,8 +266,6 @@ pub(crate) struct Rtl8125RxQueue {
     pub(crate) buffers: Box<[Option<DmaBuffer>]>,
     pub(crate) next_submit: usize,
     pub(crate) next_reclaim: usize,
-    pub(crate) idle_polls: u64,
-    pub(crate) last_rx_rearm_idle: u64,
     pub(crate) submitted: usize,
     pub(crate) reclaimed: u64,
     pub(crate) rx_errors: u64,
@@ -350,42 +338,10 @@ impl IRxQueue for Rtl8125RxQueue {
         self.buffers[idx].as_ref()?;
         let opts1 = self.desc.status(idx)?;
         if opts1 & crate::descriptor::DESC_OWN != 0 {
-            self.idle_polls = self.idle_polls.saturating_add(1);
-            if self.idle_polls.saturating_sub(self.last_rx_rearm_idle)
-                >= RX_OVERFLOW_REARM_IDLE_POLLS
-                && matches!(self.desc, crate::descriptor::RxRing::Legacy(_))
-                && irq_has_rx_overflow(self.regs.read_interrupt_status())
-            {
-                self.last_rx_rearm_idle = self.idle_polls;
-                let status = read_status(self.regs);
-                warn!(
-                    "RTL8125 rx overflow rearm: idx={idx}, opts1={:#x}, submitted={}, \
-                     reclaimed={}, status={status:?}",
-                    opts1, self.submitted, self.reclaimed
-                );
-                self.regs.write_interrupt_status(status.intr_status);
-                // Reapply the per-instance address policy under the shared
-                // RX_CONFIG guard so the decision survives the rearm.
-                self.filter.reprogram();
-                self.regs.enable_tx_rx();
-                self.regs.commit();
-            }
-            if self.idle_polls.is_multiple_of(RX_IDLE_LOG_INTERVAL)
-                && log::log_enabled!(Level::Debug)
-            {
-                let status = read_status(self.regs);
-                debug!(
-                    "RTL8125 rx idle: idx={idx}, opts1={:#x}, submitted={}, reclaimed={}, \
-                     status={:?}",
-                    opts1, self.submitted, self.reclaimed, status,
-                );
-            }
             return None;
         }
         acquire_dma_descriptor();
         let (desc, metadata) = self.desc.read_completion(idx)?;
-        self.idle_polls = 0;
-        self.last_rx_rearm_idle = 0;
 
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         let buffer = self.buffers[idx].take()?;

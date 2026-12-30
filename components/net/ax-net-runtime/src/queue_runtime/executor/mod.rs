@@ -12,9 +12,9 @@ use ringbuf::{
 };
 
 use super::{
-    COMMAND_PARK, COMMAND_PRUNE, COMMAND_QUARANTINE, COMMAND_RUN, COMMAND_STOP, COMMAND_WAIT,
-    CPU_ROUND_BUDGET, PollGroupState, QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED,
-    STATE_POLLING, STATE_SCHEDULED, STATUS_EMPTY, STATUS_FAILED, STATUS_PENDING, STATUS_READY,
+    ACK_EMPTY, ACK_FAILED, ACK_PARK_FAILED, COMMAND_PARK, COMMAND_PRUNE, COMMAND_QUARANTINE,
+    COMMAND_RUN, COMMAND_START, COMMAND_STOP, COMMAND_WAIT, CPU_ROUND_BUDGET, PollGroupState,
+    QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED, STATE_POLLING, STATE_SCHEDULED,
     TxQueueDiscipline,
 };
 use crate::{
@@ -401,22 +401,27 @@ impl QueueGroupExecutor {
         Some(buffer)
     }
 
-    fn initialize<'waiter>(
+    fn initialize(
         &mut self,
-        waiter: impl Fn() -> &'waiter ax_task::sync::irq::IrqWorkerWaiter,
+        waiter: &ax_task::sync::irq::IrqWorkerWaiter,
+        command: &AtomicU8,
     ) -> Result<(), NetError> {
         let control = self.group.owner.control();
         loop {
+            if command.load(Ordering::Acquire) != COMMAND_START {
+                return Err(NetError::Stopped);
+            }
             match control.poll_start(ax_time::monotonic_time_nanos()) {
                 Ok(NetOwnerStartupProgress::Ready) => break,
+                Ok(NetOwnerStartupProgress::Pending) => crate::yield_network_thread(),
                 Ok(NetOwnerStartupProgress::WaitForInterrupt) => {
-                    self.shared.wait_startup_irq(waiter());
+                    self.shared.wait_startup_irq(waiter);
                 }
                 Ok(
                     NetOwnerStartupProgress::WaitForInterruptUntil { deadline_nanos }
                     | NetOwnerStartupProgress::RetryAt { deadline_nanos },
                 ) => {
-                    self.shared.wait_startup_deadline(waiter(), deadline_nanos);
+                    self.shared.wait_startup_deadline(waiter, deadline_nanos);
                 }
                 Err(NetError::DeviceNotPresent) => {
                     stop_dma(control)?;
@@ -440,21 +445,8 @@ impl QueueGroupExecutor {
             let queue = self.group.owner.rx().ok_or(NetError::InvalidParts)?;
             rx.initial_refill(queue, rx.capacity())?;
         }
-        let pending = match self
-            .group
-            .owner
-            .control()
-            .rearm_and_check(ax_time::monotonic_time_nanos())?
-        {
-            NetRearmResult::Idle => false,
-            NetRearmResult::WorkPending(_) => true,
-            NetRearmResult::RetryAt { deadline_nanos } => {
-                self.retry_at = Some(deadline_nanos);
-                false
-            }
-        };
-        self.shared.activate(pending);
-        Ok(())
+        self.shared.activate()?;
+        self.rearm()
     }
 
     /// Runs one poll round and reports it exactly once.
@@ -721,19 +713,29 @@ impl QueueGroupExecutor {
             // itself.
             return;
         }
+        if let Err(error) = self.rearm() {
+            self.disable_after_error("IRQ rearm", &error);
+            QUEUE_REARM.report(|| QueueRearmReport {
+                identity: self.shared.identity,
+                outcome: QueueRearmOutcome::Failed,
+            });
+        }
+    }
+
+    fn rearm(&mut self) -> Result<(), NetError> {
         match self
             .group
             .owner
             .control()
-            .rearm_and_check(ax_time::monotonic_time_nanos())
+            .rearm_and_check(ax_time::monotonic_time_nanos())?
         {
-            Ok(NetRearmResult::Idle) => {
+            NetRearmResult::Idle => {
                 #[cfg(feature = "irq-test")]
                 if self.shared.state.load(Ordering::Acquire) == super::STATE_IDLE {
                     self.shared.probe.rearmed();
                 }
             }
-            Ok(NetRearmResult::WorkPending(_)) => {
+            NetRearmResult::WorkPending(_) => {
                 self.shared.stats.rearm_race.fetch_add(1, Ordering::Relaxed);
                 self.shared.schedule_task();
                 QUEUE_REARM.report(|| QueueRearmReport {
@@ -741,21 +743,15 @@ impl QueueGroupExecutor {
                     outcome: QueueRearmOutcome::WorkPending,
                 });
             }
-            Ok(NetRearmResult::RetryAt { deadline_nanos }) => {
+            NetRearmResult::RetryAt { deadline_nanos } => {
                 self.retry_at = Some(deadline_nanos);
                 QUEUE_REARM.report(|| QueueRearmReport {
                     identity: self.shared.identity,
                     outcome: QueueRearmOutcome::RetryAt,
                 });
             }
-            Err(error) => {
-                self.disable_after_error("IRQ rearm", &error);
-                QUEUE_REARM.report(|| QueueRearmReport {
-                    identity: self.shared.identity,
-                    outcome: QueueRearmOutcome::Failed,
-                });
-            }
         }
+        Ok(())
     }
 
     fn schedule_elapsed_retry(&mut self, now_nanos: u64) {
@@ -773,14 +769,26 @@ pub(super) const fn budget_was_exhausted(processed: usize, budget: usize) -> boo
 pub(super) struct ExecutorControl {
     pub(super) owner_cpu: usize,
     pub(super) command: AtomicU8,
-    pub(super) affinity_status: AtomicU8,
-    pub(super) startup_status: AtomicU8,
-    pub(super) parked: AtomicU8,
-    pub(super) shutdown_status: AtomicU8,
-    pub(super) prune_status: AtomicU8,
-    pub(super) publication_status: AtomicU8,
+    pub(super) reply: AtomicU8,
+    pub(super) coordinator: Arc<ax_task::sync::WaitQueue>,
     pub(super) startup_error: RawSpinLock<Option<NetError>>,
     pub(super) notify: Arc<QueueNotification>,
+}
+
+impl ExecutorControl {
+    fn acknowledge(&self, reply: u8) {
+        self.reply.store(reply, Ordering::Release);
+        self.coordinator.notify_all();
+    }
+
+    fn complete(&self, command: u8, result: Result<(), NetError>) {
+        if let Err(error) = result {
+            *self.startup_error.lock_irqsave() = Some(error);
+            self.acknowledge(ACK_FAILED);
+        } else {
+            self.acknowledge(command);
+        }
+    }
 }
 
 pub(super) struct ExecutorLease {
@@ -802,7 +810,7 @@ impl ExecutorLease {
         self.task
             .join()
             .map_err(super::NetworkRuntimeError::WorkerJoin)?;
-        if self.control.shutdown_status.load(Ordering::Acquire) != STATUS_READY {
+        if self.control.reply.load(Ordering::Acquire) != COMMAND_STOP {
             return Err(super::NetworkRuntimeError::DmaShutdownUnconfirmed);
         }
         Ok(())
@@ -830,17 +838,11 @@ pub(super) fn queue_executor_main(
         .unwrap_or_else(|error| panic!("network queue executor has no scheduler thread: {error}"));
     let waiter = ax_task::sync::irq::IrqWorkerWaiter::new(current.wake_handle());
     if ax_percpu::this_cpu_id() != control.owner_cpu {
-        control
-            .affinity_status
-            .store(STATUS_FAILED, Ordering::Release);
-        control.notify.notify();
+        control.acknowledge(ACK_FAILED);
         quarantine_executor_resources(groups, wifi);
         return;
     }
-    control
-        .affinity_status
-        .store(STATUS_READY, Ordering::Release);
-    control.notify.notify();
+    control.acknowledge(COMMAND_WAIT);
 
     while control.command.load(Ordering::Acquire) == COMMAND_WAIT {
         control.notify.wait(&waiter);
@@ -854,54 +856,32 @@ pub(super) fn queue_executor_main(
 
     let initialization = groups
         .iter_mut()
-        .try_for_each(|group| group.initialize(|| &waiter));
-    if let Err(error) = initialization {
-        *control.startup_error.lock_irqsave() = Some(error);
-    }
-    control.startup_status.store(
-        if control.startup_error.lock_irqsave().is_none() {
-            STATUS_READY
-        } else {
-            STATUS_FAILED
-        },
-        Ordering::Release,
-    );
-    control.notify.notify();
-    if control.startup_error.lock_irqsave().is_some() {
-        let irq_synchronized = wait_for_cleanup_command(&control, &waiter);
-        release_executor_resources(groups, wifi, irq_synchronized, &control);
-        return;
-    }
+        .try_for_each(|group| group.initialize(&waiter, &control.command));
+    control.complete(COMMAND_START, initialization);
 
     loop {
         let command = control.command.load(Ordering::Acquire);
-        if let Some(irq_synchronized) = requested_irq_synchronization(command) {
-            release_executor_resources(groups, wifi, irq_synchronized, &control);
+        if command == COMMAND_PARK {
+            park_and_release(groups, wifi, &control, &waiter);
             return;
         }
-        if command == COMMAND_PRUNE
-            && control.prune_status.load(Ordering::Acquire) == STATUS_PENDING
-        {
+        if let Some(synchronized) = requested_irq_synchronization(command) {
+            release_executor_resources(groups, wifi, synchronized, &control);
+            return;
+        }
+        if command == COMMAND_PRUNE && control.reply.load(Ordering::Acquire) == COMMAND_START {
             let result = groups
                 .iter_mut()
                 .try_for_each(QueueGroupExecutor::stop_if_wifi_absent);
-            if let Err(error) = result {
-                *control.startup_error.lock_irqsave() = Some(error);
-                control.prune_status.store(STATUS_FAILED, Ordering::Release);
-                control.notify.notify();
-                let irq_synchronized = wait_for_cleanup_command(&control, &waiter);
-                release_executor_resources(groups, wifi, irq_synchronized, &control);
-                return;
-            }
-            control.prune_status.store(STATUS_READY, Ordering::Release);
-            control.notify.notify();
+            control.complete(COMMAND_PRUNE, result);
         }
-        if let Some(status) = retain_started_executor_groups(&mut groups, &mut wifi, command) {
-            control.publication_status.store(status, Ordering::Release);
-            control.notify.notify();
-            if status == STATUS_EMPTY {
+        if command == COMMAND_RUN {
+            retain_started_executor_groups(&mut groups, &mut wifi);
+            if groups.is_empty() {
+                control.acknowledge(ACK_EMPTY);
                 return;
             }
+            control.acknowledge(COMMAND_RUN);
             break;
         }
         control.notify.wait(&waiter);
@@ -909,24 +889,9 @@ pub(super) fn queue_executor_main(
 
     loop {
         if control.command.load(Ordering::Acquire) == COMMAND_PARK {
-            for group in &mut groups {
-                group.shared.disable();
-                let _ = group.group.owner.control().quiesce();
-            }
-            // Release publishes the last descriptor access. From here until
-            // every owner has parked, only the coordinator may issue commands.
-            control.parked.store(STATUS_READY, Ordering::Release);
-            let synchronized = wait_for_cleanup_command(&control, &waiter);
-            release_executor_resources(groups, wifi, synchronized, &control);
+            park_and_release(groups, wifi, &control, &waiter);
             return;
         }
-        if let Some(irq_synchronized) =
-            requested_irq_synchronization(control.command.load(Ordering::Acquire))
-        {
-            release_executor_resources(groups, wifi, irq_synchronized, &control);
-            return;
-        }
-
         let now_nanos = ax_time::monotonic_time_nanos();
         for group in &mut groups {
             group.schedule_elapsed_retry(now_nanos);
@@ -989,11 +954,7 @@ pub(super) fn queue_executor_main(
 fn retain_started_executor_groups(
     groups: &mut Vec<QueueGroupExecutor>,
     wifi: &mut Vec<WifiExecutorSlot>,
-    command: u8,
-) -> Option<u8> {
-    if command != COMMAND_RUN {
-        return None;
-    }
+) {
     let mut next_index = 0;
     let group_indices = groups
         .iter()
@@ -1016,22 +977,37 @@ fn retain_started_executor_groups(
         }
     });
     groups.retain(|group| !group.shared.startup_absent());
-    Some(if groups.is_empty() {
-        STATUS_EMPTY
-    } else {
-        STATUS_READY
-    })
 }
 
-fn wait_for_cleanup_command(
+fn park_and_release(
+    mut groups: Vec<QueueGroupExecutor>,
+    wifi: Vec<WifiExecutorSlot>,
     control: &ExecutorControl,
     waiter: &ax_task::sync::irq::IrqWorkerWaiter,
-) -> bool {
+) {
+    let mut parked = true;
+    for group in &mut groups {
+        group.shared.disable();
+        if !group.shared.startup_absent()
+            && let Err(error) = group.group.owner.control().quiesce()
+        {
+            log::error!("network owner failed to quiesce: {error}");
+            parked = false;
+        }
+    }
+    // No worker may reset a shared device until all owners have stopped
+    // publishing descriptors and the coordinator has fenced its IRQ routes.
+    control.acknowledge(if parked {
+        COMMAND_PARK
+    } else {
+        ACK_PARK_FAILED
+    });
     loop {
-        if let Some(irq_synchronized) =
+        if let Some(synchronized) =
             requested_irq_synchronization(control.command.load(Ordering::Acquire))
         {
-            return irq_synchronized;
+            release_executor_resources(groups, wifi, synchronized && parked, control);
+            return;
         }
         control.notify.wait(waiter);
     }
@@ -1048,34 +1024,27 @@ fn release_executor_resources(
             slot.cancel_active();
         }
         drop(wifi);
-        shutdown_queue_groups(groups, true)
+        shutdown_queue_groups(groups)
     } else {
         quarantine_executor_resources(groups, wifi);
         false
     };
-    // Release publishes the device stop proof before the joining owner reads it.
-    control.shutdown_status.store(
-        if stopped { STATUS_READY } else { STATUS_FAILED },
-        Ordering::Release,
-    );
+    control.acknowledge(if stopped { COMMAND_STOP } else { ACK_FAILED });
 }
 
 /// Poll without holding a queue or register lock between attempts. The
 /// executor owns the clock and waiting policy; the device owns reset proof.
 fn stop_dma(control: &mut dyn rd_net::NetPollControl) -> Result<(), NetError> {
-    const RESET_TIMEOUT_NS: u64 = 100_000_000;
-    let started = ax_time::monotonic_time_nanos();
-    while control.poll_shutdown()?.is_pending() {
-        if ax_time::monotonic_time_nanos().wrapping_sub(started) >= RESET_TIMEOUT_NS {
-            return Err(NetError::DmaShutdownUnconfirmed);
-        }
+    while control
+        .poll_shutdown(ax_time::monotonic_time_nanos())?
+        .is_pending()
+    {
         crate::yield_network_thread();
     }
     Ok(())
 }
 
-fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: bool) -> bool {
-    debug_assert!(irq_synchronized);
+fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>) -> bool {
     let mut dma_stopped = true;
     for group in &mut groups {
         group.shared.disable();
@@ -1084,8 +1053,8 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
             // published, so no control endpoint owns live DMA to shut down.
             continue;
         }
-        let _ = group.group.owner.control().quiesce();
-        if stop_dma(group.group.owner.control()).is_err() {
+        if let Err(error) = stop_dma(group.group.owner.control()) {
+            log::error!("network owner failed to stop DMA: {error}");
             dma_stopped = false;
         }
     }
@@ -1095,10 +1064,7 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
             groups.len()
         );
     }
-    release_or_quarantine(
-        groups,
-        backing_can_be_released(irq_synchronized, dma_stopped),
-    );
+    release_or_quarantine(groups, dma_stopped);
     dma_stopped
 }
 
@@ -1126,11 +1092,7 @@ pub(super) fn release_or_quarantine<T>(resource: T, dma_stopped: bool) {
     }
 }
 
-pub(super) const fn backing_can_be_released(irq_synchronized: bool, dma_stopped: bool) -> bool {
-    irq_synchronized && dma_stopped
-}
-
-pub(super) const fn requested_irq_synchronization(command: u8) -> Option<bool> {
+const fn requested_irq_synchronization(command: u8) -> Option<bool> {
     match command {
         COMMAND_STOP => Some(true),
         COMMAND_QUARANTINE => Some(false),

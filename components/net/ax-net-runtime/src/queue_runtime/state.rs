@@ -5,7 +5,7 @@ use rd_net::NetPollGroupId;
 
 use super::{
     QueueNotification, STATE_DISABLED, STATE_IDLE, STATE_MASK, STATE_MISSED, STATE_POLLING,
-    STATE_SCHEDULED,
+    STATE_SCHEDULED, STATE_STARTING,
 };
 use crate::observe::{QUEUE_REARM, QueueRearmOutcome, QueueRearmReport};
 
@@ -202,7 +202,7 @@ impl PollGroupState {
         tx_features: Option<rd_net::TxChecksumCapabilities>,
     ) -> Self {
         Self {
-            state: AtomicU8::new(STATE_DISABLED),
+            state: AtomicU8::new(STATE_STARTING),
             #[cfg(feature = "irq-test")]
             probe: Default::default(),
             startup_absent: AtomicBool::new(false),
@@ -251,11 +251,18 @@ impl PollGroupState {
         self.rx_drops_pending.swap(0, Ordering::Relaxed)
     }
 
-    pub(super) fn activate(&self, pending: bool) {
-        self.state.store(STATE_IDLE, Ordering::Release);
-        if pending {
-            self.schedule_task();
-        }
+    /// Publish the owner before the first hardware arm. An IRQ that wins
+    /// the subsequent enable/recheck race must leave the owner scheduled.
+    pub(super) fn activate(&self) -> Result<(), rd_net::NetError> {
+        self.state
+            .compare_exchange(
+                STATE_STARTING,
+                STATE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| rd_net::NetError::IrqUnavailable)
     }
 
     pub(super) fn schedule_irq(&self, snapshot: Option<rd_net::NetIrqSnapshot>) {
@@ -275,9 +282,8 @@ impl PollGroupState {
             self.disable();
             return;
         }
-        if self.is_disabled() {
-            // During owner startup queues stay disabled, but the startup
-            // state machine still needs the IRQ notification to advance.
+        if self.state.load(Ordering::Acquire) == STATE_STARTING {
+            // The startup state machine owns the source until activation.
             self.notify.notify();
         } else if self.publish_schedule() {
             #[cfg(feature = "irq-test")]
@@ -319,7 +325,7 @@ impl PollGroupState {
         loop {
             let old = self.state.load(Ordering::Acquire);
             match old & STATE_MASK {
-                STATE_DISABLED => return false,
+                STATE_DISABLED | STATE_STARTING => return false,
                 STATE_IDLE => {
                     if self
                         .state

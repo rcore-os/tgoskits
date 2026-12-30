@@ -328,7 +328,7 @@ impl NetPollControl for IrqControl {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         self.quiesce()?;
         self.regs.stop_dma_and_mask();
 

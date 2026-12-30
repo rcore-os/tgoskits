@@ -551,10 +551,11 @@ pub trait NetPollControl: Send + 'static {
     /// Advances shutdown, including cancellation of an incomplete startup.
     ///
     /// Return `Pending` while the device may still access a descriptor or
-    /// packet. The owner supplies the deadline and retains the entire group
-    /// on timeout or error. `Ready` proves that the device no longer performs
-    /// DMA. Hard IRQ endpoints remain separate until IRQ synchronization.
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError>;
+    /// packet. The caller supplies monotonic nanoseconds. Device-specific
+    /// timing belongs to the driver, which must fail if it cannot prove stop.
+    /// `Ready` proves that the device no longer performs DMA. Hard IRQ
+    /// endpoints remain separate until IRQ synchronization.
+    fn poll_shutdown(&mut self, now_nanos: u64) -> Result<core::task::Poll<()>, NetError>;
 
     /// Rearms the group and atomically checks the source/queues for work that
     /// appeared in the enable window. This method runs on the owner CPU.
@@ -566,6 +567,9 @@ pub trait NetPollControl: Send + 'static {
 pub enum NetOwnerStartupProgress {
     /// Startup completed; queues may now be refilled and published.
     Ready,
+    /// A command without a completion IRQ remains in flight. Yield to peers
+    /// before checking completion again, without resubmitting the command.
+    Pending,
     /// Startup needs a hardware interrupt before it can advance.
     WaitForInterrupt,
     /// Startup needs an interrupt, but must also be advanced at this absolute

@@ -79,7 +79,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         net,
         dma,
         binding,
-        Some(Box::new(gate)),
+        Some(gate),
     )
 }
 

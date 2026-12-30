@@ -181,7 +181,10 @@ impl NetPollControl for E1000IrqControl {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> core::result::Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(
+        &mut self,
+        _now_nanos: u64,
+    ) -> core::result::Result<core::task::Poll<()>, NetError> {
         self.regs.disable_all_irq();
         self.regs
             .reset()

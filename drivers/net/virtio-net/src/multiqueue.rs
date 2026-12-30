@@ -17,8 +17,6 @@ use super::{
 };
 
 const CONTROL_DEPTH: usize = 4;
-const CTRL_TIMEOUT: u64 = 1_000_000_000;
-const CTRL_RETRY: u64 = 100_000;
 
 pub(super) fn features(offered: Features, legacy: bool) -> Features {
     let required = Features::MQ | Features::CTRL_VQ;
@@ -114,17 +112,16 @@ pub(super) struct Control {
     ring: SplitRing<CONTROL_DEPTH>,
     command: CoherentArray<u8>,
     layout: Layout,
-    request: Option<(u16, u64)>,
+    request: Option<u16>,
 }
 
 impl Control {
     fn advance(
         &mut self,
         transport: &mut impl Transport,
-        now: u64,
     ) -> Result<NetOwnerStartupProgress, NetError> {
-        let (token, deadline) = if let Some(req) = self.request {
-            req
+        let token = if let Some(token) = self.request {
+            token
         } else {
             let address = self.command.dma_addr();
             let ack = address.checked_add(4).ok_or(NetError::InvalidParts)?;
@@ -135,18 +132,14 @@ impl Control {
             // SAFETY: this command is submitted once and cannot be released
             // or accessed by the CPU before completion or confirmed reset.
             let token = unsafe { self.ring.add(&buffers) }.map_err(map_net_error)?;
-            let req = (token, now.saturating_add(CTRL_TIMEOUT));
-            self.request = Some(req);
+            self.request = Some(token);
             self.ring.order_before_notify();
             transport.notify(self.layout.control_index);
-            req
+            token
         };
-        let progress = completion(
-            self.ring.reclaim(token, Some(1)),
-            || self.command.read_cpu(4),
-            now,
-            deadline,
-        )?;
+        let progress = completion(self.ring.reclaim(token, Some(1)), || {
+            self.command.read_cpu(4)
+        })?;
         if progress == NetOwnerStartupProgress::Ready {
             log::info!(
                 "virtio-net: activated {} queue pairs (control queue {})",
@@ -162,14 +155,10 @@ impl Control {
 fn completion(
     used: Result<u32, VirtIoError>,
     ack: impl FnOnce() -> Option<u8>,
-    now: u64,
-    deadline: u64,
 ) -> Result<NetOwnerStartupProgress, NetError> {
     match used {
         Ok(1) if ack() == Some(0) => Ok(NetOwnerStartupProgress::Ready),
-        Err(VirtIoError::NotReady) if now < deadline => Ok(NetOwnerStartupProgress::RetryAt {
-            deadline_nanos: now.saturating_add(CTRL_RETRY).min(deadline),
-        }),
+        Err(VirtIoError::NotReady) => Ok(NetOwnerStartupProgress::Pending),
         _ => Err(NetError::InvalidParts),
     }
 }
@@ -247,8 +236,8 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
         self.notifications.ready.load(Ordering::Acquire)
     }
 
-    /// Start once for all pairs. Owner timers bound the single control request.
-    pub fn start(&self, now: u64) -> Result<NetOwnerStartupProgress, NetError> {
+    /// Publish DRIVER_OK once. Every owner observes the same control request.
+    pub(super) fn start(&self) -> Result<NetOwnerStartupProgress, NetError> {
         self.lock.with(|r| {
             if r.state != ResetState::Running {
                 return Err(NetError::Stopped);
@@ -276,7 +265,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
                 return Err(NetError::InvalidParts);
             }
             if let Some(control) = &mut r.control {
-                match control.advance(&mut r.transport, now) {
+                match control.advance(&mut r.transport) {
                     Ok(NetOwnerStartupProgress::Ready) => {}
                     Ok(wait) => return Ok(wait),
                     Err(err) => {
@@ -380,16 +369,15 @@ mod tests {
     fn only_a_completed_successful_control_request_opens_the_data_path() {
         let not_owned = || panic!("ACK still belongs to device");
         assert_eq!(
-            completion(Err(VirtIoError::NotReady), not_owned, 4, 5).unwrap(),
-            NetOwnerStartupProgress::RetryAt { deadline_nanos: 5 }
+            completion(Err(VirtIoError::NotReady), not_owned).unwrap(),
+            NetOwnerStartupProgress::Pending
         );
-        assert!(completion(Err(VirtIoError::NotReady), not_owned, 5, 5).is_err());
-        assert!(completion(Err(VirtIoError::WrongToken), not_owned, 4, 5).is_err());
-        assert!(completion(Ok(0), not_owned, 4, 5).is_err());
-        assert!(completion(Ok(1), || Some(1), 4, 5).is_err());
-        assert!(completion(Ok(1), || Some(0xff), 4, 5).is_err());
+        assert!(completion(Err(VirtIoError::WrongToken), not_owned).is_err());
+        assert!(completion(Ok(0), not_owned).is_err());
+        assert!(completion(Ok(1), || Some(1)).is_err());
+        assert!(completion(Ok(1), || Some(0xff)).is_err());
         assert_eq!(
-            completion(Ok(1), || Some(0), 4, 5).unwrap(),
+            completion(Ok(1), || Some(0)).unwrap(),
             NetOwnerStartupProgress::Ready
         );
     }

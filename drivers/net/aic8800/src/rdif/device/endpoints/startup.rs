@@ -165,7 +165,7 @@ impl<H: CompletionIrqRearmHost + Send + 'static> NetPollControl for AicPollContr
         self.owner()?.quiesce().map_err(NetError::from)
     }
 
-    fn poll_shutdown(&mut self) -> Result<Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<Poll<()>, NetError> {
         self.phase
             .shutdown(|| self.owner.shutdown().map_err(NetError::from))
     }

@@ -650,9 +650,9 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
 impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync + 'static>
     NetPollControl for QueuePair<T, L>
 {
-    fn poll_start(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
+    fn poll_start(&mut self, _now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
         // Only the pinned owner may publish DRIVER_OK after IRQ installation.
-        self.device.start(now_nanos)
+        self.device.start()
     }
 
     fn quiesce(&mut self) -> Result<(), NetError> {
@@ -660,7 +660,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         if !self.observe_reset() {
             return Ok(core::task::Poll::Pending);
         }

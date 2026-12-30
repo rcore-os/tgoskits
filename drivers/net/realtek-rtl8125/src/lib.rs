@@ -40,14 +40,12 @@ const LINK_DOWN_DROP_LOG_INTERVAL: u64 = 64;
 const TX_SUBMIT_LOG_INTERVAL: u64 = 16;
 const TX_RECLAIM_LOG_INTERVAL: u64 = 64;
 const RX_RECLAIM_LOG_INTERVAL: u64 = 64;
-const RX_IDLE_LOG_INTERVAL: u64 = 262_144;
-const RX_OVERFLOW_REARM_IDLE_POLLS: u64 = 2048;
 const OCP_STD_PHY_BASE: u32 = 0xa400;
 
 /// Per-instance RX address-filter policy and the serialization guard for this
 /// device's `RX_CONFIG` read-modify-write sequences.
 ///
-/// The queue-start path, the RX-overflow rearm path, and the hypervisor control
+/// The queue-start path, the shutdown path, and the hypervisor control
 /// endpoint all update `RX_CONFIG::ACCEPT_*` on the same register window. One
 /// guard per instance keeps those read-modify-writes ordered, so a control
 /// request that lands between a queue read and its write cannot lose the
@@ -62,7 +60,7 @@ pub(crate) struct RxFilter {
     _mmio: Arc<Mmio>,
     /// Receive policy for this device instance.  The default accepts the
     /// device MAC plus multicast/broadcast traffic.
-    mode: RawSpinLock<NetRxMode>,
+    mode: RawSpinLock<Option<NetRxMode>>,
 }
 
 impl RxFilter {
@@ -70,12 +68,12 @@ impl RxFilter {
         Arc::new(Self {
             regs,
             _mmio: mmio,
-            mode: RawSpinLock::new(NetRxMode::normal()),
+            mode: RawSpinLock::new(Some(NetRxMode::normal())),
         })
     }
 
     /// Programs the accept bits from the stored policy. Callers must hold the
-    /// guard ([`Self::program_start`], [`Self::reprogram`], or
+    /// guard ([`Self::program_start`], [`Self::close`], or
     /// [`Self::set_rx_mode`]) so the sequence is serialized.
     fn program_accept(&self, mode: NetRxMode) {
         self.regs.set_multicast_filter_all();
@@ -96,15 +94,16 @@ impl RxFilter {
     /// lost between the two writes.
     pub(crate) fn program_start(&self) {
         let mode = self.mode.lock();
-        self.regs.write_default_rx_config_8125b();
-        self.program_accept(*mode);
+        if let Some(mode) = *mode {
+            self.regs.write_default_rx_config_8125b();
+            self.program_accept(mode);
+        }
     }
 
-    /// Reapplies the stored policy during an RX-overflow rearm, so the
-    /// per-instance decision survives every hardware restart.
-    pub(crate) fn reprogram(&self) {
-        let mode = self.mode.lock();
-        self.program_accept(*mode);
+    fn close(&self) {
+        let mut mode = self.mode.lock();
+        *mode = None;
+        self.regs.close_rx();
     }
 
     /// Records the policy and immediately applies it to hardware.
@@ -118,7 +117,10 @@ impl RxFilter {
             return Err(NetError::NotSupported);
         }
         let mut current = self.mode.lock();
-        *current = mode;
+        let Some(active) = current.as_mut() else {
+            return Err(NetError::InvalidParts);
+        };
+        *active = mode;
         self.program_accept(mode);
         self.regs.commit();
         Ok(())
@@ -498,8 +500,6 @@ impl NetDevice for Rtl8125 {
                 buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
                 next_submit: 0,
                 next_reclaim: 0,
-                idle_polls: 0,
-                last_rx_rearm_idle: 0,
                 submitted: 0,
                 reclaimed: 0,
                 rx_errors: 0,
@@ -538,7 +538,9 @@ impl NetDevice for Rtl8125 {
                     rx: Some(rx),
                     control: Rtl8125IrqControl {
                         regs,
-                        _mmio: _mmio.clone(),
+                        filter: rx_filter.clone(),
+                        chip,
+                        first_link_sample: index == 0,
                         queue_start: queue_start.clone(),
                         link_up: link_up.clone(),
                         mask,
@@ -580,10 +582,23 @@ impl NetControlEndpoint for Rtl8125NetControl {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Shutdown {
+    Gated(u64),
+    Drain(u64),
+    Drain8125B(u64),
+    Settling(u64),
+    Resetting(u64),
+    Unconfirmed,
+    Stopped,
+}
+
 struct Rtl8125IrqControl {
     mask: u32,
     regs: Regs,
-    _mmio: Arc<Mmio>,
+    filter: Arc<RxFilter>,
+    chip: ChipVersion,
+    first_link_sample: bool,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
 }
@@ -599,39 +614,95 @@ impl NetPollControl for Rtl8125IrqControl {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> core::result::Result<core::task::Poll<()>, NetError> {
-        // SAFETY: all owners serialize the one device-wide reset. A failed
-        // reset must quarantine both rings, even if a later owner retries.
+    fn poll_shutdown(
+        &mut self,
+        now_nanos: u64,
+    ) -> core::result::Result<core::task::Poll<()>, NetError> {
+        use core::task::Poll;
+
+        use Shutdown::*;
+        const GATE_DELAY_NS: u64 = 2_000_000;
+        // Linux waits up to 42 x 100 us per FIFO condition, then still
+        // attempts reset. Only reset completion can release the rings.
+        const FIFO_TIMEOUT_NS: u64 = 4_200_000;
+        // r8169 rtl_hw_reset allows 100 x 100 us for CmdReset to clear.
+        const RESET_TIMEOUT_NS: u64 = 10_000_000;
+
+        // SAFETY: all owners have quiesced. Only task context advances the
+        // shared MAC state, releasing the guard between every hardware check.
+        // Both owners observe one terminal result even if startup stopped
+        // before the final RX refill. Never restart a timed-out reset.
         let mut start = unsafe { self.queue_start.lock_raw() };
-        if let Some(stopped) = start.shutdown {
-            return if stopped {
-                Ok(core::task::Poll::Ready(()))
-            } else {
-                Err(NetError::DmaShutdownUnconfirmed)
-            };
-        }
-        start.shutdown = Some(false);
-        if self.mask != 0 {
-            self.regs.mask_vectors(u32::MAX);
-        }
-        self.regs.write_interrupt_mask(0);
-        self.regs.disable_tx_rx();
-        self.regs.commit();
-        self.regs.request_reset();
-        for _ in 0..100_000 {
-            if !self.regs.reset_pending() {
-                start.shutdown = Some(true);
-                return Ok(core::task::Poll::Ready(()));
+        let regs = self.regs;
+        start.shutdown = Some(match start.shutdown {
+            None => {
+                // Flush the PCI bus-master disable before touching the MAC.
+                regs.commit();
+                if self.mask != 0 {
+                    regs.mask_vectors(u32::MAX);
+                    regs.ack_vectors(u32::MAX);
+                } else {
+                    regs.write_interrupt_mask(0);
+                    regs.write_interrupt_status(u32::MAX);
+                }
+                self.filter.close();
+                regs.enable_rxdv_gate();
+                regs.commit();
+                Gated(now_nanos.saturating_add(GATE_DELAY_NS))
             }
-            core::hint::spin_loop();
+            Some(Gated(until)) if now_nanos >= until => {
+                if self.chip == ChipVersion::Rtl8125B {
+                    regs.request_stop();
+                    regs.commit();
+                }
+                Drain(now_nanos.saturating_add(FIFO_TIMEOUT_NS))
+            }
+            Some(Drain(until)) if regs.rxtx_empty() || now_nanos >= until => {
+                if self.chip == ChipVersion::Rtl8125B {
+                    Drain8125B(now_nanos.saturating_add(FIFO_TIMEOUT_NS))
+                } else {
+                    Settling(now_nanos.saturating_add(GATE_DELAY_NS))
+                }
+            }
+            Some(Drain8125B(until)) if regs.rtl8125b_fifo_empty() || now_nanos >= until => {
+                Settling(now_nanos.saturating_add(GATE_DELAY_NS))
+            }
+            Some(Settling(until)) if now_nanos >= until => {
+                regs.request_reset();
+                regs.commit();
+                Resetting(now_nanos.saturating_add(RESET_TIMEOUT_NS))
+            }
+            Some(Resetting(_)) if !regs.reset_pending() => Stopped,
+            Some(Resetting(until)) if now_nanos >= until => Unconfirmed,
+            Some(Unconfirmed) => Unconfirmed,
+            Some(Stopped) => Stopped,
+            _ => return Ok(Poll::Pending),
+        });
+        match start.shutdown {
+            Some(Stopped) => Ok(Poll::Ready(())),
+            Some(Unconfirmed) => Err(NetError::DmaShutdownUnconfirmed),
+            _ => Ok(Poll::Pending),
         }
-        Err(NetError::DmaShutdownUnconfirmed)
     }
 
     fn rearm_and_check(
         &mut self,
         _now_nanos: u64,
     ) -> core::result::Result<NetRearmResult, NetError> {
+        // Startup clears pending IRQs after probe. Resample once while
+        // masked, and wake TX if a link event was lost in that window.
+        // Only the owner of the link vector may publish this sample.
+        if self.first_link_sample {
+            // SAFETY: the startup guard serializes the final RX refill.
+            if self.mask == 0 && !unsafe { self.queue_start.lock_raw() }.started {
+                return Err(NetError::InvalidParts);
+            }
+            self.first_link_sample = false;
+            let up = self.regs.link_up();
+            if self.link_up.swap(up, Ordering::AcqRel) != up {
+                return Ok(NetRearmResult::WorkPending(NetIrqSnapshot::TX));
+            }
+        }
         if self.mask != 0 {
             // The first owner may arm before its peer has filled RX. The
             // last refill starts DMA without modifying the V2 interrupt mask.
@@ -652,24 +723,12 @@ impl NetPollControl for Rtl8125IrqControl {
                 before | after,
             )));
         }
-        let started = {
-            // SAFETY: the owner CPU is the only task-context mutator after
-            // publication; this read only checks initialization completion.
-            unsafe { self.queue_start.lock_raw() }.started
-        };
-        if !started {
-            return Err(NetError::InvalidParts);
-        }
-
         let before_status = self.regs.read_interrupt_status();
         let before = rtl8125_irq_snapshot(before_status);
         self.regs.write_interrupt_status(before_status);
         self.regs.write_interrupt_mask(DEFAULT_IRQ_MASK);
         self.regs.commit();
         let after_status = self.regs.read_interrupt_status();
-        if irq_has_link_change(before_status | after_status) {
-            self.link_up.store(self.regs.link_up(), Ordering::Release);
-        }
         let pending = before.union(rtl8125_irq_snapshot(after_status));
         if pending == NetIrqSnapshot::empty() {
             Ok(NetRearmResult::Idle)
@@ -677,6 +736,9 @@ impl NetPollControl for Rtl8125IrqControl {
             self.regs.write_interrupt_mask(0);
             self.regs.write_interrupt_status(after_status);
             self.regs.commit();
+            if irq_has_link_change(before_status | after_status) {
+                self.link_up.store(self.regs.link_up(), Ordering::Release);
+            }
             Ok(NetRearmResult::WorkPending(pending))
         }
     }
@@ -708,13 +770,12 @@ impl NetHardIrqHandler for Rtl8125IrqHandler {
             return NetHardIrqResult::Spurious;
         }
 
-        if irq_has_link_change(status) {
-            self.link_up.store(self.regs.link_up(), Ordering::Release);
-        }
-
         self.regs.write_interrupt_mask(0);
         self.regs.write_interrupt_status(status);
         self.regs.commit();
+        if irq_has_link_change(status) {
+            self.link_up.store(self.regs.link_up(), Ordering::Release);
+        }
         NetHardIrqResult::Schedule(snapshot)
     }
 }
@@ -746,7 +807,7 @@ fn rtl8125_irq_snapshot(status: u32) -> NetIrqSnapshot {
         snapshot = snapshot.union(NetIrqSnapshot::RX);
     }
     if irq_has_link_change(status) {
-        snapshot = snapshot.union(NetIrqSnapshot::ERROR);
+        snapshot = snapshot.union(NetIrqSnapshot::TX);
     }
     snapshot
 }
@@ -960,8 +1021,10 @@ mod tests {
             let index = self.claim().ok_or(MapError::NoMemory)?;
             let ptr = FAKE_WINDOWS[index].0.get().cast::<u8>();
             // SAFETY: the window was just claimed for this mapping, so no other
-            // mapping aliases it; it is page aligned, at least `size` bytes
-            // long, and starts zeroed.
+            // mapping aliases it, and it is at least `size` bytes long.
+            unsafe { ptr.write_bytes(0, size) };
+            // SAFETY: the claimed static window is page aligned and lives
+            // until the paired iounmap releases the claim.
             Ok(unsafe { MmioRaw::new(MmioAddr::from(0usize), NonNull::new_unchecked(ptr), size) })
         }
 
@@ -993,7 +1056,7 @@ mod tests {
     const ACCEPT_ALL_PHYS_BIT: u32 = RX_CONFIG::ACCEPT_ALL_PHYS::SET.value;
 
     #[test]
-    fn rx_filter_policy_is_per_instance_and_survives_start_and_rearm() {
+    fn rx_filter_and_link_follow_device_start_and_shutdown() {
         mmio_api::init(&FAKE_MMIO);
         let (regs_a, filter_a) = rx_filter();
         let (regs_b, filter_b) = rx_filter();
@@ -1008,20 +1071,16 @@ mod tests {
 
         // Enabling guest-MAC acceptance on A sets exactly the ACCEPT_ALL_PHYS
         // bit and leaves every other `RX_CONFIG` bit as it was. B keeps its
-        // host-only filter even across its own start and rearm, which a
+        // host-only filter even across its own start, which a
         // process-wide flag would flip.
         filter_a.set_rx_mode(NetRxMode::all_unicast()).unwrap();
         let enabled_a = rx_config(regs_a);
         assert_eq!(enabled_a, host_only_a | ACCEPT_ALL_PHYS_BIT);
         filter_b.program_start();
         assert_eq!(rx_config(regs_b), host_only_b);
-        filter_b.reprogram();
-        assert_eq!(rx_config(regs_b), host_only_b);
 
-        // A keeps its guest-MAC mode across its own start and rearm.
+        // A keeps its guest-MAC mode across its own start.
         filter_a.program_start();
-        assert_eq!(rx_config(regs_a), enabled_a);
-        filter_a.reprogram();
         assert_eq!(rx_config(regs_a), enabled_a);
         assert_eq!(rx_config(regs_b), host_only_b);
 
@@ -1034,5 +1093,93 @@ mod tests {
         // A start after disabling stays host-only.
         filter_a.program_start();
         assert_eq!(rx_config(regs_a), host_only_a);
+
+        let mut owner = Rtl8125IrqControl {
+            regs: regs_a,
+            filter: filter_a.clone(),
+            chip: ChipVersion::Rtl8125B,
+            mask: 1 | (1 << 16) | (1 << 21),
+            first_link_sample: true,
+            link_up: Arc::new(AtomicBool::new(true)),
+            queue_start: Arc::new(RawSpinLock::new(QueueStartState {
+                started: true,
+                rss: true,
+                ..Default::default()
+            })),
+        };
+        // Probe saw carrier, but the pending link-down IRQ was cleared.
+        assert_eq!(
+            owner.rearm_and_check(0).unwrap(),
+            NetRearmResult::WorkPending(NetIrqSnapshot::TX)
+        );
+        assert!(!owner.link_up.load(Ordering::Acquire));
+        assert_eq!(owner.rearm_and_check(0).unwrap(), NetRearmResult::Idle);
+
+        owner.quiesce().unwrap();
+        assert!(owner.poll_shutdown(0).unwrap().is_pending());
+        assert!(filter_a.set_rx_mode(NetRxMode::all_unicast()).is_err());
+        assert_eq!(rx_config(regs_a), host_only_a & !0x3f);
+        assert_eq!(rx_config(regs_b), host_only_b);
+
+        assert!(owner.poll_shutdown(1_999_999).unwrap().is_pending());
+        assert_eq!(regs_a.read_chip_cmd(), 0);
+        assert!(owner.poll_shutdown(2_000_000).unwrap().is_pending());
+        assert_eq!(regs_a.read_chip_cmd(), 0x80);
+        regs_a.simulate_fifo_status(0x30, 0);
+        assert!(owner.poll_shutdown(2_100_000).unwrap().is_pending());
+        assert!(owner.poll_shutdown(2_200_000).unwrap().is_pending());
+        regs_a.simulate_fifo_status(0x30, 0x0103);
+        assert!(owner.poll_shutdown(2_300_000).unwrap().is_pending());
+        assert!(owner.poll_shutdown(4_299_999).unwrap().is_pending());
+        assert!(!regs_a.reset_pending());
+        assert!(owner.poll_shutdown(4_300_000).unwrap().is_pending());
+        assert!(regs_a.reset_pending());
+        assert!(owner.poll_shutdown(4_400_000).unwrap().is_pending());
+        regs_a.simulate_reset_complete();
+        assert!(owner.poll_shutdown(4_500_000).unwrap().is_ready());
+
+        check_incomplete_start_shutdown(regs_b, filter_b);
+    }
+
+    fn check_incomplete_start_shutdown(regs: Regs, filter: Arc<RxFilter>) {
+        let start = Arc::new(RawSpinLock::new(QueueStartState {
+            rss: true,
+            rx_ready: 1,
+            ..Default::default()
+        }));
+        let link_up = Arc::new(AtomicBool::new(false));
+        let owner = |mask| Rtl8125IrqControl {
+            regs,
+            filter: filter.clone(),
+            chip: ChipVersion::Rtl8125B,
+            mask,
+            first_link_sample: false,
+            link_up: link_up.clone(),
+            queue_start: start.clone(),
+        };
+        let mut first = owner(1 | (1 << 16) | (1 << 21));
+        let mut second = owner((1 << 1) | (1 << 18));
+        first.quiesce().unwrap();
+        second.quiesce().unwrap();
+
+        // Neither FIFO reports empty. Each wait has a separate deadline
+        // shared by both owners, even when only one ring was filled.
+        assert!(second.poll_shutdown(0).unwrap().is_pending());
+        assert!(first.poll_shutdown(2_000_000).unwrap().is_pending());
+        assert!(second.poll_shutdown(6_200_000).unwrap().is_pending());
+        assert!(first.poll_shutdown(10_400_000).unwrap().is_pending());
+        assert!(second.poll_shutdown(12_400_000).unwrap().is_pending());
+        assert!(regs.reset_pending());
+        assert!(first.poll_shutdown(22_399_999).unwrap().is_pending());
+        assert!(matches!(
+            second.poll_shutdown(22_400_000),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
+        // A late hardware completion cannot undo quarantine for the peer.
+        regs.simulate_reset_complete();
+        assert!(matches!(
+            first.poll_shutdown(22_500_000),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
     }
 }

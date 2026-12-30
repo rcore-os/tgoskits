@@ -68,7 +68,7 @@ impl PciIrqLease {
 
     /// A driver with live MMIO mappings must use the BARs it sized before
     /// enabling memory decoding. Re-probing BARs here could move its registers.
-    pub(super) fn allocate_with_bar(
+    pub(crate) fn allocate_with_bar(
         endpoint: &mut Endpoint,
         info: PciInfo,
         vector_count: u16,
@@ -335,7 +335,7 @@ impl PciIrqLease {
         let _ = self.disable_checked();
     }
 
-    fn disable_checked(&self) -> bool {
+    pub(crate) fn disable_checked(&self) -> bool {
         let mut disabled = true;
         if let Some(allocation) = &self.allocation {
             for vector in allocation.vectors() {

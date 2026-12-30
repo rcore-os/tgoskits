@@ -360,7 +360,7 @@ impl NetPollControl for IrqControl {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         self.quiesce()?;
         self.regs.update(TX_CONTROL, 1, 0);
         self.regs.update(RX_CONTROL, 1, 0);

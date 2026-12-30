@@ -7,48 +7,38 @@ use rd_net::{NetError, NetInterruptGate};
 
 use crate::pci::PciIrqLease;
 
-pub(crate) enum Interrupts {
-    Msix {
-        lease: PciIrqLease,
-        sources: Vec<usize>,
-    },
-    #[cfg(feature = "virtio-net")]
-    Intx(crate::pci::VirtioPciIntxControl),
+/// The binding lists live vectors only. Reserved table holes remain masked.
+pub(crate) struct NetMsix {
+    lease: PciIrqLease,
+    sources: Vec<usize>,
 }
 
-impl Interrupts {
-    pub(crate) fn msix(lease: PciIrqLease, binding: &crate::BindingInfo) -> Self {
+impl NetMsix {
+    pub(crate) fn new(lease: PciIrqLease, binding: &crate::BindingInfo) -> Self {
         let sources = binding
             .irq_sources()
             .iter()
             .map(|source| source.source_id)
             .collect();
-        Self::Msix { lease, sources }
+        Self { lease, sources }
     }
 }
 
-impl NetInterruptGate for Interrupts {
+impl NetInterruptGate for NetMsix {
     fn enable(&mut self) -> Result<(), NetError> {
-        match self {
-            Self::Msix { lease, sources } => {
-                for &source in sources.iter() {
-                    if !lease.try_enable_source(source) {
-                        lease.disable();
-                        return Err(NetError::IrqUnavailable);
-                    }
-                }
+        for &source in &self.sources {
+            if !self.lease.try_enable_source(source) {
+                // The coordinator fences this gate too on partial startup.
+                return Err(NetError::IrqUnavailable);
             }
-            #[cfg(feature = "virtio-net")]
-            Self::Intx(gate) => gate.enable(),
         }
         Ok(())
     }
 
-    fn disable(&mut self) {
-        match self {
-            Self::Msix { lease, .. } => lease.disable(),
-            #[cfg(feature = "virtio-net")]
-            Self::Intx(gate) => gate.disable(),
-        }
+    fn disable(&mut self) -> Result<(), NetError> {
+        self.lease
+            .disable_checked()
+            .then_some(())
+            .ok_or(NetError::IrqUnavailable)
     }
 }

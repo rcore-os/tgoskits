@@ -284,7 +284,7 @@ impl NetPollControl for FxmacOwner {
         Ok(())
     }
 
-    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         // The current FXMAC core exposes no DMA-idle completion proof. Keep
         // every descriptor and buffer quarantined after masking the source.
         self.hw.device.disable_irq();
