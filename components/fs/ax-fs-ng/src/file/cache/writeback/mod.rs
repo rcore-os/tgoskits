@@ -16,6 +16,11 @@ use super::{
 mod batch;
 mod pages;
 
+struct Pressure {
+    over_capacity: bool,
+    dirty_count: usize,
+}
+
 struct WritebackPage {
     number: u32,
     paddr: usize,
@@ -61,7 +66,10 @@ impl CachedFileShared {
     }
 
     pub(super) async fn balance_async(&self, growing: bool) -> VfsResult<()> {
-        let Some((selected, over_capacity)) = self.balance_target(growing)? else {
+        let Some(pressure) = self.pressure(growing) else {
+            return Ok(());
+        };
+        let Some(selected) = self.balance_target(&pressure)? else {
             return Ok(());
         };
         let Some(_round) = self.writeback_lock.try_reserve() else {
@@ -72,16 +80,27 @@ impl CachedFileShared {
         round.protect()?;
         round.write_async().await?;
         drop(round);
-        if over_capacity {
+        if pressure.over_capacity {
             self.trim_capacity();
         }
         Ok(())
     }
 
-    /// Runs after the writer publishes its current stable page and releases
-    /// io_lock. Concurrent writeback may temporarily exceed the soft target.
-    pub(super) fn balance_dirty_pages(&self, growing: bool) -> VfsResult<()> {
-        let Some((selected, over_capacity)) = self.balance_target(growing)? else {
+    /// Publish a stable page before a possible writeback. Below both
+    /// thresholds a multi-page writer can retain its I/O admission.
+    pub(super) fn balance_dirty_pages(
+        &self,
+        growing: bool,
+        update: &mut super::update::CacheUpdateGuard<'_>,
+    ) -> VfsResult<()> {
+        let Some(pressure) = self.pressure(growing) else {
+            return Ok(());
+        };
+        update.without_io(|| self.balance_sync(pressure))
+    }
+
+    fn balance_sync(&self, pressure: Pressure) -> VfsResult<()> {
+        let Some(selected) = self.balance_target(&pressure)? else {
             return Ok(());
         };
         // Buffered redirty can occur inside an explicit round's backing call.
@@ -93,24 +112,29 @@ impl CachedFileShared {
         round.protect()?;
         round.write_back()?;
         drop(round);
-        if over_capacity {
+        if pressure.over_capacity {
             self.trim_capacity();
         }
         Ok(())
     }
 
-    fn balance_target(&self, growing: bool) -> VfsResult<Option<(Vec<u32>, bool)>> {
-        let over_capacity = {
-            let cache = self.page_cache.lock();
-            cache.len() > cache.cap().get()
-        };
+    fn pressure(&self, growing: bool) -> Option<Pressure> {
+        let cache = self.page_cache.lock();
+        let over_capacity = cache.len() > cache.cap().get();
+        let dirty_count = cache.dirty_count();
         // Growth already extends the bounded retention target before page
         // publication. Keep those bytes cached instead of applying the fixed
         // overwrite watermarks; explicit and periodic sync still flush them.
-        if growing && !over_capacity {
-            return Ok(None);
-        }
-        let dirty_count = self.dirty_page_count();
+        (over_capacity || (!growing && dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK)).then_some(
+            Pressure {
+                over_capacity,
+                dirty_count,
+            },
+        )
+    }
+
+    fn balance_target(&self, pressure: &Pressure) -> VfsResult<Option<Vec<u32>>> {
+        let dirty_count = pressure.dirty_count;
         let flush_to_low_watermark = dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK;
         #[cfg(feature = "vfs")]
         let flush_to_low_watermark = if flush_to_low_watermark {
@@ -124,7 +148,7 @@ impl CachedFileShared {
         } else {
             false
         };
-        if self.has_mapping_endpoint() || (!over_capacity && !flush_to_low_watermark) {
+        if (!pressure.over_capacity && !flush_to_low_watermark) || self.has_mapping_endpoint() {
             return Ok(None);
         }
         let count = if flush_to_low_watermark {
@@ -132,8 +156,7 @@ impl CachedFileShared {
         } else {
             1
         };
-        let selected = self.oldest_dirty_pages(count)?;
-        Ok(Some((selected, over_capacity)))
+        self.oldest_dirty_pages(count).map(Some)
     }
 
     fn trim_capacity(&self) {
@@ -152,6 +175,7 @@ impl CachedFileShared {
         }
     }
 
+    #[cfg(any(test, feature = "vfs"))]
     pub(super) fn dirty_page_count(&self) -> usize {
         self.page_cache.lock().dirty_count()
     }

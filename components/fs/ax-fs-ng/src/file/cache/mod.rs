@@ -1306,12 +1306,10 @@ impl CacheIo {
         read_backing: bool,
         update: impl FnOnce(&mut PageCache, bool) -> R,
     ) -> VfsResult<R> {
-        let mut update = Some(update);
         {
             let mut cache = self.shared.page_cache.lock();
-            if cache.contains(&pn) {
-                let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
-                return Ok(update.take().ok_or(VfsError::BadState)?(&mut page, false));
+            if let Some(mut page) = cache.get_mut(&pn) {
+                return Ok(update(&mut page, false));
             }
         }
 
@@ -1319,11 +1317,11 @@ impl CacheIo {
         let (result, retired) = {
             let mut cache = self.shared.page_cache.lock();
             if let Some(mut page) = cache.get_mut(&pn) {
-                let result = update.take().ok_or(VfsError::BadState)?(&mut page, false);
+                let result = update(&mut page, false);
                 (result, Some(prepared))
             } else {
                 let retired = self.shared.detach_clean_capacity_victim(&mut cache);
-                let result = update.take().ok_or(VfsError::BadState)?(&mut prepared, true);
+                let result = update(&mut prepared, true);
                 let replaced = cache.put(pn, prepared);
                 debug_assert!(replaced.is_none(), "cache insertion holds index exclusion");
                 (result, retired)
@@ -1600,7 +1598,7 @@ impl CacheIo {
                 token.publish_through((page_start + PAGE_SIZE as u64).min(stop));
             }
             if !self.in_memory() {
-                update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
+                self.shared.balance_dirty_pages(end > old_len, update)?;
             }
 
             written += n;
