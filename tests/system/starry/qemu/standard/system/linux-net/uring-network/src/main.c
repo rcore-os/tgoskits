@@ -27,6 +27,10 @@
 #define SYS_io_uring_enter 426
 #define SYS_io_uring_register 427
 #endif
+#ifndef SYS_epoll_pwait2
+// Linux assigns 441 on x86-64 and all three asm-generic targets.
+#define SYS_epoll_pwait2 441
+#endif
 
 /* These UAPI layouts are also used with musl sysroots lacking linux/io_uring.h. */
 struct offsets {
@@ -557,11 +561,9 @@ static void wait_network_cq(long nr)
         CHECK(syscall(SYS_poll, &pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
         break;
 #endif
-#ifdef SYS_ppoll
     case SYS_ppoll:
         CHECK(syscall(SYS_ppoll, &pfd, 1, &ts, NULL, 8) == 1 && (pfd.revents & POLLIN));
         break;
-#endif
 #ifdef SYS_select
     case SYS_select: {
         struct timeval tv = { .tv_sec = 5 };
@@ -569,30 +571,24 @@ static void wait_network_cq(long nr)
         break;
     }
 #endif
-#ifdef SYS_pselect6
     case SYS_pselect6:
         CHECK(syscall(SYS_pselect6, ring + 1, &set, NULL, NULL, &ts, NULL) == 1 &&
               FD_ISSET(ring, &set));
         break;
-#endif
 #ifdef SYS_epoll_wait
     case SYS_epoll_wait:
         CHECK(syscall(SYS_epoll_wait, ep, &ev, 1, 5000) == 1);
         CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
         break;
 #endif
-#ifdef SYS_epoll_pwait
     case SYS_epoll_pwait:
         CHECK(syscall(SYS_epoll_pwait, ep, &ev, 1, 5000, NULL, 8) == 1);
         CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
         break;
-#endif
-#ifdef SYS_epoll_pwait2
     case SYS_epoll_pwait2:
         CHECK(syscall(SYS_epoll_pwait2, ep, &ev, 1, &ts, NULL, 8) == 1);
         CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
         break;
-#endif
     default:
         CHECK(0);
     }
@@ -603,6 +599,7 @@ static void wait_network_cq(long nr)
     int status;
     CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(close(ep) == 0 && close(fd[0]) == 0 && close(fd[1]) == 0);
+    printf("uring-network wait syscall %ld PASS\n", nr);
 }
 
 int main(void)
@@ -619,24 +616,16 @@ int main(void)
 #ifdef SYS_poll
     wait_network_cq(SYS_poll);
 #endif
-#ifdef SYS_ppoll
     wait_network_cq(SYS_ppoll);
-#endif
 #ifdef SYS_select
     wait_network_cq(SYS_select);
 #endif
-#ifdef SYS_pselect6
     wait_network_cq(SYS_pselect6);
-#endif
 #ifdef SYS_epoll_wait
     wait_network_cq(SYS_epoll_wait);
 #endif
-#ifdef SYS_epoll_pwait
     wait_network_cq(SYS_epoll_pwait);
-#endif
-#ifdef SYS_epoll_pwait2
     wait_network_cq(SYS_epoll_pwait2);
-#endif
     waitall_eof();
     waitall_rights();
     fixed_cancel();

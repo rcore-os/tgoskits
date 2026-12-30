@@ -190,7 +190,8 @@ static void check_dev(FILE *file, int present)
 static void check_proc_net(FILE *original)
 {
     char link[32], parent[64], line[512];
-    CHECK(readlink("/proc/net", link, sizeof(link)) == 8 && !memcmp(link, "self/net", 8));
+    CHECK(syscall(SYS_readlinkat, AT_FDCWD, "/proc/net", link, sizeof(link)) == 8 &&
+          !memcmp(link, "self/net", 8));
 #ifdef SYS_readlink
     memset(link, 0, sizeof(link));
     CHECK(syscall(SYS_readlink, "/proc/net", link, sizeof(link)) == 8 &&
