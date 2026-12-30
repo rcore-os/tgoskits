@@ -18,7 +18,7 @@
 //! check itself, so that check is exercised with real pages whose reported
 //! addresses are wrong instead of with a fabricated owner.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     alloc::Layout,
     num::NonZeroUsize,
@@ -29,8 +29,8 @@ use core::{
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
-    CpuMemoryType, DmaAccessError, DmaCoherency, DmaConstraints, DmaDirection, DmaError,
-    DmaMemoryAccess, DmaOp, DmaPhysAddr, DmaPhysRun, SharedPages,
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+    DmaDirection, DmaError, DmaMemoryAccess, DmaOp, DmaPhysAddr, DmaPhysRun, SharedPages,
 };
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
@@ -129,6 +129,7 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     if domain.mapped_pages.load(Ordering::SeqCst) != 0
         || domain.unmap_calls.load(Ordering::SeqCst) != 1
         || !page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_some()
         || fixture.access.try_cpu_access().is_err()
     {
         return Err("shared page mapping failure did not roll back and release its prefix");
@@ -158,7 +159,10 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     ) {
         return Err("shared partial-map rollback failure was not reported");
     }
-    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(fixture.physical)? {
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1
+        || page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_none()
+    {
         return Err("failed shared rollback did not quarantine its reachable pages");
     }
     if !matches!(
@@ -198,6 +202,7 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         )
         .is_ok()
         || !page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_some()
         || fixture.access.try_cpu_access().is_err()
     {
         return Err("a generic IOMMU published shared pages without a physical limit");
@@ -215,27 +220,40 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         )
         .map_err(|_| "successful shared mapping failed before quarantine check")?;
     drop(ok_binding);
-    if !page_free_at(ok_fixture.physical)? || ok_fixture.access.try_cpu_access().is_err() {
+    if !page_free_at(ok_fixture.physical)?
+        || ok_fixture.owner.upgrade().is_some()
+        || ok_fixture.access.try_cpu_access().is_err()
+    {
         return Err("successful shared release quarantined or retained its backing");
     }
+    // The owner has two pages, but only the first half page was requested.
+    // Its DMA mask and segment boundary constrain bytes, not IOVA padding.
     let SharedPageFixture {
         physical,
         pages,
         owner,
         access,
-    } = make_shared_pages(1, PAGE_SIZE)?;
+    } = make_shared_pages(2, PAGE_SIZE / 2)?;
     let binding = backend
         .clone()
-        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
-        .map_err(|_| "one-page shared mapping failed")?;
+        .map_shared(
+            pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(0x17ff).with_boundary(PAGE_SIZE / 2),
+        )
+        .map_err(|_| "a subpage segment could not use one IOVA page")?;
     if binding.segments().len() != 1
-        || binding.segments()[0].len.get() != PAGE_SIZE
+        || binding.segments()[0].len.get() != PAGE_SIZE / 2
+        || domain.mapped_pages.load(Ordering::SeqCst) != 1
         || domain.first_permissions.load(Ordering::SeqCst) != MapPermissions::READ.bits()
     {
         return Err("shared read-only mapping did not publish one minimum-permission segment");
     }
     // SAFETY: the duplicate description names the same real page owner and
     // carries the same canonical CPU memory attributes.
+    let duplicate_owner = owner
+        .upgrade()
+        .ok_or("shared page owner dropped while binding is live")?;
     let duplicate = unsafe {
         SharedPages::new(
             alloc::vec![DmaPhysRun {
@@ -245,7 +263,7 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
             .into_boxed_slice(),
             NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
             CpuMemoryType::WriteBack,
-            owner,
+            duplicate_owner,
             Arc::clone(&access),
         )
     }
@@ -260,13 +278,58 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     ) {
         return Err("the same live shared backing received a duplicate translation");
     }
+    let rebind_owner = owner
+        .upgrade()
+        .ok_or("shared page owner dropped before quarantine rebind check")?;
     domain.fail_unmap.store(true, Ordering::SeqCst);
     drop(binding);
-    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(physical)? {
+    drop(rebind_owner);
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1
+        || page_free_at(physical)?
+        || owner.upgrade().is_none()
+    {
         return Err("failed shared invalidation released reachable pages");
     }
     if !matches!(access.try_cpu_access(), Err(DmaAccessError::Quarantined)) {
         return Err("failed shared invalidation did not quarantine its shared access gate");
+    }
+    let map_calls_before = domain.map_calls.load(Ordering::SeqCst);
+    let rebind_info = DmaDeviceInfo::new(
+        dma_api::DmaDomainId::Translated(
+            core::num::NonZeroU64::new(domain.id().0).expect("valid domain ID"),
+        ),
+        DmaCoherency::Coherent,
+        DmaConstraints::new(u64::MAX),
+    );
+    let rebind_device = DeviceDma::new_shared(rebind_info, backend.clone())
+        .map_err(|_| "could not build DeviceDma for quarantined rebind check")?;
+    let rebind_owner = owner
+        .upgrade()
+        .ok_or("quarantined shared owner dropped before rebind check")?;
+    // SAFETY: the quarantined owner still pins the backing run; this call must
+    // fail before installing any translation.
+    let rebind_pages = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            CpuMemoryType::WriteBack,
+            rebind_owner,
+            Arc::clone(&access),
+        )
+    }
+    .map_err(|_| "quarantined rebind fixture validation failed")?;
+    if !matches!(
+        rebind_device.bind_shared(rebind_pages, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ) {
+        return Err("a quarantined shared backing accepted a new DeviceDma binding");
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != map_calls_before {
+        return Err("a rejected quarantined rebind programmed a translation");
     }
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
@@ -280,10 +343,13 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
 }
 
 /// Real page fixture backing a shared mapping test case.
+///
+/// Holds only a weak reference to the page owner so `SharedPages` stays the
+/// sole strong owner until a test explicitly probes or duplicates it.
 struct SharedPageFixture {
     physical: u64,
     pages: SharedPages,
-    owner: Arc<dyn Send + Sync>,
+    owner: Weak<dyn Send + Sync>,
     access: Arc<DmaMemoryAccess>,
 }
 
@@ -310,6 +376,7 @@ fn make_shared_pages(
         (segment.virtual_start.as_usize() as *mut u8).write_bytes(0, run_len.get());
     }
     let owner: Arc<dyn Send + Sync> = Arc::new(pages);
+    let owner_weak = Arc::downgrade(&owner);
     let access = Arc::new(DmaMemoryAccess::default());
     // SAFETY: the allocator owner pins and initializes this exact contiguous run,
     // and all its CPU aliases use the allocator's normal write-back attributes.
@@ -322,7 +389,7 @@ fn make_shared_pages(
             .into_boxed_slice(),
             NonZeroUsize::new(logical_len).ok_or("empty shared logical length")?,
             CpuMemoryType::WriteBack,
-            Arc::clone(&owner),
+            owner,
             Arc::clone(&access),
         )
     }
@@ -330,7 +397,7 @@ fn make_shared_pages(
     Ok(SharedPageFixture {
         physical,
         pages: shared,
-        owner,
+        owner: owner_weak,
         access,
     })
 }

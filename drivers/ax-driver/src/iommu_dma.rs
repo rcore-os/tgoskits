@@ -317,7 +317,7 @@ impl IommuDma {
         align: usize,
         avoid_physical: Option<u64>,
     ) -> Result<u64, DmaError> {
-        self.reserve_inner(len, constraints, align, avoid_physical, None)
+        self.reserve_inner(len, len, constraints, align, avoid_physical, None)
             .map_err(|error| match error {
                 DmaAccessError::Dma(error) => error,
                 _ => unreachable!("ordinary IOVA reservation cannot report shared-page conflict"),
@@ -326,7 +326,8 @@ impl IommuDma {
 
     fn reserve_shared(
         &self,
-        len: usize,
+        iova_len: usize,
+        visible_len: usize,
         constraints: DmaConstraints,
         align: usize,
         avoid_physical: Option<u64>,
@@ -338,7 +339,8 @@ impl IommuDma {
             .map_err(|_| DmaError::NoMemory)?;
         shared_runs.extend_from_slice(runs);
         self.reserve_inner(
-            len,
+            iova_len,
+            visible_len,
             constraints,
             align,
             avoid_physical,
@@ -348,7 +350,8 @@ impl IommuDma {
 
     fn reserve_inner(
         &self,
-        len: usize,
+        iova_len: usize,
+        visible_len: usize,
         constraints: DmaConstraints,
         align: usize,
         avoid_physical: Option<u64>,
@@ -356,7 +359,8 @@ impl IommuDma {
     ) -> Result<u64, DmaAccessError> {
         let window = self.domain.window();
         let floor = (window.start as u128).max(PAGE_SIZE as u128);
-        let ceiling = (window.end as u128).min(constraints.addr_mask as u128 + 1);
+        let window_end = window.end as u128;
+        let mask_end = constraints.addr_mask as u128 + 1;
         let alignment = align.max(constraints.align).max(PAGE_SIZE) as u128;
         let mut records = self.records.lock_irqsave();
         if shared_runs.as_ref().is_some_and(|requested| {
@@ -373,43 +377,35 @@ impl IommuDma {
             return Err(DmaAccessError::Busy);
         }
         let mut cursor = floor;
+        let request = IovaRequest {
+            iova_len: iova_len as u128,
+            visible_len: visible_len as u128,
+            mask_end,
+            align: alignment,
+            boundary: constraints.boundary,
+            avoid_physical,
+        };
 
         let mut available = None;
         for (&occupied_start, occupied) in records.iter() {
-            let gap_end = (occupied_start as u128).min(ceiling);
-            available = find_in_gap(
-                cursor,
-                gap_end,
-                len,
-                alignment,
-                constraints.boundary,
-                avoid_physical,
-            );
+            let gap_end = (occupied_start as u128).min(window_end);
+            available = find_in_gap(cursor, gap_end, request);
             if available.is_some() {
                 break;
             }
             cursor = cursor.max(occupied_start as u128 + occupied.len as u128);
-            if cursor >= ceiling {
+            if cursor >= window_end {
                 return Err(DmaError::NoIova.into());
             }
         }
 
         let iova = available
-            .or_else(|| {
-                find_in_gap(
-                    cursor,
-                    ceiling,
-                    len,
-                    alignment,
-                    constraints.boundary,
-                    avoid_physical,
-                )
-            })
+            .or_else(|| find_in_gap(cursor, window_end, request))
             .ok_or(DmaError::NoIova)?;
         records.insert(
             iova,
             Record {
-                len,
+                len: iova_len,
                 kind: RecordKind::Pending,
                 backing: None,
                 shared_runs,
@@ -426,6 +422,16 @@ impl IommuDma {
         debug_assert_eq!(record.kind, RecordKind::Pending);
         record.kind = kind;
         record.backing = backing;
+    }
+
+    fn quarantine_pending_reservation(&self, iova: u64, backing: Backing) {
+        let mut records = self.records.lock_irqsave();
+        let record = records
+            .get_mut(&iova)
+            .expect("IOVA reservation must remain live until quarantine");
+        debug_assert_eq!(record.kind, RecordKind::Pending);
+        record.backing = Some(backing);
+        quarantine_record(record);
     }
 
     /// Publishes one translation for an already allocated backing.
@@ -560,10 +566,7 @@ impl IommuDma {
             let record = records
                 .get_mut(&iova)
                 .expect("failed IOVA release must retain its reservation");
-            record.kind = RecordKind::Quarantined;
-            if let Some(Backing::Shared(pages)) = &record.backing {
-                pages.quarantine();
-            }
+            quarantine_record(record);
             return Err(DmaError::UnmapFailed);
         }
 
@@ -833,7 +836,12 @@ impl IommuDma {
     }
 }
 
-/// Installs one persistent IOVA view of every physical run in logical order.
+/// Installs one persistent IOVA view covering `pages.len()` in logical order.
+///
+/// Device address mask, boundary, and segment-size constraints apply to the
+/// logical visible length (`pages.len()`). IOVA reservation and page mapping
+/// round up to whole pages covering `pages.len()`; any trailing padding pages
+/// beyond that coverage are not mapped or exposed to the device.
 fn map_shared_pages(
     backend: Arc<IommuDma>,
     pages: SharedPages,
@@ -843,7 +851,8 @@ fn map_shared_pages(
     let logical_len = pages.len();
     check_segment_size(logical_len, constraints)?;
     let phys_limit = backend.shared_phys_limit.ok_or(DmaError::MappingFailed)?;
-    for run in pages.runs() {
+    let (iova_len, covered_runs) = shared_mapping_runs(pages.runs(), logical_len)?;
+    for run in &covered_runs {
         let tail = run
             .start
             .as_u64()
@@ -854,36 +863,22 @@ fn map_shared_pages(
         }
     }
     let permissions = shared_permissions(&backend, pages.memory_type(), direction)?;
-    let mapped_len = pages
-        .runs()
-        .iter()
-        .try_fold(0usize, |total, run| {
-            if !run.start.as_u64().is_multiple_of(PAGE_SIZE as u64)
-                || !run.len.get().is_multiple_of(PAGE_SIZE)
-            {
-                return None;
-            }
-            total.checked_add(run.len.get())
-        })
-        .ok_or(DmaError::MappingFailed)?;
-    if mapped_len < logical_len {
-        return Err(DmaError::MappingFailed.into());
-    }
 
     let mut segments = alloc::vec::Vec::new();
     segments
         .try_reserve_exact(1)
         .map_err(|_| DmaError::NoMemory)?;
     let iova = backend.reserve_shared(
-        mapped_len,
+        iova_len,
+        logical_len,
         constraints,
         constraints.align.max(PAGE_SIZE),
         None,
-        pages.runs(),
+        &covered_runs,
     )?;
 
     let mut mapped = 0usize;
-    for run in pages.runs() {
+    for run in &covered_runs {
         let mut offset = 0usize;
         while offset < run.len.get() {
             let iova_page = iova + mapped as u64;
@@ -894,11 +889,9 @@ fn map_shared_pages(
                 .is_err()
             {
                 if mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err() {
-                    pages.quarantine();
-                    backend.finish_reservation(
+                    backend.quarantine_pending_reservation(
                         iova,
-                        RecordKind::Quarantined,
-                        Some(Backing::Shared(ManuallyDrop::new(pages))),
+                        Backing::Shared(ManuallyDrop::new(pages)),
                     );
                     return Err(DmaError::UnmapFailed.into());
                 }
@@ -909,6 +902,7 @@ fn map_shared_pages(
             offset += PAGE_SIZE;
         }
     }
+    debug_assert_eq!(mapped, iova_len);
 
     let segment_len = NonZeroUsize::new(logical_len).ok_or(DmaError::MappingFailed)?;
     segments.push(DmaSegment::new(DmaAddr::from(iova), segment_len));
@@ -921,6 +915,48 @@ fn map_shared_pages(
     // SAFETY: the record pins all shared pages. The lease synchronously removes
     // the IOVA and retains the record if invalidation cannot be confirmed.
     Ok(unsafe { SharedBinding::new(segments.into_boxed_slice(), owner) })
+}
+
+/// Validates page alignment and trims trailing padding pages beyond the
+/// minimum whole-page prefix required to cover `logical_len`.
+fn shared_mapping_runs(
+    runs: &[DmaPhysRun],
+    logical_len: usize,
+) -> Result<(usize, alloc::vec::Vec<DmaPhysRun>), DmaError> {
+    let iova_len = logical_len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(DmaError::MappingFailed)?;
+    let mut covered = alloc::vec::Vec::new();
+    let mut remaining = iova_len;
+    for run in runs {
+        if !run.start.as_u64().is_multiple_of(PAGE_SIZE as u64)
+            || !run.len.get().is_multiple_of(PAGE_SIZE)
+        {
+            return Err(DmaError::MappingFailed);
+        }
+        if remaining == 0 {
+            continue;
+        }
+        let take = run.len.get().min(remaining);
+        let len = NonZeroUsize::new(take).ok_or(DmaError::MappingFailed)?;
+        covered.try_reserve(1).map_err(|_| DmaError::NoMemory)?;
+        covered.push(DmaPhysRun {
+            start: run.start,
+            len,
+        });
+        remaining -= take;
+    }
+    if remaining != 0 {
+        return Err(DmaError::MappingFailed);
+    }
+    Ok((iova_len, covered))
+}
+
+fn quarantine_record(record: &mut Record) {
+    record.kind = RecordKind::Quarantined;
+    if let Some(Backing::Shared(pages)) = &record.backing {
+        pages.quarantine();
+    }
 }
 
 /// Chooses the minimum page-table permissions for one shared access direction.
@@ -1178,34 +1214,44 @@ fn phys_runs_overlap(first: &DmaPhysRun, second: &DmaPhysRun) -> bool {
     first_start < second_end && second_start < first_end
 }
 
-fn find_in_gap(
-    start: u128,
-    end: u128,
-    len: usize,
+#[derive(Clone, Copy)]
+struct IovaRequest {
+    iova_len: u128,
+    visible_len: u128,
+    mask_end: u128,
     align: u128,
     boundary: Option<usize>,
     avoid_physical: Option<u64>,
-) -> Option<u64> {
-    if boundary.is_some_and(|boundary| len > boundary) {
+}
+
+fn find_in_gap(start: u128, window_end: u128, request: IovaRequest) -> Option<u64> {
+    if request
+        .boundary
+        .is_some_and(|boundary| request.visible_len > boundary as u128)
+    {
         return None;
     }
-    let mut candidate = align_up(start, align);
-    let len = len as u128;
+    let mut candidate = align_up(start, request.align);
     loop {
-        if candidate + len > end || candidate > u64::MAX as u128 {
+        if candidate + request.iova_len > window_end
+            || candidate + request.visible_len > request.mask_end
+            || candidate > u64::MAX as u128
+        {
             return None;
         }
-        if Some(candidate as u64) == avoid_physical {
-            candidate += align;
+        if Some(candidate as u64) == request.avoid_physical {
+            candidate += request.align;
             continue;
         }
-        if let Some(boundary) = boundary {
+        if let Some(boundary) = request.boundary {
             let boundary = boundary as u128;
-            if boundary == 0 || candidate / boundary != (candidate + len - 1) / boundary {
+            if boundary == 0
+                || candidate / boundary != (candidate + request.visible_len - 1) / boundary
+            {
                 if boundary == 0 {
                     return None;
                 }
-                candidate = align_up((candidate / boundary + 1) * boundary, align);
+                candidate = align_up((candidate / boundary + 1) * boundary, request.align);
                 continue;
             }
         }
