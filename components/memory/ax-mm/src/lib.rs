@@ -23,6 +23,8 @@ mod nc_pool;
 mod nc_provider;
 pub mod paging;
 mod shared_buffer;
+#[cfg(test)]
+mod test_sync;
 mod tlb;
 
 use ax_lazyinit::LazyInit;
