@@ -29,12 +29,29 @@ pub enum TheadDataCacheOperation {
     CleanInvalidate,
 }
 
+/// Data-cache line size in bytes for the T-Head C906-series cores targeted by
+/// `riscv-thead-mae`.
+#[cfg(feature = "riscv-thead-mae")]
+pub const THEAD_DCACHE_LINE_SIZE: usize = 64;
+
+/// Reports whether invalidating `range` on T-Head must clean partial edge
+/// lines (`dcache.cipa`), so callers can order prior CPU stores first.
+#[cfg(feature = "riscv-thead-mae")]
+pub fn thead_invalidate_needs_clean(range: crate::cache::PhysicalCacheRange) -> bool {
+    range
+        .plan_invalidate(THEAD_DCACHE_LINE_SIZE)
+        .into_iter()
+        .flatten()
+        .any(|region| region.action == crate::cache::InvalidateAction::CleanInvalidate)
+}
+
 /// Maintains physical cache lines and completes with T-Head sync.is.
 /// Platform DMA fences, direction and alias ownership remain caller policy.
 ///
 /// # Safety
-/// Execute on a CPU implementing the T-Head cache instructions and 64-byte
-/// lines. The caller owns every intersecting physical line and must exclude
+/// Execute on a CPU implementing the T-Head cache instructions and the C906
+/// [`THEAD_DCACHE_LINE_SIZE`] line width. The caller owns every intersecting
+/// physical line and must exclude
 /// conflicting CPU/device writes until the operation completes.
 #[cfg(feature = "riscv-thead-mae")]
 pub unsafe fn maintain_thead_dcache(
@@ -44,7 +61,6 @@ pub unsafe fn maintain_thead_dcache(
     if range.is_empty() {
         return;
     }
-    const THEAD_DCACHE_LINE_SIZE: usize = 64;
     match operation {
         TheadDataCacheOperation::Clean | TheadDataCacheOperation::CleanInvalidate => {
             range.for_each_line(THEAD_DCACHE_LINE_SIZE, |line| {

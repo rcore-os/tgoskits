@@ -220,16 +220,12 @@ impl SystimerArch for Arch {
 #[cfg(feature = "thead-mae")]
 fn thead_dcache_range(op: DCacheOp, vaddr: usize, size: usize) {
     use ax_cpu::cache::{
-        InvalidateAction, PhysicalCacheRange, TheadDataCacheOperation, plan_dcache_invalidate,
+        PhysicalCacheRange, TheadDataCacheOperation, thead_invalidate_needs_clean,
     };
     let paddr = Arch::virt_to_phys(vaddr as *const u8);
     let range = PhysicalCacheRange::new(paddr.into(), size).expect("DMA physical range wraps");
     let needs_clean_fence = matches!(op, DCacheOp::Clean | DCacheOp::CleanInvalidate)
-        || (matches!(op, DCacheOp::Invalidate)
-            && plan_dcache_invalidate(range.start().as_usize(), size, 64)
-                .into_iter()
-                .flatten()
-                .any(|region| region.action == InvalidateAction::CleanInvalidate));
+        || (matches!(op, DCacheOp::Invalidate) && thead_invalidate_needs_clean(range));
     if needs_clean_fence {
         riscv_dma_fence();
     }
