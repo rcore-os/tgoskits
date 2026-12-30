@@ -179,6 +179,12 @@ pub trait SymlinkOps: NodeOps {
     fn has_immutable_target(&self) -> bool {
         false
     }
+
+    /// Returns the symbolic link target purely from in-memory cached state
+    /// without blocking locks, backend I/O, or dynamic evaluation.
+    fn read_link_cached(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Special inode kinds whose open semantics are assigned by the operating system.
@@ -1025,6 +1031,13 @@ impl DirEntry {
     /// this entry is not a symbolic link.
     pub fn read_link(&self) -> VfsResult<String> {
         self.as_symlink()?.read_link()
+    }
+
+    /// Reads the symbolic link target from in-memory cached state without
+    /// blocking, or returns `None` when the entry is not a symlink or requires
+    /// backend I/O or dynamic evaluation.
+    pub fn read_link_cached(&self) -> Option<String> {
+        self.as_symlink().ok()?.read_link_cached()
     }
 
     /// Locks and returns inode-owned state, falling back to dentry-local state.

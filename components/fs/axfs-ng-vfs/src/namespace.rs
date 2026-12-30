@@ -154,6 +154,13 @@ impl VfsDomain {
         self.namespace_epoch.load(Ordering::Acquire)
     }
 
+    /// Samples an even namespace epoch without spinning or blocking.
+    /// Returns `None` when a namespace writer is currently active.
+    pub fn try_stable_epoch(&self) -> Option<u64> {
+        let epoch = self.namespace_epoch();
+        (epoch & 1 == 0).then_some(epoch)
+    }
+
     /// Samples the version before path selection. Only wait for a writer
     /// if it is already publishing. This grants no access to backend state.
     pub fn stable_epoch(&self) -> u64 {

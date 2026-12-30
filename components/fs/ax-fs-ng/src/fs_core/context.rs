@@ -560,13 +560,30 @@ impl FsContext {
         &self,
         dir: Location,
         name: Option<&'a str>,
-        scoped: bool,
+        flags: ResolveFlags,
     ) -> VfsResult<(Location, Cow<'a, str>)> {
         if let Some(name) = name {
             return Ok((dir, Cow::Borrowed(name)));
         }
+        let scoped = flags.requires_single_epoch();
         if scoped && Self::at_lookup_root(&dir, self.current_dir()) {
             return Ok((dir, Cow::Borrowed(".")));
+        }
+        if flags.contains(ResolveFlags::CACHED) {
+            let domain = dir.mountpoint().domain();
+            let epoch = domain.try_stable_epoch().ok_or(VfsError::WouldBlock)?;
+            if !dir.has_stable_origin(domain, epoch) {
+                return Err(VfsError::WouldBlock);
+            }
+            if !scoped && Self::at_lookup_root(&dir, self.root_dir()) {
+                return Err(VfsError::InvalidInput);
+            }
+            let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
+            let derived = dir.name().into_owned();
+            if !parent.has_stable_origin(domain, epoch) {
+                return Err(VfsError::WouldBlock);
+            }
+            return Ok((parent, Cow::Owned(derived)));
         }
         let read = dir.mountpoint().domain().read_namespace();
         dir.validate_namespace_origin_in(read.access())?;
@@ -587,7 +604,7 @@ impl FsContext {
         let resolver = custom.as_deref_mut().unwrap_or(&mut default);
         let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, &|_| Ok(()))?;
         let (dir, name) = Self::walk_parent(path, &mut walk)?;
-        self.named_parent(dir, name, false)
+        self.named_parent(dir, name, ResolveFlags::empty())
     }
 
     /// Resolves a path's parent with restrictions, a link resolver and search
@@ -607,7 +624,7 @@ impl FsContext {
         if name.is_some() {
             walk.search(&dir)?;
         }
-        self.named_parent(dir, name, walk.scoped())
+        self.named_parent(dir, name, flags)
     }
 
     /// Resolves the parent of a path that must include a final filename.

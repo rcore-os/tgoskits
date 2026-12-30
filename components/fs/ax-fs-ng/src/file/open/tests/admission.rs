@@ -1873,3 +1873,569 @@ fn guarded_retries_are_bounded_and_unrecoverable_states_terminate_immediately() 
             .is_ok()
     );
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn resolve_cached_hits_warm_cache_and_rejects_blocking_or_mutating_paths() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use axfs_ng_vfs::SymlinkOps;
+
+    let root = crate::test_memory::isolated_root();
+    let domain = root.mountpoint().domain().clone();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let scope = root.create("scope", CreateSpec::Directory, attr).unwrap();
+    let sub = scope.create("sub", CreateSpec::Directory, attr).unwrap();
+    let file = scope.create("file", CreateSpec::Regular, attr).unwrap();
+    file.entry().as_file().unwrap().set_len(11).unwrap();
+    let inner = sub.create("inner", CreateSpec::Regular, attr).unwrap();
+    let secret = scope
+        .create(
+            "secret",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+        )
+        .unwrap();
+    scope
+        .create("sym", CreateSpec::Symlink { target: "file" }, attr)
+        .unwrap();
+    let mnt_dir = scope.create("mnt", CreateSpec::Directory, attr).unwrap();
+    let mounted = mnt_dir
+        .mount(&crate::test_memory::tmpfs_in(&domain))
+        .unwrap()
+        .root_location();
+    let mounted_file = mounted.create("mfile", CreateSpec::Regular, attr).unwrap();
+
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_current_dir(scope.clone())
+        .unwrap();
+
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true).direct(true);
+    let open = |opts: &OpenOptions, path, flags, policy: &dyn AccessPolicy| {
+        opts.open_with_options(
+            &fs,
+            path,
+            policy,
+            flags,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        )
+    };
+
+    // Cached hits across ordinary files, directories, symlinks, dotdot, and mounts.
+    for (path, flags, expected) in [
+        ("file", ResolveFlags::CACHED, &file),
+        (
+            "sub/inner",
+            ResolveFlags::CACHED | ResolveFlags::BENEATH,
+            &inner,
+        ),
+        ("sub/../file", ResolveFlags::CACHED, &file),
+        (
+            "/../file",
+            ResolveFlags::CACHED | ResolveFlags::IN_ROOT,
+            &file,
+        ),
+        (
+            "sub/inner",
+            ResolveFlags::CACHED | ResolveFlags::NO_XDEV,
+            &inner,
+        ),
+        ("sym", ResolveFlags::CACHED, &file),
+        ("mnt/mfile", ResolveFlags::CACHED, &mounted_file),
+    ] {
+        let ControlFlow::Continue(opened) = open(&read_opts, path, flags, &AllowAllPolicy).unwrap();
+        assert!(
+            opened.into_file().unwrap().location().ptr_eq(expected),
+            "{path}"
+        );
+    }
+
+    // Post-hit errors: scope, mount crossing, symlink policy, type, and DAC.
+    assert!(matches!(
+        open(
+            &read_opts,
+            "..",
+            ResolveFlags::CACHED | ResolveFlags::BENEATH,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        open(
+            &read_opts,
+            "/scope/file",
+            ResolveFlags::CACHED | ResolveFlags::BENEATH,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        open(
+            &read_opts,
+            "mnt/mfile",
+            ResolveFlags::CACHED | ResolveFlags::NO_XDEV,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        open(
+            &read_opts,
+            "sym",
+            ResolveFlags::CACHED | ResolveFlags::NO_SYMLINKS,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::FilesystemLoop)
+    ));
+    assert!(matches!(
+        open(
+            &read_opts,
+            "secret",
+            ResolveFlags::CACHED,
+            &credentials(1000, 1000, &[])
+        ),
+        Err(VfsError::PermissionDenied)
+    ));
+    let _ = secret;
+    let mut dir_opts = read_opts.clone();
+    dir_opts.directory(true);
+    assert!(matches!(
+        open(&dir_opts, "file", ResolveFlags::CACHED, &AllowAllPolicy),
+        Err(VfsError::NotADirectory)
+    ));
+    let mut write_opts = OpenOptions::new();
+    write_opts.write(true).direct(true);
+    assert!(matches!(
+        open(&write_opts, "sub", ResolveFlags::CACHED, &AllowAllPolicy),
+        Err(VfsError::IsADirectory)
+    ));
+
+    // Mutating opens fail immediately with WouldBlock and zero side effects.
+    let mut create_opts = read_opts.clone();
+    create_opts.create(true);
+    assert!(matches!(
+        open(
+            &create_opts,
+            "never-created",
+            ResolveFlags::CACHED,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert!(matches!(
+        scope.lookup_no_follow("never-created"),
+        Err(VfsError::NotFound)
+    ));
+    let mut trunc_opts = OpenOptions::new();
+    trunc_opts
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .direct(true);
+    assert!(matches!(
+        open(&trunc_opts, "file", ResolveFlags::CACHED, &AllowAllPolicy),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(file.metadata().unwrap().size, 11);
+
+    // Magic links never invoke resolve_link under CACHED.
+    struct CountingMagic(AtomicUsize);
+    impl LinkResolver for CountingMagic {
+        fn is_magic_link(&self, _: &Location) -> bool {
+            true
+        }
+        fn resolve_link(&mut self, _: &Location) -> VfsResult<crate::fs_core::walk::FollowTarget> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::fs_core::walk::FollowTarget::Path("file".into()))
+        }
+    }
+    let mut magic = CountingMagic(AtomicUsize::new(0));
+    assert!(matches!(
+        read_opts.open_with_options(
+            &fs,
+            "sym",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut magic
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert!(matches!(
+        read_opts.open_with_options(
+            &fs,
+            "sym",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED | ResolveFlags::NO_MAGICLINKS,
+            &mut magic,
+        ),
+        Err(VfsError::FilesystemLoop)
+    ));
+    assert_eq!(magic.0.load(Ordering::Relaxed), 0);
+
+    // A slow symlink whose SymlinkOps leaves read_link_cached() as None returns
+    // WouldBlock without invoking read_link().
+    struct SlowSymlink {
+        fs: Arc<SimpleFs>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl NodeOps for SlowSymlink {
+        fn inode(&self) -> u64 {
+            42
+        }
+        fn metadata(&self) -> VfsResult<Metadata> {
+            Ok(Metadata {
+                device: 0,
+                inode: 42,
+                nlink: 1,
+                mode: NodePermission::from_bits_truncate(0o777),
+                node_type: NodeType::Symlink,
+                uid: 0,
+                gid: 0,
+                size: 4,
+                block_size: 4096,
+                blocks: 0,
+                rdev: axfs_ng_vfs::DeviceId::default(),
+                atime: axfs_ng_vfs::FileTime::ZERO,
+                mtime: axfs_ng_vfs::FileTime::ZERO,
+                ctime: axfs_ng_vfs::FileTime::ZERO,
+            })
+        }
+        fn update_metadata(&self, _: MetadataUpdate) -> VfsResult<()> {
+            Ok(())
+        }
+        fn filesystem(&self) -> &dyn FilesystemOps {
+            self.fs.as_ref()
+        }
+        fn sync(&self, _: bool) -> VfsResult<()> {
+            Ok(())
+        }
+        fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+    impl SymlinkOps for SlowSymlink {
+        fn read_link(&self) -> VfsResult<String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(String::from("target"))
+        }
+    }
+    let slow_reads = Arc::new(AtomicUsize::new(0));
+    let slow_fs = SimpleFs::new_with(&VfsDomain::new(), String::from("slow-sym"), 0, |fs| {
+        let mut schema = axfs_ng_vfs::tree::DirSchema::new();
+        let slow: Arc<dyn SymlinkOps> = Arc::new(SlowSymlink {
+            fs: fs.clone(),
+            reads: slow_reads.clone(),
+        });
+        schema.add("slow", axfs_ng_vfs::tree::NodeOpsMux::Symlink(slow));
+        axfs_ng_vfs::tree::SimpleDir::new_maker(fs, Arc::new(schema))
+    });
+    let slow_root = Mountpoint::new_root(&slow_fs).root_location();
+    let _ = slow_root.lookup_no_follow("slow").unwrap();
+    let slow_ctx = FsContext::new(slow_root).unwrap();
+    assert!(matches!(
+        read_opts.open_with_options(
+            &slow_ctx,
+            "slow",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(slow_reads.load(Ordering::Relaxed), 0);
+
+    // Stale epoch between cached prepare and admit returns EpochChanged without blocking.
+    let prepared = read_opts
+        .prepare_open_in_mode(
+            &fs,
+            Path::new("file"),
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+            crate::fs_core::walk::WalkMode::Cached,
+        )
+        .unwrap();
+    drop(domain.write_namespace());
+    assert!(matches!(
+        read_opts.admit(prepared, &AllowAllPolicy),
+        Err(WalkError::Changed(
+            crate::fs_core::walk::ChangeReason::EpochChanged
+        ))
+    ));
+
+    // Holding the namespace write lock on the same thread proves CACHED never
+    // blocks on namespace locks or falls back to Guarded mode.
+    {
+        let _write = domain.write_namespace();
+        assert!(matches!(
+            open(&read_opts, "file", ResolveFlags::CACHED, &AllowAllPolicy),
+            Err(VfsError::WouldBlock)
+        ));
+        assert!(matches!(
+            fs.resolve_with_options(
+                "sub/../file",
+                ResolveFlags::CACHED,
+                &mut DefaultLinkResolver
+            ),
+            Err(VfsError::WouldBlock)
+        ));
+    }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn resolve_cached_never_invokes_backend_on_cold_miss_or_non_permanent_dirs() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use axfs_ng_vfs::{
+        NamespaceLookupPolicy, NativeNameResolver, RegularFileOps, path::ValidatedName,
+    };
+
+    struct DummyFile {
+        node: SimpleFsNode,
+    }
+    impl NodeOps for DummyFile {
+        fn inode(&self) -> u64 {
+            self.node.inode()
+        }
+        fn metadata(&self) -> VfsResult<Metadata> {
+            self.node.metadata()
+        }
+        fn update_metadata(&self, u: MetadataUpdate) -> VfsResult<()> {
+            self.node.update_metadata(u)
+        }
+        fn filesystem(&self) -> &dyn FilesystemOps {
+            self.node.filesystem()
+        }
+        fn sync(&self, _: bool) -> VfsResult<()> {
+            Ok(())
+        }
+        fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+    impl RegularFileOps for DummyFile {
+        fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> {
+            Ok(0)
+        }
+        fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> {
+            Ok(0)
+        }
+        fn append(&self, _: &[u8]) -> VfsResult<(usize, u64)> {
+            Ok((0, 0))
+        }
+        fn set_len(&self, _: u64) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FoldResolver;
+    impl NativeNameResolver for FoldResolver {
+        fn name_key(&self, _: NamespaceAccess<'_>, name: ValidatedName<'_>) -> VfsResult<NameKey> {
+            let lower = name.as_str().to_ascii_lowercase();
+            Ok(NameKey::exact(ValidatedName::parse(&lower)?))
+        }
+    }
+
+    struct CountingDir {
+        fs: Arc<SimpleFs>,
+        node: SimpleFsNode,
+        policy: NamespaceLookupPolicy,
+        fold: bool,
+        prepare_calls: Arc<AtomicUsize>,
+        lookup_calls: Arc<AtomicUsize>,
+        this: WeakDirEntry,
+    }
+    impl NodeOps for CountingDir {
+        fn inode(&self) -> u64 {
+            self.node.inode()
+        }
+        fn metadata(&self) -> VfsResult<Metadata> {
+            self.node.metadata()
+        }
+        fn update_metadata(&self, u: MetadataUpdate) -> VfsResult<()> {
+            self.node.update_metadata(u)
+        }
+        fn filesystem(&self) -> &dyn FilesystemOps {
+            self.node.filesystem()
+        }
+        fn sync(&self, _: bool) -> VfsResult<()> {
+            Ok(())
+        }
+        fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+    impl DirNodeOps for CountingDir {
+        fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+            Ok(0)
+        }
+        fn namespace_lookup_policy(&self, _: &str) -> NamespaceLookupPolicy {
+            self.policy
+        }
+        fn prepare_namespace_lookup(&self, _: ValidatedName<'_>) -> VfsResult<()> {
+            self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn name_resolver(&self) -> Option<&dyn NativeNameResolver> {
+            static FOLD: FoldResolver = FoldResolver;
+            self.fold.then_some(&FOLD as &dyn NativeNameResolver)
+        }
+        fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
+            self.lookup_calls.fetch_add(1, Ordering::Relaxed);
+            if key.as_str() != "cold" {
+                return Err(VfsError::NotFound);
+            }
+            let file = Arc::new(DummyFile {
+                node: SimpleFsNode::new(
+                    self.fs.clone(),
+                    NodeType::RegularFile,
+                    NodePermission::from_bits_truncate(0o644),
+                ),
+            });
+            Ok(DirEntry::new_file(
+                FileNode::new(file),
+                Reference::new(self.this.upgrade(), String::from("cold")),
+            ))
+        }
+    }
+
+    let make_fs = |policy, fold| {
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let lookup_calls = Arc::new(AtomicUsize::new(0));
+        let fs = SimpleFs::new_with(&VfsDomain::new(), String::from("counting-cached"), 0, {
+            let prepare_calls = prepare_calls.clone();
+            let lookup_calls = lookup_calls.clone();
+            move |fs| {
+                Arc::new(move |this| {
+                    Arc::new(CountingDir {
+                        fs: fs.clone(),
+                        node: SimpleFsNode::new(
+                            fs.clone(),
+                            NodeType::Directory,
+                            NodePermission::from_bits_truncate(0o755),
+                        ),
+                        policy,
+                        fold,
+                        prepare_calls: prepare_calls.clone(),
+                        lookup_calls: lookup_calls.clone(),
+                        this,
+                    })
+                })
+            }
+        });
+        let root = Mountpoint::new_root(&fs).root_location();
+        (root, prepare_calls, lookup_calls)
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).direct(true);
+
+    // 1. Permanent exact-name directory: cold miss does not touch backend;
+    //    warm hit does not touch backend; after cache clear it misses again.
+    let (root, prepares, lookups) = make_fs(NamespaceLookupPolicy::Permanent, false);
+    let ctx = FsContext::new(root.clone()).unwrap();
+    assert!(matches!(
+        opts.open_with_options(
+            &ctx,
+            "cold",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(
+        (
+            prepares.load(Ordering::Relaxed),
+            lookups.load(Ordering::Relaxed)
+        ),
+        (0, 0)
+    );
+
+    let ControlFlow::Continue(_) = opts
+        .open_with_options(
+            &ctx,
+            "cold",
+            &AllowAllPolicy,
+            ResolveFlags::empty(),
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        )
+        .unwrap();
+    let warmed = (
+        prepares.load(Ordering::Relaxed),
+        lookups.load(Ordering::Relaxed),
+    );
+    assert!(warmed.1 >= 1);
+
+    let ControlFlow::Continue(_) = opts
+        .open_with_options(
+            &ctx,
+            "cold",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            prepares.load(Ordering::Relaxed),
+            lookups.load(Ordering::Relaxed)
+        ),
+        warmed
+    );
+
+    root.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(matches!(
+        opts.open_with_options(
+            &ctx,
+            "cold",
+            &AllowAllPolicy,
+            ResolveFlags::CACHED,
+            &mut DefaultLinkResolver as &mut dyn LinkResolver,
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(
+        (
+            prepares.load(Ordering::Relaxed),
+            lookups.load(Ordering::Relaxed)
+        ),
+        warmed
+    );
+
+    // 2. Ephemeral, Revalidate, and case-folding (NativeNameResolver) dirs
+    //    always fail CACHED with WouldBlock and never invoke backend lookup.
+    for (policy, fold) in [
+        (NamespaceLookupPolicy::Ephemeral, false),
+        (NamespaceLookupPolicy::Revalidate, false),
+        (NamespaceLookupPolicy::Permanent, true),
+    ] {
+        let (root, prepares, lookups) = make_fs(policy, fold);
+        let ctx = FsContext::new(root).unwrap();
+        let _ = ctx.resolve("cold");
+        let after_warm = (
+            prepares.load(Ordering::Relaxed),
+            lookups.load(Ordering::Relaxed),
+        );
+        assert!(matches!(
+            opts.open_with_options(
+                &ctx,
+                "cold",
+                &AllowAllPolicy,
+                ResolveFlags::CACHED,
+                &mut DefaultLinkResolver as &mut dyn LinkResolver,
+            ),
+            Err(VfsError::WouldBlock)
+        ));
+        assert_eq!(
+            (
+                prepares.load(Ordering::Relaxed),
+                lookups.load(Ordering::Relaxed)
+            ),
+            after_warm
+        );
+    }
+}

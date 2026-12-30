@@ -1063,6 +1063,27 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         root.lookup_cached_at("transient", domain.namespace_epoch())
             .is_none()
     );
+    let current_epoch = domain.try_stable_epoch().unwrap();
+    assert!(
+        covered
+            .lookup_parent_cached_at(current_epoch)
+            .is_some_and(|parent| parent.ptr_eq(&root))
+    );
+    assert!(covered.lookup_parent_cached_at(before_mount).is_none());
+    assert!(axfs_ng_vfs::PinnedLocation::try_new_at_epoch(covered.clone(), current_epoch).is_ok());
+    assert!(matches!(
+        axfs_ng_vfs::PinnedLocation::try_new_at_epoch(covered.clone(), before_mount),
+        Err(VfsError::WouldBlock)
+    ));
+    {
+        let _write = domain.write_namespace();
+        assert!(domain.try_stable_epoch().is_none());
+        assert!(covered.lookup_parent_cached_at(current_epoch).is_none());
+        assert!(matches!(
+            axfs_ng_vfs::PinnedLocation::try_new_at_epoch(covered.clone(), current_epoch),
+            Err(VfsError::WouldBlock)
+        ));
+    }
     assert!(mnt.is_mountpoint());
     assert_eq!(root_mount.children().len(), 1);
     assert!(matches!(mnt.mount(&child_fs), Err(VfsError::ResourceBusy)));

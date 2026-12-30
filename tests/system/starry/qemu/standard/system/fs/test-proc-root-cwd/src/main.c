@@ -1738,6 +1738,242 @@ cleanup:
     return failed;
 }
 
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
+
+static int openat2_expect_err(int dfd, const char *path, uint64_t flags,
+                              uint64_t mode, uint64_t resolve, int expected,
+                              const char *label)
+{
+    struct raw_open_how how = { .flags = flags, .mode = mode, .resolve = resolve };
+    errno = 0;
+    long fd = syscall(SYS_openat2, dfd, path, &how, sizeof(how));
+    if (fd != -1 || errno != expected) {
+        fprintf(stderr, "FAIL: openat2(%s): fd=%ld errno=%d (%s), expected %d (%s)\n",
+                label, fd, errno, strerror(errno), expected, strerror(expected));
+        if (fd >= 0) {
+            close((int)fd);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int check_openat2_resolve_cached(void)
+{
+    char tmp[PATH_MAX];
+    char sock_path[PATH_MAX];
+    int failed = 1;
+    int created = 0, sub_created = 0, file_created = 0, inner_created = 0;
+    int secret_created = 0, sym_file_created = 0, sym_dir_created = 0;
+    int sym_dangle_created = 0, loop_a_created = 0, loop_b_created = 0;
+    int sock_bound = 0;
+    int base = -1, fd = -1, procfd = -1, sock_fd = -1;
+
+    FIXTURE_CHECK(test_workspace_path(tmp, sizeof(tmp), "openat2-cached-XXXXXX") == 0);
+    FIXTURE_CHECK((created = mkdtemp(tmp) != NULL));
+    FIXTURE_CHECK(chmod(tmp, 0755) == 0);
+    base = open(tmp, O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(base >= 0);
+
+    FIXTURE_CHECK((sub_created = mkdirat(base, "sub", 0755) == 0));
+
+    fd = openat(base, "file", O_RDWR | O_CREAT | O_EXCL, 0644);
+    FIXTURE_CHECK(fd >= 0);
+    file_created = 1;
+    FIXTURE_CHECK(write(fd, "cached-ok", 9) == 9);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    fd = openat(base, "sub/inner", O_RDWR | O_CREAT | O_EXCL, 0644);
+    FIXTURE_CHECK(fd >= 0);
+    inner_created = 1;
+    FIXTURE_CHECK(write(fd, "inner", 5) == 5);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    fd = openat(base, "secret", O_RDWR | O_CREAT | O_EXCL, 0000);
+    FIXTURE_CHECK(fd >= 0);
+    secret_created = 1;
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    FIXTURE_CHECK((sym_file_created = symlinkat("file", base, "sym_file") == 0));
+    FIXTURE_CHECK((sym_dir_created = symlinkat("sub", base, "sym_dir") == 0));
+    FIXTURE_CHECK((sym_dangle_created = symlinkat("no-such-target", base, "sym_dangle") == 0));
+    FIXTURE_CHECK((loop_a_created = symlinkat("loop_b", base, "loop_a") == 0));
+    FIXTURE_CHECK((loop_b_created = symlinkat("loop_a", base, "loop_b") == 0));
+
+    sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    FIXTURE_CHECK(sock_fd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    int sn = snprintf(sock_path, sizeof(sock_path), "%s/sock", tmp);
+    FIXTURE_CHECK(sn > 0 && (size_t)sn < sizeof(addr.sun_path));
+    memcpy(addr.sun_path, sock_path, (size_t)sn + 1);
+    FIXTURE_CHECK((sock_bound = bind(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0));
+
+    /* Warm all entries into the VFS dentry cache. */
+    struct stat file_st, inner_st, sub_st, st;
+    FIXTURE_CHECK(fstatat(base, "file", &file_st, 0) == 0);
+    FIXTURE_CHECK(fstatat(base, "sub", &sub_st, 0) == 0);
+    FIXTURE_CHECK(fstatat(base, "sub/inner", &inner_st, 0) == 0);
+    FIXTURE_CHECK(fstatat(base, "secret", &st, 0) == 0);
+    FIXTURE_CHECK(fstatat(base, "sym_file", &st, AT_SYMLINK_NOFOLLOW) == 0);
+    FIXTURE_CHECK(fstatat(base, "sym_dir", &st, AT_SYMLINK_NOFOLLOW) == 0);
+    FIXTURE_CHECK(fstatat(base, "sym_dangle", &st, AT_SYMLINK_NOFOLLOW) == 0);
+    FIXTURE_CHECK(fstatat(base, "loop_a", &st, AT_SYMLINK_NOFOLLOW) == 0);
+    FIXTURE_CHECK(fstatat(base, "loop_b", &st, AT_SYMLINK_NOFOLLOW) == 0);
+    FIXTURE_CHECK(fstatat(base, "sock", &st, 0) == 0);
+
+    /* 1. Warmed regular file, directory, O_PATH, and scoped/flag combinations succeed. */
+    struct raw_open_how how;
+    char data[16];
+
+    how = (struct raw_open_how){ .flags = O_RDONLY, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "file", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0);
+    memset(data, 0, sizeof(data));
+    FIXTURE_CHECK(read(fd, data, 9) == 9 && memcmp(data, "cached-ok", 9) == 0);
+    FIXTURE_CHECK(fstat(fd, &st) == 0 && st.st_ino == file_st.st_ino && st.st_dev == file_st.st_dev);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    how = (struct raw_open_how){ .flags = O_RDWR, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "file", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && close_owned(&fd) == 0);
+
+    how = (struct raw_open_how){ .flags = O_PATH, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "file", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == file_st.st_ino);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    how = (struct raw_open_how){ .flags = O_RDONLY | O_DIRECTORY, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "sub", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == sub_st.st_ino);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    how = (struct raw_open_how){ .flags = O_RDONLY, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "sub/../file", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == file_st.st_ino);
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    const struct { const char *path; uint64_t resolve; ino_t ino; } ok_cases[] = {
+        { "sub/inner", WALK_CACHED | WALK_BENEATH, inner_st.st_ino },
+        { "/../file", WALK_CACHED | WALK_IN_ROOT, file_st.st_ino },
+        { "sub/inner", WALK_CACHED | WALK_NO_XDEV, inner_st.st_ino },
+        { "file", WALK_CACHED | WALK_NO_SYMLINKS | WALK_NO_MAGICLINKS, file_st.st_ino },
+        { "sym_file", WALK_CACHED, file_st.st_ino },
+        { "sym_dir/inner", WALK_CACHED, inner_st.st_ino },
+    };
+    for (size_t i = 0; i < sizeof(ok_cases) / sizeof(ok_cases[0]); ++i) {
+        how = (struct raw_open_how){ .flags = O_RDONLY, .resolve = ok_cases[i].resolve };
+        fd = (int)syscall(SYS_openat2, base, ok_cases[i].path, &how, sizeof(how));
+        if (fd < 0 || fstat(fd, &st) != 0 || st.st_ino != ok_cases[i].ino) {
+            fprintf(stderr, "FAIL: openat2(%s, resolve=%#llx): fd=%d errno=%d\n",
+                    ok_cases[i].path, (unsigned long long)ok_cases[i].resolve, fd, errno);
+            goto cleanup;
+        }
+        FIXTURE_CHECK(close_owned(&fd) == 0);
+    }
+
+    how = (struct raw_open_how){ .flags = O_PATH | O_NOFOLLOW, .resolve = WALK_CACHED | WALK_NO_SYMLINKS };
+    fd = (int)syscall(SYS_openat2, base, "sym_file", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISLNK(st.st_mode));
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    how = (struct raw_open_how){ .flags = O_PATH, .resolve = WALK_CACHED };
+    fd = (int)syscall(SYS_openat2, base, "sock", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode));
+    FIXTURE_CHECK(close_owned(&fd) == 0);
+
+    /* 2. Post-hit type, symlink, scope, and permission errors match Linux. */
+    FIXTURE_CHECK(openat2_expect_err(base, "sub", O_RDWR, 0, WALK_CACHED, EISDIR, "O_RDWR dir") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_RDONLY | O_DIRECTORY, 0, WALK_CACHED, ENOTDIR, "O_DIRECTORY file") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sym_file/", O_RDONLY, 0, WALK_CACHED, ENOTDIR, "trailing slash symlink-to-file") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sym_file", O_RDONLY | O_NOFOLLOW, 0, WALK_CACHED, ELOOP, "O_NOFOLLOW symlink") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sym_file", O_RDONLY, 0, WALK_CACHED | WALK_NO_SYMLINKS, ELOOP, "NO_SYMLINKS symlink") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "loop_a", O_RDONLY, 0, WALK_CACHED, ELOOP, "symlink loop") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sock", O_RDONLY, 0, WALK_CACHED, ENXIO, "unix socket O_RDONLY") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "/tmp", O_RDONLY, 0, WALK_CACHED | WALK_BENEATH, EXDEV, "BENEATH abs path") == 0);
+    FIXTURE_CHECK(openat2_expect_err(-1, "/tmp", O_RDONLY, 0, WALK_CACHED | WALK_BENEATH, EXDEV, "BENEATH abs bad dirfd") == 0);
+
+    if (geteuid() == 0) {
+        fflush(NULL);
+        pid_t child = fork();
+        FIXTURE_CHECK(child >= 0);
+        if (child == 0) {
+            if (setgid(65534) != 0 || setuid(65534) != 0) _exit(1);
+            _exit(openat2_expect_err(base, "secret", O_RDONLY, 0, WALK_CACHED, EACCES, "non-root EACCES") == 0 ? 0 : 2);
+        }
+        int status = 0;
+        FIXTURE_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    } else {
+        FIXTURE_CHECK(openat2_expect_err(base, "secret", O_RDONLY, 0, WALK_CACHED, EACCES, "mode 0000 EACCES") == 0);
+    }
+
+    /* 3. Cache misses, dangling symlinks, and procfs magic links return EAGAIN. */
+    FIXTURE_CHECK(openat2_expect_err(base, "missing-entry", O_RDONLY, 0, WALK_CACHED, EAGAIN, "missing entry") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sym_dangle", O_RDONLY, 0, WALK_CACHED, EAGAIN, "dangling symlink") == 0);
+
+    procfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    FIXTURE_CHECK(procfd >= 0);
+    char rel_proc[64];
+    snprintf(rel_proc, sizeof(rel_proc), "%d/file", base);
+    FIXTURE_CHECK(openat2_expect_err(procfd, rel_proc, O_RDONLY, 0, WALK_CACHED, EAGAIN, "proc magic link") == 0);
+    FIXTURE_CHECK(openat2_expect_err(procfd, rel_proc, O_RDONLY, 0, WALK_CACHED | WALK_NO_MAGICLINKS, EAGAIN, "proc magic link NO_MAGICLINKS") == 0);
+    FIXTURE_CHECK(close_owned(&procfd) == 0);
+
+    /* 4. Mutating/blocking open flags return EAGAIN with no side effects,
+     *    respecting Linux build_open_flags() vs getname()/dfd error priority. */
+    FIXTURE_CHECK(openat2_expect_err(base, "never-created", O_CREAT | O_RDONLY, 0644, WALK_CACHED, EAGAIN, "O_CREAT missing") == 0);
+    errno = 0;
+    FIXTURE_CHECK(fstatat(base, "never-created", &st, 0) == -1 && errno == ENOENT);
+
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_CREAT | O_RDONLY, 0644, WALK_CACHED, EAGAIN, "O_CREAT existing") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_TRUNC | O_RDWR, 0, WALK_CACHED, EAGAIN, "O_TRUNC existing") == 0);
+    FIXTURE_CHECK(fstatat(base, "file", &st, 0) == 0 && st.st_size == 9);
+    FIXTURE_CHECK(openat2_expect_err(base, "sub", O_TMPFILE | O_RDWR, 0600, WALK_CACHED, EAGAIN, "O_TMPFILE") == 0);
+
+    /* build_open_flags() EAGAIN precedes path EFAULT and dirfd EBADF. */
+    FIXTURE_CHECK(openat2_expect_err(base, NULL, O_CREAT | O_RDONLY, 0644, WALK_CACHED, EAGAIN, "O_CREAT NULL path") == 0);
+    FIXTURE_CHECK(openat2_expect_err(-1, NULL, O_TRUNC | O_RDWR, 0, WALK_CACHED, EAGAIN, "O_TRUNC bad dfd NULL path") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, NULL, O_TMPFILE | O_RDWR, 0600, WALK_CACHED, EAGAIN, "O_TMPFILE NULL path") == 0);
+
+    /* Non-mutating RESOLVE_CACHED checks path EFAULT, empty ENOENT, bad dirfd EBADF. */
+    FIXTURE_CHECK(openat2_expect_err(base, NULL, O_RDONLY, 0, WALK_CACHED, EFAULT, "NULL path") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "", O_RDONLY, 0, WALK_CACHED, ENOENT, "empty path") == 0);
+    FIXTURE_CHECK(openat2_expect_err(-1, "file", O_RDONLY, 0, WALK_CACHED, EBADF, "bad dirfd rel") == 0);
+
+    /* Invalid open_how combinations return EINVAL before RESOLVE_CACHED EAGAIN. */
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_CREAT | O_DIRECTORY | O_RDONLY, 0644, WALK_CACHED, EINVAL, "O_CREAT|O_DIRECTORY") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_PATH | O_CREAT, 0644, WALK_CACHED, EINVAL, "O_PATH|O_CREAT") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_PATH | O_TRUNC, 0, WALK_CACHED, EINVAL, "O_PATH|O_TRUNC") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sub", O_TMPFILE | O_RDONLY, 0644, WALK_CACHED, EINVAL, "O_TMPFILE|O_RDONLY") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "sub", O_DIRECTORY | O_RDONLY, 0644, WALK_CACHED, EINVAL, "O_DIRECTORY with mode!=0") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_CREAT | O_RDONLY, 0644, WALK_CACHED | WALK_BENEATH | WALK_IN_ROOT, EINVAL, "BENEATH|IN_ROOT") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_CREAT | O_RDONLY, 0x10000, WALK_CACHED, EINVAL, "invalid mode bits") == 0);
+    FIXTURE_CHECK(openat2_expect_err(base, "file", O_CREAT | O_RDONLY, 0644, WALK_CACHED | 0x8000, EINVAL, "unknown resolve bit") == 0);
+
+    printf("INFO: openat2 RESOLVE_CACHED cache hits, misses, and error priorities verified\n");
+    failed = 0;
+cleanup:
+    fixture_release(close_owned(&fd), "close openat2 cached probe fd", &failed);
+    fixture_release(close_owned(&procfd), "close proc fd directory", &failed);
+    fixture_release(close_owned(&sock_fd), "close openat2 cached unix socket", &failed);
+    if (sock_bound) fixture_release(unlinkat(base, "sock", 0), "remove openat2 cached socket", &failed);
+    if (loop_b_created) fixture_release(unlinkat(base, "loop_b", 0), "remove openat2 loop_b", &failed);
+    if (loop_a_created) fixture_release(unlinkat(base, "loop_a", 0), "remove openat2 loop_a", &failed);
+    if (sym_dangle_created) fixture_release(unlinkat(base, "sym_dangle", 0), "remove openat2 sym_dangle", &failed);
+    if (sym_dir_created) fixture_release(unlinkat(base, "sym_dir", 0), "remove openat2 sym_dir", &failed);
+    if (sym_file_created) fixture_release(unlinkat(base, "sym_file", 0), "remove openat2 sym_file", &failed);
+    if (secret_created) fixture_release(unlinkat(base, "secret", 0), "remove openat2 secret", &failed);
+    if (inner_created) fixture_release(unlinkat(base, "sub/inner", 0), "remove openat2 sub/inner", &failed);
+    if (file_created) fixture_release(unlinkat(base, "file", 0), "remove openat2 file", &failed);
+    if (sub_created) fixture_release(unlinkat(base, "sub", AT_REMOVEDIR), "remove openat2 sub", &failed);
+    fixture_release(close_owned(&base), "close openat2 cached base dir", &failed);
+    if (created) fixture_release(rmdir(tmp), "remove openat2 cached workspace", &failed);
+    return failed;
+}
+
 int main(void)
 {
     TEST_START("test-proc-root-cwd");
@@ -1808,6 +2044,7 @@ int main(void)
     failed |= check_magic_pipe();
     failed |= check_proc_links_and_permissions();
     failed |= check_live_proc_inodes();
+    failed |= check_openat2_resolve_cached();
     printf("INFO: checking AF_UNIX magic-link paths\n");
     failed |= check_unix_magic_paths();
     if (failed || __cleanup_failure)

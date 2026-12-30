@@ -215,6 +215,50 @@ impl PinnedLocation {
         Self::with_mount_use(location, Arc::new(mount_use))
     }
 
+    /// Retains `location` without blocking on the topology mutex, succeeding
+    /// only while `epoch` remains the current even namespace epoch.
+    ///
+    /// Returns [`VfsError::WouldBlock`] if the topology lock is contended,
+    /// a namespace writer is active, or `epoch` has advanced.
+    pub fn try_new_at_epoch(location: Location, epoch: u64) -> VfsResult<Self> {
+        let domain = location.mountpoint().domain().clone();
+        if !domain.confirms_epoch(epoch) {
+            return Err(VfsError::WouldBlock);
+        }
+        let topology = domain.topology.try_lock().ok_or(VfsError::WouldBlock)?;
+        if !domain.confirms_epoch(epoch) {
+            return Err(VfsError::WouldBlock);
+        }
+        let mount_use = match location.mountpoint().acquire_use_locked() {
+            Ok(mount_use) => mount_use,
+            Err(err) => {
+                return Err(if !domain.confirms_epoch(epoch) {
+                    VfsError::WouldBlock
+                } else {
+                    err
+                });
+            }
+        };
+        let pin = match Self::with_mount_use(location, Arc::new(mount_use)) {
+            Ok(pin) => pin,
+            Err(err) => {
+                return Err(if !domain.confirms_epoch(epoch) {
+                    VfsError::WouldBlock
+                } else {
+                    err
+                });
+            }
+        };
+        // Closing check: ensure no namespace write overlapped mount/entry user
+        // registration. Release the topology lock before dropping a stale pin.
+        if !domain.confirms_epoch(epoch) {
+            drop(topology);
+            drop(pin);
+            return Err(VfsError::WouldBlock);
+        }
+        Ok(pin)
+    }
+
     fn new_locked(location: Location) -> VfsResult<Self> {
         let mount_use = location.mountpoint().acquire_use_locked()?;
         Self::with_mount_use(location, Arc::new(mount_use))
@@ -1200,6 +1244,9 @@ impl Location {
 
     /// Returns the target of a symbolic-link entry.
     pub fn read_link(&self) -> VfsResult<String>;
+
+    /// Returns the symbolic-link target purely from in-memory cached state.
+    pub fn read_link_cached(&self) -> Option<String>;
 
     /// Returns the node behavior flags for the entry.
     pub fn flags(&self) -> NodeFlags;
