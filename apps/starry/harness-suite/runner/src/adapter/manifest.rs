@@ -238,12 +238,30 @@ fn render_template(template: &str, input_json: &str) -> String {
     let Ok(crate::mock::json::Json::Obj(pairs)) = crate::mock::json::Json::parse(input_json) else {
         return input_json.to_string();
     };
-    let mut rendered = template.to_string();
-    for (key, value) in pairs {
-        if let crate::mock::json::Json::Str(text) = value {
-            rendered = rendered.replace(&format!("{{{key}}}"), &crate::mock::json::quote(&text));
+    let strings: BTreeMap<&str, &str> = pairs
+        .iter()
+        .filter_map(|(key, value)| match value {
+            crate::mock::json::Json::Str(text) => Some((key.as_str(), text.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(value) = strings.get(key) {
+                rendered.push_str(&crate::mock::json::quote(value));
+                rest = &after_open[close + 1..];
+                continue;
+            }
         }
+        rendered.push('{');
+        rest = after_open;
     }
+    rendered.push_str(rest);
     rendered
 }
 
@@ -526,5 +544,23 @@ mod tests {
         assert_eq!(m.id, "fake");
         assert!(m.supports("D1_FS"));
         assert!(!m.supports("D6_UI"));
+    }
+
+    #[test]
+    fn render_template_substitutes_placeholders_once() {
+        let rendered = render_template(
+            r#"{"file_path":"{path}","content":"{content}"}"#,
+            r#"{"path":"{content}","content":"{path}"}"#,
+        );
+        let parsed = Json::parse(&rendered).expect("rendered JSON");
+        assert_eq!(
+            parsed.get("file_path").and_then(Json::as_str),
+            Some("{content}")
+        );
+        assert_eq!(parsed.get("content").and_then(Json::as_str), Some("{path}"));
+        assert_eq!(
+            render_template("{known}-{missing}", r#"{"known":"value"}"#),
+            "value-{missing}"
+        );
     }
 }

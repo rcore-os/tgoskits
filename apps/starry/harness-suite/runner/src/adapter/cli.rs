@@ -219,9 +219,15 @@ impl Adapter {
 /// paths). There is no silent fallback: an unset variable must be reported as
 /// such, not papered over with one machine's layout.
 fn cli_dir() -> Result<String, String> {
-    std::env::var("HARNESS_CLI_DIR").map_err(|_| {
-        "HARNESS_CLI_DIR is not set; point it at the directory containing the harness CLIs".into()
-    })
+    let missing = || {
+        "HARNESS_CLI_DIR is not set; point it at the directory containing the harness CLIs"
+            .to_string()
+    };
+    let dir = std::env::var("HARNESS_CLI_DIR").map_err(|_| missing())?;
+    if dir.trim().is_empty() {
+        return Err(missing());
+    }
+    Ok(dir)
 }
 
 fn create_dir(path: &Path, what: &str) -> Result<(), String> {
@@ -587,6 +593,13 @@ mod tests {
             .substitute("{cli_dir}/dsh", "")
             .expect_err("missing HARNESS_CLI_DIR");
         assert!(error.contains("HARNESS_CLI_DIR is not set"), "{error}");
+        for empty in ["", " \t "] {
+            std::env::set_var("HARNESS_CLI_DIR", empty);
+            let error = adapter
+                .substitute("{cli_dir}/dsh", "")
+                .expect_err("empty HARNESS_CLI_DIR must be rejected");
+            assert!(error.contains("HARNESS_CLI_DIR is not set"), "{error}");
+        }
         std::env::set_var("HARNESS_CLI_DIR", "/opt/dsh/bin");
         assert_eq!(
             adapter.substitute("{cli_dir}/dsh", "").expect("substitute"),
