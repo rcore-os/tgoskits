@@ -38,8 +38,28 @@ use core::{
 
 use dma_api::{ContiguousArray, DeviceDma, DmaAddr, DmaCoherency, DmaDirection};
 use mbarrier::mb;
-use virtio_drivers::{Error as VirtIoError, transport::Transport};
+use virtio_drivers::{
+    Error as VirtIoError,
+    transport::{DeviceStatus, Transport},
+};
 use virtio_spec::virtq::{Avail, AvailF, Desc, DescF, Used, UsedElem, UsedF};
+
+/// Resets the device and waits a bounded number of status reads for it to stop.
+///
+/// VirtIO 1.2 section 2.4 requires a zero status read before queues can be
+/// reused or released. On error, the owner must retain all DMA allocations
+/// reachable from the queues. No other access may restart the device here.
+pub fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
+    const RESET_CONFIRM_READS: usize = 1024;
+    transport.set_status(DeviceStatus::empty());
+    for _ in 0..RESET_CONFIRM_READS {
+        if transport.get_status().is_empty() {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(VirtIoError::NotReady)
+}
 
 /// Fixed size of one split-virtqueue descriptor.
 pub const DESCRIPTOR_SIZE: usize = size_of::<Desc>();

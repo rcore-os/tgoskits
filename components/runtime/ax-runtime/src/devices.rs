@@ -1,8 +1,7 @@
 #[cfg(any(
     not(any(test, feature = "host-test")),
     feature = "display",
-    feature = "input",
-    feature = "vsock"
+    feature = "input"
 ))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,8 +13,7 @@ use ax_plat::boot::FirmwareScanout;
 #[cfg(any(
     not(any(test, feature = "host-test")),
     feature = "display",
-    feature = "input",
-    feature = "vsock"
+    feature = "input"
 ))]
 static UNSUPPORTED_BINDING: AtomicBool = AtomicBool::new(false);
 
@@ -220,9 +218,6 @@ pub(crate) fn init_vsock() {
     }
     let devices = ax_driver::vsock::take_vsock_devices()
         .unwrap_or_else(|err| panic!("failed to open vsock devices: {err:?}"));
-    if !devices.is_empty() {
-        UNSUPPORTED_BINDING.store(true, Ordering::Release);
-    }
     let mut inputs = alloc::vec::Vec::with_capacity(devices.len());
     for device in devices {
         let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {

@@ -10,6 +10,7 @@ use core::{
 };
 
 use ax_sync::PreemptIrqSaveGuard;
+use ax_virtio_queue::confirm_reset;
 use bitflags::Flags;
 use rdif_vsock::{
     VsockError, VsockHardIrqEndpoint, VsockHardIrqHandler, VsockHardIrqResult, VsockIrqEndpoints,
@@ -26,7 +27,7 @@ pub(super) struct SharedVsockTransport<T: Transport + 'static> {
 }
 
 impl<T: Transport + 'static> SharedVsockTransport<T> {
-    pub(super) fn new(transport: T) -> (Self, VsockIrqEndpoints) {
+    pub(super) fn new(transport: T) -> (Self, VsockIrqEndpoints, Arc<VsockTransportCell<T>>) {
         let inner = Arc::new(VsockTransportCell::new(transport));
         let endpoints = VsockIrqEndpoints::new(
             VsockHardIrqEndpoint::new(Box::new(VirtIoVsockHardIrq {
@@ -36,7 +37,13 @@ impl<T: Transport + 'static> SharedVsockTransport<T> {
                 transport: Arc::clone(&inner),
             }),
         );
-        (Self { inner }, endpoints)
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            endpoints,
+            inner,
+        )
     }
 }
 
@@ -142,7 +149,7 @@ impl<T: Transport + 'static> Transport for SharedVsockTransport<T> {
     }
 }
 
-struct VsockTransportCell<T: Transport + 'static> {
+pub(super) struct VsockTransportCell<T: Transport + 'static> {
     transport: UnsafeCell<T>,
     access_active: AtomicBool,
     irq_ack_pending: AtomicBool,
@@ -231,12 +238,21 @@ impl<T: Transport + 'static> VsockTransportCell<T> {
         }
     }
 
-    fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
+    pub(super) fn shutdown(&self) -> Result<(), VsockError> {
         self.poll_active.store(true, Ordering::Release);
         self.with_task(|transport| {
+            if self.shutting_down.swap(true, Ordering::AcqRel) {
+                return transport
+                    .get_status()
+                    .is_empty()
+                    .then_some(())
+                    .ok_or(VsockError::NotAvailable);
+            }
             let _ = transport.ack_interrupt();
-        });
+            // PCI queue_unset is a no-op. The socket driver still owns all
+            // buffers until the device confirms the reset.
+            confirm_reset(transport).map_err(|_| VsockError::NotAvailable)
+        })
     }
 
     fn ack_or_observe_deferred_work(&self) -> bool {
@@ -303,8 +319,7 @@ impl<T: Transport + 'static> VsockPollIrqControl for VirtIoVsockIrqControl<T> {
     }
 
     fn shutdown(&mut self) -> Result<(), VsockError> {
-        self.transport.shutdown();
-        Ok(())
+        self.transport.shutdown()
     }
 }
 
@@ -318,6 +333,8 @@ mod tests {
     struct TestTransport {
         interrupt: InterruptStatus,
         status: DeviceStatus,
+        stuck: bool,
+        resets: usize,
     }
 
     impl TestTransport {
@@ -348,6 +365,12 @@ mod tests {
         }
 
         fn set_status(&mut self, status: DeviceStatus) {
+            if status.is_empty() {
+                self.resets += 1;
+                if self.stuck {
+                    return;
+                }
+            }
             self.status = status;
         }
 
@@ -391,6 +414,22 @@ mod tests {
             _value: U,
         ) -> VirtIoResult<()> {
             Err(VirtIoError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn shutdown_requires_a_confirmed_reset_and_drop_does_not_restart_it() {
+        for stuck in [false, true] {
+            let cell = VsockTransportCell::new(TestTransport {
+                status: DeviceStatus::DRIVER_OK,
+                stuck,
+                ..Default::default()
+            });
+            assert_eq!(cell.shutdown().is_ok(), !stuck);
+            cell.with_task(TestTransport::publish_queue_interrupt);
+            assert_eq!(cell.handle_irq(), VsockHardIrqResult::Handled);
+            assert_eq!(cell.shutdown().is_ok(), !stuck);
+            assert_eq!(cell.with_task(|dev| dev.resets), 1);
         }
     }
 

@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-use alloc::format;
+use alloc::{format, sync::Arc};
 
 use rdif_vsock::{
     VsockAddr as RdifVsockAddr, VsockConnId, VsockError, VsockEvent, VsockIrqEndpoints,
@@ -29,7 +29,7 @@ mod credit;
 mod irq;
 
 use credit::TxCreditBook;
-use irq::SharedVsockTransport;
+use irq::{SharedVsockTransport, VsockTransportCell};
 
 #[cfg(feature = "pci")]
 crate::model_register!(
@@ -87,20 +87,43 @@ pub fn register_transport_with_info<T: Transport + 'static>(
     Ok(())
 }
 
+type Manager<T> = VsockConnectionManager<VirtIoHalImpl, SharedVsockTransport<T>>;
+
 struct VirtIoVsock<T: Transport + 'static> {
-    inner: VsockConnectionManager<VirtIoHalImpl, SharedVsockTransport<T>>,
+    inner: Option<Manager<T>>,
+    transport: Arc<VsockTransportCell<T>>,
     tx_credits: TxCreditBook,
     irq_endpoints: Option<VsockIrqEndpoints>,
 }
 
+// SAFETY: the manager and its queues move as a unit to their single owner.
+// The IRQ endpoints can access only the transport through its access guard.
 unsafe impl<T: Transport + 'static> Send for VirtIoVsock<T> {}
 
+impl<T: Transport + 'static> Drop for VirtIoVsock<T> {
+    fn drop(&mut self) {
+        // Probe rejection and startup failures can bypass the worker stop path.
+        if self.transport.shutdown().is_err() {
+            log::warn!("retaining vsock queues after the device failed to reset");
+            core::mem::forget(self.inner.take());
+        }
+    }
+}
+
 impl<T: Transport + 'static> VirtIoVsock<T> {
+    fn manager(&mut self) -> &mut Manager<T> {
+        self.inner.as_mut().expect("manager is taken only on drop")
+    }
+
     fn new(transport: T) -> Result<Self, VirtIoError> {
-        let (transport, irq_endpoints) = SharedVsockTransport::new(transport);
+        let (transport, irq_endpoints, control) = SharedVsockTransport::new(transport);
         let socket = VirtIOSocket::<VirtIoHalImpl, _>::new(transport)?;
         Ok(Self {
-            inner: VsockConnectionManager::new_with_capacity(socket, DEFAULT_RX_BUFFER_CAPACITY),
+            inner: Some(VsockConnectionManager::new_with_capacity(
+                socket,
+                DEFAULT_RX_BUFFER_CAPACITY,
+            )),
+            transport: control,
             tx_credits: TxCreditBook::default(),
             irq_endpoints: Some(irq_endpoints),
         })
@@ -115,18 +138,21 @@ impl<T: Transport + 'static> DriverGeneric for VirtIoVsock<T> {
 
 impl<T: Transport + 'static> rdif_vsock::Interface for VirtIoVsock<T> {
     fn guest_cid(&self) -> u64 {
-        self.inner.guest_cid()
+        self.inner
+            .as_ref()
+            .expect("manager is taken only on drop")
+            .guest_cid()
     }
 
     fn listen(&mut self, port: u32) -> Result<(), VsockError> {
         validate_port(port)?;
-        self.inner.listen(port);
+        self.manager().listen(port);
         Ok(())
     }
 
     fn connect(&mut self, id: VsockConnId) -> Result<(), VsockError> {
         let (peer, local_port) = map_conn_id(id)?;
-        self.inner
+        self.manager()
             .connect(peer, local_port)
             .map_err(map_vsock_error)?;
         self.tx_credits.open(id);
@@ -154,7 +180,7 @@ impl<T: Transport + 'static> rdif_vsock::Interface for VirtIoVsock<T> {
         let send_length = buf.len().min(capacity);
         let length = u32::try_from(send_length).map_err(|_| VsockError::NotSupported)?;
         let (peer, local_port) = map_conn_id(id)?;
-        self.inner
+        self.manager()
             .send(peer, local_port, &buf[..send_length])
             .map_err(map_vsock_error)?;
         let recorded = self.tx_credits.record_sent(id, length);
@@ -171,11 +197,11 @@ impl<T: Transport + 'static> rdif_vsock::Interface for VirtIoVsock<T> {
         }
         let (peer, local_port) = map_conn_id(id)?;
         let read = self
-            .inner
+            .manager()
             .recv(peer, local_port, buf)
             .map_err(map_vsock_error)?;
         if read != 0 {
-            let _ = self.inner.update_credit(peer, local_port);
+            let _ = self.manager().update_credit(peer, local_port);
         }
         Ok(read)
     }
@@ -183,25 +209,22 @@ impl<T: Transport + 'static> rdif_vsock::Interface for VirtIoVsock<T> {
     fn recv_avail(&mut self, id: VsockConnId) -> Result<usize, VsockError> {
         let (peer, local_port) = map_conn_id(id)?;
         let available = self
-            .inner
+            .manager()
             .recv_buffer_available_bytes(peer, local_port)
             .map_err(map_vsock_error)?;
-        let _ = self.inner.update_credit(peer, local_port);
+        let _ = self.manager().update_credit(peer, local_port);
         Ok(available)
     }
 
     fn disconnect(&mut self, id: VsockConnId) -> Result<(), VsockError> {
         let (peer, local_port) = map_conn_id(id)?;
-        complete_local_disconnect(
-            &mut self.tx_credits,
-            id,
-            self.inner.shutdown(peer, local_port),
-        )
+        let result = self.manager().shutdown(peer, local_port);
+        complete_local_disconnect(&mut self.tx_credits, id, result)
     }
 
     fn abort(&mut self, id: VsockConnId) -> Result<(), VsockError> {
         let (peer, local_port) = map_conn_id(id)?;
-        self.inner
+        self.manager()
             .force_close(peer, local_port)
             .map_err(map_vsock_error)?;
         self.tx_credits.close(id);
@@ -209,7 +232,7 @@ impl<T: Transport + 'static> rdif_vsock::Interface for VirtIoVsock<T> {
     }
 
     fn poll_event(&mut self) -> Result<Option<VsockEvent>, VsockError> {
-        let Some(event) = self.inner.poll().map_err(map_vsock_error)? else {
+        let Some(event) = self.manager().poll().map_err(map_vsock_error)? else {
             return Ok(None);
         };
         let connection = map_event_conn(&event);

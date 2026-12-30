@@ -8,9 +8,9 @@
 #![no_std]
 extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{hint::spin_loop, num::NonZeroU16};
+use core::num::NonZeroU16;
 
-use ax_virtio_queue::{Buffer, LEGACY_PAGE_SIZE, RingInterrupt, SplitRing};
+use ax_virtio_queue::{Buffer, LEGACY_PAGE_SIZE, RingInterrupt, SplitRing, confirm_reset};
 use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
     DmaBuffer, NetError, NetIrqSnapshot, QueueConfig, RxCompletion, SubmitError,
@@ -49,9 +49,6 @@ const BUFFER_SIZE: usize = 2048;
 /// Alignment every pooled packet buffer carries.
 const BUFFER_ALIGN: usize = 0x1000;
 
-/// Status reads spent waiting for the device to acknowledge the initial reset.
-const RESET_CONFIRM_READS: usize = 1024;
-
 fn map_net_error(err: VirtIoError) -> NetError {
     match err {
         VirtIoError::QueueFull | VirtIoError::NotReady => NetError::Retry,
@@ -59,24 +56,6 @@ fn map_net_error(err: VirtIoError) -> NetError {
         VirtIoError::Unsupported => NetError::NotSupported,
         _ => NetError::InvalidParts,
     }
-}
-
-/// Confirms the device reports the reset status before initialization starts.
-///
-/// `Transport::begin_init` writes status zero and continues immediately, so it
-/// never reads back whether the device finished resetting. The probe performs one
-/// explicit reset and a bounded read-back first: the read count is fixed, so a
-/// device that never reports zero fails the probe instead of keeping the boot in
-/// an unbounded spin.
-fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
-    transport.set_status(DeviceStatus::empty());
-    for _ in 0..RESET_CONFIRM_READS {
-        if transport.get_status().is_empty() {
-            return Ok(());
-        }
-        spin_loop();
-    }
-    Err(VirtIoError::NotReady)
 }
 
 fn select_features(offered: Features, legacy: bool) -> Features {

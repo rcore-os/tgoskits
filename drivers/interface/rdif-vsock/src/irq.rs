@@ -66,7 +66,9 @@ pub trait VsockPollIrqControl: Send {
     /// Completes a drain cycle and closes the IRQ-versus-sleep race.
     fn rearm_and_check(&mut self) -> Result<VsockRearmResult, VsockError>;
 
-    /// Prevents future device IRQ work before transport ownership is released.
+    /// Stops IRQ work and confirms the device no longer accesses any queue.
+    /// Call after the IRQ registration has been disabled and synchronized.
+    /// On failure the owner must retain the device and its DMA buffers.
     fn shutdown(&mut self) -> Result<(), VsockError>;
 }
 

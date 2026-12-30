@@ -74,9 +74,9 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     // Exercises the VirtIO network consumer and its protocol
     // tests.
     PackageFeatureProfile {
-        name: "host-test+virtio-net",
+        name: "host-test+virtio-net+virtio-socket",
         no_default_features: false,
-        features: &["host-test", "virtio-net"],
+        features: &["host-test", "virtio-net", "virtio-socket"],
     },
 ];
 
