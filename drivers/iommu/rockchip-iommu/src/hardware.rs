@@ -486,16 +486,7 @@ impl RockchipIommu {
         Ok(())
     }
 
-    /// Reads a non-destructive status and fault snapshot from every bank.
-    pub fn bank_statuses(&self) -> Vec<BankStatus> {
-        self.banks
-            .iter()
-            .enumerate()
-            .map(|(index, bank)| read_bank_status(bank, index))
-            .collect()
-    }
-
-    /// Reads bank status snapshots into a caller-provided slice without allocating.
+    /// Reads bank status snapshots without allocating or acknowledging faults.
     ///
     /// Returns the number of entries written (at most `out.len()`).
     pub fn fill_bank_statuses(&self, out: &mut [Option<BankStatus>]) -> usize {
@@ -1396,13 +1387,11 @@ mod tests {
 
         assert!(iommu.check_active().is_err());
         assert!(iommu.is_quarantined());
-        let faulted: Vec<_> = iommu
-            .bank_statuses()
-            .into_iter()
-            .filter(BankStatus::has_fault)
-            .collect();
-        assert_eq!(faulted.len(), 1);
-        let f = faulted[0];
+        let mut snapshots = [None; 4];
+        assert_eq!(iommu.fill_bank_statuses(&mut snapshots), 4);
+        let banks = snapshots.map(Option::unwrap);
+        assert_eq!(banks.into_iter().filter(BankStatus::has_fault).count(), 1);
+        let f = banks[1];
         assert_eq!(f.index, 1);
         assert!(f.page_fault_active());
         assert!(f.fault_is_write());
@@ -1493,9 +1482,5 @@ mod tests {
         assert!(allocate_page_table(bad_mem).is_err());
         assert_eq!(bad_mem.alloc_count.load(Ordering::SeqCst), 1);
         assert_eq!(bad_mem.free_count.load(Ordering::SeqCst), 1);
-
-        let mut snapshots = [None; 4];
-        assert_eq!(iommu.fill_bank_statuses(&mut snapshots), 4);
-        assert!(snapshots.iter().all(|slot| slot.is_some()));
     }
 }
