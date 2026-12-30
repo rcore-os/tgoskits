@@ -128,14 +128,14 @@ impl TunEndpoint {
     }
 
     /// The owner learns the reverse flow only after successful enqueue.
-    pub fn push_rx(&self, frame: &[u8]) {
+    pub fn push_rx(&self, frame: Box<[u8]>) {
         if frame.len() > STANDARD_MTU + self.shared.header_len {
             self.shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let packet = Ingress {
             activation: self.activation.load(Ordering::Acquire),
-            bytes: Box::from(frame),
+            bytes: frame,
         };
         if self.shared.rx.push(packet).is_ok() {
             crate::request_poll();

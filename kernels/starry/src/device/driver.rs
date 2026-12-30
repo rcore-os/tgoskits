@@ -73,6 +73,16 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Writes data to the device at the specified offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+
+    /// Sends a complete record when the driver must pin its queue before
+    /// copying the payload. Returning `None` leaves the source untouched.
+    fn write_packet(
+        &self,
+        _src: &mut crate::file::IoSrc<'_>,
+    ) -> Option<crate::StarryResult<usize>> {
+        None
+    }
+
     /// Manipulates the underlying device parameters of special files.
     fn ioctl(
         &self,

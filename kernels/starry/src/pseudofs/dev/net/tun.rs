@@ -3,7 +3,7 @@
 //! `TUNSETIFF` binds a file to a TUN or TAP interface, creating the interface
 //! when the name is unused. The interface outlives its last file only with
 //! `IFF_PERSIST`. Reads and writes move one frame per call through the
-//! interface's [`TunShared`] queues.
+//! interface's [`ax_net_runtime::TunShared`] queues.
 
 use alloc::sync::{Arc, Weak};
 
@@ -17,7 +17,7 @@ use linux_raw_sys::general::{CAP_NET_ADMIN, O_EXCL};
 use crate::{
     Errno, StarryError, StarryResult,
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
-    file::IoDst,
+    file::{File, IoDst, IoSrc},
     mm::UserPtr,
     namespace::NetNamespaceView,
     sync::RawSpinLock,
@@ -334,6 +334,33 @@ impl TunFile {
         dst.write_all(&frame[..len])?;
         Ok(capacity - dst.remaining_mut())
     }
+
+    fn write_frame(&self, src: &mut IoSrc<'_>) -> StarryResult<usize> {
+        // tun_chr_write_iter acquires the binding before tun_get_user reads
+        // any data. A concurrent rebind cannot redirect this write.
+        let endpoint = self.attached()?;
+        let total = src.remaining();
+        let no_pi = endpoint.features() & IFF_NO_PI != 0;
+        if !no_pi {
+            if !(TUN_PI_LEN..=ax_fs_ng::file::MAX_PACKET_RECORD).contains(&total) {
+                return Err(StarryError::InvalidInput);
+            }
+            src.read_exact(&mut [0; TUN_PI_LEN])?;
+        }
+        let tap = endpoint.kind() == InterfaceKind::Tap;
+        if tap && src.remaining() < ETH_HLEN {
+            return Err(StarryError::InvalidInput);
+        }
+        let frame = File::stage_packet_record(src)?;
+        if !tap && no_pi && !matches!(frame.first().map(|byte| byte >> 4), Some(4 | 6)) {
+            return Err(StarryError::InvalidInput);
+        }
+        if endpoint.is_closed() || !endpoint.shared().is_up() {
+            return Err(Errno::EIO.into());
+        }
+        endpoint.push_rx(frame.into_boxed_slice());
+        Ok(total)
+    }
 }
 
 impl DeviceDriver for TunFile {
@@ -345,27 +372,12 @@ impl DeviceDriver for TunFile {
         self.read_frame(&mut buf, true).map_err(Into::into)
     }
 
-    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        let endpoint = self.attached()?;
-        let no_pi = endpoint.features() & IFF_NO_PI != 0;
-        let frame = if no_pi {
-            buf
-        } else {
-            buf.get(TUN_PI_LEN..).ok_or(VfsError::InvalidInput)?
-        };
-        let valid = match endpoint.kind() {
-            InterfaceKind::Tap => frame.len() >= ETH_HLEN,
-            // Without `tun_pi` the IP version nibble names the protocol.
-            _ => !no_pi || matches!(frame.first().map(|byte| byte >> 4), Some(4 | 6)),
-        };
-        if !valid {
-            return Err(VfsError::InvalidInput);
-        }
-        if !endpoint.shared().is_up() {
-            return Err(VfsError::Io);
-        }
-        endpoint.push_rx(frame);
-        Ok(buf.len())
+    fn write_packet(&self, src: &mut IoSrc<'_>) -> Option<StarryResult<usize>> {
+        Some(self.write_frame(src))
+    }
+
+    fn write_at(&self, mut buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        self.write_frame(&mut buf).map_err(Into::into)
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
