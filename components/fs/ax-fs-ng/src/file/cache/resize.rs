@@ -2,7 +2,12 @@ use alloc::vec::Vec;
 
 use axfs_ng_vfs::{FileNode, FileRangeOperation, PreallocationMode, VfsError, VfsResult};
 
-use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
+use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache, ResidentPin};
+
+pub(super) enum GrowOutcome<T = ()> {
+    Committed(T),
+    NoSpace,
+}
 
 struct PreparedPageWrite {
     page_number: u32,
@@ -395,23 +400,27 @@ impl CacheIo {
         actual_len == expected.len()
     }
 
+    pub(super) fn gap_tail(&self, start: u64, old_len: u64) -> Option<u32> {
+        let tail = u32::try_from(old_len / PAGE_SIZE as u64).ok()?;
+        (start > old_len
+            && !old_len.is_multiple_of(PAGE_SIZE as u64)
+            && (!self.in_memory() || self.is_page_cached(tail)))
+        .then_some(tail)
+    }
+
     // Layout, writeback and I/O exclusion cover both rollback and publication.
     pub(super) fn grow_locked(
         &self,
         range: core::ops::Range<u64>,
+        private_update: Option<&mut super::update::CacheUpdateGuard<'_>>,
         commit: impl FnOnce() -> VfsResult<()>,
-    ) -> VfsResult<()> {
+    ) -> VfsResult<GrowOutcome> {
         let file = &self.file;
         let old_len = self.shared.len();
         let len = range.end;
         let next_epoch = self.shared.prepare_mapping_epoch()?;
-        let tail = (old_len / PAGE_SIZE as u64) as u32;
-        let start = u64::from(tail) * PAGE_SIZE as u64;
-        // Only a gap needs zeroes. A contiguous write supplies all newly visible bytes.
-        let prepared = if range.start > old_len
-            && old_len != start
-            && (!self.in_memory() || self.is_page_cached(tail))
-        {
+        let (prepared, tail_pin) = if let Some(tail) = self.gap_tail(range.start, old_len) {
+            let start = u64::from(tail) * PAGE_SIZE as u64;
             Some(self.prepare_zero_write_locked(
                 file,
                 tail,
@@ -421,11 +430,20 @@ impl CacheIo {
             )?)
         } else {
             None
+        }
+        .unzip();
+        let resize = match private_update {
+            Some(update) => update.without_io(|| self.resize_backing(len)),
+            None => self.resize_backing(len),
         };
-        if let Err(err) = self.resize_backing(len) {
+        if let Err(err) = resize {
             let restored = self.restore_backing_length_after_error(file, old_len, old_len);
-            if let Some(page) = &prepared {
-                self.restore_prepared_cache(page, restored);
+            drop(tail_pin);
+            let cache_restored = prepared
+                .as_ref()
+                .is_none_or(|page| self.restore_prepared_cache(page, restored));
+            if err == VfsError::StorageFull && restored && cache_restored {
+                return Ok(GrowOutcome::NoSpace);
             }
             return Err(err);
         }
@@ -441,17 +459,19 @@ impl CacheIo {
                 .as_ref()
                 .is_none_or(|page| self.rollback_prepared_backing(file, page));
             let length_restored = self.restore_backing_length_after_error(file, old_len, len);
+            drop(tail_pin);
             if let Some(page) = &prepared {
                 self.restore_prepared_cache(page, restored && length_restored);
             }
             return Err(err);
         }
+        drop(tail_pin);
         self.shared.update_len_max(len);
         self.shared.publish_mapping_epoch(next_epoch);
         if let Some(page) = &prepared {
             self.finish_prepared_page(page);
         }
-        Ok(())
+        Ok(GrowOutcome::Committed(()))
     }
 
     fn prepare_zero_write_locked(
@@ -461,7 +481,7 @@ impl CacheIo {
         zero_start: usize,
         zero_end: usize,
         persist_end: usize,
-    ) -> VfsResult<PreparedPageWrite> {
+    ) -> VfsResult<(PreparedPageWrite, ResidentPin)> {
         self.shared.ensure_writeback_owner_active()?;
         let original_len = zero_end
             .checked_sub(zero_start)
@@ -479,8 +499,9 @@ impl CacheIo {
         zeroed_data
             .try_reserve_exact(zeroed_len)
             .map_err(|_| VfsError::NoMemory)?;
-        let (was_dirty, generation, inserted) =
+        let (was_dirty, generation, inserted, pin) =
             self.with_page_or_insert(file, page_number, true, |page, new| {
+                let pin = self.pin_resident_page(page_number, page)?;
                 let was_dirty = page.dirty;
                 original_data.extend_from_slice(&page.data()[zero_start..zero_end]);
                 page.data()[zero_start..zero_end].fill(0);
@@ -489,17 +510,20 @@ impl CacheIo {
                 }
                 let generation = page.dirty_generation;
                 zeroed_data.extend_from_slice(&page.data()[zero_start..persist_end]);
-                (was_dirty, generation, new)
-            })?;
-        Ok(PreparedPageWrite {
-            page_number,
-            page_offset: zero_start,
-            generation,
-            was_dirty,
-            inserted,
-            original_data,
-            zeroed_data,
-        })
+                Ok::<_, VfsError>((was_dirty, generation, new, pin))
+            })??;
+        Ok((
+            PreparedPageWrite {
+                page_number,
+                page_offset: zero_start,
+                generation,
+                was_dirty,
+                inserted,
+                original_data,
+                zeroed_data,
+            },
+            pin,
+        ))
     }
 
     fn prepared_offset(prepared: &PreparedPageWrite) -> u64 {
@@ -535,10 +559,11 @@ impl CacheIo {
         }
     }
 
-    fn restore_prepared_cache(&self, prepared: &PreparedPageWrite, backing_restored: bool) {
+    fn restore_prepared_cache(&self, prepared: &PreparedPageWrite, backing_restored: bool) -> bool {
         let mut guard = self.shared.page_cache.lock();
         if backing_restored
             && prepared.inserted
+            && !self.shared.has_live_mapping_endpoint()
             && guard
                 .get(&prepared.page_number)
                 .is_some_and(|page| page.pins == 0 && page.dirty_generation == prepared.generation)
@@ -547,8 +572,9 @@ impl CacheIo {
             drop(guard);
             if let Some(page) = retired {
                 page.retire_invalidated();
+                return true;
             }
-            return;
+            return false;
         }
         if let Some(mut page) = guard.get_mut(&prepared.page_number)
             && page.dirty_generation == prepared.generation
@@ -557,7 +583,9 @@ impl CacheIo {
             page.data()[prepared.page_offset..end].copy_from_slice(&prepared.original_data);
             page.dirty_generation = page.dirty_generation.wrapping_add(1);
             page.dirty = prepared.was_dirty || (!self.in_memory() && !backing_restored);
+            return backing_restored;
         }
+        false
     }
 
     fn rollback_prepared_backing(&self, file: &FileNode, prepared: &PreparedPageWrite) -> bool {
@@ -747,7 +775,10 @@ impl CacheIo {
             }
 
             if old_len < len {
-                return self.grow_locked(len..len, commit);
+                return match self.grow_locked(len..len, None, commit)? {
+                    GrowOutcome::Committed(()) => Ok(()),
+                    GrowOutcome::NoSpace => Err(VfsError::StorageFull),
+                };
             }
 
             if len < old_len {
@@ -768,7 +799,7 @@ impl CacheIo {
                     }
                     return Err(VfsError::BadState);
                 };
-                let prepared = if let Some(page_number) = affected_page {
+                let (prepared, tail_pin) = if let Some(page_number) = affected_page {
                     let page_start = u64::from(page_number) * PAGE_SIZE as u64;
                     let old_page_len = (old_len - page_start).min(PAGE_SIZE as u64) as usize;
                     match self.prepare_zero_write_locked(
@@ -789,12 +820,14 @@ impl CacheIo {
                     }
                 } else {
                     None
-                };
+                }
+                .unzip();
 
                 if let Some(prepared) = prepared.as_ref()
                     && let Err(err) = self.persist_prepared_page(file, prepared)
                 {
                     let restored = self.rollback_prepared_backing(file, prepared);
+                    drop(tail_pin);
                     self.restore_prepared_cache(prepared, restored);
                     drop(io);
                     if let Some(retired) = retired_pages.take() {
@@ -807,6 +840,7 @@ impl CacheIo {
                         self.restore_backing_length_after_error(file, old_len, old_len);
                     if let Some(prepared) = prepared.as_ref() {
                         let restored = self.rollback_prepared_backing(file, prepared);
+                        drop(tail_pin);
                         self.restore_prepared_cache(prepared, length_restored && restored);
                     }
                     drop(io);
@@ -816,6 +850,7 @@ impl CacheIo {
                     return Err(err);
                 }
 
+                drop(tail_pin);
                 self.shared.set_len(len);
                 self.shared.publish_mapping_epoch(next_epoch);
                 if let Some(prepared) = prepared.as_ref() {
