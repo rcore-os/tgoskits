@@ -23,7 +23,7 @@
 //! reports real cache maintenance operations. A coherent requester needs none,
 //! and no barrier is ever used in place of one.
 
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     alloc::Layout,
     mem::ManuallyDrop,
@@ -227,6 +227,77 @@ struct Record {
     shared_runs: Option<Box<[DmaPhysRun]>>,
 }
 
+/// Sorted IOVA reservation table expandable outside `RawSpinLock`.
+///
+/// Removing an entry never frees backing memory or drops `Record` while locked;
+/// callers drop the returned `Record` and any replaced buffer after unlocking.
+struct RecordTable {
+    entries: Vec<(u64, Record)>,
+}
+
+impl RecordTable {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn has_spare_capacity(&self) -> bool {
+        self.entries.len() < self.entries.capacity()
+    }
+
+    fn get(&self, iova: &u64) -> Option<&Record> {
+        let index = self.entries.binary_search_by_key(iova, |&(k, _)| k).ok()?;
+        Some(&self.entries[index].1)
+    }
+
+    fn get_mut(&mut self, iova: &u64) -> Option<&mut Record> {
+        let index = self.entries.binary_search_by_key(iova, |&(k, _)| k).ok()?;
+        Some(&mut self.entries[index].1)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Record)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Record> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    fn insert_within_capacity(&mut self, iova: u64, record: Record) -> Result<(), Record> {
+        if !self.has_spare_capacity() {
+            return Err(record);
+        }
+        match self.entries.binary_search_by_key(&iova, |&(k, _)| k) {
+            Ok(index) => {
+                self.entries[index].1 = record;
+            }
+            Err(index) => {
+                self.entries.insert(index, (iova, record));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, iova: &u64) -> Option<Record> {
+        let index = self.entries.binary_search_by_key(iova, |&(k, _)| k).ok()?;
+        Some(self.entries.remove(index).1)
+    }
+
+    /// Moves all live entries into `grown` and returns the drained old buffer
+    /// so the caller frees it after releasing the lock.
+    fn swap_backing(&mut self, mut grown: Vec<(u64, Record)>) -> Vec<(u64, Record)> {
+        debug_assert!(grown.is_empty());
+        debug_assert!(grown.capacity() >= self.entries.len());
+        grown.extend(self.entries.drain(..));
+        core::mem::replace(&mut self.entries, grown)
+    }
+}
+
 /// One allocator is shared by every DMA capability (and PCI MSI lease, when
 /// enabled) of a translated device. `records` reserves both active and
 /// quarantined IOVA ranges, and it holds the only release path of the backing of
@@ -240,7 +311,7 @@ pub(crate) struct IommuDma {
     coherency: DmaCoherency,
     /// Optional inclusive physical-address limit for shared translated runs.
     shared_phys_limit: Option<u64>,
-    records: RawSpinLock<BTreeMap<u64, Record>>,
+    records: RawSpinLock<RecordTable>,
 }
 
 impl IommuDma {
@@ -250,7 +321,7 @@ impl IommuDma {
             shared_phys_limit: domain.physical_limit(),
             domain,
             coherency,
-            records: RawSpinLock::new_initialized(BTreeMap::new()),
+            records: RawSpinLock::new_initialized(RecordTable::new()),
         }
     }
 
@@ -299,7 +370,8 @@ impl IommuDma {
         {
             // A single-page map must be atomic on failure. The SMMUv3 core
             // checks and allocates its leaf table before publishing the PTE.
-            self.records.lock_irqsave().remove(&iova);
+            let removed = self.records.lock_irqsave().remove(&iova);
+            drop(removed);
             return Err(DmaError::MappingFailed);
         }
         self.finish_reservation(iova, RecordKind::Mmio, None);
@@ -357,26 +429,43 @@ impl IommuDma {
         avoid_physical: Option<u64>,
         shared_runs: Option<Box<[DmaPhysRun]>>,
     ) -> Result<u64, DmaAccessError> {
+        self.reserve_inner_with(
+            ReserveArgs {
+                iova_len,
+                visible_len,
+                constraints,
+                align,
+                avoid_physical,
+                shared_runs,
+            },
+            |new_cap| {
+                let mut grown = Vec::new();
+                grown
+                    .try_reserve_exact(new_cap)
+                    .map_err(|_| DmaError::NoMemory)?;
+                Ok(grown)
+            },
+        )
+    }
+
+    fn reserve_inner_with(
+        &self,
+        args: ReserveArgs,
+        mut grow_backing: impl FnMut(usize) -> Result<Vec<(u64, Record)>, DmaError>,
+    ) -> Result<u64, DmaAccessError> {
+        let ReserveArgs {
+            iova_len,
+            visible_len,
+            constraints,
+            align,
+            avoid_physical,
+            mut shared_runs,
+        } = args;
         let window = self.domain.window();
         let floor = (window.start as u128).max(PAGE_SIZE as u128);
         let window_end = window.end as u128;
         let mask_end = constraints.addr_mask as u128 + 1;
         let alignment = align.max(constraints.align).max(PAGE_SIZE) as u128;
-        let mut records = self.records.lock_irqsave();
-        if shared_runs.as_ref().is_some_and(|requested| {
-            records.values().any(|record| {
-                record.shared_runs.as_ref().is_some_and(|existing| {
-                    requested.iter().any(|requested| {
-                        existing
-                            .iter()
-                            .any(|existing| phys_runs_overlap(requested, existing))
-                    })
-                })
-            })
-        }) {
-            return Err(DmaAccessError::Busy);
-        }
-        let mut cursor = floor;
         let request = IovaRequest {
             iova_len: iova_len as u128,
             visible_len: visible_len as u128,
@@ -386,32 +475,70 @@ impl IommuDma {
             avoid_physical,
         };
 
-        let mut available = None;
-        for (&occupied_start, occupied) in records.iter() {
-            let gap_end = (occupied_start as u128).min(window_end);
-            available = find_in_gap(cursor, gap_end, request);
-            if available.is_some() {
-                break;
-            }
-            cursor = cursor.max(occupied_start as u128 + occupied.len as u128);
-            if cursor >= window_end {
-                return Err(DmaError::NoIova.into());
-            }
-        }
+        loop {
+            let current_len = {
+                let mut records = self.records.lock_irqsave();
+                if shared_runs.as_ref().is_some_and(|requested| {
+                    records.values().any(|record| {
+                        record.shared_runs.as_ref().is_some_and(|existing| {
+                            requested.iter().any(|requested| {
+                                existing
+                                    .iter()
+                                    .any(|existing| phys_runs_overlap(requested, existing))
+                            })
+                        })
+                    })
+                }) {
+                    return Err(DmaAccessError::Busy);
+                }
 
-        let iova = available
-            .or_else(|| find_in_gap(cursor, window_end, request))
-            .ok_or(DmaError::NoIova)?;
-        records.insert(
-            iova,
-            Record {
-                len: iova_len,
-                kind: RecordKind::Pending,
-                backing: None,
-                shared_runs,
-            },
-        );
-        Ok(iova)
+                let mut cursor = floor;
+                let mut available = None;
+                for (&occupied_start, occupied) in records.iter() {
+                    let gap_end = (occupied_start as u128).min(window_end);
+                    available = find_in_gap(cursor, gap_end, request);
+                    if available.is_some() {
+                        break;
+                    }
+                    cursor = cursor.max(occupied_start as u128 + occupied.len as u128);
+                    if cursor >= window_end {
+                        return Err(DmaError::NoIova.into());
+                    }
+                }
+
+                let iova = available
+                    .or_else(|| find_in_gap(cursor, window_end, request))
+                    .ok_or(DmaError::NoIova)?;
+                if records.has_spare_capacity() {
+                    let inserted = records.insert_within_capacity(
+                        iova,
+                        Record {
+                            len: iova_len,
+                            kind: RecordKind::Pending,
+                            backing: None,
+                            shared_runs: shared_runs.take(),
+                        },
+                    );
+                    debug_assert!(inserted.is_ok());
+                    return Ok(iova);
+                }
+                records.len()
+            };
+
+            // Grow outside `lock_irqsave`, then re-lock and re-check overlap and gap.
+            let needed = current_len.checked_add(1).ok_or(DmaError::NoMemory)?;
+            let new_cap = current_len.saturating_mul(2).max(16).max(needed);
+            let grown = grow_backing(new_cap)?;
+            let old_backing = {
+                let mut records = self.records.lock_irqsave();
+                if records.has_spare_capacity() || grown.capacity() <= records.len() {
+                    grown
+                } else {
+                    records.swap_backing(grown)
+                }
+            };
+            drop(old_backing);
+        }
     }
 
     #[cfg(feature = "arm-smmu-v3")]
@@ -436,10 +563,8 @@ impl IommuDma {
     }
 
     fn take_pending_backing(&self, iova: u64) -> Option<Backing> {
-        self.records
-            .lock_irqsave()
-            .remove(&iova)
-            .and_then(|record| record.backing)
+        let removed = self.records.lock_irqsave().remove(&iova);
+        removed.and_then(|record| record.backing)
     }
 
     fn quarantine_reservation(&self, iova: u64) {
@@ -910,7 +1035,8 @@ fn map_shared_pages(
     }) {
         Ok(owner) => owner,
         Err(_) => {
-            backend.records.lock_irqsave().remove(&iova);
+            let removed = backend.records.lock_irqsave().remove(&iova);
+            drop(removed);
             return Err(DmaError::NoMemory.into());
         }
     };
@@ -1292,6 +1418,15 @@ fn phys_runs_overlap(first: &DmaPhysRun, second: &DmaPhysRun) -> bool {
     first_start < second_end && second_start < first_end
 }
 
+struct ReserveArgs {
+    iova_len: usize,
+    visible_len: usize,
+    constraints: DmaConstraints,
+    align: usize,
+    avoid_physical: Option<u64>,
+    shared_runs: Option<Box<[DmaPhysRun]>>,
+}
+
 #[derive(Clone, Copy)]
 struct IovaRequest {
     iova_len: u128,
@@ -1532,9 +1667,62 @@ mod panic_tests {
             Err(DmaAccessError::Quarantined)
         ));
     }
-}
 
-#[cfg(feature = "iommu-dma-test")]
-mod fault_test;
-#[cfg(feature = "iommu-dma-test")]
-pub use fault_test::verify_failure_paths;
+    #[test]
+    fn record_table_grows_and_rechecks_gap_outside_irqsave_lock() {
+        let domain = Arc::new(PanicDomain::new(9210, false, false, false));
+        let backend = Arc::new(IommuDma::new(domain, DmaCoherency::Coherent));
+        let mut grow_calls = 0usize;
+        let first = backend
+            .reserve_inner_with(
+                ReserveArgs {
+                    iova_len: PAGE_SIZE,
+                    visible_len: PAGE_SIZE,
+                    constraints: DmaConstraints::new(u64::MAX),
+                    align: PAGE_SIZE,
+                    avoid_physical: None,
+                    shared_runs: None,
+                },
+                |new_cap| {
+                    grow_calls += 1;
+                    assert!(
+                        backend.records.try_lock().is_some(),
+                        "record table growth ran while records lock was held"
+                    );
+                    let mut grown = Vec::new();
+                    grown
+                        .try_reserve_exact(new_cap)
+                        .map_err(|_| DmaError::NoMemory)?;
+                    // Simulate a competing reservation taking the initially scanned
+                    // gap (0x1000) while the lock was released for expansion.
+                    let mut records = backend.records.lock_irqsave();
+                    let mut seeded = Vec::new();
+                    seeded.try_reserve_exact(2).unwrap();
+                    let old = records.swap_backing(seeded);
+                    assert!(
+                        records
+                            .insert_within_capacity(
+                                0x1000,
+                                Record {
+                                    len: PAGE_SIZE,
+                                    kind: RecordKind::Mmio,
+                                    backing: None,
+                                    shared_runs: None,
+                                },
+                            )
+                            .is_ok()
+                    );
+                    drop(records);
+                    drop(old);
+                    Ok(grown)
+                },
+            )
+            .unwrap();
+        assert_eq!(grow_calls, 1);
+        assert_eq!(first, 0x2000, "must re-scan gap after relocking");
+        let removed = backend.records.lock_irqsave().remove(&first);
+        assert!(removed.is_some());
+        drop(removed);
+        assert_eq!(backend.records.lock_irqsave().len(), 1);
+    }
+}

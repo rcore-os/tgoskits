@@ -84,6 +84,30 @@ const POLL_TIMEOUT_NS: u64 = 1_000_000;
 const FORCE_RESET_TIMEOUT_NS: u64 = 100_000_000;
 const MAX_POLL_ITERATIONS: u32 = 1_000_000;
 
+/// Result of one non-allocating [`RockchipIommu::try_map_pages_with_candidates`] step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MapPagesOutcome {
+    /// Range was mapped and invalidated on all banks.
+    Mapped,
+    /// L2 page table `dte_idx` is missing; allocate one outside the lock and retry.
+    NeedsPageTable { dte_idx: usize },
+}
+
+/// Allocates and validates one zeroed L2 page table page outside any lock.
+pub fn allocate_page_table(
+    memory: &'static dyn PhysicalMemory,
+) -> Result<PhysicalRegion, IommuError> {
+    let table_layout =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| IommuError::InvalidLength)?;
+    let pt = memory.allocate(table_layout)?;
+    if let Err(error) = encode_dte_v2(pt.physical()) {
+        // Not yet linked into any root directory table, so dropping is safe.
+        drop(pt);
+        return Err(error);
+    }
+    Ok(pt)
+}
+
 /// Snapshot of one Rockchip IOMMU bank's status and fault registers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BankStatus {
@@ -291,6 +315,14 @@ impl RockchipIommu {
     /// Maps a physically contiguous, page-aligned range into the 32-bit IOVA
     /// window, syncs page-table writes for the walker, and invalidates all
     /// banks before returning.
+    /// Returns the page-table allocator bound to this controller.
+    pub fn memory(&self) -> &'static dyn PhysicalMemory {
+        self.memory
+    }
+
+    /// Maps a physically contiguous, page-aligned range into the 32-bit IOVA
+    /// window, syncs page-table writes for the walker, and invalidates all
+    /// banks before returning.
     pub fn map_pages(
         &mut self,
         iova: u64,
@@ -298,14 +330,72 @@ impl RockchipIommu {
         len: usize,
         permissions: MapPermissions,
     ) -> Result<(), IommuError> {
+        let mut candidates = Vec::new();
+        loop {
+            match self.try_map_pages_with_candidates(
+                iova,
+                physical,
+                len,
+                permissions,
+                &mut candidates,
+            )? {
+                MapPagesOutcome::Mapped => return Ok(()),
+                MapPagesOutcome::NeedsPageTable { dte_idx } => {
+                    let pt = allocate_page_table(self.memory)?;
+                    candidates
+                        .try_reserve(1)
+                        .map_err(|_| IommuError::OutOfMemory)?;
+                    candidates.push((dte_idx, pt));
+                }
+            }
+        }
+    }
+
+    /// Attempts to map a range without allocating page-table memory.
+    ///
+    /// Callers holding a non-sleepable lock can release it when this returns
+    /// [`MapPagesOutcome::NeedsPageTable`], allocate a candidate table with
+    /// [`allocate_page_table`], push it onto `candidates`, re-acquire the lock,
+    /// and retry. No DTE is linked until every missing L2 table in the range
+    /// has a candidate, so an OOM or racing error leaves `dt` untouched.
+    pub fn try_map_pages_with_candidates(
+        &mut self,
+        iova: u64,
+        physical: u64,
+        len: usize,
+        permissions: MapPermissions,
+        candidates: &mut Vec<(usize, PhysicalRegion)>,
+    ) -> Result<MapPagesOutcome, IommuError> {
         self.check_active()?;
         let page_count = validate_range(iova, len)?;
         validate_physical_range(physical, len)?;
         let pte_flags = validate_map_permissions(permissions)?;
         self.ensure_range_unmapped(iova, page_count)?;
 
-        let mut new_pts = self.allocate_missing_pts(iova, page_count)?;
-        self.install_new_pts(&mut new_pts);
+        let first_dte = split_iova(iova).0;
+        let last_addr = iova + ((page_count - 1) * PAGE_SIZE) as u64;
+        let last_dte = split_iova(last_addr).0;
+        for dte_idx in first_dte..=last_dte {
+            if self.pts[dte_idx].is_some() {
+                continue;
+            }
+            if !candidates.iter().any(|(idx, _)| *idx == dte_idx) {
+                return Ok(MapPagesOutcome::NeedsPageTable { dte_idx });
+            }
+        }
+        // Every missing DTE now has a validated candidate; link them atomically.
+        for dte_idx in first_dte..=last_dte {
+            if self.pts[dte_idx].is_some() {
+                continue;
+            }
+            let pos = candidates
+                .iter()
+                .position(|(idx, _)| *idx == dte_idx)
+                .expect("verified matching candidate");
+            let (_, pt) = candidates.swap_remove(pos);
+            self.install_single_pt(dte_idx, pt);
+        }
+
         self.write_ptes(iova, physical, page_count, pte_flags);
 
         // As in rk_iommu_zap_iova_first_last, only boundary cache lines can
@@ -320,7 +410,7 @@ impl RockchipIommu {
             }
             let _ = bank.read(REG_STATUS);
         }
-        Ok(())
+        Ok(MapPagesOutcome::Mapped)
     }
 
     /// Unmaps a mapped range, syncs the cleared PTEs for the walker, and
@@ -368,6 +458,17 @@ impl RockchipIommu {
             .enumerate()
             .map(|(index, bank)| read_bank_status(bank, index))
             .collect()
+    }
+
+    /// Reads bank status snapshots into a caller-provided slice without allocating.
+    ///
+    /// Returns the number of entries written (at most `out.len()`).
+    pub fn fill_bank_statuses(&self, out: &mut [Option<BankStatus>]) -> usize {
+        let count = self.banks.len().min(out.len());
+        for (slot, (index, bank)) in out[..count].iter_mut().zip(self.banks.iter().enumerate()) {
+            *slot = Some(read_bank_status(bank, index));
+        }
+        count
     }
 
     /// Reads all faulted banks and clears their latched `INT_CLEAR` bits.
@@ -525,43 +626,14 @@ impl RockchipIommu {
         Ok(())
     }
 
-    fn allocate_missing_pts(
-        &self,
-        iova: u64,
-        page_count: usize,
-    ) -> Result<Vec<(usize, PhysicalRegion)>, IommuError> {
-        let table_layout =
-            Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| IommuError::InvalidLength)?;
-        let first_dte = split_iova(iova).0;
-        let last_addr = iova + ((page_count - 1) * PAGE_SIZE) as u64;
-        let last_dte = split_iova(last_addr).0;
-        let mut allocated = Vec::new();
-        for dte_idx in first_dte..=last_dte {
-            if self.pts[dte_idx].is_some() {
-                continue;
-            }
-            let pt = self.memory.allocate(table_layout)?;
-            if let Err(error) = encode_dte_v2(pt.physical()) {
-                // Neither `pt` nor any earlier entry in `allocated` has been
-                // linked into `dt`, so dropping them is safe.
-                drop(pt);
-                return Err(error);
-            }
-            allocated.push((dte_idx, pt));
-        }
-        Ok(allocated)
-    }
-
-    fn install_new_pts(&mut self, new_pts: &mut Vec<(usize, PhysicalRegion)>) {
+    fn install_single_pt(&mut self, dte_idx: usize, pt: PhysicalRegion) {
         let dt = self
             .dt
             .as_ref()
             .expect("root directory table stays allocated while controller lives");
-        for (dte_idx, pt) in new_pts.drain(..) {
-            let dte = encode_dte_v2(pt.physical()).expect("validated 40-bit PT address");
-            self.pts[dte_idx] = Some(ManuallyDrop::new(pt));
-            dt.write_u32_and_sync(dte_idx, dte);
-        }
+        let dte = encode_dte_v2(pt.physical()).expect("validated 40-bit PT address");
+        self.pts[dte_idx] = Some(ManuallyDrop::new(pt));
+        dt.write_u32_and_sync(dte_idx, dte);
     }
 
     fn write_ptes(&mut self, iova: u64, physical: u64, page_count: usize, pte_flags: u32) {
@@ -1317,5 +1389,83 @@ mod tests {
         assert!(f.bus_error());
         assert_eq!(f.fault_addr, 0x00ab_c000);
         assert_eq!(mocks[1].read(REG_INT_RAWSTAT), 0);
+    }
+
+    #[test]
+    fn two_phase_map_pages_allocates_outside_lock_and_drops_stale_candidate() {
+        let mem = MockMemory::new(0x0000_0001_7000_0000, usize::MAX);
+        let (_mocks, backends) = four_banks(mem);
+        let mut iommu =
+            RockchipIommu::with_backends(backends, DmaDomainId(1), mem, mock_now).unwrap();
+        iommu.enable().unwrap();
+        let allocs_after_init = mem.alloc_count.load(Ordering::SeqCst);
+
+        // First call requests DTE 0 without allocating inside the controller.
+        let mut candidates = Vec::new();
+        assert_eq!(
+            iommu.try_map_pages_with_candidates(
+                0x1000,
+                0x0000_0001_8000_0000,
+                PAGE_SIZE,
+                MapPermissions::READ,
+                &mut candidates,
+            ),
+            Ok(MapPagesOutcome::NeedsPageTable { dte_idx: 0 })
+        );
+        assert_eq!(mem.alloc_count.load(Ordering::SeqCst), allocs_after_init);
+
+        // Allocate outside, race a mapping at 0x1000, then retry: candidate is rejected and freed.
+        candidates.push((0, allocate_page_table(iommu.memory()).unwrap()));
+        iommu
+            .map_pages(
+                0x1000,
+                0x0000_0001_8000_1000,
+                PAGE_SIZE,
+                MapPermissions::READ,
+            )
+            .unwrap();
+        assert!(
+            iommu
+                .try_map_pages_with_candidates(
+                    0x1000,
+                    0x0000_0001_8000_0000,
+                    PAGE_SIZE,
+                    MapPermissions::READ,
+                    &mut candidates,
+                )
+                .is_err()
+        );
+        let frees_before_drop = mem.free_count.load(Ordering::SeqCst);
+        candidates.clear();
+        assert_eq!(mem.free_count.load(Ordering::SeqCst), frees_before_drop + 1);
+
+        // A two-page range crossing DTE 0 -> DTE 1 maps via out-of-lock allocation.
+        let cross_iova = ((ENTRIES_PER_TABLE - 1) * PAGE_SIZE) as u64;
+        assert_eq!(
+            iommu.try_map_pages_with_candidates(
+                cross_iova,
+                0x0000_0001_8000_2000,
+                2 * PAGE_SIZE,
+                MapPermissions::READ | MapPermissions::WRITE,
+                &mut candidates,
+            ),
+            Ok(MapPagesOutcome::NeedsPageTable { dte_idx: 1 })
+        );
+        candidates.push((1, allocate_page_table(iommu.memory()).unwrap()));
+        assert_eq!(
+            iommu.try_map_pages_with_candidates(
+                cross_iova,
+                0x0000_0001_8000_2000,
+                2 * PAGE_SIZE,
+                MapPermissions::READ | MapPermissions::WRITE,
+                &mut candidates,
+            ),
+            Ok(MapPagesOutcome::Mapped)
+        );
+        assert!(candidates.is_empty());
+
+        let mut snapshots = [None; 4];
+        assert_eq!(iommu.fill_bank_statuses(&mut snapshots), 4);
+        assert!(snapshots.iter().all(|slot| slot.is_some()));
     }
 }

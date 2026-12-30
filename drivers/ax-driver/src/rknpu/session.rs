@@ -365,7 +365,7 @@ impl Session {
         );
         if let Some(domain) = &self.iommu {
             let quarantined = domain.is_quarantined();
-            for status in domain.bank_statuses() {
+            for status in domain.bank_statuses().into_iter().flatten() {
                 if status.has_fault() || quarantined {
                     warn!(
                         "RK3588 NPU {reason} error=Quarantined quarantined={quarantined} \

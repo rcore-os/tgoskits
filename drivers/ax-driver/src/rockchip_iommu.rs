@@ -17,7 +17,10 @@ use fdt_edit::NodeType;
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 use rdrive::probe::OnProbeError;
 pub use rockchip_iommu::BankStatus;
-use rockchip_iommu::{PhysicalMemory, PhysicalRegion, RockchipIommu, verify_banks_bypassed};
+use rockchip_iommu::{
+    MapPagesOutcome, PhysicalMemory, PhysicalRegion, RockchipIommu, allocate_page_table,
+    verify_banks_bypassed,
+};
 
 use crate::iommu_dma::IommuDma;
 
@@ -101,9 +104,12 @@ pub(crate) struct RockchipIommuDomain {
 }
 
 impl RockchipIommuDomain {
-    /// Returns a non-destructive snapshot of every MMU bank.
-    pub(crate) fn bank_statuses(&self) -> Vec<BankStatus> {
-        self.hardware.lock().bank_statuses()
+    /// Returns a non-destructive snapshot of up to four MMU banks without allocating.
+    pub(crate) fn bank_statuses(&self) -> [Option<BankStatus>; 4] {
+        let mut statuses = [None; 4];
+        let written = self.hardware.lock().fill_bank_statuses(&mut statuses);
+        debug_assert!(written <= statuses.len());
+        statuses
     }
 
     pub(crate) fn check_active(&self) -> Result<(), IommuError> {
@@ -146,9 +152,40 @@ impl IommuDomain for RockchipIommuDomain {
         len: usize,
         permissions: MapPermissions,
     ) -> Result<(), IommuError> {
-        self.hardware
-            .lock()
-            .map_pages(iova, physical, len, permissions)
+        // `RockchipIommuDomain` uses a non-sleepable lock because the late-completion
+        // timer callback can call `check_active`/`unmap_and_sync`. Allocate missing L2
+        // page tables outside the lock and re-validate on every retry.
+        let mut candidates: Vec<(usize, PhysicalRegion)> = Vec::new();
+        loop {
+            let (outcome, memory) = {
+                let mut hardware = self.hardware.lock();
+                let outcome = hardware.try_map_pages_with_candidates(
+                    iova,
+                    physical,
+                    len,
+                    permissions,
+                    &mut candidates,
+                );
+                (outcome, hardware.memory())
+            };
+            match outcome {
+                Ok(MapPagesOutcome::Mapped) => {
+                    drop(candidates);
+                    return Ok(());
+                }
+                Ok(MapPagesOutcome::NeedsPageTable { dte_idx }) => {
+                    let pt = allocate_page_table(memory)?;
+                    candidates
+                        .try_reserve(1)
+                        .map_err(|_| IommuError::OutOfMemory)?;
+                    candidates.push((dte_idx, pt));
+                }
+                Err(error) => {
+                    drop(candidates);
+                    return Err(error);
+                }
+            }
+        }
     }
 
     fn unmap_and_sync(&self, iova: u64, len: usize) -> Result<(), IommuError> {

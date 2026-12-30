@@ -11,5 +11,8 @@ extern crate alloc;
 mod hardware;
 mod memory;
 
-pub use hardware::{BankStatus, IOVA_WINDOW, PAGE_SIZE, RockchipIommu, verify_banks_bypassed};
+pub use hardware::{
+    BankStatus, IOVA_WINDOW, MapPagesOutcome, PAGE_SIZE, RockchipIommu, allocate_page_table,
+    verify_banks_bypassed,
+};
 pub use memory::{PhysicalMemory, PhysicalRegion};
