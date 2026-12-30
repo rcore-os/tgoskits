@@ -22,6 +22,14 @@
 - LoongArch 的 someboot 和运行期通过 `ax_cpu::boot::tlb_refill_entry()` 引用唯一填充入口，不能从普通异常向量表加固定偏移推导 refill 地址。入口地址通过 PC-relative 方式取得，平台按自身映射转换为 TLBRENTRY 要求的物理地址。遇到零中间目录项立即停止并写入两个零 `TLBRELO`，使原始装载、存储或取指错误进入虚拟内存处理器。不得从物理地址零继续 `lddir` 或 `ldpte`，也不得把含错误虚拟页号的 `TLBREHI` 当作 EntryLo。以延迟 `mmap` 后第一次存储回归和分配器测试验证。
 - `ExitBootServices` 之后不得调用启动服务。退出前重试必须使用正确内存映射键序列。
 
+- **kexec 热交接**：发送端和接收端共用 versioned `KexecBootInfo`，接收端在清 BSS 前保存物理窗口指针，使用镜像自有栈，校验记录、内存图、RELA 引用和载荷后才访问。AArch64 的 `.kexec.note` 必须同时归入 text `PT_LOAD`，否则 `objcopy -O binary` 会在错误 LMA 覆盖数据；`PT_NOTE` 只应包含 note 或零填充，不能吞入后续段。跳板在 MMU 关闭前按物理地址执行，AArch64 应为它建立独立的低半页表并只写入 TTBR0，不能复用内核地址空间中可能已被 vmap 占用的低地址；RISC-V 使用 `satp=0`、`fence.i` 和硬件 hart ID。两架构都必须以新内核实际输出为切换判据，不能用冷启动成功替代。
+- **交接记录**：`KexecBootInfo` 通过 `set_cmdline()`、`push_map()` 和 `push_reclaim()` 管理定长载荷。`seal_memory_map()` 在取切片前检查计数，完成区间校验后才替换内存图和退役清单。`reclaim_ranges()` 的次序对应分配器回执位。普通交接和热交接共用 `handoff::memory::memory_kind` 的编码，但各自校验记录版本和字段。
+- **热入口重定位**：AArch64 和 RISC-V64 的 `apply_hot()` 用相对程序计数器的寻址方式取得 `_head`、`__rela_dyn_begin` 和 `__rela_dyn_end`。`elf::hot` 复用 `precheck_hot_relocations()` 核对镜像起点和实际表边界。记录声明空表时，镜像的两个表边界必须相等；非空时，起止地址必须逐一匹配，再复用冷启动重定位检查。切换到高地址后，`reset_hot()` 通过同一公共模块选择恢复范围，架构层负责重定位类型和缓存同步。
+- **热入口排错**：检查最终目标 ELF 中从 `_kexec_entry` 到重定位完成前的反汇编，不能通过尚未修正的全局偏移表取址。预检失败时不进入 `kexec_primary()`。在 `wfi` 循环查看 AArch64 的 `x0` 或 RISC-V64 的 `a0`：`1` 表示重定位执行失败，`2` 表示记录无效，`3` 表示镜像起点不符，`4` 表示 RELA 边界不符。
+- **热启动内存规划**：`direct_plan()` 从交接记录取得内存图和 initramfs，不再追加设备树 RAM 或读取旧的 `/chosen/linux,initrd-*`。仍按设备树排除 `no-map` 页，只有 `execute_primary()` 能发布内存规划接受的归档。
+- **旧页回收**：在 `ax_mm::init_memory_management()` 完成后、启动调度器和次核前，经 `ax_plat::boot::complete_kexec_boot_takeover` 将旧页交给分配器。仅成功接纳的区间可在下一轮准备时恢复为可分配内存。双架构 `warm-handoff` 应在非零接纳后再次准备内存图。
+- **归档页回执**：普通启动数据和可回收的 initramfs 页都编码为 `BOOT_DATA`。`prepare_memory_map()` 与 LoongArch EFI 的 `export_map()` 都通过 `BootMap::reclaim_initramfs()` 核对回执。只有分配器已接纳、且完全落在当前内核 `reclaimable_archive_pages()` 范围内的整页才能转为 `FREE`。下一内核的 `initrd` 不能证明旧页归属，旧执行上下文仍单独通过 `reclaim_kexec()` 处理。
+
 ## CPU 启动容量
 
 容量发现与归一化由 someboot 的 `fdt::CpuCapacities` 完成，按启动层选中集合的硬件 ID 匹配节点，不以设备树顺序重建逻辑编号。容量与元数据填充必须复用同一个 `CpuIdIter` 的来源选择；仅 FDT 拓扑允许读取 FDT 容量，ACPI 拓扑在没有自身容量实现时统一使用 1024，不能因两个固件表中的数字 ID 相同而混用。完整容量随 `PerCpuMeta` 在最终高地址初始化并通过已有 Release/Acquire 发布；运行期经 `CpuTopologyIf::cpu_capacity()` 读取，不解析固件、不新建惰性容量表。参照 [CPU 启动容量设计](../../../../docs/design/cpu-capacity-topology.md) 中固定 Linux 版本的整组缺失回退、等频假设和零容量语义。没有可信容量来源时全部为 1024，禁止按 A55/A76 型号猜权重；整数归一化可能为零，消费者须处理后才能除法。

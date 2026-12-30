@@ -62,7 +62,7 @@ pub(crate) async fn build_application(
     Ok(application)
 }
 
-fn publish_artifact(source: &Path, destination: &Path) -> anyhow::Result<()> {
+pub(crate) fn publish_artifact(source: &Path, destination: &Path) -> anyhow::Result<()> {
     // Replace the directory entry, even if the old path was a Cargo hard link.
     let directory = destination
         .parent()

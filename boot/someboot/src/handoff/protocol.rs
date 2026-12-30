@@ -25,17 +25,7 @@ const VERSION: u32 = 5;
 /// Maximum number of memory-map regions carried by one handoff record.
 pub const MAX_REGIONS: usize = 128;
 
-/// Stable wire discriminants; shared by validation and platform conversion.
-pub(crate) mod memory_kind {
-    pub const FREE: u32 = 0;
-    pub const RAM: u32 = 1;
-    pub const KIMAGE: u32 = 2;
-    pub const RESERVED: u32 = 3;
-    pub const MMIO: u32 = 4;
-    pub const PER_CPU: u32 = 5;
-    pub const BOOT_DATA: u32 = 6;
-    pub const RECLAIMABLE: u32 = 7;
-}
+pub(crate) use super::memory::memory_kind;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,9 +33,7 @@ pub(crate) mod memory_kind {
 pub struct MemoryRegion {
     /// Page-aligned physical extent represented by this entry.
     pub range: PhysicalRange,
-    /// 0: Free, 1: Ram, 2: KImage, 3: Reserved, 4: MMIO, 5: PerCpuData,
-    /// 6: BootData (current stage), 7: BootReclaimable (pending target takeover).
-    /// The wire values are defined once in `memory_kind`.
+    /// Stable ownership code from the shared boot map's `memory_kind` module.
     pub kind: u32,
     /// Reserved for future wire-format extensions and must be zero.
     pub reserved: u32,
