@@ -144,7 +144,9 @@ TG_BENCH_END os=starry case=benchmark/qemu/ltp-hackbench
 
 `arceos-performance-runtime-memory-aarch64` 在 CI 中由 `qcs` runner 执行 `cargo xtask benchmark --os arceos --test runtime-memory`；统一入口沿用该清单项的 AArch64 架构和 `arceos-benchmark-qemu` 默认配置。底层脚本仍在相同的 QEMU 配置下分别运行 Linux 和 ArceOS 上的同一份常驻负载，读取宿主 QEMU 进程的 `Pss`，不是直接测量内核占用；需要指定已准备的内核时可传 `--linux-kernel`。
 
-正式测量对每端取 5 轮稳态 PSS 均值的中位数。`run.py` 用未舍入的数值判断 ArceOS 相对 Linux 的降幅是否至少为 15%。只有正式通过后，脚本才输出 `ARCEOS_RUNTIME_MEMORY_RESULT`，由 `ci_perf_report.py` 提取三项指标。失败或本地 `--smoke` 自检不产生可发布的测量结果。
+正式测量取每端 3 个有效轮次的稳态 PSS 均值的中位数。每轮完成 150 个请求并采集 120 个稳态样本，单个请求的应答期限为 15 秒。若数据完整且仅有采样间隔超限或应答积压，脚本丢弃该次数据，重新启动 QEMU 测量该端该轮，最多重测一次。应答超时、校验失败或样本无效会直接终止测量。
+
+`run.py` 用未舍入的数值判断 ArceOS 相对 Linux 的降幅是否至少为 15%。只有正式通过后，脚本才输出 `ARCEOS_RUNTIME_MEMORY_RESULT`，由 `ci_perf_report.py` 提取三项指标。失败或本地 `--smoke` 自检不产生可发布的测量结果。
 
 | 历史指标 | 含义 | 单位 | 趋势方向 |
 | --- | --- | --- | --- |
