@@ -76,7 +76,11 @@ starry/
 
 ### AArch64特殊执行环境
 
-GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认41次（ARM15），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
+AArch64 默认执行 13 个外层用例，共启动 QEMU 15 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
+
+ARM64 的 `qemu/pid1` 使用标准内核和四核 GICv3 环境。启动参数 `ax.exclusive_cpu=2` 仅为本次启动保留逻辑处理器 2。`test_child_affinity` 在安装信号处理程序前派生子进程，验证默认掩码为 `0xb`、混合请求只保留共享处理器、纯独占请求返回 `EINVAL` 且原掩码不变。父进程回收子进程后继续检查 PID 1 的信号、孤儿收养及线程退出。必须依次收到 `AFFINITY_PASSED` 和 `STARRY_PID1_PASSED`。原 `-c qemu/exclusive-affinity` 可定向运行完整批次。
+
+持续集成仅在 ARM64 完整功能测试任务内设置 `CARGO_PROFILE_RELEASE_LTO=thin`，两条测试命令共用该设置。正式发布和性能测试保留工作区的完整链接时优化。动态调试的并发写入通过 `STARRY_TEST_ROUNDS` 选择每线程 16 轮功能检查或夜间 `stress/system-concurrency` 的 128 轮压力检查。
 
 ### CI路径路由
 
