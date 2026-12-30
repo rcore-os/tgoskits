@@ -12,7 +12,7 @@ pub(super) async fn reserve(
     start: u64,
     end: u64,
 ) -> VfsResult<CachedWriteBacking> {
-    let admission = identity.reservations.enter()?;
+    let admission = identity.reservations.queue_exclusive()?;
     // Never enqueue a waiter ahead of the cleanup it needs.
     admission.drain_earlier().await;
     let engine = identity.fs.engine.clone();

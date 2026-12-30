@@ -53,6 +53,9 @@ impl Tickets {
 const OPEN: u8 = 0;
 const FENCED: u8 = 1;
 const CLOSED: u8 = 2;
+// A validated overwrite owns physical I/O. A second writer can still
+// dirty its own cached copy without allocating or looking up a block.
+const OVERWRITE: u8 = 3;
 
 pub(super) struct Lifecycle {
     state: Mutex<State>,
@@ -77,6 +80,14 @@ impl Lifecycle {
     pub(super) fn can_sample(&self) -> VfsResult<bool> {
         match self.sampling.load(Ordering::Acquire) {
             OPEN => Ok(true),
+            CLOSED => Err(VfsError::BadState),
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) fn can_dirty(&self) -> VfsResult<bool> {
+        match self.sampling.load(Ordering::Acquire) {
+            OPEN | OVERWRITE => Ok(true),
             CLOSED => Err(VfsError::BadState),
             _ => Ok(false),
         }
@@ -178,6 +189,18 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    // Only the sole exclusive owner may relax admission for page dirtying.
+    // A queued writer immediately fences it again under this same lock.
+    pub(super) fn allow_cached_overwrite(&self) {
+        let state = self.owner.state.lock();
+        if state.exclusive.first == Some(self.id)
+            && state.exclusive.later.is_empty()
+            && self.owner.sampling.load(Ordering::Relaxed) == FENCED
+        {
+            self.owner.sampling.store(OVERWRITE, Ordering::Release);
+        }
+    }
+
     pub(super) async fn drain_earlier(&self) {
         if self.earlier {
             self.owner.wait_before(self.id, false).await;

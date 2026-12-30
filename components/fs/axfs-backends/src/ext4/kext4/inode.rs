@@ -110,6 +110,9 @@ impl RegularFileOps for Inode {
         start: u64,
         end: u64,
     ) -> VfsResult<axfs_ng_vfs::CachedWriteBacking> {
+        if self.identity.can_dirty(start, end)? {
+            return Ok(None);
+        }
         wait(super::reservation::reserve(
             self.identity.clone(),
             start,
@@ -121,11 +124,12 @@ impl RegularFileOps for Inode {
         start: u64,
         end: u64,
     ) -> VfsFuture<'_, axfs_ng_vfs::CachedWriteBacking> {
-        Box::pin(super::reservation::reserve(
-            self.identity.clone(),
-            start,
-            end,
-        ))
+        Box::pin(async move {
+            if self.identity.can_dirty(start, end)? {
+                return Ok(None);
+            }
+            super::reservation::reserve(self.identity.clone(), start, end).await
+        })
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         wait(self.write_at_async(buf, offset))
@@ -151,7 +155,7 @@ impl RegularFileOps for Inode {
         use axfs_ng_vfs::{FileRangeOperation as RangeOp, PreallocationMode};
         // A fallocate request must not inherit the unpublished tail of a
         // cancelled write and subsequently lose it to asynchronous cleanup.
-        let reservation = self.identity.reservations.enter()?;
+        let reservation = self.identity.reservations.queue_exclusive()?;
         wait(async {
             reservation.drain_earlier().await;
             Ok(())

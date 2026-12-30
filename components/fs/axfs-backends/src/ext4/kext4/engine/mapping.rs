@@ -230,6 +230,39 @@ impl Identity {
         Ok(data.len())
     }
 
+    // The VFS owns the cache layout through dirty publication. Only answer
+    // the allocation question here: reads and physical writes still queue
+    // behind writeback. A pending claim (including rollback) also fences
+    // the sample even if a reader has populated the mapping slot.
+    pub(in super::super) fn can_dirty(&self, start: u64, end: u64) -> VfsResult<bool> {
+        if self.fs.readonly {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let engine = &self.fs.engine;
+        let Some(blocks) = self.whole_blocks(start, end) else {
+            return Ok(false);
+        };
+        engine.check_live()?;
+        let cache = self.snapshots.extent.lock_irqsave();
+        let Some(saved) = cache.as_ref() else {
+            return Ok(false);
+        };
+        Ok(engine.lifecycle.can_sample()?
+            && self.reservations.can_sample()?
+            && self.writes.can_dirty()?
+            && saved
+                .value
+                .buffered_blocks()
+                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end)
+            && saved.observed.is_current())
+    }
+
+    fn whole_blocks(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
+        let bs = self.fs.engine.core.block_size() as u64;
+        (start < end && start.is_multiple_of(bs) && end.is_multiple_of(bs))
+            .then(|| start / bs..end / bs)
+    }
+
     // A page needs space and quota, but its neighbours need not share a
     // device run. The caller owns reservation and shared layout admissions.
     pub(in super::super) async fn has_backing(&self, start: u64, end: u64) -> VfsResult<bool> {
@@ -238,20 +271,15 @@ impl Identity {
         }
         let engine = &self.fs.engine;
         engine.check_live()?;
-        let bs = engine.core.block_size() as u64;
-        if end <= start
-            || !start.is_multiple_of(bs)
-            || !end.is_multiple_of(bs)
-            || end > self.size_hint.load(Ordering::Relaxed)
-        {
+        let Some(blocks) = self.whole_blocks(start, end) else {
             return Ok(false);
-        }
-        let first = start / bs;
-        Ok(self
-            .extent(first)
-            .await?
-            .buffered_blocks()
-            .is_some_and(|range| range.start <= first && end / bs <= range.end))
+        };
+        Ok(end <= self.size_hint.load(Ordering::Relaxed)
+            && self
+                .extent(blocks.start)
+                .await?
+                .buffered_blocks()
+                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end))
     }
 
     // Reuse only runs from the authenticated leaf and the same metadata

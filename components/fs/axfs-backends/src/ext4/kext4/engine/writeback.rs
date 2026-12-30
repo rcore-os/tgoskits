@@ -59,6 +59,9 @@ impl Writeback {
             .checked_add(data.len() as u64)
             .ok_or(VfsError::ValueOverflow)?;
         let destination = self.destination(offset, end).await?;
+        if matches!(destination, Destination::Overwrite(_)) {
+            layout.allow_cached_overwrite();
+        }
         let first = !self.started;
         // A single ticket owns all device chunks and the final metadata
         // transition. Cancellation cannot recycle submitted blocks early.

@@ -318,15 +318,24 @@ impl Image {
             Poll::Pending
         })
         .await;
+        // Dirtying a known initialized page can finish while the old
+        // snapshot is on the device. A queued truncate must fence it again.
+        let mut dirty = inode.reserve_cached_write_async(0, 4096);
+        let admitted = poll_fn(|cx| Poll::Ready(dirty.as_mut().poll(cx))).await;
+        drop(dirty);
         drop(write);
         drop(round);
         let mut shrink = inode.set_len_async(8193);
-        poll_fn(|cx| {
-            assert!(shrink.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
+        let mut later = inode.reserve_cached_write_async(0, 4096);
+        let fenced = poll_fn(|cx| {
+            let waiting = shrink.as_mut().poll(cx).is_pending();
+            Poll::Ready(waiting && later.as_mut().poll(cx).is_pending())
         })
         .await;
+        drop(later);
         self.1.resume.notify();
+        assert!(matches!(admitted, Poll::Ready(Ok(None))));
+        assert!(fenced);
         shrink.await?;
         self.1.blocked.store(false, Ordering::Release);
         inode.sync_async(true).await?;
@@ -338,6 +347,10 @@ impl Image {
         inode.operate_range(4096, 4096, FileRangeOperation::PunchHole)?;
         assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
         assert_eq!(out, [0; 4096]);
+        let missing = inode.reserve_cached_write_async(4096, 8192).await?;
+        assert!(missing.is_some());
+        drop(missing);
+        inode.identity.reservations.drain(false).await;
         fs.flush_async().await?;
         self.check_fragmented_writeback(fs, &inode).await
     }
