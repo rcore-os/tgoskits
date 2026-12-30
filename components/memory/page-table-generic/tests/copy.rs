@@ -294,6 +294,24 @@ fn cloned_missing_root_entries_preserve_boot_only_kernel_mappings() {
 }
 
 #[test]
+fn private_snapshot_owns_both_halves_of_a_unified_root() {
+    let alloc = TrackedFram4k::new();
+    let mut source = PageTable::<T4kL4, _>::new(alloc).unwrap();
+    let mappings = [(0x20_0000, 0x40_0000), (0xffff_ffff_8000_0000, 0x60_0000)];
+    for (address, frame) in mappings {
+        map_page(&mut source, address, frame);
+    }
+    let mut snapshot = source.clone_private().unwrap();
+    assert_ne!(source.root_paddr(), snapshot.root_paddr());
+    let low = VirtAddr::from_usize(mappings[0].0);
+    snapshot.unmap(low, PAGE_SIZE).unwrap();
+    assert_eq!(source.translate_phys(low), Ok(mappings[0].1.into()));
+    drop(source);
+    let (high, frame) = mappings[1];
+    assert_eq!(snapshot.translate_phys(high.into()), Ok(frame.into()));
+}
+
+#[test]
 fn cloned_root_entries_preserve_non_present_leaves() {
     const PAGE: usize = 0x20_0000;
     const PHYS_PAGE: usize = 0x40_0000;
