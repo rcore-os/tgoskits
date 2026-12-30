@@ -2,7 +2,7 @@
 mod fp;
 
 #[cfg(feature = "task-yield")]
-use std::{format, thread, vec::Vec};
+use std::{format, vec::Vec};
 #[cfg(feature = "task-yield-contention")]
 use std::{
     sync::{
