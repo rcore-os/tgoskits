@@ -156,7 +156,7 @@ fn validate_arches(arches: &[String]) -> anyhow::Result<()> {
     for arch in arches {
         if !matches!(
             arch.as_str(),
-            "aarch64" | "riscv64" | "x86_64" | "loongarch64"
+            "aarch64" | "riscv32" | "riscv64" | "x86_64" | "loongarch64"
         ) || !unique.insert(arch)
         {
             bail!("unknown or duplicate suite architecture `{arch}`");
