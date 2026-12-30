@@ -59,28 +59,7 @@ impl DeliveryEdge {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => {
-                            return match send() {
-                                Ok(()) => {
-                                    let _ = state.compare_exchange(
-                                        sending,
-                                        epoch | STATE_ARMED,
-                                        Ordering::Release,
-                                        Ordering::Relaxed,
-                                    );
-                                    Ok(IpiNotification::Sent)
-                                }
-                                Err(error) => {
-                                    let _ = state.compare_exchange(
-                                        sending,
-                                        next_idle_epoch(observed) | STATE_FAILED,
-                                        Ordering::Release,
-                                        Ordering::Relaxed,
-                                    );
-                                    Err(error)
-                                }
-                            };
-                        }
+                        Ok(_) => return self.finish_send(epoch, send()),
                         Err(actual) => observed = actual,
                     }
                 }
@@ -102,6 +81,57 @@ impl DeliveryEdge {
 
     pub(super) fn delivery_failed(&self) -> bool {
         self.state.load(Ordering::Acquire) & STATE_MASK == STATE_FAILED
+    }
+
+    /// Only coalesce with a controller-accepted edge. Never wait for an
+    /// unfinished sender, which may still report a controller error.
+    pub(crate) fn notify_armed(
+        &self,
+        send: impl FnOnce() -> Result<(), IrqError>,
+    ) -> Result<IpiNotification, IrqError> {
+        // Pair publication with the target's acquiring claim even if we
+        // coalesce. A plain load could see an edge that was already drained.
+        let observed = self.state.fetch_or(0, Ordering::AcqRel);
+        if observed & STATE_MASK == STATE_ARMED {
+            return Ok(IpiNotification::Coalesced);
+        }
+        let epoch = observed & !STATE_MASK;
+        if matches!(observed & STATE_MASK, STATE_IDLE | STATE_FAILED)
+            && self
+                .state
+                .compare_exchange(
+                    observed,
+                    epoch | STATE_SENDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            return self.finish_send(epoch, send());
+        }
+        // Another sender owns this edge or the target has already claimed
+        // it. Send independently without modifying the new owner's state.
+        send().map(|()| IpiNotification::Sent)
+    }
+
+    fn finish_send(
+        &self,
+        epoch: usize,
+        result: Result<(), IrqError>,
+    ) -> Result<IpiNotification, IrqError> {
+        let next = if result.is_ok() {
+            epoch | STATE_ARMED
+        } else {
+            next_idle_epoch(epoch) | STATE_FAILED
+        };
+        // The target may have claimed the edge during the controller call.
+        let _ = self.state.compare_exchange(
+            epoch | STATE_SENDING,
+            next,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+        result.map(|()| IpiNotification::Sent)
     }
 
     pub(crate) fn claim(&self) {

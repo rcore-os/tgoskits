@@ -800,7 +800,7 @@ int main(int argc, char **argv)
         }
     }
 
-    stop_uvc_capture(&capture);
+    const bool capture_ok = stop_uvc_capture(&capture);
 
     double elapsed = monotonic_sec() - start;
     UvcCaptureCounters counters = capture_counters(state);
@@ -837,7 +837,7 @@ int main(int argc, char **argv)
         print_profile_summary(&profile_samples);
     }
 
-    if (release_ret == 0 && counters.captured > 0 && inferences > 0 && inference_errors == 0) {
+    if (capture_ok && release_ret == 0 && counters.captured > 0 && inferences > 0 && inference_errors == 0) {
         printf("UVC_RKNN_BENCH_DONE\n");
         return 0;
     }

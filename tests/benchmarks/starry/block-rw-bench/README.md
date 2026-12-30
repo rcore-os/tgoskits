@@ -1,13 +1,34 @@
 # block-rw-bench
 
-Starry board file-I/O validation with board-specific runtime parameters.
+Starry board file-I/O benchmark with a Linux baseline and board-specific runtime parameters.
 
-Run a profile with its explicit board config, for example:
+Run a paired profile with its explicit board config, for example:
+
+```bash
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask benchmark --os linux --test block-rw \
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
+  cargo xtask benchmark --os starry --test block-rw \
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
+)
+```
+
+两条命令通过临时文件传递板卡编号，在同一块板上分别运行 Linux 和 StarryOS。
+
+Linux uses an auto-login ordinary user shell and verifies `uname` and `/proc/version`; it never elevates privileges. The board must already allow access to the target block device and writes in the working directory, `HOME` and `/` must be on the same root device, and each run must upload the current helper rather than reuse an old program. Both sides need network access to download current-session assets and require `sha256sum` and `mktemp`; an offline board must not reuse an old persistent helper for unified pairing.
+
+For single-side protocol diagnostics, the underlying `cargo xtask starry app board -t benchmark/block-rw-bench ...` command remains available:
 
 ```bash
 cargo xtask starry app board -t benchmark/block-rw-bench \
   --board-config board-orangepi-5-plus.toml \
-  -b OrangePi-5-Plus
+  --board-type OrangePi-5-Plus
 ```
 
 Axbuild cross-compiles the static helper from `rust/`, uploads it as an ostool
@@ -18,8 +39,10 @@ is unavailable. It does not call `ip` to guess readiness. If neither helper
 can execute successfully, the wrapper emits only the failure marker and
 cannot produce the benchmark success marker.
 
-For a board whose Starry image has no network driver, build the same helper and
-connect to the board's default Linux without first booting Starry:
+`starry app board --linux-stage` 仅用于手工排查。配对测量需要两端分别上传本次生成的程序。
+For a board whose Starry image has no network
+driver, the diagnostic helper upload flow can still connect to the board's
+default Linux without first booting Starry:
 
 ```bash
 cargo xtask starry app board -t benchmark/block-rw-bench \

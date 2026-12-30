@@ -104,7 +104,7 @@ fn map_irq_error(err: IrqError) -> KlibError {
         IrqError::Busy | IrqError::InIrqContext => KlibError::ResourceBusy,
         IrqError::NoMemory => KlibError::NoMemory,
         IrqError::NotFound => KlibError::NotFound,
-        IrqError::Controller => KlibError::Io,
+        IrqError::Controller | IrqError::Quarantined => KlibError::Io,
     }
 }
 
@@ -243,11 +243,10 @@ impl_trait! {
             ax_time::try_init_epoch_offset(epoch_time_nanos)
         }
 
-        /// Enable or disable the specified IRQ line.
-        ///
-        /// This forwards to `ax_irq::set_enable`.
+        /// Retain the legacy ABI only for CPU-local control. Managed
+        /// devices use the registration-handle enable and disable operations.
         fn irq_set_enable(_irq: IrqId, _enabled: bool) -> KlibResult {
-            ax_irq::set_enable(_irq, _enabled).map_err(map_irq_error)
+            ax_irq::set_local_irq_enabled(_irq, _enabled).map_err(map_irq_error)
         }
 
         fn irq_request_shared(

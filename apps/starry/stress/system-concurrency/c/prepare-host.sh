@@ -8,6 +8,7 @@ cd qemu/standard/system
 # Copy the actual sources into the hashed host inputs of this app.
 cp -R ipc/test-rawmutex-handoff \
     fs/test-vfs-concurrent-path-ops \
+    devices/dynamic-debug-control \
     devices/test-tty-foreground-read \
     fs/sigkill-fcntl-race \
     ipc/sigkill-epoll-race \

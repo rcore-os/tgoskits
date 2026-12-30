@@ -38,22 +38,10 @@ exactly one `LTP_HACKBENCH_SMOKE_PASSED`.
 
 ## Performance benchmark
 
-Select the x86_64-only benchmark profile explicitly when performance data is
-required. The benchmark variant is kept with the nightly measurement under
-`tests/benchmarks/starry/qemu/ltp-hackbench`, so it is selected as
-`-t benchmark/qemu/ltp-hackbench`; this directory only keeps the smoke profiles
-and the payload they build.
+性能基准的源码和脚本位于 [tests/benchmarks/starry/qemu/ltp-hackbench](../../../../tests/benchmarks/starry/qemu/ltp-hackbench/)。功能测试通过相对链接复用同一份源码和脚本。
 
 ```bash
-(
-  set -eo pipefail
-  mkdir -p target/ltp-hackbench
-  cargo xtask starry app qemu \
-    -t benchmark/qemu/ltp-hackbench \
-    --arch x86_64 \
-    --qemu-config qemu-x86_64-benchmark.toml \
-    2>&1 | tee target/ltp-hackbench/current-performance.log
-)
+cargo xtask benchmark --os starry --test ltp-hackbench
 ```
 
 For both process and thread mode, the benchmark performs one warmup and five

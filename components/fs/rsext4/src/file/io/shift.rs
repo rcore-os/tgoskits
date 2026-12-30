@@ -325,121 +325,141 @@ fn transform_extents(
     old_extents: &[Ext4Extent],
     transform: ExtentRangeTransform,
 ) -> Ext4Result<TransformedExtents> {
-    let mut new_extents = Vec::new();
-    let mut removed_data = Vec::new();
+    let mut output = TransformedExtents {
+        mappings: Vec::new(),
+        released_data: Vec::new(),
+    };
     for extent in old_extents {
-        let extent_start = u64::from(extent.ee_block);
-        let extent_end = extent_start
-            .checked_add(u64::from(extent.len()))
-            .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:logical_overflow"))?;
-        match transform {
-            ExtentRangeTransform::Collapse { start, end } => {
-                let shift = end
-                    .checked_sub(start)
-                    .ok_or_else(|| Ext4Error::invalid_input().with_operation("extent:collapse"))?;
-                if extent_end <= start {
-                    push_extent_slice(&mut new_extents, extent, extent_start, 0, extent.len())?;
-                } else if extent_start >= end {
-                    push_extent_slice(
-                        &mut new_extents,
-                        extent,
-                        extent_start
-                            .checked_sub(shift)
-                            .ok_or_else(Ext4Error::overflow)?,
-                        0,
-                        extent.len(),
-                    )?;
-                } else {
-                    if extent_start < start {
-                        let left_len = u32::try_from(start - extent_start)
-                            .map_err(|_| Ext4Error::overflow())?;
-                        push_extent_slice(&mut new_extents, extent, extent_start, 0, left_len)?;
-                    }
-
-                    let removed_start = core::cmp::max(extent_start, start);
-                    let removed_end = core::cmp::min(extent_end, end);
-                    if removed_start < removed_end {
-                        let physical_offset = u32::try_from(removed_start - extent_start)
-                            .map_err(|_| Ext4Error::overflow())?;
-                        let physical_start =
-                            AbsoluteBN::new(extent.start_block()).checked_add(physical_offset)?;
-                        let count = u32::try_from(removed_end - removed_start)
-                            .map_err(|_| Ext4Error::overflow())?;
-                        removed_data.push((physical_start, count));
-                    }
-
-                    if extent_end > end {
-                        let physical_offset =
-                            u32::try_from(end - extent_start).map_err(|_| Ext4Error::overflow())?;
-                        let right_len =
-                            u32::try_from(extent_end - end).map_err(|_| Ext4Error::overflow())?;
-                        push_extent_slice(
-                            &mut new_extents,
-                            extent,
-                            end.checked_sub(shift).ok_or_else(Ext4Error::overflow)?,
-                            physical_offset,
-                            right_len,
-                        )?;
-                    }
-                }
-            }
-            ExtentRangeTransform::Insert { start, len } => {
-                if extent_end <= start {
-                    push_extent_slice(&mut new_extents, extent, extent_start, 0, extent.len())?;
-                } else if extent_start >= start {
-                    push_extent_slice(
-                        &mut new_extents,
-                        extent,
-                        extent_start
-                            .checked_add(len)
-                            .ok_or_else(Ext4Error::file_too_large)?,
-                        0,
-                        extent.len(),
-                    )?;
-                } else {
-                    let left_len =
-                        u32::try_from(start - extent_start).map_err(|_| Ext4Error::overflow())?;
-                    push_extent_slice(&mut new_extents, extent, extent_start, 0, left_len)?;
-                    let right_len =
-                        u32::try_from(extent_end - start).map_err(|_| Ext4Error::overflow())?;
-                    push_extent_slice(
-                        &mut new_extents,
-                        extent,
-                        start
-                            .checked_add(len)
-                            .ok_or_else(Ext4Error::file_too_large)?,
-                        left_len,
-                        right_len,
-                    )?;
-                }
-            }
-        }
+        output.append(extent, transform)?;
     }
-    Ok(TransformedExtents {
-        mappings: new_extents,
-        released_data: removed_data,
-    })
+    Ok(output)
 }
 
-fn push_extent_slice(
-    output: &mut Vec<Ext4Extent>,
+impl TransformedExtents {
+    fn append(&mut self, extent: &Ext4Extent, transform: ExtentRangeTransform) -> Ext4Result<()> {
+        // An insertion cuts at a single point and releases no data.
+        let (start, end) = match transform {
+            ExtentRangeTransform::Collapse { start, end } => {
+                if start > end {
+                    return Err(Ext4Error::invalid_input().with_operation("extent:collapse"));
+                }
+                (start, end)
+            }
+            ExtentRangeTransform::Insert { start, .. } => (start, start),
+        };
+        let extent_start = u64::from(extent.ee_block);
+        let extent_end = extent_start + u64::from(extent.len());
+        if extent_end <= start {
+            self.mappings.push(*extent);
+            return Ok(());
+        }
+
+        let cut_start = start.max(extent_start);
+        let cut_end = end.clamp(extent_start, extent_end);
+        let left_len =
+            u32::try_from(cut_start - extent_start).map_err(|_| Ext4Error::overflow())?;
+        let right_offset =
+            u32::try_from(cut_end - extent_start).map_err(|_| Ext4Error::overflow())?;
+        let right_len = extent.len() - right_offset;
+
+        // Validate both slices before publishing either the mappings or the
+        // blocks to release. The suffix alone can need a new physical start.
+        let left = if left_len == 0 {
+            None
+        } else {
+            Some(extent_slice(extent, extent_start, 0, left_len)?)
+        };
+        let right = if right_len == 0 {
+            None
+        } else {
+            let shifted_start = match transform {
+                ExtentRangeTransform::Collapse { .. } => cut_end - (end - start),
+                ExtentRangeTransform::Insert { len, .. } => cut_end
+                    .checked_add(len)
+                    .ok_or_else(Ext4Error::file_too_large)?,
+            };
+            Some(extent_slice(
+                extent,
+                shifted_start,
+                right_offset,
+                right_len,
+            )?)
+        };
+        if left_len < right_offset {
+            let first = AbsoluteBN::new(extent.start_block()).checked_add(left_len)?;
+            self.released_data.push((first, right_offset - left_len));
+        }
+        self.mappings.extend(left);
+        self.mappings.extend(right);
+        Ok(())
+    }
+}
+
+fn extent_slice(
     original: &Ext4Extent,
     logical_start: u64,
     physical_offset: u32,
     len: u32,
-) -> Ext4Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
+) -> Ext4Result<Ext4Extent> {
     let logical_start = u32::try_from(logical_start).map_err(|_| Ext4Error::file_too_large())?;
-    let physical_start = AbsoluteBN::new(original.start_block()).checked_add(physical_offset)?;
-    let mut extent = *original;
-    extent.ee_block = logical_start;
-    extent.ee_len = original
-        .build_len_like(len)
-        .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:range_slice"))?;
-    extent.ee_start_lo = physical_start.raw() as u32;
-    extent.ee_start_hi = (physical_start.raw() >> 32) as u16;
-    output.push(extent);
-    Ok(())
+    let physical = AbsoluteBN::new(original.start_block()).checked_add(physical_offset)?;
+    original
+        .with_range(logical_start, physical.raw(), len)
+        .ok_or_else(|| {
+            let operation = if physical.raw() > Ext4Extent::MAX_PHYSICAL_START {
+                "extent:physical_overflow"
+            } else {
+                "extent:range_slice"
+            };
+            Ext4Error::corrupted().with_operation(operation)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_shift_keeps_mappings_and_release_plan_unchanged() {
+        let limit = 1u64 << 48;
+        let original = Ext4Extent::new(4, limit - 3, 0x8006);
+        let previous = Ext4Extent::new(0, 20, 1);
+        let released = (AbsoluteBN::new(21), 1);
+        let mut plan = TransformedExtents {
+            mappings: alloc::vec![previous],
+            released_data: alloc::vec![released],
+        };
+
+        for transform in [
+            ExtentRangeTransform::Collapse { start: 4, end: 7 },
+            ExtentRangeTransform::Collapse { start: 5, end: 9 },
+            ExtentRangeTransform::Insert { start: 7, len: 2 },
+            ExtentRangeTransform::Insert { start: 9, len: 2 },
+        ] {
+            assert_eq!(
+                plan.append(&original, transform),
+                Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"))
+            );
+            assert_eq!(plan.mappings, [previous]);
+            assert_eq!(plan.released_data, [released]);
+        }
+
+        plan.append(
+            &original,
+            ExtentRangeTransform::Collapse { start: 5, end: 6 },
+        )
+        .unwrap();
+        assert_eq!(
+            plan.mappings,
+            [
+                previous,
+                Ext4Extent::new(4, limit - 3, 0x8001),
+                Ext4Extent::new(5, limit - 1, 0x8004),
+            ]
+        );
+        assert_eq!(
+            plan.released_data,
+            [released, (AbsoluteBN::new(limit - 2), 1)]
+        );
+    }
 }

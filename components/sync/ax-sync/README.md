@@ -34,7 +34,9 @@
 
 ### 2.1 从第三方实现接入
 
-通过锁族的 `#[impl_extern_trait] unsafe impl` 直接实现最低能力，或使用 `bind_mutex!(unsafe Type)`、`bind_spin_lock!(unsafe Type)`、`bind_rwlock!(unsafe Type)` 接入 `lock_api` 0.5。宏要求 Raw 类型满足 `Send + Sync + 'static`，并在编译期检查对象及每次获取的 Guard 容量、对齐和类型。每次获取最多内联两个 `usize` 的 Guard 载荷，额外上下文状态单独存放。存储容量由本族原生状态决定；超限实现应由 OS 提供小型句柄，而不是在 ax-sync 内部增加分配。
+通过锁族的 `#[impl_extern_trait] unsafe impl` 直接实现最低能力，或使用 `bind_mutex!(unsafe Type)`、`bind_spin_lock!(unsafe Type)`、`bind_rwlock!(unsafe Type)` 接入 `lock_api` 0.5。宏要求 Raw 类型满足 `Send + Sync + 'static`，并在编译期检查对象及每次获取的 Guard 容量、对齐和类型。每次获取最多内联两个 `usize` 的 Guard 载荷，额外上下文状态单独存放。各锁族独立限定容量，超限实现应由 OS 提供小型句柄。
+
+`mutex` 不要求目标支持 64 位原子操作。互斥锁为后端预留 8 字节对齐的内联空间，32 位目标为 48 字节，64 位目标为 72 字节。原生绑定由 `ax-runtime` 检查容量和对齐，`ax-task` 定义并析构整个 PI 对象。普通调用方无需选择原子兼容包。
 
 第三方类型的 `INIT` 不一定是全零。动态构造用 `new_initialized(value)`；`const new` 构造的静态对象需要在共享前独占调用 `init_backend`，原生 const-ready 后端不需要这一步。未预热时 `try_*` 返回 `None`、`is_locked` 返回 `false`、阻塞获取明确报错。用户不必手动初始化业务库内部构造的动态锁。
 

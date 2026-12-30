@@ -76,7 +76,7 @@ ax_net::init_network(runtime, ports, config);
 ### 2.2 IRQ 适配
 
 `RuntimeNetIrqRegistrar` 只接受显式 `owner_cpu`。每个 action 使用
-`NonReentrant + AutoEnable::No + IrqAffinity::Fixed(owner_cpu)` 注册，并返回记录
+`NonReentrant + AutoEnable::No + IrqPlacement::Fixed(owner_cpu)` 注册，并返回记录
 CPU 的 move-only lease。shared `IrqId` affinity 不一致、fixed routing 不可用或
 registration 返回错误时，builder 反向 mask/synchronize 并拒绝发布。同步成功才让固定核
 worker 执行 driver shutdown；同步失败则把 callback lease 与 executor backing 整体隔离。

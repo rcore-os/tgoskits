@@ -11,7 +11,7 @@ use crate::{
     },
     crc32c::ext4_superblock_has_metadata_csum,
     dir::{DirectoryEntryToInsert, DirectoryInsertion, FileName, MountedDirectoryRead},
-    disknode::Ext4Inode,
+    disknode::{Ext4Extent, Ext4Inode},
     endian::{DiskFormat, read_u16_le, read_u32_le, write_u16_le, write_u32_le},
     entries::{
         Ext4DirEntry2, Ext4DirEntryTail, Ext4DxEntry, Ext4DxRootInfo,
@@ -1122,22 +1122,23 @@ fn append_directory_block<B: BlockIo>(
     let updated_blocks = blocks_count
         .checked_add(block_size as u64 / 512)
         .ok_or_else(Ext4Error::overflow)?;
-    let mut accounting_check = *parent_inode;
-    accounting_check.set_blocks_count(updated_blocks, block_size as u32, huge_file_feature)?;
-
-    let new_block = fs.alloc_block(device)?;
     // Account the data block before the extent tree adds any split/index
-    // blocks. Writing the pre-insertion count afterward would erase those
-    // metadata increments. The enclosing metadata transaction owns rollback.
-    parent_inode.set_blocks_count(updated_blocks, block_size as u32, huge_file_feature)?;
-    if fs.superblock.has_extents() && parent_inode.uses_extents() {
-        let extent = crate::disknode::Ext4Extent::new(new_logical, new_block.raw(), 1);
-        ExtentTree::with_filesystem(parent_inode, fs, parent_ino)
+    // blocks. The enclosing metadata transaction owns rollback after insertion.
+    let mut updated = *parent_inode;
+    updated.set_blocks_count(updated_blocks, block_size as u32, huge_file_feature)?;
+    let new_block = fs.alloc_block(device)?;
+    if fs.superblock.has_extents() && updated.uses_extents() {
+        let Some(extent) = Ext4Extent::try_new(new_logical, new_block.raw(), 1, false) else {
+            fs.free_block(device, new_block)?;
+            return Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"));
+        };
+        ExtentTree::with_filesystem(&mut updated, fs, parent_ino)
             .insert_extent(fs, extent, device)?;
     } else {
-        parent_inode.i_block[old_blocks] = new_block.to_u32()?;
+        updated.i_block[old_blocks] = new_block.to_u32()?;
     }
-    parent_inode.set_size(new_size as u64);
+    updated.set_size(new_size as u64);
+    *parent_inode = updated;
     Ok((new_logical, new_block))
 }
 

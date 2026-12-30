@@ -34,6 +34,37 @@ async fn main() -> anyhow::Result<()> {
     program.attach("raw_syscalls", "sys_enter")?;
     log::info!("attached raw_syscalls:sys_enter tracepoint");
 
+    // Issue exactly one raw write(2) inside the counting window and require it
+    // to succeed. The probe must record this syscall under libc::SYS_write (1
+    // on x86_64, 64 on aarch64/riscv64/loongarch64); a probe filter that drops
+    // this id turns the check below into a hard failure.
+    let payload = b"syscall_count\n";
+    // SAFETY: `c"/dev/null"` is a NUL-terminated string literal with no
+    // interior NUL bytes, and the pointer stays valid for the duration of the
+    // call, so `libc::open` only reads a well-formed path.
+    let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
+    if null_fd < 0 {
+        anyhow::bail!(
+            "failed to open /dev/null for the write probe: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    // SAFETY: `null_fd` is a valid open descriptor: the `libc::open` call above
+    // succeeded and the fd has not been closed yet. `payload.as_ptr()` and
+    // `payload.len()` describe the same initialized, readable buffer, which is
+    // not moved or mutated and stays valid until the synchronous call returns.
+    let written =
+        unsafe { libc::syscall(libc::SYS_write, null_fd, payload.as_ptr(), payload.len()) };
+    // SAFETY: `null_fd` was opened by this function, is still valid because it
+    // has not been closed before, and is closed exactly once here.
+    unsafe { libc::close(null_fd) };
+    if written != payload.len() as libc::c_long {
+        anyhow::bail!(
+            "raw write(2) to /dev/null failed: wrote {written} of {} bytes",
+            payload.len()
+        );
+    }
+
     for _ in 0..64 {
         unsafe {
             libc::getpid();
@@ -41,12 +72,22 @@ async fn main() -> anyhow::Result<()> {
         time::sleep(time::Duration::from_millis(10)).await;
     }
 
+    let write_id = libc::SYS_write as u32;
+    let getpid_id = libc::SYS_getpid as u32;
     let syscall_list: HashMap<_, u32, u32> = HashMap::try_from(ebpf.map("SYSCALL_LIST").unwrap())?;
     let mut total = 0u32;
     let mut distinct = 0u32;
+    let mut write_count = 0u32;
+    let mut getpid_count = 0u32;
     for item in syscall_list.iter() {
         let (key, value) = item?;
         println!("syscall: {key}, count: {value}");
+        if key == getpid_id {
+            getpid_count = value;
+        }
+        if key == write_id {
+            write_count = value;
+        }
         total = total.saturating_add(value);
         distinct += 1;
     }
@@ -55,7 +96,24 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("SYSCALL_COUNT_FAIL: no syscall records were captured");
     }
 
-    println!("SYSCALL_COUNT_PASS: {total} records across {distinct} syscall ids");
+    // Sanity: the capture pipeline itself must have recorded the getpid(2)
+    // control calls made above.
+    if getpid_count == 0 {
+        anyhow::bail!(
+            "SYSCALL_COUNT_FAIL: getpid(2) (id {getpid_id}) control was not recorded; syscall capture is broken"
+        );
+    }
+
+    // Regression: the successful raw write(2) above must appear in the map.
+    if write_count == 0 {
+        anyhow::bail!(
+            "SYSCALL_COUNT_FAIL: successful write(2) (id {write_id}) inside the counting window was not recorded; the probe filter drops it"
+        );
+    }
+
+    println!(
+        "SYSCALL_COUNT_PASS: {total} records across {distinct} syscall ids (getpid id {getpid_id}: {getpid_count}, write id {write_id}: {write_count})"
+    );
 
     Ok(())
 }

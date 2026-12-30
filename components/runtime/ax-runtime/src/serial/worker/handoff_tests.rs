@@ -82,7 +82,11 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
     // retaining the same order when the subscriber's ring fills mid-stream.
     let mut received = Vec::new();
     for _ in 0..2 {
-        worker.service_rx(RxPath::Port);
+        worker.service_rx(
+            RxPath::Port,
+            #[cfg(feature = "fault-injection")]
+            false,
+        );
         let mut chunk = [RxItem::default(); 4];
         let count = input.drain(&mut chunk);
         for item in &chunk[..count] {
@@ -153,6 +157,7 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         faulted: AtomicBool::new(false),
         startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
+        irq_disable_busy: AtomicBool::new(false),
     });
     shared.set_started(true);
     shared.ingress.start_accepting();
@@ -256,7 +261,7 @@ fn drain_reports_transmission_or_shutdown_to_the_submitter() {
             worker.progress_tx_drain();
             assert!(worker.pending_drain.is_some());
             if stop {
-                worker.shutdown_port();
+                worker.shutdown_port().unwrap();
             } else {
                 wire.room.store(6, Ordering::Relaxed);
                 worker.service_tx();
@@ -277,7 +282,7 @@ fn drain_reports_transmission_or_shutdown_to_the_submitter() {
 fn shutdown_only_accesses_a_started_uart() {
     let (runtime, mut worker, wire) = fixture();
     runtime.shared.set_started(false);
-    worker.shutdown_port();
+    worker.shutdown_port().unwrap();
     assert_eq!(worker.discard_rx(), Err(RuntimeError::SerialNotStarted));
     assert_eq!(worker.discard_tx(), Err(RuntimeError::SerialNotStarted));
     assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 0);
@@ -290,12 +295,37 @@ fn shutdown_only_accesses_a_started_uart() {
             .publish_log(0, meta, format_args!("queued before stop"))
             .published()
     );
-    worker.shutdown_port();
+    let shutdown = |worker: &mut SerialWorker| {
+        runtime.shared.control.submit(ControlOp::Shutdown, || {
+            worker.process_control_commands();
+        })
+    };
+    // A concurrent route change prevents disable even though the UART
+    // itself can stop. Retrying must not touch the dormant hardware.
+    runtime
+        .shared
+        .irq_disable_busy
+        .store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        assert_eq!(
+            shutdown(&mut worker),
+            Err(RuntimeError::Irq(ax_irq::IrqError::Busy))
+        );
+        assert!(!runtime.shared.started());
+        assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 2);
+        assert!(!worker.logs_serviceable());
+    }
+    assert_eq!(
+        worker.start_port(PortStart::Configure(&Config::new())),
+        Err(RuntimeError::Irq(ax_irq::IrqError::Busy))
+    );
     assert!(!runtime.shared.started());
     assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 2);
-    assert!(!worker.logs_serviceable());
-
-    worker.shutdown_port();
+    runtime
+        .shared
+        .irq_disable_busy
+        .store(false, Ordering::Relaxed);
+    shutdown(&mut worker).unwrap();
     assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 2);
 
     worker
@@ -310,7 +340,7 @@ fn shutdown_only_accesses_a_started_uart() {
 fn restart_replaces_the_recorded_startup_baudrate() {
     let (runtime, mut worker, _) = fixture();
     for baudrate in [Some(115_200), Some(230_400), None] {
-        worker.shutdown_port();
+        worker.shutdown_port().unwrap();
         let mut config = Config::new();
         if let Some(baudrate) = baudrate {
             config = config.baudrate(baudrate);

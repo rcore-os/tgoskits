@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::{Deref, DerefMut};
 
 pub use irq_framework::{IrqAffinity, IrqError, IrqId};
@@ -153,6 +153,14 @@ impl MsiRequest {
     }
 }
 
+/// Checks a closed vector on its former hardware receivers. Run without
+/// device or provider locks. Failure leaves the vector reserved.
+pub trait ReceiverFence: Send + Sync {
+    /// Confirm that no earlier hardware delivery can reach a reused vector.
+    /// Success applies only to the closed allocation that issued this fence.
+    fn drain(&self) -> Result<(), IrqError>;
+}
+
 /// MSI provider operations for allocating, programming, and freeing vectors.
 pub trait Interface: DriverGeneric {
     /// Allocates exactly `request.vector_count` vectors for `request.device`.
@@ -177,6 +185,26 @@ pub trait Interface: DriverGeneric {
         _affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
+    }
+
+    /// Prevents new dispatches after the caller has masked this vector.
+    /// Return false while a previously admitted interrupt is still active.
+    /// Implementations must not wait while holding the provider lock.
+    fn quiesce_vector(&mut self, vector: &MsiVector) -> Result<bool, IrqError> {
+        if vector.irq != vector.parent_irq {
+            return Err(IrqError::Unsupported);
+        }
+        Ok(true)
+    }
+
+    /// Returns any hardware drain needed after closing software dispatch.
+    /// Providers reusing hardware identifiers must reject a direct free until
+    /// the drain succeeds. Non-recycling providers need no additional fence.
+    fn receiver_fence(
+        &self,
+        _vector: &MsiVector,
+    ) -> Result<Option<Arc<dyn ReceiverFence>>, IrqError> {
+        Ok(None)
     }
 
     /// Releases a previously allocated vector set.
@@ -243,6 +271,21 @@ impl Msi {
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
         self.inner.set_vector_affinity(vector, affinity)
+    }
+
+    /// Closes all routes after the mask has reached the device. On false,
+    /// release the provider lock before retrying so handlers can finish.
+    /// On true, perform any [receiver fence](Interface::receiver_fence)
+    /// outside that lock before freeing the vectors.
+    pub fn quiesce(&mut self, allocation: &MsiAllocation) -> Result<bool, IrqError> {
+        if allocation.provider != self.provider {
+            return Err(IrqError::InvalidIrq);
+        }
+        let mut drained = true;
+        for vector in allocation.vectors() {
+            drained &= self.inner.quiesce_vector(vector)?;
+        }
+        Ok(drained)
     }
 
     /// Releases `allocation` after verifying that it belongs to this provider.

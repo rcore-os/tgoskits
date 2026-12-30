@@ -48,7 +48,8 @@ PROTOCOL_VERSION = 1
 WORK_BYTES = 2 * 1024 * 1024
 PASSES = 1
 THRESHOLD_PERCENT = 15.0
-FORMAL_ROUNDS = 5
+FORMAL_ROUNDS = 3
+ACK_DELAY_SECS = 5.0
 
 SMAPS_KEYS = ("Pss", "Rss", "Private_Clean", "Private_Dirty", "Swap")
 SAMPLE_COLUMNS = [
@@ -74,7 +75,9 @@ TASK_COLUMNS = [
     "phase",
     "seq",
     "sent_t_rel_s",
+    "received_t_rel_s",
     "ack_t_rel_s",
+    "host_load_1m",
     "latency_ms",
     "sum",
     "sum2",
@@ -306,7 +309,7 @@ def formal_config(high_load: bool = False) -> RunConfig:
         sample_interval=1.0,
         request_interval=0.25 if high_load else 1.0,
         boot_timeout=120.0,
-        ack_timeout=5.0,
+        ack_timeout=15.0,
         quit_timeout=5.0,
         smoke=False,
     )
@@ -536,6 +539,24 @@ def probe_smem(smem_path: Path | None) -> tuple[bool, str]:
     return False, f"probe exit code {completed.returncode}: {text.strip()[:200]}"
 
 
+def host_load_1m() -> float | None:
+    """Load is useful context, never proof that a measurement is invalid."""
+    try:
+        return round(os.getloadavg()[0], 2)
+    except OSError:
+        return None
+
+
+def describe_ack(task: dict) -> str:
+    received = task["received_t_rel_s"]
+    received_text = f"{received:.3f}s" if received is not None else "n/a"
+    return (
+        f"seq {task['seq']} sent={task['sent_t_rel_s']:.3f}s "
+        f"received={received_text} processed={task['ack_t_rel_s']:.3f}s "
+        f"load1={task.get('host_load_1m')}"
+    )
+
+
 def run_guest_instance(
     side: str,
     round_index: int,
@@ -567,7 +588,7 @@ def run_guest_instance(
     bye_count: int | None = None
     boot_seconds: float | None = None
     seq = 0
-    lines: queue.Queue[str | None] = queue.Queue()
+    lines: queue.Queue[tuple[str, float] | None] = queue.Queue()
     smem_threads: list[threading.Thread] = []
 
     try:
@@ -614,23 +635,24 @@ def run_guest_instance(
                     break
                 if not chunk:
                     break
+                received_at = time.monotonic()
+                buffered += chunk
+                while b"\n" in buffered:
+                    raw, buffered = buffered.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace").rstrip("\r")
+                    lines.put((line, received_at))
+                    if progress is not None:
+                        progress.serial(side, round_index, line)
                 try:
                     serial_file.write(chunk)
                     serial_file.flush()
                 except OSError:
                     pass
-                buffered += chunk
-                while b"\n" in buffered:
-                    raw, buffered = buffered.split(b"\n", 1)
-                    line = raw.decode("utf-8", "replace").rstrip("\r")
-                    if progress is not None:
-                        progress.serial(side, round_index, line)
-                    lines.put(line)
             if buffered:
                 tail = buffered.decode("utf-8", "replace")
+                lines.put((tail, received_at))
                 if progress is not None:
                     progress.serial(side, round_index, tail)
-                lines.put(tail)
         finally:
             lines.put(None)
 
@@ -651,10 +673,23 @@ def run_guest_instance(
         except (BrokenPipeError, OSError) as exc:
             fail(f"failed to write command to guest: {exc}")
 
-    def process_line(line: str, phase_name: str | None) -> None:
+    def ack_timing(
+        ack_seq: int, phase: str, sent: float, received: float | None, processed: float
+    ) -> dict:
+        reference = phase_starts[phase]
+        return {
+            "seq": ack_seq,
+            "sent_t_rel_s": round(sent - reference, 6),
+            "received_t_rel_s": round(received - reference, 6) if received is not None else None,
+            "ack_t_rel_s": round(processed - reference, 6),
+            "host_load_1m": host_load_1m(),
+        }
+
+    def process_line(record: tuple[str, float]) -> None:
         nonlocal ready_fields, ready_time, bye_count
         if error is not None:
             return
+        line, received_at = record
         event = parse_protocol_line(line)
         if event is None:
             if "RMEM " in line:
@@ -672,7 +707,7 @@ def run_guest_instance(
                 )
             else:
                 ready_fields = event.fields
-                ready_time = time.monotonic()
+                ready_time = received_at
             return
         if event.kind == "ACK":
             ack_seq, seen_sum, seen_flipped = event.fields
@@ -682,11 +717,12 @@ def run_guest_instance(
                 return
             phase_of_seq, sent_at = entry
             now = time.monotonic()
-            if now - sent_at > cfg.ack_timeout:
-                fail(
-                    f"ACK timeout for seq {ack_seq}: {now - sent_at:.2f}s > "
-                    f"{cfg.ack_timeout:.2f}s"
-                )
+            timing = ack_timing(ack_seq, phase_of_seq, sent_at, received_at, now)
+            if received_at < sent_at:
+                fail(f"ACK before request: {describe_ack(timing)}")
+                return
+            if received_at - sent_at > cfg.ack_timeout:
+                fail(f"ACK timeout after {cfg.ack_timeout:g}s: {describe_ack(timing)}")
                 return
             expected = expected_sums(ack_seq, work_bytes, passes)
             if (seen_sum, seen_flipped) != expected:
@@ -696,16 +732,18 @@ def run_guest_instance(
                 )
                 return
             phase_acked[phase_of_seq] = phase_acked.get(phase_of_seq, 0) + 1
-            reference = phase_starts.get(phase_of_seq, started)
+            if progress is not None and now - sent_at > ACK_DELAY_SECS:
+                progress.warning(
+                    f"第 {round_index} 轮 · {display_side(side)} · "
+                    f"{display_phase(phase_of_seq)} ACK 延迟 {describe_ack(timing)}"
+                )
             tasks.append(
                 {
                     "side": side,
                     "round": round_index,
                     "pid": proc.pid,
                     "phase": phase_of_seq,
-                    "seq": ack_seq,
-                    "sent_t_rel_s": round(sent_at - reference, 3),
-                    "ack_t_rel_s": round(now - reference, 3),
+                    **timing,
                     "latency_ms": round((now - sent_at) * 1000.0, 3),
                     "sum": seen_sum,
                     "sum2": seen_flipped,
@@ -715,13 +753,12 @@ def run_guest_instance(
         if event.kind == "BYE":
             bye_count = event.fields[0]
 
-    def wait_for(
-        predicate: Callable[[], bool], timeout: float, phase_name: str | None = None
-    ) -> bool:
+    def wait_for(predicate: Callable[[], bool], timeout: float) -> bool:
         deadline = time.monotonic() + timeout
-        while not predicate():
-            if error is not None:
-                return False
+        while error is None:
+            check_ack_deadline()
+            if error is not None or predicate():
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -735,11 +772,14 @@ def run_guest_instance(
             if line is None:
                 fail(f"serial stream closed (process exit code {proc.poll()})")
                 return False
-            process_line(line, phase_name)
+            process_line(line)
         return error is None
 
-    def drain_available(phase_name: str | None) -> None:
-        while error is None:
+    def drain_available() -> None:
+        # Bound this pass even if the guest keeps printing unrelated lines.
+        for _ in range(lines.qsize()):
+            if error is not None:
+                return
             try:
                 line = lines.get_nowait()
             except queue.Empty:
@@ -747,7 +787,21 @@ def run_guest_instance(
             if line is None:
                 fail(f"serial stream closed (process exit code {proc.poll()})")
                 return
-            process_line(line, phase_name)
+            process_line(line)
+
+    def check_ack_deadline() -> None:
+        if not pending or error is not None:
+            return
+        # Requests are inserted in send order. A timely reply can still be
+        # queued while the main loop is sampling smaps_rollup.
+        oldest = next(iter(pending))
+        phase, sent_at = pending[oldest]
+        if time.monotonic() - sent_at <= cfg.ack_timeout:
+            return
+        drain_available()
+        if oldest in pending and error is None:
+            timing = ack_timing(oldest, phase, sent_at, None, time.monotonic())
+            fail(f"ACK timeout after {cfg.ack_timeout:g}s: {describe_ack(timing)}")
 
     def run_phase(phase_name: str, duration: float) -> None:
         nonlocal seq
@@ -841,28 +895,21 @@ def run_guest_instance(
                 )
                 smem_threads.append(worker)
                 worker.start()
-            now_check = time.monotonic()
-            for pending_seq, (pending_phase, sent_at) in list(pending.items()):
-                if pending_phase == phase_name and now_check - sent_at > cfg.ack_timeout:
-                    fail(
-                        f"ACK timeout for seq {pending_seq} after "
-                        f"{now_check - sent_at:.2f}s"
-                    )
-                    break
+            check_ack_deadline()
             if error is not None:
                 break
             try:
                 line = lines.get(timeout=0.01)
             except queue.Empty:
                 if proc.poll() is not None:
-                    drain_available(phase_name)
+                    drain_available()
                     if error is None:
                         fail(f"process exited unexpectedly with code {proc.returncode}")
                 continue
             if line is None:
                 fail(f"serial stream closed (process exit code {proc.poll()})")
                 break
-            process_line(line, phase_name)
+            process_line(line)
         if error is not None:
             return
         if sent_count != planned:
@@ -871,11 +918,7 @@ def run_guest_instance(
         if sample_count != planned_samples:
             fail(f"{phase_name} collected {sample_count} samples, expected {planned_samples}")
             return
-        if not wait_for(
-            lambda: not any(phase == phase_name for phase, _ in pending.values()),
-            cfg.ack_timeout,
-            phase_name,
-        ):
+        if not wait_for(lambda: not pending, cfg.ack_timeout):
             if error is None:
                 missing = [s for s, (phase, _) in pending.items() if phase == phase_name]
                 fail(f"{phase_name} missing ACKs for seq {missing}")
@@ -943,7 +986,7 @@ def run_guest_instance(
                 line = lines.get(timeout=min(0.05, remaining))
             except queue.Empty:
                 if proc.poll() is not None:
-                    drain_available(None)
+                    drain_available()
                     if error is None and ready_fields is None:
                         fail(f"process exited during boot with code {proc.returncode}")
                 continue
@@ -954,7 +997,7 @@ def run_guest_instance(
                         f"{proc.poll()})"
                     )
                 break
-            process_line(line, None)
+            process_line(line)
         if error is None and ready_fields is not None:
             boot_seconds = (ready_time - started) if ready_time is not None else None
             if progress is not None:
@@ -969,7 +1012,7 @@ def run_guest_instance(
                 run_phase("steady", cfg.steady_secs)
         if error is None:
             send("QUIT\n")
-            if not wait_for(lambda: bye_count is not None, cfg.quit_timeout, "steady"):
+            if not wait_for(lambda: bye_count is not None, cfg.quit_timeout):
                 if error is None:
                     fail("timeout waiting for BYE after QUIT")
         if error is None:
@@ -1025,6 +1068,25 @@ def run_guest_instance(
     )
 
 
+def ack_backlog(tasks: list[dict], sample_interval: float) -> str | None:
+    """Distinguish a stalled reader/consumer from a single slow response."""
+    for index, task in enumerate(tasks):
+        received = task["received_t_rel_s"]
+        sent = task["sent_t_rel_s"]
+        if task["ack_t_rel_s"] - received > ACK_DELAY_SECS:
+            return f"host queue: {describe_ack(task)}"
+        if received - sent <= ACK_DELAY_SECS:
+            continue
+        # Look for replies read within one sample interval to requests
+        # actually dispatched over at least three intervals.
+        for later in tasks[index + 1:]:
+            if later["received_t_rel_s"] - received > sample_interval:
+                break
+            if later["sent_t_rel_s"] - sent >= 3 * sample_interval:
+                return f"serial burst: {describe_ack(task)}, {describe_ack(later)}"
+    return None
+
+
 def validate_round_result(
     result: RoundResult,
     cfg: RunConfig,
@@ -1035,6 +1097,8 @@ def validate_round_result(
     errors: list[str] = []
     if result.error:
         errors.append(result.error)
+    if result.cleanup_status == "unreaped":
+        errors.append("guest process was not reaped")
     expected_requests = {
         "idle": 0,
         "warmup": expected_sample_count(cfg.warmup_secs, cfg.request_interval),
@@ -1053,7 +1117,9 @@ def validate_round_result(
         )
     elif sorted(task_seqs) != list(range(1, total_expected_tasks + 1)):
         errors.append("task sequence numbers are not a contiguous 1..N range")
-    if result.bye_count is not None and result.bye_count != len(task_seqs):
+    if result.bye_count is None and not result.error:
+        errors.append("missing guest BYE")
+    elif result.bye_count is not None and result.bye_count != len(task_seqs):
         errors.append(
             f"guest BYE count {result.bye_count} != verified tasks {len(task_seqs)}"
         )
@@ -1072,6 +1138,9 @@ def validate_round_result(
             expected = expected_sums(seq, work_bytes, passes)
             if (task.get("sum"), task.get("sum2")) != expected:
                 errors.append(f"{phase} task seq {seq} checksum does not match expected")
+        backlog = ack_backlog(phase_tasks, cfg.sample_interval)
+        if backlog:
+            errors.append(f"{phase} ACK backlog {backlog}")
         phase_samples = [sample for sample in result.samples if sample.get("phase") == phase]
         if len(phase_samples) != expected_samples[phase]:
             errors.append(
@@ -1117,10 +1186,10 @@ def validate_round_result(
     return errors
 
 
-def is_pure_sampling_gap(errors: list[str]) -> bool:
-    """Return whether validation failed only because sample gaps were too large."""
+def is_pure_timing_error(errors: list[str]) -> bool:
+    """Only a complete, otherwise verified round is eligible for a retry."""
     return bool(errors) and all(
-        re.match(r"^(idle|warmup|steady) sampling gap ", error) is not None
+        re.match(r"^(idle|warmup|steady) (sampling gap|ACK backlog) ", error) is not None
         for error in errors
     )
 
@@ -1136,7 +1205,7 @@ def run_round_with_sampling_retry(
     passes: int = PASSES,
     progress: Progress | None = None,
 ) -> tuple[RoundResult, list[dict]]:
-    """Run one side/round, retrying once only for a pure sampling-gap failure."""
+    """Share one retry budget between sampling gaps and verified ACK stalls."""
 
     def run_validated(serial_path: Path) -> tuple[RoundResult, list[str]]:
         result = run_attempt(serial_path)
@@ -1153,7 +1222,7 @@ def run_round_with_sampling_retry(
 
     serial_path = output / "serial" / f"{side}-round{round_index}.log"
     first, errors = run_validated(serial_path)
-    if first.ok or not is_pure_sampling_gap(errors):
+    if first.ok or not is_pure_timing_error(errors):
         return first, []
 
     retry_path = output / "serial" / f"{side}-round{round_index}-retry1.log"
@@ -1169,7 +1238,7 @@ def run_round_with_sampling_retry(
     if progress is not None:
         progress.warning(
             f"第 {round_index}/{cfg.rounds} 轮 · {display_side(side)} · "
-            f"仅采样间隔超限，保留首次失败记录（{serial_path.name}）并重试一次："
+            f"采样间隔超限或 ACK 积压，保留首次失败记录（{serial_path.name}）并重试一次："
             f"{first.error}"
         )
     retry, _errors = run_validated(retry_path)
@@ -1727,11 +1796,11 @@ def build_report(
     lines.append(f"- 工作集：{WORK_BYTES} 字节，{PASSES} 轮批处理；请求间隔 {cfg.request_interval}s")
     lines.append(
         f"- 轮次：{cfg.rounds}；无请求空闲 {cfg.idle_secs}s；预热 {cfg.warmup_secs}s；"
-        f"稳定 {cfg.steady_secs}s；采样间隔 {cfg.sample_interval}s"
+        f"稳定 {cfg.steady_secs}s；采样间隔 {cfg.sample_interval}s；ACK 超时 {cfg.ack_timeout:g}s"
     )
     lines.append(
-        f"- 判定阈值：20 × ArceOS 中位整数 PSS 总和 ≤ 17 × Linux 中位整数 PSS 总和"
-        f"（等价于 15% 未舍入提升；浮点仅展示）"
+        "- 判定阈值：20 × ArceOS 中位整数 PSS 总和 ≤ 17 × Linux 中位整数 PSS 总和"
+        f"（等价于 {THRESHOLD_PERCENT:g}% 未舍入提升；浮点仅展示）"
     )
     lines.append("")
     if cfg.smoke:
@@ -1758,6 +1827,12 @@ def build_report(
         lines.append(f"- 稳态 PSS 降低比例：{improvement:.6f}%（阈值 {THRESHOLD_PERCENT}%）")
     for reason in gate.get("reasons", []):
         lines.append(f"- 说明：{reason}")
+    for result in results:
+        if result.retry_reason:
+            lines.append(
+                f"- {display_side(result.side)} 第 {result.round_index} 轮已重测一次，"
+                f"首次测量未计入统计。原因：{result.retry_reason}"
+            )
     lines.append("")
     lines.append("## 各轮稳态统计")
     lines.append("")

@@ -1,6 +1,6 @@
 //! Retained activations for controller-driven task-side interrupt dispatch.
 
-use crate::CpuId;
+use crate::{CpuId, CpuMask, IrqId};
 
 /// Controller work associated with an acknowledged source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,7 +11,7 @@ pub enum DeferredActivation {
     Message,
 }
 
-pub(crate) const MAX_DISPATCH_CPUS: usize = u128::BITS as usize;
+pub(crate) const MAX_DISPATCH_CPUS: usize = CpuMask::CAPACITY;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PendingDispatch {
@@ -23,6 +23,6 @@ pub(crate) struct PendingDispatch {
 
 #[derive(Default)]
 pub(crate) struct DispatchQueue {
-    pub(crate) first: Option<usize>,
-    pub(crate) last: Option<usize>,
+    pub(crate) first: Option<IrqId>,
+    pub(crate) last: Option<IrqId>,
 }

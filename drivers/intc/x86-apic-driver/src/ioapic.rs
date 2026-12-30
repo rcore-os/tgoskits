@@ -6,7 +6,7 @@
 //! address mapping stay in the glue, mirroring how `arm-gic-driver` receives
 //! pre-mapped register bases.
 
-use x2apic::ioapic::{IoApic, IrqFlags, IrqMode};
+use x2apic::ioapic::{IoApic, IrqFlags, IrqMode, RedirectionTableEntry};
 
 use crate::{ApicError, VirtAddr};
 
@@ -160,6 +160,20 @@ impl X86IoApic {
             self.ioapic.enable_irq(input);
         }
         Ok(())
+    }
+
+    /// Reads the physical destination and current mask of one input.
+    /// The indirect selector is serialized by the exclusive controller borrow.
+    pub fn input_state(&mut self, input: u8) -> Result<(u8, bool), ApicError> {
+        let entry = self.input_entry(input)?;
+        Ok((entry.dest(), !entry.flags().contains(IrqFlags::MASKED)))
+    }
+
+    pub(crate) fn input_entry(&mut self, input: u8) -> Result<RedirectionTableEntry, ApicError> {
+        self.check_input(input)?;
+        // SAFETY: this chip owns the mapped window for its lifetime. The
+        // validated index fits its redirection table and access is exclusive.
+        Ok(unsafe { self.ioapic.table_entry(input) })
     }
 
     /// Reprograms only the destination field of redirection entry `input`.

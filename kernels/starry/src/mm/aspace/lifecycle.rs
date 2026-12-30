@@ -29,6 +29,13 @@ use super::{
 };
 use crate::sync::{Mutex, RawSpinLock};
 
+#[cfg(feature = "virt")]
+mod secondary;
+#[cfg(feature = "virt")]
+pub use secondary::MappingAccess;
+#[cfg(feature = "virt")]
+pub(crate) use secondary::{MappingGuard, SecondaryExecution};
+
 #[cfg(all(test, axtest, target_arch = "aarch64"))]
 mod lazy_reclaim_axtest;
 
@@ -337,7 +344,10 @@ impl MmState {
 }
 
 struct MmInner {
+    #[cfg(not(feature = "virt"))]
     aspace: Arc<Mutex<AddrSpace>>,
+    #[cfg(feature = "virt")]
+    aspace: MappingAccess,
     id: AddressSpaceId,
     root: AtomicUsize,
     epoch: Arc<AtomicU64>,
@@ -788,7 +798,10 @@ impl MmHandle {
         };
         let handle = Self {
             inner: Arc::new(MmInner {
+                #[cfg(not(feature = "virt"))]
                 aspace,
+                #[cfg(feature = "virt")]
+                aspace: MappingAccess::new(aspace),
                 id,
                 root: AtomicUsize::new(root),
                 epoch: epoch_source,
@@ -958,7 +971,12 @@ impl MmHandle {
             // user owner can appear after the Retiring transition. Detach this
             // MM's executable and VMA file leases under its metadata lock,
             // then drop them outside both MM locks because destruction may block.
-            let file_accesses = self.inner.aspace.lock().take_file_accesses();
+            let file_accesses = {
+                let mut mappings = self.inner.aspace.lock();
+                #[cfg(feature = "virt")]
+                mappings.retire_secondary();
+                mappings.take_file_accesses()
+            };
             drop(file_accesses);
         }
         self.retire_if_quiescent()
@@ -1251,7 +1269,10 @@ impl MmPin {
 }
 
 impl Deref for MmPin {
+    #[cfg(not(feature = "virt"))]
     type Target = Mutex<AddrSpace>;
+    #[cfg(feature = "virt")]
+    type Target = MappingAccess;
 
     fn deref(&self) -> &Self::Target {
         &self.0.aspace

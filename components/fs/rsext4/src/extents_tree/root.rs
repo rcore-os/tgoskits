@@ -120,7 +120,7 @@ impl<'a> ExtentTree<'a> {
         &self,
         node: &ExtentNode,
         expected_depth: Option<u16>,
-        parent_key: Option<u32>,
+        parent_bounds: Option<(u32, Option<u32>)>,
         device_blocks: u64,
         inline_root: bool,
     ) -> Ext4Result<()> {
@@ -154,12 +154,6 @@ impl<'a> ExtentTree<'a> {
         match node {
             ExtentNode::Leaf { entries, .. } => {
                 Self::validate_leaf_entries(entries)?;
-                if let (Some(expected), Some(first)) =
-                    (parent_key, entries.first().map(|extent| extent.ee_block))
-                    && first != expected
-                {
-                    return Err(Ext4Error::corrupted().with_operation("extent:parent_key"));
-                }
                 for extent in entries {
                     self.validate_physical_range(
                         extent.start_block(),
@@ -173,9 +167,6 @@ impl<'a> ExtentTree<'a> {
                     return Err(Ext4Error::corrupted().with_operation("extent:empty_index"));
                 }
                 Self::validate_index_entries(entries)?;
-                if parent_key.is_some_and(|expected| entries[0].ei_block != expected) {
-                    return Err(Ext4Error::corrupted().with_operation("extent:parent_key"));
-                }
                 for index in entries {
                     self.validate_physical_range(
                         ((index.ei_leaf_hi as u64) << 32) | u64::from(index.ei_leaf_lo),
@@ -184,6 +175,11 @@ impl<'a> ExtentTree<'a> {
                     )?;
                 }
             }
+        }
+        // Only a live parent link imposes bounds. A root may be empty, and a
+        // deletion can write an empty leaf just before detaching its block.
+        if let Some((lower, upper)) = parent_bounds {
+            parse::validate_child_bounds(node, lower, upper)?;
         }
         Ok(())
     }
@@ -236,6 +232,7 @@ impl<'a> ExtentTree<'a> {
         dev: &mut R,
         index: &Ext4ExtentIdx,
         expected_depth: u16,
+        upper: Option<u32>,
     ) -> Ext4Result<ExtentNode> {
         let child_block =
             AbsoluteBN::new(((index.ei_leaf_hi as u64) << 32) | u64::from(index.ei_leaf_lo));
@@ -246,7 +243,7 @@ impl<'a> ExtentTree<'a> {
             self.validate_node(
                 &child,
                 Some(expected_depth),
-                Some(index.ei_block),
+                Some((index.ei_block, upper)),
                 total_blocks,
                 false,
             )?;
@@ -374,18 +371,20 @@ impl<'a> ExtentTree<'a> {
             tree: &ExtentTree<'_>,
             dev: &mut Jbd2Dev<B>,
             node: &ExtentNode,
+            upper: Option<u32>,
             out: &mut Vec<AbsoluteBN>,
         ) -> Ext4Result<()> {
             match node {
                 ExtentNode::Leaf { .. } => Ok(()),
                 ExtentNode::Index { header, entries } => {
-                    for idx in entries {
-                        let child = AbsoluteBN::new(
+                    for (pos, idx) in entries.iter().enumerate() {
+                        let bound = parse::child_upper_bound(entries, pos, upper);
+                        let child_node =
+                            tree.read_child_node(dev, idx, header.eh_depth - 1, bound)?;
+                        out.push(AbsoluteBN::new(
                             ((idx.ei_leaf_hi as u64) << 32) | idx.ei_leaf_lo as u64,
-                        );
-                        out.push(child);
-                        let child_node = tree.read_child_node(dev, idx, header.eh_depth - 1)?;
-                        walk(tree, dev, &child_node, out)?;
+                        ));
+                        walk(tree, dev, &child_node, bound, out)?;
                     }
                     Ok(())
                 }
@@ -393,7 +392,7 @@ impl<'a> ExtentTree<'a> {
         }
 
         let mut blocks = Vec::new();
-        walk(self, dev, &root, &mut blocks)?;
+        walk(self, dev, &root, None, &mut blocks)?;
         blocks.sort_unstable();
         blocks.dedup();
         Ok(blocks)

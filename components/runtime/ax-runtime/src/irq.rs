@@ -135,44 +135,25 @@ impl ax_net::PinnedNetIrqRegistration for RuntimeNetIrqRegistration {
     }
 
     fn enable(&self) -> Result<(), ax_net::PinnedNetIrqError> {
-        ax_irq::enable_irq(self.handle).map_err(map_net_irq_error)
+        ax_irq::enable_irq(self.handle).map_err(ax_net::PinnedNetIrqError::from)
     }
 
     fn disable_and_synchronize(&self) -> Result<(), ax_net::PinnedNetIrqError> {
         match ax_irq::disable_irq(self.handle) {
             Ok(()) | Err(IrqError::NotFound) => {}
-            Err(error) => return Err(map_net_irq_error(error)),
+            Err(error) => return Err(error.into()),
         }
         match ax_irq::synchronize_irq(self.handle) {
             Ok(()) | Err(IrqError::NotFound) => Ok(()),
-            Err(error) => Err(map_net_irq_error(error)),
+            Err(error) => Err(error.into()),
         }
     }
-}
 
-#[cfg(feature = "net")]
-impl Drop for RuntimeNetIrqRegistration {
-    fn drop(&mut self) {
-        if let Err(error) = ax_irq::free_irq(self.handle) {
-            warn!(
-                "failed to free network IRQ registration {}: {error:?}",
-                self.name
-            );
-        }
-    }
-}
-
-#[cfg(feature = "net")]
-fn map_net_irq_error(err: IrqError) -> ax_net::PinnedNetIrqError {
-    match err {
-        IrqError::InvalidIrq | IrqError::InvalidCpu => ax_net::PinnedNetIrqError::Invalid,
-        IrqError::Busy => ax_net::PinnedNetIrqError::AffinityConflict,
-        IrqError::Unsupported | IrqError::CpuOffline => ax_net::PinnedNetIrqError::Unsupported,
-        IrqError::NoMemory
-        | IrqError::NotFound
-        | IrqError::Timeout
-        | IrqError::Controller
-        | IrqError::InIrqContext => ax_net::PinnedNetIrqError::Other,
+    fn unregister(self: alloc::boxed::Box<Self>) -> Result<(), ax_net::PinnedNetIrqError> {
+        ax_irq::retire_irq(self.handle).map_err(|error| {
+            warn!("network IRQ release deferred for {}: {error:?}", self.name);
+            error.into()
+        })
     }
 }
 
@@ -195,14 +176,30 @@ impl ax_net::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)
         .auto_enable(ax_irq::AutoEnable::No)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(owner_cpu)));
-        let handle = ax_irq::request_irq(irq, request).map_err(map_net_irq_error)?;
+        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(owner_cpu)));
+        let handle = ax_irq::request_irq(irq, request)?;
         info!("registered {name} IRQ {irq:?} on fixed CPU {owner_cpu}");
         Ok(alloc::boxed::Box::new(RuntimeNetIrqRegistration {
             name,
             handle,
             owner_cpu,
         }))
+    }
+}
+
+/// Whether the target has an online, initialized notification endpoint.
+/// This is an admission check only. Delivery can still fail after this check.
+pub fn can_notify_cpu(cpu_id: usize) -> bool {
+    #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
+    {
+        cpu_id < ax_percpu::cpu_num()
+            && ax_irq::is_cpu_online(cpu_id)
+            && ax_irq::ipi::is_cpu_ready(cpu_id)
+    }
+    #[cfg(not(any(feature = "ipi", feature = "wake-ipi")))]
+    {
+        let _ = cpu_id;
+        false
     }
 }
 
@@ -224,6 +221,20 @@ pub fn notify_cpu(cpu_id: usize) -> Result<(), ax_irq::IrqError> {
     {
         let _ = cpu_id;
         Err(ax_irq::IrqError::Unsupported)
+    }
+}
+
+/// Require an armed IPI or a successful send to this CPU. Publish logical
+/// work first. No caller may infer target completion from this result.
+pub fn notify_cpu_armed(cpu_id: usize) -> Result<(), IrqError> {
+    #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
+    {
+        ax_irq::ipi::notify_cpu_armed(ax_irq::CpuId(cpu_id)).map(|_| ())
+    }
+    #[cfg(not(any(feature = "ipi", feature = "wake-ipi")))]
+    {
+        let _ = cpu_id;
+        Err(IrqError::Unsupported)
     }
 }
 

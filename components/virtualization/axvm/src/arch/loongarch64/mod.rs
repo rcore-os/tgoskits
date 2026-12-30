@@ -930,13 +930,6 @@ fn loong_access_flags_to_ax(flags: LoongArchAccessFlags) -> MappingFlags {
     converted
 }
 
-pub(super) fn make_guest_memory_visible(addr: VirtAddr, size: usize) {
-    // SAFETY: the VM memory owner retains the mapped image buffer and serializes
-    // publication to guests until the writeback and completion barrier finish.
-    let range = ax_cpu::cache::CacheRange::new(addr, size).expect("mapped guest image range");
-    unsafe { ax_cpu::cache::clean_invalidate_dcache_range(range) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

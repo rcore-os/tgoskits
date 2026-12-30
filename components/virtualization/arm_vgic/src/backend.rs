@@ -3,8 +3,8 @@
 use axdevice_base::{InterruptTrigger, ItsId};
 
 use crate::{
-    CpuInterfaceState, EventId, GicAffinity, GicVcpuId, IntId, ItsDeviceId, LpiId, PhysicalIrqId,
-    VgicError, VgicResult,
+    CpuInterfaceSnapshot, EventId, GicAffinity, GicVcpuId, IntId, ItsDeviceId, LpiId,
+    PhysicalIrqId, VgicError, VgicResult,
 };
 
 /// Host virtual CPU-interface architecture implemented by a backend.
@@ -331,18 +331,18 @@ pub trait GicV3Backend: Send + Sync {
     ) {
     }
 
-    /// Loads saved ICH state before guest entry.
-    fn load_cpu_interface(
+    /// Loads saved ICH state from a compact CPU-interface snapshot.
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        snapshot: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError>;
 
-    /// Saves current ICH state after guest exit.
-    fn save_cpu_interface(
+    /// Saves current ICH state into a compact CPU-interface observation.
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        snapshot: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError>;
 
     /// Disables and clears the current hardware interface after a failed transfer.
@@ -461,18 +461,18 @@ pub use GicV3Backend as VgicBackend;
 pub struct SoftwareGicV3Backend;
 
 impl GicV3Backend for SoftwareGicV3Backend {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &CpuInterfaceState,
+        _snapshot: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &mut CpuInterfaceState,
+        _snapshot: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }

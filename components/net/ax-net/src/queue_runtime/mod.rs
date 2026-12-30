@@ -5,6 +5,8 @@
 //! tokens cross the SPSC boundary to the single protocol executor.
 
 mod executor;
+#[cfg(feature = "irq-test")]
+pub(crate) mod irq_probe;
 mod notify;
 mod spsc;
 mod state;
@@ -19,7 +21,7 @@ use core::{
 
 use ax_sync::RawSpinLock;
 use ax_task::{sched::CpuSet, sync::WaitQueue};
-use irq_framework::IrqId;
+use irq_framework::{IrqError, IrqId};
 use rd_net::{
     NetError, NetHardIrqEndpoint, NetHardIrqResult, NetIrqSourceId, PreparedNetDevice,
     WifiLinkPolicy, WifiTransaction,
@@ -301,12 +303,31 @@ pub enum PinnedNetIrqError {
     /// The requested fixed affinity conflicts with an existing shared action.
     #[error("network IRQ affinity conflicts with an existing shared action")]
     AffinityConflict,
+    /// Registration or control is busy, including a pending shared message.
+    #[error("network IRQ is busy")]
+    Busy,
     /// The platform cannot route this interrupt with fixed CPU affinity.
     #[error("fixed network IRQ routing is unsupported")]
     Unsupported,
     /// The platform rejected the IRQ operation for another reason.
     #[error("network IRQ operation failed")]
     Other,
+}
+
+impl From<IrqError> for PinnedNetIrqError {
+    fn from(err: IrqError) -> Self {
+        match err {
+            IrqError::InvalidIrq | IrqError::InvalidCpu => Self::Invalid,
+            IrqError::Busy => Self::Busy,
+            IrqError::Unsupported | IrqError::CpuOffline => Self::Unsupported,
+            IrqError::NoMemory
+            | IrqError::NotFound
+            | IrqError::Timeout
+            | IrqError::Controller
+            | IrqError::Quarantined
+            | IrqError::InIrqContext => Self::Other,
+        }
+    }
 }
 
 /// Move-only registration lease.  It is created disabled.
@@ -317,6 +338,9 @@ pub trait PinnedNetIrqRegistration: Send + Sync + 'static {
     fn enable(&self) -> Result<(), PinnedNetIrqError>;
     /// Masks IRQ delivery and waits until no callback can still be running.
     fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError>;
+    /// Releases a synchronized registration. The registrar retains responsibility
+    /// for retrying an incomplete release after the device owner is gone.
+    fn unregister(self: Box<Self>) -> Result<(), PinnedNetIrqError>;
 }
 
 /// OS adapter that accepts fixed affinity only.
@@ -487,7 +511,8 @@ impl NetworkQueueRuntime {
             handle.queue.stop();
             handle.notify.notify();
         }
-        let irq_synchronized = release_registrations(core::mem::take(&mut self.registrations));
+        let release = release_registrations(core::mem::take(&mut self.registrations));
+        let irq_synchronized = release.synchronized();
         let runtime_side_resources = (
             core::mem::take(&mut self.group_states),
             core::mem::take(&mut self._controls),
@@ -507,6 +532,9 @@ impl NetworkQueueRuntime {
             }
         }
         release_runtime_side_resources(runtime_side_resources, result.is_ok());
+        if let IrqRelease::Deferred(error) = release {
+            result = result.and(Err(error.into()));
+        }
         result
     }
 }
@@ -768,85 +796,13 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             return Err(NetworkRuntimeError::WorkerAffinity(owner_cpu));
         }
 
-        let mut registrations = Vec::new();
-        let mut endpoint_iter = endpoints.into_iter();
-        while let Some(mut endpoint) = endpoint_iter.next() {
-            let shared = Arc::clone(&endpoint.shared);
-            let registration_state = Arc::clone(&endpoint.shared);
-            let owner_cpu = endpoint.owner_cpu;
-            let action = PinnedNetIrqAction::new(move || match endpoint.endpoint.handle_irq() {
-                NetHardIrqResult::Spurious => {
-                    shared.stats.spurious.fetch_add(1, Ordering::Relaxed);
-                    PinnedNetIrqOutcome::Unhandled
-                }
-                NetHardIrqResult::Schedule(_snapshot) => {
-                    shared.schedule_irq();
-                    PinnedNetIrqOutcome::Wake
-                }
-                NetHardIrqResult::ProbeDeferred => {
-                    shared.stats.probe_deferred.fetch_add(1, Ordering::Relaxed);
-                    shared.schedule_irq();
-                    PinnedNetIrqOutcome::Wake
-                }
-            });
-            let registration =
-                match self
-                    .registrar
-                    .register(endpoint.name, endpoint.irq, owner_cpu, action)
-                {
-                    Ok(registration) if registration.owner_cpu() == owner_cpu => registration,
-                    Ok(registration) => {
-                        registrations.push(RegisteredEndpoint {
-                            registration,
-                            shared: registration_state,
-                        });
-                        let irq_synchronized = release_registered_endpoints(registrations);
-                        stop_executors(&mut executors, irq_synchronized);
-                        release_runtime_side_resources(
-                            (
-                                controls,
-                                ports,
-                                port_macs,
-                                wifi_handles,
-                                startup_transactions,
-                                group_states,
-                                cpu_notifies,
-                                endpoint_iter,
-                            ),
-                            irq_synchronized,
-                        );
-                        return Err(NetworkRuntimeError::InvalidTopology);
-                    }
-                    Err(error) => {
-                        let irq_synchronized = release_registered_endpoints(registrations);
-                        stop_executors(&mut executors, irq_synchronized);
-                        release_runtime_side_resources(
-                            (
-                                controls,
-                                ports,
-                                port_macs,
-                                wifi_handles,
-                                startup_transactions,
-                                group_states,
-                                cpu_notifies,
-                                endpoint_iter,
-                            ),
-                            irq_synchronized,
-                        );
-                        return Err(error.into());
-                    }
-                };
-            registrations.push(RegisteredEndpoint {
-                registration,
-                shared: registration_state,
-            });
-        }
-        drop(endpoint_iter);
-
-        for registration in &registrations {
-            if let Err(error) = registration.registration.enable() {
-                let irq_synchronized = release_registered_endpoints(registrations);
-                stop_executors(&mut executors, irq_synchronized);
+        let mut endpoints = endpoints.into_iter();
+        let registrations = match register_and_enable_endpoints(self.registrar, &mut endpoints) {
+            Ok(registrations) => registrations,
+            Err(failure) => {
+                stop_executors(&mut executors, failure.synchronized);
+                // Unconsumed endpoints still own hardware. Keep them with
+                // the runtime backing until every callback has retired.
                 release_runtime_side_resources(
                     (
                         controls,
@@ -856,12 +812,13 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                         startup_transactions,
                         group_states,
                         cpu_notifies,
+                        endpoints,
                     ),
-                    irq_synchronized,
+                    failure.synchronized,
                 );
-                return Err(error.into());
+                return Err(failure.error);
             }
-        }
+        };
 
         for command in [COMMAND_START, COMMAND_PRUNE] {
             for executor in &executors {
@@ -882,7 +839,8 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                         .lock_irqsave()
                         .take()
                         .unwrap_or(NetError::InvalidParts);
-                    let irq_synchronized = release_registered_endpoints(registrations);
+                    let irq_synchronized =
+                        release_registered_endpoints(registrations).synchronized();
                     stop_executors(&mut executors, irq_synchronized);
                     release_runtime_side_resources(
                         (
@@ -988,6 +946,69 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             *mac.lock_irqsave() = address;
         }
         Ok((runtime, started_ports))
+    }
+}
+
+struct IrqStartupFailure {
+    error: NetworkRuntimeError,
+    synchronized: bool,
+}
+
+fn register_and_enable_endpoints(
+    registrar: &dyn PinnedNetIrqRegistrar,
+    endpoints: &mut impl ExactSizeIterator<Item = EndpointToRegister>,
+) -> Result<Vec<RegisteredEndpoint>, IrqStartupFailure> {
+    let mut registrations = Vec::with_capacity(endpoints.len());
+    let abort = |error, registrations| IrqStartupFailure {
+        error,
+        synchronized: release_registered_endpoints(registrations).synchronized(),
+    };
+    for endpoint in endpoints {
+        let owner = endpoint.owner_cpu;
+        let registered = match endpoint.register(registrar) {
+            Ok(registered) => registered,
+            Err(error) => return Err(abort(error.into(), registrations)),
+        };
+        let actual = registered.registration.owner_cpu();
+        registrations.push(registered);
+        if actual != owner {
+            return Err(abort(NetworkRuntimeError::InvalidTopology, registrations));
+        }
+    }
+    // No queue can receive interrupts until every owner has a fixed route.
+    for endpoint in &registrations {
+        if let Err(error) = endpoint.registration.enable() {
+            return Err(abort(error.into(), registrations));
+        }
+    }
+    Ok(registrations)
+}
+
+impl EndpointToRegister {
+    fn register(
+        mut self,
+        registrar: &dyn PinnedNetIrqRegistrar,
+    ) -> Result<RegisteredEndpoint, PinnedNetIrqError> {
+        let shared = Arc::clone(&self.shared);
+        let action = PinnedNetIrqAction::new(move || match self.endpoint.handle_irq() {
+            NetHardIrqResult::Spurious => {
+                shared.stats.spurious.fetch_add(1, Ordering::Relaxed);
+                PinnedNetIrqOutcome::Unhandled
+            }
+            NetHardIrqResult::Schedule(snapshot) => {
+                shared.schedule_irq(Some(snapshot));
+                PinnedNetIrqOutcome::Wake
+            }
+            NetHardIrqResult::ProbeDeferred => {
+                shared.schedule_irq(None);
+                PinnedNetIrqOutcome::Wake
+            }
+        });
+        let registration = registrar.register(self.name, self.irq, self.owner_cpu, action)?;
+        Ok(RegisteredEndpoint {
+            registration,
+            shared: self.shared,
+        })
     }
 }
 
@@ -1139,7 +1160,7 @@ fn wait_status(status: &AtomicU8) {
     }
 }
 
-fn release_registered_endpoints(registrations: Vec<RegisteredEndpoint>) -> bool {
+fn release_registered_endpoints(registrations: Vec<RegisteredEndpoint>) -> IrqRelease {
     release_registrations(
         registrations
             .into_iter()
@@ -1160,7 +1181,7 @@ fn prune_absent_irq_registrations(
             started.push(registered.registration);
         }
     }
-    if release_registrations(absent) {
+    if release_registrations(absent).synchronized() {
         Ok(started)
     } else {
         let _ = release_registrations(started);
@@ -1168,28 +1189,37 @@ fn prune_absent_irq_registrations(
     }
 }
 
-fn disable_registrations(registrations: &[Box<dyn PinnedNetIrqRegistration>]) -> bool {
-    let mut synchronized = true;
-    for registration in registrations.iter().rev() {
-        if registration.disable_and_synchronize().is_err() {
-            synchronized = false;
-        }
-    }
-    synchronized
+// A failed final fence retains a disabled action, but no callback can still
+// reach the device. Only a failed callback drain requires DMA quarantine.
+enum IrqRelease {
+    Complete,
+    Deferred(PinnedNetIrqError),
+    Unsynchronized,
 }
 
-fn release_registrations(registrations: Vec<Box<dyn PinnedNetIrqRegistration>>) -> bool {
-    let synchronized = disable_registrations(&registrations);
-    if synchronized {
-        drop(registrations);
-    } else {
-        log::warn!(
-            "quarantining {} network IRQ registrations because callback synchronization failed",
-            registrations.len()
-        );
-        core::mem::forget(registrations);
+impl IrqRelease {
+    fn synchronized(&self) -> bool {
+        !matches!(self, Self::Unsynchronized)
     }
-    synchronized
+}
+
+fn release_registrations(mut registrations: Vec<Box<dyn PinnedNetIrqRegistration>>) -> IrqRelease {
+    let mut release = IrqRelease::Complete;
+    for index in (0..registrations.len()).rev() {
+        if registrations[index].disable_and_synchronize().is_err() {
+            log::warn!("quarantining network IRQ registration after callback drain failure");
+            core::mem::forget(registrations.remove(index));
+            release = IrqRelease::Unsynchronized;
+        }
+    }
+    for registration in registrations.into_iter().rev() {
+        if let Err(error) = registration.unregister()
+            && matches!(release, IrqRelease::Complete)
+        {
+            release = IrqRelease::Deferred(error);
+        }
+    }
+    release
 }
 
 fn release_runtime_side_resources<T>(resource: T, irq_synchronized: bool) {

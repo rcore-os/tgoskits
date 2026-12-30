@@ -4,7 +4,9 @@ extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
 
-use httpboot_protocol::{DeviceBootImage, DeviceBootJob, DeviceBootStatus, DeviceOperationError};
+use httpboot_protocol::{
+    DeviceBootImage, DeviceBootJob, DeviceBootStatus, DeviceOperationError, MAX_HTTP_BOOT_DTB_BYTES,
+};
 use sha2::{Digest, Sha256};
 
 use crate::integrity;
@@ -16,6 +18,8 @@ pub enum FileKind {
     Kernel,
     /// The optional initramfs image uploaded for the boot job.
     Initramfs,
+    /// The optional device tree blob uploaded for the boot job.
+    Dtb,
 }
 
 /// A validated manifest and the immutable files received for it.
@@ -23,6 +27,7 @@ pub struct BootJob {
     manifest: DeviceBootJob,
     kernel: Option<Vec<u8>>,
     initramfs: Option<Vec<u8>>,
+    dtb: Option<Vec<u8>>,
     failure: Option<DeviceOperationError>,
 }
 
@@ -40,6 +45,11 @@ impl BootJob {
     /// Borrows the immutable initramfs upload.
     pub fn initramfs(&self) -> Option<&[u8]> {
         self.initramfs.as_deref()
+    }
+
+    /// Borrows the immutable DTB upload.
+    pub fn dtb(&self) -> Option<&[u8]> {
+        self.dtb.as_deref()
     }
 }
 
@@ -87,6 +97,7 @@ impl BootJobStore {
             manifest,
             kernel: None,
             initramfs: None,
+            dtb: None,
             failure: None,
         });
         Ok(true)
@@ -106,6 +117,9 @@ impl BootJobStore {
                     "initramfs_not_requested",
                     "boot manifest does not request an initramfs",
                 )
+            }),
+            FileKind::Dtb => job.manifest.dtb.as_ref().ok_or_else(|| {
+                operation_error("dtb_not_requested", "boot manifest does not request a DTB")
             }),
         }
     }
@@ -164,6 +178,7 @@ impl BootJobStore {
         match kind {
             FileKind::Kernel => job.kernel = Some(data),
             FileKind::Initramfs => job.initramfs = Some(data),
+            FileKind::Dtb => job.dtb = Some(data),
         }
         Ok(())
     }
@@ -197,6 +212,7 @@ impl BootJobStore {
         job.failure = Some(error);
         job.kernel.take();
         job.initramfs.take();
+        job.dtb.take();
         Ok(())
     }
 
@@ -220,7 +236,9 @@ fn status_of(job: &BootJob) -> DeviceBootStatus {
     let failed = job.failure.is_some();
     let kernel_received = !failed && job.kernel.is_some();
     let initramfs_received = !failed && job.initramfs.is_some();
-    let ready = kernel_received && (job.manifest.initramfs.is_none() || initramfs_received);
+    let dtb_received = !failed && (job.manifest.dtb.is_none() || job.dtb.is_some());
+    let ready =
+        kernel_received && (job.manifest.initramfs.is_none() || initramfs_received) && dtb_received;
     DeviceBootStatus {
         boot_id: job.manifest.boot_id.clone(),
         phase: if failed {
@@ -233,6 +251,7 @@ fn status_of(job: &BootJob) -> DeviceBootStatus {
         .into(),
         kernel_received,
         initramfs_received,
+        dtb_received,
         last_error: job.failure.clone(),
     }
 }
@@ -257,6 +276,9 @@ fn validate_manifest(
     validate_image(&manifest.kernel, max_kernel_bytes, "kernel")?;
     if let Some(initramfs) = &manifest.initramfs {
         validate_image(initramfs, max_initramfs_bytes, "initramfs")?;
+    }
+    if let Some(dtb) = &manifest.dtb {
+        validate_image(dtb, MAX_HTTP_BOOT_DTB_BYTES, "dtb")?;
     }
     if manifest
         .cmdline
@@ -303,6 +325,7 @@ fn file_name(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Kernel => "kernel",
         FileKind::Initramfs => "initramfs",
+        FileKind::Dtb => "dtb",
     }
 }
 
@@ -342,6 +365,7 @@ mod tests {
             boot_id: id.into(),
             kernel: image(kernel),
             initramfs: None,
+            dtb: None,
             cmdline: None,
         }
     }
@@ -418,24 +442,77 @@ mod tests {
 
     #[test]
     fn optional_payload_combinations_reach_ready() {
-        for (initramfs, cmdline) in [
-            (None, None),
-            (None, Some("console=ttyS0")),
-            (Some(vec![1, 2]), None),
-            (Some(vec![1, 2]), Some("console=ttyS0")),
+        for (initramfs, dtb, cmdline) in [
+            (None, None, None),
+            (None, None, Some("console=ttyS0")),
+            (Some(vec![1, 2]), None, None),
+            (None, Some(vec![3, 4]), None),
+            (Some(vec![1, 2]), Some(vec![3, 4]), Some("console=ttyS0")),
         ] {
             let mut jobs = BootJobStore::default();
             let mut job = manifest("payload", &[7]);
             job.initramfs = initramfs.as_deref().map(image);
+            job.dtb = dtb.as_deref().map(image);
             job.cmdline = cmdline.map(String::from);
             assert!(jobs.create(job, 1, 2).is_ok());
             jobs.upload("payload", FileKind::Kernel, vec![7]).unwrap();
+            let status = jobs.status_for("payload").unwrap();
+            assert_eq!(status.dtb_received, dtb.is_none());
             if let Some(initramfs) = initramfs {
                 jobs.upload("payload", FileKind::Initramfs, initramfs)
                     .unwrap();
             }
-            assert_eq!(jobs.status_for("payload").unwrap().phase, "ready");
+            if let Some(dtb_bytes) = dtb {
+                assert_eq!(jobs.status_for("payload").unwrap().phase, "receiving");
+                jobs.upload("payload", FileKind::Dtb, dtb_bytes.clone())
+                    .unwrap();
+                assert_eq!(
+                    jobs.job("payload").unwrap().dtb(),
+                    Some(dtb_bytes.as_slice())
+                );
+            } else {
+                assert_eq!(
+                    jobs.upload("payload", FileKind::Dtb, vec![0])
+                        .unwrap_err()
+                        .code,
+                    "dtb_not_requested"
+                );
+                assert_eq!(jobs.job("payload").unwrap().dtb(), None);
+            }
+            let ready = jobs.status_for("payload").unwrap();
+            assert_eq!(ready.phase, "ready");
+            assert!(ready.dtb_received);
         }
+    }
+
+    #[test]
+    fn dtb_validation_and_failure_release_buffers() {
+        let mut jobs = BootJobStore::default();
+        let mut oversized = manifest("dtb-big", &[7]);
+        oversized.dtb = Some(DeviceBootImage {
+            size: (httpboot_protocol::MAX_HTTP_BOOT_DTB_BYTES + 1) as u64,
+            sha256: "00".repeat(32),
+        });
+        assert_eq!(
+            jobs.create(oversized, 1, 1).unwrap_err().code,
+            "image_too_large"
+        );
+
+        let mut job = manifest("dtb-fail", &[7]);
+        job.dtb = Some(image(&[9, 8]));
+        assert!(matches!(jobs.create(job, 1, 1), Ok(true)));
+        jobs.upload("dtb-fail", FileKind::Kernel, vec![7]).unwrap();
+        jobs.upload("dtb-fail", FileKind::Dtb, vec![9, 8]).unwrap();
+        assert_eq!(jobs.job("dtb-fail").unwrap().dtb(), Some([9, 8].as_slice()));
+        jobs.fail(
+            "dtb-fail",
+            super::operation_error("handoff_prepare_failed", "failed"),
+        )
+        .unwrap();
+        let status = jobs.status_for("dtb-fail").unwrap();
+        assert_eq!(status.phase, "failed");
+        assert!(!status.dtb_received);
+        assert!(jobs.failure("dtb-fail").unwrap().is_some());
     }
 
     #[test]

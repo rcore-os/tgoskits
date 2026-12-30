@@ -1,10 +1,11 @@
 //! Keep public case selectors independent of source directory placement.
 
-pub(super) fn is_gicv2_boot_alias(path: &str) -> bool {
-    matches!(
-        path,
-        "gicv2-boot" | "qemu/gicv2-boot" | "qemu/standard/gicv2-boot"
-    )
+pub(super) fn aarch64_composite(path: &str) -> Option<&'static str> {
+    match path {
+        "gicv2-boot" | "qemu/gicv2-boot" | "qemu/standard/gicv2-boot" => Some("qemu/openrc"),
+        "exclusive-affinity" | "qemu/exclusive-affinity" => Some("qemu/pid1"),
+        _ => None,
+    }
 }
 
 pub(super) fn board_case_id(path: &str) -> String {

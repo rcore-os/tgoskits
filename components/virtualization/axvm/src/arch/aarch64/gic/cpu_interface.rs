@@ -6,7 +6,7 @@ use arm_gic_driver::v3::{
     ich_lr_el2_set,
 };
 use arm_vgic::{
-    CpuInterfaceState, GicV3BackendError, GicVcpuId, HostGicVersion, IntId, InterruptState,
+    CpuInterfaceSnapshot, GicV3BackendError, GicVcpuId, HostGicVersion, IntId, InterruptState,
     ListRegisterBacking, ListRegisterState, PhysicalIrqId, Priority, VgicBackendCapabilities,
 };
 use ax_cpu::virtualization::HostIrqConfig;
@@ -154,10 +154,10 @@ pub(super) fn initialize_current_cpu() -> Result<(), GicV3BackendError> {
     Ok(())
 }
 
-pub(super) fn load(
+pub(super) fn load_snapshot(
     capabilities: VgicBackendCapabilities,
     vcpu: GicVcpuId,
-    state: &CpuInterfaceState,
+    state: &CpuInterfaceSnapshot,
 ) -> Result<(), GicV3BackendError> {
     require_current_vcpu(vcpu, "load virtual CPU interface")?;
     let host = checked_host_cpu_interface(capabilities, "load virtual CPU interface")?;
@@ -177,10 +177,10 @@ pub(super) fn load(
     }
 }
 
-pub(super) fn save(
+pub(super) fn save_snapshot(
     capabilities: VgicBackendCapabilities,
     vcpu: GicVcpuId,
-    state: &mut CpuInterfaceState,
+    state: &mut CpuInterfaceSnapshot,
 ) -> Result<(), GicV3BackendError> {
     require_current_vcpu(vcpu, "save virtual CPU interface")?;
     let host = checked_host_cpu_interface(capabilities, "save virtual CPU interface")?;
@@ -235,7 +235,7 @@ pub(super) fn reset(
 
 fn load_v2(
     hypervisor: &RawSpinLock<arm_gic_driver::v2::HypervisorInterface>,
-    state: &CpuInterfaceState,
+    state: &CpuInterfaceSnapshot,
 ) -> Result<(), GicV3BackendError> {
     let interface = hypervisor.lock_irqsave();
     require_lr_count(
@@ -263,7 +263,7 @@ fn load_v2(
 
 fn save_v2(
     hypervisor: &RawSpinLock<arm_gic_driver::v2::HypervisorInterface>,
-    state: &mut CpuInterfaceState,
+    state: &mut CpuInterfaceSnapshot,
 ) -> Result<(), GicV3BackendError> {
     let interface = hypervisor.lock_irqsave();
     require_lr_count(
@@ -385,7 +385,7 @@ pub(super) fn deactivate_spi(intid: arm_gic_driver::IntId) -> Result<(), GicV3Ba
     Ok(())
 }
 
-fn v2_vmcr(state: &CpuInterfaceState) -> u32 {
+fn v2_vmcr(state: &CpuInterfaceSnapshot) -> u32 {
     ((state.v2_enabled() as u32) << 1)
         | ((state.v2_eoi_mode() as u32) << 9)
         | (u32::from(state.v2_binary_point()) << 21)
@@ -465,7 +465,7 @@ fn decode_v2_list_register(
 }
 
 fn load_v3(
-    state: &CpuInterfaceState,
+    state: &CpuInterfaceSnapshot,
     lr_count: usize,
     apr_count: usize,
     tdir_supported: bool,
@@ -508,7 +508,7 @@ fn load_v3(
 }
 
 fn save_v3(
-    state: &mut CpuInterfaceState,
+    state: &mut CpuInterfaceSnapshot,
     lr_count: usize,
     apr_count: usize,
 ) -> Result<(), GicV3BackendError> {

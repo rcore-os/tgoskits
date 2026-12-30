@@ -14,6 +14,7 @@ pub enum DeviceOpenAction {
         feature = "audio",
         feature = "graphics",
         feature = "input",
+        all(target_arch = "x86_64", feature = "kvm"),
         feature = "net",
         feature = "usb"
     ))]

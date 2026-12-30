@@ -163,6 +163,15 @@ impl DriverGeneric for TestIntc {
 }
 
 impl rdif_intc::Interface for TestIntc {
+    fn validate_irq(&self, hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::IrqError> {
+        // This fixture translates FDT IRQs to 77 and ACPI routes to 88.
+        if hwirq.0 <= 88 {
+            Ok(())
+        } else {
+            Err(rdif_intc::IrqError::InvalidIrq)
+        }
+    }
+
     fn supports_acpi_gsi(&self, route: &AcpiGsiRoute) -> bool {
         *route == acpi_route()
     }

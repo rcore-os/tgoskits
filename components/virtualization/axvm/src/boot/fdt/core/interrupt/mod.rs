@@ -9,6 +9,8 @@ mod plic;
 pub(crate) use gic::host_gic_maintenance_intid;
 pub(crate) use gic::host_gic_profile;
 pub(super) use phandle::controller_node;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use plic::guest_controller as guest_plic_controller;
 pub(crate) use plic::host_plic_profile;
 
 use super::tree::FdtTree;
