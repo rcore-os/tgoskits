@@ -383,10 +383,6 @@ fn promoted_fifo_keeps_running_after_one_period() -> crate::TestResult {
 
 pub fn run() -> crate::TestResult {
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    if cpu_count < 3 {
-        println!("task-rt-policy skipped: requires at least three CPUs");
-        return Ok(());
-    }
     round_robin::run()?;
     initial_policy_and_affinity(cpu_count);
     priority_change::run(cpu_count);

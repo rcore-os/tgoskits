@@ -20,9 +20,9 @@
 
 调度策略、CPU 拓扑、亲和性、IPI、IRQ、WaitQueue、内核定时器、页表、显示硬件和异常恢复使用明确的 `ax_std::os::arceos` 入口。普通 std 线程仍由 ArceOS 的 pthread 实现创建任务，可以与这些 OS 能力共同用于测试；只有需要定制任务资源或生命周期的用例才直接创建内核任务。
 
-`task/pi_mutex.rs` 和 `lockdep/baseline.rs` 保留 OS `Mutex`，因为 PI 捐赠与内核 lockdep 不是 `std::sync::Mutex` 的契约。`task/stack_guard_page.rs` 用运行时 `thread::builder().spawn()` 创建被测内核栈，在另一核创建并迁移到串口所有者核，排空输出并屏蔽本地 IRQ 后触发保护页。`task/scheduler_irq_window.rs` 用带亲和性的内核任务建立排队工作，并让 FIFO 控制器持有准备阶段，避免依赖每个 Fair 任务先取得一次时间片。该功能随四架构 `general` 批次运行，覆盖非 current 任务的亲和性更新和 IRQ 返回的分批调度窗口。`task/pi_mutex.rs` 在 owner 线程内部发布内核 `ThreadId`，不把标准库 `ThreadId` 的数值当作内核标识。
+`task/pi_mutex.rs` 和 `lockdep/baseline.rs` 保留 OS `Mutex`，因为 PI 捐赠与内核 lockdep 不是 `std::sync::Mutex` 的契约。`task/stack_guard_page.rs` 用运行时 `thread::builder().spawn()` 创建被测内核栈，在另一核创建并迁移到串口所有者核，排空输出并屏蔽本地 IRQ 后触发保护页。`task/scheduler_irq_window.rs` 用带亲和性的内核任务建立排队工作，并让 FIFO 控制器持有准备阶段，避免依赖每个 Fair 任务先取得一次时间片。该功能随四架构 `general` 批次运行，覆盖非 current 任务的亲和性更新和 IRQ 返回的分批调度窗口。`task/pi_mutex.rs` 在 owner 线程内部发布内核 `ThreadId`，不把标准库 `ThreadId` 的数值当作内核标识。`task-pi-mutex` 保留 3 核以上的 SMP 交接、CPU 1 亲和性检查和混合 PI 锁重排场景；`task-pi-mutex-single` 在单核上以等待队列握手验证低优先级持锁者收到高优先级等待者的 PI 提升、释放交接、优先级回落、再次获取和双方退出。
 
-CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thread::available_parallelism()` 表达调用者可用并行度，不能代替内核拓扑。`RunnerTaskState` 在每项任务测试后恢复原亲和性和调度策略，防止用例互相影响。
+CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thread::available_parallelism()` 表达调用者可用并行度，不能代替内核拓扑。`suite.toml` 的 `min_cpus` 声明成员所需在线核数，宿主按构建配置的 CPU 数过滤不支持的成员：plan 将其列入 `skipped` 且不计入逻辑项，默认运行不启动不支持的批次，显式选择不支持的成员直接报错。被选中的成员在目标启动时恢复在线核数断言，实际核数不足即失败。`RunnerTaskState` 在每项任务测试后恢复原亲和性和调度策略，防止用例互相影响。
 
 四架构的共享构建输入使用 320 KiB 任务栈和 5 毫秒 tick，覆盖公共配置到真实 runtime 的非默认参数链。`task-yield` 在创建和等待内核任务时检查 API 与 runtime 的栈参数一致，`cpu-capacity` 检查 HAL、运行时拓扑和编译容量的关系；既有调度时钟用例继续验证真实中断和任务计时。验证 fs 与无 fs 时使用相同线程用例，仅切换所需文件系统能力，避免另建参数实例测试。
 
@@ -32,7 +32,7 @@ CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thre
 
 ### 2.1 选择用例
 
-`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记38项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
+`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记44项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
 
 `--list` 按 `run_order` 展开批次和成员，标注每批一次启动及测试数量；`--test-case` 可以选择单项或复合批次，默认顺序由 `run_order` 决定。每个功能仍输出独立结果。原Rust批次选择 `--test-case all` 改为 `--test-case general`，没有兼容别名；C套件的all保持原义。单项优先使用自身专用QEMU配置，否则继承批次runtime并回退至通用配置。
 
@@ -44,7 +44,7 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case genera
 cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-mutex
 ```
 
-`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查和宿主辅助设施，不构建镜像或启动目标。默认四架构启动数为RISC-V 8、AArch64 12、x86_64 7、LoongArch64 6；CI另保留RISC-V宿主CPU0绑定的IPI专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
+`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查、宿主辅助设施及按拓扑跳过的成员，不构建镜像或启动目标。默认四架构启动数为RISC-V 8、AArch64 12、x86_64 7、LoongArch64 6；CI另保留RISC-V宿主CPU0绑定的IPI专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
 
 `task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
 
@@ -83,7 +83,7 @@ cargo xtask arceos test qemu --test-group rust --arch aarch64 --test-case net-un
 
 | 文件 | 维护内容 |
 | --- | --- |
-| suite.toml | 唯一启动顺序run_order；各批次按tests登记ID、名称、入口、分类及架构 |
+| suite.toml | 唯一启动顺序run_order；各批次按tests登记ID、名称、入口、分类、架构及可选min_cpus |
 | common/rust/Cargo.toml | 单项feature与依赖；不复制general等批次的成员集合 |
 | common/rust/build.rs、common/rust/src/suite.rs | 从同一清单生成目标函数绑定；不手写第二份测试表 |
 | common/rust/src/<功能模块> | 真正测试实现与断言 |

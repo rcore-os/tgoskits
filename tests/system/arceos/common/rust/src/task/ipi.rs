@@ -417,10 +417,6 @@ fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usi
 
 pub fn run() -> crate::TestResult {
     let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    if cpu_num < 2 {
-        println!("task-ipi skipped: requires SMP >= 2");
-        return Ok(());
-    }
 
     // The pinned workers exercise each CPU's clockevent and timer service
     // before testing remote hard-IRQ callbacks independently.

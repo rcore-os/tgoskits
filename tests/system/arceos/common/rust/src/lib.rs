@@ -36,6 +36,16 @@ use cpu_tests as _;
 
 pub type TestResult = Result<(), &'static str>;
 
+#[cfg(feature = "ax-std")]
+pub(crate) fn ensure_online_cpus(feature: &str, required: usize) {
+    let online = ax_std::os::arceos::task::sched::cpu_topology_len()
+        .expect("online CPU topology must be published");
+    assert!(
+        online >= required,
+        "test `{feature}` requires at least {required} online CPUs, but found {online}"
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TestCase {
     pub feature: &'static str,
@@ -115,6 +125,7 @@ pub mod nvme_direct_dma;
         feature = "task-mutex",
         feature = "task-nohz-full",
         feature = "task-pi-mutex",
+        feature = "task-pi-mutex-single",
         feature = "task-preempt-guard",
         feature = "task-priority",
         feature = "task-rt-policy",

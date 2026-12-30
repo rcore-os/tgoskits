@@ -178,11 +178,8 @@ fn handle_unmapped_test_page(vaddr: VirtAddr, flags: PageFaultFlags) -> bool {
 }
 
 pub fn run() -> crate::TestResult {
-    let cpu_count = thread::available_parallelism().unwrap().get();
-    if cpu_count < 2 {
-        println!("stage1 transition test skipped: requires at least two CPUs");
-        return Ok(());
-    }
+    let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len()
+        .expect("runtime CPU topology must be published");
     let controller_cpu = 0;
     let remote_cpu = cpu_count - 1;
     pin_current_to_cpu(controller_cpu);

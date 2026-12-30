@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 
 use super::{
     ARCEOS_AXTEST_GROUP, ARCEOS_C_TEST_GROUP, ARCEOS_RUST_TEST_BUILD_GROUP, ARCEOS_RUST_TEST_GROUP,
@@ -13,7 +13,7 @@ use super::{
         arceos_rust_test_dir, arceos_test_root, build_config_path, legacy_test_group,
         qemu_config_path, qemu_test_group_dir, read_manifest_package_name,
     },
-    rust_suite::rust_qemu_features_for_run,
+    rust_suite::{rust_qemu_features_for_run, rust_qemu_topology_features},
     types::{ArceosQemuCase, QemuTestFlow},
 };
 use crate::{
@@ -37,32 +37,44 @@ pub(crate) fn discover_rust_qemu_cases(
         bail!("ArceOS test {feature} does not support {arch}");
     }
     let root = arceos_rust_test_dir(arceos);
-    profiles
-        .into_iter()
-        .filter(|feature| super::rust_qemu_feature_supports_arch(catalog, feature, arch))
-        .map(|profile| {
-            let mut case = load_arceos_test_suit_qemu_case(
-                &root,
-                arch,
-                target,
-                if root
-                    .join("cases")
-                    .join(&profile)
-                    .join(qemu_test::qemu_config_name(arch))
-                    .is_file()
-                {
-                    &profile
-                } else {
-                    catalog.runtime_for(&profile)
-                },
-            )?;
-            case.case.name = profile.clone();
-            case.case.display_name = profile.clone();
-            case.feature = Some(profile.clone());
-            case.features = catalog.features_for(&profile, arch);
-            Ok(case)
-        })
-        .collect()
+    let mut cases = Vec::new();
+    for profile in profiles {
+        if !super::rust_qemu_feature_supports_arch(catalog, &profile, arch) {
+            continue;
+        }
+        let runtime = if root
+            .join("cases")
+            .join(&profile)
+            .join(qemu_test::qemu_config_name(arch))
+            .is_file()
+        {
+            profile.as_str()
+        } else {
+            catalog.runtime_for(&profile)
+        };
+        let mut case = load_arceos_test_suit_qemu_case(&root, arch, target, runtime)?;
+        case.case.name = profile.clone();
+        case.case.display_name = profile.clone();
+        case.feature = Some(profile.clone());
+        let guest_cpus = build_config_guest_cpus(&case.build_config_path)?;
+        case.features = rust_qemu_topology_features(
+            catalog,
+            &profile,
+            arch,
+            guest_cpus,
+            selected_case.is_some(),
+        )?;
+        cases.push(case);
+    }
+    Ok(cases)
+}
+
+fn build_config_guest_cpus(path: &Path) -> anyhow::Result<usize> {
+    let source = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let config: crate::arceos::config::ArceosConfig = toml::from_str(&source)
+        .with_context(|| format!("failed to parse build config {}", path.display()))?;
+    Ok(config.common.max_cpu_num.unwrap_or(1))
 }
 
 pub(crate) fn discover_qemu_cases_in_dir(

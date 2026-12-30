@@ -16,7 +16,7 @@ use ax_std::os::arceos::{
     sync::Mutex,
     task::{
         sched::{FairMode, Nice, RtPriority, SchedulePolicy},
-        thread::{ThreadId, current::current_thread_id},
+        thread::{ThreadId, ThreadState, current::current_thread_id},
     },
 };
 
@@ -249,12 +249,156 @@ fn ownerless_lock_rekey_wakes_new_top() {
     assert!(!lock.is_locked());
 }
 
+fn single_core_pi_handoff() {
+    let mutex = Arc::new(Mutex::new(()));
+    let owner_policy = SchedulePolicy::fifo(RtPriority::new(40).expect("priority 40 is valid"));
+    let waiter_policy = SchedulePolicy::fifo(RtPriority::new(80).expect("priority 80 is valid"));
+
+    let owner_identity = Arc::new(AtomicU64::new(0));
+    let owner_ready = Arc::new(AtomicBool::new(false));
+    let owner_ready_gate = Arc::new(AxWaitQueueHandle::new());
+    let release_owner = Arc::new(AtomicBool::new(false));
+    let release_owner_gate = Arc::new(AxWaitQueueHandle::new());
+    let waiter_identity = Arc::new(AtomicU64::new(0));
+    let waiter_acquired = Arc::new(AtomicBool::new(false));
+    let waiter_acquired_gate = Arc::new(AxWaitQueueHandle::new());
+    let release_waiter = Arc::new(AtomicBool::new(false));
+    let release_waiter_gate = Arc::new(AxWaitQueueHandle::new());
+    let owner_reacquired = Arc::new(AtomicBool::new(false));
+    let owner_reacquired_gate = Arc::new(AxWaitQueueHandle::new());
+
+    let owner = {
+        let mutex = Arc::clone(&mutex);
+        let owner_identity = Arc::clone(&owner_identity);
+        let owner_ready = Arc::clone(&owner_ready);
+        let owner_ready_gate = Arc::clone(&owner_ready_gate);
+        let release_owner = Arc::clone(&release_owner);
+        let release_owner_gate = Arc::clone(&release_owner_gate);
+        let waiter_acquired = Arc::clone(&waiter_acquired);
+        let waiter_acquired_gate = Arc::clone(&waiter_acquired_gate);
+        let owner_reacquired = Arc::clone(&owner_reacquired);
+        let owner_reacquired_gate = Arc::clone(&owner_reacquired_gate);
+        thread::spawn(move || {
+            pin_current_to_cpu(0);
+            let handle =
+                ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+            handle
+                .set_policy(owner_policy)
+                .expect("low-priority PI owner must enter FIFO policy");
+            let guard = mutex.lock();
+            owner_identity.store(handle.id().as_u64(), Ordering::Relaxed);
+            owner_ready.store(true, Ordering::Release);
+            api::ax_wait_queue_wake(owner_ready_gate.as_ref(), 1);
+            api::ax_wait_queue_wait_until(
+                release_owner_gate.as_ref(),
+                || release_owner.load(Ordering::Acquire),
+                None,
+            );
+            drop(guard);
+            // Let the woken waiter publish its ownership before reacquiring.
+            api::ax_wait_queue_wait_until(
+                waiter_acquired_gate.as_ref(),
+                || waiter_acquired.load(Ordering::Acquire),
+                None,
+            );
+            let guard = mutex.lock();
+            assert_eq!(
+                handle.effective_policy(),
+                owner_policy,
+                "PI owner priority must return to its base policy after handoff"
+            );
+            owner_reacquired.store(true, Ordering::Release);
+            api::ax_wait_queue_wake(owner_reacquired_gate.as_ref(), 1);
+            drop(guard);
+        })
+    };
+
+    wait_until(
+        || owner_ready.load(Ordering::Acquire),
+        "the low-priority PI owner did not acquire the lock",
+    );
+    let owner_id = owner_identity.load(Ordering::Relaxed);
+    let owner_id = ThreadId::from_parts(owner_id as u32, (owner_id >> 32) as u32);
+
+    let waiter = {
+        let mutex = Arc::clone(&mutex);
+        let waiter_identity = Arc::clone(&waiter_identity);
+        let waiter_acquired = Arc::clone(&waiter_acquired);
+        let waiter_acquired_gate = Arc::clone(&waiter_acquired_gate);
+        let release_waiter = Arc::clone(&release_waiter);
+        let release_waiter_gate = Arc::clone(&release_waiter_gate);
+        thread::spawn(move || {
+            pin_current_to_cpu(0);
+            let handle =
+                ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+            handle
+                .set_policy(waiter_policy)
+                .expect("high-priority PI waiter must enter FIFO policy");
+            waiter_identity.store(handle.id().as_u64(), Ordering::Release);
+            let guard = mutex.lock();
+            waiter_acquired.store(true, Ordering::Release);
+            api::ax_wait_queue_wake(waiter_acquired_gate.as_ref(), 1);
+            api::ax_wait_queue_wait_until(
+                release_waiter_gate.as_ref(),
+                || release_waiter.load(Ordering::Acquire),
+                None,
+            );
+            drop(guard);
+        })
+    };
+
+    wait_until(
+        || waiter_identity.load(Ordering::Acquire) != 0,
+        "the high-priority PI waiter did not start",
+    );
+    let waiter_id = waiter_identity.load(Ordering::Relaxed);
+    let waiter_id = ThreadId::from_parts(waiter_id as u32, (waiter_id >> 32) as u32);
+    wait_until(
+        || {
+            use ax_std::os::arceos::task::thread::ThreadHandle;
+            let waiter_blocked = ThreadHandle::lookup(waiter_id)
+                .is_ok_and(|waiter| waiter.state() == ThreadState::Blocked);
+            let owner_boosted = ThreadHandle::lookup(owner_id)
+                .is_ok_and(|owner| owner.effective_policy() == waiter_policy);
+            waiter_blocked && owner_boosted
+        },
+        "the high-priority PI waiter did not block and donate priority on one CPU",
+    );
+
+    release_owner.store(true, Ordering::Release);
+    api::ax_wait_queue_wake(release_owner_gate.as_ref(), 1);
+    wait_until(
+        || waiter_acquired.load(Ordering::Acquire),
+        "the high-priority PI waiter did not receive the lock handoff",
+    );
+    wait_until(
+        || {
+            ax_std::os::arceos::task::thread::ThreadHandle::lookup(owner_id)
+                .is_ok_and(|owner| owner.effective_policy() == owner_policy)
+        },
+        "the PI owner policy did not fall back after releasing the lock",
+    );
+
+    release_waiter.store(true, Ordering::Release);
+    api::ax_wait_queue_wake(release_waiter_gate.as_ref(), 1);
+    wait_until(
+        || owner_reacquired.load(Ordering::Acquire),
+        "the low-priority PI owner did not reacquire the lock after the waiter released it",
+    );
+    waiter.join().expect("the single-core PI waiter must exit");
+    owner.join().expect("the single-core PI owner must exit");
+    drop(mutex.lock());
+}
+
+pub fn run_single() -> crate::TestResult {
+    pin_current_to_cpu(0);
+    rt_locks::run_single();
+    single_core_pi_handoff();
+    Ok(())
+}
+
 pub fn run() -> crate::TestResult {
-    if ax_std::os::arceos::task::sched::cpu_topology_len().unwrap() < 3 {
-        println!("task-pi-mutex skipped: requires at least three CPUs");
-        return Ok(());
-    }
-    rt_locks::run();
+    rt_locks::run_smp();
     pin_current_to_cpu(2);
 
     ownerless_lock_rekey_wakes_new_top();

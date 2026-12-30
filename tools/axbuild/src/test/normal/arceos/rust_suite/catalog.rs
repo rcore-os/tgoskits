@@ -18,6 +18,12 @@ pub(crate) struct TestMetadata {
     pub category: String,
     #[serde(default)]
     pub arches: Vec<String>,
+    #[serde(default = "default_min_cpus")]
+    pub min_cpus: usize,
+}
+
+fn default_min_cpus() -> usize {
+    1
 }
 impl TestMetadata {
     pub fn supports_arch(&self, arch: &str) -> bool {
@@ -73,7 +79,7 @@ impl SuiteCatalog {
         !self.features_for(id, arch).is_empty()
     }
 
-    pub fn features_for(&self, id: &str, arch: &str) -> Vec<String> {
+    fn selection_tests(&self, id: &str, arch: &str) -> Vec<&TestMetadata> {
         self.batches
             .iter()
             .filter(|batch| batch.supports_arch(arch))
@@ -82,7 +88,33 @@ impl SuiteCatalog {
                     (batch.id == id || test.feature == id) && test.supports_arch(arch)
                 })
             })
+            .collect()
+    }
+
+    pub fn features_for(&self, id: &str, arch: &str) -> Vec<String> {
+        self.selection_tests(id, arch)
+            .into_iter()
             .map(|test| test.feature.clone())
+            .collect()
+    }
+
+    pub fn features_for_topology(&self, id: &str, arch: &str, guest_cpus: usize) -> Vec<String> {
+        self.selection_tests(id, arch)
+            .into_iter()
+            .filter(|test| test.min_cpus <= guest_cpus)
+            .map(|test| test.feature.clone())
+            .collect()
+    }
+
+    pub fn skipped_for_topology(
+        &self,
+        id: &str,
+        arch: &str,
+        guest_cpus: usize,
+    ) -> Vec<&TestMetadata> {
+        self.selection_tests(id, arch)
+            .into_iter()
+            .filter(|test| test.min_cpus > guest_cpus)
             .collect()
     }
 
@@ -197,6 +229,9 @@ pub(super) fn parse_catalog(source: &str) -> anyhow::Result<SuiteCatalog> {
                     test.feature
                 );
             }
+            if test.min_cpus == 0 {
+                bail!("test `{}` must require at least one CPU", test.feature);
+            }
         }
     }
     for batch in &catalog.batches {
@@ -279,6 +314,61 @@ arches=['riscv64']
         assert!(!catalog.supports_selection("third", "riscv64"));
         assert!(!catalog.supports_selection("isolated", "riscv64"));
         assert!(!catalog.supports_selection("missing", "riscv64"));
+    }
+
+    #[test]
+    fn topology_minimums_filter_features_and_report_skips() {
+        let catalog = parse_catalog(
+            r#"schema_version=3
+run_order=['batch']
+[batches.batch]
+[[batches.batch.tests]]
+id='one'
+name='one'
+entry='crate::example::one'
+category='example'
+[[batches.batch.tests]]
+id='three'
+name='three'
+entry='crate::example::three'
+category='example'
+min_cpus=3
+"#,
+        )
+        .unwrap();
+        assert_eq!(catalog.features_for("batch", "riscv64"), ["one", "three"]);
+        assert_eq!(
+            catalog.features_for_topology("batch", "riscv64", 1),
+            ["one"]
+        );
+        assert_eq!(
+            catalog.features_for_topology("batch", "riscv64", 3),
+            ["one", "three"]
+        );
+        let skipped = catalog.skipped_for_topology("batch", "riscv64", 1);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].feature, "three");
+        assert_eq!(skipped[0].min_cpus, 3);
+        assert!(
+            catalog
+                .skipped_for_topology("batch", "riscv64", 3)
+                .is_empty()
+        );
+        assert!(
+            parse_catalog(
+                r#"schema_version=3
+run_order=['batch']
+[batches.batch]
+[[batches.batch.tests]]
+id='bad'
+name='bad'
+entry='crate::example::bad'
+category='example'
+min_cpus=0
+"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,7 +1,6 @@
 mod generation;
 use core::sync::atomic::AtomicUsize;
 use std::{
-    println,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -119,10 +118,6 @@ fn wait_for_probe(flag: &AtomicBool, message: &str) {
 
 pub fn run() -> crate::TestResult {
     let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    if cpu_num < 3 {
-        println!("task_wait_queue_remote_wake: skipped with fewer than three CPUs");
-        return Ok(());
-    }
 
     generation::run();
     let waker_cpu = 0;

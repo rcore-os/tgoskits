@@ -76,6 +76,13 @@ fn main() {
             );
             let name = test["name"].as_str().expect("test name must be a string");
             let entry = test["entry"].as_str().expect("test entry must be a path");
+            let min_cpus = match test.get("min_cpus") {
+                Some(value) => value
+                    .as_integer()
+                    .expect("test min_cpus must be an integer"),
+                None => 1,
+            };
+            assert!(min_cpus > 0, "test {id} min_cpus must be positive");
             assert!(
                 entry.split("::").all(|part| !part.is_empty()
                     && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
@@ -102,9 +109,12 @@ fn main() {
                 generated.push_str(&format!("    #[cfg(any({}))]\n", values.join(",")));
             }
             let runner = format!("run_{}", id.replace('-', "_"));
-            generated.push_str(&format!(
-                "    ({id:?}, {name:?}, {runner}, {{ {entry}() }});\n"
-            ));
+            let body = if min_cpus > 1 {
+                format!("{{ crate::ensure_online_cpus({id:?}, {min_cpus}); {entry}() }}")
+            } else {
+                format!("{{ {entry}() }}")
+            };
+            generated.push_str(&format!("    ({id:?}, {name:?}, {runner}, {body});\n"));
         }
     }
     generated.push_str("}\npub const BOARD_COMPLETION: Option<&str> = None;\n");
