@@ -1,4 +1,3 @@
-use anyhow::Context;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::{
@@ -109,11 +108,8 @@ pub fn command() -> clap::Command {
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    if support::local_service::is_service_child() {
-        return support::local_service::serve_child().await;
-    }
     let cli = Cli::parse();
-    run_interruptible(run_root_cli(cli)).await
+    run_root_cli(cli).await
 }
 
 /// Like [`run`], but parses from an explicit argument list instead of
@@ -124,34 +120,8 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    if support::local_service::is_service_child() {
-        return support::local_service::serve_child().await;
-    }
     let cli = Cli::parse_from(args);
-    run_interruptible(run_root_cli(cli)).await
-}
-
-async fn run_interruptible(
-    command: impl Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
-    match select_interrupt(command, tokio::signal::ctrl_c()).await? {
-        Some(result) => result,
-        None => std::process::exit(130),
-    }
-}
-
-async fn select_interrupt<F, S>(command: F, signal: S) -> anyhow::Result<Option<anyhow::Result<()>>>
-where
-    F: Future<Output = anyhow::Result<()>>,
-    S: Future<Output = std::io::Result<()>>,
-{
-    tokio::select! {
-        result = command => Ok(Some(result)),
-        signal = signal => match signal {
-            Ok(()) => Ok(None),
-            Err(error) => Err(error).context("failed to listen for SIGINT"),
-        },
-    }
+    run_root_cli(cli).await
 }
 
 async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
@@ -228,56 +198,5 @@ mod tests {
                 "{mixed:?}",
             );
         }
-    }
-
-    #[tokio::test]
-    async fn sigint_drops_active_command_before_returning_interrupt() {
-        use std::{cell::Cell, rc::Rc};
-
-        struct DropFlag(Rc<Cell<bool>>);
-
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.set(true);
-            }
-        }
-
-        let dropped = Rc::new(Cell::new(false));
-        let flag = dropped.clone();
-        let command = async move {
-            let _guard = DropFlag(flag);
-            std::future::pending::<anyhow::Result<()>>().await
-        };
-        let signal = async {
-            tokio::task::yield_now().await;
-            Ok(())
-        };
-        let outcome = select_interrupt(command, signal).await.unwrap();
-        assert!(outcome.is_none());
-        assert!(
-            dropped.get(),
-            "active command future must be dropped on SIGINT"
-        );
-    }
-
-    #[tokio::test]
-    async fn completed_command_ignores_pending_sigint() {
-        let outcome = select_interrupt(
-            async { Ok(()) },
-            std::future::pending::<std::io::Result<()>>(),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, Some(Ok(()))));
-    }
-
-    #[tokio::test]
-    async fn sigint_listener_error_is_propagated() {
-        let error = select_interrupt(std::future::pending::<anyhow::Result<()>>(), async {
-            Err(std::io::Error::other("signal channel closed"))
-        })
-        .await
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("failed to listen for SIGINT"));
     }
 }

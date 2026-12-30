@@ -87,7 +87,6 @@ pub async fn execute(command: Command) -> anyhow::Result<()> {
         Command::Ls(server) => {
             let global_config = board::load_board_global_config_with_notice()?;
             let endpoint = global_config.resolve_endpoint(server.server.as_deref(), server.port)?;
-            crate::support::local_service::ensure_for_board_endpoint(&endpoint).await?;
             let boards = board::fetch_board_types_endpoint(endpoint).await?;
             println!("{}", board::render_board_table(&boards));
             Ok(())
@@ -97,7 +96,6 @@ pub async fn execute(command: Command) -> anyhow::Result<()> {
             let endpoint =
                 global_config.resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
             if args.session_files.is_empty() {
-                crate::support::local_service::ensure_for_board_endpoint(&endpoint).await?;
                 board::connect_board_endpoint(endpoint, &args.board_type).await
             } else {
                 connect_with_session_files(endpoint, &args.board_type, &args.session_files).await
@@ -112,7 +110,6 @@ pub(crate) async fn connect_with_session_files(
     board_type: &str,
     session_files: &[SessionFileArg],
 ) -> anyhow::Result<()> {
-    crate::support::local_service::ensure_for_board_endpoint(&endpoint).await?;
     let (client, session) = board::acquire_board_session_endpoint(endpoint, board_type).await?;
     println!("Allocated board session:");
     println!("  board_type: {board_type}");
