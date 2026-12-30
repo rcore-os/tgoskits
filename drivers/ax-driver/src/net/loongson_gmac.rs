@@ -11,13 +11,13 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use ax_sync::RawSpinLock;
+use ax_sync::PreemptIrqSaveGuard;
 use log::{debug, info, warn};
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
-    NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetPollIrqControl, NetQueueId,
-    NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion, SubmitError,
+    NetIrqSourceId, NetPollControl, NetPollGroupId, NetPollGroupParts, NetQueueId, NetRearmResult,
+    QueueConfig, RxCompletion, SubmitError,
 };
 use rdrive::{
     probe::OnProbeError,
@@ -504,7 +504,7 @@ impl core::fmt::Display for GmacError {
 }
 
 struct GmacNet {
-    inner: Arc<RawSpinLock<GmacState>>,
+    inner: Box<GmacState>,
     irq_state: Arc<GmacIrqState>,
     mac_address: [u8; 6],
 }
@@ -579,9 +579,7 @@ impl GmacNet {
         );
 
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(
-                regs, rings, buffers,
-            ))),
+            inner: Box::new(GmacState::new(regs, rings, buffers)),
             irq_state: Arc::new(GmacIrqState::new()),
             mac_address,
         })
@@ -615,12 +613,9 @@ impl NetHardIrqHandler for GmacIrqHandler {
 
 impl NetDevice for GmacNet {
     fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
-        let Self {
-            inner,
-            irq_state,
-            mac_address,
-        } = *self;
-        let regs = inner.lock_irqsave().regs;
+        let mac_address = self.mac_address;
+        let regs = self.inner.regs;
+        let irq_state = Arc::clone(&self.irq_state);
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DEVICE_NAME, mac_address),
@@ -628,19 +623,7 @@ impl NetDevice for GmacNet {
             wifi_control: None,
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
-                queues: NetQueuePairParts {
-                    tx: Some(Box::new(GmacTxQueue {
-                        inner: Arc::clone(&inner),
-                    })),
-                    rx: Some(Box::new(GmacRxQueue {
-                        inner: Arc::clone(&inner),
-                    })),
-                },
-                irq_control: Box::new(GmacIrqControl {
-                    inner,
-                    irq_state: Arc::clone(&irq_state),
-                }),
-                owner_startup: None,
+                owner: self,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     IRQ_SOURCE,
                     Box::new(GmacIrqHandler { regs, irq_state }),
@@ -670,39 +653,39 @@ impl GmacIrqState {
     }
 }
 
-struct GmacIrqControl {
-    inner: Arc<RawSpinLock<GmacState>>,
-    irq_state: Arc<GmacIrqState>,
-}
-
-impl NetPollIrqControl for GmacIrqControl {
+impl NetPollControl for GmacNet {
     fn quiesce(&mut self) -> Result<(), NetError> {
-        self.inner.lock_irqsave().regs.disable_irq();
+        let _irq = PreemptIrqSaveGuard::new();
+        self.inner.regs.disable_irq();
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), NetError> {
-        let inner = self.inner.lock_irqsave();
+    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+        let _irq = PreemptIrqSaveGuard::new();
+        let inner = &self.inner;
         inner.regs.disable_irq();
         inner.regs.stop_tx_rx();
         inner
             .regs
             .reset_dma()
+            .map(core::task::Poll::Ready)
             .map_err(|_| NetError::DmaShutdownUnconfirmed)
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
-        let mut inner = self.inner.lock_irqsave();
+        let inner = &mut *self.inner;
+        // Keep the status read/ack and rearm sequence atomic against the local ISR.
+        let _irq = PreemptIrqSaveGuard::new();
         let mut status = self.irq_state.take();
         status |= take_hardware_status(inner.regs);
-        handle_gmac_status(&mut inner, status);
+        handle_gmac_status(inner, status);
 
         inner.regs.enable_irq();
         status = self.irq_state.take();
         status |= take_hardware_status(inner.regs);
         if valid_irq_status(status) {
             inner.regs.disable_irq();
-            handle_gmac_status(&mut inner, status);
+            handle_gmac_status(inner, status);
             return Ok(NetRearmResult::WorkPending(snapshot_from_status(status)));
         }
         Ok(NetRearmResult::Idle)
@@ -838,11 +821,7 @@ impl GmacState {
     }
 }
 
-struct GmacTxQueue {
-    inner: Arc<RawSpinLock<GmacState>>,
-}
-
-impl ITxQueue for GmacTxQueue {
+impl ITxQueue for GmacNet {
     fn id(&self) -> NetQueueId {
         QUEUE_ID
     }
@@ -862,7 +841,7 @@ impl ITxQueue for GmacTxQueue {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
 
-        let mut inner = self.inner.lock_irqsave();
+        let inner = &mut *self.inner;
         if !inner.regs.link_state().up {
             return Err(SubmitError::new(buffer, NetError::LinkDown));
         }
@@ -933,7 +912,7 @@ impl ITxQueue for GmacTxQueue {
     }
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {
-        let mut inner = self.inner.lock_irqsave();
+        let inner = &mut *self.inner;
         let idx = inner.tx_busy;
         inner.tx_buffers[idx].as_ref()?;
         let desc = unsafe { inner.rings.tx.add(idx).read_volatile() };
@@ -978,11 +957,7 @@ impl ITxQueue for GmacTxQueue {
     }
 }
 
-struct GmacRxQueue {
-    inner: Arc<RawSpinLock<GmacState>>,
-}
-
-impl IRxQueue for GmacRxQueue {
+impl IRxQueue for GmacNet {
     fn id(&self) -> NetQueueId {
         QUEUE_ID
     }
@@ -1005,7 +980,7 @@ impl IRxQueue for GmacRxQueue {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
 
-        let mut inner = self.inner.lock_irqsave();
+        let inner = &mut *self.inner;
         let idx = inner.rx_fill;
         if inner.rx_buffers[idx].is_some() {
             warn!("{DEVICE_NAME}: rx ring full at idx={idx}");
@@ -1045,7 +1020,6 @@ impl IRxQueue for GmacRxQueue {
         if inner.rx_started {
             inner.regs.resume_rx();
         }
-        drop(inner);
 
         if let Some((submitted, status)) = start_log {
             debug!(
@@ -1058,7 +1032,7 @@ impl IRxQueue for GmacRxQueue {
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {
-        let mut inner = self.inner.lock_irqsave();
+        let inner = &mut *self.inner;
         let idx = inner.rx_busy;
         inner.rx_buffers[idx].as_ref()?;
         let desc = unsafe { inner.rings.rx.add(idx).read_volatile() };
@@ -1177,7 +1151,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         crate::binding_resolver::dma_coherency_from_fdt(&info),
         dma_api::DmaConstraints::new(u64::MAX),
     ));
-    register_net(plat_dev, DEVICE_NAME, dev, dma, binding_info)?;
+    register_net(plat_dev, DEVICE_NAME, dev, dma, binding_info, None)?;
     info!(
         "registered {DEVICE_NAME} network device: irq_sources={irq_source_count}, \
          mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",

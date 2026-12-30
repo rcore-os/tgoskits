@@ -40,7 +40,7 @@ pub(crate) type SharedRouteTable = Arc<RawSpinRwLock<RouteTable>>;
 
 struct DeviceHandle {
     inner: Box<dyn Device>,
-    control: Option<crate::queue_runtime::LinkControl>,
+    control: Option<Box<dyn rd_net::NetControlEndpoint>>,
     interface_id: InterfaceId,
     name: String,
     stats: NetDevStats,
@@ -169,7 +169,7 @@ impl Router {
     pub(crate) fn bind_control(
         &mut self,
         id: InterfaceId,
-        control: crate::queue_runtime::LinkControl,
+        control: Box<dyn rd_net::NetControlEndpoint>,
     ) {
         let device = self
             .devices

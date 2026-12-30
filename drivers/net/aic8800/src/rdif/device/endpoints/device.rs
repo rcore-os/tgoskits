@@ -3,22 +3,19 @@ use core::time::Duration;
 
 use rdif_eth::{
     DriverGeneric, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
-    NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetQueuePairParts, QueueConfig,
-    WifiTransaction,
+    NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetQueues, QueueConfig, WifiTransaction,
 };
 use sdmmc_protocol::sdio::CompletionIrqRearmHost;
 
 use super::{
     control::{AicNetControl, AicWifiControl},
     irq::AicHardIrq,
-    startup::{AicOwnerStartup, AicPollIrqControl},
+    startup::AicPollControl,
 };
 use crate::{
     TxAggregation,
     rdif::{
-        device::{
-            MacAddressState, OwnerChannels, WifiChannels, queues::queue_parts, shared_irq_latch,
-        },
+        device::{MacAddressState, WifiChannels, queues::queue_parts, shared_irq_latch},
         error::AicRdifError,
         owner::AicOwner,
     },
@@ -170,11 +167,6 @@ impl<H: CompletionIrqRearmHost + Send + 'static> NetDevice for AicRdifDevice<H> 
             Arc::clone(&mac),
             options.tx_aggregation,
         );
-        let OwnerChannels {
-            sender: owner_sender,
-            receiver: owner_receiver,
-        } = OwnerChannels::new();
-
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new("aic8800", [0; 6]),
             control: Box::new(AicNetControl::new(Arc::clone(&mac))),
@@ -187,17 +179,16 @@ impl<H: CompletionIrqRearmHost + Send + 'static> NetDevice for AicRdifDevice<H> 
             ))),
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
-                queues: NetQueuePairParts {
-                    tx: Some(Box::new(tx)),
-                    rx: Some(Box::new(rx)),
-                },
-                irq_control: Box::new(AicPollIrqControl::new(owner_receiver, progress_signal)),
-                owner_startup: Some(Box::new(AicOwnerStartup::new(
-                    owner,
-                    owner_sender,
-                    options.startup_delay,
-                    options.startup_timeout,
-                ))),
+                owner: Box::new(NetQueues {
+                    tx: Some(tx),
+                    rx: Some(rx),
+                    control: AicPollControl::new(
+                        owner,
+                        progress_signal,
+                        options.startup_delay,
+                        options.startup_timeout,
+                    ),
+                }),
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     options.irq_source,
                     Box::new(AicHardIrq::new(parts.irq, irq_latch)),

@@ -93,11 +93,12 @@ fn run_wifi_step(
     group: &mut QueueGroupExecutor,
     step: impl FnOnce() -> Result<WifiControlProgress, NetError>,
 ) -> Result<(WifiControlProgress, bool), NetError> {
-    group.group.irq_control.quiesce()?;
+    group.group.owner.control().quiesce()?;
     let progress = step();
     let rearm = group
         .group
-        .irq_control
+        .owner
+        .control()
         .rearm_and_check(ax_time::monotonic_time_nanos());
     match (progress, rearm) {
         (Ok(progress), Ok(NetRearmResult::Idle)) => Ok((progress, false)),

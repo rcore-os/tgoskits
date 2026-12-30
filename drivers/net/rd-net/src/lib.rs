@@ -19,16 +19,30 @@ fn other_error(message: &'static str) -> NetError {
     NetError::Other(Box::new(KError::Unknown(message)))
 }
 
+/// Bus-level routing for a complete network device, independent of link policy.
+///
+/// The runtime holds this lease from registration through IRQ synchronization
+/// and DMA shutdown. Wired devices without a separate gate need no instance.
+pub trait NetInterruptGate: Send + 'static {
+    /// Unmask all device sources after their pinned callbacks are enabled.
+    fn enable(&mut self) -> Result<(), NetError>;
+    /// Mask this device's sources, including after a partial enable attempt.
+    /// Repeated calls must be harmless.
+    fn disable(&mut self);
+}
+
 /// DMA allocation pool shared with one queue ownership pipeline.
 #[derive(Clone)]
 pub struct NetBufferPool {
     pool: ContiguousBufferPool,
     buffer_size: usize,
+    capacity: usize,
 }
 
 impl NetBufferPool {
-    fn new(pool: ContiguousBufferPool, buffer_size: usize) -> Self {
-        Self { pool, buffer_size }
+    /// Maximum number of in-flight packets, leaving one ring slot unused.
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Allocates a move-only token with the requested logical length.
@@ -46,105 +60,37 @@ impl NetBufferPool {
     }
 }
 
-/// Runtime-owned TX hardware queue.
-pub struct TxQueue {
-    queue: Box<dyn ITxQueue>,
-    config: QueueConfig,
-}
-
-impl TxQueue {
-    fn new(queue: Box<dyn ITxQueue>) -> Self {
-        let config = queue.config();
-        Self { queue, config }
-    }
-
-    /// Returns the device-local queue identifier.
-    pub fn id(&self) -> NetQueueId {
-        self.queue.id()
-    }
-
-    /// Returns the hardware queue capacity.
-    pub fn capacity(&self) -> usize {
-        self.config.ring_size.saturating_sub(1)
-    }
-
-    /// Returns transport checksums this queue can calculate.
-    pub fn checksum_capabilities(&self) -> TxChecksumCapabilities {
-        self.queue.checksum_capabilities()
-    }
-
-    /// Transfers one prepared token to the device.
-    pub fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        buffer.prepare_for_device();
-        self.queue.submit(buffer)
-    }
-
-    /// Transfers one prepared token with checksum and notification options.
-    pub fn submit_with_options(
-        &mut self,
-        buffer: DmaBuffer,
-        options: TxSubmitOptions,
-    ) -> Result<(), SubmitError> {
-        buffer.prepare_for_device();
-        self.queue.submit_with_options(buffer, options)
-    }
-
-    /// Makes all deferred submissions visible to the device.
-    pub fn flush(&mut self) {
-        self.queue.flush();
-    }
-
-    /// Reclaims one completed token from the device.
-    pub fn reclaim(&mut self) -> Option<DmaBuffer> {
-        self.queue.reclaim()
-    }
-}
-
-/// Runtime-owned RX hardware queue and its refill pool.
-pub struct RxQueue {
-    queue: Box<dyn IRxQueue>,
+/// Receive-buffer accounting kept separately from the driver's queue owner.
+pub struct RxBuffers {
     pool: NetBufferPool,
-    config: QueueConfig,
     posted: usize,
 }
 
-impl RxQueue {
-    fn new(queue: Box<dyn IRxQueue>, pool: NetBufferPool) -> Self {
-        let config = queue.config();
-        Self {
-            queue,
-            pool,
-            config,
-            posted: 0,
-        }
+impl RxBuffers {
+    fn new(pool: NetBufferPool) -> Self {
+        Self { pool, posted: 0 }
     }
 
-    /// Returns the device-local queue identifier.
-    pub fn id(&self) -> NetQueueId {
-        self.queue.id()
-    }
-
-    /// Returns the number of buffers the queue can own concurrently.
+    /// Returns the number of buffers the device can own concurrently.
     pub fn capacity(&self) -> usize {
-        self.config.ring_size.saturating_sub(1)
-    }
-
-    /// Returns the configured receive checksum reporting policy.
-    pub fn checksum_enabled(&self) -> bool {
-        self.queue.checksum_enabled()
+        self.pool.capacity()
     }
 
     /// Allocates one queue-compatible token for replacement-before-delivery.
     pub fn allocate_replacement(&self) -> Result<DmaBuffer, NetError> {
-        self.pool.allocate(self.config.buf_size)
+        self.pool.allocate(self.pool.buffer_size)
     }
 
     /// Posts fresh buffers up to `budget` or until the queue reaches capacity.
-    pub fn initial_refill(&mut self, budget: usize) -> Result<usize, NetError> {
+    pub fn initial_refill(
+        &mut self,
+        queue: &mut dyn IRxQueue,
+        budget: usize,
+    ) -> Result<usize, NetError> {
         let mut submitted = 0;
         while submitted < budget && self.posted < self.capacity() {
-            let buffer = self.pool.allocate(self.config.buf_size)?;
-            match self.submit(buffer) {
+            let buffer = self.pool.allocate(self.pool.buffer_size)?;
+            match self.submit(queue, buffer) {
                 Ok(()) => submitted += 1,
                 Err(error) => {
                     let (_, reason) = error.into_parts();
@@ -156,8 +102,8 @@ impl RxQueue {
     }
 
     /// Returns one CPU-readable packet from the driver.
-    pub fn reclaim(&mut self) -> Option<RxCompletion> {
-        let completion = self.queue.reclaim()?;
+    pub fn reclaim(&mut self, queue: &mut dyn IRxQueue) -> Option<RxCompletion> {
+        let completion = queue.reclaim()?;
         self.posted = self
             .posted
             .checked_sub(1)
@@ -166,16 +112,20 @@ impl RxQueue {
     }
 
     /// Recycles a protocol-consumed token back to the device.
-    pub fn recycle(&mut self, mut buffer: DmaBuffer) -> Result<(), SubmitError> {
-        if let Err(error) = buffer.set_len(self.config.buf_size) {
+    pub fn recycle(
+        &mut self,
+        queue: &mut dyn IRxQueue,
+        mut buffer: DmaBuffer,
+    ) -> Result<(), SubmitError> {
+        if let Err(error) = buffer.set_len(self.pool.buffer_size) {
             return Err(SubmitError::new(buffer, error));
         }
-        self.submit(buffer)
+        self.submit(queue, buffer)
     }
 
-    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+    fn submit(&mut self, queue: &mut dyn IRxQueue, buffer: DmaBuffer) -> Result<(), SubmitError> {
         buffer.prepare_for_device();
-        self.queue.submit(buffer)?;
+        queue.submit(buffer)?;
         self.posted += 1;
         Ok(())
     }
@@ -190,14 +140,12 @@ impl RxQueue {
 pub struct PreparedNetPollGroup {
     /// Stable driver group identifier.
     pub id: NetPollGroupId,
-    /// Exclusive TX queue.
-    pub tx: Option<(TxQueue, NetBufferPool)>,
-    /// Exclusive RX queue.
-    pub rx: Option<RxQueue>,
-    /// Task-context mask/rearm endpoint.
-    pub irq_control: Box<dyn NetPollIrqControl>,
-    /// Optional one-shot initialization executed by the fixed owner CPU.
-    pub owner_startup: Option<Box<dyn NetOwnerStartup>>,
+    /// The only object that can access the group's task-context hardware state.
+    pub owner: Box<dyn NetQueueOwner>,
+    /// Transmit tokens allocated before traffic starts.
+    pub tx_pool: Option<NetBufferPool>,
+    /// Receive pool and outstanding descriptor count.
+    pub rx_buffers: Option<RxBuffers>,
     /// Move-only hard IRQ endpoints.
     pub irq_endpoints: Vec<NetHardIrqEndpoint>,
 }
@@ -221,107 +169,64 @@ pub fn prepare_device(
     device: Box<dyn NetDevice>,
     device_dma: DeviceDma,
 ) -> Result<PreparedNetDevice, NetError> {
-    let parts = device.into_parts()?;
-    if let Err(error) = validate_parts(&parts) {
-        // `into_parts` may already have exposed descriptor memory to the
-        // device. No owner CPU exists yet, so retain the complete device
-        // backing instead of running lifecycle control from an arbitrary CPU.
-        core::mem::forget(parts);
-        return Err(error);
-    }
-
+    let mut parts = device.into_parts()?;
     let mut pools = Vec::with_capacity(parts.poll_groups.len());
-    for group in &parts.poll_groups {
-        let tx_pool = group
-            .queues
-            .tx
-            .as_ref()
-            .map(|q| make_pool(&device_dma, q.config(), DmaDirection::ToDevice))
-            .transpose();
-        let rx_pool = group
-            .queues
-            .rx
-            .as_ref()
-            .map(|q| make_pool(&device_dma, q.config(), DmaDirection::FromDevice))
-            .transpose();
-        let (tx_pool, rx_pool) = match (tx_pool, rx_pool) {
-            (Ok(tx), Ok(rx)) => (tx, rx),
-            (Err(error), _) | (_, Err(error)) => {
-                core::mem::forget(parts);
-                return Err(error);
-            }
-        };
-        pools.push((tx_pool, rx_pool));
-    }
-
-    let NetDeviceParts {
-        info,
-        control,
-        wifi_control,
-        poll_groups: raw_poll_groups,
-    } = parts;
-
-    let mut poll_groups = Vec::with_capacity(raw_poll_groups.len());
-    for (group, (tx_pool, rx_pool)) in raw_poll_groups.into_iter().zip(pools) {
-        poll_groups.push(PreparedNetPollGroup {
-            id: group.id,
-            tx: group
-                .queues
-                .tx
-                .zip(tx_pool)
-                .map(|(q, pool)| (TxQueue::new(q), pool)),
-            rx: group
-                .queues
-                .rx
-                .zip(rx_pool)
-                .map(|(q, pool)| RxQueue::new(q, pool)),
-            irq_control: group.irq_control,
-            owner_startup: group.owner_startup,
-            irq_endpoints: group.irq_endpoints,
-        });
-    }
-
-    Ok(PreparedNetDevice {
-        info,
-        control,
-        wifi_control,
-        poll_groups,
-    })
-}
-
-fn validate_parts(parts: &NetDeviceParts) -> Result<(), NetError> {
-    if parts.poll_groups.is_empty() {
-        return Err(NetError::InvalidParts);
-    }
-
-    let mut group_ids = BTreeSet::new();
+    let mut groups = BTreeSet::new();
     let mut tx_ids = BTreeSet::new();
     let mut rx_ids = BTreeSet::new();
-    for group in &parts.poll_groups {
-        if !group_ids.insert(group.id)
-            || group.irq_endpoints.is_empty()
-            || (group.queues.tx.is_none() && group.queues.rx.is_none())
-        {
+    let prepare = |queue_id, config: QueueConfig, ids: &mut BTreeSet<NetQueueId>, direction| {
+        if !ids.insert(queue_id) || config.ring_size < 2 {
             return Err(NetError::InvalidParts);
         }
-        if group
-            .queues
-            .tx
-            .as_ref()
-            .is_some_and(|q| !tx_ids.insert(q.id()) || q.config().ring_size < 2)
-            || group
-                .queues
-                .rx
-                .as_ref()
-                .is_some_and(|q| !rx_ids.insert(q.id()) || q.config().ring_size < 2)
-        {
+        make_pool(&device_dma, config, direction)
+    };
+    let result = parts.poll_groups.iter_mut().try_for_each(|group| {
+        if !groups.insert(group.id) || group.irq_endpoints.is_empty() {
             return Err(NetError::InvalidParts);
         }
+        let tx = group
+            .owner
+            .tx()
+            .map(|q| prepare(q.id(), q.config(), &mut tx_ids, DmaDirection::ToDevice))
+            .transpose()?;
+        let rx = group
+            .owner
+            .rx()
+            .map(|q| prepare(q.id(), q.config(), &mut rx_ids, DmaDirection::FromDevice))
+            .transpose()?;
+        if tx.is_none() && rx.is_none() {
+            return Err(NetError::InvalidParts);
+        }
+        pools.push((tx, rx));
+        Ok(())
+    });
+    if result.is_err() || tx_ids.is_empty() || rx_ids.is_empty() {
+        // A driver may have published descriptor memory before returning its
+        // parts. No pinned owner exists to stop the device on this error path.
+        // The pools above are still empty and can be dropped independently.
+        core::mem::forget(parts);
+        return Err(result.err().unwrap_or(NetError::InvalidParts));
     }
-    if tx_ids.is_empty() || rx_ids.is_empty() {
-        return Err(NetError::InvalidParts);
-    }
-    Ok(())
+
+    let poll_groups = parts
+        .poll_groups
+        .into_iter()
+        .zip(pools)
+        .map(|(group, (tx_pool, rx))| PreparedNetPollGroup {
+            id: group.id,
+            owner: group.owner,
+            tx_pool,
+            rx_buffers: rx.map(RxBuffers::new),
+            irq_endpoints: group.irq_endpoints,
+        })
+        .collect();
+
+    Ok(PreparedNetDevice {
+        info: parts.info,
+        control: parts.control,
+        wifi_control: parts.wifi_control,
+        poll_groups,
+    })
 }
 
 fn make_pool(
@@ -333,7 +238,11 @@ fn make_pool(
         .map_err(|_| other_error("invalid queue DMA layout"))?;
     let dma = queue_dma(device_dma, config);
     let pool = dma.contiguous_buffer_pool(layout, direction, config.ring_size);
-    Ok(NetBufferPool::new(pool, config.buf_size))
+    Ok(NetBufferPool {
+        pool,
+        buffer_size: config.buf_size,
+        capacity: config.ring_size.saturating_sub(1),
+    })
 }
 
 fn queue_dma(device_dma: &DeviceDma, config: QueueConfig) -> DeviceDma {
@@ -530,7 +439,7 @@ mod tests {
         let pool = make_pool(&test_device_dma(), config, DmaDirection::ToDevice).unwrap();
         let buffer = pool.allocate(128).unwrap();
         let bus_addr = buffer.bus_addr();
-        let mut tx = TxQueue::new(Box::new(PlainTxQueue));
+        let mut tx = PlainTxQueue;
 
         let error = tx
             .submit_with_options(
@@ -553,9 +462,9 @@ mod tests {
     fn initial_refill_propagates_retry_instead_of_publishing_an_empty_queue() {
         let config = RetryRxQueue.config();
         let pool = make_pool(&test_device_dma(), config, DmaDirection::FromDevice).unwrap();
-        let mut rx = RxQueue::new(Box::new(RetryRxQueue), pool);
+        let mut rx = RxBuffers::new(pool);
 
-        let error = rx.initial_refill(1).unwrap_err();
+        let error = rx.initial_refill(&mut RetryRxQueue, 1).unwrap_err();
 
         assert!(matches!(error, NetError::Retry));
         assert_eq!(rx.posted(), 0);
@@ -563,7 +472,7 @@ mod tests {
 
     #[test]
     fn rx_synchronizes_only_device_writes_and_bounds_the_reported_length() {
-        let queue = ScriptedRxQueue {
+        let mut queue = ScriptedRxQueue {
             buffers: VecDeque::new(),
             packets: VecDeque::from([Received::Dma(257), Received::Copied(64)]),
         };
@@ -578,17 +487,19 @@ mod tests {
             &DMA,
         );
         let pool = make_pool(&device, config, DmaDirection::FromDevice).unwrap();
-        let mut rx = RxQueue::new(Box::new(queue), pool);
-        assert_eq!(rx.initial_refill(2).unwrap(), 2);
+        let mut rx = RxBuffers::new(pool);
+        assert_eq!(rx.initial_refill(&mut queue, 2).unwrap(), 2);
 
-        let oversized = rx.reclaim().expect("the first descriptor must complete");
+        let oversized = rx
+            .reclaim(&mut queue)
+            .expect("the first descriptor must complete");
         assert_eq!(oversized.packet_len, 257);
         assert_eq!(oversized.buffer.capacity(), 256);
         assert_eq!(DMA.0.load(Ordering::Relaxed), 256);
-        rx.recycle(oversized.buffer).unwrap();
+        rx.recycle(&mut queue, oversized.buffer).unwrap();
 
         let valid = rx
-            .reclaim()
+            .reclaim(&mut queue)
             .expect("the next descriptor must remain visible");
         assert_eq!(valid.packet_len, 64);
         assert_eq!(

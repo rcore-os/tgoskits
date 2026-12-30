@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use log::{info, warn};
 use pcie::CommandRegister;
@@ -9,7 +9,7 @@ use rdrive::probe::{
 };
 use realtek_rtl8125::{ChipVersion, Rtl8125};
 
-use super::interrupts::{Interrupts, RoutedNic};
+use super::interrupts::Interrupts;
 use crate::{
     BindingInfo, PciIrqRequirement, binding_info_from_pci, net::register_net, pci::PciIrqLease,
 };
@@ -107,18 +107,15 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
                     "RTL8125B at {address}: RSS RX={} TX={}, MSI-X link 21",
                     counts.rx, counts.tx
                 );
+                let binding = BindingInfo::with_irq_sources(sources);
+                let gate = Interrupts::msix(lease, &binding);
                 return register_net(
                     probe.into_platform_device(),
                     DRIVER_NAME,
-                    RoutedNic {
-                        dev,
-                        interrupts: Interrupts::Msix {
-                            lease,
-                            sources: sources.iter().map(|(id, _)| *id).collect(),
-                        },
-                    },
+                    dev,
                     dma,
-                    BindingInfo::with_irq_sources(sources),
+                    binding,
+                    Some(Box::new(gate)),
                 );
             }
             Err(error) => {
@@ -127,7 +124,14 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         }
     }
     let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
-    register_net(probe.into_platform_device(), DRIVER_NAME, dev, dma, binding)
+    register_net(
+        probe.into_platform_device(),
+        DRIVER_NAME,
+        dev,
+        dma,
+        binding,
+        None,
+    )
 }
 
 fn first_mmio_bar(endpoint: &EndpointRc) -> Option<(u8, core::ops::Range<usize>)> {

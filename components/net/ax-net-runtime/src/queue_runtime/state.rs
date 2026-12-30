@@ -7,7 +7,7 @@ use super::{
     QueueNotification, STATE_DISABLED, STATE_IDLE, STATE_MASK, STATE_MISSED, STATE_POLLING,
     STATE_SCHEDULED,
 };
-use crate::observe::{QueueRearmOutcome, QueueRearmReport, report_queue_rearm};
+use crate::observe::{QUEUE_REARM, QueueRearmOutcome, QueueRearmReport};
 
 /// Immutable identity of one poll group.
 ///
@@ -415,7 +415,7 @@ impl PollGroupState {
                     // is skipped.  This is the only place the race outcome is
                     // observable, so the event is reported from the
                     // transition itself.
-                    report_queue_rearm(QueueRearmReport {
+                    QUEUE_REARM.report(|| QueueRearmReport {
                         identity: self.identity,
                         outcome: QueueRearmOutcome::Race,
                     });

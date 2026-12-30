@@ -46,7 +46,14 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     )
     .map_err(|err| OnProbeError::other(alloc::format!("failed to create e1000: {err:?}")))?;
 
-    register_net(probe.into_platform_device(), DRIVER_NAME, dev, dma, binding)?;
+    register_net(
+        probe.into_platform_device(),
+        DRIVER_NAME,
+        dev,
+        dma,
+        binding,
+        None,
+    )?;
     debug!("intel e1000 PCI device registered successfully at {address}");
     Ok(())
 }

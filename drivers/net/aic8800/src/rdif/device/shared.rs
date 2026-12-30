@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::Split};
 use sdmmc_protocol::sdio::{HostEvent, HostEventKind};
 
-use crate::{ControlRequest, IrqSnapshot, SdioFailure, rdif::owner::AicOwner};
+use crate::{ControlRequest, IrqSnapshot, SdioFailure};
 
 const IRQ_CARD: u8 = 1 << 0;
 const IRQ_TRANSFER: u8 = 1 << 1;
@@ -143,22 +143,6 @@ fn encode_mac(address: [u8; 6]) -> u64 {
 fn decode_mac(value: u64) -> [u8; 6] {
     let raw = value.to_le_bytes();
     [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]]
-}
-
-pub(crate) type OwnerSender<H> = HeapProd<AicOwner<H>>;
-pub(crate) type OwnerReceiver<H> = HeapCons<AicOwner<H>>;
-
-pub(crate) struct OwnerChannels<H: sdmmc_protocol::sdio::CompletionIrqRearmHost + 'static> {
-    pub(crate) sender: OwnerSender<H>,
-    pub(crate) receiver: OwnerReceiver<H>,
-}
-
-impl<H: sdmmc_protocol::sdio::CompletionIrqRearmHost + 'static> OwnerChannels<H> {
-    pub(crate) fn new() -> Self {
-        let ring = HeapRb::new(1);
-        let (sender, receiver) = ring.split();
-        Self { sender, receiver }
-    }
 }
 
 pub(crate) type WifiRequestSender = HeapProd<ControlRequest>;

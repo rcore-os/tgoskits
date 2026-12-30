@@ -20,10 +20,10 @@ use super::{
 use crate::{
     device::{ETH_ZLEN, ETHERNET_FRAME_CAPACITY, NetDeviceError, NetDeviceResult},
     observe::{
-        QueueBackpressureReason, QueueBackpressureReport, QueueBackpressureStage, QueuePollOutcome,
-        QueuePollReport, QueueRearmOutcome, QueueRearmReport, RxPublishReport, TxSubmitReport,
-        report_queue_backpressure, report_queue_poll, report_queue_rearm, report_rx_publish,
-        report_tx_submit,
+        QUEUE_BACKPRESSURE, QUEUE_POLL, QUEUE_REARM, QueueBackpressureReason,
+        QueueBackpressureReport, QueueBackpressureStage, QueuePollOutcome, QueuePollReport,
+        QueueRearmOutcome, QueueRearmReport, RX_PUBLISH, RxPublishReport, TX_SUBMIT,
+        TxSubmitReport,
     },
 };
 
@@ -367,8 +367,8 @@ impl QueueGroupExecutor {
             return Ok(());
         }
         self.shared.disable();
-        self.group.irq_control.quiesce()?;
-        self.group.irq_control.shutdown()?;
+        self.group.owner.control().quiesce()?;
+        stop_dma(self.group.owner.control())?;
         self.shared.mark_startup_absent();
         Ok(())
     }
@@ -382,18 +382,22 @@ impl QueueGroupExecutor {
         self.shared.disable();
     }
 
-    fn take_rx_replacement(&mut self) -> Option<DmaBuffer> {
-        if let Some(buffer) = self.rx_spares.pop() {
+    fn take_rx_replacement(
+        rx: &rd_net::RxBuffers,
+        spares: &mut Vec<DmaBuffer>,
+        extra: &mut usize,
+    ) -> Option<DmaBuffer> {
+        if let Some(buffer) = spares.pop() {
             return Some(buffer);
         }
         // In addition to the hardware ring, allow one ring/batch of detached
         // tokens. Protocol consumers cannot cause unbounded DMA allocation by
         // retaining received packets; reaching the limit uses the drop path.
-        if self.rx_extra_buffers >= self.group.rx.as_ref()?.capacity().max(QUEUE_BUDGET) {
+        if *extra >= rx.capacity().max(QUEUE_BUDGET) {
             return None;
         }
-        let buffer = self.group.rx.as_ref()?.allocate_replacement().ok()?;
-        self.rx_extra_buffers += 1;
+        let buffer = rx.allocate_replacement().ok()?;
+        *extra += 1;
         Some(buffer)
     }
 
@@ -401,49 +405,45 @@ impl QueueGroupExecutor {
         &mut self,
         waiter: impl Fn() -> &'waiter ax_task::sync::irq::IrqWorkerWaiter,
     ) -> Result<(), NetError> {
-        if let Some(mut startup) = self.group.owner_startup.take() {
-            let mut progress = startup.start(ax_time::monotonic_time_nanos());
-            loop {
-                progress = match progress {
-                    Ok(NetOwnerStartupProgress::Ready) => break,
-                    Ok(NetOwnerStartupProgress::WaitForInterrupt) => {
-                        self.shared.wait_startup_irq(waiter());
-                        startup.advance(ax_time::monotonic_time_nanos())
-                    }
-                    Ok(NetOwnerStartupProgress::WaitForInterruptUntil { deadline_nanos }) => {
-                        self.shared.wait_startup_deadline(waiter(), deadline_nanos);
-                        startup.advance(ax_time::monotonic_time_nanos())
-                    }
-                    Ok(NetOwnerStartupProgress::RetryAt { deadline_nanos }) => {
-                        self.shared.wait_startup_deadline(waiter(), deadline_nanos);
-                        startup.advance(ax_time::monotonic_time_nanos())
-                    }
-                    Err(NetError::DeviceNotPresent) => {
-                        startup.cancel()?;
-                        self.shared.mark_startup_absent();
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        let _ = startup.cancel();
-                        return Err(error);
-                    }
-                };
+        let control = self.group.owner.control();
+        loop {
+            match control.poll_start(ax_time::monotonic_time_nanos()) {
+                Ok(NetOwnerStartupProgress::Ready) => break,
+                Ok(NetOwnerStartupProgress::WaitForInterrupt) => {
+                    self.shared.wait_startup_irq(waiter());
+                }
+                Ok(
+                    NetOwnerStartupProgress::WaitForInterruptUntil { deadline_nanos }
+                    | NetOwnerStartupProgress::RetryAt { deadline_nanos },
+                ) => {
+                    self.shared.wait_startup_deadline(waiter(), deadline_nanos);
+                }
+                Err(NetError::DeviceNotPresent) => {
+                    stop_dma(control)?;
+                    self.shared.mark_startup_absent();
+                    return Ok(());
+                }
+                // The executor waits for IRQ synchronization before unwinding
+                // all groups, including one that only partially started.
+                Err(error) => return Err(error),
             }
         }
-        if let Some((tx, pool)) = &self.group.tx {
-            for _ in 0..tx.capacity() {
+        if let Some(pool) = &self.group.tx_pool {
+            for _ in 0..pool.capacity() {
                 let buffer = pool.allocate(pool.buffer_size())?;
                 self.tx_free
                     .try_push(buffer)
                     .map_err(|_| NetError::InvalidParts)?;
             }
         }
-        if let Some(rx) = &mut self.group.rx {
-            rx.initial_refill(rx.capacity())?;
+        if let Some(rx) = &mut self.group.rx_buffers {
+            let queue = self.group.owner.rx().ok_or(NetError::InvalidParts)?;
+            rx.initial_refill(queue, rx.capacity())?;
         }
         let pending = match self
             .group
-            .irq_control
+            .owner
+            .control()
             .rearm_and_check(ax_time::monotonic_time_nanos())?
         {
             NetRearmResult::Idle => false,
@@ -460,7 +460,7 @@ impl QueueGroupExecutor {
     /// Runs one poll round and reports it exactly once.
     fn poll(&mut self, cpu_budget: usize) -> GroupPollOutcome {
         let outcome = self.poll_inner(cpu_budget);
-        report_queue_poll(QueuePollReport {
+        QUEUE_POLL.report(|| QueuePollReport {
             identity: self.shared.identity,
             budget: cpu_budget,
             work_units: outcome.work(),
@@ -487,7 +487,7 @@ impl QueueGroupExecutor {
             }
         }
         shared.stats.record_rx_publish(metadata);
-        report_rx_publish(RxPublishReport {
+        RX_PUBLISH.report(|| RxPublishReport {
             metadata,
             identity: shared.identity,
             len,
@@ -500,7 +500,7 @@ impl QueueGroupExecutor {
         if self.shared.is_disabled() {
             return GroupPollOutcome::Failed(0);
         }
-        if let Err(error) = self.group.irq_control.quiesce() {
+        if let Err(error) = self.group.owner.control().quiesce() {
             self.disable_after_error("IRQ quiesce", &error);
             return GroupPollOutcome::Failed(0);
         }
@@ -516,7 +516,7 @@ impl QueueGroupExecutor {
 
         let tx_completion_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut tx_completed = 0;
-        if let Some((tx, _)) = &mut self.group.tx {
+        if let Some(tx) = self.group.owner.tx() {
             while tx_completed < tx_completion_budget {
                 let Some(buffer) = tx.reclaim() else {
                     break;
@@ -534,7 +534,7 @@ impl QueueGroupExecutor {
         }
         let tx_submit_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut submitted = 0;
-        if let Some((tx, _)) = &mut self.group.tx {
+        if let Some(tx) = self.group.owner.tx() {
             while submitted < tx_submit_budget {
                 let request = match self.pending_tx.take().or_else(|| self.tx_ready.try_pop()) {
                     Some(request) => request,
@@ -543,6 +543,7 @@ impl QueueGroupExecutor {
                 // The protocol sets the buffer length to the frame length before
                 // queueing the request, so this is what the driver receives.
                 let frame_len = request.buffer.len();
+                request.buffer.prepare_for_device();
                 match tx.submit_with_options(request.buffer, request.options) {
                     Ok(()) => {
                         #[cfg(feature = "irq-test")]
@@ -550,7 +551,7 @@ impl QueueGroupExecutor {
                         submitted += 1;
                         work += 1;
                         self.shared.stats.record_tx_submit(request.options);
-                        report_tx_submit(TxSubmitReport {
+                        TX_SUBMIT.report(|| TxSubmitReport {
                             checksum: request.options.checksum,
                             tso_mss: request.options.tso_mss,
                             identity: self.shared.identity,
@@ -560,7 +561,7 @@ impl QueueGroupExecutor {
                     Err(error) => {
                         let (buffer, reason) = error.into_parts();
                         if let Some(reported) = backpressure_reason(&reason) {
-                            report_queue_backpressure(QueueBackpressureReport {
+                            QUEUE_BACKPRESSURE.report(|| QueueBackpressureReport {
                                 identity: self.shared.identity,
                                 stage: QueueBackpressureStage::TxSubmit,
                                 reason: reported,
@@ -611,80 +612,86 @@ impl QueueGroupExecutor {
         let rx_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut received = 0;
         let mut rx_refill_blocked = false;
-        while let Some(rx) = &mut self.group.rx {
-            while !rx_refill_blocked && work < cpu_budget {
-                let Some(pending) = self.pending_rx_refill.pop_front() else {
+        if let (Some(rx), Some(queue)) = (&mut self.group.rx_buffers, self.group.owner.rx()) {
+            loop {
+                while !rx_refill_blocked && work < cpu_budget {
+                    let Some(pending) = self.pending_rx_refill.pop_front() else {
+                        break;
+                    };
+                    match rx.recycle(queue, pending.replacement) {
+                        Ok(()) => {
+                            work += 1;
+                            if let Some(completion) = pending.completion
+                                && let Err(completion) =
+                                    Self::publish_rx(&self.shared, &mut self.rx_ready, completion)
+                            {
+                                self.pending_rx = Some(completion);
+                                return GroupPollOutcome::Blocked(work);
+                            }
+                        }
+                        Err(error) => {
+                            let (replacement, reason) = error.into_parts();
+                            self.pending_rx_refill.push_front(PendingRxRefill {
+                                completion: pending.completion,
+                                replacement,
+                            });
+                            if !matches!(reason, NetError::Retry) {
+                                self.disable_after_error("RX refill", &reason);
+                                return GroupPollOutcome::Failed(work);
+                            }
+                            // The device asked to wait; the token stays retained.
+                            // Only a retry is retryable here: a link-down during
+                            // RX refill fails the round above instead.
+                            QUEUE_BACKPRESSURE.report(|| QueueBackpressureReport {
+                                identity: self.shared.identity,
+                                stage: QueueBackpressureStage::RxRefill,
+                                reason: QueueBackpressureReason::Retry,
+                            });
+                            rx_refill_blocked = true;
+                        }
+                    }
+                }
+                if work >= cpu_budget
+                    || received >= rx_budget
+                    || self.pending_rx_refill.len() >= rx.capacity()
+                {
+                    break;
+                }
+                let Some(completion) = rx.reclaim(queue) else {
                     break;
                 };
-                match rx.recycle(pending.replacement) {
-                    Ok(()) => {
-                        work += 1;
-                        if let Some(completion) = pending.completion
-                            && let Err(completion) =
-                                Self::publish_rx(&self.shared, &mut self.rx_ready, completion)
-                        {
-                            self.pending_rx = Some(completion);
-                            return GroupPollOutcome::Blocked(work);
-                        }
-                    }
-                    Err(error) => {
-                        let (replacement, reason) = error.into_parts();
-                        self.pending_rx_refill.push_front(PendingRxRefill {
-                            completion: pending.completion,
-                            replacement,
+                received += 1;
+                work += 1;
+                let replacement = match Self::take_rx_replacement(
+                    rx,
+                    &mut self.rx_spares,
+                    &mut self.rx_extra_buffers,
+                ) {
+                    Some(buffer) => buffer,
+                    None => {
+                        // Memory pressure is recoverable. Drop this packet
+                        // and repost its token, retaining ownership across
+                        // Retry just like a normal replacement. Completion
+                        // progress or the rearmed device IRQ drives retries;
+                        // neither RX nor TX waits for an allocator wakeup.
+                        self.pending_rx_refill.push_back(PendingRxRefill {
+                            completion: None,
+                            replacement: completion.buffer,
                         });
-                        if !matches!(reason, NetError::Retry) {
-                            self.disable_after_error("RX refill", &reason);
-                            return GroupPollOutcome::Failed(work);
-                        }
-                        // The device asked to wait; the token stays retained.
-                        // Only a retry is retryable here: a link-down during
-                        // RX refill fails the round above instead.
-                        report_queue_backpressure(QueueBackpressureReport {
-                            identity: self.shared.identity,
-                            stage: QueueBackpressureStage::RxRefill,
-                            reason: QueueBackpressureReason::Retry,
-                        });
-                        rx_refill_blocked = true;
+                        self.shared.record_rx_drop();
+                        self.shared.request_protocol();
+                        continue;
                     }
-                }
+                };
+                // Retain completion ownership until its replacement is submitted.
+                // Reclaim remains allowed while refill is blocked: software-backed
+                // queues may need completion-ring space before they accept buffers.
+                // The retained queue is bounded by the hardware RX capacity.
+                self.pending_rx_refill.push_back(PendingRxRefill {
+                    completion: Some(completion),
+                    replacement,
+                });
             }
-            if work >= cpu_budget
-                || received >= rx_budget
-                || self.pending_rx_refill.len() >= rx.capacity()
-            {
-                break;
-            }
-            let Some(completion) = rx.reclaim() else {
-                break;
-            };
-            received += 1;
-            work += 1;
-            let replacement = match self.take_rx_replacement() {
-                Some(buffer) => buffer,
-                None => {
-                    // Memory pressure is recoverable. Drop this packet
-                    // and repost its token, retaining ownership across
-                    // Retry just like a normal replacement. Completion
-                    // progress or the rearmed device IRQ drives retries;
-                    // neither RX nor TX waits for an allocator wakeup.
-                    self.pending_rx_refill.push_back(PendingRxRefill {
-                        completion: None,
-                        replacement: completion.buffer,
-                    });
-                    self.shared.record_rx_drop();
-                    self.shared.request_protocol();
-                    continue;
-                }
-            };
-            // Retain completion ownership until its replacement is submitted.
-            // Reclaim remains allowed while refill is blocked: software-backed
-            // queues may need completion-ring space before they accept buffers.
-            // The retained queue is bounded by the hardware RX capacity.
-            self.pending_rx_refill.push_back(PendingRxRefill {
-                completion: Some(completion),
-                replacement,
-            });
         }
 
         if rx_refill_blocked {
@@ -716,7 +723,8 @@ impl QueueGroupExecutor {
         }
         match self
             .group
-            .irq_control
+            .owner
+            .control()
             .rearm_and_check(ax_time::monotonic_time_nanos())
         {
             Ok(NetRearmResult::Idle) => {
@@ -728,21 +736,21 @@ impl QueueGroupExecutor {
             Ok(NetRearmResult::WorkPending(_)) => {
                 self.shared.stats.rearm_race.fetch_add(1, Ordering::Relaxed);
                 self.shared.schedule_task();
-                report_queue_rearm(QueueRearmReport {
+                QUEUE_REARM.report(|| QueueRearmReport {
                     identity: self.shared.identity,
                     outcome: QueueRearmOutcome::WorkPending,
                 });
             }
             Ok(NetRearmResult::RetryAt { deadline_nanos }) => {
                 self.retry_at = Some(deadline_nanos);
-                report_queue_rearm(QueueRearmReport {
+                QUEUE_REARM.report(|| QueueRearmReport {
                     identity: self.shared.identity,
                     outcome: QueueRearmOutcome::RetryAt,
                 });
             }
             Err(error) => {
                 self.disable_after_error("IRQ rearm", &error);
-                report_queue_rearm(QueueRearmReport {
+                QUEUE_REARM.report(|| QueueRearmReport {
                     identity: self.shared.identity,
                     outcome: QueueRearmOutcome::Failed,
                 });
@@ -903,7 +911,7 @@ pub(super) fn queue_executor_main(
         if control.command.load(Ordering::Acquire) == COMMAND_PARK {
             for group in &mut groups {
                 group.shared.disable();
-                let _ = group.group.irq_control.quiesce();
+                let _ = group.group.owner.control().quiesce();
             }
             // Release publishes the last descriptor access. From here until
             // every owner has parked, only the coordinator may issue commands.
@@ -1052,6 +1060,20 @@ fn release_executor_resources(
     );
 }
 
+/// Poll without holding a queue or register lock between attempts. The
+/// executor owns the clock and waiting policy; the device owns reset proof.
+fn stop_dma(control: &mut dyn rd_net::NetPollControl) -> Result<(), NetError> {
+    const RESET_TIMEOUT_NS: u64 = 100_000_000;
+    let started = ax_time::monotonic_time_nanos();
+    while control.poll_shutdown()?.is_pending() {
+        if ax_time::monotonic_time_nanos().wrapping_sub(started) >= RESET_TIMEOUT_NS {
+            return Err(NetError::DmaShutdownUnconfirmed);
+        }
+        crate::yield_network_thread();
+    }
+    Ok(())
+}
+
 fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: bool) -> bool {
     debug_assert!(irq_synchronized);
     let mut dma_stopped = true;
@@ -1062,8 +1084,8 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
             // published, so no control endpoint owns live DMA to shut down.
             continue;
         }
-        let _ = group.group.irq_control.quiesce();
-        if group.group.irq_control.shutdown().is_err() {
+        let _ = group.group.owner.control().quiesce();
+        if stop_dma(group.group.owner.control()).is_err() {
             dma_stopped = false;
         }
     }

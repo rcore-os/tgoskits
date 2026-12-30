@@ -7,7 +7,6 @@ mod shared;
 pub use endpoints::{AicRdifDevice, AicRdifOptions};
 pub(crate) use queues::QueueOwnerPorts;
 pub(crate) use shared::{
-    IrqLatch, MacAddressState, OwnerChannels, OwnerReceiver, OwnerSender, WifiChannels,
-    WifiProgressReceiver, WifiProgressSender, WifiProgressSignal, WifiRequestReceiver,
-    WifiRequestSender, shared_irq_latch,
+    IrqLatch, MacAddressState, WifiChannels, WifiProgressReceiver, WifiProgressSender,
+    WifiProgressSignal, WifiRequestReceiver, WifiRequestSender, shared_irq_latch,
 };

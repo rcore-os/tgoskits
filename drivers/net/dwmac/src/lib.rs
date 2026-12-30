@@ -15,8 +15,8 @@ use mmio_api::{MmioAddr, MmioOp};
 use phy::{LinkSpeed, LinkStatus};
 use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
-    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueuePairParts, NetRearmResult, NetRxMode,
+    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollControl,
+    NetPollGroupId, NetPollGroupParts, NetQueues, NetRearmResult, NetRxMode,
 };
 use registers::*;
 use ring::{RING_SIZE, RX_BUFFER_SIZE, Ring, RxQueue, TxQueue};
@@ -270,16 +270,15 @@ impl NetDevice for Dwmac {
             wifi_control: None,
             poll_groups: vec![NetPollGroupParts {
                 id: NetPollGroupId::new(0),
-                queues: NetQueuePairParts {
-                    tx: Some(Box::new(TxQueue::new(regs.clone(), tx_ring))),
-                    rx: Some(Box::new(RxQueue::new(regs.clone(), rx_ring))),
-                },
-                irq_control: Box::new(IrqControl {
-                    regs: regs.clone(),
-                    irq_mask,
-                    delay,
+                owner: Box::new(NetQueues {
+                    tx: Some(TxQueue::new(regs.clone(), tx_ring)),
+                    rx: Some(RxQueue::new(regs.clone(), rx_ring)),
+                    control: IrqControl {
+                        regs: regs.clone(),
+                        irq_mask,
+                        delay,
+                    },
                 }),
-                owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     NetIrqSourceId::new(0),
                     Box::new(IrqHandler { regs, irq_mask }),
@@ -318,7 +317,7 @@ struct IrqControl {
     delay: fn(Duration),
 }
 
-impl NetPollIrqControl for IrqControl {
+impl NetPollControl for IrqControl {
     fn quiesce(&mut self) -> Result<(), NetError> {
         self.regs.write(DMA_CHAN0_INTR_ENA, 0);
         self.regs.write(GMAC_INT_EN, 0);
@@ -329,7 +328,7 @@ impl NetPollIrqControl for IrqControl {
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), NetError> {
+    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
         self.quiesce()?;
         self.regs.stop_dma_and_mask();
 
@@ -347,7 +346,7 @@ impl NetPollIrqControl for IrqControl {
         {
             return Err(NetError::DmaShutdownUnconfirmed);
         }
-        Ok(())
+        Ok(core::task::Poll::Ready(()))
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {

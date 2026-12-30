@@ -160,7 +160,7 @@ pub(crate) fn run(index: usize, worker: &ProtocolPollRuntime) {
             return;
         }
         if let Some(reason) = budget.consume(ax_time::monotonic_time_nanos()) {
-            observe::report_proto_yield(observe::ProtoYieldReport {
+            observe::PROTO_YIELD.report(|| observe::ProtoYieldReport {
                 owner_cpu: ax_percpu::this_cpu_id(),
                 reason,
                 work_pending: more,

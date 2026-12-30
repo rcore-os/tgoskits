@@ -533,20 +533,28 @@ pub enum NetRearmResult {
     },
 }
 
-/// Task-context interrupt control for exactly one poll group.
-pub trait NetPollIrqControl: Send + 'static {
+/// Task-context lifecycle and interrupt control for one poll group.
+///
+/// The pinned executor polls startup only after IRQ registration. During
+/// startup the IRQ wakes this state machine, never the data path. Shutdown
+/// must also work if startup has not finished or has failed.
+pub trait NetPollControl: Send + 'static {
+    /// Advances startup by one finite step. Normal traffic starts at `Ready`.
+    fn poll_start(&mut self, _now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
+        Ok(NetOwnerStartupProgress::Ready)
+    }
+
     /// Masks the group's complete IRQ domain and prevents new device work from
     /// being published. This method runs on the group's owner CPU.
     fn quiesce(&mut self) -> Result<(), NetError>;
 
-    /// Stops the group's DMA engine and proves that descriptors and submitted
-    /// buffers can be released.
+    /// Advances shutdown, including cancellation of an incomplete startup.
     ///
-    /// This method runs on the group's owner CPU after its IRQ registrations
-    /// have been disabled and synchronized. Returning an error requires the
-    /// runtime to quarantine the complete poll group; a driver must never
-    /// report success while hardware can still reach queue memory.
-    fn shutdown(&mut self) -> Result<(), NetError>;
+    /// Return `Pending` while the device may still access a descriptor or
+    /// packet. The owner supplies the deadline and retains the entire group
+    /// on timeout or error. `Ready` proves that the device no longer performs
+    /// DMA. Hard IRQ endpoints remain separate until IRQ synchronization.
+    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError>;
 
     /// Rearms the group and atomically checks the source/queues for work that
     /// appeared in the enable window. This method runs on the owner CPU.
@@ -571,25 +579,6 @@ pub enum NetOwnerStartupProgress {
         /// Absolute monotonic deadline in nanoseconds for the next owner poll.
         deadline_nanos: u64,
     },
-}
-
-/// Move-only task-context initialization executed by one poll-group owner.
-///
-/// The runtime invokes this endpoint after the owner worker is pinned and all
-/// IRQ callbacks are registered and enabled, but before initial queue refill
-/// and queue publication. Probe code may use it to defer firmware and
-/// device-control work that must share the queue's fixed CPU ownership. IRQs
-/// observed during this phase wake only the startup state machine; normal RX/TX
-/// queue polling remains disabled until startup reports [`Ready`](NetOwnerStartupProgress::Ready).
-pub trait NetOwnerStartup: Send + 'static {
-    /// Begins startup without blocking or polling hardware to completion.
-    fn start(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError>;
-
-    /// Advances startup for a hardware notification or elapsed deadline.
-    fn advance(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError>;
-
-    /// Cancels startup and stops any in-flight device operation.
-    fn cancel(&mut self) -> Result<(), NetError>;
 }
 
 /// Result of one finite wireless-control step.
@@ -664,16 +653,9 @@ impl NetRxMode {
     }
 }
 
-/// Exclusive task-context control endpoint for a network device.
+/// Link policy owned by the protocol worker. A device must retain resources
+/// needed by its queue owners or hard IRQs independently of this endpoint.
 pub trait NetControlEndpoint: Send + 'static {
-    /// Opens an optional bus-level interrupt gate exactly once, after every
-    /// fixed-affinity action is installed and before starting any queue.
-    /// Devices gated exclusively by their queue owners require no bus action.
-    /// The endpoint retains the lease until all IRQs and DMA have stopped.
-    fn activate_interrupts(&mut self) -> Result<(), NetError> {
-        Ok(())
-    }
-
     /// Returns the current link-layer address.
     fn mac_address(&mut self) -> Result<[u8; 6], NetError>;
 
@@ -706,25 +688,68 @@ impl NetControlEndpoint for FixedNetControl {
     }
 }
 
-/// Independent queue directions moved to one IRQ owner. A group owns at
-/// least one direction, and the complete device must offer both.
-pub struct NetQueuePairParts {
-    /// Transmit queue.
-    pub tx: Option<Box<dyn ITxQueue>>,
-    /// Receive queue.
-    pub rx: Option<Box<dyn IRxQueue>>,
+/// The single task-context owner of a poll group's queues and control state.
+///
+/// Each direction must retain its presence, identifier and geometry for the
+/// owner's lifetime. Borrows are sequential, so drivers with one combined
+/// hardware state can return `self` for every role without interior mutability.
+/// Only the separate hard IRQ endpoints run concurrently with these methods.
+pub trait NetQueueOwner: Send + 'static {
+    /// Borrows the transmit direction, if the group has one.
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue>;
+    /// Borrows the receive direction, if the group has one.
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue>;
+    /// Borrows the lifecycle and interrupt controls.
+    fn control(&mut self) -> &mut dyn NetPollControl;
+}
+
+// Combined hardware exposes sequential views of the same owner. No task
+// can retain a direction while borrowing the control plane or its peer.
+impl<T: ITxQueue + IRxQueue + NetPollControl> NetQueueOwner for T {
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue> {
+        Some(self)
+    }
+
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue> {
+        Some(self)
+    }
+
+    fn control(&mut self) -> &mut dyn NetPollControl {
+        self
+    }
+}
+
+/// A poll group built from independent direction and control objects.
+/// The whole set moves and is allocated as one owner.
+pub struct NetQueues<T, R, C> {
+    /// Optional transmit direction.
+    pub tx: Option<T>,
+    /// Optional receive direction.
+    pub rx: Option<R>,
+    /// Group lifecycle and interrupt controls.
+    pub control: C,
+}
+
+impl<T: ITxQueue, R: IRxQueue, C: NetPollControl> NetQueueOwner for NetQueues<T, R, C> {
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue> {
+        self.tx.as_mut().map(|tx| tx as &mut dyn ITxQueue)
+    }
+
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue> {
+        self.rx.as_mut().map(|rx| rx as &mut dyn IRxQueue)
+    }
+
+    fn control(&mut self) -> &mut dyn NetPollControl {
+        &mut self.control
+    }
 }
 
 /// All driver-owned parts sharing one IRQ mask/rearm domain.
 pub struct NetPollGroupParts {
     /// Stable group identifier.
     pub id: NetPollGroupId,
-    /// Hardware queues exclusively owned by the group executor.
-    pub queues: NetQueuePairParts,
-    /// Task-context mask/rearm endpoint.
-    pub irq_control: Box<dyn NetPollIrqControl>,
-    /// Optional one-shot device initialization owned by this group's CPU.
-    pub owner_startup: Option<Box<dyn NetOwnerStartup>>,
+    /// Exclusive task-context state. At least one direction must be present.
+    pub owner: Box<dyn NetQueueOwner>,
     /// One or more hard endpoints whose sources all map to this group.
     pub irq_endpoints: Vec<NetHardIrqEndpoint>,
 }

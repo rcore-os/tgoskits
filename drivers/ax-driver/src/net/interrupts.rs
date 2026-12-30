@@ -1,9 +1,9 @@
 //! PCI interrupt routing belongs to the control plane. Queue owners only
 //! mask and rearm their local hardware after the platform routes are live.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 
-use rd_net::{DriverGeneric, NetControlEndpoint, NetDevice, NetDeviceParts, NetError, NetRxMode};
+use rd_net::{NetError, NetInterruptGate};
 
 use crate::pci::PciIrqLease;
 
@@ -16,39 +16,21 @@ pub(crate) enum Interrupts {
     Intx(crate::pci::VirtioPciIntxControl),
 }
 
-pub(crate) struct RoutedNic<D> {
-    pub dev: D,
-    pub interrupts: Interrupts,
-}
-
-impl<D: NetDevice> DriverGeneric for RoutedNic<D> {
-    fn name(&self) -> &str {
-        self.dev.name()
+impl Interrupts {
+    pub(crate) fn msix(lease: PciIrqLease, binding: &crate::BindingInfo) -> Self {
+        let sources = binding
+            .irq_sources()
+            .iter()
+            .map(|source| source.source_id)
+            .collect();
+        Self::Msix { lease, sources }
     }
 }
 
-impl<D: NetDevice> NetDevice for RoutedNic<D> {
-    fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
-        let Self { dev, interrupts } = *self;
-        let mut parts = Box::new(dev).into_parts()?;
-        parts.control = Box::new(RoutedControl {
-            interrupts,
-            inner: parts.control,
-        });
-        Ok(parts)
-    }
-}
-
-struct RoutedControl {
-    interrupts: Interrupts,
-    inner: Box<dyn NetControlEndpoint>,
-}
-
-impl NetControlEndpoint for RoutedControl {
-    fn activate_interrupts(&mut self) -> Result<(), NetError> {
-        self.inner.activate_interrupts()?;
-        match &mut self.interrupts {
-            Interrupts::Msix { lease, sources } => {
+impl NetInterruptGate for Interrupts {
+    fn enable(&mut self) -> Result<(), NetError> {
+        match self {
+            Self::Msix { lease, sources } => {
                 for &source in sources.iter() {
                     if !lease.try_enable_source(source) {
                         lease.disable();
@@ -57,16 +39,16 @@ impl NetControlEndpoint for RoutedControl {
                 }
             }
             #[cfg(feature = "virtio-net")]
-            Interrupts::Intx(gate) => gate.enable(),
+            Self::Intx(gate) => gate.enable(),
         }
         Ok(())
     }
 
-    fn mac_address(&mut self) -> Result<[u8; 6], NetError> {
-        self.inner.mac_address()
-    }
-
-    fn set_rx_mode(&mut self, mode: NetRxMode) -> Result<(), NetError> {
-        self.inner.set_rx_mode(mode)
+    fn disable(&mut self) {
+        match self {
+            Self::Msix { lease, .. } => lease.disable(),
+            #[cfg(feature = "virtio-net")]
+            Self::Intx(gate) => gate.disable(),
+        }
     }
 }

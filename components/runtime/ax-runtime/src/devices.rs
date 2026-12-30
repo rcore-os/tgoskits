@@ -195,6 +195,7 @@ fn collect_net_devices() -> alloc::vec::Vec<ax_net_runtime::NetworkDeviceInput> 
         devices.push(ax_net_runtime::NetworkDeviceInput {
             name,
             device: prepared,
+            interrupt_gate: taken.interrupt_gate,
             irq_sources,
             tx_queue_discipline: ax_net_runtime::TxQueueDiscipline::Fifo {
                 max_frames: core::num::NonZeroUsize::new(64).unwrap(),

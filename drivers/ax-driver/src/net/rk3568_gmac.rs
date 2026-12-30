@@ -322,6 +322,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         device,
         dma,
         binding,
+        None,
     )
 }
 

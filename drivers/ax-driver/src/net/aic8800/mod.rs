@@ -95,7 +95,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         ))
     })?;
 
-    register_net(plat_dev, "wlan0", wifi, dma, binding)?;
+    register_net(plat_dev, "wlan0", wifi, dma, binding, None)?;
     info!("[wifi] wlan0 device registered (probe stage done)");
     Ok(())
 }

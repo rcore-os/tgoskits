@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, format};
 
 use dma_api::DeviceDma;
-use rd_net::NetDevice;
+use rd_net::{NetDevice, NetInterruptGate};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 struct PlatformNetDevice {
     name: &'static str,
     info: BindingInfo,
-    parts: Option<(Box<dyn NetDevice>, DeviceDma)>,
+    parts: Option<TakenNetDevice>,
 }
 
 /// A platform network device removed exactly once from the probe registry.
@@ -25,6 +25,8 @@ pub struct TakenNetDevice {
     pub device: Box<dyn NetDevice>,
     /// DMA capability used to allocate queue buffer pools.
     pub dma: DeviceDma,
+    /// Platform interrupt delivery retained through queue shutdown.
+    pub interrupt_gate: Option<Box<dyn NetInterruptGate>>,
     /// Complete driver source-id to platform IRQ mapping.
     pub irq_sources: alloc::vec::Vec<crate::BindingIrqBinding>,
 }
@@ -36,13 +38,7 @@ pub fn take_net_devices() -> impl Iterator<Item = crate::Result<TakenNetDevice>>
         .into_iter()
         .map(|slot| {
             let mut slot = slot.lock().map_err(|_| Error::DeviceBusy)?;
-            let (device, dma) = slot.parts.take().ok_or(Error::DeviceAlreadyTaken)?;
-            Ok(TakenNetDevice {
-                name: slot.name,
-                device,
-                dma,
-                irq_sources: slot.info.irq_sources().to_vec(),
-            })
+            slot.parts.take().ok_or(Error::DeviceAlreadyTaken)
         })
 }
 
@@ -65,6 +61,7 @@ pub fn register_net<T>(
     dev: T,
     dma: DeviceDma,
     info: BindingInfo,
+    interrupt_gate: Option<Box<dyn NetInterruptGate>>,
 ) -> Result<(), OnProbeError>
 where
     T: NetDevice + 'static,
@@ -78,8 +75,14 @@ where
         plat_dev,
         PlatformNetDevice {
             name,
+            parts: Some(TakenNetDevice {
+                name,
+                device: Box::new(dev),
+                dma,
+                irq_sources: info.irq_sources().to_vec(),
+                interrupt_gate,
+            }),
             info,
-            parts: Some((Box::new(dev), dma)),
         },
     );
     Ok(())

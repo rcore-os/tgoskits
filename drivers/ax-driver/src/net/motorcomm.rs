@@ -52,5 +52,6 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         device,
         dma,
         binding,
+        None,
     )
 }

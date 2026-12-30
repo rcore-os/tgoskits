@@ -11,6 +11,8 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
     enum Event {
         Register(u32),
         Enable(u32),
+        Open(u32),
+        Mask(u32),
         Synchronize(u32),
         Release(u32),
     }
@@ -33,6 +35,26 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
         owner: usize,
         fail: Event,
         events: Arc<RawSpinLock<Vec<Event>>>,
+    }
+
+    struct Gate {
+        id: u32,
+        fail: Event,
+        events: Arc<RawSpinLock<Vec<Event>>>,
+    }
+
+    impl rd_net::NetInterruptGate for Gate {
+        fn enable(&mut self) -> Result<(), NetError> {
+            self.events.lock_irqsave().push(Open(self.id));
+            if self.fail == Open(self.id) {
+                return Err(NetError::IrqUnavailable);
+            }
+            Ok(())
+        }
+
+        fn disable(&mut self) {
+            self.events.lock_irqsave().push(Mask(self.id));
+        }
     }
 
     impl PinnedNetIrqRegistrar for Controller {
@@ -85,7 +107,7 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
     for (fail, error, expected) in [
         (
             Register(3),
-            PinnedNetIrqError::Busy,
+            Some(PinnedNetIrqError::Busy),
             vec![
                 Register(1),
                 Register(2),
@@ -98,13 +120,35 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
         ),
         (
             Enable(2),
-            PinnedNetIrqError::Other,
+            Some(PinnedNetIrqError::Other),
             vec![
                 Register(1),
                 Register(2),
                 Register(3),
                 Enable(1),
                 Enable(2),
+                Synchronize(3),
+                Synchronize(2),
+                Synchronize(1),
+                Release(3),
+                Release(2),
+                Release(1),
+            ],
+        ),
+        (
+            Open(2),
+            None,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Enable(1),
+                Enable(2),
+                Enable(3),
+                Open(1),
+                Open(2),
+                Mask(2),
+                Mask(1),
                 Synchronize(3),
                 Synchronize(2),
                 Synchronize(1),
@@ -140,11 +184,27 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
                 groups: vec![(endpoint, Arc::new(group))],
             }
         });
-        let Err(failure) = register_and_enable_endpoints(&controller, &mut endpoints) else {
+        let mut gates = [1, 2, 3].map(|id| {
+            Some(Box::new(Gate {
+                id,
+                fail,
+                events: controller.events.clone(),
+            }) as Box<dyn rd_net::NetInterruptGate>)
+        });
+        let Err(failure) = register_and_enable_endpoints(&controller, &mut endpoints, &mut gates)
+        else {
             panic!("failed IRQ startup must prevent publication")
         };
         assert!(failure.synchronized);
-        assert!(matches!(failure.error, NetworkRuntimeError::IrqRegistration(e) if e == error));
+        match error {
+            Some(error) => assert!(
+                matches!(failure.error, NetworkRuntimeError::IrqRegistration(e) if e == error)
+            ),
+            None => assert!(matches!(
+                failure.error,
+                NetworkRuntimeError::QueueInit(NetError::IrqUnavailable)
+            )),
+        }
         assert_eq!(*controller.events.lock_irqsave(), expected);
     }
 }

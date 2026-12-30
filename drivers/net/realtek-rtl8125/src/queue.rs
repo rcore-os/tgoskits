@@ -63,7 +63,7 @@ pub(crate) struct Rtl8125TxQueue {
     pub(crate) regs: Regs,
     pub(crate) desc: CoherentArray<TxDesc>,
     pub(crate) dma_mask: u64,
-    pub(crate) buffers: [Option<DmaBuffer>; QUEUE_SIZE],
+    pub(crate) buffers: Box<[Option<DmaBuffer>]>,
     pub(crate) next_submit: usize,
     pub(crate) next_reclaim: usize,
     pub(crate) link_up: Arc<AtomicBool>,
@@ -273,7 +273,7 @@ pub(crate) struct Rtl8125RxQueue {
     pub(crate) dma_mask: u64,
     pub(crate) start: QueueStart,
     pub(crate) filter: Arc<RxFilter>,
-    pub(crate) buffers: [Option<DmaBuffer>; QUEUE_SIZE],
+    pub(crate) buffers: Box<[Option<DmaBuffer>]>,
     pub(crate) next_submit: usize,
     pub(crate) next_reclaim: usize,
     pub(crate) idle_polls: u64,
@@ -491,14 +491,6 @@ pub(crate) fn try_start_queues(regs: Regs, dma_mask: u64, start: &QueueStart, fi
     regs.commit();
     start.started = true;
     info!("RTL8125 queues started: status={:?}", read_status(regs));
-}
-
-pub(crate) fn boxed_tx(queue: Rtl8125TxQueue) -> Box<dyn ITxQueue> {
-    Box::new(queue)
-}
-
-pub(crate) fn boxed_rx(queue: Rtl8125RxQueue) -> Box<dyn IRxQueue> {
-    Box::new(queue)
 }
 
 #[cfg(test)]

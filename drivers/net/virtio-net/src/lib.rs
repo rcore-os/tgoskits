@@ -13,8 +13,9 @@ use core::num::NonZeroU16;
 use ax_virtio_queue::{Buffer, RegisterLock, RingInterrupt, SplitRing, negotiate_split};
 use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
-    DmaBuffer, NetError, NetIrqSnapshot, QueueConfig, RxCompletion, SubmitError,
-    TxChecksumCapabilities, TxSubmitOptions,
+    DmaBuffer, IRxQueue, ITxQueue, NetError, NetIrqSnapshot, NetOwnerStartupProgress,
+    NetPollControl, NetQueueId, NetRearmResult, QueueConfig, RxCompletion, SubmitError,
+    TxChecksumCapabilities, TxNetworkProtocol, TxSubmitOptions,
 };
 use virtio_drivers::{
     Error as VirtIoError,
@@ -90,10 +91,12 @@ impl<T: Transport> Negotiated<T> {
         let layout = Layout::read(&transport, features, pair_limit)?;
         Ok(Self(transport, features, layout))
     }
+
     /// Whether this device uses the platform's DMA domain.
     pub fn access_platform(&self) -> bool {
         self.1.contains(Features::ACCESS_PLATFORM)
     }
+
     /// Set up interrupt routing after negotiation, before enabling any queue.
     pub fn configure<R>(&mut self, configure: impl FnOnce(&mut T, u16) -> R) -> R {
         configure(&mut self.0, self.2.pairs)
@@ -164,18 +167,16 @@ impl<T: Transport> Negotiated<T> {
             })
             .collect();
 
-        Ok(Prepared { mac, pairs, device })
+        Ok(Prepared { mac, pairs })
     }
 }
 
-/// Queue pairs and register access for a single physical function.
+/// Queue pairs for a single physical function.
 pub struct Prepared<T: Transport, L: RegisterLock<State = Registers<T>>> {
     /// Device Ethernet address.
     pub mac: [u8; 6],
     /// Independently owned queue pairs.
     pub pairs: Vec<QueuePair<T, L>>,
-    /// Shared register window and control virtqueue.
-    pub device: Arc<Device<T, L>>,
 }
 
 /// State of the device relative to the reset this driver issues.
@@ -303,17 +304,18 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
         self.notifier = Some(notify);
     }
 
+    /// Shared register and reset owner for startup and MMIO acknowledgement.
+    pub fn device(&self) -> &Arc<Device<T, L>> {
+        &self.device
+    }
+
     /// Index in the device queue-pair array.
     pub fn id(&self) -> u16 {
         self.id
     }
-    /// Retire device-accessible memory only after reset confirmation.
-    /// Drop the returned storage outside the adapter critical section.
-    pub fn stop(&mut self) -> Option<impl Sized + use<T, L>> {
-        self.observe_reset().then(|| self.backing.take())
-    }
+
     /// Pool geometry for an ordinary packet ring.
-    pub fn queue_config() -> QueueConfig {
+    fn queue_config() -> QueueConfig {
         QueueConfig {
             dma_mask: u64::MAX,
             align: BUFFER_ALIGN,
@@ -326,12 +328,34 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     ///
     /// `DRIVER_OK` has to be published as well, so a device the owner startup step
     /// has not reached yet cannot be handed work.
-    pub fn running(&self) -> bool {
+    fn running(&self) -> bool {
         self.device.running() && self.backing.is_some()
+    }
+}
+
+impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync + 'static> ITxQueue
+    for QueuePair<T, L>
+{
+    fn id(&self) -> NetQueueId {
+        NetQueueId::new(self.id)
+    }
+
+    fn config(&self) -> QueueConfig {
+        let mut config = Self::queue_config();
+        let caps = self.checksum_capabilities();
+        if caps.supports_tso(TxNetworkProtocol::Ipv4) || caps.supports_tso(TxNetworkProtocol::Ipv6)
+        {
+            config.buf_size = 8192;
+        }
+        config
+    }
+
+    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        self.submit_with_options(buffer, TxSubmitOptions::default())
     }
 
     /// Checksum and segmentation capabilities negotiated for this device.
-    pub fn tx_capabilities(&self) -> TxChecksumCapabilities {
+    fn checksum_capabilities(&self) -> TxChecksumCapabilities {
         let features = self
             .backing
             .as_ref()
@@ -350,7 +374,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     }
 
     /// Publish a transmit chain, returning the packet on failure.
-    pub fn submit_tx(
+    fn submit_with_options(
         &mut self,
         mut buffer: DmaBuffer,
         options: TxSubmitOptions,
@@ -421,7 +445,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     }
 
     /// Return one completed transmit packet.
-    pub fn reclaim_tx(&mut self) -> Option<DmaBuffer> {
+    fn reclaim(&mut self) -> Option<DmaBuffer> {
         if !self.running() {
             return None;
         }
@@ -445,9 +469,21 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
         backing.free_headers |= 1u64 << backing.header_slots[usize::from(token)];
         backing.tx_inflight.take(token)
     }
+}
+
+impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync + 'static> IRxQueue
+    for QueuePair<T, L>
+{
+    fn id(&self) -> NetQueueId {
+        NetQueueId::new(self.id)
+    }
+
+    fn config(&self) -> QueueConfig {
+        Self::queue_config()
+    }
 
     /// Publish one empty receive buffer.
-    pub fn submit_rx(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
         if !self.running() {
             return Err(SubmitError::new(buffer, NetError::Stopped));
         }
@@ -483,7 +519,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     }
 
     /// Return a completed frame, recycling malformed frames.
-    pub fn reclaim_rx(&mut self) -> Option<RxCompletion> {
+    fn reclaim(&mut self) -> Option<RxCompletion> {
         if !self.running() {
             return None;
         }
@@ -528,7 +564,11 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
         }
         Some(RxCompletion::from_cpu(buffer, packet_len))
     }
+}
 
+impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync + 'static>
+    QueuePair<T, L>
+{
     /// Publishes a receive buffer again after a completion carried no usable frame.
     ///
     /// The ring already retired that chain, but the runtime's posted count still
@@ -538,7 +578,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     /// one slot. A refusal is reported, never retried in a loop.
     fn recycle_rx(&mut self, buffer: DmaBuffer) {
         buffer.prepare_for_device();
-        if let Err(error) = self.submit_rx(buffer) {
+        if let Err(error) = IRxQueue::submit(self, buffer) {
             log::error!(
                 "virtio-net: cannot recycle receive buffer: {:?}",
                 error.error()
@@ -546,7 +586,9 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
             self.observe_reset();
         }
     }
+}
 
+impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     /// Asks the device to suppress, or to resume, used-buffer notifications.
     fn set_driver_notify(&self, enabled: bool) {
         if let Some(backing) = self.backing.as_ref() {
@@ -556,33 +598,15 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     }
 
     /// Suppress used notifications for both rings.
-    pub fn suppress_interrupts(&self) {
+    fn suppress_interrupts(&self) {
         self.set_driver_notify(false);
     }
 
     /// Whether a queue already holds work, without consuming anything.
-    pub fn has_pending_completion(&self) -> bool {
+    fn has_pending_completion(&self) -> bool {
         self.backing
             .as_ref()
             .is_some_and(|backing| backing.rx.used_count() > 0 || backing.tx.used_count() > 0)
-    }
-
-    /// Re-arms notifications and reports the work that is pending after that.
-    pub fn rearm(&mut self) -> Option<NetIrqSnapshot> {
-        if !self.running() {
-            return None;
-        }
-        self.set_driver_notify(true);
-        // Order the notification enable before checking for completions
-        // that raced with it. Never read the shared ISR from a queue.
-        if let Some(backing) = &self.backing {
-            backing.rx.order_before_notify();
-        }
-        let pending = self.has_pending_completion();
-        if pending {
-            self.suppress_interrupts();
-        }
-        pending.then(NetIrqSnapshot::all_queue_work)
     }
 
     fn notify_tx(&mut self) {
@@ -620,6 +644,47 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     fn observe_reset(&mut self) -> bool {
         self.suppress_interrupts();
         self.device.observe_reset()
+    }
+}
+
+impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync + 'static>
+    NetPollControl for QueuePair<T, L>
+{
+    fn poll_start(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
+        // Only the pinned owner may publish DRIVER_OK after IRQ installation.
+        self.device.start(now_nanos)
+    }
+
+    fn quiesce(&mut self) -> Result<(), NetError> {
+        self.suppress_interrupts();
+        Ok(())
+    }
+
+    fn poll_shutdown(&mut self) -> Result<core::task::Poll<()>, NetError> {
+        if !self.observe_reset() {
+            return Ok(core::task::Poll::Pending);
+        }
+        self.backing = None;
+        Ok(core::task::Poll::Ready(()))
+    }
+
+    /// Re-arms notifications and reports the work that is pending after that.
+    fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
+        if !self.running() {
+            return Err(NetError::Stopped);
+        }
+        self.set_driver_notify(true);
+        // Order the notification enable before checking for completions
+        // that raced with it. Never read the shared ISR from a queue.
+        if let Some(backing) = &self.backing {
+            backing.rx.order_before_notify();
+        }
+        if self.has_pending_completion() {
+            self.suppress_interrupts();
+            Ok(NetRearmResult::WorkPending(NetIrqSnapshot::all_queue_work()))
+        } else {
+            Ok(NetRearmResult::Idle)
+        }
     }
 }
 

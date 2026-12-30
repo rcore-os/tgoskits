@@ -16,7 +16,7 @@ mod error;
 mod general;
 mod inet;
 mod namespace;
-mod observe;
+pub mod observe;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
 mod poll_runtime;
@@ -73,22 +73,10 @@ pub use self::{
         InterfaceMatcher, Ipv4InterfaceConfig, NetworkConfig, RouteInfo, StaticIpConfig,
     },
     device::{ArpEntry, TunEndpoint, TunShared},
-    observe::{
-        ProtoYieldObserver, ProtoYieldReason, ProtoYieldReport, install_proto_yield_observer,
-        publish_proto_yield_gate,
-    },
     queue_runtime::{
         NetChannelInfo, NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput,
         NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError, PinnedNetIrqOutcome,
-        PinnedNetIrqRegistrar, PinnedNetIrqRegistration, QueueBackpressureObserver,
-        QueueBackpressureReason, QueueBackpressureReport, QueueBackpressureStage,
-        QueuePollObserver, QueuePollOutcome, QueuePollReport, QueueRearmObserver,
-        QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource, RxPublishObserver,
-        RxPublishReport, TxQueueDiscipline, TxSubmitObserver, TxSubmitReport,
-        install_queue_backpressure_observer, install_queue_poll_observer,
-        install_queue_rearm_observer, install_rx_publish_observer, install_tx_submit_observer,
-        publish_queue_backpressure_gate, publish_queue_poll_gate, publish_queue_rearm_gate,
-        publish_rx_publish_gate, publish_tx_submit_gate,
+        PinnedNetIrqRegistrar, PinnedNetIrqRegistration, ResolvedNetIrqSource, TxQueueDiscipline,
     },
     readiness::poll_socket_io,
     router::NetDevStats,

@@ -19,9 +19,8 @@ use mmio_api::{Mmio, MmioAddr, MmioOp};
 use queue::{QueueStart, QueueStartState, Rtl8125RxQueue, Rtl8125TxQueue};
 use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
-    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueueCounts, NetQueuePairParts, NetRearmResult,
-    NetRxMode,
+    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollControl,
+    NetPollGroupId, NetPollGroupParts, NetQueueCounts, NetQueues, NetRearmResult, NetRxMode,
 };
 use registers::*;
 
@@ -461,7 +460,7 @@ impl NetDevice for Rtl8125 {
                     regs,
                     desc: tx_desc,
                     dma_mask: dma.info().constraints().addr_mask,
-                    buffers: core::array::from_fn(|_| None),
+                    buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
                     next_submit: 0,
                     next_reclaim: 0,
                     link_up: Arc::clone(&link_up),
@@ -496,7 +495,7 @@ impl NetDevice for Rtl8125 {
                 dma_mask: dma.info().constraints().addr_mask,
                 start: queue_start.clone(),
                 filter: Arc::clone(&rx_filter),
-                buffers: core::array::from_fn(|_| None),
+                buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
                 next_submit: 0,
                 next_reclaim: 0,
                 idle_polls: 0,
@@ -534,18 +533,17 @@ impl NetDevice for Rtl8125 {
                 .collect();
             poll_groups.push(NetPollGroupParts {
                 id: NetPollGroupId::new(index as u16),
-                queues: NetQueuePairParts {
-                    tx: tx.map(queue::boxed_tx),
-                    rx: Some(queue::boxed_rx(rx)),
-                },
-                irq_control: Box::new(Rtl8125IrqControl {
-                    regs,
-                    _mmio: _mmio.clone(),
-                    queue_start: queue_start.clone(),
-                    link_up: link_up.clone(),
-                    mask,
+                owner: Box::new(NetQueues {
+                    tx,
+                    rx: Some(rx),
+                    control: Rtl8125IrqControl {
+                        regs,
+                        _mmio: _mmio.clone(),
+                        queue_start: queue_start.clone(),
+                        link_up: link_up.clone(),
+                        mask,
+                    },
                 }),
-                owner_startup: None,
                 irq_endpoints,
             });
         }
@@ -590,7 +588,7 @@ struct Rtl8125IrqControl {
     link_up: Arc<AtomicBool>,
 }
 
-impl NetPollIrqControl for Rtl8125IrqControl {
+impl NetPollControl for Rtl8125IrqControl {
     fn quiesce(&mut self) -> core::result::Result<(), NetError> {
         if self.mask != 0 {
             self.regs.mask_vectors(self.mask);
@@ -601,13 +599,13 @@ impl NetPollIrqControl for Rtl8125IrqControl {
         Ok(())
     }
 
-    fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+    fn poll_shutdown(&mut self) -> core::result::Result<core::task::Poll<()>, NetError> {
         // SAFETY: all owners serialize the one device-wide reset. A failed
         // reset must quarantine both rings, even if a later owner retries.
         let mut start = unsafe { self.queue_start.lock_raw() };
         if let Some(stopped) = start.shutdown {
             return if stopped {
-                Ok(())
+                Ok(core::task::Poll::Ready(()))
             } else {
                 Err(NetError::DmaShutdownUnconfirmed)
             };
@@ -623,7 +621,7 @@ impl NetPollIrqControl for Rtl8125IrqControl {
         for _ in 0..100_000 {
             if !self.regs.reset_pending() {
                 start.shutdown = Some(true);
-                return Ok(());
+                return Ok(core::task::Poll::Ready(()));
             }
             core::hint::spin_loop();
         }

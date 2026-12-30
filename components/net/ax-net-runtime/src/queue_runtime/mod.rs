@@ -31,16 +31,6 @@ pub(crate) use self::executor::QueueFramePort;
 pub use self::state::{NetQueueIdentity, NetQueueStats};
 use self::{executor::*, notify::QueueNotification, state::PollGroupState};
 use crate::config::InterfaceId;
-pub use crate::observe::{
-    QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
-    QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
-    QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, RxPublishObserver, RxPublishReport,
-    TxSubmitObserver, TxSubmitReport, install_queue_backpressure_observer,
-    install_queue_poll_observer, install_queue_rearm_observer, install_rx_publish_observer,
-    install_tx_submit_observer, publish_queue_backpressure_gate, publish_queue_poll_gate,
-    publish_queue_rearm_gate, publish_rx_publish_gate, publish_tx_submit_gate,
-};
-
 const QUEUE_BUDGET: usize = 64;
 const CPU_ROUND_BUDGET: usize = 256;
 const WIFI_CONTROL_QUEUE_CAPACITY: usize = 8;
@@ -247,6 +237,8 @@ pub struct NetworkDeviceInput {
     pub device: PreparedNetDevice,
     /// Complete mapping from driver source IDs to physical interrupt IDs.
     pub irq_sources: Vec<ResolvedNetIrqSource>,
+    /// Optional bus routing held independently of the protocol-side controller.
+    pub interrupt_gate: Option<Box<dyn rd_net::NetInterruptGate>>,
     /// Protocol-side transmit backpressure policy for this device.
     pub tx_queue_discipline: TxQueueDiscipline,
 }
@@ -401,39 +393,6 @@ pub struct NetChannelInfo {
     pub tso: bool,
 }
 
-type Endpoint = Box<dyn rd_net::NetControlEndpoint>;
-
-/// The router moves each endpoint to the same owner as its Ethernet port.
-/// On teardown the endpoint must outlive every IRQ registration and DMA queue.
-pub(crate) struct LinkControl {
-    endpoint: Option<Endpoint>,
-    returned: async_channel::Sender<Endpoint>,
-}
-
-impl LinkControl {
-    pub(crate) fn set_rx_mode(&mut self, mode: rd_net::NetRxMode) -> Result<(), NetError> {
-        self.endpoint
-            .as_mut()
-            .expect("live device control")
-            .set_rx_mode(mode)
-    }
-}
-
-impl Drop for LinkControl {
-    fn drop(&mut self) {
-        if let Some(endpoint) = self.endpoint.take() {
-            // Exactly one preallocated slot per published device. The
-            // receiver is released only after all queue executors stop.
-            if let Err(error) = self.returned.try_send(endpoint) {
-                // An unexpected retirement failure cannot authorize unmasking
-                // or releasing an interrupt gate still reachable from DMA.
-                core::mem::forget(error);
-                log::error!("failed to retire network control endpoint");
-            }
-        }
-    }
-}
-
 /// Read-only metadata. Readers never borrow a control endpoint, an IRQ
 /// registration or a worker handle, including during terminal shutdown.
 pub(crate) struct QueueDirectory {
@@ -497,9 +456,8 @@ pub(crate) struct NetworkQueueRuntime {
     registrations: Vec<Box<dyn PinnedNetIrqRegistration>>,
     executors: Vec<ExecutorLease>,
     group_states: Vec<Arc<PollGroupState>>,
-    controls: Vec<Endpoint>,
-    // The receiver keeps IRQ gates alive after protocol workers retire.
-    returned: Option<async_channel::Receiver<Endpoint>>,
+    controls: Vec<Box<dyn rd_net::NetControlEndpoint>>,
+    interrupt_gates: Vec<Option<Box<dyn rd_net::NetInterruptGate>>>,
     wifi_handles: Vec<WifiRuntimeHandle>,
     initial_wifi_policies: Vec<(usize, WifiLinkPolicy)>,
     device_index_map: Vec<Option<usize>>,
@@ -541,18 +499,8 @@ impl NetworkQueueRuntime {
                 (interfaces[order], Arc::downgrade(state))
             })
             .collect();
-        if !interfaces.is_empty() {
-            let (return_to_runtime, returned) = async_channel::bounded(interfaces.len());
-            self.returned = Some(returned);
-            for (&id, endpoint) in interfaces.iter().zip(core::mem::take(&mut self.controls)) {
-                router.bind_control(
-                    id,
-                    LinkControl {
-                        endpoint: Some(endpoint),
-                        returned: return_to_runtime.clone(),
-                    },
-                );
-            }
+        for (&id, endpoint) in interfaces.iter().zip(core::mem::take(&mut self.controls)) {
+            router.bind_control(id, endpoint);
         }
         QueueDirectory {
             #[cfg(feature = "vsock")]
@@ -599,12 +547,13 @@ impl NetworkQueueRuntime {
         for executor in &self.executors {
             wait_status(&executor.control.parked);
         }
+        mask_interrupts(&mut self.interrupt_gates);
         let release = release_registrations(core::mem::take(&mut self.registrations));
         let irq_synchronized = release.synchronized();
         let runtime_side_resources = (
             core::mem::take(&mut self.group_states),
             core::mem::take(&mut self.controls),
-            self.returned.take(),
+            core::mem::take(&mut self.interrupt_gates),
             core::mem::take(&mut self.wifi_handles),
         );
         for executor in self.executors.iter().rev() {
@@ -620,7 +569,7 @@ impl NetworkQueueRuntime {
                 result = result.and(Err(error));
             }
         }
-        release_runtime_side_resources(runtime_side_resources, result.is_ok());
+        release_or_quarantine(runtime_side_resources, result.is_ok());
         if let IrqRelease::Deferred(error) = release {
             result = result.and(Err(error.into()));
         }
@@ -683,6 +632,7 @@ impl NetworkQueueRuntime {
         let mut endpoints = Vec::<IrqSource>::new();
         let mut ports = Vec::with_capacity(devices.len());
         let mut controls = Vec::new();
+        let mut interrupt_gates = Vec::with_capacity(devices.len());
         let mut wifi_handles = Vec::new();
         let mut startup_transactions = Vec::new();
         let mut group_states = Vec::new();
@@ -701,18 +651,19 @@ impl NetworkQueueRuntime {
             let mut device_group_locations = Vec::with_capacity(poll_groups.len());
             let first_source = endpoints.len();
             for mut group in poll_groups {
-                let tx_capacity = if let Some((tx, _)) = &group.tx {
-                    let caps = tx.checksum_capabilities();
+                let tx_caps = group.owner.tx().map(|tx| tx.checksum_capabilities());
+                if let Some(caps) = tx_caps {
                     checksum_capabilities = Some(
                         checksum_capabilities
                             .map_or(caps, |current: rd_net::TxChecksumCapabilities| {
                                 current.intersection(caps)
                             }),
                     );
-                    tx.capacity()
-                } else {
-                    0
-                };
+                }
+                let tx_capacity = group
+                    .tx_pool
+                    .as_ref()
+                    .map_or(0, rd_net::NetBufferPool::capacity);
                 let owner_cpu = group_owners[flat_group];
                 let owner_group_index = groups_by_cpu[owner_cpu].len();
                 let shared = Arc::new(PollGroupState::new(
@@ -722,10 +673,13 @@ impl NetworkQueueRuntime {
                         owner_cpu,
                     },
                     Arc::clone(&cpu_notifies[owner_cpu]),
-                    group.rx.as_ref().map(rd_net::RxQueue::checksum_enabled),
-                    group.tx.as_ref().map(|(tx, _)| tx.checksum_capabilities()),
+                    group.owner.rx().map(|rx| rx.checksum_enabled()),
+                    tx_caps,
                 ));
-                let rx_capacity = group.rx.as_ref().map_or(0, rd_net::RxQueue::capacity);
+                let rx_capacity = group
+                    .rx_buffers
+                    .as_ref()
+                    .map_or(0, rd_net::RxBuffers::capacity);
                 let (rx_ready_tx, rx_ready_rx) = HeapRb::new(rx_capacity.max(1)).split();
                 // A published completion consumes one replacement. The return
                 // ring can hold every detached token, even if the queue owner
@@ -821,6 +775,7 @@ impl NetworkQueueRuntime {
                 wifi_handles.push(handle);
             }
             controls.push(control);
+            interrupt_gates.push(input.interrupt_gate);
             ports.push(QueueFramePort {
                 name: input.name,
                 mac: info.mac_address,
@@ -884,27 +839,29 @@ impl NetworkQueueRuntime {
         }
 
         let mut endpoints = endpoints.into_iter();
-        let registrations = match register_and_enable_endpoints(registrar, &mut endpoints) {
-            Ok(registrations) => registrations,
-            Err(failure) => {
-                stop_executors(&mut executors, failure.synchronized);
-                // Unconsumed endpoints still own hardware. Keep them with
-                // the runtime backing until every callback has retired.
-                release_runtime_side_resources(
-                    (
-                        controls,
-                        ports,
-                        wifi_handles,
-                        startup_transactions,
-                        group_states,
-                        cpu_notifies,
-                        endpoints,
-                    ),
-                    failure.synchronized,
-                );
-                return Err(failure.error);
-            }
-        };
+        let registrations =
+            match register_and_enable_endpoints(registrar, &mut endpoints, &mut interrupt_gates) {
+                Ok(registrations) => registrations,
+                Err(failure) => {
+                    let stopped = stop_executors(&mut executors, failure.synchronized);
+                    // Unconsumed endpoints still own hardware. Keep them with
+                    // the runtime backing until every callback has retired.
+                    release_or_quarantine(
+                        (
+                            controls,
+                            interrupt_gates,
+                            ports,
+                            wifi_handles,
+                            startup_transactions,
+                            group_states,
+                            cpu_notifies,
+                            endpoints,
+                        ),
+                        stopped,
+                    );
+                    return Err(failure.error);
+                }
+            };
 
         for command in [COMMAND_START, COMMAND_PRUNE] {
             for executor in &executors {
@@ -925,47 +882,57 @@ impl NetworkQueueRuntime {
                         .lock_irqsave()
                         .take()
                         .unwrap_or(NetError::InvalidParts);
+                    mask_interrupts(&mut interrupt_gates);
                     let irq_synchronized =
                         release_registered_endpoints(registrations).synchronized();
-                    stop_executors(&mut executors, irq_synchronized);
-                    release_runtime_side_resources(
+                    let stopped = stop_executors(&mut executors, irq_synchronized);
+                    release_or_quarantine(
                         (
                             controls,
+                            interrupt_gates,
                             ports,
                             wifi_handles,
                             startup_transactions,
                             group_states,
                             cpu_notifies,
                         ),
-                        irq_synchronized,
+                        stopped,
                     );
                     return Err(NetworkRuntimeError::QueueInit(error));
                 }
             }
         }
 
-        let registrations = match prune_absent_irq_registrations(registrations) {
-            Ok(registrations) => registrations,
-            Err(error) => {
-                stop_executors(&mut executors, false);
-                release_runtime_side_resources(
-                    (
-                        controls,
-                        ports,
-                        wifi_handles,
-                        startup_transactions,
-                        group_states,
-                        cpu_notifies,
-                    ),
-                    false,
-                );
-                return Err(error.into());
+        let (mut started_ports, device_index_map) = retain_started_ports(ports);
+        for (gate, device) in interrupt_gates.iter_mut().zip(&device_index_map) {
+            if device.is_none()
+                && let Some(gate) = gate
+            {
+                gate.disable();
             }
-        };
+        }
+        let registrations =
+            match prune_absent_irq_registrations(registrations, &mut interrupt_gates) {
+                Ok(registrations) => registrations,
+                Err(error) => {
+                    stop_executors(&mut executors, false);
+                    release_or_quarantine(
+                        (
+                            controls,
+                            interrupt_gates,
+                            started_ports,
+                            wifi_handles,
+                            startup_transactions,
+                            group_states,
+                            cpu_notifies,
+                        ),
+                        false,
+                    );
+                    return Err(error.into());
+                }
+            };
 
         publish_executors(&mut executors);
-
-        let (mut started_ports, device_index_map) = retain_started_ports(ports);
         group_states.retain(|state| !state.startup_absent());
         let controls = controls
             .into_iter()
@@ -1003,7 +970,7 @@ impl NetworkQueueRuntime {
             executors,
             group_states,
             controls,
-            returned: None,
+            interrupt_gates,
             wifi_handles,
             initial_wifi_policies: Vec::new(),
             device_index_map,
@@ -1037,6 +1004,7 @@ struct IrqStartupFailure {
 fn register_and_enable_endpoints(
     registrar: &dyn PinnedNetIrqRegistrar,
     endpoints: &mut impl ExactSizeIterator<Item = IrqSource>,
+    gates: &mut [Option<Box<dyn rd_net::NetInterruptGate>>],
 ) -> Result<Vec<RegisteredEndpoint>, IrqStartupFailure> {
     let mut registrations = Vec::with_capacity(endpoints.len());
     let abort = |error, registrations| IrqStartupFailure {
@@ -1061,7 +1029,23 @@ fn register_and_enable_endpoints(
             return Err(abort(error.into(), registrations));
         }
     }
+    // Enabling the interrupt controller alone does not unmask PCI MSI-X
+    // table entries or clear INTx Disable. Open the bus last, before startup.
+    for index in 0..gates.len() {
+        if let Some(gate) = &mut gates[index]
+            && let Err(error) = gate.enable()
+        {
+            mask_interrupts(&mut gates[..=index]);
+            return Err(abort(NetworkRuntimeError::QueueInit(error), registrations));
+        }
+    }
     Ok(registrations)
+}
+
+fn mask_interrupts(gates: &mut [Option<Box<dyn rd_net::NetInterruptGate>>]) {
+    for gate in gates.iter_mut().rev().flatten() {
+        gate.disable();
+    }
 }
 
 impl IrqSource {
@@ -1260,6 +1244,7 @@ fn release_registered_endpoints(registrations: Vec<RegisteredEndpoint>) -> IrqRe
 
 fn prune_absent_irq_registrations(
     registrations: Vec<RegisteredEndpoint>,
+    gates: &mut [Option<Box<dyn rd_net::NetInterruptGate>>],
 ) -> Result<Vec<Box<dyn PinnedNetIrqRegistration>>, PinnedNetIrqError> {
     let mut started = Vec::new();
     let mut absent = Vec::new();
@@ -1273,6 +1258,7 @@ fn prune_absent_irq_registrations(
     if release_registrations(absent).synchronized() {
         Ok(started)
     } else {
+        mask_interrupts(gates);
         let _ = release_registrations(started);
         Err(PinnedNetIrqError::Other)
     }
@@ -1311,17 +1297,18 @@ fn release_registrations(mut registrations: Vec<Box<dyn PinnedNetIrqRegistration
     release
 }
 
-fn release_runtime_side_resources<T>(resource: T, irq_synchronized: bool) {
-    release_or_quarantine(resource, irq_synchronized);
-}
-
-fn stop_executors(executors: &mut Vec<ExecutorLease>, irq_synchronized: bool) {
+fn stop_executors(executors: &mut Vec<ExecutorLease>, irq_synchronized: bool) -> bool {
     for executor in executors.iter().rev() {
         executor.stop(irq_synchronized);
     }
+    let mut stopped = irq_synchronized;
     while let Some(executor) = executors.pop() {
-        executor.join();
+        if let Err(error) = executor.join_stopped() {
+            log::error!("network owner failed to stop during startup rollback: {error:?}");
+            stopped = false;
+        }
     }
+    stopped
 }
 
 fn publish_executors(executors: &mut Vec<ExecutorLease>) {

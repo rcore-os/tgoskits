@@ -1,28 +1,20 @@
 //! VirtIO network probe, IRQ and owner adapters.
 extern crate alloc;
 use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
-use core::hint::spin_loop;
 
-use ax_sync::RawSpinLock;
 use ax_virtio_net::{Device, Negotiated, QueueInterrupt, QueueNotifier, QueuePair, Registers};
 use ax_virtio_pci::PciIsr;
 use dma_api::DeviceDma;
 use rd_net::{
-    DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
-    NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
-    NetIrqSourceId, NetOwnerStartup, NetOwnerStartupProgress, NetPollGroupId, NetPollGroupParts,
-    NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion,
-    SubmitError, TxChecksumCapabilities, TxNetworkProtocol, TxSubmitOptions,
+    FixedNetControl, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
+    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
+    NetPollGroupParts,
 };
 use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
 use virtio_drivers::transport::Transport;
 
 use super::RegisterGate;
 use crate::{binding_info_from_fdt, net::register_net};
-
-type NetInner<T> = QueuePair<T, RegisterGate<Registers<T>>>;
-/// Time the shutdown path gives the device to confirm its reset.
-const SHUTDOWN_CONFIRM_NANOS: u64 = 100_000_000;
 
 const IRQ_SOURCE0: NetIrqSourceId = NetIrqSourceId::new(0);
 
@@ -80,13 +72,14 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             })
         },
     )?;
-    let (net, binding) = interrupts.bind(net)?;
+    let (gate, binding) = interrupts.bind()?;
     register_net(
         probe.into_platform_device(),
         "virtio-net",
         net,
         dma,
         binding,
+        Some(Box::new(gate)),
     )
 }
 
@@ -123,7 +116,7 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
         },
         |_, _| Ok(Routing::default()),
     )?;
-    register_net(plat_dev, "virtio-net", net, dma, binding)
+    register_net(plat_dev, "virtio-net", net, dma, binding, None)
 }
 
 // Host protocol tests have no kernel context provider.
@@ -153,7 +146,8 @@ struct Routing {
 /// One registered network device.
 struct VirtioNet<T: Transport> {
     mac: [u8; 6],
-    cells: Vec<Arc<NetCell<T>>>,
+    pairs: Vec<QueuePair<T, RegisterGate<Registers<T>>>>,
+    dedicated: bool,
     isr: Option<PciIsr>,
 }
 
@@ -180,26 +174,15 @@ impl<T: Transport> VirtioNet<T> {
             isr,
             notifiers,
         } = routing;
-        let mut notifiers = notifiers.into_iter();
-        let cells = prepared
-            .pairs
-            .into_iter()
-            .map(|mut inner| {
-                if let Some(notify) = notifiers.next() {
-                    inner.set_notifier(notify);
-                }
-                Arc::new(NetCell {
-                    id: inner.id(),
-                    dedicated,
-                    device: prepared.device.clone(),
-                    inner: RawSpinLock::new(inner),
-                })
-            })
-            .collect();
+        let mut pairs = prepared.pairs;
+        for (pair, notify) in pairs.iter_mut().zip(notifiers) {
+            pair.set_notifier(notify);
+        }
         Ok((
             Self {
                 mac: prepared.mac,
-                cells,
+                pairs,
+                dedicated,
                 isr,
             },
             dma,
@@ -216,42 +199,37 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
     fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
         let Self {
             mac,
-            cells,
+            pairs,
+            dedicated,
             mut isr,
         } = *self;
         // For a shared wired source, install pair zero first so
         // the ISR is acknowledged before any group checks its own used ring.
-        let poll_groups = cells
+        let poll_groups = pairs
             .into_iter()
-            .map(|cell| {
-                let interrupt = cell
-                    .with_task(|pair| pair.interrupt())
-                    .ok_or(NetError::InvalidParts)?;
+            .map(|pair| {
+                let id = pair.id();
+                let interrupt = pair.interrupt().ok_or(NetError::InvalidParts)?;
                 Ok(NetPollGroupParts {
-                    id: NetPollGroupId::new(cell.id),
-                    queues: NetQueuePairParts {
-                        tx: Some(Box::new(TxQueue { cell: cell.clone() })),
-                        rx: Some(Box::new(RxQueue { cell: cell.clone() })),
-                    },
-                    irq_control: Box::new(IrqControl { cell: cell.clone() }),
-                    owner_startup: Some(Box::new(OwnerStartup { cell: cell.clone() })),
+                    id: NetPollGroupId::new(id),
                     irq_endpoints: vec![NetHardIrqEndpoint::new(
-                        if cell.dedicated {
-                            NetIrqSourceId::new(cell.id)
+                        if dedicated {
+                            NetIrqSourceId::new(id)
                         } else {
                             IRQ_SOURCE0
                         },
                         Box::new(IrqHandler {
-                            source: if cell.dedicated || cell.id != 0 {
+                            source: if dedicated || id != 0 {
                                 Source::Queue
                             } else if let Some(isr) = isr.take() {
                                 Source::Intx(isr)
                             } else {
-                                Source::Mmio(cell.device.clone())
+                                Source::Mmio(pair.device().clone())
                             },
                             interrupt,
                         }),
                     )],
+                    owner: Box::new(pair),
                 })
             })
             .collect::<Result<_, NetError>>()?;
@@ -261,126 +239,6 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
             wifi_control: None,
             poll_groups,
         })
-    }
-}
-
-/// Only one pair's endpoints serialize on this lock. In particular, packet
-/// processing and ring access never require the transport register lock.
-struct NetCell<T: Transport> {
-    id: u16,
-    dedicated: bool,
-    device: Arc<Device<T, RegisterGate<Registers<T>>>>,
-    inner: RawSpinLock<NetInner<T>>,
-}
-
-impl<T: Transport> NetCell<T> {
-    fn with_task<R>(&self, f: impl FnOnce(&mut NetInner<T>) -> R) -> R {
-        f(&mut self.inner.lock_irqsave())
-    }
-
-    fn shutdown(&self) -> Result<(), NetError> {
-        let started = axklib::time::monotonic_nanos();
-        loop {
-            // Wait with interrupts enabled and release the packet pool outside
-            // the queue lock. A timeout leaves every allocation in the owner.
-            if let Some(backing) = self.with_task(NetInner::stop) {
-                drop(backing);
-                return Ok(());
-            }
-            if axklib::time::monotonic_nanos().wrapping_sub(started) >= SHUTDOWN_CONFIRM_NANOS {
-                return Err(NetError::DmaShutdownUnconfirmed);
-            }
-            spin_loop();
-        }
-    }
-}
-
-struct TxQueue<T: Transport> {
-    cell: Arc<NetCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> ITxQueue for TxQueue<T> {
-    fn id(&self) -> NetQueueId {
-        NetQueueId::new(self.cell.id)
-    }
-
-    fn config(&self) -> QueueConfig {
-        let mut config = NetInner::<T>::queue_config();
-        let caps = self.checksum_capabilities();
-        if caps.supports_tso(TxNetworkProtocol::Ipv4) || caps.supports_tso(TxNetworkProtocol::Ipv6)
-        {
-            config.buf_size = 8192;
-        }
-        config
-    }
-
-    fn checksum_capabilities(&self) -> TxChecksumCapabilities {
-        self.cell.with_task(|inner| inner.tx_capabilities())
-    }
-
-    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        self.submit_with_options(buffer, TxSubmitOptions::default())
-    }
-
-    fn submit_with_options(
-        &mut self,
-        buffer: DmaBuffer,
-        options: TxSubmitOptions,
-    ) -> Result<(), SubmitError> {
-        self.cell
-            .with_task(|inner| inner.submit_tx(buffer, options))
-    }
-
-    fn reclaim(&mut self) -> Option<DmaBuffer> {
-        self.cell.with_task(NetInner::reclaim_tx)
-    }
-}
-
-struct RxQueue<T: Transport> {
-    cell: Arc<NetCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> IRxQueue for RxQueue<T> {
-    fn id(&self) -> NetQueueId {
-        NetQueueId::new(self.cell.id)
-    }
-
-    fn config(&self) -> QueueConfig {
-        NetInner::<T>::queue_config()
-    }
-
-    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        self.cell.with_task(|inner| inner.submit_rx(buffer))
-    }
-
-    fn reclaim(&mut self) -> Option<RxCompletion> {
-        self.cell.with_task(NetInner::reclaim_rx)
-    }
-}
-
-/// Publishes `DRIVER_OK` from the owner CPU once the runtime owns the device.
-///
-/// The probe leaves the device programmed but not started, so this is the only place
-/// that lets it consume descriptors. It runs after the IRQ endpoints are registered,
-/// the packet pools are admitted and the owner is pinned, and every step before it can
-/// still cancel instead of reaching it. Cancellation owes the same proof a shutdown
-/// owes, so an exit on either side of this point has an owner that can reach a
-/// confirmed stop.
-struct OwnerStartup<T: Transport> {
-    cell: Arc<NetCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> NetOwnerStartup for OwnerStartup<T> {
-    fn start(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
-        self.cell.device.start(now_nanos)
-    }
-
-    fn advance(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
-        self.start(now_nanos)
-    }
-
-    fn cancel(&mut self) -> Result<(), NetError> {
-        self.cell.shutdown()
     }
 }
 
@@ -411,33 +269,5 @@ impl<T: Transport + Send + 'static> NetHardIrqHandler for IrqHandler<T> {
             return NetHardIrqResult::Spurious;
         }
         NetHardIrqResult::Schedule(NetIrqSnapshot::all_queue_work())
-    }
-}
-
-struct IrqControl<T: Transport> {
-    cell: Arc<NetCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> NetPollIrqControl for IrqControl<T> {
-    fn quiesce(&mut self) -> Result<(), NetError> {
-        self.cell.with_task(|inner| inner.suppress_interrupts());
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> Result<(), NetError> {
-        self.cell.shutdown()
-    }
-
-    fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
-        let pending = self.cell.with_task(|inner| {
-            if !inner.running() {
-                return Err(NetError::Stopped);
-            }
-            Ok(inner.rearm())
-        })?;
-        Ok(match pending {
-            Some(snapshot) => NetRearmResult::WorkPending(snapshot),
-            None => NetRearmResult::Idle,
-        })
     }
 }

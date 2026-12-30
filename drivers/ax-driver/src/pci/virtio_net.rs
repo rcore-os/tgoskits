@@ -5,7 +5,6 @@ use alloc::{format, sync::Arc, vec::Vec};
 
 use ax_virtio_pci::{Doorbell, Pci};
 use pcie::CommandRegister;
-use rd_net::NetDevice;
 use rdrive::probe::{
     OnProbeError,
     pci::{EndpointRc, PciInfo},
@@ -16,10 +15,7 @@ use super::{
     EndpointConfigAccess, PciIrqLease, VirtioPciIntxControl, probe, remember_taken_endpoint_config,
     take_virtio_pci_endpoint,
 };
-use crate::{
-    BindingInfo, PciIrqRequirement, binding_info_from_pci,
-    net::interrupts::{Interrupts, RoutedNic},
-};
+use crate::{BindingInfo, PciIrqRequirement, binding_info_from_pci, net::interrupts::Interrupts};
 
 pub(crate) struct VirtioNetInterrupts {
     access: EndpointConfigAccess,
@@ -145,18 +141,10 @@ impl VirtioNetInterrupts {
         })
     }
 
-    pub(crate) fn bind<D: NetDevice>(
-        self,
-        dev: D,
-    ) -> Result<(RoutedNic<D>, BindingInfo), OnProbeError> {
+    pub(crate) fn bind(self) -> Result<(Interrupts, BindingInfo), OnProbeError> {
         let (interrupts, binding) = if let Some(lease) = self.lease {
             let binding = lease.binding_info();
-            let sources = binding
-                .irq_sources()
-                .iter()
-                .map(|source| source.source_id)
-                .collect();
-            (Interrupts::Msix { lease, sources }, binding)
+            (Interrupts::msix(lease, &binding), binding)
         } else {
             let binding = binding_info_from_pci(self.info, PciIrqRequirement::Required)?;
             (
@@ -165,6 +153,6 @@ impl VirtioNetInterrupts {
             )
         };
         remember_taken_endpoint_config(&self.access);
-        Ok((RoutedNic { dev, interrupts }, binding))
+        Ok((interrupts, binding))
     }
 }
