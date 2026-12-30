@@ -15,7 +15,7 @@ fn journaled_mount_open_unlink_and_reopen() {
     ax_block::os::task::install_test_runtime_ops();
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         crate::ext4::test_register_ext4();
-        let image = Image::new();
+        let image = Image::new("extent,64bit,metadata_csum");
         let (fs, context) = image.mount();
         assert!(
             context
@@ -138,6 +138,8 @@ fn journaled_mount_open_unlink_and_reopen() {
                 .unwrap()
                 .success()
         );
+        drop(image);
+        check_cancelled_access_update();
     });
 }
 
@@ -186,6 +188,59 @@ fn explicit_times() -> (FileTime, FileTime, FileTime) {
         FileTime::new(52, 102).unwrap(),
         FileTime::new(53, 103).unwrap(),
     )
+}
+
+// Without a journal, an inode write can remain in flight after the VFS
+// waiter drops its metadata transaction. Old closes must already be fenced.
+fn check_cancelled_access_update() {
+    let image = Image::new("extent,64bit,metadata_csum,^has_journal");
+    let (fs, context) = image.mount();
+    wait(async {
+        context.write_async("/clock", b"x").await?;
+        let file = OpenOptions::new()
+            .read(true)
+            .open_async(&context, "/clock")
+            .await?
+            .into_file()?;
+        let location = file.location();
+        let inode = location.entry().downcast::<Inode>()?;
+        let mut input = [0; 1];
+        assert_eq!(file.read_for_io(&mut input[..], 0)?, 1);
+        let read = inode.identity.times.access_epoch();
+        let atime = explicit_times().0;
+        let mut update = Box::pin(location.update_metadata_async(MetadataUpdate {
+            atime: Some(atime),
+            ..Default::default()
+        }));
+        image.1.armed.store(true, Ordering::Release);
+        poll_fn(|cx| {
+            image.1.ready.register(cx.waker());
+            if image.1.blocked.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            assert!(update.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        })
+        .await;
+        drop(update);
+        // Sample the exact check made by the closing file. Waiting for the
+        // worker first would hide the cancellation window.
+        let during = inode.identity.times.access_epoch();
+        image.1.resume.notify();
+        fs.flush_async().await?;
+        drop(file);
+        assert_eq!(inode.identity.stat().await?.atime, atime);
+        assert_ne!(
+            during, read,
+            "detached update still accepts an old deferred read"
+        );
+        Ok(())
+    })
+    .unwrap();
+    drop(context);
+    fs.shutdown().unwrap();
+    drop(fs);
+    assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
 }
 
 // Returning a token must fence the next use of its range, including when
@@ -281,7 +336,7 @@ impl IoGate {
 }
 
 impl Image {
-    fn new() -> Self {
+    fn new(features: &str) -> Self {
         let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
         let file = File::create_new(&path).unwrap();
         let gate = IoGate {
@@ -299,16 +354,7 @@ impl Image {
         file.set_len(32 << 20).unwrap();
         assert!(
             Command::new("mke2fs")
-                .args([
-                    "-q",
-                    "-F",
-                    "-t",
-                    "ext4",
-                    "-b",
-                    "4096",
-                    "-O",
-                    "extent,64bit,metadata_csum"
-                ])
+                .args(["-q", "-F", "-t", "ext4", "-b", "4096", "-O", features])
                 .arg(&image.0)
                 .status()
                 .unwrap()

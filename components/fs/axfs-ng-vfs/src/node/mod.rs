@@ -21,7 +21,7 @@ pub use dir::*;
 pub use file::*;
 use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
-pub use times::{BufferedFileTimes, PendingWriteTime};
+pub use times::{AccessTimeUpdate, BufferedFileTimes, PendingWriteTime};
 
 use crate::{
     FilesystemOps, InodeLock, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,

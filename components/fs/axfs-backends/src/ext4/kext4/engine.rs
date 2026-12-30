@@ -61,7 +61,6 @@ pub(super) struct Engine {
 #[derive(Clone, Copy, Default)]
 struct RequestContext<'a> {
     unlink: Option<&'a Identity>,
-    access_update: Option<&'a Identity>,
     writeback: bool,
     hold: Option<&'a IoHold>,
 }
@@ -213,13 +212,15 @@ impl Engine {
                 if let Some((identity, _)) = &file
                     && !matches!(op, Some(Operation::Sync))
                 {
+                    // A detached ticket outlives the VFS metadata transaction.
+                    // Fence old closes before even the first timestamp I/O.
+                    if matches!(op, Some(Operation::SetAttr { atime: Some(_), .. })) {
+                        access_update = Some(identity.times.begin_access_update()?);
+                    }
                     // A subsequent chmod, explicit timestamp or layout
                     // edit must see all earlier logical writes.
                     if let Some(stamp) = identity.times.pending() {
                         identity.publish_modified(stamp, &publishing).await?;
-                    }
-                    if matches!(op, Some(Operation::SetAttr { atime: Some(_), .. })) {
-                        access_update = Some(identity.as_ref());
                     }
                 }
                 let unlink = namespace
@@ -232,12 +233,14 @@ impl Engine {
                         &publishing,
                         RequestContext {
                             unlink,
-                            access_update,
                             ..Default::default()
                         },
                     )
                     .await
                     .map_err(vfs_error)?;
+                if let Some(update) = access_update {
+                    update.commit();
+                }
                 if let Some(barrier) = barrier {
                     engine.journal.state.lock().wb.flushed(barrier);
                 }
@@ -459,9 +462,6 @@ impl Engine {
                         identity.mark_removed();
                     }
                     let output = outcome.result?;
-                    if let Some(identity) = context.access_update {
-                        identity.times.access_updated();
-                    }
                     if let Some(target) = outcome.required_commit {
                         // The grant is gone and a publishing ticket owns this
                         // work even when the waiting task has been cancelled.

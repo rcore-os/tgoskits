@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{FileTime, RawSpinLock};
+use crate::{FileTime, RawSpinLock, VfsError, VfsResult};
 
 /// Inode-owned state shared by file descriptions, the cache and its provider.
 /// No lock is held while the provider performs metadata I/O.
@@ -59,18 +59,41 @@ impl BufferedFileTimes {
         }
     }
 
-    /// A deferred access update belongs to this epoch. Zero means no read.
+    /// A deferred read belongs to one epoch. Zero disallows a deferred
+    /// update while the provider is publishing an explicit access time.
     pub fn access_epoch(&self) -> u64 {
         self.access_epoch.load(Ordering::Acquire)
     }
 
-    /// A committed atime supersedes reads already deferred by any alias.
-    pub fn access_updated(&self) {
-        let _ = self
-            .access_epoch
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
-                Some(epoch.wrapping_add(1).max(1))
-            });
+    /// Exclude older closes before any part of this operation can outlive
+    /// its caller. Keep the guard with the operation until its final result.
+    pub fn begin_access_update(&self) -> VfsResult<AccessTimeUpdate<'_>> {
+        let epoch = self.access_epoch.swap(0, Ordering::AcqRel);
+        if epoch == 0 {
+            return Err(VfsError::WouldBlock);
+        }
+        Ok(AccessTimeUpdate { times: self, epoch })
+    }
+}
+
+/// Exclusive access-time publication. Cancellation before publication
+/// restores the old epoch. A detached operation keeps its guard.
+#[must_use]
+pub struct AccessTimeUpdate<'a> {
+    times: &'a BufferedFileTimes,
+    epoch: u64,
+}
+
+impl AccessTimeUpdate<'_> {
+    /// The new access time supersedes older reads through every alias.
+    pub fn commit(mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+    }
+}
+
+impl Drop for AccessTimeUpdate<'_> {
+    fn drop(&mut self) {
+        self.times.access_epoch.store(self.epoch, Ordering::Release);
     }
 }
 
