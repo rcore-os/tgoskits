@@ -25,6 +25,7 @@ ARCEOS_KTEST_EXCLUDED_PACKAGES = {"starry", "axvisor"}
 
 FULL_PATHS = {
     Path("Cargo.toml"),
+    Path("release-plz.toml"),
     Path("rust-toolchain"),
     Path("rust-toolchain.toml"),
     Path("drivers/net/aic8800/firmware.sha256"),
