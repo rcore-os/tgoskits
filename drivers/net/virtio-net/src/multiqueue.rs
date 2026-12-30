@@ -303,22 +303,25 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
         })
     }
 
-    pub(super) fn observe_reset(&self) -> bool {
+    pub(super) fn observe_reset(&self) -> Result<bool, NetError> {
         self.lock.with(|r| {
             if r.state == ResetState::Running {
                 r.state = ResetState::Stopping;
             }
             if r.state == ResetState::Stopping {
                 if !self.notifications.quiesce() {
-                    return false;
+                    return Ok(false);
                 }
                 r.state = ResetState::Resetting;
                 r.transport.set_status(DeviceStatus::empty());
             }
-            if r.state == ResetState::Resetting && r.transport.get_status().is_empty() {
+            if r.state == ResetState::Resetting
+                && ax_virtio_queue::reset_complete(&r.transport)
+                    .map_err(|_| NetError::DmaShutdownUnconfirmed)?
+            {
                 r.state = ResetState::Stopped;
             }
-            r.state == ResetState::Stopped
+            Ok(r.state == ResetState::Stopped)
         })
     }
 }

@@ -75,10 +75,12 @@ fn open<T: Transport + Send + 'static>(
         .start(&dma, move |enabled| {
             if let Some(intx) = &mut intx {
                 if enabled {
-                    intx.enable();
+                    intx.enable()
                 } else {
-                    intx.disable();
+                    intx.disable()
                 }
+            } else {
+                true
             }
         })
         .map_err(failure)

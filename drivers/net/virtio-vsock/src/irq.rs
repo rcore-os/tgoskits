@@ -2,11 +2,24 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use ax_virtio_queue::{RegisterLock, confirm_reset};
+use ax_virtio_queue::{RegisterLock, reset_complete};
 use rdif_vsock::{
     VsockError, VsockHardIrqResult, VsockIrqEndpoints, VsockPollIrqControl, VsockRearmResult,
 };
-use virtio_drivers::transport::Transport;
+use virtio_drivers::transport::{DeviceStatus, Transport};
+
+fn ack_live(
+    transport: &mut impl Transport,
+) -> Result<virtio_drivers::transport::InterruptStatus, VsockError> {
+    let status = transport.get_status();
+    if !status.contains(DeviceStatus::DRIVER_OK)
+        || status.intersects(DeviceStatus::FAILED | DeviceStatus::DEVICE_NEEDS_RESET)
+        || !DeviceStatus::all().contains(status)
+    {
+        return Err(VsockError::NotAvailable);
+    }
+    Ok(transport.ack_interrupt())
+}
 
 const POLLING: u8 = 1;
 const PENDING: u8 = 2;
@@ -29,7 +42,7 @@ impl<L: RegisterLock<State: Transport>> Irq<L> {
 
     pub fn endpoints(
         self: &Arc<Self>,
-        set_irq: impl FnMut(bool) + Send + 'static,
+        set_irq: impl FnMut(bool) -> bool + Send + 'static,
     ) -> VsockIrqEndpoints
     where
         L: Send + Sync + 'static,
@@ -67,42 +80,51 @@ impl<L: RegisterLock<State: Transport>> Irq<L> {
     pub fn shutdown(&self) -> Result<(), VsockError> {
         self.registers.with(|transport| {
             let old = self.state.fetch_or(STOPPED, Ordering::AcqRel);
-            if transport.get_status().is_empty() {
-                return Ok(());
+            // A single owner starts reset once. Subsequent calls only poll,
+            // so the owner can yield without holding the register lock.
+            if old & STOPPED == 0 {
+                if reset_complete(transport).map_err(|_| VsockError::NotAvailable)? {
+                    return Ok(());
+                }
+                // A failed device must still be reset before releasing queues.
+                let _ = transport.ack_interrupt();
+                transport.set_status(DeviceStatus::empty());
             }
-            if old & STOPPED != 0 {
-                return Err(VsockError::NotAvailable);
+            if reset_complete(transport).map_err(|_| VsockError::NotAvailable)? {
+                Ok(())
+            } else {
+                Err(VsockError::Retry)
             }
-            let _ = transport.ack_interrupt();
-            // PCI queue_unset is a no-op. DMA lives until reset is confirmed.
-            confirm_reset(transport).map_err(|_| VsockError::NotAvailable)
         })
     }
 }
 
-struct Control<L, F: FnMut(bool)> {
+struct Control<L, F: FnMut(bool) -> bool> {
     irq: Arc<Irq<L>>,
     set_irq: F,
     enabled: bool,
 }
 
-impl<L, F: FnMut(bool)> Control<L, F> {
-    fn mask(&mut self) {
+impl<L, F: FnMut(bool) -> bool> Control<L, F> {
+    fn disable(&mut self) -> Result<(), VsockError> {
         if self.enabled {
-            (self.set_irq)(false);
+            if !(self.set_irq)(false) {
+                return Err(VsockError::NotAvailable);
+            }
             self.enabled = false;
         }
+        Ok(())
     }
 }
 
-impl<L, F: FnMut(bool)> Drop for Control<L, F> {
+impl<L, F: FnMut(bool) -> bool> Drop for Control<L, F> {
     fn drop(&mut self) {
-        self.mask();
+        let _ = self.disable();
     }
 }
 
-impl<L: RegisterLock<State: Transport> + Send + Sync, F: FnMut(bool) + Send> VsockPollIrqControl
-    for Control<L, F>
+impl<L: RegisterLock<State: Transport> + Send + Sync, F: FnMut(bool) -> bool + Send>
+    VsockPollIrqControl for Control<L, F>
 {
     fn quiesce(&mut self) -> Result<(), VsockError> {
         // Work published before this point is covered by the upcoming drain.
@@ -112,7 +134,7 @@ impl<L: RegisterLock<State: Transport> + Send + Sync, F: FnMut(bool) + Send> Vso
                 (old & STOPPED == 0).then_some(POLLING)
             })
             .map_err(|_| VsockError::NotAvailable)?;
-        let _ = self.irq.registers.with(Transport::ack_interrupt);
+        self.irq.registers.with(ack_live)?;
         Ok(())
     }
 
@@ -122,11 +144,14 @@ impl<L: RegisterLock<State: Transport> + Send + Sync, F: FnMut(bool) + Send> Vso
         }
         // The handler has been installed. Unmask before the final ISR read.
         if !self.enabled {
-            (self.set_irq)(true);
+            // An unconfirmed enable may still have changed hardware.
             self.enabled = true;
+            if !(self.set_irq)(true) {
+                return Err(VsockError::NotAvailable);
+            }
         }
         let seen = self.irq.state.fetch_and(!PENDING, Ordering::AcqRel);
-        let interrupt = self.irq.registers.with(Transport::ack_interrupt);
+        let interrupt = self.irq.registers.with(ack_live)?;
         if seen & PENDING != 0 || !interrupt.is_empty() {
             return Ok(VsockRearmResult::WorkPending);
         }
@@ -141,8 +166,12 @@ impl<L: RegisterLock<State: Transport> + Send + Sync, F: FnMut(bool) + Send> Vso
         }
     }
 
+    fn mask(&mut self) -> Result<(), VsockError> {
+        self.disable()
+    }
+
     fn shutdown(&mut self) -> Result<(), VsockError> {
-        self.mask();
+        self.disable()?;
         self.irq.shutdown()
     }
 }

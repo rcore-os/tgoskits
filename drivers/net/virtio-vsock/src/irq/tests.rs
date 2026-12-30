@@ -116,20 +116,29 @@ impl Transport for TestTransport {
 
 #[test]
 fn shutdown_requires_confirmation_and_never_restarts_reset() {
-    for stuck in [false, true] {
+    for (status, stuck) in [
+        (DeviceStatus::DRIVER_OK, false),
+        (DeviceStatus::DRIVER_OK, true),
+        (DeviceStatus::FAILED, false),
+        (DeviceStatus::DEVICE_NEEDS_RESET, false),
+    ] {
         let irq = Arc::new(Irq::<Registers>::new(TestTransport {
-            status: DeviceStatus::DRIVER_OK,
+            status,
             stuck,
             ..Default::default()
         }));
         let VsockIrqEndpoints {
             mut hard_irq,
             mut control,
-        } = irq.endpoints(|_| {});
-        assert_eq!(control.shutdown().is_ok(), !stuck);
+        } = irq.endpoints(|_| true);
+        if stuck {
+            assert!(matches!(control.shutdown(), Err(VsockError::Retry)));
+            irq.registers.with(|dev| dev.status = DeviceStatus::empty());
+        }
+        control.shutdown().unwrap();
         irq.registers.with(TestTransport::publish_queue_interrupt);
         assert_eq!(hard_irq(), VsockHardIrqResult::Handled);
-        assert_eq!(irq.shutdown().is_ok(), !stuck);
+        irq.shutdown().unwrap();
         assert_eq!(irq.registers.with(|dev| dev.resets), 1);
         assert!(matches!(control.quiesce(), Err(VsockError::NotAvailable)));
         assert!(matches!(
@@ -141,11 +150,14 @@ fn shutdown_requires_confirmation_and_never_restarts_reset() {
 
 #[test]
 fn hard_irq_and_worker_recheck_close_every_wakeup_window() {
-    let irq = Arc::new(Irq::<Registers>::new(TestTransport::default()));
+    let irq = Arc::new(Irq::<Registers>::new(TestTransport {
+        status: DeviceStatus::DRIVER_OK,
+        ..Default::default()
+    }));
     let VsockIrqEndpoints {
         mut hard_irq,
         mut control,
-    } = irq.endpoints(|_| {});
+    } = irq.endpoints(|_| true);
     assert_eq!(hard_irq(), VsockHardIrqResult::Spurious);
     irq.registers.with(TestTransport::publish_queue_interrupt);
     assert_eq!(hard_irq(), VsockHardIrqResult::Schedule);
@@ -166,4 +178,23 @@ fn hard_irq_and_worker_recheck_close_every_wakeup_window() {
     control.quiesce().unwrap();
     assert_eq!(control.rearm_and_check().unwrap(), VsockRearmResult::Idle);
     control.shutdown().unwrap();
+}
+
+#[test]
+fn intx_failures_and_invalid_status_are_reported() {
+    let irq = Arc::new(Irq::<Registers>::new(TestTransport {
+        status: DeviceStatus::DRIVER_OK,
+        ..Default::default()
+    }));
+    let mut control = irq.endpoints(|_| false).control;
+    control.quiesce().unwrap();
+    assert!(matches!(
+        control.rearm_and_check(),
+        Err(VsockError::NotAvailable)
+    ));
+    assert!(matches!(control.mask(), Err(VsockError::NotAvailable)));
+    irq.registers
+        .with(|dev| dev.status = DeviceStatus::from_bits_retain(0xff));
+    assert!(matches!(irq.shutdown(), Err(VsockError::NotAvailable)));
+    assert_eq!(irq.registers.with(|dev| dev.resets), 0);
 }

@@ -30,7 +30,6 @@ use crate::{
 const COMMAND_WAIT: u8 = 0;
 const COMMAND_START: u8 = 1;
 const COMMAND_STOP: u8 = 2;
-const COMMAND_QUARANTINE: u8 = 3;
 
 const STATUS_PENDING: u8 = 0;
 const STATUS_READY: u8 = 1;
@@ -61,14 +60,9 @@ pub enum VsockRuntimeError {
 
 /// Live device, IRQ registration, and fixed worker ownership.
 pub(super) struct VsockIrqRuntime {
-    resources: AtomicTake<WorkerResources>,
+    resources: AtomicTake<ax_task::thread::ThreadHandle>,
     owner: ax_task::thread::ThreadId,
     control: Arc<VsockWorkerControl>,
-}
-
-struct WorkerResources {
-    registration: Box<dyn PinnedNetIrqRegistration>,
-    worker: ax_task::thread::ThreadHandle,
 }
 
 impl VsockIrqRuntime {
@@ -104,9 +98,11 @@ impl VsockIrqRuntime {
                 source,
             })?;
 
-        wait_status(&control.affinity_status);
+        control
+            .status
+            .wait_until(|| control.affinity_status.load(Ordering::Acquire) != STATUS_PENDING);
         if control.affinity_status.load(Ordering::Acquire) != STATUS_READY {
-            let _ = stop_worker(&control, worker, true);
+            let _ = stop_worker(&control, worker);
             return Err(VsockRuntimeError::WorkerAffinity(owner_cpu));
         }
 
@@ -120,39 +116,38 @@ impl VsockIrqRuntime {
             }
         });
         let registration = match registrar.register(name, irq, owner_cpu, action) {
-            Ok(registration) if registration.owner_cpu() == owner_cpu => registration,
-            Ok(registration) => {
-                let synchronized = release_registration(registration);
-                let _ = stop_worker(&control, worker, synchronized);
-                return Err(VsockRuntimeError::InvalidTopology);
-            }
+            Ok(registration) => registration,
             Err(error) => {
-                let _ = stop_worker(&control, worker, true);
+                let _ = stop_worker(&control, worker);
                 return Err(error.into());
             }
         };
 
-        control.command.store(COMMAND_START, Ordering::Release);
-        control.notify.notify();
-        wait_status(&control.startup_status);
-        if control.startup_status.load(Ordering::Acquire) != STATUS_READY {
-            let synchronized = release_registration(registration);
-            let _ = stop_worker(&control, worker, synchronized);
-            return Err(VsockRuntimeError::WorkerStartup);
+        let enabled = if registration.owner_cpu() == owner_cpu {
+            registration.enable().map_err(VsockRuntimeError::from)
+        } else {
+            Err(VsockRuntimeError::InvalidTopology)
+        };
+        control
+            .registration
+            .call_once(|| AtomicTake::new(registration));
+        if let Err(error) = enabled {
+            let _ = stop_worker(&control, worker);
+            return Err(error);
         }
-
-        if let Err(error) = registration.enable() {
-            let synchronized = release_registration(registration);
-            let _ = stop_worker(&control, worker, synchronized);
-            return Err(error.into());
+        control.command.store(COMMAND_START, Ordering::Release);
+        let _ = control.notify.notify();
+        control
+            .status
+            .wait_until(|| control.startup_status.load(Ordering::Acquire) != STATUS_PENDING);
+        if control.startup_status.load(Ordering::Acquire) != STATUS_READY {
+            let _ = stop_worker(&control, worker);
+            return Err(VsockRuntimeError::WorkerStartup);
         }
 
         Ok(Self {
             owner: worker.id(),
-            resources: AtomicTake::new(WorkerResources {
-                registration,
-                worker,
-            }),
+            resources: AtomicTake::new(worker),
             control,
         })
     }
@@ -173,14 +168,8 @@ impl VsockIrqRuntime {
     }
 
     pub(super) fn shutdown(&self) -> Result<(), NetworkRuntimeError> {
-        if let Some(WorkerResources {
-            registration,
-            worker,
-        }) = self.resources.take()
-        {
-            self.control.requests.close();
-            let synchronized = release_registration(registration);
-            stop_worker(&self.control, worker, synchronized)?;
+        if let Some(worker) = self.resources.take() {
+            stop_worker(&self.control, worker)?;
         }
         Ok(())
     }
@@ -198,28 +187,6 @@ impl Drop for VsockIrqRuntime {
     }
 }
 
-struct VsockWorkerNotification {
-    event: IrqWaitCell,
-}
-
-impl VsockWorkerNotification {
-    const fn new() -> Self {
-        Self {
-            event: IrqWaitCell::new(),
-        }
-    }
-
-    fn notify(&self) {
-        let _ = self.event.notify();
-    }
-
-    fn wait(&self, waiter: &IrqWorkerWaiter) {
-        waiter
-            .wait(&self.event)
-            .unwrap_or_else(|error| panic!("vsock IRQ worker notification failed: {error}"));
-    }
-}
-
 struct VsockWorkerControl {
     owner_cpu: usize,
     command: AtomicU8,
@@ -228,7 +195,10 @@ struct VsockWorkerControl {
     requests: Commands<VsockDevice>,
     shutdown_failed: AtomicBool,
     scheduled: AtomicBool,
-    notify: VsockWorkerNotification,
+    notify: IrqWaitCell,
+    status: ax_task::sync::WaitQueue,
+    registration: ax_lazyinit::OnceLock<AtomicTake<Box<dyn PinnedNetIrqRegistration>>>,
+    irq_failed: AtomicBool,
 }
 
 impl VsockWorkerControl {
@@ -241,13 +211,16 @@ impl VsockWorkerControl {
             requests: Commands::new(),
             shutdown_failed: AtomicBool::new(false),
             scheduled: AtomicBool::new(false),
-            notify: VsockWorkerNotification::new(),
+            notify: IrqWaitCell::new(),
+            status: ax_task::sync::WaitQueue::new(),
+            registration: ax_lazyinit::OnceLock::new(),
+            irq_failed: AtomicBool::new(false),
         }
     }
 
     fn schedule(&self) {
         if !self.scheduled.swap(true, Ordering::AcqRel) {
-            self.notify.notify();
+            let _ = self.notify.notify();
         }
     }
 
@@ -269,17 +242,17 @@ fn vsock_worker_main(
         control
             .affinity_status
             .store(STATUS_FAILED, Ordering::Release);
-        control.notify.notify();
+        control.status.notify_all();
         release_worker_resources(worker, irq_control, &control);
         return;
     }
     control
         .affinity_status
         .store(STATUS_READY, Ordering::Release);
-    control.notify.notify();
+    control.status.notify_all();
 
     while control.command.load(Ordering::Acquire) == COMMAND_WAIT {
-        control.notify.wait(&waiter);
+        waiter.wait(&control.notify).expect("vsock IRQ worker wait");
     }
     if stop_requested(&control) {
         release_worker_resources(worker, irq_control, &control);
@@ -297,9 +270,9 @@ fn vsock_worker_main(
         },
         Ordering::Release,
     );
-    control.notify.notify();
+    control.status.notify_all();
     if !initialized {
-        wait_for_cleanup(&control, &waiter);
+        control.shutdown_failed.store(true, Ordering::Release);
         release_worker_resources(worker, irq_control, &control);
         return;
     }
@@ -310,11 +283,14 @@ fn vsock_worker_main(
             return;
         }
         if !control.take_scheduled() {
-            control.notify.wait(&waiter);
+            waiter.wait(&control.notify).expect("vsock IRQ worker wait");
             continue;
         }
         if let Err(error) = worker.process_irq_cycle(&mut *irq_control, &control) {
             warn!("vsock IRQ worker cycle failed: {error}");
+            control.shutdown_failed.store(true, Ordering::Release);
+            release_worker_resources(worker, irq_control, &control);
+            return;
         }
         if control.scheduled.load(Ordering::Acquire) {
             crate::yield_network_thread();
@@ -323,16 +299,7 @@ fn vsock_worker_main(
 }
 
 fn stop_requested(control: &VsockWorkerControl) -> bool {
-    matches!(
-        control.command.load(Ordering::Acquire),
-        COMMAND_STOP | COMMAND_QUARANTINE
-    )
-}
-
-fn wait_for_cleanup(control: &VsockWorkerControl, waiter: &IrqWorkerWaiter) {
-    while !stop_requested(control) {
-        control.notify.wait(waiter);
-    }
+    control.command.load(Ordering::Acquire) == COMMAND_STOP
 }
 
 fn release_worker_resources(
@@ -340,27 +307,37 @@ fn release_worker_resources(
     mut irq_control: Box<dyn VsockPollIrqControl>,
     control: &VsockWorkerControl,
 ) {
-    if control.command.load(Ordering::Acquire) == COMMAND_QUARANTINE {
+    control.requests.close();
+    let masked = irq_control.mask().is_ok();
+    let registration = control.registration.get().and_then(AtomicTake::take);
+    let released = registration.is_none_or(|lease| release_registration(lease, masked));
+    if !masked || !released {
+        control.irq_failed.store(true, Ordering::Release);
+        warn!("retaining vsock device after IRQ shutdown failure");
         core::mem::forget((worker, irq_control));
         return;
     }
-    if let Err(error) = irq_control.shutdown() {
-        control.shutdown_failed.store(true, Ordering::Release);
-        warn!("vsock IRQ control shutdown failed: {error}");
-        core::mem::forget((worker, irq_control));
+    // A failed data operation does not establish a DMA fence. Even then the
+    // owner must request reset and observe its completion.
+    loop {
+        match irq_control.shutdown() {
+            Ok(()) => return,
+            Err(VsockError::Retry) => crate::yield_network_thread(),
+            Err(error) => {
+                control.shutdown_failed.store(true, Ordering::Release);
+                warn!("vsock IRQ control shutdown failed: {error}");
+                core::mem::forget((worker, irq_control));
+                return;
+            }
+        }
     }
 }
 
-fn wait_status(status: &AtomicU8) {
-    while status.load(Ordering::Acquire) == STATUS_PENDING {
-        crate::yield_network_thread();
-    }
-}
-
-fn release_registration(registration: Box<dyn PinnedNetIrqRegistration>) -> bool {
-    if registration.disable_and_synchronize().is_ok() {
+fn release_registration(registration: Box<dyn PinnedNetIrqRegistration>, masked: bool) -> bool {
+    if registration.disable_and_synchronize().is_ok() && masked {
         if let Err(error) = registration.unregister() {
             warn!("vsock IRQ release deferred: {error}");
+            return false;
         }
         true
     } else {
@@ -373,22 +350,15 @@ fn release_registration(registration: Box<dyn PinnedNetIrqRegistration>) -> bool
 fn stop_worker(
     control: &VsockWorkerControl,
     worker: ax_task::thread::ThreadHandle,
-    irq_synchronized: bool,
 ) -> Result<(), NetworkRuntimeError> {
-    control.command.store(
-        if irq_synchronized {
-            COMMAND_STOP
-        } else {
-            COMMAND_QUARANTINE
-        },
-        Ordering::Release,
-    );
-    control.notify.notify();
+    control.requests.close();
+    control.command.store(COMMAND_STOP, Ordering::Release);
+    let _ = control.notify.notify();
     worker.join().map_err(|error| {
         warn!("failed to join vsock IRQ worker: {error}");
         NetworkRuntimeError::WorkerJoin(error)
     })?;
-    if !irq_synchronized {
+    if control.irq_failed.load(Ordering::Acquire) {
         return Err(NetworkRuntimeError::IrqShutdownUnconfirmed);
     }
     if control.shutdown_failed.load(Ordering::Acquire) {
@@ -430,8 +400,8 @@ impl VsockEventWorker {
     ) -> Result<(), VsockError> {
         // Service both sources once per round, even if the device never
         // becomes idle. Schedule the next batch before fallible IRQ work.
-        self.dispatch_commands(control);
         irq_control.quiesce()?;
+        self.dispatch_commands(control);
         self.remaining = self.pending.len();
         while !stop_requested(control) {
             if self.drain_events() == DrainOutcome::Idle

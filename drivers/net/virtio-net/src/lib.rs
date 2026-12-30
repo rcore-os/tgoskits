@@ -462,7 +462,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
             Err(VirtIoError::NotReady) => return None,
             Err(error) => {
                 log::warn!("virtio-net: transmit queue refused a completion: {error:?}");
-                self.observe_reset();
+                let _ = self.observe_reset();
                 return None;
             }
         };
@@ -534,7 +534,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
             Err(VirtIoError::NotReady) => return None,
             Err(error) => {
                 log::warn!("virtio-net: receive queue refused a completion: {error:?}");
-                self.observe_reset();
+                let _ = self.observe_reset();
                 return None;
             }
         };
@@ -583,7 +583,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
                 "virtio-net: cannot recycle receive buffer: {:?}",
                 error.error()
             );
-            self.observe_reset();
+            let _ = self.observe_reset();
         }
     }
 }
@@ -641,7 +641,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     /// VirtIO 1.2 sections 2.4 and 4.1.4.3: writing status zero asks the device to
     /// reset, and only a device that reports status zero states that it stopped
     /// accessing queues, descriptors and packet buffers.
-    fn observe_reset(&mut self) -> bool {
+    fn observe_reset(&mut self) -> Result<bool, NetError> {
         self.suppress_interrupts();
         self.device.observe_reset()
     }
@@ -661,7 +661,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
     }
 
     fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
-        if !self.observe_reset() {
+        if !self.observe_reset()? {
             return Ok(core::task::Poll::Pending);
         }
         self.backing = None;
@@ -690,7 +690,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
 
 impl<T: Transport, L: RegisterLock<State = Registers<T>>> Drop for QueuePair<T, L> {
     fn drop(&mut self) {
-        if self.backing.is_none() || self.observe_reset() {
+        if self.backing.is_none() || matches!(self.observe_reset(), Ok(true)) {
             return;
         }
         if let Some(backing) = self.backing.take() {

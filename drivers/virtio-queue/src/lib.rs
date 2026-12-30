@@ -61,6 +61,22 @@ pub unsafe trait RegisterLock {
     fn try_with<R>(&self, f: impl FnOnce(&mut Self::State) -> R) -> Option<R>;
 }
 
+/// Checks a previously issued reset without writing the status register again.
+///
+/// Only a zero status proves that DMA has stopped. A missing PCI function
+/// can return all ones. Reserved status bits must never confirm completion.
+///
+/// # Errors
+///
+/// Returns an I/O error when the transport no longer returns a valid status.
+pub fn reset_complete(transport: &impl Transport) -> Result<bool, VirtIoError> {
+    let status = transport.get_status();
+    if !DeviceStatus::all().contains(status) {
+        return Err(VirtIoError::IoError);
+    }
+    Ok(status.is_empty())
+}
+
 /// Resets the device and waits a bounded number of status reads for it to stop.
 ///
 /// VirtIO 1.2 section 2.4 requires a zero status read before queues can be
@@ -70,7 +86,7 @@ pub fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> 
     const RESET_CONFIRM_READS: usize = 1024;
     transport.set_status(DeviceStatus::empty());
     for _ in 0..RESET_CONFIRM_READS {
-        if transport.get_status().is_empty() {
+        if reset_complete(transport)? {
             return Ok(());
         }
         core::hint::spin_loop();

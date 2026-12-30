@@ -68,11 +68,11 @@ impl<T: Transport> Negotiated<T> {
 
     /// Program the queues after binding their common DMA domain.
     /// `set_irq` enables the platform interrupt after handler registration
-    /// and disables it before shutdown. MMIO transports can supply a no-op.
+    /// and disables it before shutdown. Return true on success, including MMIO no-ops.
     pub fn start<L: RegisterLock<State = T> + Send + Sync + 'static>(
         mut self,
         dma: &DeviceDma,
-        set_irq: impl FnMut(bool) + Send + 'static,
+        set_irq: impl FnMut(bool) -> bool + Send + 'static,
     ) -> Result<Device<L>, TransportError> {
         let streams = Streams::new(self.cid);
         let queues = Queues::prepare(&mut self.transport, dma)?;
