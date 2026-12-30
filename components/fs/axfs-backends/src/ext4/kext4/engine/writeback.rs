@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ::kext4::{Operation, Output, UnwrittenRun, io::IoOperation};
+use ::kext4::{MappedBlocks, Operation, Output, UnwrittenRun, io::IoOperation};
 use axfs_ng_vfs::{FileWriteback, VfsError, VfsFuture, VfsResult};
 
 use super::{
@@ -19,7 +19,7 @@ pub(in super::super) struct Writeback {
 }
 
 enum Destination {
-    Overwrite(u64),
+    Overwrite(MappedBlocks),
     Extend(UnwrittenRun, u32),
     Transaction,
 }
@@ -73,11 +73,11 @@ impl Writeback {
                             .write_transaction(file.ino, offset, data, &publishing)
                             .await?;
                     }
-                    Destination::Overwrite(block) => {
+                    Destination::Overwrite(plan) => {
                         publishing.store(true, Ordering::Release);
                         let result = engine
                             .volume
-                            .write_blocks(engine.core.block_size(), block, data)
+                            .write_mapped(engine.core.block_size(), plan, data)
                             .await;
                         // Even a failed transfer can have written a prefix.
                         // Account for it before a fallible metadata update.
@@ -125,10 +125,10 @@ impl Writeback {
         let blocks = (end - offset) / bs;
         let first = offset / bs;
         if end <= hint
-            && let Some(block) = self.file.extent(first).await?.overwrite_at(first, blocks)
+            && let Some(plan) = self.file.extent(first).await?.mapped_blocks(first, blocks)
         {
-            return if engine.journal.state.lock().wb.can_overwrite(block, blocks) {
-                Ok(Destination::Overwrite(block))
+            return if plan.can_overwrite(&engine.journal.state.lock().wb) {
+                Ok(Destination::Overwrite(plan))
             } else {
                 Ok(Destination::Transaction)
             };

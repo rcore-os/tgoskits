@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 
 use ::kext4::{
-    Ext4DiskSuperblock,
+    Ext4DiskSuperblock, MappedBlocks,
     io::{IoCompletion, IoId, IoOperation, IoRequest},
 };
 use ax_block::{AsyncBlockIo, BlockDevice, BlockRegion, os::sync::Mutex};
@@ -30,10 +30,12 @@ enum Endpoint {
         io: Arc<dyn AsyncBlockIo>,
         _lease: Mutex<Box<dyn BlockDevice>>,
     },
-    Image {
-        device: Arc<Mutex<Option<Box<dyn BlockDevice>>>>,
-        worker: Worker,
-    },
+    Image(ImageEndpoint),
+}
+
+struct ImageEndpoint {
+    device: Arc<Mutex<Option<Box<dyn BlockDevice>>>>,
+    worker: Worker,
 }
 
 impl Volume {
@@ -60,10 +62,10 @@ impl Volume {
                 _lease: Mutex::new_initialized(device),
             }
         } else {
-            Endpoint::Image {
+            Endpoint::Image(ImageEndpoint {
                 device: Arc::new(Mutex::new_initialized(Some(device))),
                 worker: Worker::start("ext4-image")?,
-            }
+            })
         };
         Ok(Self {
             mmp: Mutex::new_initialized(None),
@@ -144,6 +146,55 @@ impl Volume {
             .map(|_| ())
     }
 
+    // The writeback ticket owns both the input and the exclusive layout
+    // guard. Borrow each native transfer from that same snapshot. A blocking
+    // worker instead takes the complete snapshot until the last write ends.
+    pub(super) async fn write_mapped(
+        &self,
+        size: usize,
+        plan: MappedBlocks,
+        data: Vec<u8>,
+    ) -> VfsResult<()> {
+        if let [range] = plan.ranges() {
+            return self.write_blocks(size, range.start, data).await;
+        }
+        self.check_lease()?;
+        let mut pieces = Vec::with_capacity(plan.ranges().len());
+        let mut offset = 0usize;
+        for range in plan.ranges() {
+            let bytes = (range.end - range.start) as usize * size;
+            let lba = self.lba(size, range.start, bytes)?;
+            pieces.push((lba, offset..offset + bytes));
+            offset += bytes;
+        }
+        if offset != data.len() {
+            return Err(VfsError::InvalidInput);
+        }
+        match &self.endpoint {
+            Endpoint::Async { io, .. } => {
+                for (lba, range) in pieces {
+                    self.check_lease()?;
+                    io.write(lba, &data[range])
+                        .await
+                        .map_err(block_error_to_vfs_error)?;
+                }
+                Ok(())
+            }
+            Endpoint::Image(image) => {
+                image
+                    .access(move |device| {
+                        for (lba, range) in pieces {
+                            device
+                                .write_block(lba, &data[range])
+                                .map_err(block_error_to_vfs_error)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+            }
+        }
+    }
+
     fn lba(&self, block_size: usize, block: u64, len: usize) -> VfsResult<u64> {
         let offset = block
             .checked_mul(block_size as u64)
@@ -181,23 +232,37 @@ impl Volume {
                 .map_err(block_error_to_vfs_error)?;
                 Ok(output)
             }
-            Endpoint::Image { device, worker } => {
-                let device = device.clone();
-                worker
-                    .call(move || {
-                        let mut endpoint = device.lock().take().ok_or(VfsError::BadState)?;
-                        let result = match op {
-                            IoOperation::Read { .. } => endpoint.read_block(lba, &mut output),
-                            IoOperation::Write { data, .. } => endpoint.write_block(lba, &data),
-                            IoOperation::Flush => endpoint.flush(),
-                        };
-                        *device.lock() = Some(endpoint);
-                        result.map_err(block_error_to_vfs_error)?;
+            Endpoint::Image(image) => {
+                image
+                    .access(move |device| {
+                        match op {
+                            IoOperation::Read { .. } => device.read_block(lba, &mut output),
+                            IoOperation::Write { data, .. } => device.write_block(lba, &data),
+                            IoOperation::Flush => device.flush(),
+                        }
+                        .map_err(block_error_to_vfs_error)?;
                         Ok(output)
                     })
                     .await
             }
         }
+    }
+}
+
+impl ImageEndpoint {
+    async fn access<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut dyn BlockDevice) -> VfsResult<T> + Send + 'static,
+    ) -> VfsResult<T> {
+        let device = self.device.clone();
+        self.worker
+            .call(move || {
+                let mut endpoint = device.lock().take().ok_or(VfsError::BadState)?;
+                let result = work(endpoint.as_mut());
+                *device.lock() = Some(endpoint);
+                result
+            })
+            .await
     }
 }
 

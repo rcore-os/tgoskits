@@ -318,7 +318,48 @@ impl Image {
         inode.operate_range(4096, 4096, FileRangeOperation::PunchHole)?;
         assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
         assert_eq!(out, [0; 4096]);
-        fs.flush_async().await
+        fs.flush_async().await?;
+        self.check_fragmented_writeback(fs, &inode).await
+    }
+
+    async fn check_fragmented_writeback(&self, fs: &Filesystem, inode: &Inode) -> VfsResult<()> {
+        use axfs_ng_vfs::RegularFileOps;
+        inode.set_len_async(0).await?;
+        for block in [0, 2, 1] {
+            assert_eq!(inode.write_at_async(&[0; 4096], block * 4096).await?, 4096);
+        }
+        fs.flush_async().await?;
+        let ino = inode.number();
+        let Output::ReadRun(run) = inode
+            .fs()
+            .run_async(Operation::ReadRun { ino, logical: 0 })
+            .await?
+        else {
+            panic!("expected an initialized mapping");
+        };
+        assert!(run.mapped_blocks(0, 3).unwrap().ranges().len() > 1);
+        let mut data = alloc::vec![0x31; 3 * 4096];
+        data[4096..8192].fill(0x42);
+        data[8192..].fill(0x53);
+        let mut round = inode.begin_writeback().unwrap();
+        self.1.fail_next.store(true, Ordering::Release);
+        assert_eq!(round.write_async(0, data.clone()).await, Err(VfsError::Io));
+        round.write_async(0, data.clone()).await?;
+        drop(round);
+        fs.flush_async().await?;
+
+        // Read through an independent engine request as well as the cached
+        // mapping. Mirrored mistakes in segment order must not pass.
+        let mut bytes = alloc::vec![0; data.len()];
+        assert_eq!(inode.read_at_async(&mut bytes, 0).await?, data.len());
+        assert_eq!(bytes, data);
+        let read = Operation::Read {
+            ino,
+            offset: 0,
+            len: data.len(),
+        };
+        assert_eq!(inode.fs().run_async(read).await?, Output::Data(data));
+        Ok(())
     }
 
     // Stop at the first write, when the caller can no longer roll back.

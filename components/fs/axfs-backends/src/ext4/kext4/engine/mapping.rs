@@ -172,9 +172,25 @@ impl Identity {
                     Some(_) => {}
                 }
             }
+            if count > extent.available(first)
+                && let Some(plan) = extent.mapped_blocks(first, count)
+                && plan
+                    .ranges()
+                    .iter()
+                    .all(|range| engine.can_read_home(range.start, range.end - range.start))
+            {
+                let mut output = buf;
+                for range in plan.ranges() {
+                    let bytes = (range.end - range.start) as usize * size;
+                    let (part, rest) = output.split_at_mut(bytes);
+                    engine.volume.read_into(size, range.start, part).await?;
+                    output = rest;
+                }
+                return Ok(count as usize * size);
+            }
         }
 
-        // Partial EOF, mixed extents and journal images use the engine's
+        // Partial EOF, holes across extents and journal images use the engine's
         // byte-range reader, including its exact short-read semantics.
         let op = Operation::Read {
             ino: self.ino,
@@ -207,29 +223,26 @@ impl Identity {
             return Ok(false);
         }
         let first = start / bs;
-        let covered = |run: FileRun| {
-            run.buffered_blocks()
-                .is_some_and(|range| range.start <= first && end / bs <= range.end)
-        };
-        if self.cached_run(covered).is_some() {
-            return Ok(true);
-        }
-        Ok(covered(self.load_run(first).await?))
+        Ok(self
+            .extent(first)
+            .await?
+            .buffered_blocks()
+            .is_some_and(|range| range.start <= first && end / bs <= range.end))
     }
 
-    // Only the physical interval can authorize a device transfer. The
-    // caller keeps the layout stable and checks the journal before I/O.
+    // Reuse only runs from the authenticated leaf and the same metadata
+    // generation. The caller owns layout admission until I/O completes.
     pub(super) async fn extent(&self, first: u64) -> VfsResult<FileRun> {
-        if let Some(run) = self.cached_run(|run| run.available(first) != 0) {
-            return Ok(run);
+        {
+            let cache = self.snapshots.extent.lock_irqsave();
+            if let Some(saved) = cache.as_ref()
+                && saved.observed.is_current()
+                && let Some(selected) = saved.value.at(first)
+            {
+                return Ok(selected);
+            }
         }
         self.load_run(first).await
-    }
-
-    fn cached_run(&self, covers: impl FnOnce(FileRun) -> bool) -> Option<FileRun> {
-        let cache = self.snapshots.extent.lock_irqsave();
-        let saved = cache.as_ref()?;
-        (covers(saved.value) && saved.observed.is_current()).then_some(saved.value)
     }
 
     async fn load_run(&self, first: u64) -> VfsResult<FileRun> {
@@ -246,7 +259,10 @@ impl Identity {
         if !range.is_empty() {
             let bytes = range.end * self.fs.engine.core.block_size() as u64;
             self.size_hint.fetch_max(bytes, Ordering::Relaxed);
-            let old = cache.lock_irqsave().replace(Verified { value, observed });
+            let old = cache.lock_irqsave().replace(Verified {
+                value: value.clone(),
+                observed,
+            });
             drop(old);
         }
         Ok(value)
