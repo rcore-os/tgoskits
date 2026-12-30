@@ -203,6 +203,66 @@ static void routes(int fd, int index, const uint8_t *gateway, unsigned size, int
     }
 }
 
+static void route_get(int fd, int index, int family, const char *destination,
+                      const char *source, const uint8_t *gateway)
+{
+    struct {
+        struct nlmsghdr h;
+        struct rtmsg msg;
+        struct rtattr dst;
+        uint8_t data[16];
+        struct rtattr output;
+        int dev;
+    } q = {.h = {.nlmsg_type = RTM_GETROUTE, .nlmsg_seq = 84, .nlmsg_flags = NLM_F_REQUEST},
+           .msg = {.rtm_family = family}, .dst = {.rta_type = RTA_DST}};
+    unsigned size = family == AF_INET ? 4 : 16;
+    uint8_t src[16];
+    CHECK(inet_pton(family, destination, q.data) == 1 && inet_pton(family, source, src) == 1);
+    q.msg.rtm_dst_len = size * 8;
+    q.dst.rta_len = RTA_LENGTH(size);
+    q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.msg) + RTA_SPACE(size));
+    if (family == AF_INET) {
+        q.msg.rtm_flags = RTM_F_LOOKUP_TABLE;
+    } else {
+        q.output = (struct rtattr){.rta_type = RTA_OIF, .rta_len = RTA_LENGTH(4)};
+        q.dev = index;
+        q.h.nlmsg_len = sizeof(q);
+    }
+    CHECK(write(fd, &q, q.h.nlmsg_len) == q.h.nlmsg_len);
+    _Alignas(struct nlmsghdr) char buf[4096];
+    readable(fd);
+    ssize_t n = recv(fd, buf, sizeof(buf), MSG_TRUNC);
+    CHECK(n > 0 && (size_t)n <= sizeof(buf));
+    struct nlmsghdr *h = (void *)buf;
+    CHECK(NLMSG_OK(h, (unsigned)n) && NLMSG_ALIGN(h->nlmsg_len) == (unsigned)n);
+    CHECK(h->nlmsg_seq == 84 && h->nlmsg_type == RTM_NEWROUTE && !(h->nlmsg_flags & NLM_F_MULTI));
+    CHECK(h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)));
+    struct rtmsg *r = NLMSG_DATA(h);
+    CHECK(r->rtm_family == family && r->rtm_dst_len == size * 8 && r->rtm_type == RTN_UNICAST);
+    int len = RTM_PAYLOAD(h), seen = 0;
+    for (struct rtattr *p = RTM_RTA(r); RTA_OK(p, len); p = RTA_NEXT(p, len)) {
+        switch (p->rta_type) {
+        case RTA_DST:
+            CHECK(RTA_PAYLOAD(p) == size && !memcmp(q.data, RTA_DATA(p), size));
+            seen |= 1;
+            break;
+        case RTA_PREFSRC:
+            CHECK(RTA_PAYLOAD(p) == size && !memcmp(src, RTA_DATA(p), size));
+            seen |= 2;
+            break;
+        case RTA_OIF:
+            CHECK(RTA_PAYLOAD(p) == 4 && !memcmp(&index, RTA_DATA(p), 4));
+            seen |= 4;
+            break;
+        case RTA_GATEWAY:
+            CHECK(gateway && RTA_PAYLOAD(p) == size && !memcmp(gateway, RTA_DATA(p), size));
+            seen |= 8;
+            break;
+        }
+    }
+    CHECK(!len && seen == (gateway ? 15 : 7));
+}
+
 static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, int error)
 {
     struct {
@@ -247,7 +307,7 @@ static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, 
     CHECK(ack.h.nlmsg_type == NLMSG_ERROR && ack.h.nlmsg_seq == 82 && ack.error.error == -error);
 }
 
-static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, int expected)
+static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, int expected, int priority)
 {
     struct { struct nlmsghdr h; uint8_t family; } q = {
         .h = {.nlmsg_len = NLMSG_LENGTH(1), .nlmsg_type = type, .nlmsg_seq = 83,
@@ -297,7 +357,7 @@ static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, in
                 CHECK(!len);
                 if (!found) continue;
                 CHECK(r->rtm_dst_len == 64 && r->rtm_table == RT_TABLE_MAIN);
-                CHECK(dev == index && metric == 1024);
+                CHECK(dev == index && (!priority || metric == priority));
                 ++matches;
             }
         }
@@ -307,18 +367,22 @@ static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, in
 
 static void check_ipv6(int fd, int index)
 {
-    struct in6_addr local, dst;
+    struct in6_addr local, dst, connected;
+    CHECK(inet_pton(AF_INET6, "fd73:6773::", &connected) == 1);
     CHECK(inet_pton(AF_INET6, "fd73:6773::15", &local) == 1);
     CHECK(inet_pton(AF_INET6, "fd73:6773:1::", &dst) == 1);
     ipv6_change(fd, index, RTM_NEWADDR, &local, 0);
-    ipv6_dump(fd, index, RTM_GETADDR, &local, 1);
+    ipv6_dump(fd, index, RTM_GETADDR, &local, 1, 0);
+    ipv6_dump(fd, index, RTM_GETROUTE, &connected, 1, 0);
+    route_get(fd, index, AF_INET6, "fd73:6773::16", "fd73:6773::15", NULL);
     ipv6_change(fd, index, RTM_NEWROUTE, &dst, 0);
-    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 1);
+    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 1, 1024);
     ipv6_change(fd, index, RTM_DELROUTE, &dst, 0);
-    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 0);
+    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 0, 1024);
     ipv6_change(fd, index, RTM_DELROUTE, &dst, ESRCH);
     ipv6_change(fd, index, RTM_DELADDR, &local, 0);
-    ipv6_dump(fd, index, RTM_GETADDR, &local, 0);
+    ipv6_dump(fd, index, RTM_GETADDR, &local, 0, 0);
+    ipv6_dump(fd, index, RTM_GETROUTE, &connected, 0, 0);
     ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
 }
 
@@ -330,6 +394,7 @@ void check_routes(int fd, int index, const uint8_t *gateway)
     char byte;
     CHECK(recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     route_change(fd, index, gateway, RTM_NEWROUTE);
+    route_get(fd, index, AF_INET, "203.0.113.17", "192.0.2.1", gateway);
     routes(fd, index, gateway, 1, 0, 1);
     routes(fd, index, gateway, 4, 0, 1);
     routes(fd, index, gateway, 5, RTM_F_PREFIX, 1);

@@ -15,9 +15,13 @@ sidebar_label: "控制面"
 
 `set_interface_ipv4` 和 `remove_interface_ipv4` 根据接口编号把命令交给所属工作线程。调用者等待自己的回复，工作线程在更新设备和路由后返回结果。失败会传回原始错误，成功后可以用 `ipv4_config` 回读指定接口。
 
+`add_ipv6_address` 和 `del_ipv6_address` 一次更新静态地址及其直连前缀。`ipv6_addresses` 还列出已生效的自动配置地址。网关路由的首选源字段不授予地址所有权。邻居请求经校验后，只有目标属于该接口时才应答。撤销地址后必须重选依赖它的源地址，找不到同一接口、同一作用域的替代地址时撤掉相应路由。
+
 ### 1.2 出站选择
 
-`add_route`、`del_route` 修改路由。发送时 `select_route_for_source` 同时考虑目的地址和源地址，选出的设备和下一跳交给路由器。诊断时可分别检查 `default_routes` 与 `arp_entries`。
+`add_route`、`del_route` 修改 IPv4 路由。`add_ipv6_route`、`del_ipv6_route` 接受 IPv6 前缀、可选网关和优先级。发送时 `select_route_for_source` 按目的地址选最长前缀，检查源地址是否属于出接口，再把报文和下一跳交给该接口的工作线程。
+
+`routes` 返回网络前缀形式的路由表，`lookup_route` 按目的地址和可选的出口查询单条结果。Starry 的 `RTM_GETROUTE` 区分这两种请求，单条查询返回选定的出口、首选源地址和可选网关。当前只处理单表单播路由，查询中接受 UID，不按 UID 选择策略表。诊断 IPv4 邻居可另查 `arp_entries`。
 
 ## 2. 独立运行的主机
 

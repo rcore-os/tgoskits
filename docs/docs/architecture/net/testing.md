@@ -34,7 +34,7 @@ sidebar_label: "测试与限制"
 | `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
 | `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
 | `host-network` | 通过 clone、clone3 和 unshare 新建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、凭据与描述符传递、扩展错误、IPv6 控制消息，以及下表中的关闭、拼接和统计行为 |
-| `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
+| `link-control` | TUN/TAP、双栈地址与路由增删、按目标查路、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
 | `uring-network` | 多次接收和接受连接、缓冲区选择与耗尽、固定文件取消、实时时钟与重复超时、完成队列溢出、尾数据与 EOF |
 
 仓库维护的三个程序各自包含多组断言。定位回归时，可从下表的源文件或函数查找触发条件。表中路径相对 `linux-net` 目录。
@@ -81,7 +81,32 @@ sidebar_label: "测试与限制"
 | `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
 | `net-events` | `host-network/src/tracing.c` 核对六项事件的编号、格式、启停和收发记录。用例需要独占跟踪缓冲区，恢复开关并清理记录。重新启用中断和背压事件只在实际出现时检查其字段 |
 
-## 3. 实际设备
+## 3. 回环延迟
+
+用四核 x86_64 QEMU 测量 8 字节请求往返。测试只保留一个在途请求，TCP 两端都启用 `TCP_NODELAY`，UDP 保留数据报边界。每个协议在同一连接或套接字上运行三轮，每轮预热 200 次，逐次检查序号后统计 2,000 次测量的 P50 与 P99。输出的单位是纳秒。
+
+```bash
+cargo xtask starry app qemu -t benchmark/qemu/loopback-latency --arch x86_64
+```
+
+对照两个版本时要固定客户机配置、宿主可运行的 CPU 集合和编译参数，交替启动同一个程序。报告每轮结果并记录宿主负载。QEMU 的调度抖动会影响尾延迟，性能数据不作为主持续集成的通过门槛。
+
+## 4. VirtIO 多队列
+
+`tests/benchmarks/starry/qemu/virtio-net-mq/run.sh` 在临时 Linux 网络空间中创建四队列 TAP。客户机使用四个 CPU，关闭 vhost，32 个 UDP 套接字分别发送 200 个带流编号和序号的数据报。宿主检查每条流的次序并回送原文，客户机逐字节比较。随后客户机在 IPv4 和 IPv6 连接上各发送 1 MiB 递增序号，再分别关闭写端。宿主对每条连接核对全部字节和 EOF 才回传确认。脚本退出后由内核回收该空间中的 TAP 和地址。
+
+先准备 x86_64 的 Alpine 本地镜像集并设置 [TGOS_PREBUILT_ASSETS_DIR](../../ci/publishing/containers.md)。隔离空间无法访问外网，宿主需要已有的 Cargo 缓存、QEMU、`ip`、`unshare`、可用的 `/dev/net/tun` 和 `x86_64-linux-musl-gcc`。可以通过 `NET_MQ_CC` 指定编译器。运行脚本时保留完整输出。
+
+```bash
+sh tests/benchmarks/starry/qemu/virtio-net-mq/run.sh msix
+sh tests/benchmarks/starry/qemu/virtio-net-mq/run.sh intx
+```
+
+两轮都要求四个组在 UDP 阶段分别增加接收、提交、中断和发送校验和卸载计数，最后一次中断与轮询的 CPU 匹配各自的归属。IPv4 和 IPv6 的 TCP 阶段各自至少要有一个组的 `tx_tso` 增加。全程跨核唤醒、接收丢包和校验失败计数均不得增加。
+
+第一轮为设备提供十个向量，要求四个不同的 CPU。第二轮只提供两个表项，无法给每对队列分配一个独立向量，要求四组共享一个中断亲和域。每一轮都要看到 `NET_MQ_VERIFIED`。这个测试检查队列归属与数据完整性，宿主 TAP 分流不能证明物理网卡的 RSS 和 TSO。
+
+## 5. 实际设备
 
 `cargo xtask starry test board --board orangepi-5-plus --test-case native-network-smoke` 运行双向传输与路由控制检查。测试脚本在调试文件可读时输出传输前后的 `/sys/kernel/debug/net_queue`。按设备和组对齐记录，比较差值。`net-hardware` 在板上执行只读的 `SIOCETHTOOL` 查询，检查两块网卡的收发校验和、TSO、通道布局和接收环数，再核对每组的归属。通过 `ax-driver/rtl8125-single-tx` 可单独验证两个接收队列共用一个发送队列的配置。
 
