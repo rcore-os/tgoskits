@@ -92,6 +92,7 @@ pub mod lockdep;
 #[cfg(all(
     feature = "ax-std",
     any(
+        feature = "mem-smp",
         feature = "mem-stage1-transition",
         feature = "memtest",
         feature = "sv32-physaddr"
@@ -141,6 +142,7 @@ pub mod nvme_direct_dma;
         feature = "task-wait-queue",
         feature = "task-wait-queue-remote-wake",
         feature = "task-yield",
+        feature = "task-yield-contention",
     )
 ))]
 pub mod task;

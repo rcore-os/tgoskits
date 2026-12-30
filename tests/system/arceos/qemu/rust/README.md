@@ -32,7 +32,7 @@ CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thre
 
 ### 2.1 选择用例
 
-`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记44项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
+`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记47项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
 
 `--list` 按 `run_order` 展开批次和成员，标注每批一次启动及测试数量；`--test-case` 可以选择单项或复合批次，默认顺序由 `run_order` 决定。每个功能仍输出独立结果。原Rust批次选择 `--test-case all` 改为 `--test-case general`，没有兼容别名；C套件的all保持原义。单项优先使用自身专用QEMU配置，否则继承批次runtime并回退至通用配置。
 
@@ -46,7 +46,7 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-m
 
 `--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查、宿主辅助设施及按拓扑跳过的成员，不构建镜像或启动目标。默认四架构启动数为RISC-V 8、AArch64 12、x86_64 7、LoongArch64 6；CI另保留RISC-V宿主CPU0绑定的IPI专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
 
-`task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
+`task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器；`task-yield-contention` 要求至少两核，验证持有 raw 自旋锁时其余获取路径失败后能正常释放。`memtest` 验证单核可执行的对齐分配与失败恢复；`mem-smp` 要求至少两核，验证多核并行分配与跨核释放。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
 
 ### 2.2 回归证据
 

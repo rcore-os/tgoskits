@@ -71,9 +71,16 @@ category = "lockdep"
 
 [[batches.general.tests]]
 id = "memtest"
-name = "allocator alignment, failure and cross-CPU ownership"
+name = "allocator alignment and failure handling"
 entry = "crate::mem::test::run"
 category = "mem"
+
+[[batches.general.tests]]
+id = "mem-smp"
+name = "parallel allocation and cross-CPU ownership"
+entry = "crate::mem::test::run_smp"
+category = "mem"
+min_cpus = 2
 
 [[batches.general.tests]]
 id = "mem-stage1-transition"
@@ -215,6 +222,13 @@ id = "task-yield"
 name = "task yield scheduling"
 entry = "crate::task::yield_now::run"
 category = "task"
+
+[[batches.general.tests]]
+id = "task-yield-contention"
+name = "raw spin-lock contention across CPUs"
+entry = "crate::task::yield_now::run_contention"
+category = "task"
+min_cpus = 2
 
 [batches.task-nohz-full]
 arches = ["aarch64"]

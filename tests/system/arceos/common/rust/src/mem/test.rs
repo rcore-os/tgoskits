@@ -6,21 +6,24 @@ use core::{
     ptr::{self, NonNull},
     slice,
 };
+use std::{println, vec::Vec};
+#[cfg(feature = "mem-smp")]
 use std::{
-    println,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    vec::Vec,
 };
 
+#[cfg(feature = "mem-smp")]
 use ax_percpu::this_cpu_id;
 #[cfg(target_arch = "loongarch64")]
 use ax_plat::mem::{phys_to_virt, virtual_address_space};
+#[cfg(feature = "mem-smp")]
 use ax_std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
 
+#[cfg(feature = "mem-smp")]
 const SLAB_LAYOUT_CASES: [LayoutCase; 9] = [
     LayoutCase::new(1, 1),
     LayoutCase::new(1, 8),
@@ -50,7 +53,9 @@ const ALIGN_LAYOUT_CASES: [LayoutCase; 13] = [
 ];
 
 const ALIGN_TEST_ROUNDS: usize = 3;
+#[cfg(feature = "mem-smp")]
 const PARALLEL_ALLOC_ROUNDS: usize = 4;
+#[cfg(feature = "mem-smp")]
 const REMOTE_FREE_ROUNDS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +214,7 @@ fn test_aligned_allocations() {
     println!("memtest: aligned allocations OK");
 }
 
+#[cfg(feature = "mem-smp")]
 fn pin_current_to_cpu(cpu_id: usize) {
     assert!(
         ax_set_current_affinity(AxCpuMask::one_shot(cpu_id)).is_ok(),
@@ -227,12 +233,13 @@ fn pin_current_to_cpu(cpu_id: usize) {
     );
 }
 
+#[cfg(feature = "mem-smp")]
 fn test_parallel_allocations() {
     let cpu_num = thread::available_parallelism().unwrap().get();
-    if cpu_num < 2 {
-        println!("memtest: parallel allocations skipped on single CPU");
-        return;
-    }
+    assert!(
+        cpu_num >= 2,
+        "mem-smp requires at least 2 CPUs, but found {cpu_num}"
+    );
 
     let worker_count = cpu_num;
     let ready = Arc::new(AtomicUsize::new(0));
@@ -273,12 +280,13 @@ fn test_parallel_allocations() {
     println!("memtest: parallel allocations OK");
 }
 
+#[cfg(feature = "mem-smp")]
 fn test_cross_cpu_free() {
     let cpu_num = thread::available_parallelism().unwrap().get();
-    if cpu_num < 2 {
-        println!("memtest: cross CPU free skipped on single CPU");
-        return;
-    }
+    assert!(
+        cpu_num >= 2,
+        "mem-smp requires at least 2 CPUs, but found {cpu_num}"
+    );
 
     let owner_cpu = 0;
     let remote_cpu = cpu_num - 1;
@@ -359,6 +367,11 @@ pub fn run() -> crate::TestResult {
     println!("memtest: fallible allocation recovery OK");
 
     test_aligned_allocations();
+    Ok(())
+}
+
+#[cfg(feature = "mem-smp")]
+pub fn run_smp() -> crate::TestResult {
     test_parallel_allocations();
     test_cross_cpu_free();
     Ok(())

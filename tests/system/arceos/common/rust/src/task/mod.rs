@@ -38,7 +38,7 @@ pub mod tls;
 pub mod wait_queue;
 #[cfg(feature = "task-wait-queue-remote-wake")]
 pub mod wait_queue_remote_wake;
-#[cfg(feature = "task-yield")]
+#[cfg(any(feature = "task-yield", feature = "task-yield-contention"))]
 pub mod yield_now;
 
 #[cfg(feature = "task-executor")]
