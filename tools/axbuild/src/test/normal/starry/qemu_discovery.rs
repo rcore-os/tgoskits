@@ -65,9 +65,9 @@ pub(crate) fn discover_qemu_cases_with_options(
     let test_suite_dir = require_test_suite_dir(workspace_root)?;
     if let Some(selected) = selected_case {
         qemu_test::validate_selected_case_name(selected, "Starry", "qemu")?;
-        if super::layout::is_gicv2_boot_alias(selected) {
+        if let Some(composite) = super::layout::aarch64_composite(selected) {
             if arch != "aarch64" {
-                bail!("Starry GICv2 boot test requires aarch64, requested `{arch}`");
+                bail!("Starry test `{selected}` requires aarch64, requested `{arch}`");
             }
             return load_qemu_cases_for_selection(
                 workspace_root,
@@ -75,7 +75,7 @@ pub(crate) fn discover_qemu_cases_with_options(
                 arch,
                 target,
                 QemuSelectionOptions {
-                    selected_case: Some("qemu/openrc"),
+                    selected_case: Some(composite),
                     grouped_subcase_filter: None,
                     ltp_case_id: None,
                     include_standalone: true,

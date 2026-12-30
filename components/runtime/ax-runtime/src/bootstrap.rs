@@ -164,6 +164,8 @@ fn initialize_memory() {
     #[cfg(feature = "paging")]
     {
         ax_mm::init_memory_management();
+        #[cfg(not(any(test, feature = "host-test")))]
+        crate::boot_memory::reclaim_kexec_memory();
         ax_plat::arch::trap::set_page_fault_handler(runtime_page_fault_handler);
     }
 }

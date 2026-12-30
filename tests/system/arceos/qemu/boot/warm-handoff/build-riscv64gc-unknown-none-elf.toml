@@ -1,0 +1,6 @@
+package = "arceos-helloworld"
+features = ["warm-loader"]
+log = "Info"
+target = "riscv64gc-unknown-none-elf"
+max_cpu_num = 1
+to_bin = true

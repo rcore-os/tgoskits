@@ -36,6 +36,22 @@ static void require(int condition, const char *what)
         for (;;) pause();
     }
 }
+#ifdef __aarch64__
+int check_exclusive_affinity(void);
+
+/* Only the child narrows its CPU mask. Reap it before installing SIGCHLD. */
+static void test_child_affinity(void)
+{
+    pid_t child = fork();
+    require(child >= 0, "fork affinity probe");
+    if (child == 0)
+        _exit(check_exclusive_affinity());
+    int status;
+    require(waitpid(child, &status, 0) == child &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0, "exclusive CPU affinity");
+}
+#endif
+
 static pthread_t leader;
 static void *finish_after_leader_exit(void *unused)
 {
@@ -61,6 +77,9 @@ int main(void)
     setbuf(stdout, NULL);
     require(syscall(SYS_getpid) == 1 && syscall(SYS_getppid) == 0, "root init identity");
     puts("STARRY_PID1_BEGIN");
+#ifdef __aarch64__
+    test_child_affinity();
+#endif
     /* Self-delivery is resolved before return from each syscall: no timing race. */
     require(syscall(SYS_kill, 1, SIGTERM) == 0, "default SIGTERM ignored");
     require(syscall(SYS_kill, 0, SIGTERM) == 0, "process-group default signal ignored");

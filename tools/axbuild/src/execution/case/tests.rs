@@ -173,14 +173,20 @@ fn save_rootfs_cache_image_respects_ci_isolation() {
     let root = tempdir().unwrap();
     let src = root.path().join("src.img");
     let dst = root.path().join("cache/rootfs.img");
-    fs::write(&src, vec![0_u8; 1024 * 1024]).unwrap();
+    let mut image = vec![0_u8; 1024 * 1024];
+    image[..4].copy_from_slice(b"boot");
+    image[768 * 1024] = 0xff;
+    fs::write(&src, &image).unwrap();
 
     save_rootfs_cache_image(&src, &dst).unwrap();
     assert!(!dst.exists());
 
     let _ci_off = TempEnvVar::unset("CI");
     save_rootfs_cache_image(&src, &dst).unwrap();
-    assert!(dst.is_file());
+    // The hole between data and the trailing zeros must survive every copy backend.
+    assert_eq!(fs::read(&dst).unwrap(), image);
+    fs::write(&dst, b"modified").unwrap();
+    assert_eq!(fs::read(&src).unwrap(), image);
 }
 
 #[test]
