@@ -1,4 +1,4 @@
-//! Experimental, administrator-only KVM ABI for one Intel vCPU per VM.
+//! Experimental, administrator-only KVM ABI for one x86 vCPU per VM.
 //! The VM owns all slots. CPU descriptors retain the VM, and each shared
 //! mapping holds its own reference to the run pages independently of both fds.
 

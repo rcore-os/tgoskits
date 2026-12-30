@@ -865,6 +865,10 @@ static void check_mmio_fragments(int kvm, size_t size)
     puts("KVM MMIO: 3+1 byte read and write passed");
 }
 
+#ifndef KVM_PASSED_TAG
+#define KVM_PASSED_TAG "KVM_VMX_PASSED"
+#endif
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "--starry")));
@@ -905,6 +909,6 @@ int main(int argc, char **argv)
     check_mmio(kvm, (size_t)size);
     check_mmio_fragments(kvm, (size_t)size);
     CHECK(close(kvm) == 0);
-    puts("KVM_VMX_PASSED");
+    puts(KVM_PASSED_TAG);
     return 0;
 }

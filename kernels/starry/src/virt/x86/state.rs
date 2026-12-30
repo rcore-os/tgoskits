@@ -1,4 +1,4 @@
-//! Architectural reset state and VMCS segment encoding. Wire types come from A.
+//! Architectural reset state and VMCS/VMCB segment encodings. Wire types come from A.
 use kvm_uapi::{KvmDtable as Table, KvmSegment as Segment, KvmSregs as Sregs};
 
 pub(super) fn rights(segment: Segment) -> u32 {
@@ -11,6 +11,44 @@ pub(super) fn rights(segment: Segment) -> u32 {
         | (u32::from(segment.db & 1) << 14)
         | (u32::from(segment.g & 1) << 15)
         | (u32::from(segment.unusable & 1) << 16)
+}
+
+/// Encodes the 12-bit AMD VMCB segment attribute word (`offset +0x2`).
+///
+/// AMD VMCB packs `AVL/L/DB/G` at bits `8..=11` (removing bits `16..=19` of the
+/// GDT descriptor high dword), whereas Intel VMCS places them at bits `12..=15`.
+pub(super) const fn vmcb_attr(segment: Segment) -> u16 {
+    if segment.unusable != 0 || segment.present == 0 {
+        return 0;
+    }
+    (segment.segment_type as u16 & 0xf)
+        | ((segment.s as u16 & 1) << 4)
+        | ((segment.dpl as u16 & 0x3) << 5)
+        | ((segment.present as u16 & 1) << 7)
+        | ((segment.avl as u16 & 1) << 8)
+        | ((segment.l as u16 & 1) << 9)
+        | ((segment.db as u16 & 1) << 10)
+        | ((segment.g as u16 & 1) << 11)
+}
+
+/// Decodes a [`KvmSegment`] from raw AMD VMCB `(selector, base, limit, attr)`.
+pub(super) const fn from_vmcb_segment(selector: u16, base: u64, limit: u32, attr: u16) -> Segment {
+    let present = ((attr >> 7) & 1) as u8;
+    Segment {
+        base,
+        limit,
+        selector,
+        segment_type: (attr & 0xf) as u8,
+        present,
+        dpl: ((attr >> 5) & 0x3) as u8,
+        db: ((attr >> 10) & 1) as u8,
+        s: ((attr >> 4) & 1) as u8,
+        l: ((attr >> 9) & 1) as u8,
+        g: ((attr >> 11) & 1) as u8,
+        avl: ((attr >> 8) & 1) as u8,
+        unusable: if present == 0 { 1 } else { 0 },
+        padding: 0,
+    }
 }
 
 pub(super) fn reset() -> Sregs {
@@ -51,5 +89,55 @@ pub(super) fn reset() -> Sregs {
         cr0: 0x60000010,
         apic_base: 0xfee00900,
         ..Sregs::default()
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use bytemuck::bytes_of;
+
+    use super::*;
+
+    #[axtest::axtest]
+    fn vmcb_twelve_bit_attributes_preserve_long_and_default_size_bits() {
+        let code64 = Segment {
+            base: 0,
+            limit: 0xffff_ffff,
+            selector: 0x08,
+            segment_type: 0xb,
+            present: 1,
+            dpl: 0,
+            db: 0,
+            s: 1,
+            l: 1,
+            g: 1,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        assert_eq!(vmcb_attr(code64), 0x0a9b);
+        assert_eq!(
+            bytes_of(&from_vmcb_segment(0x08, 0, 0xffff_ffff, 0x0a9b)),
+            bytes_of(&code64)
+        );
+
+        let code32 = Segment {
+            selector: 0x08,
+            db: 1,
+            l: 0,
+            ..code64
+        };
+        assert_eq!(vmcb_attr(code32), 0x0c9b);
+        assert_eq!(
+            bytes_of(&from_vmcb_segment(0x08, 0, 0xffff_ffff, 0x0c9b)),
+            bytes_of(&code32)
+        );
+
+        let unusable = Segment {
+            unusable: 1,
+            ..code64
+        };
+        assert_eq!(vmcb_attr(unusable), 0);
+        assert_eq!(from_vmcb_segment(0, 0, 0, 0).unusable, 1);
     }
 }

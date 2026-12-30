@@ -16,7 +16,7 @@ cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm
 
 ### 1.2 内核功能组合
 
-三条命令依次验证默认内存路径、启用宿主适配后的授权与执行生命周期，以及设备和 VMX 状态处理。它们都不要求宿主机开启嵌套虚拟化。
+三条命令依次验证默认内存路径、启用宿主适配后的授权与执行生命周期，以及设备与 VMX/SVM 状态和四级 NPT 契约。它们都不要求宿主机开启嵌套虚拟化。
 
 ```sh
 cargo xtask ktest qemu -p starry --arch x86_64
@@ -24,15 +24,16 @@ cargo xtask ktest qemu -p starry --arch x86_64 --features virt
 cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
 ```
 
-## 2. 真实 VMX 执行
+## 2. 真实 VMX 与 SVM 执行
 
-在允许嵌套 VMX 的 x86_64 Linux 主机上给开发容器传入 `--device /dev/kvm`。需要对该设备有读写权限。手动运行[双核用例](../kvm-vmx/qemu-x86_64.toml)，它不会进入默认测试批次。脚本返回 77 表示硬件条件不足，不能算通过。
+在允许嵌套 VMX 或嵌套 SVM 的 x86_64 Linux 主机上给开发容器传入 `--device /dev/kvm`。需要对该设备有读写权限。按宿主处理器手动运行对应的双核用例（[VMX](../kvm-vmx/qemu-x86_64.toml) 或 [SVM](../kvm-svm/qemu-x86_64.toml)），两者均不会进入默认测试批次。脚本返回 77 表示硬件条件不足，不能算通过。
 
 ```sh
 bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh
+bash tests/system/starry/qemu/x86_64/kvm-svm/run.sh
 ```
 
-[测试程序](../kvm-vmx/c/src/main.c) 在 StarryOS 中带 `--starry` 执行。只有全部断言通过才输出 `KVM_VMX_PASSED`。
+两个入口编译同一份[测试程序](../kvm-vmx/c/src/main.c)并在 StarryOS 中带 `--starry` 执行。只有全部断言通过才分别输出 `KVM_VMX_PASSED` 或 `KVM_SVM_PASSED`。
 
 | 场景 | 观察点 |
 | --- | --- |
