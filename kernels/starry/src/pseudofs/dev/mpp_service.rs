@@ -264,15 +264,19 @@ fn run_decode(
         fd_mappings.push((fd, mapping, file.size(), direction));
     }
 
-    let (result, readback) =
-        submit_resolved_decode(running, &mut command, &fd_mappings, |dma, regs, readback| {
+    let (result, readback) = submit_resolved_decode(
+        running,
+        &mut command,
+        &fd_mappings,
+        |dma, regs, readback| {
             // SAFETY: `submit_resolved_decode` strictly resolved all five
             // required DMA address slots from the active `engine.pending`
             // batch scoped to `dma`, with full allocation length and matching
             // access directions, and retains the batch until terminal return
             // or `confirm_stop` succeeds.
             unsafe { jpeg::run_raw(dma, regs, readback, DECODE_TIMEOUT_NS) }
-        })?;
+        },
+    )?;
     if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
         let stopped = confirm_stop_after_timeout(running);
         if stopped {
@@ -313,7 +317,6 @@ fn map_jpeg_err(err: jpeg::Error) -> VfsError {
         _ => VfsError::InvalidData,
     }
 }
-
 
 fn confirm_stop_after_timeout(engine: &DeviceEngine) -> bool {
     for attempt in 1..=STOP_CONFIRM_ATTEMPTS {
@@ -381,11 +384,6 @@ where
             VfsError::InvalidInput
         })?;
     engine.pending = Some(prepared.publish());
-    if engine.pending.is_none() {
-        engine.pool.quarantine_backings();
-        engine.quarantined = true;
-        return Err(VfsError::Io);
-    }
     let mut readback = [0u32; registers::REG_COUNT];
     let result = submit(&engine.dma, command.regs(), &mut readback);
     Ok((result, readback))

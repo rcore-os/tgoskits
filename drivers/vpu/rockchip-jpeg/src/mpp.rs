@@ -152,7 +152,7 @@ pub struct ResolvedDmaBuf {
 /// Accumulated state for one MPP decode task.
 ///
 /// The OS glue calls the `handle_*` methods as it decodes the request chain,
-/// then [`MppSession::resolve_addresses`] (supplying an fd → physical-address
+/// then [`MppSession::resolve_addresses_strict`] (supplying an fd → physical-address
 /// resolver) to produce the final register array in [`MppSession::regs`].
 #[derive(Debug, Clone)]
 pub struct MppSession {
@@ -241,7 +241,8 @@ impl MppSession {
 
     /// Lenient resolver kept for partial geometry unit tests; production
     /// submission paths must call [`Self::resolve_addresses_strict`].
-    pub fn resolve_addresses<F>(&mut self, resolve_fd: F) -> Result<(), MppError>
+    #[cfg(test)]
+    fn resolve_addresses<F>(&mut self, resolve_fd: F) -> Result<(), MppError>
     where
         F: FnMut(u32) -> Option<ResolvedDmaBuf>,
     {

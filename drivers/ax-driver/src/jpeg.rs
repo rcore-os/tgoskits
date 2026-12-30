@@ -62,7 +62,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let dma = crate::platform_dma::fdt_direct_dma(&info)?
         .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
-    let jpeg = RockchipJpeg::new(base, dma);
+    // SAFETY: `base` points into the exclusively mapped JPEG register window just
+    // obtained from `iomap(start, size)?.add(offset)` and owned by this device.
+    let jpeg = unsafe { RockchipJpeg::new(base, dma) };
 
     info!(
         "JPEG decoder probed: base={start_raw:#x} id={:#010x}",
@@ -217,7 +219,7 @@ pub unsafe fn run_raw(
     let mut clock = axklib::time::monotonic_nanos;
     // SAFETY: caller guarantees `regs` carries fully resolved, leased ranges
     // scoped to `dma` and retained through completion or confirmed stop.
-    let outcome = unsafe { dev.core().run_raw(regs, readback, &mut clock, timeout_ns) };
+    let outcome = unsafe { dev.run_raw(regs, readback, &mut clock, timeout_ns) };
     match outcome {
         Ok(status) if status.is_success() => Ok(()),
         Err(JpuError::ResetTimeout) => Err(Error::StopUnconfirmed),
@@ -235,7 +237,6 @@ pub fn confirm_stop(dma: &dma_api::DeviceDma, timeout_ns: u64) -> Result<(), Err
     if !dev.dma().same_scope(dma) {
         return Err(Error::StopUnconfirmed);
     }
-    dev.core()
-        .soft_reset(&mut axklib::time::monotonic_nanos, timeout_ns)
+    dev.soft_reset(&mut axklib::time::monotonic_nanos, timeout_ns)
         .map_err(|_| Error::StopUnconfirmed)
 }
