@@ -5,7 +5,6 @@
 #[macro_use]
 extern crate log;
 extern crate alloc;
-mod addr;
 mod config;
 mod consts;
 mod device;
@@ -20,24 +19,10 @@ mod observe;
 pub mod options;
 mod poll_runtime;
 mod queue_runtime;
-/// Raw socket implementation.
-pub mod raw {
-    pub use crate::inet::{IpProtocol, IpVersion, RawSocket};
-}
 mod readiness;
 mod router;
 mod service;
 mod socket;
-#[cfg(feature = "vsock")]
-pub(crate) mod state;
-/// TCP socket implementation.
-pub mod tcp {
-    pub use crate::inet::TcpSocket;
-}
-/// UDP socket implementation.
-pub mod udp {
-    pub use crate::inet::UdpSocket;
-}
 /// Unix domain socket implementation.
 pub mod unix;
 /// Physical NIC layer-2 uplink bridge for hypervisor guest NICs.
@@ -48,19 +33,21 @@ pub mod vsock;
 
 use alloc::{borrow::ToOwned, boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    net::{IpAddr, IpAddr as IpAddress, Ipv4Addr, Ipv4Addr as Ipv4Address, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
 
-pub use addr::{EthernetAddress, IpCidr, Ipv4Cidr};
 use ax_lazyinit::{LazyLock, OnceLock};
+use ax_net::addr::mask_from_prefix;
+pub use ax_net::addr::{EthernetAddress, IpCidr, Ipv4Cidr};
 pub use ax_net_buffer::Packet as SendPacket;
 use ax_sync::Mutex;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
 pub use dns::{dns_query, dns_query_timeout};
 pub use error::{NetError, NetResult};
+pub use inet::{IpProtocol, IpVersion, RawSocket, TcpSocket, UdpSocket};
 pub use namespace::{FrameSubscription, NetworkNamespace};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -72,13 +59,6 @@ pub use rd_net::{
 pub use self::device::VsockEventWorker;
 #[cfg(feature = "vsock")]
 pub use self::device::{VsockDevice, VsockDeviceInput, VsockDeviceList, VsockRuntimeError};
-use self::{
-    addr::mask_from_prefix,
-    device::{EthernetDevice, LoopbackDevice},
-    poll_runtime::{ProtocolPollBudget, ProtocolPollRuntime},
-    router::{RouteTable, Router, Rule, SharedRouteTable},
-    service::{NetControl, NetInterface, Service},
-};
 pub use self::{
     config::{
         DeviceBinding, InterfaceConfig, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind,
@@ -112,6 +92,12 @@ pub use self::{
         SendCredentials, SendFlags, SendOptions, Shutdown, Socket, SocketAddrEx, SocketCmsg,
         SocketOps, SocketWaitPolicy,
     },
+};
+use self::{
+    device::{EthernetDevice, LoopbackDevice},
+    poll_runtime::{ProtocolPollBudget, ProtocolPollRuntime},
+    router::{RouteTable, Router, Rule, SharedRouteTable},
+    service::{NetControl, NetInterface, Service},
 };
 
 static ROOT: OnceLock<Arc<NetworkNamespace>> = OnceLock::new();
@@ -227,9 +213,9 @@ pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetRe
                 let policy = transaction.link_policy().ok_or(NetError::InvalidInput)?;
                 service.reconfigure_as_ap(
                     interface.device_index,
-                    Ipv4Address::from(policy.ip),
+                    Ipv4Addr::from(policy.ip),
                     policy.prefix_len,
-                    policy.dhcp_server_client_ip.map(Ipv4Address::from),
+                    policy.dhcp_server_client_ip.map(Ipv4Addr::from),
                 );
             }
         }
@@ -297,16 +283,15 @@ pub fn init_network(
         let wifi_policy = queue_runtime.initial_wifi_policy(order);
         let static_ip = cfg.and_then(|cfg| cfg.static_ip.as_ref());
         let ipv4 = static_ip
-            .map(|cfg| Ipv4Cidr::new(Ipv4Address::from(cfg.ip.octets()), cfg.prefix_len))
+            .map(|cfg| Ipv4Cidr::new(cfg.ip, cfg.prefix_len))
             .or_else(|| {
                 (cfg.is_none())
                     .then_some(wifi_policy)
                     .flatten()
-                    .map(|policy| Ipv4Cidr::new(Ipv4Address::from(policy.ip), policy.prefix_len))
+                    .map(|policy| Ipv4Cidr::new(Ipv4Addr::from(policy.ip), policy.prefix_len))
             });
-        let gateway = static_ip.and_then(|cfg| {
-            (!cfg.gateway.is_unspecified()).then(|| Ipv4Address::from(cfg.gateway.octets()))
-        });
+        let gateway =
+            static_ip.and_then(|cfg| (!cfg.gateway.is_unspecified()).then_some(cfg.gateway));
         let dhcp_enabled = cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
         let eth_dev = router.add_device(
             id,
@@ -332,7 +317,7 @@ pub fn init_network(
         info!("  id:   {}", id.get());
         info!("  mac:  {}", mac);
         if let Some(ipv4) = ipv4 {
-            router.set_ipv4_config(eth_dev, id, metric, Some(ipv4), gateway.map(IpAddress::V4));
+            router.set_ipv4_config(eth_dev, id, metric, Some(ipv4), gateway.map(IpAddr::V4));
 
             info!("  mode: static");
             info!("  ip:   {}/{}", ipv4.address(), ipv4.prefix_len());
@@ -351,8 +336,8 @@ pub fn init_network(
         {
             wifi_dhcp_servers.push((
                 eth_dev,
-                Ipv4Address::from(policy.ip),
-                Ipv4Address::from(client_ip),
+                Ipv4Addr::from(policy.ip),
+                Ipv4Addr::from(client_ip),
                 mask_from_prefix(policy.prefix_len),
             ));
         }
@@ -362,7 +347,7 @@ pub fn init_network(
                     .iter()
                     .copied()
                     .map(|server| config::DnsServerEntry {
-                        server: Ipv4Address::from(server.octets()),
+                        server,
                         interface_id: id,
                         metric,
                         source: config::DnsSource::Static,
@@ -461,7 +446,7 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
         Ipv6Addr::LOCALHOST.into(),
         0,
     ));
-    let lo_ip = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8);
+    let lo_ip = Ipv4Cidr::new(Ipv4Addr::new(127, 0, 0, 1), 8);
     router.add_rule(Rule::new(
         lo_ip.into(),
         None,
@@ -511,7 +496,7 @@ fn add_default_dns_servers(config: &NetworkConfig, dns: &mut Vec<config::DnsServ
             .iter()
             .copied()
             .map(|server| config::DnsServerEntry {
-                server: Ipv4Address::from(server.octets()),
+                server,
                 interface_id: InterfaceId::LOOPBACK,
                 metric: u32::MAX,
                 source: config::DnsSource::Fallback,
@@ -648,7 +633,7 @@ fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cid
     if prefix_len > 32 {
         return Err(NetError::InvalidInput);
     }
-    let cidr = Ipv4Cidr::new(Ipv4Address::from(destination.octets()), prefix_len);
+    let cidr = Ipv4Cidr::new(destination, prefix_len);
     if cidr.network() != cidr {
         return Err(NetError::InvalidInput);
     }
@@ -716,7 +701,7 @@ pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
 ///
 /// Priority: DHCP-provided servers take precedence over statically configured servers.
 /// If DHCP hasn't provided servers, falls back to the servers from `NetworkConfig`.
-pub fn dns_servers() -> Vec<Ipv4Address> {
+pub fn dns_servers() -> Vec<Ipv4Addr> {
     get_control().dns_servers()
 }
 

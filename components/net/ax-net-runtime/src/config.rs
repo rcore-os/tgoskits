@@ -21,7 +21,7 @@ use core::net::Ipv4Addr;
 
 pub use ax_net::route::{InterfaceId, RouteInfo};
 
-use crate::{EthernetAddress, Ipv4Address, Ipv4Cidr};
+use crate::{EthernetAddress, Ipv4Cidr};
 
 /// Network interface kind.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -139,7 +139,7 @@ pub struct Ipv4InterfaceConfig {
     /// Interface address and prefix.
     pub address: Ipv4Cidr,
     /// Optional default gateway learned or configured for this interface.
-    pub gateway: Option<Ipv4Address>,
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// DNS server origin.
@@ -157,7 +157,7 @@ pub enum DnsSource {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DnsServerEntry {
     /// DNS server address.
-    pub server: Ipv4Address,
+    pub server: Ipv4Addr,
     /// Interface that owns or should route to this server.
     pub interface_id: InterfaceId,
     /// Route/DNS priority; lower values are preferred.

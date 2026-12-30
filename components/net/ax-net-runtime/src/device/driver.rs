@@ -89,9 +89,8 @@ pub(crate) trait RxBufferRecycler: Send + Sync {
 
 /// Complete Ethernet frame backed by an owned receive DMA token.
 ///
-/// Dropping this value returns the token to its queue-local recycler. This
-/// lets the token remain owned through the IP engine's `RxToken::consume` without
-/// exposing NIC queue state to the protocol executor.
+/// The frame owns its DMA token for the entire receive callback. Dropping the
+/// frame returns that token to the originating queue's recycler.
 pub struct ProtocolRxFrame {
     completion: Option<RxCompletion>,
     recycler: Arc<dyn RxBufferRecycler>,
@@ -205,5 +204,5 @@ pub trait EthernetFramePort: Send + 'static {
     }
 }
 
-/// Protocol endpoints handed to the unique the IP engine owner during startup.
+/// Link endpoints transferred to their interface workers during startup.
 pub type EthernetFramePortList = Vec<Box<dyn EthernetFramePort>>;

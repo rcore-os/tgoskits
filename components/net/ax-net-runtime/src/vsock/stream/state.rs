@@ -1,17 +1,8 @@
-//! Lightweight socket state gate.
+//! Serialize the POSIX-facing transitions of one vsock stream.
 //!
-//! Socket methods use this atomic guard to serialize high-level state
-//! transitions without holding the global the IP engine socket-set lock across an
-//! entire POSIX operation. It is intentionally smaller than a mutex: one method
-//! can move a socket into `Busy`, perform the protocol operation, then commit or
-//! roll back the public state.
-//!
-//! # Relationship To the IP engine State
-//!
-//! This state is the user-visible control state, not a replacement for
-//! the IP engine's TCP state machine. For example, a TCP socket may be publicly
-//! `Connecting` while the the IP engine socket is `SynSent`. Socket code must update
-//! both sides at clear transition points.
+//! A successful reservation changes the public state to Busy. The operation
+//! updates the connection manager before publishing the new state. On error
+//! the previous state remains visible to subsequent operations.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -19,7 +10,7 @@ use crate::NetResult;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
+pub(super) enum State {
     Idle,
     Busy,
     Connecting,
@@ -44,15 +35,15 @@ impl TryFrom<u8> for State {
     }
 }
 
-pub struct StateLock(AtomicU8);
+pub(super) struct StateLock(AtomicU8);
 impl StateLock {
     /// Creates a state gate initialized to `state`.
-    pub fn new(state: State) -> Self {
+    pub(super) fn new(state: State) -> Self {
         Self(AtomicU8::new(state as u8))
     }
 
     /// Loads the current public socket state.
-    pub fn get(&self) -> State {
+    pub(super) fn get(&self) -> State {
         self.0
             .load(Ordering::Acquire)
             .try_into()
@@ -60,12 +51,12 @@ impl StateLock {
     }
 
     /// Stores a new public socket state.
-    pub fn set(&self, state: State) {
+    pub(super) fn set(&self, state: State) {
         self.0.store(state as u8, Ordering::Release);
     }
 
     /// Moves from `expect` to `Busy`, returning the observed state on failure.
-    pub fn lock(&self, expect: State) -> Result<StateGuard<'_>, State> {
+    pub(super) fn lock(&self, expect: State) -> Result<StateGuard<'_>, State> {
         match self.0.compare_exchange(
             expect as u8,
             State::Busy as u8,
@@ -80,10 +71,10 @@ impl StateLock {
 
 #[must_use]
 /// Guard for a pending state transition.
-pub struct StateGuard<'a>(&'a StateLock, u8);
+pub(super) struct StateGuard<'a>(&'a StateLock, u8);
 impl StateGuard<'_> {
     /// Runs a transition body and commits the new state only on success.
-    pub fn transit<R>(self, new: State, f: impl FnOnce() -> NetResult<R>) -> NetResult<R> {
+    pub(super) fn transit<R>(self, new: State, f: impl FnOnce() -> NetResult<R>) -> NetResult<R> {
         match f() {
             Ok(result) => {
                 self.0.0.store(new as u8, Ordering::Release);

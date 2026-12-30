@@ -7,9 +7,7 @@ use core::{
 
 use ax_net::dns::Query;
 
-use crate::{
-    NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx, SocketOps, udp::UdpSocket,
-};
+use crate::{NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx, SocketOps, UdpSocket};
 
 /// Resolves an IPv4 host name using the current server list.
 pub fn dns_query(name: &str) -> NetResult<Vec<IpAddr>> {

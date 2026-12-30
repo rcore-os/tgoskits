@@ -34,11 +34,8 @@ use enum_dispatch::enum_dispatch;
 #[cfg(feature = "vsock")]
 use crate::vsock::{VsockAddr, VsockSocket};
 use crate::{
-    InterfaceId, NetError, NetResult,
+    InterfaceId, NetError, NetResult, RawSocket, TcpSocket, UdpSocket,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
-    raw::RawSocket,
-    tcp::TcpSocket,
-    udp::UdpSocket,
     unix::{UnixSocket, UnixSocketAddr},
 };
 

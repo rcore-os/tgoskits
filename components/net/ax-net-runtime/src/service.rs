@@ -1,18 +1,18 @@
 //! Network namespace control plane and device polling.
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
+use ax_net::addr::mask_from_prefix;
 use ax_sync::RawSpinRwLock;
 use ax_time::{monotonic_time_nanos, wall_time_nanos};
 use edge_dhcp::MessageType as DhcpMessageType;
 
 use crate::{
-    EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr, Ipv4SendPacketInfo, NetError, NetResult,
-    addr::mask_from_prefix,
+    EthernetAddress, Ipv4Cidr, Ipv4SendPacketInfo, NetError, NetResult,
     config::{
         DeviceBinding, DnsServerEntry, DnsSource, InterfaceFlags, InterfaceId, InterfaceInfo,
         InterfaceKind, Ipv4InterfaceConfig, RouteInfo,
@@ -105,7 +105,7 @@ impl NetControl {
         !self.dhcp_bootstrap.wait_timeout(timeout)
     }
 
-    pub fn dns_servers(&self) -> Vec<Ipv4Address> {
+    pub fn dns_servers(&self) -> Vec<Ipv4Addr> {
         let state = self.state.read();
         let mut entries = state.dns.clone();
         entries.sort_by_key(|entry| {
@@ -164,17 +164,17 @@ impl NetControl {
         self.routes.read().default_routes()
     }
 
-    pub fn owns(&self, ip: IpAddress) -> bool {
+    pub fn owns(&self, ip: IpAddr) -> bool {
         let state = self.state.read();
         state.interfaces.iter().any(|i| {
             if !i.flags.contains(InterfaceFlags::UP) {
                 return false;
             }
             match ip {
-                IpAddress::V4(a) => i.ipv4.is_some_and(|c| {
+                IpAddr::V4(a) => i.ipv4.is_some_and(|c| {
                     c.address() == a || (i.kind == InterfaceKind::Loopback && c.contains_addr(&a))
                 }),
-                IpAddress::V6(a) => {
+                IpAddr::V6(a) => {
                     if i.kind == InterfaceKind::Loopback {
                         a.is_loopback() && state.loopback_v6
                     } else {
@@ -184,8 +184,8 @@ impl NetControl {
             }
         })
     }
-    pub(crate) fn is_input_broadcast(&self, id: InterfaceId, dst: IpAddress) -> bool {
-        let IpAddress::V4(address) = dst else {
+    pub(crate) fn is_input_broadcast(&self, id: InterfaceId, dst: IpAddr) -> bool {
+        let IpAddr::V4(address) = dst else {
             return false;
         };
         if address.is_broadcast() {
@@ -224,7 +224,7 @@ impl NetControl {
 
     pub fn select_route_with_binding(
         &self,
-        dst_addr: &IpAddress,
+        dst_addr: &IpAddr,
         binding: DeviceBinding,
     ) -> NetResult<RouteDecision> {
         let state = self.state.read();
@@ -325,9 +325,9 @@ impl NetControl {
         });
         let on_link = route
             .as_ref()
-            .is_none_or(|route| route.next_hop == IpAddress::V4(destination));
+            .is_none_or(|route| route.next_hop == IpAddr::V4(destination));
         let (source, output) = if let Some(route) = route
-            && let IpAddress::V4(preferred) = route.source
+            && let IpAddr::V4(preferred) = route.source
         {
             (source.unwrap_or(preferred), route.interface_id)
         } else if let Some(interface) = requested {
@@ -360,8 +360,8 @@ impl NetControl {
     }
 
     /// Classifies broadcast destinations on the selected egress interface.
-    pub fn is_broadcast_destination(&self, destination: &IpAddress, route: &RouteDecision) -> bool {
-        let IpAddress::V4(address) = destination else {
+    pub fn is_broadcast_destination(&self, destination: &IpAddr, route: &RouteDecision) -> bool {
+        let IpAddr::V4(address) = destination else {
             return false;
         };
         let state = self.state.read();
@@ -591,7 +591,7 @@ pub(crate) struct NetInterface {
     pub kind: InterfaceKind,
     pub mac: Option<EthernetAddress>,
     pub ipv4: Option<Ipv4Cidr>,
-    pub gateway: Option<Ipv4Address>,
+    pub gateway: Option<Ipv4Addr>,
     pub mtu: usize,
     pub metric: u32,
     pub flags: InterfaceFlags,
@@ -621,9 +621,9 @@ struct NetworkStateUpdate {
     metric: u32,
 
     ipv4: Option<Ipv4Cidr>,
-    gateway: Option<Ipv4Address>,
+    gateway: Option<Ipv4Addr>,
     dns_source: DnsSource,
-    dns_servers: Vec<Ipv4Address>,
+    dns_servers: Vec<Ipv4Addr>,
 }
 
 struct DhcpState {
@@ -636,10 +636,10 @@ struct DhcpState {
     phase: DhcpPhase,
     retry_at: u64,
     retry: usize,
-    offered_address: Option<Ipv4Address>,
-    server_identifier: Option<Ipv4Address>,
+    offered_address: Option<Ipv4Addr>,
+    server_identifier: Option<Ipv4Addr>,
     address: Option<Ipv4Cidr>,
-    dns_servers: Vec<Ipv4Address>,
+    dns_servers: Vec<Ipv4Addr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -754,7 +754,7 @@ impl DhcpState {
         }
     }
 
-    fn poll_packet(&mut self, timestamp: u64) -> Option<(usize, IpAddress, Vec<u8>)> {
+    fn poll_packet(&mut self, timestamp: u64) -> Option<(usize, IpAddr, Vec<u8>)> {
         if self.phase == DhcpPhase::Bound || timestamp < self.retry_at {
             return None;
         }
@@ -776,7 +776,7 @@ impl DhcpState {
 
         Some((
             self.dev,
-            IpAddress::V4(Ipv4Address::BROADCAST),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
             build_dhcp_packet(
                 self.mac,
                 self.transaction_id,
@@ -906,7 +906,7 @@ impl Service {
         &mut self,
         interface_id: InterfaceId,
         destination: Ipv4Cidr,
-        gateway: Option<Ipv4Address>,
+        gateway: Option<Ipv4Addr>,
     ) -> NetResult {
         let dev = self
             .router
@@ -919,7 +919,7 @@ impl Service {
             .address();
         self.router.add_rule(Rule::new(
             destination.into(),
-            gateway.map(IpAddress::V4),
+            gateway.map(IpAddr::V4),
             dev,
             interface_id,
             source.into(),
@@ -933,11 +933,11 @@ impl Service {
         &mut self,
         interface_id: InterfaceId,
         destination: Ipv4Cidr,
-        gateway: Option<Ipv4Address>,
+        gateway: Option<Ipv4Addr>,
     ) -> NetResult {
         if self
             .router
-            .remove_rule(destination.into(), gateway.map(IpAddress::V4), interface_id)
+            .remove_rule(destination.into(), gateway.map(IpAddr::V4), interface_id)
         {
             Ok(())
         } else {
@@ -971,9 +971,9 @@ impl Service {
     pub fn enable_dhcp_server(
         &mut self,
         dev: usize,
-        server_ip: Ipv4Address,
-        client_ip: Ipv4Address,
-        subnet_mask: Ipv4Address,
+        server_ip: Ipv4Addr,
+        client_ip: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
     ) {
         let Some(interface_id) = self.router.interface_id_for_dev(dev) else {
             warn!("[dhcp-srv] invalid device index {dev}");
@@ -999,7 +999,7 @@ impl Service {
     pub fn configure_static_ipv4(
         &mut self,
         interface_id: InterfaceId,
-        address: Ipv4Address,
+        address: Ipv4Addr,
         prefix_len: u8,
     ) -> NetResult {
         if prefix_len > 32 {
@@ -1035,7 +1035,7 @@ impl Service {
     pub fn remove_static_ipv4(
         &mut self,
         interface_id: InterfaceId,
-        address: Ipv4Address,
+        address: Ipv4Addr,
         prefix_len: u8,
     ) -> NetResult {
         if prefix_len > 32 {
@@ -1071,9 +1071,9 @@ impl Service {
     pub fn reconfigure_as_ap(
         &mut self,
         dev: usize,
-        server_ip: Ipv4Address,
+        server_ip: Ipv4Addr,
         prefix_len: u8,
-        client_ip: Option<Ipv4Address>,
+        client_ip: Option<Ipv4Addr>,
     ) {
         let Some(interface) = self.interface_for_dev(dev) else {
             warn!("dev {dev}: cannot reconfigure AP for unknown device");
@@ -1181,12 +1181,9 @@ impl Service {
         }
         let mut dhcp_server_sent = false;
         for (dev, reply) in &dhcp_server_replies {
-            dhcp_server_sent |= self.router.send_on_device(
-                *dev,
-                IpAddress::V4(Ipv4Address::BROADCAST),
-                reply,
-                timestamp,
-            );
+            dhcp_server_sent |=
+                self.router
+                    .send_on_device(*dev, IpAddr::V4(Ipv4Addr::BROADCAST), reply, timestamp);
         }
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
@@ -1303,7 +1300,7 @@ impl Service {
             update.interface_id,
             update.metric,
             update.ipv4,
-            update.gateway.map(IpAddress::V4),
+            update.gateway.map(IpAddr::V4),
         );
         self.control.commit_interface_update(&update, routes);
         self.publish_dhcp_state();
@@ -1342,8 +1339,8 @@ enum DhcpEvent {
         ifname: String,
         metric: u32,
         address: Ipv4Cidr,
-        router: Option<Ipv4Address>,
-        dns_servers: Vec<Ipv4Address>,
+        router: Option<Ipv4Addr>,
+        dns_servers: Vec<Ipv4Addr>,
     },
     Deconfigured {
         interface_id: InterfaceId,
@@ -1361,6 +1358,6 @@ fn dhcp_transaction_id(mac: EthernetAddress) -> u32 {
     value
 }
 
-fn is_unicast_ipv4(addr: Ipv4Address) -> bool {
-    addr != Ipv4Address::UNSPECIFIED && addr != Ipv4Address::BROADCAST && !addr.is_multicast()
+fn is_unicast_ipv4(addr: Ipv4Addr) -> bool {
+    addr != Ipv4Addr::UNSPECIFIED && addr != Ipv4Addr::BROADCAST && !addr.is_multicast()
 }

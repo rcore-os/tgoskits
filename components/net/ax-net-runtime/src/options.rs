@@ -7,10 +7,8 @@
 //!
 //! # Compatibility Boundary
 //!
-//! Option structs model Linux-visible ABI state, but not every field maps to a
-//! the IP engine feature. Unsupported or synthetic fields should be filled
-//! conservatively in the socket implementation, with defaults documented near
-//! the protocol that reports them.
+//! Option structs model the Linux ABI. The protocol implementation supplies
+//! values and documents defaults for fields it synthesizes.
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{any::Any, fmt, num::NonZeroU8, time::Duration};

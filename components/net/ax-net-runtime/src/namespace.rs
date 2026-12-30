@@ -721,7 +721,7 @@ impl NetworkNamespace {
         prefix_len: u8,
     ) -> NetResult {
         self.configure(interface_id, move |service| {
-            service.configure_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)
+            service.configure_static_ipv4(interface_id, ip, prefix_len)
         })
     }
     /// Removes a configured IPv4 address from an interface at runtime.
@@ -732,7 +732,7 @@ impl NetworkNamespace {
         prefix_len: u8,
     ) -> NetResult {
         self.configure(interface_id, move |service| {
-            service.remove_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)
+            service.remove_static_ipv4(interface_id, ip, prefix_len)
         })
     }
     /// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
@@ -803,7 +803,6 @@ impl NetworkNamespace {
         gateway: Option<Ipv4Addr>,
     ) -> NetResult {
         let destination = route_destination(destination, prefix_len)?;
-        let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
         self.configure(interface_id, move |service| {
             service.add_route(interface_id, destination, gateway)
         })
@@ -817,7 +816,6 @@ impl NetworkNamespace {
         gateway: Option<Ipv4Addr>,
     ) -> NetResult {
         let destination = route_destination(destination, prefix_len)?;
-        let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
         self.configure(interface_id, move |service| {
             service.del_route(interface_id, destination, gateway)
         })

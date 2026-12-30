@@ -5,8 +5,8 @@ use ax_net_runtime::{
     SocketOps, SocketWaitPolicy,
     options::{Configurable, SetSocketOption},
     poll_socket_io,
-    tcp::TcpSocket,
-    udp::UdpSocket,
+    TcpSocket,
+    UdpSocket,
 };
 use axpoll::{IoEvents, Pollable};
 

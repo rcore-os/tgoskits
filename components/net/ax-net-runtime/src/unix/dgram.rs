@@ -15,8 +15,7 @@
 //! # Readiness
 //!
 //! Bound sockets and socketpairs both carry a `PollSet`. Senders wake the
-//! receiver after enqueueing a packet; poll registration never touches the
-//! global the IP engine socket set.
+//! receiver after enqueueing a packet. Each socket registers waiters locally.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{

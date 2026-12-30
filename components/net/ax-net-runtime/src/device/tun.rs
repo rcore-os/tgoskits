@@ -7,14 +7,16 @@
 //! the device directly.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::{
+    net::IpAddr,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
 use ax_sync::RawSpinLock;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
 
 use crate::{
-    IpAddress,
     config::InterfaceId,
     consts::STANDARD_MTU,
     device::{
@@ -425,7 +427,7 @@ impl Device for TunDevice {
         deliver(&packet);
         packet.len()
     }
-    fn send(&mut self, _: IpAddress, packet: &[u8], _: u64) -> NetDeviceResult<usize> {
+    fn send(&mut self, _: IpAddr, packet: &[u8], _: u64) -> NetDeviceResult<usize> {
         Ok(if self.shared.push_tx(packet) {
             packet.len()
         } else {

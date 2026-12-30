@@ -1,7 +1,8 @@
 //! IP link endpoints. DMA ownership remains in the queue runtime.
 use alloc::{string::String, vec::Vec};
+use core::net::IpAddr;
 
-use crate::{IpAddress, Ipv4Cidr};
+use crate::Ipv4Cidr;
 mod driver;
 mod ethernet;
 
@@ -49,10 +50,10 @@ pub(crate) trait Device: Send {
     }
 
     fn receive(&mut self, now: u64, deliver: &mut dyn FnMut(&[u8])) -> usize;
-    fn send(&mut self, next_hop: IpAddress, packet: &[u8], now: u64) -> NetDeviceResult<usize>;
+    fn send(&mut self, next_hop: IpAddr, packet: &[u8], now: u64) -> NetDeviceResult<usize>;
     fn send_batch(
         &mut self,
-        hop: IpAddress,
+        hop: IpAddr,
         packets: &[&[u8]],
         now: u64,
     ) -> NetDeviceResult<(usize, usize)> {
@@ -82,7 +83,7 @@ impl Device for LoopbackDevice {
     fn receive(&mut self, _: u64, _: &mut dyn FnMut(&[u8])) -> usize {
         0
     }
-    fn send(&mut self, _: IpAddress, _: &[u8], _: u64) -> NetDeviceResult<usize> {
+    fn send(&mut self, _: IpAddr, _: &[u8], _: u64) -> NetDeviceResult<usize> {
         Err(NetDeviceError::InvalidParam)
     }
 }

@@ -3,10 +3,8 @@ use alloc::boxed::Box;
 #[cfg(feature = "net")]
 use ax_net_runtime::vsock::VsockSocket;
 use ax_net_runtime::{
-    Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
-    raw::{IpProtocol, IpVersion, RawSocket},
-    tcp::TcpSocket,
-    udp::UdpSocket,
+    IpProtocol, IpVersion, RawSocket, Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
+    TcpSocket, UdpSocket,
     unix::{DgramTransport, StreamTransport, UnixSocket},
 };
 use linux_raw_sys::{

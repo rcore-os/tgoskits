@@ -1,37 +1,23 @@
-//! Vsock stream transport.
-//!
-//! Stream sockets are backed by entries in the vsock connection manager and are
-//! driven by the fixed-owner vsock IRQ worker rather than the the IP engine IP
-//! protocol executor.
-//!
-//! # Public State
-//!
-//! The transport uses `StateLock` for POSIX-facing socket transitions while the
-//! connection manager tracks host-visible vsock connection state. Operations
-//! must keep those two views synchronized at bind, listen, connect, accept, and
-//! shutdown boundaries.
-//!
-//! # Readiness
-//!
-//! Poll readiness comes from connection-manager wait queues and poll sets. The
-//! stream transport must not acquire the IP engine service/socket locks because vsock
-//! is independent from the IP protocol core.
+//! Each stream exposes socket state through StateLock. The connection manager
+//! owns protocol state and readiness. A dedicated vsock worker processes device
+//! events independently of IP flow owners.
 
 use alloc::sync::Arc;
 
 use ax_sync::Mutex;
 
+use self::state::{State, StateLock};
 use super::connection_manager::Connection;
 use crate::{
     NetError, NetResult,
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, SetSocketOption},
-    state::{State, StateLock},
     vsock::VsockConnId,
 };
 
 mod ops;
 mod poll;
+mod state;
 
 /// Stream transport for vsock sockets.
 pub struct VsockStreamTransport {

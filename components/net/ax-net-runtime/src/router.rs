@@ -1,10 +1,11 @@
 //! Namespace-local routes and bounded device egress queues.
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use core::net::IpAddr;
 
 use ax_sync::RawSpinRwLock;
 
 use crate::{
-    InterfaceId, IpAddress, IpCidr, Ipv4Cidr,
+    InterfaceId, IpCidr, Ipv4Cidr,
     device::{ArpEntry, Device, NetDeviceError},
 };
 
@@ -42,7 +43,7 @@ struct DeviceHandle {
     interface_id: InterfaceId,
     name: String,
     stats: NetDevStats,
-    pending: VecDeque<(IpAddress, Vec<u8>)>,
+    pending: VecDeque<(IpAddr, Vec<u8>)>,
     ipv6: crate::device::Ipv6Config,
     ipv6_metric: u32,
 }
@@ -148,7 +149,7 @@ impl Router {
     pub fn remove_rule(
         &mut self,
         filter: IpCidr,
-        via: Option<IpAddress>,
+        via: Option<IpAddr>,
         interface_id: InterfaceId,
     ) -> bool {
         self.table
@@ -214,7 +215,7 @@ impl Router {
         interface_id: InterfaceId,
         metric: u32,
         address: Option<Ipv4Cidr>,
-        gateway: Option<IpAddress>,
+        gateway: Option<IpAddr>,
     ) {
         let new_rules = self.ipv4_rules(dev, interface_id, metric, address, gateway);
         self.table
@@ -229,14 +230,14 @@ impl Router {
         interface_id: InterfaceId,
         metric: u32,
         address: Option<Ipv4Cidr>,
-        gateway: Option<IpAddress>,
+        gateway: Option<IpAddr>,
     ) -> Vec<Rule> {
         if let Some(device) = self.devices[dev].as_mut() {
             device.inner.set_ipv4_addr(address);
         }
 
         let gateway = gateway.and_then(|ip| match ip {
-            IpAddress::V4(ip) => Some(ip),
+            IpAddr::V4(ip) => Some(ip),
             _ => None,
         });
         Rule::ipv4(dev, interface_id, metric, address, gateway)
@@ -309,7 +310,7 @@ impl Router {
         }
         more
     }
-    pub fn enqueue_on_device(&mut self, dev: usize, hop: IpAddress, packet: Vec<u8>) -> bool {
+    pub fn enqueue_on_device(&mut self, dev: usize, hop: IpAddr, packet: Vec<u8>) -> bool {
         let Some(d) = self.devices.get_mut(dev).and_then(Option::as_mut) else {
             return false;
         };
@@ -320,7 +321,7 @@ impl Router {
         d.pending.push_back((hop, packet));
         true
     }
-    pub fn send_on_device(&mut self, dev: usize, hop: IpAddress, packet: &[u8], now: u64) -> bool {
+    pub fn send_on_device(&mut self, dev: usize, hop: IpAddr, packet: &[u8], now: u64) -> bool {
         if !self.enqueue_on_device(dev, hop, packet.to_vec()) {
             return false;
         }

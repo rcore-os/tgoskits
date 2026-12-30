@@ -3,6 +3,7 @@
 //! probes and small control replies across transmit backpressure.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
+use core::net::IpAddr;
 
 use ax_net::neighbor::{Cache, Resolution};
 use ax_net_buffer::Checksum;
@@ -11,7 +12,7 @@ use rd_net::{TxChecksumOffload, TxNetworkProtocol, TxTransportProtocol};
 use super::{
     ArpEntry, Device, ETH_ZLEN, EthernetFramePort, NetDeviceError, NetDeviceResult, TxSubmitOptions,
 };
-use crate::{IpAddress, Ipv4Cidr, config::InterfaceId, namespace::Taps};
+use crate::{Ipv4Cidr, config::InterfaceId, namespace::Taps};
 
 const IPV4: u16 = 0x0800;
 const IPV6: u16 = 0x86dd;
@@ -319,13 +320,13 @@ impl Device for EthernetDevice {
         Self::transmit(self.inner.as_mut(), frame)
     }
 
-    fn send(&mut self, hop: IpAddress, packet: &[u8], now: u64) -> NetDeviceResult<usize> {
+    fn send(&mut self, hop: IpAddr, packet: &[u8], now: u64) -> NetDeviceResult<usize> {
         self.send_batch(hop, &[packet], now).map(|(_, bytes)| bytes)
     }
 
     fn send_batch(
         &mut self,
-        hop: IpAddress,
+        hop: IpAddr,
         packets: &[&[u8]],
         now: u64,
     ) -> NetDeviceResult<(usize, usize)> {
@@ -453,7 +454,7 @@ impl Device for EthernetDevice {
         self.neighbors
             .entries(now)
             .filter_map(|(ip, link)| {
-                let IpAddress::V4(ip) = ip else { return None };
+                let IpAddr::V4(ip) = ip else { return None };
                 Some(ArpEntry {
                     ip_addr: ip.octets(),
                     hw_type: 1,

@@ -3,12 +3,14 @@
 use ax_io::prelude::*;
 use ax_sync::Mutex;
 
-use super::VsockStreamTransport;
+use super::{
+    VsockStreamTransport,
+    state::{State, StateLock},
+};
 use crate::{
     ConnectStatus, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, Shutdown,
     device::*,
     general::GeneralOptions,
-    state::*,
     vsock::{VsockAddr, VsockConnId, connection_manager::*},
 };
 

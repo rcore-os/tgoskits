@@ -8,11 +8,9 @@ use core::{
 use ax_io::PollState;
 use ax_net_runtime::{
     ConnectStatus, NetError, RecvOptions, SendOptions, Shutdown, SocketAddrEx, SocketOps,
-    SocketWaitPolicy,
+    SocketWaitPolicy, TcpSocket, UdpSocket,
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_socket_io,
-    tcp::TcpSocket,
-    udp::UdpSocket,
 };
 use axpoll::{IoEvents, Pollable};
 

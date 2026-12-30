@@ -1,6 +1,6 @@
 //! IRQ-driven vsock device runtime and socket-facing transport access.
 //!
-//! Vsock is driven outside the the IP engine IP path. This module owns the single
+//! This module owns the single
 //! registered vsock interface, adapts its event stream into the connection
 //! manager, and binds its hard IRQ to one fixed-CPU task-context worker.
 //!
@@ -10,11 +10,6 @@
 //! packets. Hard IRQ context only acknowledges/coalesces work. The fixed worker
 //! drains a bounded event batch, publishes socket readiness, and closes the
 //! IRQ-versus-sleep race before parking. There is no periodic fallback.
-//!
-//! # Isolation From IP Stack
-//!
-//! This code must not acquire the IP engine service/socket locks. Vsock readiness is
-//! handled through its own connection manager and socket transport layer.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
