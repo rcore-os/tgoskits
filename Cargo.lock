@@ -7937,13 +7937,11 @@ dependencies = [
 name = "rockchip-npu"
 version = "0.8.0"
 dependencies = [
- "aarch64-cpu-ext",
  "bitflags 2.13.2",
  "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
- "num-align",
  "rdif-base",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",

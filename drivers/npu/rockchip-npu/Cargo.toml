@@ -11,13 +11,11 @@ version = "0.8.0"
 repository.workspace = true
 
 [dependencies]
-aarch64-cpu-ext = "0.1"
 bitflags.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 dma-api.workspace = true
 log.workspace = true
 mbarrier = "0.1"
-num-align.workspace = true
 rdif-base.workspace = true
 thiserror.workspace = true
 tock-registers.workspace = true
