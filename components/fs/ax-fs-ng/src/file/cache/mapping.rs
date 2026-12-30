@@ -16,7 +16,7 @@ impl CacheIo {
         let start = u64::from(number) * PAGE_SIZE as u64;
         let end = start + PAGE_SIZE as u64;
         let file = &self.file;
-        let window = self.readahead.lock().plan(start, end).window_pages;
+        let window = self.read_stream.lock().ahead.plan(start, end).window_pages;
         loop {
             let pin = {
                 let mut cache = self.shared.page_cache.lock();

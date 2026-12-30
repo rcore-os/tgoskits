@@ -15,6 +15,12 @@ fn resident_cache_hit_needs_no_scratch_page_or_backing_read() {
         let allocations = provider.alloc_count();
         let reads = backing.state.lock().unwrap().read_calls;
 
+        // A faultable destination still gets a private snapshot, but a hit
+        // no longer needs a physical page from the cache frame provider.
+        let mut generic = [0; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut generic[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(generic, [0x5a; PAGE_SIZE]);
+
         let mut bytes = [MaybeUninit::uninit(); PAGE_SIZE];
         let mut dst = BorrowedBuf::from(&mut bytes[..]);
         let backend = FileBackend::Cached(cached);
@@ -179,9 +185,11 @@ impl Write for ReentrantWriter<'_> {
         assert!(self.cached.shared.io_lock_is_free_for_test());
         assert!(self.cached.shared.page_cache_lock_is_free_for_test());
         assert!(self.cached.shared.endpoint_lock_is_free_for_test());
-        let mut probe = [MaybeUninit::uninit(); 1];
-        let mut dst = BorrowedBuf::from(&mut probe[..]);
-        assert_eq!(self.cached.read_buf_at(dst.unfilled(), 0), Ok(1));
+        assert!(self.cached.read_stream.try_lock().is_some());
+        // A nested faultable read must not overwrite the outer snapshot.
+        let mut probe = [0; 4];
+        assert_eq!(self.cached.read_at(&mut probe[..], 17), Ok(4));
+        assert_eq!(probe, [17, 18, 19, 20]);
         let accepted = bytes.len().min(3);
         self.received.extend_from_slice(&bytes[..accepted]);
         Ok(accepted)

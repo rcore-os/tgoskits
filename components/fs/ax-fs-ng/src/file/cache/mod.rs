@@ -36,7 +36,7 @@ use axfs_ng_vfs::{
 };
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
-use readahead::ReadAheadState;
+use read::ReadStream;
 #[cfg(feature = "vfs")]
 pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 #[cfg(feature = "vfs")]
@@ -770,7 +770,7 @@ impl Drop for CachedFileOwner {
 pub struct CacheIo {
     file: FileNode,
     shared: CachedFileOwner,
-    readahead: Arc<Mutex<ReadAheadState>>,
+    read_stream: Arc<Mutex<ReadStream>>,
     resident_resize: Option<Arc<ResidentResize>>,
 }
 
@@ -828,7 +828,7 @@ impl ResidentPages {
         CacheIo {
             file,
             shared: CachedFileOwner::acquire(self.shared.clone()),
-            readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
+            read_stream: Arc::new(Mutex::new_initialized(ReadStream::new())),
             resident_resize: Some(self.resize.clone()),
         }
     }
@@ -984,7 +984,7 @@ impl CachedFile {
             io: CacheIo {
                 file,
                 shared,
-                readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
+                read_stream: Arc::new(Mutex::new_initialized(ReadStream::new())),
                 resident_resize: None,
             },
         }

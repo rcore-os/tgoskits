@@ -24,7 +24,7 @@ impl CacheIo {
         let window = if self.in_memory() {
             1
         } else {
-            self.readahead.lock().plan(offset, end).window_pages
+            self.read_stream.lock().ahead.plan(offset, end).window_pages
         };
         let mut done = 0;
         while offset + (done as u64) < end {

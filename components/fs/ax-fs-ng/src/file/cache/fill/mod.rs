@@ -179,7 +179,7 @@ impl CacheIo {
                 let result =
                     self.publish_fill(self.shared.io_lock.lock_async().await, &owner, prepared);
                 if matches!(result, Ok(true)) {
-                    self.readahead.lock().loaded(range);
+                    self.read_stream.lock().ahead.loaded(range);
                 }
                 owner.finish(result.map(|_| ()))
             }
@@ -232,7 +232,7 @@ impl CacheIo {
                     result => result.map(|_| ()),
                 };
                 if result.is_ok() && purpose == FillPurpose::Demand {
-                    self.readahead.lock().loaded(range);
+                    self.read_stream.lock().ahead.loaded(range);
                 }
                 if purpose == FillPurpose::Prefetch {
                     // A demand that joined speculative I/O retries on failure.

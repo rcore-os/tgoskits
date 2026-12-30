@@ -43,7 +43,7 @@ impl PrefetchJob {
                 // windows. Admission and publication retain their existing limits;
                 // no cache lock is needed before entering the backing-read path.
                 match self.file.prefetch_page_window(first_page, window_pages) {
-                    Ok(true) => self.file.readahead.lock().prefetched(&attempt),
+                    Ok(true) => self.file.read_stream.lock().ahead.prefetched(&attempt),
                     Ok(false) => {}
                     Err(error) => {
                         // Demand retries backing I/O and reports any real failure.
@@ -158,7 +158,7 @@ impl CacheIo {
             return;
         }
         let pages = self.shared.len().div_ceil(super::PAGE_SIZE as u64);
-        let Some(pages) = self.readahead.lock().take_prefetch(number, pages) else {
+        let Some(pages) = self.read_stream.lock().ahead.take_prefetch(number, pages) else {
             return;
         };
         let job = PrefetchJob {
