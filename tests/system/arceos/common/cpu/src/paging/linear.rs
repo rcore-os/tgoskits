@@ -32,7 +32,11 @@ pub(super) fn run() {
 
 fn repair_missing_leaf(space: &mut AddrSpace) {
     let base = space
-        .find_free_area(space.base(), 3 * PAGE, VirtAddrRange::new(space.base(), space.end()))
+        .find_free_area(
+            space.base(),
+            3 * PAGE,
+            VirtAddrRange::new(space.base(), space.end()),
+        )
         .expect("a free virtual range");
     let origin = PhysAddr::from_usize(0x4000_0000);
     let zero = PhysAddr::from_usize(0);
