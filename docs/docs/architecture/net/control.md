@@ -27,9 +27,15 @@ sidebar_label: "控制面"
 
 Starry 按 Linux v7.4 的 [rtnl_dellink](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/rtnetlink.c#L3695-L3746) 选择接口。`RTM_DELLINK` 优先使用正的接口编号，其次使用 `IFLA_IFNAME`。缺少选择条件返回 `EINVAL`，找不到接口返回 `ENODEV`。当前支持删除本网络命名空间里的 TUN 和 TAP，未开放物理网卡、设备组或跨命名空间删除。
 
-工作线程先注销旧设备并唤醒原队列的读取者，再允许新设备使用同一名称。与 [tun_ring_recv](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/tun.c#L2319-L2354) 一致，已经进入等待的读取返回 `EFAULT`，删除后重新发起的读取返回 `EBADFD`。原文件可以重新挂接，早先的读取不会转到新队列。
+工作线程先注销旧设备并唤醒原队列的读取者，再允许新设备使用同一名称。与 [tun_ring_recv](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/tun.c#L2319-L2354) 一致，已经进入等待的读取返回 `EFAULT`，删除后重新发起的读取返回 `EBADFD`。删除后，原文件的写入和向量写入也返回 `EBADFD`。一次向量写入的各段拼成一个报文。原文件可以重新挂接，早先的读取不会转到新队列。
 
 一次 Netlink 发送可以包含多条请求。Starry 按 [netlink_rcv_skb 与 netlink_ack](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L2512-L2600) 逐条处理，以四字节对齐进入下一条。只有请求交给协议处理器。要求确认时，成功确认仅带原消息头。出错时默认附带原请求，开启 `NETLINK_CAP_ACK` 后也只带消息头。两种只带头部的确认都设置 `NLM_F_CAPPED`，保留头部记载的原始长度。
+
+### 1.4 Netlink 端口与投递
+
+每个网络命名空间按协议和端口号登记套接字。显式绑定和首次发送共用这张表。自动绑定先尝试进程号，冲突时按 [netlink_autobind](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L798-L842) 在小于 −4096 的负数区间选取起点。只加入组不会分配端口。组播排除发送者和单播目标，目标为零时也排除尚未绑定的订阅者。可对照 [do_one_broadcast](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1440-L1462)。
+
+用户向用户发送设备事件时，接收队列按报文长度和队列项占用计费。空队列可接收一条超过接收额度的报文。后续空间不足时，非阻塞发送返回 `EAGAIN`，阻塞发送等待可用空间。按 [netlink_unicast](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1351-L1393) 的流程，发送者每次唤醒后都重新查询目的端口。接收者已关闭且端口未重新绑定时返回 `ECONNREFUSED`。这里只对齐可观察的队列行为，Starry 的报文开销与 Linux 的 `skb->truesize` 不同。组播和内核回复使用尽力投递，未实现拥塞通知和分段续传。
 
 ## 2. 独立运行的主机
 

@@ -41,12 +41,15 @@ sidebar_label: "测试与限制"
 
 | 程序与位置 | 关键判定 | 验证边界 |
 | --- | --- | --- |
+| `host-network/src/main.c` 的 `stream`、`local_record_buffers` 和 `peer_reset` | 双栈握手前后读取快速确认模式，设置 0、1 和 2。Unix 数据报和有序分组检验单条发送边界、窥读期间的背压、读后恢复和错误只取一次 | 确认包的发送时机另用 `ax-net` 的虚拟时钟验证 |
 | `host-network/src/datagram.c` | 未连接 UDP 关闭的错误和就绪位、半关闭前后到达的数据报、空队列阻塞与非阻塞差异。子网络空间修改回环 MTU，核对极值、地址移除与恢复、父空间原值 | MTU 的收发断言使用 IPv4 |
 | `host-network/src/linger.c` | 选项长度、开关和秒数回读，零秒复位、已关闭写端时的 EOF、正值下阻塞和非阻塞连接的 EOF | 未测量等待超时，也未模拟进程退出时的最后释放 |
 | `host-network/src/splice.c` | 空管道非阻塞错误、UDP 跨页追加与剩余长度，改写管道后 TCP 和 UDP 对端仍收到旧数据 | 字节内容不能证明页引用身份。后者由 `pipe.rs` 中的 `splice_shares_only_the_accepted_prefix_and_keeps_it_immutable` 检查 |
 | `host-network/src/snmp.c` | 对比两片重组前后计数，关闭 UDP 端口后核对 ICMP 和 `NoPorts` 的增量 | 正常收包时 `MemErrors` 不变。分配失败由 `ax-net/src/snmp.rs` 中的测试构造 |
 | `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |
 | `tun_shared_open`、`tun_delete_lifecycle` 和 `tun_waiting_reader` | 父子共用一个打开文件，只有一次挂接成功，另一次返回 `EEXIST`。删除接口时唤醒已阻塞的 `readv`，检查旧文件错误、重新挂接与同名设备身份 | 管道保证双方准备完毕，不保证两次系统调用在内核中重叠。阻塞读取通过 `/proc/<pid>/stat` 确认等待状态 |
+| `link-control/src/protocols.c` 的 `ports`、`automatic_ports`、`memberships` 和 `events` | 端口占用与复用、首次发送碰撞、高位组保留、零端口排除、组播与单播目标重合时只交付一次 | 组播载荷使用设备事件 |
+| `link-control/src/route.c` 的 `netlink_buffers` 与 `blocked_unicast` | 超长发送、空队列第一条、窥读和截断。父进程确认发送者睡眠后分别消费报文和关闭接收端，检查发送成功或 `ECONNREFUSED` | 未模拟接收方关闭后另一进程立即重用端口 |
 | `link-control/src/route.c` 的 `acknowledgements` | 一次发送三条对齐的消息，检查跳过非请求、成功确认和错误回显，再切换 `NETLINK_CAP_ACK` 检查原始长度和实际返回字节数 | 只检查路由套接字，不覆盖扩展诊断属性 |
 | `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
 | `empty_recvmsg` 和 `overflow_shot` | 分别检查零长度数据报与流 EOF 的缓冲区编号、消息头长度和结束标志。完成队列已满时，成功的接收或接受连接仍需交付一次结果，且清除 `MORE` | 检查积压结果的可见顺序，未注入溢出记录分配失败 |

@@ -52,6 +52,16 @@ UDP 的 `SPLICE_F_MORE` 与普通发送的 `MSG_MORE` 可以合用。`UdpCork` �
 
 退出中的任务或内核工作线程释放最后文件引用时，Starry 跳过正值等待。负秒数没有模拟 Linux 按时钟节拍进行的饱和换算。应用应使用非负秒数。相关依据为 Linux 7.4 的[选项处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/sock.c#L1405-L1425)、[退出路径](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/af_inet.c#L440-L443)和[TCP 关闭](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L3206-L3243)。
 
+### 1.5 快速确认
+
+`TCP_QUICKACK` 读取的是当前交互模式的反值。设置为零时允许等待应用回复并捎带确认，非零时退出这一模式。已建立连接或收到对端半关闭时，若已有待发确认，就按[读取完成时的检查](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L1575-L1625)判断队列和窗口是否允许立即确认。只有走过这一分支，偶数参数才会恢复交互模式。连接过程和后续数据交换都可能改变读回值，详见 [__tcp_sock_set_quickack](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L3707-L3722)。
+
+### 1.6 本地报文与虚拟机连接
+
+Unix 数据报、有序分组和 Netlink 的单条发送上限为读回的 `SO_SNDBUF` 减去 32 字节，超过时返回 `EMSGSIZE`。Unix 记录占用发送方额度，`MSG_PEEK` 保留记录和额度，消费后通知等待发送者。对应实现见 [unix_dgram_sendmsg](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/unix/af_unix.c#L2146-L2151) 与 [netlink_sendmsg](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1886-L1904)。
+
+VSOCK 握手时收到[对端复位](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/vmw_vsock/virtio_transport_common.c#L1476-L1505)，阻塞连接直接返回 `ECONNRESET`。非阻塞连接先返回 `EINPROGRESS`，完成时报告可写与错误，首次读取 `SO_ERROR` 取得复位原因，后续读取返回零。
+
 ## 2. 数据报与错误
 
 `Stack` 将正常接收队列和扩展错误队列分开保存。应用可以在有数据可读的同时收到 `POLLERR`。
