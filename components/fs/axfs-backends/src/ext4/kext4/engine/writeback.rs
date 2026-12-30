@@ -125,13 +125,9 @@ impl Writeback {
         let blocks = (end - offset) / bs;
         let first = offset / bs;
         if end <= hint
-            && let Some(plan) = self.file.extent(first).await?.mapped_blocks(first, blocks)
+            && let Some(destination) = self.mapped_destination(first, blocks).await?
         {
-            return if plan.can_overwrite(&engine.journal.state.lock().wb) {
-                Ok(Destination::Overwrite(plan))
-            } else {
-                Ok(Destination::Transaction)
-            };
+            return Ok(destination);
         }
         // The cache may have published i_size before submitting these pages.
         // Only kext4 can prove the range is still allocated and unwritten.
@@ -145,7 +141,26 @@ impl Writeback {
         {
             return Ok(Destination::Extend(run, count));
         }
+        // A direct write or a size change may have overtaken the hint.
+        // Probe the other layout before choosing transactional writeback.
+        if end > hint
+            && let Some(destination) = self.mapped_destination(first, blocks).await?
+        {
+            return Ok(destination);
+        }
         Ok(Destination::Transaction)
+    }
+
+    async fn mapped_destination(&self, first: u64, blocks: u64) -> VfsResult<Option<Destination>> {
+        let Some(plan) = self.file.extent(first).await?.mapped_blocks(first, blocks) else {
+            return Ok(None);
+        };
+        let state = self.file.fs.engine.journal.state.lock();
+        Ok(Some(if plan.can_overwrite(&state.wb) {
+            Destination::Overwrite(plan)
+        } else {
+            Destination::Transaction
+        }))
     }
 }
 
