@@ -664,6 +664,10 @@ static void wait_network_cq(long nr)
     printf("uring-network wait syscall %ld PASS\n", nr);
 }
 
+/* Each phase shares the same ring. Name the active contract before a wait
+ * so a guest timeout identifies the outstanding operation. */
+#define RUN_PHASE(name) do { puts("uring-network " #name); fflush(stdout); name(); } while (0)
+
 int main(void)
 {
     ring = syscall(SYS_io_uring_setup, 8, &params);
@@ -688,16 +692,16 @@ int main(void)
 #endif
     wait_network_cq(SYS_epoll_pwait);
     wait_network_cq(SYS_epoll_pwait2);
-    waitall_eof();
-    waitall_rights();
-    fixed_cancel();
-    clock_timeouts();
-    provided_buffers();
-    registered_ring();
-    timeouts();
-    multishot_accept();
-    remap_group();
-    overflow();
+    RUN_PHASE(waitall_eof);
+    RUN_PHASE(waitall_rights);
+    RUN_PHASE(fixed_cancel);
+    RUN_PHASE(clock_timeouts);
+    RUN_PHASE(provided_buffers);
+    RUN_PHASE(registered_ring);
+    RUN_PHASE(timeouts);
+    RUN_PHASE(multishot_accept);
+    RUN_PHASE(remap_group);
+    RUN_PHASE(overflow);
     CHECK(munmap(sq, sq_bytes) == 0 && munmap(cq, cq_bytes) == 0);
     CHECK(munmap(sqes, entries_bytes) == 0 && close(ring) == 0);
     puts("uring-network PASS");
