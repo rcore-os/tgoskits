@@ -12,7 +12,7 @@ use ax_mm::{CpuSync, SharedBuffer};
 use axfs_ng_vfs::{VfsError, VfsResult};
 use dma_api::{ByteRange, DeviceDma, DmaAddr, DmaCpuAccess, DmaDirection};
 
-use super::{DmaBufFile, equivalent_dma, map_access_error};
+use super::{DmaBufBacking, equivalent_dma, map_access_error};
 
 // Reserve kernel-wide disjoint intervals, but resolve them only within the
 // calling file's handles. Keep the token space positive and separate from
@@ -39,7 +39,7 @@ pub(crate) struct NpuRegistration {
     _dma: Arc<DeviceDma>,
 }
 
-impl DmaBufFile {
+impl DmaBufBacking {
     /// Returns this backing's opaque token and its live NPU registration.
     pub(crate) fn register_npu(&self) -> VfsResult<(ObjectToken, NpuRegistration)> {
         // This sleeping mutex serializes the first attach across files, so
@@ -198,8 +198,8 @@ impl CpuBytes<'_> {
         len: usize,
         mut access: impl FnMut(*mut u8, usize, usize),
     ) -> VfsResult {
-        let range =
-            ByteRange::new(offset, len, self.buffer.len().get()).map_err(|_| VfsError::BadAddress)?;
+        let range = ByteRange::new(offset, len, self.buffer.len().get())
+            .map_err(|_| VfsError::BadAddress)?;
         let len = range.len();
         let mut skip = range.offset();
         let mut copied = 0;

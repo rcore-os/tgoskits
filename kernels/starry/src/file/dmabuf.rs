@@ -98,29 +98,26 @@ enum CpuAccessState {
     Ending,
 }
 
-pub struct DmaBufFile {
+/// Shared underlying dma-buf resources retained by open files, GEM handles,
+/// and PRIME imports without pinning any file's CPU access session.
+pub(crate) struct DmaBufBacking {
     alloc: Arc<DmaBufAlloc>,
-    access: u32,
-    /// The mapping keeps `alloc` alive, never this file. The last fd can
-    /// release it without waiting for an unrelated decoder submission.
+    /// The mapping keeps `alloc` alive, never this backing or any file. A
+    /// decoder submission does not pin a file's CPU access session.
     #[cfg(feature = "jpeg")]
     jpeg: Mutex<Option<(DeviceDma, DmaMapping)>>,
-    /// Repeated imports of this heap file share one DMA-BUF identity.
-    /// The exported private owner retains the allocation, never this wrapper,
-    /// so the VFS fd and the DMA-BUF file do not form an ownership cycle.
+    /// Repeated exports of this backing share one DMA-BUF identity and
+    /// reservation object. The exported private owner retains `alloc`, never
+    /// this wrapper, so the export cache and the DMA-BUF file form no cycle.
     export: Mutex<Option<BufferRef>>,
-    /// Per-open-file CPU access session pairing `Begin` and `End` across
-    /// ioctls and shared by `dup`/`fork`.
-    cpu_access: Mutex<CpuAccessState>,
 }
 
-impl DmaBufFile {
+impl DmaBufBacking {
     pub(crate) fn alloc(
         len: usize,
         placement: Placement,
         memory_type: CpuMemoryType,
-        access: u32,
-    ) -> StarryResult<Self> {
+    ) -> StarryResult<Arc<Self>> {
         let size = len
             .checked_next_multiple_of(PAGE_SIZE_4K)
             .and_then(NonZeroUsize::new)
@@ -132,7 +129,6 @@ impl DmaBufFile {
         let buffer = SharedBuffer::allocate(request, size, memory_type).map_err(map_alloc_error)?;
         Self::from_buffer(
             buffer,
-            access,
             #[cfg(feature = "rknpu")]
             None,
         )
@@ -145,18 +141,18 @@ impl DmaBufFile {
         dma: &DeviceDma,
         size: usize,
         memory_type: CpuMemoryType,
-    ) -> StarryResult<Self> {
+    ) -> StarryResult<Arc<Self>> {
         let quota = quota::GemReservation::reserve(owner, size)?;
         let buffer = SharedBuffer::allocate_for_device(dma, quota.bytes(), memory_type)
             .map_err(map_alloc_error)?;
         let actual_type = buffer.cpu_memory_type();
-        let file = Self::from_buffer(buffer, linux_raw_sys::general::O_RDWR, Some(quota))?;
+        let backing = Self::from_buffer(buffer, Some(quota))?;
         if actual_type != memory_type {
             // Never publish a differently cached alias. The unpublished owner
             // retires the allocation (and quota) through the regular drop path.
             return Err(StarryError::OperationNotSupported);
         }
-        Ok(file)
+        Ok(backing)
     }
 
     #[cfg(feature = "rknpu")]
@@ -192,7 +188,7 @@ impl DmaBufFile {
             })
     }
 
-    /// Return the whole-file view for the decoder. A later job can reverse
+    /// Return the whole-backing view for the decoder. A later job can reverse
     /// the direction, so only the individual accesses narrow permissions.
     #[cfg(feature = "jpeg")]
     pub(crate) fn jpeg_mapping(&self, dma: &DeviceDma) -> Result<DmaMapping, DmaAccessError> {
@@ -228,31 +224,28 @@ impl DmaBufFile {
     /// Accelerator import paths use this to bound-check every imported buffer before
     /// an MMU-off DMA (a plane must not address past its buffer).
     #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.alloc.buffer.len().get()
     }
 
-    fn from_buffer(
-        buffer: SharedBuffer,
-        access: u32,
-        #[cfg(feature = "rknpu")] quota: Option<quota::GemReservation>,
-    ) -> StarryResult<Self> {
-        let alloc = Arc::try_new(DmaBufAlloc {
-            buffer: ManuallyDrop::new(Arc::new(buffer)),
-            #[cfg(feature = "rknpu")]
-            npu: Mutex::new(npu::Registration::default()),
-            #[cfg(feature = "rknpu")]
-            quota,
-        })
-        .map_err(|_| StarryError::NoMemory)?;
-        Ok(Self {
-            alloc,
-            access,
-            #[cfg(feature = "jpeg")]
-            jpeg: Mutex::new(None),
-            export: Mutex::new(None),
-            cpu_access: Mutex::new(CpuAccessState::Idle),
-        })
+    fn mapped_len(&self) -> usize {
+        self.alloc.buffer.mapped_len()
+    }
+
+    fn shared_mapping(&self) -> StarryResult<Option<SharedMapping>> {
+        if self.is_quarantined() {
+            return Err(map_access_error(DmaAccessError::Quarantined).into());
+        }
+        // Retain the allocation for the lifetime of the mapping so the pages are
+        // not freed if userspace closes the fd while it is still mapped.
+        Ok(Some(SharedMapping::shared_buffer(
+            self.alloc.clone(),
+            crate::mm::OffsetMode::Bytes,
+        )))
+    }
+
+    fn cached_export_buffer(&self) -> Option<BufferRef> {
+        self.export.lock().clone()
     }
 
     fn export_buffer(&self) -> StarryResult<BufferRef> {
@@ -284,37 +277,128 @@ impl DmaBufFile {
         *cached = Some(buffer.clone());
         Ok(buffer)
     }
+
+    fn from_buffer(
+        buffer: SharedBuffer,
+        #[cfg(feature = "rknpu")] quota: Option<quota::GemReservation>,
+    ) -> StarryResult<Arc<Self>> {
+        let alloc = Arc::try_new(DmaBufAlloc {
+            buffer: ManuallyDrop::new(Arc::new(buffer)),
+            #[cfg(feature = "rknpu")]
+            npu: Mutex::new(npu::Registration::default()),
+            #[cfg(feature = "rknpu")]
+            quota,
+        })
+        .map_err(|_| StarryError::NoMemory)?;
+        Arc::try_new(Self {
+            alloc,
+            #[cfg(feature = "jpeg")]
+            jpeg: Mutex::new(None),
+            export: Mutex::new(None),
+        })
+        .map_err(|_| StarryError::NoMemory)
+    }
+}
+
+pub struct DmaBufFile {
+    backing: Arc<DmaBufBacking>,
+    access: u32,
+    /// Per-open-file CPU access session pairing `Begin` and `End` across
+    /// ioctls, shared by `dup`/`fork`, and finalized only when the last
+    /// reference to this file drops (never retained by GEM/PRIME imports).
+    cpu_access: Mutex<CpuAccessState>,
+}
+
+impl DmaBufFile {
+    pub(crate) fn alloc(
+        len: usize,
+        placement: Placement,
+        memory_type: CpuMemoryType,
+        access: u32,
+    ) -> StarryResult<Self> {
+        let backing = DmaBufBacking::alloc(len, placement, memory_type)?;
+        Ok(Self::from_backing(backing, access))
+    }
+
+    /// Creates a new open file description with its own CPU access session
+    /// sharing the given underlying backing.
+    pub(crate) fn from_backing(backing: Arc<DmaBufBacking>, access: u32) -> Self {
+        Self {
+            backing,
+            access,
+            cpu_access: Mutex::new(CpuAccessState::Idle),
+        }
+    }
+
+    /// Returns a shared reference to the underlying backing without retaining
+    /// this file's CPU access session.
+    #[cfg(feature = "rknpu")]
+    pub(crate) fn backing(&self) -> Arc<DmaBufBacking> {
+        self.backing.clone()
+    }
+
+    /// Transfer a new reference to the descriptor lookup caller.
+    pub(crate) fn get_drm_file(&self) -> *mut AnonymousFile {
+        self.backing.get_drm_file()
+    }
+
+    /// Import into the same device pool that will validate and execute the blit.
+    #[cfg(feature = "rga")]
+    pub(crate) fn map_for_blit(
+        &self,
+        device: &mut rockchip_rga::RockchipRga,
+        direction: dma_api::DmaDirection,
+    ) -> StarryResult<dma_api::DmaMapping> {
+        self.backing.map_for_blit(device, direction)
+    }
+
+    /// Return the whole-file view for the decoder. A later job can reverse
+    /// the direction, so only the individual accesses narrow permissions.
+    #[cfg(feature = "jpeg")]
+    pub(crate) fn jpeg_mapping(&self, dma: &DeviceDma) -> Result<DmaMapping, DmaAccessError> {
+        self.backing.jpeg_mapping(dma)
+    }
+
+    /// Size of the allocation in bytes (page-rounded up from the request).
+    ///
+    /// Accelerator import paths use this to bound-check every imported buffer before
+    /// an MMU-off DMA (a plane must not address past its buffer).
+    #[cfg(any(feature = "jpeg", feature = "rga"))]
+    pub fn size(&self) -> usize {
+        self.backing.size()
+    }
 }
 
 impl Drop for DmaBufFile {
     fn drop(&mut self) {
-        let state = core::mem::replace(self.cpu_access.get_mut(), CpuAccessState::Idle);
-        let CpuAccessState::Active { direction, guard } = state else {
-            return;
-        };
-        // Last file reference closing with an active CPU access session: flush
-        // dirty CPU bytes when not quarantined, then emit one paired End call.
-        if !self.is_quarantined() && (direction == 0 || direction == 1) {
-            let size = self.alloc.buffer.len().get();
-            if let Ok(range) = ByteRange::new(0, size, size) {
-                let _ = self.alloc.buffer.sync_range_with_access(
-                    &guard,
-                    CpuSync::PublishCpuWrites,
-                    range,
-                );
-            }
-        }
-        if let Ok(owner) = self.export_buffer() {
-            // SAFETY: paired with the active `Begin` recorded in this file;
-            // `owner` retains the reservation object across cleanup.
-            let _ = unsafe {
-                crate::compat::drm::buffer::dma_buf::dma_buf_end_cpu_access(
-                    owner.buffer().as_ptr(),
-                    direction,
-                )
-            };
-        }
-        drop(guard);
+        finalize_cpu_access(
+            self.cpu_access.get_mut(),
+            || self.backing.is_quarantined(),
+            |guard| {
+                let size = self.backing.alloc.buffer.len().get();
+                if let Ok(range) = ByteRange::new(0, size, size) {
+                    let _ = self.backing.alloc.buffer.sync_range_with_access(
+                        guard,
+                        CpuSync::PublishCpuWrites,
+                        range,
+                    );
+                }
+            },
+            |direction| {
+                // `Begin` can only succeed after `export_buffer` populates the
+                // shared cache, so never allocate a new export inside `Drop`.
+                if let Some(owner) = self.backing.cached_export_buffer() {
+                    // SAFETY: paired with the active `Begin` recorded in this
+                    // file; `owner` retains the reservation object across cleanup.
+                    let _ = unsafe {
+                        crate::compat::drm::buffer::dma_buf::dma_buf_end_cpu_access(
+                            owner.buffer().as_ptr(),
+                            direction,
+                        )
+                    };
+                }
+            },
+        );
     }
 }
 
@@ -414,8 +498,8 @@ impl FileLike for DmaBufFile {
         let request = decode_cpu_sync(flags)?;
         // PRIME importers publish fences on this same reservation object.
         // Neither the export mutex nor `cpu_access` is held across waits.
-        let owner = self.export_buffer()?;
-        let size = self.alloc.buffer.len().get();
+        let owner = self.backing.export_buffer()?;
+        let size = self.backing.alloc.buffer.len().get();
         let range = ByteRange::new(0, size, size).map_err(map_access_error)?;
         use crate::compat::drm::buffer::dma_buf::{
             dma_buf_begin_cpu_access, dma_buf_end_cpu_access,
@@ -423,10 +507,17 @@ impl FileLike for DmaBufFile {
         run_cpu_sync_session(
             &self.cpu_access,
             &request,
-            || self.is_quarantined(),
-            || self.alloc.buffer.try_cpu_access().map_err(map_access_error),
+            || self.backing.is_quarantined(),
+            || {
+                self.backing
+                    .alloc
+                    .buffer
+                    .try_cpu_access()
+                    .map_err(map_access_error)
+            },
             |guard, action| {
-                self.alloc
+                self.backing
+                    .alloc
                     .buffer
                     .sync_range_with_access(guard, action, range)
                     .map_err(map_access_error)
@@ -453,7 +544,7 @@ impl FileLike for DmaBufFile {
     }
 
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
-        dma_buf_seek(self.alloc.buffer.mapped_len() as u64, pos)
+        dma_buf_seek(self.backing.mapped_len() as u64, pos)
     }
 
     fn validate_write_access(&self) -> StarryResult {
@@ -462,7 +553,7 @@ impl FileLike for DmaBufFile {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
-            size: self.alloc.buffer.mapped_len() as u64,
+            size: self.backing.mapped_len() as u64,
             ..Default::default()
         })
     }
@@ -479,15 +570,7 @@ impl FileLike for DmaBufFile {
     }
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
-        if self.is_quarantined() {
-            return Err(map_access_error(DmaAccessError::Quarantined).into());
-        }
-        // Retain the allocation for the lifetime of the mapping so the pages are
-        // not freed if userspace closes the fd while it is still mapped.
-        Ok(Some(SharedMapping::shared_buffer(
-            self.alloc.clone(),
-            crate::mm::OffsetMode::Bytes,
-        )))
+        self.backing.shared_mapping()
     }
 }
 
@@ -656,6 +739,27 @@ fn run_cpu_sync_session(
             wait_result
         }
     }
+}
+
+fn finalize_cpu_access(
+    state: &mut CpuAccessState,
+    is_quarantined: impl FnOnce() -> bool,
+    flush_cpu_writes: impl FnOnce(&DmaCpuAccess),
+    end_wait: impl FnOnce(core::ffi::c_int),
+) {
+    let CpuAccessState::Active { direction, guard } =
+        core::mem::replace(state, CpuAccessState::Idle)
+    else {
+        return;
+    };
+    // Only the final reference to an open file description runs Drop; flush
+    // dirty CPU bytes when not quarantined, then emit one paired End before
+    // releasing the access-gate guard.
+    if !is_quarantined() && (direction == 0 || direction == 1) {
+        flush_cpu_writes(&guard);
+    }
+    end_wait(direction);
+    drop(guard);
 }
 
 fn map_dma_buf_wait_result(result: core::ffi::c_int) -> StarryResult<()> {
@@ -889,5 +993,144 @@ mod tests {
             map_alloc_error(MmError::BadAddress),
             StarryError::Io
         ));
+    }
+
+    struct TestBacking {
+        gate: Arc<dma_api::DmaMemoryAccess>,
+        quarantined: core::sync::atomic::AtomicBool,
+        flushes: core::sync::atomic::AtomicUsize,
+        begins: core::sync::atomic::AtomicUsize,
+        ends: core::sync::atomic::AtomicUsize,
+        last_end_direction: core::sync::atomic::AtomicI32,
+    }
+
+    impl Default for TestBacking {
+        fn default() -> Self {
+            Self {
+                gate: Arc::new(dma_api::DmaMemoryAccess::default()),
+                quarantined: core::sync::atomic::AtomicBool::new(false),
+                flushes: core::sync::atomic::AtomicUsize::new(0),
+                begins: core::sync::atomic::AtomicUsize::new(0),
+                ends: core::sync::atomic::AtomicUsize::new(0),
+                last_end_direction: core::sync::atomic::AtomicI32::new(-1),
+            }
+        }
+    }
+
+    struct TestOpenFile {
+        backing: Arc<TestBacking>,
+        state: std::sync::Mutex<CpuAccessState>,
+    }
+
+    impl TestOpenFile {
+        fn new(backing: Arc<TestBacking>) -> Arc<Self> {
+            Arc::new(Self {
+                backing,
+                state: std::sync::Mutex::new(CpuAccessState::Idle),
+            })
+        }
+
+        fn sync(&self, flags: u64) -> StarryResult<()> {
+            use core::sync::atomic::Ordering;
+            let request = decode_cpu_sync(flags)?;
+            run_cpu_sync_session(
+                &self.state,
+                &request,
+                || self.backing.quarantined.load(Ordering::SeqCst),
+                || self.backing.gate.try_cpu_access().map_err(map_access_error),
+                |_, action| {
+                    if matches!(action, CpuSync::PublishCpuWrites) {
+                        self.backing.flushes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
+                |_| {
+                    self.backing.begins.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |dir| {
+                    self.backing.last_end_direction.store(dir, Ordering::SeqCst);
+                    self.backing.ends.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    impl Drop for TestOpenFile {
+        fn drop(&mut self) {
+            use core::sync::atomic::Ordering;
+            finalize_cpu_access(
+                self.state.get_mut().unwrap(),
+                || self.backing.quarantined.load(Ordering::SeqCst),
+                |_| {
+                    self.backing.flushes.fetch_add(1, Ordering::SeqCst);
+                },
+                |dir| {
+                    self.backing.last_end_direction.store(dir, Ordering::SeqCst);
+                    self.backing.ends.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_session_ends_only_on_last_open_file_ref_not_gem_backing_or_sibling_fd() {
+        use core::sync::atomic::Ordering;
+
+        let backing = Arc::new(TestBacking::default());
+        let gem_backing_ref = backing.clone();
+
+        // Simulate dup/fork sharing the same open file description.
+        let fd1 = TestOpenFile::new(backing.clone());
+        let fd1_dup = fd1.clone();
+        fd1.sync(2).unwrap(); // START | WRITE
+        assert_eq!(backing.begins.load(Ordering::SeqCst), 1);
+        assert!(backing.gate.try_cpu_access().is_err());
+
+        // Closing one dup'd fd keeps the session active.
+        drop(fd1);
+        assert_eq!(backing.ends.load(Ordering::SeqCst), 0);
+        assert_eq!(backing.flushes.load(Ordering::SeqCst), 0);
+        assert!(backing.gate.try_cpu_access().is_err());
+
+        // A separate open file description (e.g. PRIME_HANDLE_TO_FD) sharing
+        // the same backing cannot start or end the first file's session.
+        let fd2 = TestOpenFile::new(gem_backing_ref.clone());
+        assert!(matches!(
+            fd2.sync(2),
+            Err(StarryError::Vfs(VfsError::ResourceBusy))
+        ));
+        assert!(matches!(fd2.sync(6), Err(StarryError::InvalidInput)));
+        assert_eq!(backing.ends.load(Ordering::SeqCst), 0);
+
+        // Dropping the last reference to fd1_dup finalizes its session even
+        // while the GEM backing reference and fd2 stay alive.
+        drop(fd1_dup);
+        assert_eq!(backing.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.ends.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.last_end_direction.load(Ordering::SeqCst), 1);
+        assert!(backing.gate.try_cpu_access().is_ok());
+
+        // Subsequent open/use on fd2 and a newly created fd3 works cleanly.
+        fd2.sync(1).unwrap(); // START | READ
+        assert!(backing.gate.try_cpu_access().is_err());
+        drop(fd2); // Read-only final close emits End without flush.
+        assert_eq!(backing.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.ends.load(Ordering::SeqCst), 2);
+        assert_eq!(backing.last_end_direction.load(Ordering::SeqCst), 2);
+        assert!(backing.gate.try_cpu_access().is_ok());
+
+        let fd3 = TestOpenFile::new(gem_backing_ref);
+        fd3.sync(3).unwrap(); // START | RW
+        backing.quarantined.store(true, Ordering::SeqCst);
+        drop(fd3); // Quarantined final close skips flush but still emits End.
+        assert_eq!(backing.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(backing.ends.load(Ordering::SeqCst), 3);
+        assert_eq!(backing.last_end_direction.load(Ordering::SeqCst), 0);
+        assert!(backing.gate.try_cpu_access().is_ok());
+
+        let fd4 = TestOpenFile::new(backing);
+        assert!(matches!(fd4.sync(2), Err(StarryError::Vfs(VfsError::Io))));
     }
 }

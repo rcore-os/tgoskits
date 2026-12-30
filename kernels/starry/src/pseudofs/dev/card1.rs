@@ -19,7 +19,7 @@ use crate::{
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, PreparedFileDescriptor, StatfsIdentity,
         dmabuf::{
-            DmaBufFile, GemOwner, NpuRegistration, ObjectToken, map_rknpu_error,
+            DmaBufBacking, DmaBufFile, GemOwner, NpuRegistration, ObjectToken, map_rknpu_error,
             resolve_contiguous_dmabuf,
         },
         prepare_file_like,
@@ -192,7 +192,7 @@ struct GemHandles {
 #[derive(Clone)]
 struct GemEntry {
     registration: NpuRegistration,
-    buffer: Arc<DmaBufFile>,
+    backing: Arc<DmaBufBacking>,
     token: ObjectToken,
     published: bool,
 }
@@ -298,11 +298,11 @@ impl FileLike for Card1File {
     fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         let _operation = self.operation.lock();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        let buffer = self.gem(handle)?.buffer;
-        if buffer.is_quarantined() {
+        let backing = self.gem(handle)?.backing;
+        if backing.is_quarantined() {
             return Err(StarryError::Io);
         }
-        Ok(Some(buffer.gem_mapping()))
+        Ok(Some(backing.gem_mapping()))
     }
 
     fn open_flags(&self) -> u32 {
@@ -530,7 +530,7 @@ impl Card1File {
             .count()
     }
 
-    fn resolve_object(&self, token: ObjectToken) -> Option<(Arc<DmaBufFile>, usize)> {
+    fn resolve_object(&self, token: ObjectToken) -> Option<(Arc<DmaBufBacking>, usize)> {
         self.handles
             .lock()
             .entries
@@ -538,12 +538,12 @@ impl Card1File {
             .filter(|entry| entry.published)
             .find_map(|entry| {
                 token
-                    .offset_in(entry.token, entry.buffer.size())
-                    .map(|relative| (entry.buffer.clone(), relative))
+                    .offset_in(entry.token, entry.backing.size())
+                    .map(|relative| (entry.backing.clone(), relative))
             })
     }
 
-    fn load_tasks(buffer: &DmaBufFile, range: ByteRange) -> VfsResult<Vec<RknpuTask>> {
+    fn load_tasks(buffer: &DmaBufBacking, range: ByteRange) -> VfsResult<Vec<RknpuTask>> {
         let task_size = mem::size_of::<RknpuTask>();
         let mut bytes = Vec::new();
         bytes
@@ -632,7 +632,7 @@ impl Card1File {
             .cloned();
         if let Some(entry) = entry
             && let Some(differs) = entry
-                .buffer
+                .backing
                 .dma_differs_from_phys(entry.registration.dma_addr(), command)
             && !LOGGED.swap(true, Ordering::Relaxed)
         {
@@ -640,7 +640,11 @@ impl Card1File {
         }
     }
 
-    fn write_task_status(buffer: &DmaBufFile, range: ByteRange, tasks: &[RknpuTask]) -> VfsResult {
+    fn write_task_status(
+        buffer: &DmaBufBacking,
+        range: ByteRange,
+        tasks: &[RknpuTask],
+    ) -> VfsResult {
         // Do not overwrite shared descriptors with the snapshot. Hold the CPU
         // gate for all feedback fields to exclude concurrent gated DMA.
         let mut bytes = buffer.cpu_bytes()?;
@@ -669,14 +673,13 @@ impl Card1File {
             };
             let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
             let dma = rknpu::dma().map_err(map_rknpu_error)?;
-            let buffer = Arc::try_new(DmaBufFile::for_npu(&self.owner, &dma, size, memory_type)?)
-                .map_err(|_| VfsError::NoMemory)?;
-            let (entry, rollback) = self.install_gem(buffer, &mut request.handle)?;
+            let backing = DmaBufBacking::for_npu(&self.owner, &dma, size, memory_type)?;
+            let (entry, rollback) = self.install_gem(backing, &mut request.handle)?;
             (entry, Some(rollback))
         } else {
             (self.gem(request.handle)?, None)
         };
-        request.size = entry.buffer.size() as u64;
+        request.size = entry.backing.size() as u64;
         // These buffers are backed by system RAM, without on-chip SRAM.
         request.sram_size = 0;
         request.obj_addr = entry.token.to_abi();
@@ -686,13 +689,13 @@ impl Card1File {
 
     fn install_gem(
         &self,
-        buffer: Arc<DmaBufFile>,
+        backing: Arc<DmaBufBacking>,
         handle: &mut u32,
     ) -> VfsResult<(GemEntry, PendingGem<'_>)> {
-        let (token, registration) = buffer.register_npu()?;
+        let (token, registration) = backing.register_npu()?;
         let entry = GemEntry {
             registration,
-            buffer,
+            backing,
             token,
             published: false,
         };
@@ -759,10 +762,19 @@ impl Card1File {
             return Err(VfsError::InvalidInput);
         }
         let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let exported: Arc<dyn FileLike> = self
+        let backing = self
             .gem(data.handle)
             .map_err(|_| VfsError::NotFound)?
-            .buffer;
+            .backing;
+        // Match `MEM_CREATE` read-write exposure: userspace mappers (including
+        // librockchip_mpp) gate PROT_WRITE on `F_GETFL & O_RDWR`. Each export
+        // creates a fresh open file description with its own CPU access session
+        // sharing the same backing and reservation object.
+        let exported: Arc<dyn FileLike> = Arc::try_new(DmaBufFile::from_backing(
+            backing,
+            linux_raw_sys::general::O_RDWR,
+        ))
+        .map_err(|_| VfsError::NoMemory)?;
         let fd = prepare_file_like(|| Ok(exported), prime_fd_cloexec(data.flags))
             .map_err(|_| VfsError::NoMemory)?;
         data.fd = fd.fd();
@@ -774,18 +786,22 @@ impl Card1File {
             return Err(VfsError::InvalidInput);
         }
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        if buf.is_quarantined() {
+        let file = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
+        // Retain only the shared backing so closing the importing fd still drops
+        // its DmaBufFile and finalizes any active CPU access session.
+        let backing = file.backing();
+        drop(file);
+        if backing.is_quarantined() {
             return Err(VfsError::Io);
         }
         // Match Linux `drm_gem_prime_fd_to_handle`: re-importing the same
         // dma-buf on one open file returns its existing local handle without
         // arming a rollback guard that could destroy it on copy-out failure.
-        if let Some(existing) = self.find_local_handle_for_owner(buf.owner_key())? {
+        if let Some(existing) = self.find_local_handle_for_owner(backing.owner_key())? {
             req.handle = existing;
             return Ok(None);
         }
-        let (_, rollback) = self.install_gem(buf, &mut req.handle)?;
+        let (_, rollback) = self.install_gem(backing, &mut req.handle)?;
         Ok(Some(rollback))
     }
 
@@ -794,7 +810,7 @@ impl Card1File {
         match handles
             .entries
             .iter()
-            .find(|(_, entry)| entry.buffer.owner_key() == owner_key)
+            .find(|(_, entry)| entry.backing.owner_key() == owner_key)
         {
             Some((&handle, entry)) if entry.published => Ok(Some(handle)),
             // A concurrent copy-out either publishes this entry or removes it.
