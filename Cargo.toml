@@ -143,6 +143,7 @@ members = [
     "apps/arceos/*",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
+    "apps/axvisor/normal/componentized-kernel/vm-startup-time-test/guest",
     "apps/common/ivshmem/demo-protocol",
     "apps/linux/ivshmem/message-peer",
     "apps/starry/claude-code/runner",
