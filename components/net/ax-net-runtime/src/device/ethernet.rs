@@ -39,7 +39,6 @@ pub struct EthernetDevice {
     ipv6: super::Ipv6Config,
     neighbors: Cache,
     replies: VecDeque<Vec<u8>>,
-    taps: Taps,
     rx_drops: u64,
     tx_drops: u64,
 }
@@ -61,7 +60,6 @@ impl EthernetDevice {
             ipv6: super::Ipv6Config::default(),
             inner,
             replies: VecDeque::new(),
-            taps: Taps::default(),
             rx_drops: 0,
             tx_drops: 0,
         }
@@ -124,9 +122,10 @@ impl EthernetDevice {
         frame: &[u8],
         checksum: rd_net::RxChecksum,
         now: u64,
+        taps: &mut Taps,
         deliver: &mut dyn FnMut(&[u8]),
     ) {
-        self.taps.deliver(self.interface_id, frame);
+        taps.deliver(self.interface_id, frame);
         if let Some(uplink) =
             crate::uplink::runtime().filter(|u| u.matches_interface(self.interface_id))
         {
@@ -268,11 +267,8 @@ impl Device for EthernetDevice {
     fn name(&self) -> &str {
         &self.name
     }
-    fn set_taps(&mut self, taps: Taps) {
-        self.taps = taps;
-    }
 
-    fn receive(&mut self, now: u64, deliver: &mut dyn FnMut(&[u8])) -> usize {
+    fn receive(&mut self, now: u64, taps: &mut Taps, deliver: &mut dyn FnMut(&[u8])) -> usize {
         self.sync_mac();
         self.flush_replies();
         if self
@@ -299,12 +295,18 @@ impl Device for EthernetDevice {
         }
         match self.inner.receive_owned() {
             Ok(Some(frame)) => frame.read_with(|p| {
-                self.ingress(p, frame.metadata().checksum, now, deliver);
+                self.ingress(p, frame.metadata().checksum, now, taps, deliver);
                 p.len()
             }),
             Ok(None) => match self.inner.receive() {
                 Ok(frame) => {
-                    self.ingress(frame.packet(), rd_net::RxChecksum::Unknown, now, deliver);
+                    self.ingress(
+                        frame.packet(),
+                        rd_net::RxChecksum::Unknown,
+                        now,
+                        taps,
+                        deliver,
+                    );
                     frame.packet_len()
                 }
                 Err(NetDeviceError::Again) => 0,

@@ -142,7 +142,7 @@ impl PacketSocket {
         let readers = poll_rx.clone();
         let subscription = network
             .runtime()
-            .subscribe_frames(Arc::new(move |id, frame| {
+            .subscribe_frames(move |id, frame| {
                 if !(ETH_HEADER..=MAX_FRAME).contains(&frame.len()) {
                     return;
                 }
@@ -170,7 +170,7 @@ impl PacketSocket {
                 state.pending.push_back((bytes, from));
                 drop(state);
                 ax_net_runtime::defer_poll_wake(readers.clone(), IoEvents::IN);
-            }));
+            })?;
         Ok(Self {
             network,
             raw,

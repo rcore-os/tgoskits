@@ -128,7 +128,7 @@ impl Router {
             .map(|_| Self {
                 devices: (0..owners.len()).map(|_| None).collect(),
                 table: self.table.clone(),
-                taps: self.taps.clone(),
+                taps: Default::default(),
             })
             .collect();
         for (dev, device) in self.devices.into_iter().enumerate() {
@@ -160,8 +160,7 @@ impl Router {
     }
 
     /// Registers a concrete device and returns its router device index.
-    pub fn add_device(&mut self, interface_id: InterfaceId, mut device: Box<dyn Device>) -> usize {
-        device.set_taps(self.taps.clone());
+    pub fn add_device(&mut self, interface_id: InterfaceId, device: Box<dyn Device>) -> usize {
         self.devices
             .push(Some(DeviceHandle::new(interface_id, device)));
         self.devices.len() - 1
@@ -310,9 +309,9 @@ impl Router {
             }
             device.flush(now);
             for i in 0..64 {
-                let n = device
-                    .inner
-                    .receive(now, &mut |p| receive(device.interface_id, p));
+                let n = device.inner.receive(now, &mut self.taps, &mut |p| {
+                    receive(device.interface_id, p)
+                });
                 if n == 0 {
                     break;
                 }

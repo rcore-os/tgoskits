@@ -44,12 +44,16 @@ pub(crate) trait Device: Send {
         None
     }
     fn name(&self) -> &str;
-    fn set_taps(&mut self, _taps: crate::namespace::Taps) {}
     fn send_frame(&mut self, _frame: &[u8]) -> NetDeviceResult<usize> {
         Err(NetDeviceError::InvalidParam)
     }
 
-    fn receive(&mut self, now: u64, deliver: &mut dyn FnMut(&[u8])) -> usize;
+    fn receive(
+        &mut self,
+        now: u64,
+        taps: &mut crate::namespace::Taps,
+        deliver: &mut dyn FnMut(&[u8]),
+    ) -> usize;
     fn send(&mut self, next_hop: IpAddr, packet: &[u8], now: u64) -> NetDeviceResult<usize>;
     fn send_batch(
         &mut self,
@@ -80,7 +84,12 @@ impl Device for LoopbackDevice {
     fn name(&self) -> &str {
         "lo"
     }
-    fn receive(&mut self, _: u64, _: &mut dyn FnMut(&[u8])) -> usize {
+    fn receive(
+        &mut self,
+        _: u64,
+        _: &mut crate::namespace::Taps,
+        _: &mut dyn FnMut(&[u8]),
+    ) -> usize {
         0
     }
     fn send(&mut self, _: IpAddr, _: &[u8], _: u64) -> NetDeviceResult<usize> {

@@ -33,14 +33,23 @@ type FrameHandler = dyn Fn(InterfaceId, &[u8]) + Send + Sync;
 #[derive(Clone)]
 pub struct FrameSubscription(Arc<FrameHandler>);
 
-#[derive(Clone, Default)]
-pub(crate) struct Taps(Arc<ax_sync::RawSpinLock<Vec<Weak<FrameHandler>>>>);
+/// Owned by one router. Subscription changes arrive on its command queue.
+#[derive(Default)]
+pub(crate) struct Taps(Vec<Weak<FrameHandler>>);
 impl Taps {
-    pub(crate) fn deliver(&self, id: InterfaceId, packet: &[u8]) {
-        let listeners: Vec<_> = self.0.lock().iter().filter_map(Weak::upgrade).collect();
-        for listener in listeners {
+    pub(crate) fn deliver(&mut self, id: InterfaceId, packet: &[u8]) {
+        self.0.retain(|entry| {
+            let Some(listener) = entry.upgrade() else {
+                return false;
+            };
             listener(id, packet);
-        }
+            true
+        });
+    }
+
+    fn subscribe(&mut self, handler: Weak<FrameHandler>) {
+        self.0.retain(|entry| entry.strong_count() != 0);
+        self.0.push(handler);
     }
 }
 
@@ -162,7 +171,6 @@ pub struct NetworkNamespace {
     udp: Vec<Mutex<BTreeMap<u16, Vec<UdpRoute>>>>,
     // Only a subscribed raw protocol needs a copy on the control shard.
     pub(crate) raw_listeners: [AtomicUsize; 256],
-    taps: Taps,
 }
 
 fn stack(random: &mut ChaCha20Rng) -> Stack {
@@ -307,7 +315,6 @@ impl NetworkNamespace {
                 })
             })
             .collect();
-        let taps = service.router.taps.clone();
         let ns = Arc::new(Self {
             control,
             owners: (0..service.router.slot_count())
@@ -326,7 +333,6 @@ impl NetworkNamespace {
             udp: (0..count)
                 .map(|_| Mutex::new_initialized(BTreeMap::new()))
                 .collect(),
-            taps,
         });
         worker::register(&ns, service);
         ns
@@ -359,14 +365,28 @@ impl NetworkNamespace {
         entries
     }
 
-    /// Registers an ingress observer. Its callback must not reenter the device.
-    pub fn subscribe_frames(&self, callback: Arc<FrameHandler>) -> FrameSubscription {
-        let handle = FrameSubscription(callback);
-        let mut taps = self.taps.0.lock();
-        taps.retain(|v| v.strong_count() > 0);
-        taps.push(Arc::downgrade(&handle.0));
-        handle
+    /// Registers an ingress observer on each interface owner.
+    ///
+    /// Callbacks run on the receiving worker. They must not block or issue
+    /// synchronous device commands. Dropping the last handle prevents new
+    /// deliveries once any callbacks already in progress return.
+    pub fn subscribe_frames(
+        &self,
+        callback: impl Fn(InterfaceId, &[u8]) + Send + Sync + 'static,
+    ) -> NetResult<FrameSubscription> {
+        let handle = FrameSubscription(Arc::new(callback));
+        for (index, port) in self.ports.iter().enumerate() {
+            if self.owners.contains(&index) {
+                let handler = Arc::downgrade(&handle.0);
+                port.submit(move |service| {
+                    service.router.taps.subscribe(handler);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(handle)
     }
+
     /// Submits one complete Ethernet frame on this namespace's device.
     pub fn send_frame(&self, id: InterfaceId, frame: &[u8]) -> NetResult<usize> {
         if frame.len() < 14 {

@@ -420,7 +420,12 @@ impl Device for TunDevice {
         self.shared.name()
     }
 
-    fn receive(&mut self, _: u64, deliver: &mut dyn FnMut(&[u8])) -> usize {
+    fn receive(
+        &mut self,
+        _: u64,
+        _: &mut crate::namespace::Taps,
+        deliver: &mut dyn FnMut(&[u8]),
+    ) -> usize {
         let Some(packet) = self.shared.rx.pop_front() else {
             return 0;
         };
