@@ -569,11 +569,11 @@ mod tests {
 
     #[test]
     fn begin_sync_is_rejected_when_quarantined_without_blocking_end() {
-        assert_eq!(
+        assert!(matches!(
             check_begin_sync_allowed(CpuAccessPhase::Begin, true),
             Err(DmaAccessError::Quarantined)
-        );
-        assert_eq!(check_begin_sync_allowed(CpuAccessPhase::Begin, false), Ok(()));
-        assert_eq!(check_begin_sync_allowed(CpuAccessPhase::End, true), Ok(()));
+        ));
+        assert!(check_begin_sync_allowed(CpuAccessPhase::Begin, false).is_ok());
+        assert!(check_begin_sync_allowed(CpuAccessPhase::End, true).is_ok());
     }
 }
