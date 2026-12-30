@@ -5,7 +5,7 @@ use std::{
 };
 
 use arm_vgic::{
-    CpuInterfaceState, EventId, GicAffinity, GicV3Backend, GicV3BackendError, GicV3Config,
+    CpuInterfaceSnapshot, EventId, GicAffinity, GicV3Backend, GicV3BackendError, GicV3Config,
     GicV3Controller, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuWake, GicVcpuId, GuestMemory,
     GuestMemoryError, IntId, ItsDeviceId, ListRegisterBacking, LpiId, PhysicalInterruptBinding,
     PhysicalIrqId, PhysicalMsiBinding, PpiId, SgiId, SgiTarget, SpiId, TriggerMode, VgicError,
@@ -1388,18 +1388,18 @@ struct ReentrantMsiBackend {
 }
 
 impl GicV3Backend for ReentrantMsiBackend {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &CpuInterfaceState,
+        _state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &mut CpuInterfaceState,
+        _state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
@@ -1438,8 +1438,8 @@ struct PhysicalBackend {
 struct PhysicalRecords {
     cpu_interface_loads: usize,
     cpu_interface_saves: usize,
-    loaded_cpu_interfaces: Vec<CpuInterfaceState>,
-    current_cpu_interfaces: BTreeMap<GicVcpuId, CpuInterfaceState>,
+    loaded_cpu_interfaces: Vec<CpuInterfaceSnapshot>,
+    current_cpu_interfaces: BTreeMap<GicVcpuId, CpuInterfaceSnapshot>,
     bound_interrupts: Vec<PhysicalInterruptBinding>,
     enabled_interrupts: Vec<(PhysicalInterruptBinding, bool)>,
     bound_msi: Vec<PhysicalMsiBinding>,
@@ -1452,10 +1452,10 @@ struct PhysicalRecords {
 }
 
 impl GicV3Backend for PhysicalBackend {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         let mut records = self.records.lock().unwrap();
         records.cpu_interface_loads += 1;
@@ -1464,10 +1464,10 @@ impl GicV3Backend for PhysicalBackend {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         let mut records = self.records.lock().unwrap();
         records.cpu_interface_saves += 1;
@@ -1601,7 +1601,7 @@ impl PhysicalBackend {
             .current_cpu_interfaces
             .get(&vcpu)
             .into_iter()
-            .flat_map(CpuInterfaceState::list_registers)
+            .flat_map(CpuInterfaceSnapshot::list_registers)
             .flatten()
             .map(|entry| entry.intid())
             .collect()

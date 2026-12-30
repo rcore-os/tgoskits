@@ -64,6 +64,7 @@ cfg_select! {
         mod entropy;
         mod entry;
         mod err;
+        pub mod kexec;
         pub(crate) mod fdt;
         /// Boot-level interrupt controller and IRQ routing interfaces.
         pub mod irq;

@@ -23,6 +23,7 @@ targets = [
 
 [features]
 kext4 = ["linux", "ax-runtime/kext4"]
+boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
 local-terminal = ["linux", "graphics", "input", "boot-splash", "ax-runtime/local-terminal"]
 boot-splash = ["linux", "ax-runtime/boot-splash-handoff"]

@@ -254,8 +254,9 @@ pub(crate) fn insert_dir_entry_tracked<B: BlockIo>(
     } else {
         total_size.div_ceil(block_bytes)
     };
-    let new_lbn = old_blocks as u32;
-    if (!fs.superblock.has_extents() || !parent_inode.uses_extents()) && old_blocks >= 12 {
+    let new_lbn = u32::try_from(old_blocks).map_err(|_| Ext4Error::overflow())?;
+    let uses_extents = fs.superblock.has_extents() && parent_inode.uses_extents();
+    if !uses_extents && old_blocks >= 12 {
         return Err(Ext4Error::unsupported());
     }
 
@@ -274,15 +275,23 @@ pub(crate) fn insert_dir_entry_tracked<B: BlockIo>(
 
     // No existing record could host the child, so append a fresh directory block.
     let new_block = fs.alloc_block(device)?;
+    let new_extent = if uses_extents {
+        let Some(extent) = Ext4Extent::try_new(new_lbn, new_block.raw(), 1, false) else {
+            fs.free_block(device, new_block)?;
+            return Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"));
+        };
+        Some(extent)
+    } else {
+        None
+    };
     // Mapping growth can partially publish before the final parent update.
     *progress = DirectoryInsertion::Unknown;
     parent_inode.set_size(new_size as u64);
     parent_inode.set_blocks_count(newv, block_bytes as u32, huge_file_feature)?;
 
-    if fs.superblock.has_extents() && parent_inode.uses_extents() {
-        let new_ext = Ext4Extent::new(new_lbn, new_block.raw(), 1);
+    if let Some(extent) = new_extent {
         let mut tree = ExtentTree::with_filesystem(parent_inode, fs, parent_ino_num);
-        tree.insert_extent(fs, new_ext, device)?;
+        tree.insert_extent(fs, extent, device)?;
     } else {
         parent_inode.i_block[old_blocks] = new_block.to_u32()?;
     }

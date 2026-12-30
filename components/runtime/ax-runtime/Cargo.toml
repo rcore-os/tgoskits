@@ -11,6 +11,8 @@ version = "0.13.5"
 kext4 = ["fs", "dep:axfs-backends", "axfs-backends/kext4", "axfs-backends/vfs"]
 # Runtime policy only. The final platform selects its firmware backend.
 host-firmware = []
+# Opt in to reserving additional logical CPUs at boot.
+boot-cpu-partition = ["dep:ax-fs-ng"]
 default = []
 
 ext-ld = []

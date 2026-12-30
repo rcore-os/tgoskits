@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+use ostool::build::config::Cargo;
 use serde::Deserialize;
 
 use crate::context::{AppContext, BuildCliArgs, StarryCliArgs};
@@ -32,6 +33,8 @@ struct ArceosBuildSpec {
     env_defaults: BTreeMap<String, String>,
     #[serde(default)]
     output_bin: Option<String>,
+    /// Embed the same-architecture ELF in an ArceOS QEMU build via this variable.
+    output_elf_env: Option<String>,
 }
 
 /// Declarative Starry guest build entry in `guest-builds.toml` / `prepare.toml`.
@@ -49,7 +52,7 @@ struct StarryBuildSpec {
 /// shared host resource preparation, or neither.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GuestBuilds {
+pub(crate) struct GuestBuilds {
     #[serde(default)]
     arceos_build_configs: Vec<PathBuf>,
     #[serde(default)]
@@ -70,6 +73,58 @@ struct GuestBuilds {
     host_prepare_skip_env: Option<String>,
 }
 
+/// Bind generated paths before computing the consumer's build identity. No
+/// artifacts or command snapshots are written during planning.
+pub(crate) fn resolve_arceos_qemu(
+    app: &AppContext,
+    run_config: &Path,
+    arch: &str,
+    consumer: &mut Cargo,
+) -> anyhow::Result<Option<GuestBuilds>> {
+    let Some(builds) = load_guest_builds(run_config)? else {
+        return Ok(None);
+    };
+    for spec in &builds.arceos_builds {
+        let Some(key) = &spec.output_elf_env else {
+            continue;
+        };
+        ensure!(
+            spec.output_bin.is_none(),
+            "choose output_bin or output_elf_env"
+        );
+        let mut bytes = key.bytes();
+        ensure!(
+            bytes
+                .next()
+                .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+                && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric()),
+            "invalid output_elf_env `{key}`"
+        );
+        let directory = run_config
+            .parent()
+            .context("missing case directory")?
+            .canonicalize()?;
+        let case = directory
+            .strip_prefix(app.workspace_root())
+            .context("case escapes workspace")?;
+        let path = app
+            .workspace_context()
+            .axbuild_artifact_dir()
+            .join(case)
+            .join(arch)
+            .join(format!("{key}.elf"));
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("guest ELF path is not UTF-8"))?;
+        ensure!(
+            consumer.env.insert(key.clone(), path).is_none(),
+            "duplicate build environment variable `{key}`"
+        );
+    }
+    Ok(Some(builds))
+}
+
 pub(crate) async fn prepare(app: &mut AppContext, run_config: &Path) -> anyhow::Result<()> {
     prepare_with_env(app, run_config, &[]).await
 }
@@ -82,6 +137,16 @@ pub(crate) async fn prepare_with_env(
     let Some(builds) = load_guest_builds(run_config)? else {
         return Ok(());
     };
+    prepare_builds(app, run_config, extra_env, builds, None).await
+}
+
+pub(crate) async fn prepare_builds(
+    app: &mut AppContext,
+    run_config: &Path,
+    extra_env: &[(&str, String)],
+    builds: GuestBuilds,
+    consumer: Option<(&str, &Cargo)>,
+) -> anyhow::Result<()> {
     let directory = run_config
         .parent()
         .context("run configuration has no directory")?;
@@ -117,10 +182,21 @@ pub(crate) async fn prepare_with_env(
     }
     for spec in builds.arceos_builds {
         let config = resolve_workspace_config(directory, app.workspace_root(), &spec.config)?;
+        let (arch, output_elf) = if let Some(key) = &spec.output_elf_env {
+            let (arch, host) = consumer.context("output_elf_env requires an ArceOS QEMU test")?;
+            let path = host
+                .env
+                .get(key)
+                .with_context(|| format!("missing ELF binding `{key}`"))?;
+            (Some(arch.to_owned()), Some(Path::new(path)))
+        } else {
+            (None, None)
+        };
         let (request, _) = app.prepare_arceos_request_with_input_check(
             BuildCliArgs {
                 config: Some(config),
                 package: spec.package.clone(),
+                arch,
                 smp: spec.smp,
                 ..Default::default()
             },
@@ -128,17 +204,37 @@ pub(crate) async fn prepare_with_env(
             None,
             |_, fields| {
                 ensure!(
-                    (fields.package || spec.package.is_some()) && fields.target,
+                    (fields.package || spec.package.is_some())
+                        && (fields.target || output_elf.is_some()),
                     "test guest config must declare package and target"
                 );
                 Ok(())
             },
         )?;
         let mut cargo = crate::arceos::build::load_cargo_config(&request, app.workspace_context())?;
-        ensure!(cargo.to_bin, "source guest build must enable to_bin");
+        ensure!(
+            output_elf.is_some() || cargo.to_bin,
+            "source guest build must enable to_bin"
+        );
         apply_build_env(&mut cargo.env, &spec.env, &spec.env_defaults);
         println!("prepare source guest: {}", request.package);
         let elf = crate::arceos::build::build_application(app, &request, cargo).await?;
+        if let Some(destination) = output_elf {
+            let metadata = elf
+                .metadata()
+                .with_context(|| format!("missing guest ELF {}", elf.display()))?;
+            ensure!(
+                metadata.is_file() && metadata.len() > 0,
+                "invalid guest ELF {}",
+                elf.display()
+            );
+            fs::create_dir_all(
+                destination
+                    .parent()
+                    .context("missing ELF output directory")?,
+            )?;
+            crate::arceos::build::publish_artifact(&elf, destination)?;
+        }
         if let Some(output_bin) = &spec.output_bin {
             let source_bin = elf.with_extension("bin");
             ensure!(
@@ -391,6 +487,43 @@ mod tests {
                 "invalid guest input must not start Cargo"
             );
         }
+
+        // A stale destination cannot satisfy an incompatible guest build.
+        fs::write(
+            root.path().join(GUEST_BUILDS_FILE),
+            "[[arceos_builds]]\nconfig='guest.toml'\npackage='guest-fixture'\noutput_elf_env='\
+             IMAGE'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("guest.toml"),
+            "target='aarch64-unknown-none-softfloat'\n",
+        )
+        .unwrap();
+        let mut first = Cargo::default();
+        resolve_arceos_qemu(&app, &run_config, "aarch64", &mut first).unwrap();
+        let mut second = Cargo::default();
+        let builds = resolve_arceos_qemu(&app, &run_config, "riscv64", &mut second)
+            .unwrap()
+            .unwrap();
+        let previous = Path::new(&second.env["IMAGE"]);
+        assert_ne!(first.env["IMAGE"], second.env["IMAGE"]);
+        assert!(previous.starts_with(&target_dir) && !target_dir.exists());
+        fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        fs::write(previous, b"stale").unwrap();
+        let error = prepare_builds(
+            &mut app,
+            &run_config,
+            &[],
+            builds,
+            Some(("riscv64", &second)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("riscv64gc-unknown-none-elf"),
+            "{error:#}"
+        );
     }
 
     #[cfg(unix)]

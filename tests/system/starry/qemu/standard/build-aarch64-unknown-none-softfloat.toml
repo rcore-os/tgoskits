@@ -1,5 +1,6 @@
 features = [
   "starry/fat",
+  "starry/boot-cpu-partition",
   "graphics",
   "rtc",
   "ax-driver/serial",

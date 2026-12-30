@@ -680,6 +680,17 @@ class ClassifiedStarryRoutingTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertIn("--test-case qemu/openrc", rows[0].command)
 
+            # The retired build wrapper, its payload and its launch now have one owner.
+            pid1 = wrapper / "pid1"
+            pid1.mkdir()
+            (pid1 / "qemu-aarch64.toml").write_text('args=[]\n')
+            paths = [f"tests/system/starry/qemu/exclusive-affinity/{name}" for name in (
+                "build-aarch64-unknown-none-softfloat.toml", "qemu-aarch64.toml", "c/src/main.c",
+            )]
+            rows = ci_suite.resolve_suite_selections(root, checks, paths)
+            self.assertEqual(len(rows), 1)
+            self.assertIn("--test-case qemu/pid1", rows[0].command)
+
     def test_board_wrapper_routes_keep_public_ids_after_layout_moves(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -459,8 +459,11 @@ name = "arceos-helloworld"
 version = "0.1.0"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-fs-ng",
+ "ax-mm",
  "ax-plat",
+ "ax-runtime",
  "ax-std",
  "axplat-dyn",
  "some-serial",
@@ -665,6 +668,18 @@ dependencies = [
  "arceos",
  "ax-std",
  "axplat-dyn",
+]
+
+[[package]]
+name = "arceos-warm-target"
+version = "0.1.0"
+dependencies = [
+ "arceos",
+ "ax-alloc",
+ "ax-plat",
+ "ax-std",
+ "axplat-dyn",
+ "someboot",
 ]
 
 [[package]]

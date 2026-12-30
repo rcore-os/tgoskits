@@ -60,22 +60,6 @@ pub(crate) fn restore_inherited_memory_map() {
     crate::handoff::received::restore_inherited_memory_map(&map);
 }
 
-#[cfg(feature = "efi-handoff")]
-fn encode_kind(kind: MemoryType) -> Result<u32, crate::handoff::HandoffError> {
-    Ok(match kind {
-        MemoryType::Free => memory_kind::FREE,
-        MemoryType::Ram => memory_kind::RAM,
-        MemoryType::KImage => memory_kind::KIMAGE,
-        // The inherited wire format can retain runtime RAM as reserved
-        // when its mapping uses the same policy as ordinary reservations.
-        MemoryType::Reserved | MemoryType::FirmwareRuntime => memory_kind::RESERVED,
-        MemoryType::Mmio => memory_kind::MMIO,
-        MemoryType::PerCpuData => memory_kind::PER_CPU,
-        MemoryType::BootData | MemoryType::ReclaimableInitramfs => memory_kind::BOOT_DATA,
-        MemoryType::BootReclaimable => memory_kind::RECLAIMABLE,
-    })
-}
-
 /// Export the frozen startup map plus ownership transfers completed afterward.
 #[cfg(feature = "efi-handoff")]
 pub(crate) fn export_map(
@@ -123,7 +107,7 @@ fn current_map<const N: usize>()
                 // The receiver re-applies exclusions from the retained FDT.
                 memory_kind::RESERVED
             }
-            (kind, mapping) if mapping == kind.default_mapping() => encode_kind(kind)?,
+            (kind, mapping) if mapping == kind.default_mapping() => memory_kind::encode(kind),
             _ => return Err(crate::handoff::HandoffError::InvalidProtocol),
         };
         map.regions[i] = MemoryRegion {

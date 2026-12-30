@@ -14,11 +14,15 @@ loong-efi-cmdline-smoke = ["cmdline-smoke", "axplat-dyn/efi", "dep:someboot"]
 loong-efi-initramfs-smoke = ["loong-efi-cmdline-smoke", "initramfs-smoke"]
 loong-efi-smoke = ["initramfs-smoke", "axplat-dyn/efi", "dep:someboot", "dep:ax-alloc"]
 cmdline-smoke = ["arceos", "dep:ax-plat"]
+warm-loader = ["cmdline-smoke", "dep:someboot", "ax-runtime/paging", "dep:ax-alloc", "dep:ax-cpu", "dep:ax-mm"]
 initramfs-smoke = ["cmdline-smoke", "ax-std/fs", "dep:ax-fs-ng"]
 boot-resources-smoke = ["arceos", "axplat-dyn/efi", "dep:someboot"]
 block-root-smoke = ["initramfs-smoke", "ax-std/ext4fs", "ax-std/nvme"]
 
 [dependencies]
+ax-runtime = { workspace = true, optional = true }
+ax-cpu = { workspace = true, optional = true }
+ax-mm = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-plat = { workspace = true, optional = true }
 axplat-dyn = { workspace = true, optional = true, features = ["smp"] }
@@ -40,3 +44,13 @@ some-serial = { workspace = true, optional = true }
 name = "x86_64-debugcon"
 target = "x86_64-unknown-linux-musl"
 features = ["debugcon-smoke"]
+
+[[package.metadata.clippy.configurations]]
+name = "aarch64-warm-loader"
+target = "aarch64-unknown-linux-musl"
+features = ["warm-loader"]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-warm-loader"
+target = "riscv64gc-unknown-linux-musl"
+features = ["warm-loader"]

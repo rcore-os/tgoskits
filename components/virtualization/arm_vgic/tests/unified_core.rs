@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use arm_vgic::{
-    ArmVgicConfig, AssignedSpiConfig, CpuInterfaceState, GicAffinity, GicV3BackendError,
+    ArmVgicConfig, AssignedSpiConfig, CpuInterfaceSnapshot, GicAffinity, GicV3BackendError,
     GicV3VcpuWake, GicVcpuId, GuestMemory, GuestMemoryError, HostGicVersion, IntId, ItsConfig,
     PhysicalInterruptBinding, SoftwareGicV3Backend, SpiId, VgicBackend, VgicBackendCapabilities,
     VgicCore, VgicMmioRegion, VgicResult, VgicV2Config, VgicV3Config,
@@ -20,18 +20,18 @@ impl VgicBackend for V2Backend {
         VgicBackendCapabilities::new(HostGicVersion::V2, 4, 5, false)
     }
 
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &CpuInterfaceState,
+        _state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &mut CpuInterfaceState,
+        _state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
@@ -192,18 +192,18 @@ struct PhysicalBindRecords {
 }
 
 impl VgicBackend for FailSecondPhysicalBind {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &CpuInterfaceState,
+        _state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        _state: &mut CpuInterfaceState,
+        _state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         Ok(())
     }

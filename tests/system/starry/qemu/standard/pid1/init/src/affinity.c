@@ -15,7 +15,7 @@ static int expect_mask(unsigned long expected)
     return 1;
 }
 
-int main(void)
+int check_exclusive_affinity(void)
 {
     const unsigned long shared = 1UL << 1;
     const unsigned long exclusive = 1UL << 2;
