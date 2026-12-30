@@ -12,7 +12,7 @@ import io
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
-from email import message_from_string
+from email import message_from_string, policy
 from email.message import EmailMessage
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
@@ -69,7 +69,7 @@ message["From"] = "sender@example.com"
 message["To"] = "receiver@example.com"
 message.set_content("hello from python-lang")
 serialized = message.as_string()
-parsed = message_from_string(serialized)
+parsed = message_from_string(serialized, policy=policy.default)
 chk("email_headers", "Subject: StarryOS" in serialized and "hello from python-lang" in serialized)
 chk("email_body", message.get_content().strip() == "hello from python-lang")
 chk("email_from", message["From"] == "sender@example.com")
