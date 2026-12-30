@@ -45,7 +45,6 @@ impl Taps {
 }
 
 static WORKERS: OnceLock<Vec<ProtocolPollRuntime>> = OnceLock::new();
-static HANDLES: Mutex<Vec<ax_task::thread::ThreadHandle>> = Mutex::new(Vec::new());
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Interest {
@@ -193,7 +192,7 @@ pub(crate) fn physical_owner(order: usize) -> usize {
     order % (1 + WORKERS.get().map_or(0, Vec::len))
 }
 
-pub(super) fn prepare_workers(owner: usize) {
+pub(super) fn prepare_workers(owner: usize) -> Vec<ax_task::thread::ThreadHandle> {
     let cpus: Vec<_> = ax_task::sched::active_cpu_set()
         .expect("network CPU topology")
         .iter()
@@ -206,6 +205,7 @@ pub(super) fn prepare_workers(owner: usize) {
             .collect()
     });
     worker::prepare(workers.len() + 1);
+    let mut handles = Vec::with_capacity(workers.len());
     for (i, cpu) in cpus.into_iter().enumerate() {
         let mut set = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
         assert!(set.insert(ax_task::sched::CpuId::new(cpu as u32)));
@@ -217,20 +217,16 @@ pub(super) fn prepare_workers(owner: usize) {
                 worker::run(i + 1, worker);
             })
             .expect("pin network flow worker");
-        HANDLES.lock().push(thread);
+        handles.push(thread);
     }
+    handles
 }
-pub(super) fn shutdown_workers() -> Result<(), NetworkRuntimeError> {
+pub(super) fn stop_workers() {
     if let Some(workers) = WORKERS.get() {
         for worker in workers {
             worker.stop();
         }
     }
-    let handles = core::mem::take(&mut *HANDLES.lock());
-    for worker in handles {
-        worker.join().map_err(NetworkRuntimeError::WorkerJoin)?;
-    }
-    Ok(())
 }
 pub(crate) fn schedule(shard: usize) {
     if shard == 0 {
@@ -822,8 +818,65 @@ impl NetworkNamespace {
             service.del_route(interface_id, destination, gateway)
         })
     }
-    /// Returns public snapshots of configured IPv4 default routes.
-    pub fn default_routes(&self) -> Vec<RouteInfo> {
-        self.control.default_routes()
+    /// Returns the routing table in lookup order with destinations in network form.
+    pub fn routes(&self) -> Vec<RouteInfo> {
+        self.control
+            .routes
+            .read()
+            .routes()
+            .copied()
+            .map(|mut route| {
+                route.filter = match route.filter {
+                    IpCidr::Ipv4(cidr) => cidr.network().into(),
+                    IpCidr::Ipv6(ip, bits) => {
+                        IpCidr::Ipv6(ipv6::subnet(ip, bits).expect("validated prefix"), bits)
+                    }
+                };
+                route
+            })
+            .collect()
+    }
+
+    /// Resolves one destination using the same table and device binding as sockets.
+    pub fn lookup_route(
+        &self,
+        destination: IpAddr,
+        output: Option<InterfaceId>,
+    ) -> NetResult<RouteInfo> {
+        if let Some(id) = output
+            && self.interface_by_id(id).is_none()
+        {
+            return Err(NetError::NoSuchDevice);
+        }
+        let filter = match destination {
+            IpAddr::V4(ip) => Ipv4Cidr::new(ip, 32).into(),
+            IpAddr::V6(ip) => IpCidr::Ipv6(ip, 128),
+        };
+        if self.control.owns(destination) && output.is_none_or(|id| id == InterfaceId::LOOPBACK) {
+            return Ok(RouteInfo {
+                filter,
+                via: None,
+                interface_id: InterfaceId::LOOPBACK,
+                source: match destination {
+                    IpAddr::V4(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
+                    _ => destination,
+                },
+                metric: 0,
+            });
+        }
+        let route = self
+            .control
+            .select_route_with_binding(&destination, DeviceBinding { bound_if: output })
+            .map_err(|err| match err {
+                NetError::NoSuchDeviceOrAddress => NetError::NetworkUnreachable,
+                other => other,
+            })?;
+        Ok(RouteInfo {
+            filter,
+            via: (route.next_hop != destination).then_some(route.next_hop),
+            interface_id: route.interface_id,
+            source: route.source,
+            metric: route.metric,
+        })
     }
 }

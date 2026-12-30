@@ -1,35 +1,14 @@
 //! IPv6 rtnetlink encoding and request validation. The namespace owns all state.
 
-use core::net::{IpAddr, Ipv6Addr};
+use core::net::Ipv6Addr;
 
-use ax_net_runtime::{IpCidr, NetError, RouteInfo};
+use ax_net_runtime::NetError;
 
 use super::*;
 
-const RT_SCOPE_LINK: u8 = 253;
 const IFA_F_PERMANENT: u8 = 0x80;
 const RTA_TABLE: u16 = 15;
 const IP6_RT_PRIO_USER: u32 = 1024;
-
-/// Check the entire attribute stream before mutating the namespace. A malformed
-/// optional gateway must never turn an indirect route into a direct one.
-fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> StarryResult) -> StarryResult {
-    while !bytes.is_empty() {
-        let [a, b, c, d, ..] = bytes else {
-            return Err(StarryError::InvalidInput);
-        };
-        let len = usize::from(u16::from_ne_bytes([*a, *b]));
-        let ty = u16::from_ne_bytes([*c, *d]);
-        let data = bytes.get(4..len).ok_or(StarryError::InvalidInput)?;
-        visit(ty, data)?;
-        bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
-    }
-    Ok(())
-}
-
-fn value<const N: usize>(bytes: &[u8]) -> StarryResult<[u8; N]> {
-    bytes.try_into().map_err(|_| StarryError::InvalidInput)
-}
 
 fn address(attrs: &[u8]) -> StarryResult<Ipv6Addr> {
     let mut local = None;
@@ -174,34 +153,4 @@ pub(super) fn update_route(
             })?;
     }
     Ok(())
-}
-
-pub(super) fn push_route(out: &mut Vec<u8>, seq: u32, pid: u32, route: &RouteInfo) {
-    let IpCidr::Ipv6(dst, dst_len) = route.filter else {
-        return;
-    };
-    let mut body = Vec::new();
-    push_struct(
-        &mut body,
-        &RtMsg {
-            family: AF_INET6,
-            dst_len,
-            src_len: 0,
-            tos: 0,
-            table: RT_TABLE_MAIN,
-            protocol: RTPROT_BOOT,
-            scope: RT_SCOPE_UNIVERSE,
-            ty: RTN_UNICAST,
-            flags: 0,
-        },
-    );
-    if dst_len != 0 {
-        push_attr(&mut body, RTA_DST, &dst.octets());
-    }
-    if let Some(IpAddr::V6(gateway)) = route.via {
-        push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
-    }
-    push_attr(&mut body, RTA_OIF, &route.interface_id.get().to_ne_bytes());
-    push_attr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
-    push_nl_message(out, RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body);
 }

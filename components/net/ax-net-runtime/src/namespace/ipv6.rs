@@ -2,7 +2,7 @@
 //! and its on-link prefix together so ND and routing see the same binding.
 use super::*;
 
-fn subnet(address: Ipv6Addr, prefix: u8) -> NetResult<Ipv6Addr> {
+pub(super) fn subnet(address: Ipv6Addr, prefix: u8) -> NetResult<Ipv6Addr> {
     if prefix > 128 {
         return Err(NetError::InvalidInput);
     }
@@ -14,25 +14,6 @@ impl NetworkNamespace {
     /// Returns the addresses currently assigned to each interface, including SLAAC.
     pub fn ipv6_addresses(&self) -> Vec<(InterfaceId, Ipv6Addr, u8)> {
         self.control.routes.read().ipv6_addresses().collect()
-    }
-
-    /// Returns the routing table in lookup order with destinations in network form.
-    pub fn routes(&self) -> Vec<RouteInfo> {
-        self.control
-            .routes
-            .read()
-            .routes()
-            .copied()
-            .map(|mut route| {
-                route.filter = match route.filter {
-                    IpCidr::Ipv4(cidr) => cidr.network().into(),
-                    IpCidr::Ipv6(ip, bits) => {
-                        IpCidr::Ipv6(subnet(ip, bits).expect("validated prefix"), bits)
-                    }
-                };
-                route
-            })
-            .collect()
     }
 
     /// Assigns a static unicast address and its connected route.

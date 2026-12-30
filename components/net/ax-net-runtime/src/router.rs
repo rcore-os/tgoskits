@@ -40,6 +40,7 @@ pub(crate) type SharedRouteTable = Arc<RawSpinRwLock<RouteTable>>;
 
 struct DeviceHandle {
     inner: Box<dyn Device>,
+    control: Option<crate::queue_runtime::LinkControl>,
     interface_id: InterfaceId,
     name: String,
     stats: NetDevStats,
@@ -66,6 +67,7 @@ impl DeviceHandle {
             name,
             interface_id,
             inner,
+            control: None,
             pending: VecDeque::new(),
             ipv6: Default::default(),
             ipv6_metric: 100,
@@ -163,6 +165,36 @@ impl Router {
         self.devices
             .push(Some(DeviceHandle::new(interface_id, device)));
         self.devices.len() - 1
+    }
+
+    pub(crate) fn bind_control(
+        &mut self,
+        id: InterfaceId,
+        control: crate::queue_runtime::LinkControl,
+    ) {
+        let device = self
+            .devices
+            .iter_mut()
+            .flatten()
+            .find(|device| device.interface_id == id)
+            .expect("published device has a router slot");
+        assert!(device.control.is_none());
+        device.control = Some(control);
+    }
+
+    pub(crate) fn set_rx_mode(
+        &mut self,
+        id: InterfaceId,
+        mode: crate::NetRxMode,
+    ) -> crate::NetResult {
+        self.devices
+            .iter_mut()
+            .flatten()
+            .find(|device| device.interface_id == id)
+            .and_then(|device| device.control.as_mut())
+            .ok_or(crate::NetError::OperationNotSupported)?
+            .set_rx_mode(mode)
+            .map_err(crate::map_driver_net_error)
     }
 
     pub(crate) fn rename_device(&mut self, id: InterfaceId, name: String) {

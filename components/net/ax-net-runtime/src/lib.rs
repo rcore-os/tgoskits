@@ -101,12 +101,20 @@ use self::{
 };
 
 static ROOT: OnceLock<Arc<NetworkNamespace>> = OnceLock::new();
-static QUEUE_RUNTIME: OnceLock<Mutex<Option<NetworkQueueRuntime>>> = OnceLock::new();
+static QUEUE_DIRECTORY: OnceLock<queue_runtime::QueueDirectory> = OnceLock::new();
+
+// Boot publishes the join handles and device leases together. Only the
+// terminal handoff can take them. No service path borrows this state.
+struct ShutdownResources {
+    primary: ax_task::thread::ThreadHandle,
+    workers: Vec<ax_task::thread::ThreadHandle>,
+    queues: NetworkQueueRuntime,
+}
+static SHUTDOWN: OnceLock<atomic_take::AtomicTake<ShutdownResources>> = OnceLock::new();
 static WIFI_INTERFACES: OnceLock<Vec<WifiInterfaceControl>> = OnceLock::new();
 static WIFI_ENTROPY: OnceLock<Mutex<WifiEntropy>> = OnceLock::new();
 static PROTOCOL_POLL: ProtocolPollRuntime = ProtocolPollRuntime::new();
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
-static PROTOCOL_EXECUTOR: Mutex<Option<ax_task::thread::ThreadHandle>> = Mutex::new(None);
 static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
 type DeferredPollEntry = (Arc<PollSet>, IoEvents);
 static DEFERRED_POLL_WAKES: LazyLock<concurrent_queue::ConcurrentQueue<DeferredPollEntry>> =
@@ -394,12 +402,19 @@ pub fn init_network(
     }
     let dhcp_enabled = service.dhcp_enabled();
     let protocol_owner_cpu = queue_runtime.protocol_owner_cpu();
-    namespace::prepare_workers(protocol_owner_cpu);
-    queue_runtime.bind_published_interfaces(published_interfaces);
+    let workers = namespace::prepare_workers(protocol_owner_cpu);
+    let directory = queue_runtime.publish(&published_interfaces, &mut service.router);
     ROOT.call_once(|| NetworkNamespace::from_parts(control, service));
     WIFI_INTERFACES.call_once(|| wifi_interfaces);
-    QUEUE_RUNTIME.call_once(|| Mutex::new_initialized(Some(queue_runtime)));
-    start_protocol_executor(protocol_owner_cpu);
+    QUEUE_DIRECTORY.call_once(|| directory);
+    let primary = start_protocol_executor(protocol_owner_cpu);
+    SHUTDOWN.call_once(|| {
+        atomic_take::AtomicTake::new(ShutdownResources {
+            primary,
+            workers,
+            queues: queue_runtime,
+        })
+    });
     if dhcp_enabled {
         wait_for_dhcp_bootstrap();
     }
@@ -551,13 +566,10 @@ pub fn init_vsock(
         warn!("  No vsock device found!");
         return Ok(());
     }
-    let owner_cpu = QUEUE_RUNTIME
+    let owner_cpu = QUEUE_DIRECTORY
         .get()
-        .expect("vsock initialization requires the network queue runtime")
-        .lock()
-        .as_ref()
         .ok_or(VsockRuntimeError::InvalidTopology)?
-        .protocol_owner_cpu();
+        .protocol_owner_cpu;
     if !active_cpus.contains(ax_task::sched::CpuId::new(owner_cpu as u32)) {
         return Err(VsockRuntimeError::InvalidTopology);
     }
@@ -590,11 +602,10 @@ fn drain_deferred_poll_wakes() {
 /// Reports the physical queues bound to a root-namespace interface.
 /// Virtual interfaces and unpublished devices have no physical channels.
 pub fn net_channel_info(interface: InterfaceId) -> Option<NetChannelInfo> {
-    QUEUE_RUNTIME
-        .get()?
-        .lock()
-        .as_ref()?
-        .channel_info(interface)
+    if SHUTDOWN_STARTED.load(Ordering::Acquire) {
+        return None;
+    }
+    QUEUE_DIRECTORY.get()?.channel_info(interface)
 }
 
 /// Returns one snapshot per surviving poll group.
@@ -608,12 +619,12 @@ pub fn net_channel_info(interface: InterfaceId) -> Option<NetChannelInfo> {
 /// configuration, or initialization that has not finished), so an empty list
 /// means "nothing to report", not "no queues exist".
 pub fn net_queue_snapshots() -> Vec<NetQueueSnapshot> {
-    QUEUE_RUNTIME.get().map_or_else(Vec::new, |runtime| {
-        runtime
-            .lock()
-            .as_ref()
-            .map_or_else(Vec::new, NetworkQueueRuntime::queue_snapshots)
-    })
+    if SHUTDOWN_STARTED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    QUEUE_DIRECTORY
+        .get()
+        .map_or_else(Vec::new, queue_runtime::QueueDirectory::snapshots)
 }
 
 /// Applies a receive filtering mode to the interface `id`.
@@ -624,13 +635,9 @@ pub fn net_queue_snapshots() -> Vec<NetQueueSnapshot> {
 /// reports [`NetError::OperationNotSupported`], allowing a caller to try a
 /// different interface.
 pub fn set_interface_rx_mode(id: InterfaceId, mode: NetRxMode) -> NetResult {
-    let runtime = QUEUE_RUNTIME.get().ok_or(NetError::NoSuchDevice)?;
-    runtime
-        .lock()
-        .as_mut()
+    ROOT.get()
         .ok_or(NetError::NoSuchDevice)?
-        .set_interface_rx_mode(id, mode)
-        .map_err(map_driver_net_error)
+        .configure(id, move |service| service.router.set_rx_mode(id, mode))
 }
 
 /// `rtentry_to_fib_config` rejects a destination with host bits set.
@@ -645,7 +652,7 @@ fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cid
     Ok(cidr)
 }
 
-fn start_protocol_executor(owner_cpu: usize) {
+fn start_protocol_executor(owner_cpu: usize) -> ax_task::thread::ThreadHandle {
     PROTOCOL_AFFINITY_STATUS.store(0, Ordering::Release);
     let mut affinity = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
     assert!(
@@ -663,15 +670,15 @@ fn start_protocol_executor(owner_cpu: usize) {
             namespace::worker::run(0, &PROTOCOL_POLL);
         })
         .unwrap_or_else(|error| panic!("failed to spawn network protocol executor: {error}"));
-    *PROTOCOL_EXECUTOR.lock() = Some(worker);
     while PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire) == 0 {
         yield_network_thread();
     }
     assert_eq!(
         PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire),
         1,
-        "failed to pin the unique network protocol executor to CPU {owner_cpu}"
+        "failed to pin the primary network protocol executor to CPU {owner_cpu}"
     );
+    worker
 }
 
 /// Permanently stops the protocol and device executors for a kernel handoff.
@@ -683,23 +690,28 @@ pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
     if SHUTDOWN_STARTED.swap(true, Ordering::AcqRel) {
         return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
     }
-    // The protocol owner performs one final poll for pending sends/closes.
-    // Its stop state also bounds that drain under continuous external traffic.
-    namespace::shutdown_workers()?;
+    let Some(ShutdownResources {
+        primary,
+        workers,
+        mut queues,
+    }) = SHUTDOWN.get().and_then(atomic_take::AtomicTake::take)
+    else {
+        return Ok(());
+    };
+    // Stop the flow producers, then let the primary finish deferred wakes.
+    // A failed join leaves the device owner unknown and precludes DMA reset.
+    namespace::stop_workers();
+    let mut result = Ok(());
+    for worker in workers {
+        result = result.and(worker.join().map(|_| ()));
+    }
     PROTOCOL_POLL.stop();
-    let worker = PROTOCOL_EXECUTOR.lock().take();
-    if let Some(worker) = worker {
-        worker.join().map_err(NetworkRuntimeError::WorkerJoin)?;
+    result = result.and(primary.join().map(|_| ()));
+    if let Err(error) = result {
+        core::mem::forget(queues);
+        return Err(NetworkRuntimeError::WorkerJoin(error));
     }
-    let runtime = QUEUE_RUNTIME
-        .get()
-        .and_then(|runtime| runtime.lock().take());
-    if let Some(mut runtime) = runtime {
-        // Never join a worker while holding a mutex it could reach through
-        // diagnostics or an installed queue observer.
-        runtime.shutdown()?;
-    }
-    Ok(())
+    queues.shutdown()
 }
 
 /// Returns the list of configured DNS servers.

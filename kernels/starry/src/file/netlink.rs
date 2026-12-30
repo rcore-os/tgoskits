@@ -28,12 +28,14 @@ use alloc::{
 };
 use core::{
     mem::size_of,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_lazyinit::LazyLock;
-use ax_net_runtime::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
+use ax_net_runtime::{
+    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo, options::UnixCredentials,
+};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
@@ -94,6 +96,13 @@ const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_F_CLONED: u32 = 0x200;
+const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+const RTA_UID: u16 = 25;
+const RT_SCOPE_LINK: u8 = 253;
+const RT_TABLE_LOCAL: u8 = 255;
+const RTPROT_KERNEL: u8 = 2;
+const RTN_LOCAL: u8 = 2;
 const RTM_F_PREFIX: u32 = 0x800;
 
 const AF_UNSPEC: u8 = 0;
@@ -649,26 +658,13 @@ impl NetlinkSocket {
                 }
             }
             RTM_GETROUTE => {
-                if !is_dump_request(header.flags) {
-                    push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                if let Err(err) = get_routes(&self.network, &header, payload, pid, &mut response) {
+                    push_nlmsg_error_from_ax(&mut response, request, pid, err);
                     return Some(response);
                 }
-                let route = match parse_route_request(request, &header) {
-                    Ok(route) => route,
-                    Err(err) => {
-                        push_nlmsg_error_from_ax(&mut response, request, pid, err);
-                        return Some(response);
-                    }
-                };
-                if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
-                    for route in self.network.default_routes() {
-                        push_default_route_message(&mut response, header.seq, pid, &route);
-                    }
-                }
-                if matches!(route.family, AF_UNSPEC | AF_INET6) && route.flags & RTM_F_PREFIX == 0 {
-                    for route in self.network.runtime().routes() {
-                        ipv6::push_route(&mut response, header.seq, pid, &route);
-                    }
+                if !is_dump_request(header.flags) {
+                    return Some(response);
                 }
             }
             RTM_NEWLINK | RTM_SETLINK | RTM_NEWROUTE | RTM_DELROUTE => {
@@ -1095,43 +1091,148 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
     push_nl_message(out, RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body);
 }
 
-fn push_default_route_message(
-    out: &mut Vec<u8>,
-    seq: u32,
-    pid: u32,
-    route: &ax_net_runtime::RouteInfo,
-) {
-    let Some(gateway) = route.via else {
-        return;
-    };
-    let core::net::IpAddr::V4(gateway) = gateway else {
-        return;
-    };
-    let core::net::IpAddr::V4(source) = route.source else {
-        return;
-    };
+fn push_ip_attr(body: &mut Vec<u8>, ty: u16, address: IpAddr) {
+    match address {
+        IpAddr::V4(ip) => push_attr(body, ty, &ip.octets()),
+        IpAddr::V6(ip) => push_attr(body, ty, &ip.octets()),
+    }
+}
 
+fn push_route(out: &mut Vec<u8>, header: &NlMsgHdr, pid: u32, route: &RouteInfo, uid: Option<u32>) {
+    let dump = is_dump_request(header.flags);
+    let (family, destination) = match route.filter {
+        IpCidr::Ipv4(cidr) => (AF_INET, IpAddr::V4(cidr.address())),
+        IpCidr::Ipv6(ip, _) => (AF_INET6, IpAddr::V6(ip)),
+    };
+    let local = route.interface_id == InterfaceId::LOOPBACK;
+    let dst_len = route.filter.prefix_len();
+    let scope = if local {
+        RT_SCOPE_HOST
+    } else if dump && family == AF_INET && route.via.is_none() {
+        RT_SCOPE_LINK
+    } else {
+        RT_SCOPE_UNIVERSE
+    };
     let mut body = Vec::new();
     push_struct(
         &mut body,
         &RtMsg {
-            family: AF_INET,
-            dst_len: 0,
+            family,
+            dst_len,
             src_len: 0,
             tos: 0,
-            table: RT_TABLE_MAIN,
-            protocol: RTPROT_BOOT,
-            scope: RT_SCOPE_UNIVERSE,
-            ty: RTN_UNICAST,
-            flags: 0,
+            table: if local { RT_TABLE_LOCAL } else { RT_TABLE_MAIN },
+            protocol: if local {
+                RTPROT_KERNEL
+            } else if !dump && family == AF_INET {
+                0
+            } else {
+                RTPROT_BOOT
+            },
+            scope,
+            ty: if local { RTN_LOCAL } else { RTN_UNICAST },
+            flags: if !dump && family == AF_INET {
+                RTM_F_CLONED
+            } else {
+                0
+            },
         },
     );
-    push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+    if dst_len != 0 {
+        push_ip_attr(&mut body, RTA_DST, destination);
+    }
+    if let Some(gateway) = route.via {
+        push_ip_attr(&mut body, RTA_GATEWAY, gateway);
+    }
     push_attr(&mut body, RTA_OIF, &route.interface_id.get().to_ne_bytes());
-    push_attr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
-    push_attr(&mut body, RTA_PREFSRC, &source.octets());
+    if dump || family == AF_INET6 {
+        push_attr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
+    }
+    if !route.source.is_unspecified() {
+        push_ip_attr(&mut body, RTA_PREFSRC, route.source);
+    }
+    if let Some(uid) = uid {
+        push_attr(&mut body, RTA_UID, &uid.to_ne_bytes());
+    }
+    push_nl_message(
+        out,
+        RTM_NEWROUTE,
+        if dump { NLM_F_MULTI } else { 0 },
+        header.seq,
+        pid,
+        &body,
+    );
+}
 
-    push_nl_message(out, RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body);
+fn get_routes(
+    network: &NetNamespaceView,
+    header: &NlMsgHdr,
+    payload: &[u8],
+    pid: u32,
+    out: &mut Vec<u8>,
+) -> StarryResult {
+    if is_dump_request(header.flags) {
+        // Legacy dumps may carry only rtgenmsg. Table and attribute filters
+        // require NETLINK_GET_STRICT_CHK, which is not exposed here.
+        let &family = payload.first().ok_or(StarryError::InvalidInput)?;
+        if let Ok((route, _)) = route_header(payload)
+            && route.flags & RTM_F_PREFIX != 0
+        {
+            return Ok(());
+        }
+        for route in network.runtime().routes() {
+            if matches!(
+                (family, route.filter),
+                (AF_UNSPEC, _) | (AF_INET, IpCidr::Ipv4(_)) | (AF_INET6, IpCidr::Ipv6(..))
+            ) {
+                push_route(out, header, pid, &route, None);
+            }
+        }
+        return Ok(());
+    }
+    let (route, attrs) = route_header(payload)?;
+    let host_len = match route.family {
+        AF_INET => 32,
+        AF_INET6 => 128,
+        _ => return Err(Errno::EAFNOSUPPORT.into()),
+    };
+    if route.dst_len != 0 && route.dst_len != host_len {
+        return Err(StarryError::InvalidInput);
+    }
+    if route.src_len != 0
+        || route.tos != 0
+        || route.table != 0
+        || route.protocol != 0
+        || route.scope != 0
+        || route.ty != 0
+        || route.flags & !RTM_F_LOOKUP_TABLE != 0
+    {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let mut dst = None;
+    let mut output = None;
+    let mut uid = None;
+    attributes(attrs, |ty, data| {
+        match ty {
+            RTA_DST => {
+                dst = Some(if route.family == AF_INET {
+                    IpAddr::from(value::<4>(data)?)
+                } else {
+                    IpAddr::from(value::<16>(data)?)
+                })
+            }
+            RTA_OIF => output = Some(InterfaceId::new(u32::from_ne_bytes(value(data)?))),
+            // The namespace has one routing table and no UID-specific rules.
+            RTA_UID => uid = Some(u32::from_ne_bytes(value(data)?)),
+            _ => return Err(StarryError::OperationNotSupported),
+        }
+        Ok(())
+    })?;
+    let route = network
+        .runtime()
+        .lookup_route(dst.ok_or(StarryError::InvalidInput)?, output)?;
+    push_route(out, header, pid, &route, uid);
+    Ok(())
 }
 
 fn push_ctrl_family(out: &mut Vec<u8>, seq: u32, pid: u32, multi: bool) {
@@ -1216,13 +1317,18 @@ fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
     Ok(())
 }
 
-fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
-    net::require_net_admin(network, &current_user_task())?;
+fn route_header(payload: &[u8]) -> StarryResult<(RtMsg, &[u8])> {
     let (header, attrs) = payload
         .split_at_checked(size_of::<RtMsg>())
         .ok_or(StarryError::InvalidInput)?;
     // SAFETY: the checked header consists only of integer fields.
     let route = unsafe { header.as_ptr().cast::<RtMsg>().read_unaligned() };
+    Ok((route, attrs))
+}
+
+fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (route, attrs) = route_header(payload)?;
     if !matches!(route.family, AF_INET | AF_INET6) {
         return Err(Errno::EAFNOSUPPORT.into());
     }
@@ -1331,25 +1437,24 @@ fn parse_addr_filter(payload: &[u8]) -> AddrFilter {
     }
 }
 
-struct RouteDumpRequest {
-    family: u8,
-    flags: u32,
+/// Check the entire attribute stream before mutating the namespace. A malformed
+/// optional gateway must never turn an indirect route into a direct one.
+fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> StarryResult) -> StarryResult {
+    while !bytes.is_empty() {
+        let [a, b, c, d, ..] = bytes else {
+            return Err(StarryError::InvalidInput);
+        };
+        let len = usize::from(u16::from_ne_bytes([*a, *b]));
+        let ty = u16::from_ne_bytes([*c, *d]);
+        let data = bytes.get(4..len).ok_or(StarryError::InvalidInput)?;
+        visit(ty, data)?;
+        bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    Ok(())
 }
 
-fn parse_route_request(request: &[u8], header: &NlMsgHdr) -> StarryResult<RouteDumpRequest> {
-    let message_len = header.len as usize;
-    let payload = request
-        .get(size_of::<NlMsgHdr>()..message_len)
-        .ok_or(StarryError::InvalidInput)?;
-    let &family = payload.first().ok_or(StarryError::InvalidInput)?;
-    // Legacy FIB dumps require only rtgenmsg's family byte. Linux reads
-    // flags only from a complete rtmsg; table and attributes are filters
-    // only with NETLINK_GET_STRICT_CHK, which is not exposed here.
-    let flags = match payload.get(core::mem::offset_of!(RtMsg, flags)..) {
-        Some([a, b, c, d, ..]) => u32::from_ne_bytes([*a, *b, *c, *d]),
-        _ => 0,
-    };
-    Ok(RouteDumpRequest { family, flags })
+fn value<const N: usize>(bytes: &[u8]) -> StarryResult<[u8; N]> {
+    bytes.try_into().map_err(|_| StarryError::InvalidInput)
 }
 
 fn parse_link_filter(request: &[u8]) -> LinkFilter {

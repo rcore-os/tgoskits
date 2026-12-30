@@ -1,8 +1,8 @@
 //! Protocol-side Ethernet frame-port contract.
 //!
-//! Hardware queue ownership lives in the queue runtime.  The single protocol
-//! executor only sees move-only DMA tokens exchanged through bounded SPSC
-//! rings; it never calls a NIC queue or an IRQ endpoint directly.
+//! The queue runtime owns hardware queues. Each link owner sees move-only
+//! DMA tokens exchanged through bounded SPSC rings and never calls a NIC
+//! queue or an IRQ endpoint directly.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 

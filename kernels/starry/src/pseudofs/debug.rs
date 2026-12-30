@@ -122,7 +122,7 @@ const NET_QUEUE_COLUMNS: [&str; 24] = [
 ///
 /// The first column is the device's discovery order, which is not the published
 /// interface order shown by the `interface` column.  A field that has no value
-/// yet (interface not bound, CPU never recorded) reads as `-`, and a body with
+/// yet (name unavailable, CPU never recorded) reads as `-`, and a body with
 /// nothing but the header means the runtime has not been published.  This is a
 /// diagnostic view, not a stable ABI.
 fn render_net_queue() -> alloc::string::String {
@@ -149,9 +149,7 @@ fn render_queue_snapshots(
     for snapshot in snapshots {
         let identity = snapshot.identity;
         let stats = snapshot.stats;
-        let interface = snapshot
-            .interface
-            .and_then(&resolve_interface)
+        let interface = resolve_interface(snapshot.interface)
             .unwrap_or_else(|| alloc::string::String::from("-"));
         write!(
             output,
@@ -1414,7 +1412,7 @@ mod net_queue_tests {
         }
     }
 
-    fn snapshot(interface: Option<InterfaceId>, stats: NetQueueStats) -> NetQueueSnapshot {
+    fn snapshot(interface: InterfaceId, stats: NetQueueStats) -> NetQueueSnapshot {
         NetQueueSnapshot {
             identity: NetQueueIdentity {
                 discovery_order: 100,
@@ -1428,10 +1426,10 @@ mod net_queue_tests {
 
     #[test]
     fn net_queue_columns_match_the_header_and_every_counter_keeps_its_column() {
-        let rendered = render_queue_snapshots(
-            &[snapshot(Some(InterfaceId::new(2)), counters())],
-            |interface| (interface == InterfaceId::new(2)).then(|| String::from("eth0")),
-        );
+        let rendered =
+            render_queue_snapshots(&[snapshot(InterfaceId::new(2), counters())], |interface| {
+                (interface == InterfaceId::new(2)).then(|| String::from("eth0"))
+            });
 
         let mut lines = rendered.lines();
         let header = lines.next().expect("header line");
@@ -1488,11 +1486,11 @@ mod net_queue_tests {
         let mut stats = counters();
         stats.last_irq_cpu = None;
         stats.last_poll_cpu = None;
-        let rendered = render_queue_snapshots(&[snapshot(None, stats)], |_| None);
+        let rendered = render_queue_snapshots(&[snapshot(InterfaceId::new(2), stats)], |_| None);
 
         let record = rendered.lines().nth(1).expect("record line");
         let fields = record.split_whitespace().collect::<Vec<_>>();
-        assert_eq!(fields[2], "-", "unbound interface");
+        assert_eq!(fields[2], "-", "unavailable name");
         assert_eq!(fields[12], "-", "no IRQ CPU recorded");
         assert_eq!(fields[13], "-", "no poll CPU recorded");
     }

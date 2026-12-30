@@ -15,7 +15,7 @@ use crate::{
     EthernetAddress, Ipv4Cidr, Ipv4SendPacketInfo, NetError, NetResult,
     config::{
         DeviceBinding, DnsServerEntry, DnsSource, InterfaceFlags, InterfaceId, InterfaceInfo,
-        InterfaceKind, Ipv4InterfaceConfig, RouteInfo,
+        InterfaceKind, Ipv4InterfaceConfig,
     },
     consts::STANDARD_MTU,
     device::{ArpEntry, Device, TunShared, create_tap, create_tun, tap_mac},
@@ -153,10 +153,6 @@ impl NetControl {
                 address,
                 gateway: interface.gateway,
             })
-    }
-
-    pub fn default_routes(&self) -> Vec<RouteInfo> {
-        self.routes.read().default_routes()
     }
 
     pub fn owns(&self, ip: IpAddr) -> bool {

@@ -163,8 +163,4 @@ impl NetNamespaceView {
     pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net_runtime::InterfaceInfo> {
         self.runtime().interface_by_name(name)
     }
-
-    pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net_runtime::RouteInfo> {
-        self.runtime().default_routes().into_iter()
-    }
 }

@@ -2,7 +2,7 @@
 //!
 //! Every physical IRQ source is assigned to an affinity domain.  A domain's
 //! hard callbacks and queue processing run on one owner CPU; only move-only DMA
-//! tokens cross the SPSC boundary to the single protocol executor.
+//! tokens cross each SPSC boundary to its link owner.
 
 mod executor;
 mod notify;
@@ -353,11 +353,8 @@ struct RegisteredEndpoint {
 pub struct NetQueueSnapshot {
     /// Identity fixed when the group was built.
     pub identity: NetQueueIdentity,
-    /// Interface the group's device is published as.  The binding happens
-    /// before the runtime becomes reachable, so a published runtime reports
-    /// `Some` for every group; only a runtime that is still under
-    /// construction reports `None`.
-    pub interface: Option<InterfaceId>,
+    /// Publication binds every visible group to exactly one interface.
+    pub interface: InterfaceId,
     /// Counters of the group, read field by field; see [`NetQueueStats`] for
     /// what that does and does not guarantee.
     pub stats: NetQueueStats,
@@ -380,33 +377,60 @@ pub struct NetChannelInfo {
     pub tso: bool,
 }
 
-/// Live queue runtime.  Dropping it masks IRQs before stopping executors.
-pub struct NetworkQueueRuntime {
-    shutdown_started: bool,
-    registrations: Vec<Box<dyn PinnedNetIrqRegistration>>,
-    executors: Vec<ExecutorLease>,
-    group_states: Vec<Arc<PollGroupState>>,
-    _controls: Vec<Box<dyn rd_net::NetControlEndpoint>>,
-    wifi_handles: Vec<WifiRuntimeHandle>,
-    initial_wifi_policies: Vec<(usize, WifiLinkPolicy)>,
-    device_index_map: Vec<Option<usize>>,
-    /// Interfaces of the published devices, in published order; empty until
-    /// [`NetworkQueueRuntime::bind_published_interfaces`] runs.
-    published_interfaces: Vec<InterfaceId>,
-    protocol_owner_cpu: usize,
+type Endpoint = Box<dyn rd_net::NetControlEndpoint>;
+
+/// The router moves each endpoint to the same owner as its Ethernet port.
+/// On teardown the endpoint must outlive every IRQ registration and DMA queue.
+pub(crate) struct LinkControl {
+    endpoint: Option<Endpoint>,
+    returned: async_channel::Sender<Endpoint>,
 }
 
-impl NetworkQueueRuntime {
-    pub(crate) fn discovery_order(&self, device_index: usize) -> usize {
-        self.device_index_map
-            .iter()
-            .position(|&index| index == Some(device_index))
-            .expect("published network port must have a discovery order")
+impl LinkControl {
+    pub(crate) fn set_rx_mode(&mut self, mode: rd_net::NetRxMode) -> Result<(), NetError> {
+        self.endpoint
+            .as_mut()
+            .expect("live device control")
+            .set_rx_mode(mode)
     }
+}
 
-    /// Returns the CPU pinned to the single protocol executor.
-    pub fn protocol_owner_cpu(&self) -> usize {
-        self.protocol_owner_cpu
+impl Drop for LinkControl {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            // Exactly one preallocated slot per published device. The
+            // receiver is released only after all queue executors stop.
+            if let Err(error) = self.returned.try_send(endpoint) {
+                // An unexpected retirement failure cannot authorize unmasking
+                // or releasing an interrupt gate still reachable from DMA.
+                core::mem::forget(error);
+                log::error!("failed to retire network control endpoint");
+            }
+        }
+    }
+}
+
+/// Read-only metadata. Readers never borrow a control endpoint, an IRQ
+/// registration or a worker handle, including during terminal shutdown.
+pub(crate) struct QueueDirectory {
+    #[cfg(feature = "vsock")]
+    pub(crate) protocol_owner_cpu: usize,
+    groups: Vec<(InterfaceId, alloc::sync::Weak<PollGroupState>)>,
+}
+
+impl QueueDirectory {
+    pub(crate) fn snapshots(&self) -> Vec<NetQueueSnapshot> {
+        self.groups
+            .iter()
+            .filter_map(|(interface, group)| {
+                let state = group.upgrade()?;
+                Some(NetQueueSnapshot {
+                    identity: state.identity,
+                    interface: *interface,
+                    stats: state.stats.snapshot(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn channel_info(&self, interface: InterfaceId) -> Option<NetChannelInfo> {
@@ -414,10 +438,11 @@ impl NetworkQueueRuntime {
         let mut info = NetChannelInfo::default();
         let mut rx_valid = true;
         let mut tx_caps = None;
-        for state in &self.group_states {
-            if self.interface_of(state.identity.discovery_order) != Some(interface) {
+        for (id, state) in &self.groups {
+            if *id != interface {
                 continue;
             }
+            let state = state.upgrade()?;
             match (state.rx_checksum, state.tx_features) {
                 (Some(_), Some(_)) => info.combined += 1,
                 (Some(_), None) => info.rx += 1,
@@ -440,78 +465,76 @@ impl NetworkQueueRuntime {
         info.tso = caps.intersection(Caps::TSO_IPV4.union(Caps::TSO_IPV6)) != Caps::NONE;
         Some(info)
     }
+}
 
-    /// Returns one snapshot per surviving poll group, currently in the order
-    /// the groups were built.  The order is not a contract: identify a group
-    /// by its [`NetQueueIdentity`] rather than by position.
-    pub fn queue_snapshots(&self) -> Vec<NetQueueSnapshot> {
-        self.group_states
+/// Live queue runtime.  Dropping it masks IRQs before stopping executors.
+pub struct NetworkQueueRuntime {
+    shutdown_started: bool,
+    registrations: Vec<Box<dyn PinnedNetIrqRegistration>>,
+    executors: Vec<ExecutorLease>,
+    group_states: Vec<Arc<PollGroupState>>,
+    controls: Vec<Endpoint>,
+    // The receiver keeps IRQ gates alive after protocol workers retire.
+    returned: Option<async_channel::Receiver<Endpoint>>,
+    wifi_handles: Vec<WifiRuntimeHandle>,
+    initial_wifi_policies: Vec<(usize, WifiLinkPolicy)>,
+    device_index_map: Vec<Option<usize>>,
+    protocol_owner_cpu: usize,
+}
+
+impl NetworkQueueRuntime {
+    pub(crate) fn discovery_order(&self, device_index: usize) -> usize {
+        self.device_index_map
             .iter()
-            .map(|state| NetQueueSnapshot {
-                identity: state.identity,
-                interface: self.interface_of(state.identity.discovery_order),
-                stats: state.stats.snapshot(),
-            })
-            .collect()
+            .position(|&index| index == Some(device_index))
+            .expect("published network port must have a discovery order")
     }
 
-    /// Resolves the interface of the device a group belongs to.  A device that
-    /// was not published, or a runtime that has not bound its interfaces yet,
-    /// has no interface to report.
-    ///
-    /// The lookups stay tolerant rather than panicking: a diagnostic read must
-    /// not be able to take the kernel down.  A binding that does not match the
-    /// published devices is a caller contract violation, checked by
-    /// `bind_published_interfaces` in debug builds.
-    fn interface_of(&self, discovery_order: usize) -> Option<InterfaceId> {
-        let published_order = (*self.device_index_map.get(discovery_order)?)?;
-        self.published_interfaces.get(published_order).copied()
+    /// Returns the CPU for the primary protocol worker.
+    pub fn protocol_owner_cpu(&self) -> usize {
+        self.protocol_owner_cpu
     }
 
-    /// Applies a receive filtering mode to the published interface `id`.
-    ///
-    /// The request is routed to that interface's own control endpoint, so the
-    /// capability and register window belong to the exact device bound to the
-    /// interface: no probe-order or name lookup can flip the filter on another
-    /// port. A driver without an address-filter control reports
-    /// [`NetError::NotSupported`]; the caller may then try another interface.
-    pub fn set_interface_rx_mode(
+    /// Publish stable queue identities and transfer each controller once.
+    /// The runtime itself remains private to the terminal shutdown path.
+    pub(crate) fn publish(
         &mut self,
-        id: InterfaceId,
-        mode: rd_net::NetRxMode,
-    ) -> Result<(), NetError> {
-        let published_order = self
-            .published_interfaces
-            .iter()
-            .position(|interface| *interface == id)
-            .ok_or(NetError::NotSupported)?;
-        let control = self
-            ._controls
-            .get_mut(published_order)
-            .ok_or(NetError::NotSupported)?;
-        control.set_rx_mode(mode)
-    }
-
-    /// Binds the interface of every published device, in published order.
-    ///
-    /// `init_network` calls this exactly once, after the devices are published
-    /// and before the runtime becomes reachable through the crate-level
-    /// accessor; the binding is immutable for every subsequent reader.  The
-    /// caller must pass one interface per published device and keep the order,
-    /// so that `published_interfaces[published_order]` is the interface of the
-    /// device the startup prune published at that position.
-    pub(crate) fn bind_published_interfaces(&mut self, interfaces: Vec<InterfaceId>) {
-        debug_assert_eq!(
+        interfaces: &[InterfaceId],
+        router: &mut crate::router::Router,
+    ) -> QueueDirectory {
+        assert_eq!(interfaces.len(), self.controls.len());
+        assert_eq!(
             interfaces.len(),
-            self.device_index_map.iter().flatten().count(),
-            "every published device must bind exactly one interface"
+            self.device_index_map.iter().flatten().count()
         );
-        for state in &self.group_states {
-            let order = self.device_index_map[state.identity.discovery_order]
-                .expect("active group has a published device");
-            state.bind_protocol_owner(crate::namespace::physical_owner(order));
+        let groups = self
+            .group_states
+            .iter()
+            .map(|state| {
+                let order = self.device_index_map[state.identity.discovery_order]
+                    .expect("active group has a published device");
+                state.bind_protocol_owner(crate::namespace::physical_owner(order));
+                (interfaces[order], Arc::downgrade(state))
+            })
+            .collect();
+        if !interfaces.is_empty() {
+            let (return_to_runtime, returned) = async_channel::bounded(interfaces.len());
+            self.returned = Some(returned);
+            for (&id, endpoint) in interfaces.iter().zip(core::mem::take(&mut self.controls)) {
+                router.bind_control(
+                    id,
+                    LinkControl {
+                        endpoint: Some(endpoint),
+                        returned: return_to_runtime.clone(),
+                    },
+                );
+            }
         }
-        self.published_interfaces = interfaces;
+        QueueDirectory {
+            #[cfg(feature = "vsock")]
+            protocol_owner_cpu: self.protocol_owner_cpu,
+            groups,
+        }
     }
 
     pub(crate) fn wifi_handle(&self, device_index: usize) -> Option<WifiRuntimeHandle> {
@@ -555,7 +578,8 @@ impl NetworkQueueRuntime {
         let irq_synchronized = release_registrations(core::mem::take(&mut self.registrations));
         let runtime_side_resources = (
             core::mem::take(&mut self.group_states),
-            core::mem::take(&mut self._controls),
+            core::mem::take(&mut self.controls),
+            self.returned.take(),
             core::mem::take(&mut self.wifi_handles),
         );
         for executor in self.executors.iter().rev() {
@@ -1068,11 +1092,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             registrations,
             executors,
             group_states,
-            _controls: controls,
+            controls,
+            returned: None,
             wifi_handles,
             initial_wifi_policies: Vec::new(),
             device_index_map,
-            published_interfaces: Vec::new(),
             protocol_owner_cpu,
         };
         for (handle, transaction) in startup_transactions {
@@ -1086,7 +1110,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     .push((handle.device_index(), policy));
             }
         }
-        for (control, mac) in runtime._controls.iter_mut().zip(port_macs) {
+        for (control, mac) in runtime.controls.iter_mut().zip(port_macs) {
             let address = control.mac_address()?;
             *mac.lock_irqsave() = address;
         }
