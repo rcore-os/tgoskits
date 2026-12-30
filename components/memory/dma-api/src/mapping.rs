@@ -158,6 +158,13 @@ pub struct DmaCpuAccess {
     _reservation: MemoryReservation,
 }
 
+impl DmaCpuAccess {
+    /// Whether this CPU reservation guards the exact provided storage gate.
+    pub fn belongs_to(&self, gate: &Arc<DmaMemoryAccess>) -> bool {
+        Arc::ptr_eq(&self._reservation.gate, gate)
+    }
+}
+
 /// Which gate slot one reservation holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReservationKind {

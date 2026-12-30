@@ -11,7 +11,8 @@ use ax_mm::{CpuSync, MmError, SharedBuffer};
 use axfs_ng_vfs::VfsError;
 use axpoll::{IoEvents, Pollable};
 use dma_api::{
-    ByteRange, CpuMemoryType, DeviceDma, DmaAccessError, DmaDirection, DmaError, DmaMapping,
+    ByteRange, CpuMemoryType, DeviceDma, DmaAccessError, DmaCpuAccess, DmaDirection, DmaError,
+    DmaMapping,
 };
 use linux_raw_sys::general::DMA_BUF_MAGIC;
 
@@ -87,6 +88,16 @@ impl DmaBufAlloc {
     }
 }
 
+enum CpuAccessState {
+    Idle,
+    Starting,
+    Active {
+        direction: core::ffi::c_int,
+        guard: DmaCpuAccess,
+    },
+    Ending,
+}
+
 pub struct DmaBufFile {
     alloc: Arc<DmaBufAlloc>,
     access: u32,
@@ -98,6 +109,9 @@ pub struct DmaBufFile {
     /// The exported private owner retains the allocation, never this wrapper,
     /// so the VFS fd and the DMA-BUF file do not form an ownership cycle.
     export: Mutex<Option<BufferRef>>,
+    /// Per-open-file CPU access session pairing `Begin` and `End` across
+    /// ioctls and shared by `dup`/`fork`.
+    cpu_access: Mutex<CpuAccessState>,
 }
 
 impl DmaBufFile {
@@ -195,9 +209,11 @@ impl DmaBufFile {
             }
             return Ok(mapping.clone());
         }
-        let mapping = self.alloc
-            .buffer
-            .attach_with_owner(dma, DmaDirection::Bidirectional, self.alloc.clone())?;
+        let mapping = self.alloc.buffer.attach_with_owner(
+            dma,
+            DmaDirection::Bidirectional,
+            self.alloc.clone(),
+        )?;
         *slot = Some((dma.clone(), mapping.clone()));
         Ok(mapping)
     }
@@ -235,6 +251,7 @@ impl DmaBufFile {
             #[cfg(feature = "jpeg")]
             jpeg: Mutex::new(None),
             export: Mutex::new(None),
+            cpu_access: Mutex::new(CpuAccessState::Idle),
         })
     }
 
@@ -266,6 +283,38 @@ impl DmaBufFile {
         })?;
         *cached = Some(buffer.clone());
         Ok(buffer)
+    }
+}
+
+impl Drop for DmaBufFile {
+    fn drop(&mut self) {
+        let state = core::mem::replace(self.cpu_access.get_mut(), CpuAccessState::Idle);
+        let CpuAccessState::Active { direction, guard } = state else {
+            return;
+        };
+        // Last file reference closing with an active CPU access session: flush
+        // dirty CPU bytes when not quarantined, then emit one paired End call.
+        if !self.is_quarantined() && (direction == 0 || direction == 1) {
+            let size = self.alloc.buffer.len().get();
+            if let Ok(range) = ByteRange::new(0, size, size) {
+                let _ = self.alloc.buffer.sync_range_with_access(
+                    &guard,
+                    CpuSync::PublishCpuWrites,
+                    range,
+                );
+            }
+        }
+        if let Ok(owner) = self.export_buffer() {
+            // SAFETY: paired with the active `Begin` recorded in this file;
+            // `owner` retains the reservation object across cleanup.
+            let _ = unsafe {
+                crate::compat::drm::buffer::dma_buf::dma_buf_end_cpu_access(
+                    owner.buffer().as_ptr(),
+                    direction,
+                )
+            };
+        }
+        drop(guard);
     }
 }
 
@@ -362,54 +411,40 @@ impl FileLike for DmaBufFile {
             return Err(StarryError::NotATty);
         }
         let flags = crate::mm::UserConstPtr::<u64>::from(arg).read(current)?;
-        let CpuSyncRequest {
-            phase,
-            action,
-            fence_direction,
-        } = decode_cpu_sync(flags)?;
-        check_begin_sync_allowed(phase, self.is_quarantined()).map_err(map_access_error)?;
+        let request = decode_cpu_sync(flags)?;
         // PRIME importers publish fences on this same reservation object.
-        // No file or allocator lock is held across an interruptible wait.
+        // Neither the export mutex nor `cpu_access` is held across waits.
         let owner = self.export_buffer()?;
+        let size = self.alloc.buffer.len().get();
+        let range = ByteRange::new(0, size, size).map_err(map_access_error)?;
         use crate::compat::drm::buffer::dma_buf::{
             dma_buf_begin_cpu_access, dma_buf_end_cpu_access,
         };
-        let sync = |action| -> StarryResult<()> {
-            let size = self.alloc.buffer.len().get();
-            let range = ByteRange::new(0, size, size).map_err(map_access_error)?;
-            self.alloc
-                .buffer
-                .sync_range(action, range)
-                .map_err(map_access_error)?;
-            Ok(())
-        };
-        if let Some(CpuSync::PublishCpuWrites) = action {
-            sync(CpuSync::PublishCpuWrites)?;
-        }
-        // SAFETY: This reference retains the reservation object used by PRIME
-        // throughout the wait. Neither the export mutex nor the access gate is held.
-        let result = unsafe {
-            match phase {
-                CpuAccessPhase::Begin => {
-                    dma_buf_begin_cpu_access(owner.buffer().as_ptr(), fence_direction)
-                }
-                CpuAccessPhase::End => {
-                    dma_buf_end_cpu_access(owner.buffer().as_ptr(), fence_direction)
-                }
-            }
-        };
-        if result == -crate::compat::drm::runtime::config::ERESTARTSYS {
-            return Err(StarryError::Interrupted);
-        }
-        if result < 0 {
-            return Err(crate::Errno::new(result.saturating_neg()).into());
-        }
-        // Recheck after the interruptible fence wait so `START|WRITE` cannot
-        // admit CPU access if the backing became quarantined while waiting.
-        check_begin_sync_allowed(phase, self.is_quarantined()).map_err(map_access_error)?;
-        if let Some(CpuSync::AcquireDeviceWrites) = action {
-            sync(CpuSync::AcquireDeviceWrites)?;
-        }
+        run_cpu_sync_session(
+            &self.cpu_access,
+            &request,
+            || self.is_quarantined(),
+            || self.alloc.buffer.try_cpu_access().map_err(map_access_error),
+            |guard, action| {
+                self.alloc
+                    .buffer
+                    .sync_range_with_access(guard, action, range)
+                    .map_err(map_access_error)
+            },
+            |direction| {
+                // SAFETY: `owner` keeps the reservation object alive; neither
+                // the export mutex nor the session mutex is held during wait.
+                let result =
+                    unsafe { dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction) };
+                map_dma_buf_wait_result(result)
+            },
+            |direction| {
+                // SAFETY: paired with a prior successful `Begin` of the exact
+                // same `direction`, while `owner` remains retained.
+                let result = unsafe { dma_buf_end_cpu_access(owner.buffer().as_ptr(), direction) };
+                map_dma_buf_wait_result(result)
+            },
+        )?;
         Ok(0)
     }
 
@@ -516,6 +551,113 @@ fn map_alloc_error(error: MmError) -> StarryError {
     }
 }
 
+trait CpuAccessLock {
+    fn with_state<R>(&self, f: impl FnOnce(&mut CpuAccessState) -> R) -> R;
+}
+
+impl CpuAccessLock for Mutex<CpuAccessState> {
+    fn with_state<R>(&self, f: impl FnOnce(&mut CpuAccessState) -> R) -> R {
+        let mut state = self.lock();
+        f(&mut state)
+    }
+}
+
+fn run_cpu_sync_session(
+    state_lock: &impl CpuAccessLock,
+    request: &CpuSyncRequest,
+    is_quarantined: impl Fn() -> bool,
+    acquire_guard: impl FnOnce() -> Result<DmaCpuAccess, VfsError>,
+    sync_with_guard: impl FnOnce(&DmaCpuAccess, CpuSync) -> Result<(), VfsError>,
+    begin_wait: impl FnOnce(core::ffi::c_int) -> StarryResult<()>,
+    end_wait: impl FnOnce(core::ffi::c_int) -> StarryResult<()>,
+) -> StarryResult<()> {
+    match request.phase {
+        CpuAccessPhase::Begin => {
+            let guard = state_lock.with_state(|state| {
+                if !matches!(*state, CpuAccessState::Idle) {
+                    return Err(StarryError::ResourceBusy);
+                }
+                check_begin_sync_allowed(CpuAccessPhase::Begin, is_quarantined())
+                    .map_err(map_access_error)?;
+                let guard = acquire_guard()?;
+                *state = CpuAccessState::Starting;
+                Ok(guard)
+            })?;
+            // State lock is released before waiting on fences.
+            if let Err(error) = begin_wait(request.fence_direction) {
+                state_lock.with_state(|state| *state = CpuAccessState::Idle);
+                drop(guard);
+                return Err(error);
+            }
+            // Begin succeeded; any subsequent failure must compensate with one
+            // matching End before resetting back to Idle.
+            let post_begin = check_begin_sync_allowed(CpuAccessPhase::Begin, is_quarantined())
+                .map_err(map_access_error)
+                .and_then(|()| match request.action {
+                    Some(CpuSync::AcquireDeviceWrites) => {
+                        sync_with_guard(&guard, CpuSync::AcquireDeviceWrites)
+                    }
+                    _ => Ok(()),
+                });
+            if let Err(error) = post_begin {
+                let _ = end_wait(request.fence_direction);
+                state_lock.with_state(|state| *state = CpuAccessState::Idle);
+                drop(guard);
+                return Err(error.into());
+            }
+            state_lock.with_state(|state| {
+                *state = CpuAccessState::Active {
+                    direction: request.fence_direction,
+                    guard,
+                };
+            });
+            Ok(())
+        }
+        CpuAccessPhase::End => {
+            let guard = state_lock.with_state(|state| {
+                match &*state {
+                    CpuAccessState::Idle => return Err(StarryError::InvalidInput),
+                    CpuAccessState::Starting | CpuAccessState::Ending => {
+                        return Err(StarryError::ResourceBusy);
+                    }
+                    CpuAccessState::Active { direction, .. }
+                        if *direction != request.fence_direction =>
+                    {
+                        return Err(StarryError::InvalidInput);
+                    }
+                    CpuAccessState::Active { .. } => {}
+                }
+                match core::mem::replace(state, CpuAccessState::Ending) {
+                    CpuAccessState::Active { guard, .. } => Ok(guard),
+                    _ => unreachable!(),
+                }
+            })?;
+            // Always pair End even when quarantined or when maintenance fails.
+            let sync_result = match request.action {
+                Some(CpuSync::PublishCpuWrites) => {
+                    sync_with_guard(&guard, CpuSync::PublishCpuWrites)
+                }
+                _ => Ok(()),
+            };
+            let wait_result = end_wait(request.fence_direction);
+            state_lock.with_state(|state| *state = CpuAccessState::Idle);
+            drop(guard);
+            sync_result?;
+            wait_result
+        }
+    }
+}
+
+fn map_dma_buf_wait_result(result: core::ffi::c_int) -> StarryResult<()> {
+    if result == -crate::compat::drm::runtime::config::ERESTARTSYS {
+        return Err(StarryError::Interrupted);
+    }
+    if result < 0 {
+        return Err(crate::Errno::new(result.saturating_neg()).into());
+    }
+    Ok(())
+}
+
 fn check_begin_sync_allowed(
     phase: CpuAccessPhase,
     quarantined: bool,
@@ -575,5 +717,141 @@ mod tests {
         ));
         assert!(check_begin_sync_allowed(CpuAccessPhase::Begin, false).is_ok());
         assert!(check_begin_sync_allowed(CpuAccessPhase::End, true).is_ok());
+    }
+
+    impl CpuAccessLock for std::sync::Mutex<CpuAccessState> {
+        fn with_state<R>(&self, f: impl FnOnce(&mut CpuAccessState) -> R) -> R {
+            let mut state = self.lock().unwrap();
+            f(&mut state)
+        }
+    }
+
+    #[test]
+    fn cpu_sync_session_pairs_begin_end_and_releases_lock_across_waits() {
+        let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let state = std::sync::Mutex::new(CpuAccessState::Idle);
+        let begin_count = core::sync::atomic::AtomicUsize::new(0);
+        let end_count = core::sync::atomic::AtomicUsize::new(0);
+
+        // Unmatched END fails with EINVAL and never calls underlying End.
+        let end_write = decode_cpu_sync(6).unwrap();
+        assert!(matches!(
+            run_cpu_sync_session(
+                &state,
+                &end_write,
+                || false,
+                || gate.try_cpu_access().map_err(map_access_error),
+                |_, _| Ok(()),
+                |_| unreachable!(),
+                |_| {
+                    end_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+            Err(StarryError::InvalidInput)
+        ));
+        assert_eq!(end_count.load(core::sync::atomic::Ordering::SeqCst), 0);
+
+        // START|WRITE acquires the access gate even though cache action is None,
+        // releases the state lock during fence wait, and blocks device readers.
+        let start_write = decode_cpu_sync(2).unwrap();
+        let locked_during_wait = core::sync::atomic::AtomicBool::new(true);
+        assert!(
+            run_cpu_sync_session(
+                &state,
+                &start_write,
+                || false,
+                || gate.try_cpu_access().map_err(map_access_error),
+                |_, _| unreachable!("START|WRITE has no cache action"),
+                |dir| {
+                    assert_eq!(dir, 1);
+                    locked_during_wait.store(
+                        state.try_lock().is_err(),
+                        core::sync::atomic::Ordering::SeqCst,
+                    );
+                    begin_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                |_| unreachable!(),
+            )
+            .is_ok()
+        );
+        assert!(!locked_during_wait.load(core::sync::atomic::Ordering::SeqCst));
+        assert!(gate.try_cpu_access().is_err(), "active write holds gate");
+
+        // Duplicate START returns EBUSY.
+        assert!(matches!(
+            run_cpu_sync_session(
+                &state,
+                &start_write,
+                || false,
+                || gate.try_cpu_access().map_err(map_access_error),
+                |_, _| Ok(()),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            ),
+            Err(StarryError::ResourceBusy)
+        ));
+
+        // Mismatched END direction returns EINVAL without dropping the session.
+        let end_read = decode_cpu_sync(5).unwrap();
+        assert!(matches!(
+            run_cpu_sync_session(
+                &state,
+                &end_read,
+                || false,
+                || unreachable!(),
+                |_, _| Ok(()),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            ),
+            Err(StarryError::InvalidInput)
+        ));
+        assert!(gate.try_cpu_access().is_err(), "session stayed active");
+
+        // Matching END works even when quarantined and does not clear quarantine.
+        assert!(matches!(
+            run_cpu_sync_session(
+                &state,
+                &end_write,
+                || true,
+                || unreachable!(),
+                |_, _| Err(VfsError::Io),
+                |_| unreachable!(),
+                |dir| {
+                    assert_eq!(dir, 1);
+                    end_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+            Err(StarryError::Vfs(VfsError::Io))
+        ));
+        assert_eq!(end_count.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert!(gate.try_cpu_access().is_ok(), "guard released after END");
+
+        // Begin success followed by AcquireDeviceWrites failure compensates with End.
+        let start_read = decode_cpu_sync(1).unwrap();
+        assert!(matches!(
+            run_cpu_sync_session(
+                &state,
+                &start_read,
+                || false,
+                || gate.try_cpu_access().map_err(map_access_error),
+                |_, _| Err(VfsError::Io),
+                |_| {
+                    begin_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                |dir| {
+                    assert_eq!(dir, 2);
+                    end_count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            ),
+            Err(StarryError::Vfs(VfsError::Io))
+        ));
+        assert_eq!(begin_count.load(core::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(end_count.load(core::sync::atomic::Ordering::SeqCst), 2);
+        assert!(matches!(*state.lock().unwrap(), CpuAccessState::Idle));
     }
 }

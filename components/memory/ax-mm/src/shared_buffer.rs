@@ -32,8 +32,8 @@ use ax_sync::RawSpinLock;
 use axklib::dma::DirectPagePlan;
 use dma_api::{
     ByteRange, CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency,
-    DmaDirection, DmaDomainId, DmaError, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
-    DmaPhysAddr, DmaPhysRun, DmaSegment, SharedBinding, SharedPages,
+    DmaCpuAccess, DmaDirection, DmaDomainId, DmaError, DmaMapping, DmaMappingBacking,
+    DmaMemoryAccess, DmaPhysAddr, DmaPhysRun, DmaSegment, SharedBinding, SharedPages,
 };
 
 use crate::{MmError, MmResult, NonCacheableAllocation};
@@ -741,6 +741,11 @@ struct BufferAttachment<T> {
 }
 
 impl SharedBuffer {
+    /// Acquires an exclusive CPU access guard on this buffer's shared gate.
+    pub fn try_cpu_access(&self) -> Result<DmaCpuAccess, DmaAccessError> {
+        self.access.try_cpu_access()
+    }
+
     /// Synchronizes one checked byte range with the CPU cache.
     ///
     /// The caller must order publication before device access and acquisition
@@ -756,6 +761,34 @@ impl SharedBuffer {
             return Ok(());
         }
         let _access = self.access.try_cpu_access()?;
+        self.sync_range_checked(action, range)
+    }
+
+    /// Performs cache maintenance under an already-held [`DmaCpuAccess`] guard.
+    ///
+    /// Rejects guards belonging to another gate, quarantined storage, and
+    /// out-of-bounds ranges. Empty ranges still verify gate identity and
+    /// quarantine without touching the cache.
+    pub fn sync_range_with_access(
+        &self,
+        access: &DmaCpuAccess,
+        action: CpuSync,
+        range: ByteRange,
+    ) -> Result<(), DmaAccessError> {
+        if !access.belongs_to(&self.access) {
+            return Err(DmaAccessError::WrongOwner);
+        }
+        let range = checked_buffer_range(range, self.len.get())?;
+        if self.access.is_quarantined() {
+            return Err(DmaAccessError::Quarantined);
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+        self.sync_range_checked(action, range)
+    }
+
+    fn sync_range_checked(&self, action: CpuSync, range: ByteRange) -> Result<(), DmaAccessError> {
         if !self.needs_maintenance() {
             return Ok(());
         }
@@ -774,20 +807,12 @@ impl SharedBuffer {
 
     /// Maintains only the byte intersections of `range` with owned page runs.
     fn maintain_range(&self, op: DCacheOp, range: ByteRange) {
-        let range_end = range.offset() + range.len();
-        let mut logical_start = 0usize;
-        for (page, bytes) in self.covered_pages() {
-            if let Some((offset, len)) =
-                range_intersection(logical_start, bytes, range.offset(), range_end)
-            {
-                let address = page
-                    .virtual_start
-                    .checked_add(offset - logical_start)
-                    .expect("validated shared page range");
-                dcache_range(op, address, len);
-            }
-            logical_start += bytes;
-        }
+        let covered = self
+            .covered_pages()
+            .map(|(page, bytes)| (page.virtual_start.as_usize(), bytes));
+        maintain_range_with(op, range, covered, |op, start, len| {
+            dcache_range(op, start.into(), len);
+        });
     }
 
     /// Applies the full-range operation used by the DMA access pool.
@@ -904,6 +929,25 @@ fn shared_page_runs(
         return Err(DmaAccessError::LengthOverflow);
     }
     Ok(runs)
+}
+
+fn maintain_range_with(
+    op: DCacheOp,
+    range: ByteRange,
+    covered: impl Iterator<Item = (usize, usize)>,
+    mut maintain: impl FnMut(DCacheOp, usize, usize),
+) {
+    let range_end = range.offset() + range.len();
+    let mut logical_start = 0usize;
+    for (virt_start, bytes) in covered {
+        if let Some((offset, len)) =
+            range_intersection(logical_start, bytes, range.offset(), range_end)
+        {
+            let start = virt_start + (offset - logical_start);
+            maintain(op, start, len);
+        }
+        logical_start += bytes;
+    }
 }
 
 fn range_intersection(
@@ -1099,5 +1143,112 @@ mod tests {
         assert_eq!(cross[0].len.get(), 2 * PAGE_SIZE_4K);
         assert_eq!(cross[1].start.as_u64(), 0x30_0000);
         assert_eq!(cross[1].len.get(), PAGE_SIZE_4K);
+    }
+
+    #[test]
+    fn maintain_range_models_publish_acquire_and_bidirectional_ordering() {
+        struct CacheModel {
+            cache: [u8; 64],
+            dirty: [bool; 64],
+            poc: [u8; 64],
+            ops: Vec<(DCacheOp, usize, usize)>,
+        }
+
+        impl CacheModel {
+            fn new(initial: u8) -> Self {
+                Self {
+                    cache: [initial; 64],
+                    dirty: [false; 64],
+                    poc: [initial; 64],
+                    ops: Vec::new(),
+                }
+            }
+
+            fn cpu_write(&mut self, offset: usize, byte: u8) {
+                self.cache[offset] = byte;
+                self.dirty[offset] = true;
+            }
+
+            fn device_write(&mut self, offset: usize, byte: u8) {
+                self.poc[offset] = byte;
+            }
+
+            fn apply(&mut self, op: DCacheOp, start: usize, len: usize) {
+                self.ops.push((op, start, len));
+                for i in start..start + len {
+                    match op {
+                        DCacheOp::Clean => {
+                            if self.dirty[i] {
+                                self.poc[i] = self.cache[i];
+                                self.dirty[i] = false;
+                            }
+                        }
+                        DCacheOp::Invalidate => {
+                            self.cache[i] = self.poc[i];
+                            self.dirty[i] = false;
+                        }
+                        DCacheOp::CleanInvalidate => {
+                            if self.dirty[i] {
+                                self.poc[i] = self.cache[i];
+                                self.dirty[i] = false;
+                            }
+                            self.cache[i] = self.poc[i];
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut model = CacheModel::new(0x11);
+        model.cpu_write(10, 0xaa);
+        model.cpu_write(16, 0xbb);
+        model.cpu_write(30, 0xcc);
+        let sub = ByteRange::new(12, 12, 64).unwrap();
+        let covered = [(0usize, 32usize), (32usize, 32usize)];
+
+        // PublishCpuWrites (Clean) publishes dirty bytes inside range only.
+        maintain_range_with(DCacheOp::Clean, sub, covered.into_iter(), |op, s, l| {
+            model.apply(op, s, l);
+        });
+        assert_eq!(model.poc[16], 0xbb);
+        assert_eq!(model.poc[10], 0x11, "outside range stays unpublished");
+        assert_eq!(model.poc[30], 0x11, "outside range stays unpublished");
+
+        // AcquireDeviceWrites (Invalidate) exposes device writes inside range
+        // without clobbering dirty bytes outside range.
+        model.device_write(16, 0xdd);
+        model.device_write(10, 0xee);
+        maintain_range_with(
+            DCacheOp::Invalidate,
+            sub,
+            covered.into_iter(),
+            |op, s, l| {
+                model.apply(op, s, l);
+            },
+        );
+        assert_eq!(model.cache[16], 0xdd);
+        assert_eq!(model.cache[10], 0xaa, "outside dirty byte preserved");
+        assert_eq!(model.cache[30], 0xcc, "outside dirty byte preserved");
+
+        // Bidirectional order: Clean then Invalidate.
+        let mut bi = CacheModel::new(0);
+        bi.cpu_write(20, 0x55);
+        maintain_range_with(DCacheOp::Clean, sub, covered.into_iter(), |op, s, l| {
+            bi.apply(op, s, l);
+        });
+        assert_eq!(bi.poc[20], 0x55);
+        bi.device_write(20, 0x66);
+        maintain_range_with(
+            DCacheOp::Invalidate,
+            sub,
+            covered.into_iter(),
+            |op, s, l| {
+                bi.apply(op, s, l);
+            },
+        );
+        assert_eq!(bi.cache[20], 0x66);
+        assert_eq!(bi.ops.len(), 2);
+        assert!(matches!(bi.ops[0].0, DCacheOp::Clean));
+        assert!(matches!(bi.ops[1].0, DCacheOp::Invalidate));
     }
 }
