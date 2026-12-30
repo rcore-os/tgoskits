@@ -8,7 +8,6 @@ ax-plat
 ax-irq
 ax-time
 ax-alloc
-ax-mm
 ax-memory-addr
 ax-percpu
 ax-lazyinit
