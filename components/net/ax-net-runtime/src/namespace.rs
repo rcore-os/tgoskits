@@ -95,7 +95,7 @@ struct Input {
 }
 
 const INGRESS_LIMIT: usize = 512;
-const POLL_BATCH: usize = 64;
+pub(crate) const POLL_BATCH: usize = 64;
 
 #[derive(Default)]
 struct Ingress {

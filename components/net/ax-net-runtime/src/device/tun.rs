@@ -6,17 +6,20 @@
 //! publishes protocol work with [`crate::request_poll`], and the router polls
 //! the device directly.
 
-use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     net::IpAddr,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use ax_sync::RawSpinLock;
+use ax_lazyinit::OnceLock;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
+use concurrent_queue::ConcurrentQueue;
 
 use crate::{
+    NetError, NetResult,
+    command::Commands,
     config::InterfaceId,
     consts::STANDARD_MTU,
     device::{
@@ -31,53 +34,21 @@ const TUN_QUEUE_LEN: usize = 500;
 /// `ETH_HLEN`, the link header a TAP carries on top of its MTU.
 const ETH_HLEN: usize = 14;
 
-struct TunQueue(RawSpinLock<VecDeque<Box<[u8]>>>);
-
-impl TunQueue {
-    fn new() -> Self {
-        Self(RawSpinLock::new_initialized(VecDeque::with_capacity(
-            TUN_QUEUE_LEN,
-        )))
-    }
-
-    /// Appends a frame, or returns `false` when the queue is full.
-    fn push_back(&self, frame: Box<[u8]>) -> bool {
-        let mut queue = self.0.lock_irqsave();
-        if queue.len() >= TUN_QUEUE_LEN {
-            return false;
-        }
-        queue.push_back(frame);
-        true
-    }
-
-    fn pop_front(&self) -> Option<Box<[u8]>> {
-        self.0.lock_irqsave().pop_front()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.lock_irqsave().is_empty()
-    }
-
-    fn clear(&self) {
-        self.0.lock_irqsave().clear();
-    }
-}
-
 const MAX_QUEUES: usize = 256;
 const FLOW_SLOTS: usize = 1024;
 
-/// One open file description owns a separate read queue and wait set.
-/// A disabled endpoint stays alive and can be attached again.
+/// One open file description owns its read queue and wait set. A new
+/// activation number prevents late packets from teaching a stale flow.
 pub struct TunEndpoint {
-    tx: TunQueue,
+    tx: ConcurrentQueue<Box<[u8]>>,
     readers: Arc<PollSet>,
-    enabled: AtomicBool,
+    activation: AtomicU64,
     features: u16,
 }
 
 impl TunEndpoint {
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.activation.load(Ordering::Acquire) != 0
     }
 
     /// Device framing selected when the first queue was opened.
@@ -86,7 +57,7 @@ impl TunEndpoint {
     }
 
     pub fn pop_tx(&self) -> Option<Box<[u8]>> {
-        self.tx.pop_front()
+        self.tx.pop().ok()
     }
 
     pub fn has_tx(&self) -> bool {
@@ -98,23 +69,40 @@ impl TunEndpoint {
     }
 }
 
+struct Ingress {
+    activation: u64,
+    bytes: Box<[u8]>,
+}
+
+/// Only the link worker reads or changes the active prefix, queue assignments
+/// and reverse flow table. File operations use bounded packet queues.
 struct AttachState {
-    // The active prefix is the routing table. Disabled files occupy the
-    // suffix and still count towards both the limit and last-close check.
     files: Vec<Arc<TunEndpoint>>,
     active: usize,
-    multi: Option<bool>,
+    next_activation: u64,
     dying: bool,
     flows: Vec<Option<(u32, usize)>>,
 }
 
 impl AttachState {
+    fn enable(&mut self, index: usize) {
+        self.files.swap(index, self.active);
+        self.next_activation = self.next_activation.wrapping_add(1).max(1);
+        self.files[self.active]
+            .activation
+            .store(self.next_activation, Ordering::Release);
+        self.active += 1;
+        if self.active == 2 && self.flows.is_empty() {
+            self.flows.resize(FLOW_SLOTS, None);
+        }
+    }
+
     fn disable(&mut self, index: usize) {
         self.active -= 1;
         self.files.swap(index, self.active);
         let queue = &self.files[self.active];
-        queue.enabled.store(false, Ordering::Release);
-        queue.tx.clear();
+        queue.activation.store(0, Ordering::Release);
+        while queue.tx.pop().is_ok() {}
         for slot in &mut self.flows {
             if let Some((_, target)) = slot {
                 if *target == index {
@@ -124,6 +112,32 @@ impl AttachState {
                 }
             }
         }
+    }
+
+    fn learn(&mut self, activation: u64, packet: &[u8]) {
+        if self.active > 1
+            && activation != 0
+            && let Some(hash) = flow_key(packet)
+            && let Some(index) = self.files[..self.active]
+                .iter()
+                .position(|file| file.activation.load(Ordering::Relaxed) == activation)
+        {
+            self.flows[hash as usize % FLOW_SLOTS] = Some((hash, index));
+        }
+    }
+
+    fn select(&self, packet: &[u8]) -> Option<&TunEndpoint> {
+        if self.active <= 1 {
+            return self.files[..self.active].first().map(Arc::as_ref);
+        }
+        let hash = flow_key(packet).unwrap_or(0);
+        let index = self.flows[hash as usize % FLOW_SLOTS]
+            .filter(|&(key, _)| key == hash)
+            .map_or_else(
+                || ((u64::from(hash) * self.active as u64) >> 32) as usize,
+                |(_, index)| index,
+            );
+        Some(&self.files[index])
     }
 }
 
@@ -167,16 +181,18 @@ fn flow_key(packet: &[u8]) -> Option<u32> {
     )
 }
 
-/// State shared by the router-side device and the `/dev/net/tun` file.
+/// Shared file-facing queues and the device owner's published state.
 pub struct TunShared {
     name: String,
-    /// Frames written by userspace, drained by the protocol executor.
-    rx: TunQueue,
-    attach: RawSpinLock<AttachState>,
-    /// Device-level `IFF_PERSIST`, shared by every file that attaches.
+    rx: ConcurrentQueue<Ingress>,
+    commands: Commands<AttachState>,
+    multi: OnceLock<bool>,
+    active: AtomicUsize,
+    attached: AtomicBool,
     persist: AtomicBool,
     up: AtomicBool,
-    /// MTU plus link header, the largest frame handed to `read(2)`.
+    wake_writers: AtomicBool,
+    /// MTU plus link header, the largest frame handed to read(2).
     frame_limit: AtomicUsize,
     header_len: usize,
     rx_dropped: AtomicU64,
@@ -187,16 +203,14 @@ impl TunShared {
     fn new(name: String, header_len: usize) -> Arc<Self> {
         Arc::new(Self {
             name,
-            rx: TunQueue::new(),
-            attach: RawSpinLock::new_initialized(AttachState {
-                files: Vec::with_capacity(MAX_QUEUES),
-                active: 0,
-                multi: None,
-                dying: false,
-                flows: vec![None; FLOW_SLOTS],
-            }),
+            rx: ConcurrentQueue::bounded(TUN_QUEUE_LEN),
+            commands: Commands::new(),
+            multi: OnceLock::new(),
+            active: AtomicUsize::new(0),
+            attached: AtomicBool::new(false),
             persist: AtomicBool::new(false),
             up: AtomicBool::new(false),
+            wake_writers: AtomicBool::new(false),
             frame_limit: AtomicUsize::new(STANDARD_MTU + header_len),
             header_len,
             rx_dropped: AtomicU64::new(0),
@@ -204,113 +218,120 @@ impl TunShared {
         })
     }
 
-    /// Creates state that is not registered with the network service and
-    /// carries no traffic, for exercising the attach state machine.
-    pub fn detached(name: String) -> Arc<Self> {
-        Self::new(name, 0)
-    }
-
-    /// Returns the initial driver label. Use `tun_interface` for the live network name.
+    /// Returns the initial driver label. Use tun_interface for the live network name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    fn change<R: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&mut AttachState, &Self) -> NetResult<R> + Send + 'static,
+    ) -> NetResult<R> {
+        if crate::SHUTDOWN_STARTED.load(Ordering::Acquire) {
+            return Err(NetError::BadState);
+        }
+        let shared = self.clone();
+        self.commands.submit(
+            move |state| {
+                let result = operation(state, &shared)?;
+                shared.active.store(state.active, Ordering::Release);
+                shared
+                    .attached
+                    .store(!state.files.is_empty(), Ordering::Release);
+                Ok(result)
+            },
+            crate::request_poll,
+        )
+    }
+
     /// Whether an existing device accepts the requested queue mode.
     pub fn supports_mode(&self, multi: bool) -> bool {
-        self.attach
-            .lock_irqsave()
-            .multi
-            .is_none_or(|mode| mode == multi)
+        self.multi.get().is_none_or(|mode| *mode == multi)
     }
 
     /// The first file selects the queue mode for the lifetime of the device.
-    pub fn open_queue(&self, multi: bool, features: u16) -> Option<Arc<TunEndpoint>> {
-        let mut endpoint = Arc::new(TunEndpoint {
-            tx: TunQueue::new(),
-            readers: Arc::new(PollSet::new()),
-            enabled: AtomicBool::new(true),
-            features,
-        });
-        let mut state = self.attach.lock_irqsave();
-        if state.dying
-            || state.multi.is_some_and(|mode| mode != multi)
-            || state.files.len() >= if multi { MAX_QUEUES } else { 1 }
-        {
-            return None;
-        }
-        if let Some(first) = state.files.first() {
-            Arc::get_mut(&mut endpoint)?.features = first.features;
-        }
-        state.multi = Some(multi);
-        let index = state.active;
-        state.files.insert(index, endpoint.clone());
-        state.active += 1;
-        Some(endpoint)
+    pub fn open_queue(self: &Arc<Self>, multi: bool, features: u16) -> Option<Arc<TunEndpoint>> {
+        self.change(move |state, shared| {
+            if state.dying
+                || !shared.supports_mode(multi)
+                || state.files.len() >= if multi { MAX_QUEUES } else { 1 }
+            {
+                return Err(NetError::ResourceBusy);
+            }
+            shared.multi.call_once(|| multi);
+            let endpoint = Arc::new(TunEndpoint {
+                tx: ConcurrentQueue::bounded(TUN_QUEUE_LEN),
+                readers: Arc::new(PollSet::new()),
+                activation: AtomicU64::new(0),
+                features: state.files.first().map_or(features, |file| file.features),
+            });
+            let index = state.files.len();
+            state.files.push(endpoint.clone());
+            state.enable(index);
+            Ok(endpoint)
+        })
+        .ok()
     }
 
-    /// Disable purges only this endpoint. Re-enabling appends it to the
-    /// active prefix without allocating another slot.
-    pub fn set_queue_enabled(&self, endpoint: &Arc<TunEndpoint>, enable: bool) -> bool {
-        let mut state = self.attach.lock_irqsave();
-        if state.multi != Some(true) || state.dying {
-            return false;
-        }
-        let Some(index) = state
-            .files
-            .iter()
-            .position(|file| Arc::ptr_eq(file, endpoint))
-        else {
-            return false;
-        };
-        if enable == (index < state.active) {
-            return false;
-        }
-        if enable {
-            let next = state.active;
-            state.files.swap(next, index);
-            state.active += 1;
-            endpoint.enabled.store(true, Ordering::Release);
-        } else {
-            state.disable(index);
-        }
-        true
+    /// Disabling a queue also purges its packets before the owner replies.
+    pub fn set_queue_enabled(self: &Arc<Self>, endpoint: &Arc<TunEndpoint>, enable: bool) -> bool {
+        let endpoint = endpoint.clone();
+        self.change(move |state, shared| {
+            if shared.multi.get() != Some(&true) || state.dying {
+                return Err(NetError::InvalidInput);
+            }
+            let index = state
+                .files
+                .iter()
+                .position(|file| Arc::ptr_eq(file, &endpoint))
+                .ok_or(NetError::NotFound)?;
+            if enable == (index < state.active) {
+                return Err(NetError::InvalidInput);
+            }
+            if enable {
+                state.enable(index);
+            } else {
+                state.disable(index);
+            }
+            Ok(())
+        })
+        .is_ok()
     }
 
     /// Returns true only to the owner responsible for unregistering the device.
-    pub fn close_queue(&self, endpoint: &Arc<TunEndpoint>) -> bool {
-        let mut state = self.attach.lock_irqsave();
-        let Some(mut index) = state
-            .files
-            .iter()
-            .position(|file| Arc::ptr_eq(file, endpoint))
-        else {
-            return false;
-        };
-        if index < state.active {
-            state.disable(index);
-            index = state.active;
-        }
-        state.files.swap_remove(index);
-        state.dying = state.files.is_empty() && !self.is_persistent();
-        state.dying
+    pub fn close_queue(self: &Arc<Self>, endpoint: &Arc<TunEndpoint>) -> bool {
+        let endpoint = endpoint.clone();
+        self.change(move |state, shared| {
+            let mut index = state
+                .files
+                .iter()
+                .position(|file| Arc::ptr_eq(file, &endpoint))
+                .ok_or(NetError::NotFound)?;
+            if index < state.active {
+                state.disable(index);
+                index = state.active;
+            }
+            state.files.swap_remove(index);
+            state.dying = state.files.is_empty() && !shared.is_persistent();
+            Ok(state.dying)
+        })
+        .unwrap_or(false)
     }
 
     /// Snapshot of maximum and currently active combined channels.
     pub fn channels(&self) -> (u32, u32) {
-        let state = self.attach.lock_irqsave();
-        (
-            if state.multi == Some(true) {
-                MAX_QUEUES as u32
-            } else {
-                1
-            },
-            state.active as u32,
-        )
+        let active = self.active.load(Ordering::Acquire);
+        let max = if self.multi.get() == Some(&true) {
+            MAX_QUEUES
+        } else {
+            1
+        };
+        (max as u32, active as u32)
     }
 
     /// Carrier remains present while a disabled file still owns the device.
     pub fn is_attached(&self) -> bool {
-        !self.attach.lock_irqsave().files.is_empty()
+        self.attached.load(Ordering::Acquire)
     }
 
     /// Returns whether the interface remains registered after its last close
@@ -330,22 +351,9 @@ impl TunShared {
     }
 
     pub(crate) fn set_up(&self, up: bool) {
-        let was_up = self.up.swap(up, Ordering::AcqRel);
-        if up && !was_up {
-            // Like Linux tun_device_event() calling sk_write_space() on
-            // NETDEV_UP: a writer blocked on a down device wakes when it comes
-            // up. Writers share the readers' poll set.
-            let mut readers = Vec::with_capacity(MAX_QUEUES);
-            readers.extend(
-                self.attach
-                    .lock_irqsave()
-                    .files
-                    .iter()
-                    .map(|file| file.readers.clone()),
-            );
-            for waiter in readers {
-                crate::defer_poll_wake(waiter, IoEvents::OUT);
-            }
+        if !self.up.swap(up, Ordering::AcqRel) && up {
+            self.wake_writers.store(true, Ordering::Release);
+            crate::request_poll();
         }
     }
 
@@ -354,65 +362,86 @@ impl TunShared {
             .store(mtu + self.header_len, Ordering::Release);
     }
 
-    /// Userspace writes share protocol ingress. Remember the incoming
-    /// endpoint so the reverse flow can be routed back to the same file.
+    /// The owner learns the reverse flow only after successful enqueue.
     pub fn push_rx(&self, endpoint: &Arc<TunEndpoint>, frame: &[u8]) {
         if frame.len() > STANDARD_MTU + self.header_len {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let Some(hash) = flow_key(&frame[self.header_len.min(frame.len())..]) {
-            let mut state = self.attach.lock_irqsave();
-            if state.active > 1
-                && let Some(index) = state.files[..state.active]
-                    .iter()
-                    .position(|file| Arc::ptr_eq(file, endpoint))
-            {
-                state.flows[hash as usize % FLOW_SLOTS] = Some((hash, index));
-            }
-        }
-        if self.rx.push_back(Box::from(frame)) {
+        let packet = Ingress {
+            activation: endpoint.activation.load(Ordering::Acquire),
+            bytes: Box::from(frame),
+        };
+        if self.rx.push(packet).is_ok() {
             crate::request_poll();
         } else {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
 
-    /// Serialize selection and publication with detach so a purged queue
-    /// can never receive a late frame from its previous attachment.
-    fn push_tx(&self, frame: &[u8]) -> bool {
-        if frame.len() > self.frame_limit.load(Ordering::Acquire) {
-            self.tx_dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
+/// Link state stays with the router, including for Ethernet over TAP.
+pub(crate) struct TunDevice {
+    shared: Arc<TunShared>,
+    queues: AttachState,
+}
+
+impl TunDevice {
+    fn new(shared: &Arc<TunShared>) -> Self {
+        Self {
+            shared: shared.clone(),
+            queues: AttachState {
+                files: Vec::new(),
+                active: 0,
+                next_activation: 0,
+                dying: false,
+                flows: Vec::new(),
+            },
         }
-        let hash = frame.get(self.header_len..).and_then(flow_key).unwrap_or(0);
-        let frame = Box::from(frame);
-        let readers = {
-            let state = self.attach.lock_irqsave();
-            let index = state.flows[hash as usize % FLOW_SLOTS]
-                .filter(|&(key, _)| key == hash)
-                .map_or_else(
-                    || ((u64::from(hash) * state.active as u64) >> 32) as usize,
-                    |(_, index)| index,
-                );
-            let Some(endpoint) = state.files[..state.active].get(index) else {
-                self.tx_dropped.fetch_add(1, Ordering::Relaxed);
-                return false;
-            };
-            if !endpoint.tx.push_back(frame) {
-                self.tx_dropped.fetch_add(1, Ordering::Relaxed);
-                return false;
+    }
+
+    fn pop_rx(&mut self) -> Option<Box<[u8]>> {
+        if self
+            .shared
+            .commands
+            .dispatch(&mut self.queues, crate::namespace::POLL_BATCH)
+        {
+            crate::request_poll();
+        }
+        if self.shared.wake_writers.swap(false, Ordering::AcqRel) {
+            for endpoint in &self.queues.files {
+                crate::defer_poll_wake(endpoint.readers.clone(), IoEvents::OUT);
             }
-            endpoint.readers.clone()
-        };
-        crate::defer_poll_wake(readers, IoEvents::IN);
-        true
+        }
+        let packet = self.shared.rx.pop().ok()?;
+        if let Some(ip) = packet.bytes.get(self.shared.header_len..) {
+            self.queues.learn(packet.activation, ip);
+        }
+        Some(packet.bytes)
+    }
+
+    // The same owner selects, enqueues, detaches and purges each endpoint.
+    fn push_tx(&self, frame: &[u8]) -> bool {
+        let endpoint = frame
+            .get(self.shared.header_len..)
+            .and_then(|ip| self.queues.select(ip));
+        if frame.len() <= self.shared.frame_limit.load(Ordering::Acquire)
+            && let Some(endpoint) = endpoint
+            && endpoint.tx.push(Box::from(frame)).is_ok()
+        {
+            crate::defer_poll_wake(endpoint.readers.clone(), IoEvents::IN);
+            true
+        } else {
+            self.shared.tx_dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
     }
 }
 
-/// Router-side half of a TUN interface.
-pub(crate) struct TunDevice {
-    shared: Arc<TunShared>,
+impl Drop for TunDevice {
+    fn drop(&mut self) {
+        self.shared.commands.close();
+    }
 }
 
 impl Device for TunDevice {
@@ -426,14 +455,14 @@ impl Device for TunDevice {
         _: &mut crate::namespace::Taps,
         deliver: &mut dyn FnMut(&[u8]),
     ) -> usize {
-        let Some(packet) = self.shared.rx.pop_front() else {
+        let Some(packet) = self.pop_rx() else {
             return 0;
         };
         deliver(&packet);
         packet.len()
     }
     fn send(&mut self, _: IpAddr, packet: &[u8], _: u64) -> NetDeviceResult<usize> {
-        Ok(if self.shared.push_tx(packet) {
+        Ok(if self.push_tx(packet) {
             packet.len()
         } else {
             0
@@ -449,13 +478,13 @@ impl Device for TunDevice {
 
 /// Ethernet frame port whose "wire" is a TAP file's queues.
 struct TapPort {
-    shared: Arc<TunShared>,
+    link: TunDevice,
     mac: [u8; 6],
 }
 
 impl EthernetFramePort for TapPort {
     fn device_name(&self) -> &str {
-        self.shared.name()
+        self.link.shared.name()
     }
 
     fn mac_address(&self) -> [u8; 6] {
@@ -463,7 +492,7 @@ impl EthernetFramePort for TapPort {
     }
 
     fn transmit(&mut self, frame: &ProtocolEthernetFrame) -> NetDeviceResult {
-        if self.shared.push_tx(frame.packet()) {
+        if self.link.push_tx(frame.packet()) {
             Ok(())
         } else {
             Err(NetDeviceError::Dropped)
@@ -471,7 +500,7 @@ impl EthernetFramePort for TapPort {
     }
 
     fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
-        let frame = self.shared.rx.pop_front().ok_or(NetDeviceError::Again)?;
+        let frame = self.link.pop_rx().ok_or(NetDeviceError::Again)?;
         ProtocolEthernetFrame::copy_from_slice(&frame)
     }
 }
@@ -486,12 +515,7 @@ pub(crate) fn tap_mac(interface_id: InterfaceId) -> [u8; 6] {
 /// Creates a TUN router device and the state its file keeps.
 pub(crate) fn create_tun(name: String) -> (TunDevice, Arc<TunShared>) {
     let shared = TunShared::new(name, 0);
-    (
-        TunDevice {
-            shared: shared.clone(),
-        },
-        shared,
-    )
+    (TunDevice::new(&shared), shared)
 }
 
 /// Creates a TAP interface: the Ethernet adapter over a [`TapPort`].
@@ -503,7 +527,7 @@ pub(crate) fn create_tap(
 ) -> (EthernetDevice, Arc<TunShared>) {
     let shared = TunShared::new(name.clone(), ETH_HLEN);
     let port = TapPort {
-        shared: shared.clone(),
+        link: TunDevice::new(&shared),
         mac,
     };
     let device = EthernetDevice::new(interface_id, name, Box::new(port), None, routes);

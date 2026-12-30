@@ -443,6 +443,16 @@ static void tun_lifecycle(int control)
     tun_channels(control, 1);
     CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
     tun_read(fd, packet, payload);
+    // Leave a datagram unread. The next attachment must never see it.
+    payload[0] = 0x31;
+    CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    readable(fd);
+    tun_queue(fd, IFF_DETACH_QUEUE);
+    tun_channels(control, 0);
+    tun_queue(fd, IFF_ATTACH_QUEUE);
+    payload[0] = 0x32;
+    CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    tun_read(fd, packet, payload);
     tun_queue(fd, IFF_DETACH_QUEUE);
     tun_channels(control, 0);
     CHECK(close(tx) == 0 && close(fd) == 0);
