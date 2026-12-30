@@ -1,0 +1,26 @@
+# Opt-in online sessions only (see online.py); not part of the offline smoke test.
+# Claude Code native linux-x64-musl requires AVX/AVX2 (-cpu Haswell).
+args = [
+    "-machine", "q35",
+    "-cpu", "Haswell",
+    "-nographic",
+    "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+timeout = 3600
+# Require a real line break: ^ also matches the start of a sliding window
+# mid-prompt, which would make model transcripts about panics fail the run.
+fail_regex = [
+    '\nCLAUDE_ONLINE_FAILED\r?\n',
+    '\nARCEOS_PANIC_EMERGENCY\r?\n',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:kernel |thread .+ )?panic(?:ked)?\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:unhandled )?(?:page fault\b|#PF @)',
+    '(?i)\n(?:[\w./-]+: )?(?:\d+ +)?segmentation fault\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?claude\b.*\bfatal\b',
+    '\n(?:[\w./-]+: )?No such process\b',
+]

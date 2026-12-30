@@ -26,3 +26,34 @@ cargo xtask starry app qemu -t claude-code --arch x86_64
 预期依次输出 `STARRY_CLAUDE_CODE_L1_PASSED`、6 维矩阵 `L4_MATRIX_ROW: D1_FS..D6_TUI`、`L4_SUMMARY: passed=6/6 failed=0 ...` 与 `STARRY_CLAUDE_CODE_L4_PASSED`。
 
 默认离线脚本执行 L1 与 `claude-code-runner l4`；其中 `D2_SHELL` 与 `D6_TUI` 直接调用 `run_l2_checked` / `run_l3_checked`，完整保留原有 L2、L3 的全部断言（含 `ESC[?u`、`ESC[c` 终端能力查询回写校验），同时保留独立的 `l2`、`l3` 子命令供单独复现。
+
+## 在线真实模型会话（可选，不属于离线烟测）
+
+默认烟测完全离线（本地 mock API）。若要让客机内的 Claude Code 连接真实的 Anthropic 兼容模型服务，可使用宿主机中继 `online.py`：
+
+- 真实密钥只留在宿主机，不写入镜像、环境变量或命令行；客机只持有占位密钥，通过 QEMU user 网络的 `10.0.2.2` 访问宿主机回环中继。
+- 中继只转发 `POST /<随机令牌>/v1/messages`，并把请求里的模型名改写为 `--model` 指定的值；其余路径一律返回 404。
+- 本步骤仅覆盖 `x86_64` 与单次非交互任务（`exec`），交互式 TUI 仍由上面的 Level 3/4 离线用例覆盖。
+
+```bash
+# 密钥从标准输入读取（交互终端下为无回显输入），也可设置 CLAUDE_ONLINE_API_KEY
+python3 apps/starry/claude-code/online.py exec \
+  '写一个 C 程序，用循环计算 1 到 12 的和，用 gcc 编译运行，只回复它打印的数字。'
+```
+
+可通过 `--upstream`（默认 `https://api.deepseek.com/anthropic`）与 `--model`（默认 `deepseek-flash`）切换服务。任务答案打印到标准输出，启动信息与统计（响应数、工具调用数、token 数）打印到标准错误。
+
+实现要点：
+
+| 文件 | 作用 |
+| --- | --- |
+| `online.py` | 宿主机中继与会话驱动：转发 SSE/JSON 响应并统计，上游错误原样回传并给出提示 |
+| `online.sh` | 仅在一次性客机内运行：配置占位密钥与离线环境变量，读取任务、运行 `claude -p`、回传答案 |
+| `qemu-x86_64-online.toml` | 在线会话专用 QEMU 配置（`-cpu Haswell`、`-m 2G`、精确匹配的 `fail_regex`） |
+| `prebuild.sh` | 仅当设置 `CLAUDE_ONLINE_BASE` 时注入会话文件与登录 shell 启动入口；默认离线行为不变 |
+
+不需要账号、客机或网络的回归测试（路由与鉴权、模型改写、SSE/JSON 统计、上游错误处理、串口失败匹配与误报）：
+
+```bash
+python3 apps/starry/claude-code/tests/test_online.py -v
+```
