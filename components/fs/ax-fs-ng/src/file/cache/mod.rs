@@ -1524,12 +1524,10 @@ impl CacheIo {
         ))
     }
 
-    fn write_at_locked(
-        &self,
-        mut buf: impl Read + IoBuf,
-        offset: u64,
-        update: &mut update::CacheUpdateGuard<'_>,
-    ) -> VfsResult<usize> {
+    // The caller holds mapping_layout_lock through publication. Reserve
+    // backing before taking the cache update guard so a slow allocation
+    // does not block cache hits or invalidate in-progress fills twice.
+    fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.shared.ensure_writeback_owner_active()?;
         // An empty request cannot extend the file.
         if buf.is_empty() {
@@ -1542,33 +1540,31 @@ impl CacheIo {
         let old_len = self.shared.len();
         let (start, stop) = Self::writeback_range(offset, end, old_len)?;
         let mut reservation = if file.needs_cached_write_reservation() {
-            update.without_io(|| file.reserve_cached_write(start, stop))?
+            file.reserve_cached_write(start, stop)?
         } else {
             None
         };
         if end > old_len {
-            update.without_io(|| -> VfsResult<()> {
-                let _writeback = self.shared.writeback_lock.lock()?;
-                self.shared.settle_resize_sync()?;
-                let _update = self.shared.lock_for_update();
-                let next_epoch = self.shared.prepare_mapping_epoch()?;
-                if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                    let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    self.zero_partial_page_locked(
-                        file,
-                        page_number,
-                        (old_len - page_start) as usize,
-                        (end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                }
-                self.resize_backing(end)?;
-                self.shared.update_len_max(end);
-                self.shared.publish_mapping_epoch(next_epoch);
-                Ok(())
-            })?;
+            let _writeback = self.shared.writeback_lock.lock()?;
+            self.shared.settle_resize_sync()?;
+            let _update = self.shared.lock_for_update();
+            let next_epoch = self.shared.prepare_mapping_epoch()?;
+            if !old_len.is_multiple_of(PAGE_SIZE as u64) {
+                let page_number = (old_len / PAGE_SIZE as u64) as u32;
+                let page_start = u64::from(page_number) * PAGE_SIZE as u64;
+                self.zero_partial_page_locked(
+                    file,
+                    page_number,
+                    (old_len - page_start) as usize,
+                    (end - page_start).min(PAGE_SIZE as u64) as usize,
+                )?;
+            }
+            self.resize_backing(end)?;
+            self.shared.update_len_max(end);
+            self.shared.publish_mapping_epoch(next_epoch);
         }
 
+        let mut update = self.shared.lock_for_update();
         let mut scratch = OwnedPage::zeroed()?;
         let bytes = scratch.bytes_mut();
         let mut written = 0;
@@ -1598,7 +1594,8 @@ impl CacheIo {
                 token.publish_through((page_start + PAGE_SIZE as u64).min(stop));
             }
             if !self.in_memory() {
-                self.shared.balance_dirty_pages(end > old_len, update)?;
+                self.shared
+                    .balance_dirty_pages(end > old_len, &mut update)?;
             }
 
             written += n;
@@ -1624,8 +1621,7 @@ impl CacheIo {
         let written = {
             let _layout = self.shared.mapping_layout_lock.lock()?;
             self.shared.recover_resize_sync()?;
-            let mut update = self.shared.lock_for_update();
-            self.write_at_locked(buf, offset, &mut update)
+            self.write_at_locked(buf, offset)
         }?;
         complete(written)?;
         Ok(written)
@@ -1646,9 +1642,8 @@ impl CacheIo {
         let (written, end) = {
             let _layout = self.shared.mapping_layout_lock.lock()?;
             self.shared.recover_resize_sync()?;
-            let mut update = self.shared.lock_for_update();
             let len = self.shared.len();
-            self.write_at_locked(buf, len, &mut update)
+            self.write_at_locked(buf, len)
                 .map(|written| (written, len + written as u64))
         }?;
         complete(written)?;
