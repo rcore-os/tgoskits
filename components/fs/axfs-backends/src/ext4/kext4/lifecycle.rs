@@ -1,6 +1,5 @@
 //! Snapshot a prefix for sync. Later operations may proceed while it drains.
 use alloc::{
-    collections::BTreeSet,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -10,6 +9,7 @@ use core::{
     task::Poll,
 };
 
+use ::kext4::access::LiveTickets;
 use atomic_waker::AtomicWaker;
 use ax_block::os::sync::Mutex;
 use axfs_ng_vfs::{VfsError, VfsResult};
@@ -17,35 +17,9 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 #[derive(Default)]
 struct State {
     next: u64,
-    live: Tickets,
-    exclusive: Tickets,
+    live: LiveTickets,
+    exclusive: LiveTickets,
     waiters: Vec<Weak<AtomicWaker>>,
-}
-
-// IDs increase strictly. Keep the oldest inline so a serial workload never
-// allocates a tree node, even for a short-lived inode.
-#[derive(Default)]
-struct Tickets {
-    first: Option<u64>,
-    later: BTreeSet<u64>,
-}
-
-impl Tickets {
-    fn insert(&mut self, id: u64) {
-        if self.first.is_none() {
-            self.first = Some(id);
-        } else {
-            self.later.insert(id);
-        }
-    }
-
-    fn remove(&mut self, id: u64) {
-        if self.first == Some(id) {
-            self.first = self.later.pop_first();
-        } else if self.first.is_some() {
-            self.later.remove(&id);
-        }
-    }
 }
 
 // State transitions are serialized by the ticket lock. These values only
@@ -122,8 +96,8 @@ impl Lifecycle {
         state.next = state.next.checked_add(1).ok_or(VfsError::ValueOverflow)?;
         // No later registration can add a predecessor. Only a nonempty
         // prefix needs another lock acquisition to check for completion.
-        let earlier = state.live.first.is_some();
-        let earlier_writer = state.exclusive.first.is_some();
+        let earlier = state.live.first().is_some();
+        let earlier_writer = state.exclusive.first().is_some();
         state.live.insert(id);
         if exclusive {
             state.exclusive.insert(id);
@@ -143,7 +117,7 @@ impl Lifecycle {
             if shutdown {
                 self.sampling.store(CLOSED, Ordering::Release);
             }
-            if state.live.first.is_none() {
+            if state.live.first().is_none() {
                 return;
             }
             state.next
@@ -158,7 +132,7 @@ impl Lifecycle {
             } else {
                 &state.live
             };
-            earlier.first.is_none_or(|first| first >= limit)
+            earlier.first().is_none_or(|first| first >= limit)
         };
         let signal = Arc::new(AtomicWaker::new());
         poll_fn(|cx| {
@@ -193,10 +167,7 @@ impl Admission {
     // A queued writer immediately fences it again under this same lock.
     pub(super) fn allow_cached_overwrite(&self) {
         let state = self.owner.state.lock();
-        if state.exclusive.first == Some(self.id)
-            && state.exclusive.later.is_empty()
-            && self.owner.sampling.load(Ordering::Relaxed) == FENCED
-        {
+        if state.exclusive.only(self.id) && self.owner.sampling.load(Ordering::Relaxed) == FENCED {
             self.owner.sampling.store(OVERWRITE, Ordering::Release);
         }
     }
@@ -213,9 +184,9 @@ impl Drop for Admission {
         let waiters = {
             let mut state = self.owner.state.lock();
             state.live.remove(self.id);
-            if state.exclusive.first.is_some() {
+            if state.exclusive.first().is_some() {
                 state.exclusive.remove(self.id);
-                if state.exclusive.first.is_none()
+                if state.exclusive.first().is_none()
                     && self.owner.sampling.load(Ordering::Relaxed) != CLOSED
                 {
                     self.owner.sampling.store(OPEN, Ordering::Release);
