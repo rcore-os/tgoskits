@@ -45,8 +45,9 @@ use core::any::Any;
 
 pub(crate) use process_ptrace::{
     InitialPtraceStop, PtraceAccessMode, PtraceAttachMode, PtraceRelationToken, PtraceResumeMode,
-    PtraceStopCommit, PtraceStopKind, PtraceStopObservation, PtraceStopSnapshot,
-    PtraceStopUpdateError, PtraceSyscallPhase, PtraceTargetContext, PtraceWaitAction,
+    PtraceStopCommit, PtraceStopKind, PtraceStopSnapshot,
+    PtraceStopUpdateError, PtraceSyscallPhase, PtraceTargetContext, PtraceVerifiedStopToken,
+    PtraceWaitAction,
     PtraceWaitStop, capture_current_fp_for_ptrace, ptrace_authorize_context, ptrace_may_access,
     restore_ptrace_fp_data,
 };

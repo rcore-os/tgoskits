@@ -97,32 +97,31 @@ pub fn new_user_task(
             }
         }
         while !thr.pending_exit() {
-            if thr.proc_data.has_ptrace_singlestep_work() {
-                let tid = thr.tid();
-                let is_ptraced = thr.proc_data.is_thread_ptraced(&thr.pid_identity());
-                if thr.proc_data.is_ptrace_singlestep_for(tid) && is_ptraced {
-                    #[cfg(any(
-                        target_arch = "riscv64",
-                        target_arch = "aarch64",
-                        target_arch = "loongarch64"
-                    ))]
+            if let Some(tid) = thr
+                .proc_data
+                .singlestep_if_active(|| (thr.tid(), thr.pid_identity()))
+            {
+                #[cfg(any(
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "loongarch64"
+                ))]
+                {
+                    // An IRQ can return here after the stepped branch reached
+                    // the planted breakpoint PC but before the breakpoint trap
+                    // was delivered. Report that as the completed single-step
+                    // instead of restoring the breakpoint and running past it.
+                    if crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
+                        &thr.proc_data,
+                        &thr.pid_identity(),
+                        &mut uctx,
+                    ) && ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx).is_some()
                     {
-                        // An IRQ can return here after the stepped branch reached
-                        // the planted breakpoint PC but before the breakpoint trap
-                        // was delivered. Report that as the completed single-step
-                        // instead of restoring the breakpoint and running past it.
-                        if crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
-                            &thr.proc_data,
-                            tid,
-                            &mut uctx,
-                        ) && ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx).is_some()
-                        {
-                            continue;
-                        }
+                        continue;
                     }
-
-                    crate::syscall::ptrace_setup_singlestep(&thr.proc_data, tid, &mut uctx);
                 }
+
+                crate::syscall::ptrace_setup_singlestep(&thr.proc_data, tid, &mut uctx);
             }
 
             let reason = uctx
@@ -189,7 +188,6 @@ pub fn new_user_task(
                         futex_context = FutexContext::new(&curr);
                     }
                     if ptrace_trace.is_some() {
-                        let current_tid = thr.tid();
                         if stop_for_pending_syscall_ptrace_event(thr, &mut uctx) {
                             continue;
                         }
@@ -205,7 +203,8 @@ pub fn new_user_task(
                             }
                         }
                         if matches!(
-                            thr.proc_data.ptrace_syscall_trace_state_for(current_tid),
+                            thr.proc_data
+                                .ptrace_syscall_trace_state_for(&thr.pid_identity()),
                             SyscallTraceState::Exit
                         ) {
                             let resume_signo = ptrace_syscall_stop_current(
@@ -382,7 +381,7 @@ fn handle_user_exception(
         {
             let _ = crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
                 &thr.proc_data,
-                thr.tid(),
+                &thr.pid_identity(),
                 uctx,
             );
         }
@@ -404,7 +403,7 @@ fn handle_user_exception(
         // not always honour this.  Clearing explicitly
         // prevents an unwanted extra single-step on resume.
         let _ = uctx.clear_single_step_after_debug();
-        thr.proc_data.set_ptrace_singlestep_for(thr.tid(), false);
+        thr.proc_data.clear_ptrace_singlestep_for(&thr.pid_identity());
         if let Some(_resume_sig) = ptrace_stop_current(thr, Signo::SIGTRAP, uctx) {
             return;
         }

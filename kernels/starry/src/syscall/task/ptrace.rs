@@ -462,12 +462,18 @@ fn ptrace_setoptions(
     options: usize,
 ) -> StarryResult<isize> {
     let tracer = current.as_thread().proc_data.identity();
-    let (tracee, target_identity, _tid) = ptrace_stopped_tracee_with_identity(current, pid)?;
-    ptrace_validate_options(options)?;
-    if !tracee.set_ptrace_options_for_thread(&target_identity, &tracer, options) {
-        return Err(StarryError::from(Errno::ESRCH));
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.set_ptrace_options_for_stopped_thread(&target_identity, &tracer, || {
+        ptrace_validate_options(options)?;
+        Ok(options)
+    }) {
+        Ok(()) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
     }
-    Ok(0)
 }
 
 fn ptrace_geteventmsg(
@@ -475,17 +481,21 @@ fn ptrace_geteventmsg(
     pid: PtraceTarget,
     data: usize,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
-    let msg = tracee.ptrace_event_msg_for(tid, &view);
+    let msg = tracee
+        .ptrace_event_msg_for_tracer(&target_identity, &tracer, &view)
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     (data as *mut usize).vm_write(current, msg)?;
     Ok(0)
 }
 
 fn ptrace_getsiginfo(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let siginfo = tracee
-        .ptrace_stop_siginfo_for(tid)
+        .ptrace_stop_siginfo_for_tracer(&target_identity, &tracer)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
 
     #[cfg(any(
@@ -521,13 +531,24 @@ fn ptrace_setsiginfo(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> S
     if data == 0 {
         return Err(StarryError::InvalidInput);
     }
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, token) = ptrace_stopped_tracee_with_token(current, pid)?;
     let siginfo = ptrace_read_user_siginfo(current, data)?;
     let signo = ptrace_siginfo_signo(&siginfo)?;
-    if !tracee.set_ptrace_stop_siginfo_for(tid, signo, siginfo) {
-        return Err(crate::StarryError::from(crate::Errno::ESRCH));
+    match tracee.set_ptrace_stop_siginfo_for_tracer(
+        &target_identity,
+        &tracer,
+        Some(token),
+        signo,
+        siginfo,
+    ) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop
+            | crate::task::PtraceStopUpdateError::Invalid(()),
+        ) => Err(crate::StarryError::from(crate::Errno::ESRCH)),
     }
-    Ok(0)
 }
 
 #[cfg(not(any(
@@ -989,18 +1010,16 @@ fn apply_arch_user_regs_to_stop(
     target_arch = "loongarch64",
     target_arch = "x86_64"
 ))]
-fn ptrace_read_stopped_user_regs_for(
-    tracee: &ProcessData,
-    tid: TidNumber,
-) -> StarryResult<ArchUserRegs> {
-    let snap = match tracee.ptrace_stop_regs_snapshot_for(tid) {
-        crate::task::PtraceStopObservation::Active(snap) => snap,
-        crate::task::PtraceStopObservation::Resuming
-        | crate::task::PtraceStopObservation::Absent => {
-            return Err(StarryError::from(Errno::ESRCH));
-        }
-    };
-    Ok(arch_user_regs_from_parts(&snap.uctx, snap.kind))
+fn ptrace_read_stopped_user_regs_with_tracee(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+) -> StarryResult<(Arc<ProcessData>, ArchUserRegs)> {
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, snap) = tracee
+        .ptrace_stop_regs_snapshot_for_tracer(&target_identity, &tracer, None)
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
+    Ok((tracee, arch_user_regs_from_parts(&snap.uctx, snap.kind)))
 }
 
 #[cfg(any(
@@ -1013,8 +1032,7 @@ fn ptrace_read_stopped_user_regs(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<ArchUserRegs> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    ptrace_read_stopped_user_regs_for(&tracee, tid)
+    ptrace_read_stopped_user_regs_with_tracee(current, pid).map(|(_tracee, regs)| regs)
 }
 
 #[cfg(any(
@@ -1049,10 +1067,14 @@ fn ptrace_write_stopped_user_regs(
     pid: PtraceTarget,
     regs: ArchUserRegs,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    match tracee.update_ptrace_stop_user_regs_for(tid, None, |uctx, kind| {
-        apply_arch_user_regs_to_stop(&regs, uctx, kind)
-    }) {
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_user_regs_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |uctx, kind| apply_arch_user_regs_to_stop(&regs, uctx, kind),
+    ) {
         Ok(_) => Ok(0),
         Err(
             crate::task::PtraceStopUpdateError::NotActive
@@ -1151,9 +1173,10 @@ fn ptrace_getregset_x86_xstate(
         return Err(StarryError::InvalidInput);
     }
 
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, fp_data) = tracee
+        .ptrace_stop_fp_data_for_tracer(&target_identity, &tracer, None)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     let bytes = fp_data.0.user_bytes().ok_or(StarryError::NoSuchDevice)?;
     let copy_len = requested.min(bytes.len());
@@ -1189,15 +1212,25 @@ fn ptrace_setregset_x86_xstate(
     // error before this conversion.
     let bytes = unsafe { slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
 
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let mut fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    if !fp_data.0.replace_user_bytes(bytes) {
-        return Err(StarryError::InvalidInput);
-    }
-    if !tracee.set_ptrace_stop_fp_data_for(tid, fp_data) {
-        return Err(StarryError::from(Errno::ESRCH));
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_fp_data_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |fp_data| {
+            if !fp_data.0.replace_user_bytes(bytes) {
+                return Err(StarryError::InvalidInput);
+            }
+            Ok(())
+        },
+    ) {
+        Ok(_) => {}
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => return Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => return Err(err),
     }
 
     iov.iov_len = user_size as isize;
@@ -1215,9 +1248,10 @@ fn ptrace_read_stopped_fp_regs(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<ArchFpRegs> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, fp_data) = tracee
+        .ptrace_stop_fp_data_for_tracer(&target_identity, &tracer, None)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     Ok(ArchFpRegs::from(fp_data))
 }
@@ -1285,34 +1319,41 @@ fn ptrace_write_stopped_fp_regs(
     pid: PtraceTarget,
     regs: ArchFpRegs,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    #[cfg(target_arch = "loongarch64")]
-    let fp_data = {
-        let mut fp_data = tracee
-            .ptrace_stop_fp_data_for(tid)
-            .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-        fp_data.regs = regs.fpr;
-        fp_data.fcc = loongarch_unpack_fcc(regs.fcc);
-        fp_data.fcsr = regs.fcsr;
-        fp_data
-    };
-    #[cfg(target_arch = "x86_64")]
-    let fp_data = {
-        let mut fp_data = tracee
-            .ptrace_stop_fp_data_for(tid)
-            .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-        if !fp_data.0.replace_fxsave_area(regs.0) {
-            return Err(StarryError::InvalidInput);
-        }
-        fp_data
-    };
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "x86_64")))]
-    let fp_data = PtraceStopFpData::from(regs);
-
-    if !tracee.set_ptrace_stop_fp_data_for(tid, fp_data) {
-        return Err(StarryError::from(Errno::ESRCH));
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_fp_data_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |fp_data| {
+            #[cfg(target_arch = "loongarch64")]
+            {
+                fp_data.regs = regs.fpr;
+                fp_data.fcc = loongarch_unpack_fcc(regs.fcc);
+                fp_data.fcsr = regs.fcsr;
+                Ok(())
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !fp_data.0.replace_fxsave_area(regs.0) {
+                    return Err(StarryError::InvalidInput);
+                }
+                Ok(())
+            }
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "x86_64")))]
+            {
+                *fp_data = PtraceStopFpData::from(regs);
+                Ok(())
+            }
+        },
+    ) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
     }
-    Ok(0)
 }
 
 fn ptrace_peekdata(
@@ -1576,30 +1617,19 @@ fn ptrace_stopped_tracee(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<Arc<ProcessData>> {
-    ptrace_stopped_tracee_with_tid(current, pid).map(|(tracee, _tid)| tracee)
+    ptrace_stopped_tracee_with_token(current, pid).map(|(tracee, _id, _tok)| tracee)
 }
 
-fn ptrace_stopped_tracee_with_identity(
+fn ptrace_stopped_tracee_with_token(
     current: &UserTaskRef,
     pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, TidNumber)> {
+) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, crate::task::PtraceVerifiedStopToken)> {
     let tracer = current.as_thread().proc_data.identity();
-    let (tracee, target_identity, tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    if tracee
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let token = tracee
         .verify_stopped_ptrace_thread(&target_identity, &tracer)
-        .is_none()
-    {
-        return Err(StarryError::from(Errno::ESRCH));
-    }
-    Ok((tracee, target_identity, tid))
-}
-
-fn ptrace_stopped_tracee_with_tid(
-    current: &UserTaskRef,
-    pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
-    let (tracee, _target_identity, tid) = ptrace_stopped_tracee_with_identity(current, pid)?;
-    Ok((tracee, tid))
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
+    Ok((tracee, target_identity, token))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1830,9 +1860,10 @@ pub fn ptrace_restore_singlestep_insn(
 ))]
 pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
     tracee: &ProcessData,
-    tid: TidNumber,
+    target: &Arc<PidIdentity>,
     uctx: &mut ax_cpu::user::UserContext,
 ) -> bool {
+    let tid = TidNumber::from(target.root_number());
     let Some((addr, insn)) = tracee.take_ptrace_ss_saved_insn_for(tid) else {
         return false;
     };
@@ -1844,7 +1875,7 @@ pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
 
     let restored = ptrace_restore_singlestep_insn(tracee, tid, addr, insn);
     if restored {
-        tracee.set_ptrace_singlestep_for(tid, false);
+        tracee.clear_ptrace_singlestep_for(target);
     }
     true
 }
@@ -2691,8 +2722,13 @@ fn ptrace_pokeuser(
     if range.end > size_of::<X8664UserRegs>() {
         return Err(StarryError::from(Errno::EIO));
     }
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    match tracee.update_ptrace_stop_user_regs_for(tid, None, |uctx, kind| {
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_user_regs_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |uctx, kind| {
         let mut regs = arch_user_regs_from_parts(uctx, *kind);
         let bytes = unsafe {
             slice::from_raw_parts_mut(
@@ -2717,8 +2753,7 @@ fn ptrace_read_stopped_user_area_x86_64(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<[u8; X86_64_USER_AREA_SIZE]> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let regs = ptrace_read_stopped_user_regs_for(&tracee, tid)?;
+    let (tracee, regs) = ptrace_read_stopped_user_regs_with_tracee(current, pid)?;
     let mut user = [0u8; X86_64_USER_AREA_SIZE];
     let regs_bytes = unsafe {
         slice::from_raw_parts(

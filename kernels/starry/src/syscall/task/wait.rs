@@ -832,12 +832,15 @@ mod axtests {
             .is_none()
         );
 
+        assert!(
+            data.set_ptrace_options_for_stopped_thread(
+                &identity,
+                &tracer_identity,
+                || Ok::<_, ()>(super::PTRACE_O_TRACESYSGOOD),
+            )
+            .is_ok()
+        );
         data.clear_ptrace_stop();
-        assert!(data.set_ptrace_options_for_thread(
-            &identity,
-            &tracer_identity,
-            super::PTRACE_O_TRACESYSGOOD,
-        ));
         assert!(matches!(
             data.commit_ptrace_stop_for(
                 &identity,

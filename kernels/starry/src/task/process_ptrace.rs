@@ -346,23 +346,28 @@ pub(crate) enum PtraceStopObservation<T> {
 pub(crate) type PtraceStopSnapshot = PtraceStopObservation<UserTrapSnapshot>;
 
 /// Identity and mutation revision of one active ptrace stop record.
-///
-/// Cross-lock register updates pass this token back to
-/// [`ProcessData::update_ptrace_stop_user_regs_for`] so a stale snapshot from
-/// before a resume, same-TID re-stop, or concurrent edit cannot overwrite a
-/// newer stop record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PtraceStopToken {
     stop_id: u64,
     revision: u64,
 }
 
-/// Full register context and stop classification captured in one `stops` lock
-/// acquisition for `PTRACE_GETREGS` / `PTRACE_GETREGSET` / `PTRACE_PEEKUSER`.
+/// Combined relation and stop-instance token captured during an authorized
+/// active-stop check under `traced_threads -> stops`.
+///
+/// Cross-lock operations pass this token back on commit so a stale call from
+/// before a resume, same-TID re-stop, detach/re-attach, or concurrent edit
+/// cannot read or mutate a newer stop record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PtraceVerifiedStopToken {
+    relation: PtraceRelationToken,
+    stop: PtraceStopToken,
+}
+
+/// Full register context and stop classification captured in one
+/// `traced_threads -> stops` critical section.
 #[derive(Clone, Copy)]
 pub(crate) struct PtraceStopRegsSnapshot {
-    #[cfg(all(test, axtest))]
-    pub token: PtraceStopToken,
     pub uctx: UserContext,
     pub kind: PtraceStopKind,
 }
@@ -428,8 +433,6 @@ impl PtraceStopRecord {
 
     fn regs_snapshot(&self) -> PtraceStopRegsSnapshot {
         PtraceStopRegsSnapshot {
-            #[cfg(all(test, axtest))]
-            token: self.token(),
             uctx: self.uctx,
             kind: self.kind,
         }
@@ -516,6 +519,16 @@ impl PtracePendingEvents {
     }
 }
 
+/// Mutually exclusive per-thread resume tracing mode owned by one
+/// [`PtraceThreadRelation`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PtraceThreadTraceMode {
+    #[default]
+    None,
+    Syscall(SyscallTraceState),
+    Singlestep,
+}
+
 /// Authorized ptrace relationship bound to one exact thread [`PidIdentity`].
 #[derive(Clone)]
 pub(crate) struct PtraceThreadRelation {
@@ -525,13 +538,14 @@ pub(crate) struct PtraceThreadRelation {
     mode: PtraceAttachMode,
     traceme: bool,
     options: usize,
+    trace_mode: PtraceThreadTraceMode,
 }
 
 /// Ptrace state owned by one process generation.
 ///
 /// Strict lock order across all methods:
 /// `traced_threads` -> `stops` -> leaf per-TID maps (`resume_signo`,
-/// `resume_signal_bypass`, `pending_events`, `syscall_trace`, `ss_saved_insn`,
+/// `resume_signal_bypass`, `pending_events`, `ss_saved_insn`,
 /// `stop_fp_data`). All wakes, signals, notifications, and blocking waits run
 /// strictly after releasing every lock.
 pub(super) struct ProcessPtraceState {
@@ -548,8 +562,6 @@ pub(super) struct ProcessPtraceState {
     resume_signo: Mutex<BTreeMap<TidNumber, u32>>,
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
-    singlestep_tid: AtomicU32,
-    syscall_trace: Mutex<BTreeMap<TidNumber, SyscallTraceState>>,
     pending_events: PtracePendingEvents,
     ss_saved_insn: Mutex<BTreeMap<TidNumber, (usize, usize)>>,
     stop_fp_data: Mutex<BTreeMap<TidNumber, PtraceStopFpData>>,
@@ -569,8 +581,6 @@ impl ProcessPtraceState {
             resume_signo: Mutex::new(BTreeMap::new()),
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
-            singlestep_tid: AtomicU32::new(0),
-            syscall_trace: Mutex::new(BTreeMap::new()),
             pending_events: PtracePendingEvents::new(),
             ss_saved_insn: Mutex::new(BTreeMap::new()),
             stop_fp_data: Mutex::new(BTreeMap::new()),
@@ -601,10 +611,6 @@ impl ProcessPtraceState {
         self.resume_signo.lock().remove(&tid);
         self.resume_signal_bypass.lock().remove(&tid);
         self.pending_events.remove(tid);
-        let _ = self
-            .singlestep_tid
-            .compare_exchange(tid.get(), 0, Ordering::AcqRel, Ordering::Acquire);
-        self.syscall_trace.lock().remove(&tid);
         self.ss_saved_insn.lock().remove(&tid);
         self.stop_fp_data.lock().remove(&tid);
         removed_stop
@@ -642,18 +648,6 @@ impl ProcessPtraceState {
         if let Some(event) = self.pending_events.remove(old_tid) {
             self.pending_events.insert(new_tid, event);
         }
-        let _ = self.singlestep_tid.compare_exchange(
-            old_tid.get(),
-            new_tid.get(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        {
-            let mut traces = self.syscall_trace.lock();
-            if let Some(state) = traces.remove(&old_tid) {
-                traces.insert(new_tid, state);
-            }
-        }
         {
             let mut saved = self.ss_saved_insn.lock();
             if let Some(insn) = saved.remove(&old_tid) {
@@ -682,8 +676,13 @@ impl ProcessPtraceState {
             PtraceStopKind::Signal => self.pending_events.remove(tid),
             PtraceStopKind::Syscall { .. } => None,
         };
-        if let Some(fp) = payload.fp_data {
-            self.stop_fp_data.lock().insert(tid, fp);
+        match payload.fp_data {
+            Some(fp) => {
+                self.stop_fp_data.lock().insert(tid, fp);
+            }
+            None => {
+                self.stop_fp_data.lock().remove(&tid);
+            }
         }
         let stop_id = self.next_stop_id.fetch_add(1, Ordering::Relaxed);
         let stop = PtraceStopRecord::new(
@@ -740,47 +739,6 @@ impl ProcessPtraceState {
         self.with_stop_snapshot(tid, PtraceStopRecord::trap_snapshot)
     }
 
-    fn stop_regs_snapshot_for(
-        &self,
-        tid: TidNumber,
-    ) -> PtraceStopObservation<PtraceStopRegsSnapshot> {
-        self.with_stop_snapshot(tid, PtraceStopRecord::regs_snapshot)
-    }
-
-    /// Validates and commits a pure register and syscall-metadata update for
-    /// one exact active stop inside a single `stops` lock acquisition.
-    ///
-    /// When `expected` is provided, the commit verifies both stop identity and
-    /// revision so a stale read-modify-write can never overwrite a resumed,
-    /// re-stopped, or concurrently modified record. Validation runs on a local
-    /// copy first, guaranteeing zero partial commit on error.
-    fn update_active_stop_regs<E>(
-        &self,
-        tid: TidNumber,
-        expected: Option<PtraceStopToken>,
-        apply: impl FnOnce(&mut UserContext, &mut PtraceStopKind) -> Result<(), E>,
-    ) -> Result<PtraceStopToken, PtraceStopUpdateError<E>> {
-        let mut stops = self.stops.lock();
-        let Some(stop) = stops.get_mut(&tid) else {
-            return Err(PtraceStopUpdateError::NotActive);
-        };
-        if stop.signo.is_none() {
-            return Err(PtraceStopUpdateError::NotActive);
-        }
-        if let Some(expected) = expected
-            && stop.token() != expected
-        {
-            return Err(PtraceStopUpdateError::StaleStop);
-        }
-        let mut next_uctx = stop.uctx;
-        let mut next_kind = stop.kind;
-        apply(&mut next_uctx, &mut next_kind).map_err(PtraceStopUpdateError::Invalid)?;
-        stop.uctx = next_uctx;
-        stop.kind = next_kind;
-        stop.revision = stop.revision.wrapping_add(1);
-        Ok(stop.token())
-    }
-
     /// Snapshots ptrace work for one syscall boundary.
     ///
     /// As in Linux's `syscall_work`, an untraced process takes a lock-free fast
@@ -795,22 +753,39 @@ impl ProcessPtraceState {
             return None;
         }
         let (tid, identity) = resolve_target();
-        let traced = self
-            .traced_threads
-            .lock()
-            .get(&tid)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity));
-        if !traced {
+        let traced = self.traced_threads.lock();
+        let rel = traced.get(&tid)?;
+        if !Arc::ptr_eq(&rel.identity, &identity) {
             return None;
         }
-        Some((
-            tid,
-            self.syscall_trace
-                .lock()
-                .get(&tid)
-                .copied()
-                .unwrap_or_default(),
-        ))
+        let state = match rel.trace_mode {
+            PtraceThreadTraceMode::Syscall(state) => state,
+            PtraceThreadTraceMode::None | PtraceThreadTraceMode::Singlestep => {
+                SyscallTraceState::None
+            }
+        };
+        Some((tid, state))
+    }
+
+    /// Checks whether one exact traced thread currently has a pending
+    /// single-step resume request, taking a lock-free fast path when no thread
+    /// in the process is traced.
+    pub(super) fn singlestep_if_active(
+        &self,
+        resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
+    ) -> Option<TidNumber> {
+        if !self.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tid, identity) = resolve_target();
+        let traced = self.traced_threads.lock();
+        traced
+            .get(&tid)
+            .is_some_and(|rel| {
+                Arc::ptr_eq(&rel.identity, &identity)
+                    && rel.trace_mode == PtraceThreadTraceMode::Singlestep
+            })
+            .then_some(tid)
     }
 
     fn has_pending_event_for(&self, tid: TidNumber) -> bool {
@@ -929,6 +904,7 @@ impl ProcessData {
                 mode: PtraceAttachMode::None,
                 traceme: true,
                 options: 0,
+                trace_mode: PtraceThreadTraceMode::None,
             },
         );
         self.ptrace.traced_present.store(true, Ordering::Release);
@@ -969,6 +945,7 @@ impl ProcessData {
                 mode,
                 traceme: false,
                 options,
+                trace_mode: PtraceThreadTraceMode::None,
             },
         );
         self.ptrace.traced_present.store(true, Ordering::Release);
@@ -1061,6 +1038,7 @@ impl ProcessData {
                     mode,
                     traceme,
                     options,
+                    trace_mode: PtraceThreadTraceMode::None,
                 },
             );
             self.ptrace.traced_present.store(true, Ordering::Release);
@@ -1128,6 +1106,7 @@ impl ProcessData {
                 mode: parent_relation.mode,
                 traceme: parent_relation.traceme,
                 options: parent_relation.options,
+                trace_mode: PtraceThreadTraceMode::None,
             },
         );
         self.ptrace.traced_present.store(true, Ordering::Release);
@@ -1276,25 +1255,39 @@ impl ProcessData {
     }
 
     /// Updates ptrace options for one exact thread traced by `tracer`.
-    pub(crate) fn set_ptrace_options_for_thread(
+    /// Atomically verifies that `target` is stopped under `tracer`, validates
+    /// `options`, and commits the new option bits inside `traced_threads -> stops`.
+    pub(crate) fn set_ptrace_options_for_stopped_thread<E>(
         &self,
         target: &Arc<PidIdentity>,
         tracer: &Arc<PidIdentity>,
-        opts: usize,
-    ) -> bool {
-        if !self.ptrace.traced_present.load(Ordering::Acquire) {
-            return false;
+        validate: impl FnOnce() -> Result<usize, E>,
+    ) -> Result<(), PtraceStopUpdateError<E>> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire)
+            || !self.ptrace.stops_present.load(Ordering::Acquire)
+        {
+            return Err(PtraceStopUpdateError::NotActive);
         }
         let tid = TidNumber::from(target.root_number());
         let mut traced = self.ptrace.traced_threads.lock();
-        let Some(entry) = traced.get_mut(&tid) else {
-            return false;
+        let Some(rel) = traced.get_mut(&tid) else {
+            return Err(PtraceStopUpdateError::NotActive);
         };
-        if !Arc::ptr_eq(&entry.identity, target) || !Arc::ptr_eq(&entry.tracer, tracer) {
-            return false;
+        if !Arc::ptr_eq(&rel.identity, target) || !Arc::ptr_eq(&rel.tracer, tracer) {
+            return Err(PtraceStopUpdateError::NotActive);
         }
-        entry.options = opts;
-        true
+        let stops = self.ptrace.stops.lock();
+        let Some(stop) = stops.get(&tid) else {
+            return Err(PtraceStopUpdateError::NotActive);
+        };
+        if stop.relation_id != rel.relation_id || stop.signo.is_none() {
+            return Err(PtraceStopUpdateError::NotActive);
+        }
+        drop(stops);
+        let opts = validate().map_err(PtraceStopUpdateError::Invalid)?;
+        rel.options = opts;
+        self.ptrace.selected_tid.store(tid.get(), Ordering::Release);
+        Ok(())
     }
 
     /// Returns whether any thread in this process is currently traced.
@@ -1454,13 +1447,13 @@ impl ProcessData {
         }
     }
 
-    /// Atomically verifies that `target` is traced by `tracer` and currently
-    /// owns an active stop for that exact relation under `traced_threads -> stops`.
-    pub(crate) fn verify_stopped_ptrace_thread(
+    fn with_verified_active_stop<R>(
         &self,
         target: &Arc<PidIdentity>,
         tracer: &Arc<PidIdentity>,
-    ) -> Option<PtraceRelationToken> {
+        expected: Option<PtraceVerifiedStopToken>,
+        project: impl FnOnce(TidNumber, PtraceVerifiedStopToken, &PtraceStopRecord) -> R,
+    ) -> Option<R> {
         if !self.ptrace.traced_present.load(Ordering::Acquire)
             || !self.ptrace.stops_present.load(Ordering::Acquire)
         {
@@ -1472,13 +1465,85 @@ impl ProcessData {
         if !Arc::ptr_eq(&rel.identity, target) || !Arc::ptr_eq(&rel.tracer, tracer) {
             return None;
         }
+        if let Some(expected) = expected
+            && rel.relation_id != expected.relation
+        {
+            return None;
+        }
         let stops = self.ptrace.stops.lock();
         let stop = stops.get(&tid)?;
         if stop.relation_id != rel.relation_id || stop.signo.is_none() {
             return None;
         }
+        let token = PtraceVerifiedStopToken {
+            relation: rel.relation_id,
+            stop: stop.token(),
+        };
+        if let Some(expected) = expected
+            && token != expected
+        {
+            return None;
+        }
         self.ptrace.selected_tid.store(tid.get(), Ordering::Release);
-        Some(rel.relation_id)
+        Some(project(tid, token, stop))
+    }
+
+    fn with_verified_active_stop_mut<R, E>(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
+        mutate: impl FnOnce(TidNumber, &mut PtraceStopRecord) -> Result<R, PtraceStopUpdateError<E>>,
+    ) -> Result<(PtraceVerifiedStopToken, R), PtraceStopUpdateError<E>> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire)
+            || !self.ptrace.stops_present.load(Ordering::Acquire)
+        {
+            return Err(PtraceStopUpdateError::NotActive);
+        }
+        let tid = TidNumber::from(target.root_number());
+        let traced = self.ptrace.traced_threads.lock();
+        let Some(rel) = traced.get(&tid) else {
+            return Err(PtraceStopUpdateError::NotActive);
+        };
+        if !Arc::ptr_eq(&rel.identity, target) || !Arc::ptr_eq(&rel.tracer, tracer) {
+            return Err(PtraceStopUpdateError::NotActive);
+        }
+        if let Some(expected) = expected
+            && rel.relation_id != expected.relation
+        {
+            return Err(PtraceStopUpdateError::StaleStop);
+        }
+        let mut stops = self.ptrace.stops.lock();
+        let Some(stop) = stops.get_mut(&tid) else {
+            return Err(PtraceStopUpdateError::NotActive);
+        };
+        if stop.relation_id != rel.relation_id || stop.signo.is_none() {
+            return Err(PtraceStopUpdateError::NotActive);
+        }
+        if let Some(expected) = expected
+            && stop.token() != expected.stop
+        {
+            return Err(PtraceStopUpdateError::StaleStop);
+        }
+        let out = mutate(tid, stop)?;
+        stop.revision = stop.revision.wrapping_add(1);
+        let token = PtraceVerifiedStopToken {
+            relation: rel.relation_id,
+            stop: stop.token(),
+        };
+        self.ptrace.selected_tid.store(tid.get(), Ordering::Release);
+        Ok((token, out))
+    }
+
+    /// Atomically verifies that `target` is traced by `tracer` and currently
+    /// owns an active stop for that exact relation under `traced_threads -> stops`,
+    /// returning the verified relation + stop token.
+    pub(crate) fn verify_stopped_ptrace_thread(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+    ) -> Option<PtraceVerifiedStopToken> {
+        self.with_verified_active_stop(target, tracer, None, |_tid, token, _stop| token)
     }
 
     /// Atomically validates `PTRACE_INTERRUPT` ownership and queues
@@ -1602,8 +1667,8 @@ impl ProcessData {
         }
         let tid = TidNumber::from(target.root_number());
         let resumed = {
-            let traced = self.ptrace.traced_threads.lock();
-            let Some(rel) = traced.get(&tid) else {
+            let mut traced = self.ptrace.traced_threads.lock();
+            let Some(rel) = traced.get_mut(&tid) else {
                 return false;
             };
             if !Arc::ptr_eq(&rel.identity, target) || !Arc::ptr_eq(&rel.tracer, tracer) {
@@ -1616,41 +1681,27 @@ impl ProcessData {
             if stop.relation_id != rel.relation_id || stop.signo.is_none() {
                 return false;
             }
-            match mode {
-                PtraceResumeMode::Cont => {
-                    let _ = self.ptrace.singlestep_tid.compare_exchange(
-                        tid.get(),
-                        0,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    self.ptrace.syscall_trace.lock().remove(&tid);
-                }
-                PtraceResumeMode::Singlestep => {
-                    self.ptrace.singlestep_tid.store(tid.get(), Ordering::Release);
-                    self.ptrace.syscall_trace.lock().remove(&tid);
-                }
+            rel.trace_mode = match mode {
+                PtraceResumeMode::Cont => PtraceThreadTraceMode::None,
+                PtraceResumeMode::Singlestep => PtraceThreadTraceMode::Singlestep,
                 PtraceResumeMode::Syscall => {
-                    let _ = self.ptrace.singlestep_tid.compare_exchange(
-                        tid.get(),
-                        0,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    let mut traces = self.ptrace.syscall_trace.lock();
                     let next = if stop.kind.is_syscall() {
-                        match traces.get(&tid).copied() {
-                            Some(SyscallTraceState::Entry) => SyscallTraceState::Exit,
-                            Some(SyscallTraceState::Exit)
-                            | Some(SyscallTraceState::None)
-                            | None => SyscallTraceState::Entry,
+                        match rel.trace_mode {
+                            PtraceThreadTraceMode::Syscall(SyscallTraceState::Entry) => {
+                                SyscallTraceState::Exit
+                            }
+                            PtraceThreadTraceMode::Syscall(
+                                SyscallTraceState::Exit | SyscallTraceState::None,
+                            )
+                            | PtraceThreadTraceMode::None
+                            | PtraceThreadTraceMode::Singlestep => SyscallTraceState::Entry,
                         }
                     } else {
                         SyscallTraceState::Entry
                     };
-                    traces.insert(tid, next);
+                    PtraceThreadTraceMode::Syscall(next)
                 }
-            }
+            };
             self.ptrace.resume_signo.lock().insert(tid, signo);
             stop.signo = None;
             stop.siginfo = None;
@@ -1697,13 +1748,6 @@ impl ProcessData {
             if stop.relation_id != rel_id || stop.signo.is_none() {
                 return false;
             }
-            let _ = self.ptrace.singlestep_tid.compare_exchange(
-                tid.get(),
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            self.ptrace.syscall_trace.lock().remove(&tid);
             self.ptrace.pending_events.remove(tid);
             self.ptrace.ss_saved_insn.lock().remove(&tid);
             self.ptrace.resume_signo.lock().insert(tid, signo);
@@ -1799,7 +1843,7 @@ impl ProcessData {
         expected_relation: PtraceRelationToken,
     ) {
         let woke = {
-            let _traced = self.ptrace.traced_threads.lock();
+            let mut traced = self.ptrace.traced_threads.lock();
             let matches_rel = self
                 .ptrace
                 .stops
@@ -1807,6 +1851,11 @@ impl ProcessData {
                 .get(&tid)
                 .is_some_and(|stop| stop.relation_id == expected_relation);
             if matches_rel {
+                if let Some(rel) = traced.get_mut(&tid)
+                    && rel.relation_id == expected_relation
+                {
+                    rel.trace_mode = PtraceThreadTraceMode::None;
+                }
                 self.ptrace.clear_tid_runtime_state(tid)
             } else {
                 false
@@ -1960,27 +2009,34 @@ impl ProcessData {
         Some(report)
     }
 
-    pub fn ptrace_stop_siginfo_for(&self, tid: TidNumber) -> Option<SignalInfo> {
-        self.ptrace
-            .stops
-            .lock()
-            .get(&tid)
-            .and_then(|stop| stop.siginfo)
+    /// Atomically validates `(target, tracer)` ownership and active stop under
+    /// `traced_threads -> stops` and projects the stop `SignalInfo`.
+    pub(crate) fn ptrace_stop_siginfo_for_tracer(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+    ) -> Option<SignalInfo> {
+        self.with_verified_active_stop(target, tracer, None, |_tid, _token, stop| stop.siginfo)
+            .flatten()
     }
 
-    pub fn set_ptrace_stop_siginfo_for(
+    /// Atomically validates `(target, tracer)` ownership, active stop, and any
+    /// caller-captured [`PtraceVerifiedStopToken`] under `traced_threads -> stops`
+    /// before updating `siginfo` and advancing `stop.revision`.
+    pub(crate) fn set_ptrace_stop_siginfo_for_tracer(
         &self,
-        tid: TidNumber,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
         signo: Signo,
         siginfo: SignalInfo,
-    ) -> bool {
-        let mut stops = self.ptrace.stops.lock();
-        let Some(stop) = stops.get_mut(&tid) else {
-            return false;
-        };
-        stop.signo = Some(signo);
-        stop.siginfo = Some(siginfo);
-        true
+    ) -> Result<PtraceVerifiedStopToken, PtraceStopUpdateError<()>> {
+        self.with_verified_active_stop_mut(target, tracer, expected, |_tid, stop| {
+            stop.signo = Some(signo);
+            stop.siginfo = Some(siginfo);
+            Ok(())
+        })
+        .map(|(token, ())| token)
     }
 
     /// Atomically observes the compact trap snapshot for one exact TID.
@@ -1993,31 +2049,92 @@ impl ProcessData {
         self.ptrace.stop_trap_snapshot_for(tid)
     }
 
-    /// Atomically captures the full register context and stop classification
-    /// for one exact TID in a single `stops` lock acquisition.
+    /// Atomically verifies `(target, tracer)` ownership, active stop, and any
+    /// caller-captured [`PtraceVerifiedStopToken`] under `traced_threads -> stops`,
+    /// projecting the full register context and stop classification.
     ///
     /// Callers perform architecture ABI conversion strictly outside the lock.
-    pub(crate) fn ptrace_stop_regs_snapshot_for(
+    pub(crate) fn ptrace_stop_regs_snapshot_for_tracer(
         &self,
-        tid: TidNumber,
-    ) -> PtraceStopObservation<PtraceStopRegsSnapshot> {
-        self.ptrace.stop_regs_snapshot_for(tid)
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
+    ) -> Option<(PtraceVerifiedStopToken, PtraceStopRegsSnapshot)> {
+        self.with_verified_active_stop(target, tracer, expected, |_tid, token, stop| {
+            (token, stop.regs_snapshot())
+        })
     }
 
-    /// Atomically validates and commits a pure register and syscall-metadata
-    /// update for one exact active ptrace stop under a single `stops` lock.
+    /// Atomically validates `(target, tracer)` ownership, active stop, and any
+    /// caller-captured [`PtraceVerifiedStopToken`] under `traced_threads -> stops`,
+    /// then commits a pure register and syscall-metadata update.
     ///
-    /// User-memory copies must complete outside this call. When `expected` is
-    /// `Some`, the commit additionally verifies stop identity and revision so
-    /// stale updates from before a resume, same-TID re-stop, or concurrent edit
-    /// are rejected without partial mutation.
-    pub(crate) fn update_ptrace_stop_user_regs_for<E>(
+    /// User-memory copies must complete outside this call. Validation runs on a
+    /// local copy first so errors perform zero partial mutation; successful
+    /// commits advance `stop.revision`.
+    pub(crate) fn update_ptrace_stop_user_regs_for_tracer<E>(
         &self,
-        tid: TidNumber,
-        expected: Option<PtraceStopToken>,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
         apply: impl FnOnce(&mut UserContext, &mut PtraceStopKind) -> Result<(), E>,
-    ) -> Result<PtraceStopToken, PtraceStopUpdateError<E>> {
-        self.ptrace.update_active_stop_regs(tid, expected, apply)
+    ) -> Result<PtraceVerifiedStopToken, PtraceStopUpdateError<E>> {
+        self.with_verified_active_stop_mut(target, tracer, expected, |_tid, stop| {
+            let mut next_uctx = stop.uctx;
+            let mut next_kind = stop.kind;
+            apply(&mut next_uctx, &mut next_kind).map_err(PtraceStopUpdateError::Invalid)?;
+            stop.uctx = next_uctx;
+            stop.kind = next_kind;
+            Ok(())
+        })
+        .map(|(token, ())| token)
+    }
+
+    /// Atomically verifies `(target, tracer)` ownership, active stop, and any
+    /// caller-captured [`PtraceVerifiedStopToken`] under
+    /// `traced_threads -> stops -> stop_fp_data`, returning the saved FP state.
+    pub(crate) fn ptrace_stop_fp_data_for_tracer(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
+    ) -> Option<(PtraceVerifiedStopToken, PtraceStopFpData)> {
+        self.with_verified_active_stop(target, tracer, expected, |tid, token, _stop| {
+            self.ptrace
+                .stop_fp_data
+                .lock()
+                .get(&tid)
+                .copied()
+                .map(|fp| (token, fp))
+        })
+        .flatten()
+    }
+
+    /// Atomically validates `(target, tracer)` ownership, active stop, and any
+    /// caller-captured [`PtraceVerifiedStopToken`] under
+    /// `traced_threads -> stops -> stop_fp_data`, then updates an **existing**
+    /// FP entry in place without ever inserting/resurrecting a removed entry.
+    ///
+    /// User-memory copies must complete outside this call. Validation runs on a
+    /// local copy first; successful commits advance `stop.revision`.
+    pub(crate) fn update_ptrace_stop_fp_data_for_tracer<E>(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        expected: Option<PtraceVerifiedStopToken>,
+        apply: impl FnOnce(&mut PtraceStopFpData) -> Result<(), E>,
+    ) -> Result<PtraceVerifiedStopToken, PtraceStopUpdateError<E>> {
+        self.with_verified_active_stop_mut(target, tracer, expected, |tid, _stop| {
+            let mut fp_map = self.ptrace.stop_fp_data.lock();
+            let Some(existing) = fp_map.get_mut(&tid) else {
+                return Err(PtraceStopUpdateError::NotActive);
+            };
+            let mut next = *existing;
+            apply(&mut next).map_err(PtraceStopUpdateError::Invalid)?;
+            *existing = next;
+            Ok(())
+        })
+        .map(|(token, ())| token)
     }
 
     pub fn set_ptrace_resume_signal_bypass_for(&self, tid: TidNumber, signo: Signo) {
@@ -2040,18 +2157,20 @@ impl ProcessData {
     /// Cancel all ptrace stops in this process and discard saved registers.
     pub fn clear_ptrace_stop(&self) {
         {
+            let mut traced = self.ptrace.traced_threads.lock();
+            for rel in traced.values_mut() {
+                rel.trace_mode = PtraceThreadTraceMode::None;
+            }
             let mut stops = self.ptrace.stops.lock();
             stops.clear();
             self.ptrace.stops_present.store(false, Ordering::Release);
+            self.ptrace.selected_tid.store(0, Ordering::Release);
+            self.ptrace.resume_signo.lock().clear();
+            self.ptrace.resume_signal_bypass.lock().clear();
+            self.ptrace.pending_events.clear();
+            self.ptrace.ss_saved_insn.lock().clear();
+            self.ptrace.stop_fp_data.lock().clear();
         }
-        self.ptrace.selected_tid.store(0, Ordering::Release);
-        self.ptrace.resume_signo.lock().clear();
-        self.ptrace.resume_signal_bypass.lock().clear();
-        self.ptrace.pending_events.clear();
-        self.ptrace.singlestep_tid.store(0, Ordering::Release);
-        self.ptrace.syscall_trace.lock().clear();
-        self.ptrace.ss_saved_insn.lock().clear();
-        self.ptrace.stop_fp_data.lock().clear();
         // Ptrace stop state is cleared before waking waiters.
         unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
     }
@@ -2069,46 +2188,68 @@ impl ProcessData {
         &self.ptrace.stop_event
     }
 
-    pub fn set_ptrace_singlestep_for(&self, tid: TidNumber, val: bool) {
-        self.ptrace
-            .singlestep_tid
-            .store(if val { tid.get() } else { 0 }, Ordering::Release);
+    /// Checks whether the current thread has a pending per-thread single-step
+    /// request, using `traced_present` as a lock-free untraced fast path.
+    pub(crate) fn singlestep_if_active(
+        &self,
+        resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
+    ) -> Option<TidNumber> {
+        self.ptrace.singlestep_if_active(resolve_target)
     }
 
-    pub fn is_ptrace_singlestep_for(&self, tid: TidNumber) -> bool {
-        self.ptrace.singlestep_tid.load(Ordering::Acquire) == tid.get()
+    /// Clears a pending single-step request for one exact thread identity
+    /// without affecting any sibling thread or any non-singlestep mode.
+    pub(crate) fn clear_ptrace_singlestep_for(&self, target: &Arc<PidIdentity>) {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return;
+        }
+        let tid = TidNumber::from(target.root_number());
+        let mut traced = self.ptrace.traced_threads.lock();
+        if let Some(rel) = traced.get_mut(&tid)
+            && Arc::ptr_eq(&rel.identity, target)
+            && rel.trace_mode == PtraceThreadTraceMode::Singlestep
+        {
+            rel.trace_mode = PtraceThreadTraceMode::None;
+        }
     }
 
-    /// Returns whether any thread has a pending single-step setup.
-    ///
-    /// This is only a lock-free slow-path selector. The stored TID remains the
-    /// source of truth and must be compared after resolving the current
-    /// thread's root-namespace TID.
-    pub fn has_ptrace_singlestep_work(&self) -> bool {
-        self.ptrace.singlestep_tid.load(Ordering::Acquire) != 0
-    }
-
-    /// Returns the next syscall boundary at which `tid` must stop.
-    pub fn ptrace_syscall_trace_state_for(&self, tid: TidNumber) -> SyscallTraceState {
-        self.ptrace
-            .syscall_trace
-            .lock()
+    /// Returns the next syscall boundary at which `target` must stop.
+    pub(crate) fn ptrace_syscall_trace_state_for(
+        &self,
+        target: &Arc<PidIdentity>,
+    ) -> SyscallTraceState {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return SyscallTraceState::None;
+        }
+        let tid = TidNumber::from(target.root_number());
+        let traced = self.ptrace.traced_threads.lock();
+        traced
             .get(&tid)
-            .copied()
-            .unwrap_or_default()
+            .filter(|rel| Arc::ptr_eq(&rel.identity, target))
+            .map_or(SyscallTraceState::None, |rel| match rel.trace_mode {
+                PtraceThreadTraceMode::Syscall(state) => state,
+                PtraceThreadTraceMode::None | PtraceThreadTraceMode::Singlestep => {
+                    SyscallTraceState::None
+                }
+            })
     }
 
-    pub fn ptrace_event_msg_for(&self, tid: TidNumber, view: &PidView) -> usize {
-        self.ptrace
-            .stops
-            .lock()
-            .get(&tid)
-            .map_or(0, |stop| match &stop.event_msg {
+    /// Atomically verifies `(target, tracer)` ownership and active stop under
+    /// `traced_threads -> stops` and formats `PTRACE_GETEVENTMSG`.
+    pub(crate) fn ptrace_event_msg_for_tracer(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        view: &PidView,
+    ) -> Option<usize> {
+        self.with_verified_active_stop(target, tracer, None, |_tid, _token, stop| {
+            match &stop.event_msg {
                 PtraceEventMessage::Value(value) => *value,
                 PtraceEventMessage::Pid(snapshot) => view
                     .visible_snapshot_number(snapshot)
                     .map_or(0, |number| number.get() as usize),
-            })
+            }
+        })
     }
 
     pub fn has_ptrace_pending_event_for(&self, tid: TidNumber) -> bool {
@@ -2153,12 +2294,9 @@ impl ProcessData {
         self.ptrace.ss_saved_insn.lock().remove(&tid)
     }
 
-    pub fn ptrace_stop_fp_data_for(&self, tid: TidNumber) -> Option<PtraceStopFpData> {
+    #[cfg(axtest)]
+    pub(crate) fn ptrace_stop_fp_data_for(&self, tid: TidNumber) -> Option<PtraceStopFpData> {
         self.ptrace.stop_fp_data.lock().get(&tid).copied()
-    }
-
-    pub fn set_ptrace_stop_fp_data_for(&self, tid: TidNumber, data: PtraceStopFpData) -> bool {
-        self.ptrace.stop_fp_data.lock().insert(tid, data).is_some()
     }
 }
 
@@ -2283,7 +2421,6 @@ mod tests {
             assert_pi_mutex(&state.stops);
             assert_pi_mutex(&state.resume_signo);
             assert_pi_mutex(&state.resume_signal_bypass);
-            assert_pi_mutex(&state.syscall_trace);
             assert_pi_mutex(&state.pending_events.events);
             assert_pi_mutex(&state.ss_saved_insn);
             assert_pi_mutex(&state.stop_fp_data);
@@ -2293,11 +2430,16 @@ mod tests {
     }
 
     #[test]
-    fn inactive_syscall_gate_does_not_resolve_tid() {
+    fn inactive_syscall_and_singlestep_gates_do_not_resolve_tid() {
         let state = ProcessPtraceState::new();
         assert!(
             state
                 .syscall_trace_if_active(|| panic!("inactive ptrace work resolved a tid"))
+                .is_none()
+        );
+        assert!(
+            state
+                .singlestep_if_active(|| panic!("inactive singlestep resolved a tid"))
                 .is_none()
         );
     }
@@ -2430,9 +2572,9 @@ mod axtests {
     use ax_cpu::user::UserContext;
 
     use super::{
-        InitialPtraceStop, ProcessPtraceState, PtraceStopCommit, PtraceStopKind,
-        PtraceStopObservation, PtraceStopSnapshot, PtraceStopUpdateError, PtraceSyscallPhase,
-        SyscallTraceState,
+        InitialPtraceStop, ProcessPtraceState, PtraceStopCommit, PtraceStopFpData, PtraceStopKind,
+        PtraceStopObservation, PtraceStopRecord, PtraceStopSnapshot, PtraceStopUpdateError,
+        PtraceSyscallPhase, SyscallTraceState,
     };
     use crate::{
         signal::{SignalInfo, Signo},
@@ -2452,7 +2594,9 @@ mod axtests {
             PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, 0x1234),
         );
 
-        let PtraceStopObservation::Active(snap) = state.stop_regs_snapshot_for(tid) else {
+        let PtraceStopObservation::Active(snap) =
+            state.with_stop_snapshot(tid, PtraceStopRecord::regs_snapshot)
+        else {
             panic!("expected active syscall stop snapshot");
         };
         assert_eq!(
@@ -2461,135 +2605,514 @@ mod axtests {
         );
     }
 
+    fn make_test_fp_data(tag: u64) -> PtraceStopFpData {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut fp = super::capture_current_fp_for_ptrace().expect("x86_64 fp snapshot");
+            let mut fx = *fp.0.fxsave_area();
+            fx.xmm[0] = tag;
+            assert!(fp.0.replace_fxsave_area(fx));
+            fp
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let mut regs = [0u64; 32];
+            regs[0] = tag;
+            PtraceStopFpData { regs, fcsr: 0 }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut regs = [0u128; 32];
+            regs[0] = u128::from(tag);
+            PtraceStopFpData {
+                regs,
+                fpcr: 0,
+                fpsr: 0,
+            }
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let mut regs = [0u64; 32];
+            regs[0] = tag;
+            PtraceStopFpData {
+                regs,
+                fp_high: [0; 32],
+                fp_lasx_hi0: [0; 32],
+                fp_lasx_hi1: [0; 32],
+                fcc: [0; 8],
+                fcsr: 0,
+            }
+        }
+        #[cfg(not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "x86_64"
+        )))]
+        {
+            let _ = tag;
+            PtraceStopFpData
+        }
+    }
+
+    fn read_test_fp_tag(fp: PtraceStopFpData) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            fp.0.fxsave_area().xmm[0]
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            fp.regs[0]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            fp.regs[0] as u64
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            fp.regs[0]
+        }
+        #[cfg(not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "x86_64"
+        )))]
+        {
+            let _ = fp;
+            0
+        }
+    }
+
     #[axtest::axtest]
     fn ptrace_stop_lifecycle_and_same_tid_restop_reject_stale_writeback() {
-        let state = ProcessPtraceState::new();
-        let tid = TidNumber::try_from(20).unwrap();
-        let sibling = TidNumber::try_from(21).unwrap();
+        use crate::task::{
+            PtraceAttachMode, PtraceResumeMode, PtraceStopCommit, new_test_pid_namespace,
+            new_test_process_data, new_test_process_identity,
+        };
 
-        // Stop A: syscall entry stop for syscall 57 with distinct SP/PC/args.
+        let namespace = new_test_pid_namespace();
+        let (target_id, target_tgid) = new_test_process_identity(&namespace);
+        let (tracer_a, tracer_a_tgid) = new_test_process_identity(&namespace);
+        let (tracer_b, tracer_b_tgid) = new_test_process_identity(&namespace);
+        let tid = TidNumber::from(target_id.root_number());
+        let data = new_test_process_data(target_id.clone(), target_tgid);
+
+        // Initially Absent on both trap and tracer-verified projections.
+        assert_eq!(
+            data.ptrace_stop_trap_snapshot_for(tid),
+            PtraceStopObservation::Absent
+        );
+        assert!(data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .is_none());
+        assert!(data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, None)
+            .is_none());
+
+        assert!(data.attach_ptrace_thread(&target_id, &tracer_a, PtraceAttachMode::Seize, 0));
+        let rel_a = data.prepare_ptrace_stop_for(&target_id).unwrap();
+
+        // Stop A: syscall entry 39 with distinct SP/PC, args, and FP tag.
         let mut uctx_a = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
-        uctx_a.set_sysno(57);
+        uctx_a.set_sysno(39);
         uctx_a.set_arg0(0xaaaa);
         uctx_a.set_arg1(0x1111);
-        let kind_a = PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 57, 0xaaaa);
-        state.publish_stop(tid, Signo::SIGTRAP, &uctx_a, kind_a);
-
-        // Exact TID isolation: sibling must stay Absent on both projections.
+        let kind_a = PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, 0xaaaa);
+        let fp_a = make_test_fp_data(0x1111_aaaa);
         assert!(matches!(
-            state.stop_trap_snapshot_for(sibling),
-            PtraceStopObservation::Absent
-        ));
-        assert!(matches!(
-            state.stop_regs_snapshot_for(sibling),
-            PtraceStopObservation::Absent
+            data.commit_ptrace_stop_for(
+                &target_id,
+                rel_a,
+                Signo::SIGTRAP,
+                &uctx_a,
+                kind_a,
+                Some(fp_a),
+            ),
+            PtraceStopCommit::Committed(_)
         ));
 
-        let PtraceStopObservation::Active(snap_a) = state.stop_regs_snapshot_for(tid) else {
-            panic!("expected Active stop A");
-        };
+        let token_a = data
+            .verify_stopped_ptrace_thread(&target_id, &tracer_a)
+            .expect("stop A must verify for tracer_a");
+        let (regs_tok_a, snap_a) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, Some(token_a))
+            .expect("stop A regs snapshot must succeed");
+        assert_eq!(regs_tok_a, token_a);
         assert_eq!(snap_a.kind, kind_a);
         assert_eq!(snap_a.uctx.ip(), 0x401000);
         assert_eq!(snap_a.uctx.sp(), 0x7000_1000);
+        let (fp_tok_a, got_fp_a) = data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, Some(token_a))
+            .expect("stop A fp snapshot must succeed");
+        assert_eq!(fp_tok_a, token_a);
+        assert_eq!(read_test_fp_tag(got_fp_a), 0x1111_aaaa);
 
-        // Active -> Resuming -> Absent on both projections; write-back rejected while Resuming/Absent.
-        state.stops.lock().get_mut(&tid).unwrap().signo = None;
+        // Resume A -> Resuming rejects reads/writes; then tracee consumes stop & FP.
+        assert!(data.resume_ptrace_thread(&target_id, &tracer_a, PtraceResumeMode::Cont, 0));
         assert_eq!(
-            state.stop_trap_snapshot_for(tid),
+            data.ptrace_stop_trap_snapshot_for(tid),
             PtraceStopObservation::Resuming
         );
-        assert!(matches!(
-            state.stop_regs_snapshot_for(tid),
-            PtraceStopObservation::Resuming
-        ));
+        assert!(data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .is_none());
         assert_eq!(
-            state.update_active_stop_regs::<()>(tid, Some(snap_a.token), |_, _| Ok(())),
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_a),
+                |_, _| Ok(()),
+            ),
             Err(PtraceStopUpdateError::NotActive)
         );
         assert_eq!(
-            state.update_active_stop_regs::<()>(tid, None, |_, _| Ok(())),
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_a),
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0001);
+                    Ok(())
+                },
+            ),
             Err(PtraceStopUpdateError::NotActive)
         );
 
-        state.stops.lock().remove(&tid);
-        assert_eq!(
-            state.stop_trap_snapshot_for(tid),
-            PtraceStopObservation::Absent
-        );
-        assert!(matches!(
-            state.stop_regs_snapshot_for(tid),
-            PtraceStopObservation::Absent
-        ));
+        // Tracee takes resume state (removing both stop record and FP entry).
+        let (_resumed_uctx, taken_fp, _) = data
+            .take_ptrace_stop_resume_state_for(tid, rel_a)
+            .expect("tracee must consume stop A");
+        assert_eq!(read_test_fp_tag(taken_fp.expect("FP must be taken")), 0x1111_aaaa);
+        assert!(data.ptrace_stop_fp_data_for(tid).is_none());
 
-        // Same-TID re-stop B: distinct syscall 63, SP/PC, args, and stop_id.
+        // Late FP write-back after FP was taken MUST fail AND MUST NOT resurrect stop_fp_data.
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_a),
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0002);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                None,
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0003);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert!(
+            data.ptrace_stop_fp_data_for(tid).is_none(),
+            "failed late FP write-back must never resurrect stop_fp_data"
+        );
+
+        // Same-TID re-stop B under same relation: distinct syscall 63, SP/PC, args, FP, stop_id.
         let mut uctx_b = UserContext::new(0x402000, 0x7000_2000usize.into(), 0);
         uctx_b.set_sysno(63);
         uctx_b.set_arg0(0xbbbb);
         uctx_b.set_arg1(0x2222);
         let kind_b = PtraceStopKind::syscall(PtraceSyscallPhase::Exit, 63, 0xbbbb);
-        state.publish_stop(tid, Signo::SIGTRAP, &uctx_b, kind_b);
+        let fp_b = make_test_fp_data(0x2222_bbbb);
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &target_id,
+                rel_a,
+                Signo::SIGTRAP,
+                &uctx_b,
+                kind_b,
+                Some(fp_b),
+            ),
+            PtraceStopCommit::Committed(_)
+        ));
 
-        let PtraceStopObservation::Active(snap_b) = state.stop_regs_snapshot_for(tid) else {
-            panic!("expected Active stop B");
-        };
-        assert_ne!(snap_b.token, snap_a.token);
+        let (token_b, snap_b) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B regs snapshot must succeed");
+        assert_ne!(token_b, token_a);
         assert_eq!(snap_b.kind, kind_b);
         assert_eq!(snap_b.uctx.ip(), 0x402000);
         assert_eq!(snap_b.uctx.sp(), 0x7000_2000);
 
-        // Stale write-back carrying stop A's token MUST fail and leave stop B completely intact.
+        // Stale read and write-back carrying stop A's token MUST fail and leave stop B intact.
+        assert!(data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, Some(token_a))
+            .is_none());
+        assert!(data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, Some(token_a))
+            .is_none());
         assert_eq!(
-            state.update_active_stop_regs::<()>(tid, Some(snap_a.token), |uctx, kind| {
-                *uctx = uctx_a;
-                *kind = kind_a;
-                Ok(())
-            }),
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_a),
+                |uctx, kind| {
+                    *uctx = uctx_a;
+                    *kind = kind_a;
+                    Ok(())
+                },
+            ),
             Err(PtraceStopUpdateError::StaleStop)
         );
-        let PtraceStopObservation::Active(after_stale) = state.stop_regs_snapshot_for(tid) else {
-            panic!("stop B must remain Active after stale write rejection");
-        };
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_a),
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0004);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::StaleStop)
+        );
+        let (after_stale_tok, after_stale) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B must remain Active after stale write rejection");
+        assert_eq!(after_stale_tok, token_b);
         assert_eq!(after_stale.kind, kind_b);
         assert_eq!(after_stale.uctx.ip(), 0x402000);
         assert_eq!(after_stale.uctx.arg0(), 0xbbbb);
+        let (_, after_stale_fp) = data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B FP must remain intact");
+        assert_eq!(read_test_fp_tag(after_stale_fp), 0x2222_bbbb);
 
-        // Validation failure inside update_active_stop_regs must perform ZERO partial commit.
+        // Validation failure inside GPR and FP updates must perform ZERO partial commit.
         assert_eq!(
-            state.update_active_stop_regs(tid, Some(snap_b.token), |uctx, kind| {
-                uctx.set_arg0(0xdead);
-                *kind = PtraceStopKind::Signal;
-                Err(42u32)
-            }),
+            data.update_ptrace_stop_user_regs_for_tracer(
+                &target_id,
+                &tracer_a,
+                Some(token_b),
+                |uctx, kind| {
+                    uctx.set_arg0(0xdead);
+                    *kind = PtraceStopKind::Signal;
+                    Err(42u32)
+                },
+            ),
             Err(PtraceStopUpdateError::Invalid(42u32))
         );
-        let PtraceStopObservation::Active(after_invalid) = state.stop_regs_snapshot_for(tid) else {
-            panic!("stop B must remain Active after invalid write rejection");
-        };
-        assert_eq!(after_invalid.token, snap_b.token);
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer(
+                &target_id,
+                &tracer_a,
+                Some(token_b),
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0005);
+                    Err(99u32)
+                },
+            ),
+            Err(PtraceStopUpdateError::Invalid(99u32))
+        );
+        let (after_invalid_tok, after_invalid) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B must remain Active after invalid write rejection");
+        assert_eq!(after_invalid_tok, token_b);
         assert_eq!(after_invalid.kind, kind_b);
         assert_eq!(after_invalid.uctx.arg0(), 0xbbbb);
+        let (_, after_invalid_fp) = data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B FP must remain intact after invalid write");
+        assert_eq!(read_test_fp_tag(after_invalid_fp), 0x2222_bbbb);
 
-        // Valid write-back advances revision so a concurrent retry with snap_b.token is rejected.
-        let new_token = state
-            .update_active_stop_regs::<()>(tid, Some(snap_b.token), |uctx, _| {
-                uctx.set_retval(0x4242);
-                Ok(())
-            })
+        // Valid GPR write-back advances revision; valid FP write-back advances revision again.
+        let token_b2 = data
+            .update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_b),
+                |uctx, _| {
+                    uctx.set_retval(0x4242);
+                    Ok(())
+                },
+            )
             .unwrap();
-        assert_ne!(new_token, snap_b.token);
+        assert_ne!(token_b2, token_b);
         assert_eq!(
-            state.update_active_stop_regs::<()>(tid, Some(snap_b.token), |uctx, _| {
-                uctx.set_retval(0x9999);
-                Ok(())
-            }),
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_b),
+                |uctx, _| {
+                    uctx.set_retval(0x9999);
+                    Ok(())
+                },
+            ),
             Err(PtraceStopUpdateError::StaleStop)
         );
-        let PtraceStopObservation::Active(final_b) = state.stop_regs_snapshot_for(tid) else {
-            panic!("stop B must remain Active after valid update");
-        };
-        assert_eq!(final_b.token, new_token);
+        let token_b3 = data
+            .update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_b2),
+                |fp| {
+                    *fp = make_test_fp_data(0x3333_cccc);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_ne!(token_b3, token_b2);
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_b2),
+                |fp| {
+                    *fp = make_test_fp_data(0xdead_0006);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::StaleStop)
+        );
+        let (final_b_tok, final_b) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B must remain Active after valid updates");
+        assert_eq!(final_b_tok, token_b3);
         assert_eq!(final_b.uctx.retval(), 0x4242);
         assert_eq!(final_b.kind, kind_b);
+        let (_, final_b_fp) = data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, None)
+            .expect("stop B FP must reflect committed value");
+        assert_eq!(read_test_fp_tag(final_b_fp), 0x3333_cccc);
+
+        // Detach tracer_a, consume stop B, re-attach tracer_b, and commit stop C.
+        assert!(data.detach_ptrace_thread(&target_id, &tracer_a, 0));
+        assert!(data.take_ptrace_stop_resume_state_for(tid, rel_a).is_some());
+        assert!(data.ptrace_stop_fp_data_for(tid).is_none());
+        assert!(data.attach_ptrace_thread(&target_id, &tracer_b, PtraceAttachMode::Seize, 0));
+        let rel_b = data.prepare_ptrace_stop_for(&target_id).unwrap();
+        assert_ne!(rel_b, rel_a);
+        let mut uctx_c = UserContext::new(0x403000, 0x7000_3000usize.into(), 0);
+        uctx_c.set_arg0(0xcccc);
+        let fp_c = make_test_fp_data(0x4444_dddd);
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &target_id,
+                rel_b,
+                Signo::SIGSTOP,
+                &uctx_c,
+                PtraceStopKind::Signal,
+                Some(fp_c),
+            ),
+            PtraceStopCommit::Committed(_)
+        ));
+
+        // Old tracer_a (with stale token OR without token) MUST NOT read or mutate stop C.
+        assert!(data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, Some(token_b3))
+            .is_none());
+        assert!(data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_a, None)
+            .is_none());
+        assert!(data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, Some(token_b3))
+            .is_none());
+        assert!(data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_a, None)
+            .is_none());
+        assert_eq!(
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                Some(token_b3),
+                |uctx, _| {
+                    uctx.set_arg0(0xbad1);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert_eq!(
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                None,
+                |uctx, _| {
+                    uctx.set_arg0(0xbad2);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_a,
+                None,
+                |fp| {
+                    *fp = make_test_fp_data(0xbad3);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        // Even tracer_b presenting tracer_a's stale token MUST be rejected.
+        assert_eq!(
+            data.update_ptrace_stop_user_regs_for_tracer::<()>(
+                &target_id,
+                &tracer_b,
+                Some(token_b3),
+                |uctx, _| {
+                    uctx.set_arg0(0xbad4);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::StaleStop)
+        );
+        // Stop C remains untouched and writable by tracer_b.
+        let (_, snap_c) = data
+            .ptrace_stop_regs_snapshot_for_tracer(&target_id, &tracer_b, None)
+            .expect("tracer_b must read stop C");
+        assert_eq!(snap_c.uctx.arg0(), 0xcccc);
+        let (_, got_fp_c) = data
+            .ptrace_stop_fp_data_for_tracer(&target_id, &tracer_b, None)
+            .expect("tracer_b must read stop C FP");
+        assert_eq!(read_test_fp_tag(got_fp_c), 0x4444_dddd);
+
+        // Clean up active stop with no FP entry: late FP update on a no-FP stop fails without inserting.
+        assert!(data.detach_ptrace_thread(&target_id, &tracer_b, 0));
+        assert!(data.take_ptrace_stop_resume_state_for(tid, rel_b).is_some());
+        assert!(data.attach_ptrace_thread(&target_id, &tracer_b, PtraceAttachMode::Seize, 0));
+        let rel_b2 = data.prepare_ptrace_stop_for(&target_id).unwrap();
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &target_id,
+                rel_b2,
+                Signo::SIGSTOP,
+                &uctx_c,
+                PtraceStopKind::Signal,
+                None,
+            ),
+            PtraceStopCommit::Committed(_)
+        ));
+        assert_eq!(
+            data.update_ptrace_stop_fp_data_for_tracer::<()>(
+                &target_id,
+                &tracer_b,
+                None,
+                |fp| {
+                    *fp = make_test_fp_data(0xbad5);
+                    Ok(())
+                },
+            ),
+            Err(PtraceStopUpdateError::NotActive)
+        );
+        assert!(data.ptrace_stop_fp_data_for(tid).is_none());
+
+        data.remove_ptraced_thread(&target_id);
+        tracer_a.mark_task_exited().complete();
+        tracer_a_tgid.release();
+        tracer_b.mark_task_exited().complete();
+        tracer_b_tgid.release();
     }
 
     #[axtest::axtest]
@@ -2838,11 +3361,6 @@ mod axtests {
         );
 
         // 2. Inherited tracing atomically registers child_id and publishes its initial stop.
-        assert!(data.set_ptrace_options_for_thread(
-            &leader_id,
-            &tracer_id,
-            crate::syscall::ptrace::PTRACE_O_TRACECLONE,
-        ));
         let inheritance = data
             .prepare_ptrace_clone_inheritance(
                 &leader_id,
@@ -2945,6 +3463,178 @@ mod axtests {
         data.detach_all_ptraced_threads_of(&other_tracer_id);
         assert!(!data.has_any_ptraced_thread());
         assert!(!data.has_ptrace_stop(worker_tid));
+
+        // 6. Per-TID single-step intent isolation: resuming threads A and B
+        //    concurrently with PTRACE_SINGLESTEP preserves both intents,
+        //    completing either one leaves the other active (in both orders),
+        //    mode changes/detach on A do not disturb B, and inherited children
+        //    do not inherit the parent's one-shot single-step intent.
+        assert!(data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_id,
+            PtraceAttachMode::Seize,
+            TEST_PTRACE_O_TRACECLONE,
+        ));
+        assert!(data.attach_ptrace_thread(
+            &worker_id,
+            &tracer_id,
+            PtraceAttachMode::Seize,
+            0,
+        ));
+        let stop_both = |data: &crate::task::ProcessData| {
+            let rel_a = data.prepare_ptrace_stop_for(&leader_id).unwrap();
+            let rel_b = data.prepare_ptrace_stop_for(&worker_id).unwrap();
+            assert!(matches!(
+                data.commit_ptrace_stop_for(
+                    &leader_id,
+                    rel_a,
+                    Signo::SIGTRAP,
+                    &uctx,
+                    PtraceStopKind::Signal,
+                    None,
+                ),
+                PtraceStopCommit::Committed(_)
+            ));
+            assert!(matches!(
+                data.commit_ptrace_stop_for(
+                    &worker_id,
+                    rel_b,
+                    Signo::SIGTRAP,
+                    &uctx,
+                    PtraceStopKind::Signal,
+                    None,
+                ),
+                PtraceStopCommit::Committed(_)
+            ));
+            (rel_a, rel_b)
+        };
+
+        // Order 1: resume A then B with SINGLESTEP; complete A first -> B stays active.
+        let (ss_rel_a, ss_rel_b) = stop_both(&data);
+        assert!(data.resume_ptrace_thread(
+            &leader_id,
+            &tracer_id,
+            crate::task::PtraceResumeMode::Singlestep,
+            0,
+        ));
+        assert!(data.resume_ptrace_thread(
+            &worker_id,
+            &tracer_id,
+            crate::task::PtraceResumeMode::Singlestep,
+            0,
+        ));
+        assert!(data.take_ptrace_stop_resume_state_for(leader_tid, ss_rel_a).is_some());
+        assert!(data.take_ptrace_stop_resume_state_for(worker_tid, ss_rel_b).is_some());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            Some(worker_tid)
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (child_tid, child_id.clone())),
+            None
+        );
+        // Inherited child cloned while parent A has pending Singlestep must NOT inherit it.
+        let inherit_ss = data
+            .prepare_ptrace_clone_inheritance(
+                &leader_id,
+                TEST_PTRACE_O_TRACECLONE,
+                crate::syscall::ptrace::PTRACE_EVENT_CLONE,
+            )
+            .expect("leader must prepare clone inheritance");
+        assert!(data.commit_ptrace_clone_inheritance(&inherit_ss, &data, &child_id, &uctx));
+        assert_eq!(
+            data.singlestep_if_active(|| (child_tid, child_id.clone())),
+            None
+        );
+        data.remove_ptraced_thread(&child_id);
+        // Complete A: only A clears; B remains active.
+        data.clear_ptrace_singlestep_for(&leader_id);
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            Some(worker_tid)
+        );
+        data.clear_ptrace_singlestep_for(&worker_id);
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            None
+        );
+
+        // Order 2 (swapped): resume B then A with SINGLESTEP; complete B first -> A stays active.
+        let (ss_rel_a2, ss_rel_b2) = stop_both(&data);
+        assert!(data.resume_ptrace_thread(
+            &worker_id,
+            &tracer_id,
+            crate::task::PtraceResumeMode::Singlestep,
+            0,
+        ));
+        assert!(data.resume_ptrace_thread(
+            &leader_id,
+            &tracer_id,
+            crate::task::PtraceResumeMode::Singlestep,
+            0,
+        ));
+        assert!(data.take_ptrace_stop_resume_state_for(worker_tid, ss_rel_b2).is_some());
+        assert!(data.take_ptrace_stop_resume_state_for(leader_tid, ss_rel_a2).is_some());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            Some(worker_tid)
+        );
+        data.clear_ptrace_singlestep_for(&worker_id);
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            None
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        // Resuming B with SYSCALL or detaching B must not disturb A's Singlestep.
+        let rel_b3 = data.prepare_ptrace_stop_for(&worker_id).unwrap();
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &worker_id,
+                rel_b3,
+                Signo::SIGTRAP,
+                &uctx,
+                PtraceStopKind::Signal,
+                None,
+            ),
+            PtraceStopCommit::Committed(_)
+        ));
+        assert!(data.resume_ptrace_thread(
+            &worker_id,
+            &tracer_id,
+            crate::task::PtraceResumeMode::Syscall,
+            0,
+        ));
+        assert!(data.take_ptrace_stop_resume_state_for(worker_tid, rel_b3).is_some());
+        assert_eq!(
+            data.ptrace_syscall_trace_state_for(&worker_id),
+            SyscallTraceState::Entry
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        data.remove_ptraced_thread(&worker_id);
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        data.remove_ptraced_thread(&leader_id);
+        assert!(!data.has_any_ptraced_thread());
 
         worker_id.mark_task_exited().complete();
         worker_tgid.release();
@@ -3304,10 +3994,15 @@ mod axtests {
                     .expect("tracer_b must wait inherited child stop");
                 assert_eq!(waited.signo, Signo::SIGSTOP);
                 child_data
-                    .update_ptrace_stop_user_regs_for(child_tid, None, |reg_uctx, _| {
-                        reg_uctx.set_arg0(edited_arg0);
-                        Ok::<(), ()>(())
-                    })
+                    .update_ptrace_stop_user_regs_for_tracer(
+                        child_id,
+                        &tracer_b,
+                        None,
+                        |reg_uctx, _| {
+                            reg_uctx.set_arg0(edited_arg0);
+                            Ok::<(), ()>(())
+                        },
+                    )
                     .expect("tracer_b register edit on initial stop must succeed");
                 assert!(child_data.resume_ptrace_thread(
                     child_id,
