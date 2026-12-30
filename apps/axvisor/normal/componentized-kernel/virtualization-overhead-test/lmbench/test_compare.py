@@ -91,13 +91,14 @@ class LmbenchComparisonTests(unittest.TestCase):
         guest.write_text(guest.read_text().replace("1\tsyscall-null\tus\t1.0\t",
                                                    "1\tsyscall-null\tus\t2.0\t"))
         command = [sys.executable, str(MODULE_PATH), str(native), str(guest)]
+        report_path = self.root / "comparison-median.tsv"
         rejected = subprocess.run([*command, "--mean"], capture_output=True, text=True)
         self.assertEqual(rejected.returncode, 2)
-        self.assertFalse((self.root / "comparison.tsv").exists())
+        self.assertFalse(report_path.exists())
         # One outlier would fail the 5% limit under an arithmetic mean.
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        report = (self.root / "comparison-median.tsv").read_text()
+        report = report_path.read_text()
         self.assertIn("syscall-null\tus\t1.000000\t1.000000\t0.00\tPASS", report)
 
     def test_unrounded_limit_for_latency_and_bandwidth(self):

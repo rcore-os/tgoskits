@@ -58,61 +58,64 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# With init=/bin/sh there is no service manager to prepare these mounts.
-if ! mountpoint -q /proc; then
-    mount -t proc proc /proc
-    mounted_proc=1
-fi
-if ! mountpoint -q /sys; then
-    mount -t sysfs sysfs /sys
-    mounted_sys=1
-fi
-# Keep the interactive setsid shell, but exclude its autogroup from the
-# benchmark on both native and guest runs so CFS group scheduling does not add
-# wakeup latency asymmetrically.
-autogroup_note=unavailable
-if [[ -e $autogroup_sysctl ]]; then
-    saved_autogroup=$(<"$autogroup_sysctl") || die "Cannot read sched_autogroup_enabled"
-    echo 0 > "$autogroup_sysctl" || die "Cannot disable sched_autogroup_enabled"
-    [[ $(<"$autogroup_sysctl") == 0 ]] || die "Failed to disable sched_autogroup_enabled"
-    autogroup_note="disabled (was $saved_autogroup)"
-fi
-root_partuuid=$(blkid -s PARTUUID -o value "$(findmnt -nro SOURCE /)") ||
-    die "Cannot identify the root partition"
-root_options=$(findmnt -nro OPTIONS /)
-if [[ ,$root_options, == *,ro,* ]]; then
-    mount -o remount,rw /
-    restore_ro=1
-fi
-mkdir -p "$output"
-work=$(mktemp "$output/.work.XXXXXX")
+prepare_environment() {
+    local root_options policy rate
+    # With init=/bin/sh there is no service manager to prepare these mounts.
+    if ! mountpoint -q /proc; then
+        mount -t proc proc /proc
+        mounted_proc=1
+    fi
+    if ! mountpoint -q /sys; then
+        mount -t sysfs sysfs /sys
+        mounted_sys=1
+    fi
+    # Keep the interactive setsid shell, but exclude its autogroup from the
+    # benchmark on both native and guest runs so CFS group scheduling does not add
+    # wakeup latency asymmetrically.
+    autogroup_note=unavailable
+    if [[ -e $autogroup_sysctl ]]; then
+        saved_autogroup=$(<"$autogroup_sysctl") || die "Cannot read sched_autogroup_enabled"
+        echo 0 > "$autogroup_sysctl" || die "Cannot disable sched_autogroup_enabled"
+        [[ $(<"$autogroup_sysctl") == 0 ]] || die "Failed to disable sched_autogroup_enabled"
+        autogroup_note="disabled (was $saved_autogroup)"
+    fi
+    root_partuuid=$(blkid -s PARTUUID -o value "$(findmnt -nro SOURCE /)") ||
+        die "Cannot identify the root partition"
+    root_options=$(findmnt -nro OPTIONS /)
+    if [[ ,$root_options, == *,ro,* ]]; then
+        mount -o remount,rw /
+        restore_ro=1
+    fi
+    mkdir -p "$output"
+    work=$(mktemp "$output/.work.XXXXXX")
 
-# Native Linux exposes three cpufreq policies; the Host-fixed AxVisor guest
-# has no guest cpufreq device because physical CPU power bindings are stripped.
-shopt -s nullglob
-policies=("$cpufreq"/policy*)
-shopt -u nullglob
-if ((${#policies[@]} == 0)); then
-    frequency_mode=host_fixed
-    [[ ${HOST_FIXED_KHZ:-} =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] ||
-        die "Guest has no cpufreq policy (Host-fixed OPP); set HOST_FIXED_KHZ to the three delivered kHz values recorded from the host cpufreq log"
-    target=$HOST_FIXED_KHZ
-else
-    frequency_mode=linux_cpufreq
-    # Raise only the lower bound, keeping each cluster's current upper limit.
-    for policy in "${policies[@]}"; do
-        saved_min[$policy]=$(<"$policy/scaling_min_freq")
-        cat "$policy/scaling_max_freq" > "$policy/scaling_min_freq"
-    done
-    target=
-    for policy in "${policies[@]}"; do
-        rate=$(<"$policy/scaling_max_freq")
-        target="${target:+$target,}$rate"
-    done
-fi
+    # Native Linux exposes three cpufreq policies; the Host-fixed AxVisor guest
+    # has no guest cpufreq device because physical CPU power bindings are stripped.
+    shopt -s nullglob
+    policies=("$cpufreq"/policy*)
+    shopt -u nullglob
+    if ((${#policies[@]} == 0)); then
+        frequency_mode=host_fixed
+        [[ ${HOST_FIXED_KHZ:-} =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] ||
+            die "Guest has no cpufreq policy (Host-fixed OPP); set HOST_FIXED_KHZ to the three delivered kHz values recorded from the host cpufreq log"
+        target=$HOST_FIXED_KHZ
+    else
+        frequency_mode=linux_cpufreq
+        # Raise only the lower bound, keeping each cluster's current upper limit.
+        for policy in "${policies[@]}"; do
+            saved_min[$policy]=$(<"$policy/scaling_min_freq")
+            cat "$policy/scaling_max_freq" > "$policy/scaling_min_freq"
+        done
+        target=
+        for policy in "${policies[@]}"; do
+            rate=$(<"$policy/scaling_max_freq")
+            target="${target:+$target,}$rate"
+        done
+    fi
+}
 
 cpu_frequencies() {
-    local reading
+    local reading policy rate
     if [[ $frequency_mode == host_fixed ]]; then
         reading=$target
     else
@@ -172,7 +175,7 @@ measure_memory_latencies() {
     done
 }
 
-main() {
+run_benchmarks() {
     local toolkit suite before after operation round attempt
     toolkit=$(cd "$bin" && sha256sum "${tools[@]}" | sha256sum)
     suite=$(sha256sum measure.sh)
@@ -252,7 +255,10 @@ PY
     printf 'Measurement complete.\nLog:     %s\nSamples: %s\n' "$log" "$samples"
 }
 
-main 2>&1 | tee "$log"
+# Keep setup and the EXIT trap in the same shell. Only pipe the benchmark
+# output after the results directory exists, and propagate tee failures.
+prepare_environment
+run_benchmarks 2>&1 | tee "$log"
 if [[ -f $output/native.tsv && -f $output/guest.tsv ]]; then
     python3 compare.py "$output/native.tsv" "$output/guest.tsv"
 else
