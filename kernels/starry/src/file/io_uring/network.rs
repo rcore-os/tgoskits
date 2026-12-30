@@ -441,14 +441,13 @@ impl Network {
         };
         let count = self.cancel_matching(
             |req| {
-                any
-                        || ((!by_tag || s.addr == req.sqe.user_data)
-                            && (!by_op || s.len == u32::from(req.sqe.opcode))
-                            && fd.as_ref().is_none_or(|socket| {
-                                socket
-                                    .downcast_ref::<Socket>()
-                                    .is_some_and(|sock| core::ptr::eq(sock, req.socket.as_ref()))
-                            }))
+                any || ((!by_tag || s.addr == req.sqe.user_data)
+                    && (!by_op || s.len == u32::from(req.sqe.opcode))
+                    && fd.as_ref().is_none_or(|socket| {
+                        socket
+                            .downcast_ref::<Socket>()
+                            .is_some_and(|sock| core::ptr::eq(sock, req.socket.as_ref()))
+                    }))
             },
             |t| {
                 !by_fd

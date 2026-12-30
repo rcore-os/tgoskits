@@ -140,37 +140,35 @@ impl PacketSocket {
         let poll_rx = Arc::new(PollSet::new());
         let queue = state.clone();
         let readers = poll_rx.clone();
-        let subscription = network
-            .runtime()
-            .subscribe_frames(move |id, frame| {
-                if !(ETH_HEADER..=MAX_FRAME).contains(&frame.len()) {
-                    return;
-                }
-                let protocol = u16::from_ne_bytes([frame[12], frame[13]]);
-                let mut state = queue.lock_irqsave();
-                let mut from = state.bound;
-                if (from.sll_ifindex != 0 && from.sll_ifindex != id.to_linux_ifindex())
-                    || (from.sll_protocol != ETH_P_ALL.to_be() && from.sll_protocol != protocol)
-                    || from.sll_protocol == 0
-                    || state.pending.len() == MAX_QUEUED
-                {
-                    return;
-                }
-                from.sll_ifindex = id.to_linux_ifindex();
-                from.sll_protocol = protocol;
-                from.sll_hatype = ARPHRD_ETHER;
-                from.sll_halen = 6;
-                from.sll_addr[..6].copy_from_slice(&frame[6..12]);
-                let payload = if raw { frame } else { &frame[ETH_HEADER..] };
-                let mut bytes = Vec::new();
-                if bytes.try_reserve_exact(payload.len()).is_err() {
-                    return;
-                }
-                bytes.extend_from_slice(payload);
-                state.pending.push_back((bytes, from));
-                drop(state);
-                ax_net_runtime::defer_poll_wake(readers.clone(), IoEvents::IN);
-            })?;
+        let subscription = network.runtime().subscribe_frames(move |id, frame| {
+            if !(ETH_HEADER..=MAX_FRAME).contains(&frame.len()) {
+                return;
+            }
+            let protocol = u16::from_ne_bytes([frame[12], frame[13]]);
+            let mut state = queue.lock_irqsave();
+            let mut from = state.bound;
+            if (from.sll_ifindex != 0 && from.sll_ifindex != id.to_linux_ifindex())
+                || (from.sll_protocol != ETH_P_ALL.to_be() && from.sll_protocol != protocol)
+                || from.sll_protocol == 0
+                || state.pending.len() == MAX_QUEUED
+            {
+                return;
+            }
+            from.sll_ifindex = id.to_linux_ifindex();
+            from.sll_protocol = protocol;
+            from.sll_hatype = ARPHRD_ETHER;
+            from.sll_halen = 6;
+            from.sll_addr[..6].copy_from_slice(&frame[6..12]);
+            let payload = if raw { frame } else { &frame[ETH_HEADER..] };
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(payload.len()).is_err() {
+                return;
+            }
+            bytes.extend_from_slice(payload);
+            state.pending.push_back((bytes, from));
+            drop(state);
+            ax_net_runtime::defer_poll_wake(readers.clone(), IoEvents::IN);
+        })?;
         Ok(Self {
             network,
             raw,
