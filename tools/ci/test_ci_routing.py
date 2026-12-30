@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -506,6 +507,43 @@ class CommandEnvironmentRoutingTests(unittest.TestCase):
                     result.stdout.splitlines(),
                     [expected.get(key, "") for key in tracked] + [wifi, wifi],
                 )
+
+
+class ReleaseRoutingTests(unittest.TestCase):
+    def test_development_does_not_attempt_publication(self):
+        checks = WORKSPACE_ROOT / ".github/ci/checks/static.toml"
+        for check in tomllib.loads(checks.read_text())["check"]:
+            self.assertNotIn("cargo publish", check["command"])
+            self.assertNotIn("release-plz", check["command"])
+
+        prepare = CI_WORKFLOW.with_name("release-pr.yml").read_text()
+        self.assertEqual(mapping_block(prepare, "on", 0).strip(), "workflow_dispatch:")
+        self.assertIn("github.ref == 'refs/heads/dev'", prepare)
+        self.assertIn("github.repository == 'rcore-os/tgoskits'", prepare)
+        self.assertIn("command: release-pr", prepare)
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", prepare)
+
+    def test_main_always_checks_the_merge_and_only_publishes_after_success(self):
+        workflow = CI_WORKFLOW.with_name("release-plz.yml").read_text()
+        events = mapping_block(workflow, "on", 0)
+        for event in ("push", "pull_request"):
+            trigger = mapping_block(events, event, 2)
+            self.assertEqual(list_items_in_order(trigger, "branches", 4), ["main"])
+            self.assertNotIn("paths", trigger)
+        self.assertNotIn("workflow_dispatch", events)
+        check = mapping_block(workflow, "preflight", 2)
+        self.assertIn("tools/ci/check_release.py", check)
+        self.assertIn("cargo publish --workspace --dry-run --no-verify", check)
+        self.assertIn("dry_run: true", check)
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", check)
+        self.assertNotIn(": write", check)
+        publish = mapping_block(workflow, "publish", 2)
+        self.assertIn("needs: preflight", publish)
+        self.assertIn("github.event_name == 'push'", publish)
+        self.assertIn("github.ref == 'refs/heads/main'", publish)
+        self.assertIn("github.repository == 'rcore-os/tgoskits'", publish)
+        self.assertIn("CARGO_REGISTRY_TOKEN", publish)
+        self.assertNotIn("always()", publish)
 
 
 class DuplicateEventRoutingTests(unittest.TestCase):
