@@ -37,7 +37,7 @@ use cpu_tests as _;
 pub type TestResult = Result<(), &'static str>;
 
 #[cfg(feature = "ax-std")]
-pub(crate) fn ensure_online_cpus(feature: &str, required: usize) {
+pub fn ensure_online_cpus(feature: &str, required: usize) {
     let online = ax_std::os::arceos::task::sched::cpu_topology_len()
         .expect("online CPU topology must be published");
     assert!(
@@ -91,7 +91,11 @@ pub mod iommu_dma;
 pub mod lockdep;
 #[cfg(all(
     feature = "ax-std",
-    any(feature = "mem-stage1-transition", feature = "memtest")
+    any(
+        feature = "mem-stage1-transition",
+        feature = "memtest",
+        feature = "sv32-physaddr"
+    )
 ))]
 pub mod mem;
 #[cfg(all(
