@@ -76,6 +76,8 @@ pub struct TrackingDmaOp {
     forced_dma_addr: Arc<Mutex<Option<u64>>>,
     map_allocations: Arc<Mutex<HashMap<usize, core::alloc::Layout>>>,
     fail_coherent_release: Arc<AtomicBool>,
+    fail_shared_release: Arc<AtomicBool>,
+    quarantined_shared: Arc<Mutex<Vec<SharedPages>>>,
 }
 
 impl Default for TrackingDmaOp {
@@ -95,6 +97,8 @@ impl TrackingDmaOp {
             forced_dma_addr: Arc::new(Mutex::new(None)),
             map_allocations: Arc::new(Mutex::new(HashMap::new())),
             fail_coherent_release: Arc::new(AtomicBool::new(false)),
+            fail_shared_release: Arc::new(AtomicBool::new(false)),
+            quarantined_shared: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -124,6 +128,14 @@ impl TrackingDmaOp {
 
     pub fn fail_coherent_release(&self) {
         self.fail_coherent_release.store(true, Ordering::SeqCst);
+    }
+
+    pub fn fail_shared_release(&self) {
+        self.fail_shared_release.store(true, Ordering::SeqCst);
+    }
+
+    pub fn quarantined_shared_count(&self) -> usize {
+        self.quarantined_shared.lock().unwrap().len()
     }
 
     pub fn operations(&self) -> Vec<DmaOperation> {
@@ -236,7 +248,11 @@ impl DmaOp for TrackingDmaOp {
             });
         // SAFETY: The model's device range represents the retained storage.
         // No hardware observes the translation, so no invalidation is needed.
-        Ok(unsafe { SharedBinding::new(Box::new([segment]), Box::new((self, pages))) })
+        let release = SharedReleaseLease {
+            tracker: self,
+            pages: core::mem::ManuallyDrop::new(pages),
+        };
+        Ok(unsafe { SharedBinding::new(Box::new([segment]), Box::new(release)) })
     }
 
     fn shared_phys_limit(&self) -> Option<u64> {
@@ -446,6 +462,23 @@ impl DmaOp for TrackingDmaOp {
 pub enum SharedCacheOp {
     ForDevice(DmaDirection),
     ForCpu(DmaDirection),
+}
+
+/// Real byte storage that independently mapped device views share.
+struct SharedReleaseLease {
+    tracker: Arc<TrackingDmaOp>,
+    pages: core::mem::ManuallyDrop<SharedPages>,
+}
+
+impl Drop for SharedReleaseLease {
+    fn drop(&mut self) {
+        // SAFETY: Drop runs once for the unique release lease.
+        let pages = unsafe { core::mem::ManuallyDrop::take(&mut self.pages) };
+        if self.tracker.fail_shared_release.load(Ordering::SeqCst) {
+            pages.quarantine();
+            self.tracker.quarantined_shared.lock().unwrap().push(pages);
+        }
+    }
 }
 
 /// Real byte storage that independently mapped device views share.

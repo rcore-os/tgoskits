@@ -71,7 +71,9 @@ pub trait DmaOp: Sync + Send + 'static {
 
     /// Reports the inclusive physical-address limit for shared translation.
     ///
-    /// `None` means the backend supplies no limit for planning allocation.
+    /// `None` means the backend supplies no proven physical-address limit, so
+    /// callers planning shared allocation or strict shared binding must reject
+    /// the request instead of choosing an arbitrary address.
     fn shared_phys_limit(&self) -> Option<u64> {
         None
     }

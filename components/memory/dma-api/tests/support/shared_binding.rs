@@ -36,7 +36,8 @@ fn shared_direct_binding_walks_verified_windows_and_keeps_the_exporter() {
     let weak = Arc::downgrade(&owner);
     let runs = [run(0x1_0000_0000), run(0x1_0000_2000)];
     let logical = 0x1010;
-    let pages = modeled_pages(&runs, logical, owner.clone());
+    let access = Arc::new(DmaMemoryAccess::default());
+    let pages = modeled_pages(&runs, logical, owner.clone(), access.clone());
     assert_eq!(pages.runs(), &runs);
     let len: usize = pages.len();
     assert_eq!(len, logical);
@@ -53,7 +54,7 @@ fn shared_direct_binding_walks_verified_windows_and_keeps_the_exporter() {
         .with_constraints(DmaConstraints::new(u64::MAX));
     assert!(matches!(
         narrow.bind_shared(
-            modeled_pages(&runs, logical, owner.clone()),
+            modeled_pages(&runs, logical, owner.clone(), access.clone()),
             DmaDirection::ToDevice
         ),
         Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
@@ -62,7 +63,7 @@ fn shared_direct_binding_walks_verified_windows_and_keeps_the_exporter() {
     let unverified = device(u32::MAX as u64, DmaCoherency::Coherent, no_windows);
     assert!(matches!(
         unverified.bind_shared(
-            modeled_pages(&runs, logical, owner.clone()),
+            modeled_pages(&runs, logical, owner.clone(), access.clone()),
             DmaDirection::ToDevice
         ),
         Err(DmaAccessError::Dma(DmaError::MappingFailed))
@@ -79,7 +80,8 @@ fn shared_translation_checks_physical_tail_and_validates_backend_output() {
     let physical = 0x1_0000_0000;
     let owner = Arc::new([0u8; 0x1000]);
     let runs = [run(physical)];
-    let pages = || modeled_pages(&runs, 64, owner.clone());
+    let access = Arc::new(DmaMemoryAccess::default());
+    let pages = || modeled_pages(&runs, 64, owner.clone(), access.clone());
     let (dev, tracker) = translated_device(Some(physical + 0xfff), segment(0x2ff0, 64));
     assert_eq!(dev.shared_phys_limit(), Some(physical + 0xfff));
     let binding = dev.bind_shared(pages(), DmaDirection::FromDevice).unwrap();
@@ -132,7 +134,7 @@ fn shared_translation_checks_physical_tail_and_validates_backend_output() {
     let weak = Arc::downgrade(&failed_owner);
     assert!(matches!(
         wrong_size.bind_shared(
-            modeled_pages(&runs, 64, failed_owner),
+            modeled_pages(&runs, 64, failed_owner, access.clone()),
             DmaDirection::ToDevice
         ),
         Err(DmaAccessError::InvalidArgument(_))
@@ -141,6 +143,93 @@ fn shared_translation_checks_physical_tail_and_validates_backend_output() {
         weak.upgrade().is_none(),
         "rejected bindings drop the backend's release token"
     );
+}
+
+#[test]
+fn failed_shared_release_quarantines_gate_without_clearing_live_leases() {
+    let physical = 0x1_0000_0000;
+    let runs = [run(physical)];
+    let owner = Arc::new([0u8; 0x1000]);
+    let access = Arc::new(DmaMemoryAccess::default());
+
+    // Successful release must never quarantine the shared gate.
+    let (ok_dev, ok_tracker) = translated_device(Some(physical + 0xfff), segment(0x2000, 64));
+    let ok_binding = ok_dev
+        .bind_shared(
+            modeled_pages(&runs, 64, owner.clone(), access.clone()),
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+    drop(ok_binding);
+    assert_eq!(ok_tracker.quarantined_shared_count(), 0);
+    assert!(access.try_cpu_access().is_ok());
+
+    // Failed release while shared readers are active must reject new CPU and
+    // device acquisitions without clearing the already-held pool leases, and
+    // dropping those readers must preserve terminal quarantine.
+    let (fail_dev, fail_tracker) = translated_device(Some(physical + 0xfff), segment(0x3000, 64));
+    let fail_binding = fail_dev
+        .bind_shared(
+            modeled_pages(&runs, 64, owner.clone(), access.clone()),
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+    let (view_dev, _) = translated_device(Some(physical + 0xfff), segment(0x4000, 64));
+    let view = shared_gate_view(&view_dev, access.clone(), segment(0x4000, 64));
+    let mut pool_a = DmaAccessPool::new(view_dev.clone(), nz(4)).unwrap();
+    let mut pool_b = DmaAccessPool::new(view_dev, nz(4)).unwrap();
+    let live_a = pool_a.begin_access(&view, DmaDirection::ToDevice).unwrap();
+    let live_b = pool_b.begin_access(&view, DmaDirection::ToDevice).unwrap();
+
+    fail_tracker.fail_shared_release();
+    drop(fail_binding);
+    assert_eq!(fail_tracker.quarantined_shared_count(), 1);
+    assert!(matches!(
+        access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        pool_a.begin_access(&view, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        pool_b.begin_access(&view, DmaDirection::FromDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(pool_a.segments(&live_a).is_ok());
+    assert!(pool_b.segments(&live_b).is_ok());
+
+    // SAFETY: the model performs no hardware DMA.
+    unsafe { pool_a.retire_after_stop(&live_a) }.unwrap();
+    // SAFETY: the model performs no hardware DMA.
+    unsafe { pool_b.retire_after_stop(&live_b) }.unwrap();
+    assert!(matches!(
+        access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        pool_a.begin_access(&view, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+
+    // Dropping an exclusive reservation after quarantine must also keep the
+    // gate quarantined.
+    let exclusive_access = Arc::new(DmaMemoryAccess::default());
+    let (excl_dev, excl_tracker) = translated_device(Some(physical + 0xfff), segment(0x5000, 64));
+    let excl_binding = excl_dev
+        .bind_shared(
+            modeled_pages(&runs, 64, owner, exclusive_access.clone()),
+            DmaDirection::Bidirectional,
+        )
+        .unwrap();
+    let cpu_guard = exclusive_access.try_cpu_access().unwrap();
+    excl_tracker.fail_shared_release();
+    drop(excl_binding);
+    drop(cpu_guard);
+    assert!(matches!(
+        exclusive_access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ));
 }
 
 fn window(phys: u64, dma: u64) -> DirectWindow {
@@ -163,11 +252,75 @@ fn nz(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
 
-fn modeled_pages(runs: &[DmaPhysRun], len: usize, owner: Arc<dyn Send + Sync>) -> SharedPages {
+fn modeled_pages(
+    runs: &[DmaPhysRun],
+    len: usize,
+    owner: Arc<dyn Send + Sync>,
+    access: Arc<DmaMemoryAccess>,
+) -> SharedPages {
     // SAFETY: In this model physical addresses identify spans of initialized,
     // immutable storage retained by the owner. Each run has distinct backing,
     // including padding, and no real hardware sees the addresses.
-    unsafe { SharedPages::new(runs.into(), nz(len), CpuMemoryType::WriteBack, owner) }.unwrap()
+    unsafe {
+        SharedPages::new(
+            runs.into(),
+            nz(len),
+            CpuMemoryType::WriteBack,
+            owner,
+            access,
+        )
+    }
+    .unwrap()
+}
+
+fn shared_gate_view(
+    device: &DeviceDma,
+    gate: Arc<DmaMemoryAccess>,
+    segment: DmaSegment,
+) -> DmaMapping {
+    struct Backing {
+        device: DeviceDma,
+        gate: Arc<DmaMemoryAccess>,
+        segments: [DmaSegment; 1],
+    }
+
+    // SAFETY: The test model has no real hardware and shares `gate` across all
+    // views of the modeled backing.
+    unsafe impl DmaMappingBacking for Backing {
+        fn device(&self) -> &DeviceDma {
+            &self.device
+        }
+        fn cpu_memory_type(&self) -> CpuMemoryType {
+            CpuMemoryType::WriteBack
+        }
+        fn access_model(&self) -> CpuAccessModel {
+            CpuAccessModel::SharedBytes
+        }
+        fn direction(&self) -> DmaDirection {
+            DmaDirection::Bidirectional
+        }
+        fn segments(&self) -> &[DmaSegment] {
+            &self.segments
+        }
+        fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+            &self.gate
+        }
+        unsafe fn sync_for_device(&self, _direction: DmaDirection) {}
+        unsafe fn sync_for_cpu(&self, _direction: DmaDirection) {}
+    }
+
+    // SAFETY: The backing belongs to `device` and exposes no Rust bytes.
+    unsafe {
+        DmaMapping::from_backing(
+            device,
+            Box::new(Backing {
+                device: device.clone(),
+                gate,
+                segments: [segment],
+            }),
+        )
+    }
+    .unwrap()
 }
 
 fn segment(addr: u64, len: usize) -> DmaSegment {

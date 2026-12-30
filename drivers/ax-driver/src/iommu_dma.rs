@@ -556,11 +556,14 @@ impl IommuDma {
         // A failed sync leaves this reservation and its physical backing in
         // place. No allocator may reuse either resource afterward.
         if self.domain.unmap_and_sync(iova, len).is_err() {
-            self.records
-                .lock_irqsave()
+            let mut records = self.records.lock_irqsave();
+            let record = records
                 .get_mut(&iova)
-                .expect("failed IOVA release must retain its reservation")
-                .kind = RecordKind::Quarantined;
+                .expect("failed IOVA release must retain its reservation");
+            record.kind = RecordKind::Quarantined;
+            if let Some(Backing::Shared(pages)) = &record.backing {
+                pages.quarantine();
+            }
             return Err(DmaError::UnmapFailed);
         }
 
@@ -891,6 +894,7 @@ fn map_shared_pages(
                 .is_err()
             {
                 if mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err() {
+                    pages.quarantine();
                     backend.finish_reservation(
                         iova,
                         RecordKind::Quarantined,

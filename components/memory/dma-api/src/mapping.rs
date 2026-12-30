@@ -17,7 +17,10 @@ use crate::{
 /// mappings may have CPU aliases that do not participate in it. Device reads
 /// of the same real storage may hold the gate together; a write, a CPU access
 /// and an exclusive mapping need the gate alone. The gate never blocks or
-/// waits, and it is neither a hardware barrier nor cache maintenance.
+/// waits, and it is neither a hardware barrier nor cache maintenance. Once
+/// quarantined after an unconfirmed backend rollback or invalidation, every
+/// subsequent reservation attempt fails with [`DmaAccessError::Quarantined`],
+/// while already-held reservations are left undisturbed until retired.
 #[derive(Debug, Default)]
 pub struct DmaMemoryAccess {
     state: AtomicUsize,
@@ -26,13 +29,16 @@ pub struct DmaMemoryAccess {
 /// No reservation: the storage is free.
 const GATE_IDLE: usize = 0;
 
-/// One exclusive reservation. It is the only value above the reader range.
-const GATE_EXCLUSIVE: usize = usize::MAX;
-
 /// Highest representable shared reader count. Incrementing a count at this
-/// limit would produce a value indistinguishable from `GATE_EXCLUSIVE`, so a
-/// further reader is refused instead of wrapping into the exclusive slot.
+/// limit would collide with the sentinel values above it, so a further reader
+/// is refused instead of wrapping into the exclusive or quarantined slot.
 const GATE_MAX_READERS: usize = usize::MAX - 2;
+
+/// One exclusive reservation.
+const GATE_EXCLUSIVE: usize = usize::MAX - 1;
+
+/// Terminal quarantine state set when rollback or invalidation fails.
+const GATE_QUARANTINED: usize = usize::MAX;
 
 impl DmaMemoryAccess {
     /// Reserves the storage for external CPU access. Hold the guard until that
@@ -45,6 +51,14 @@ impl DmaMemoryAccess {
         })
     }
 
+    /// Transitions the gate into terminal quarantine.
+    ///
+    /// Existing reservations are not disturbed, and releasing them must not
+    /// clear this state.
+    pub(crate) fn quarantine(&self) {
+        self.state.store(GATE_QUARANTINED, Ordering::Release);
+    }
+
     /// Takes the exclusive reservation used by CPU access, exclusive mappings
     /// and shared writes.
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<MemoryReservation, DmaAccessError> {
@@ -53,9 +67,15 @@ impl DmaMemoryAccess {
                 GATE_IDLE,
                 GATE_EXCLUSIVE,
                 Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::Acquire,
             )
-            .map_err(|_| DmaAccessError::Busy)?;
+            .map_err(|current| {
+                if current == GATE_QUARANTINED {
+                    DmaAccessError::Quarantined
+                } else {
+                    DmaAccessError::Busy
+                }
+            })?;
         Ok(MemoryReservation {
             gate: Arc::clone(self),
             kind: ReservationKind::Exclusive,
@@ -65,8 +85,11 @@ impl DmaMemoryAccess {
     /// Joins the shared readers of the same real storage, which device reads
     /// of shared bytes may do concurrently.
     pub(crate) fn reserve_shared(self: &Arc<Self>) -> Result<MemoryReservation, DmaAccessError> {
-        let mut observed = self.state.load(Ordering::Relaxed);
+        let mut observed = self.state.load(Ordering::Acquire);
         loop {
+            if observed == GATE_QUARANTINED {
+                return Err(DmaAccessError::Quarantined);
+            }
             // An exclusive reservation and a saturated reader count are both
             // conflicts; the guard also rules the increment out of the
             // exclusive value without overflow checking.
@@ -77,7 +100,7 @@ impl DmaMemoryAccess {
                 observed,
                 observed + 1,
                 Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::Acquire,
             ) {
                 Ok(_) => {
                     return Ok(MemoryReservation {
@@ -118,17 +141,43 @@ impl Drop for MemoryReservation {
     fn drop(&mut self) {
         // Release the software reservation after any required cache sync.
         // Only the holder of the exclusive slot clears it; readers decrement
-        // their own shared count.
+        // their own shared count. Terminal quarantine is never cleared.
         match self.kind {
-            ReservationKind::Exclusive => self.gate.state.store(GATE_IDLE, Ordering::Release),
+            ReservationKind::Exclusive => {
+                if let Err(current) = self.gate.state.compare_exchange(
+                    GATE_EXCLUSIVE,
+                    GATE_IDLE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    debug_assert_eq!(
+                        current, GATE_QUARANTINED,
+                        "unbalanced exclusive DMA storage gate release"
+                    );
+                }
+            }
             ReservationKind::Shared => {
-                // Release ordering publishes this reader's accesses to
-                // whichever acquirer takes the storage next.
-                let previous = self.gate.state.fetch_sub(1, Ordering::Release);
-                debug_assert!(
-                    previous != GATE_IDLE && previous != GATE_EXCLUSIVE,
-                    "unbalanced shared DMA storage gate release"
-                );
+                let mut observed = self.gate.state.load(Ordering::Relaxed);
+                loop {
+                    if observed == GATE_QUARANTINED {
+                        return;
+                    }
+                    debug_assert!(
+                        observed != GATE_IDLE && observed != GATE_EXCLUSIVE,
+                        "unbalanced shared DMA storage gate release"
+                    );
+                    // Release ordering publishes this reader's accesses to
+                    // whichever acquirer takes the storage next.
+                    match self.gate.state.compare_exchange_weak(
+                        observed,
+                        observed - 1,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return,
+                        Err(current) => observed = current,
+                    }
+                }
             }
         }
     }

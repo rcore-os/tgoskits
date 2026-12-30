@@ -568,6 +568,7 @@ impl SharedBuffer {
                 self.len,
                 self.cpu_memory_type(),
                 owner,
+                Arc::clone(&self.access),
             )
         }
     }

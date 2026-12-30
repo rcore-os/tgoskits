@@ -29,8 +29,8 @@ use core::{
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
-    CpuMemoryType, DmaAccessError, DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaOp,
-    DmaPhysAddr, DmaPhysRun, SharedPages,
+    CpuMemoryType, DmaAccessError, DmaCoherency, DmaConstraints, DmaDirection, DmaError,
+    DmaMemoryAccess, DmaOp, DmaPhysAddr, DmaPhysRun, SharedPages,
 };
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
@@ -114,17 +114,22 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         return Err("shared physical limit did not retain its inclusive configured value");
     }
 
-    let (physical, pages, _) = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
     if backend
         .clone()
-        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
+        .map_shared(
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )
         .is_ok()
     {
         return Err("a failed second shared page mapping was published");
     }
     if domain.mapped_pages.load(Ordering::SeqCst) != 0
         || domain.unmap_calls.load(Ordering::SeqCst) != 1
-        || !page_free_at(physical)?
+        || !page_free_at(fixture.physical)?
+        || fixture.access.try_cpu_access().is_err()
     {
         return Err("shared page mapping failure did not roll back and release its prefix");
     }
@@ -142,17 +147,25 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     );
     domain.fail_unmap.store(true, Ordering::SeqCst);
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
-    let (physical, pages, _) = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
     if !matches!(
-        backend
-            .clone()
-            .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX)),
+        backend.clone().map_shared(
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX)
+        ),
         Err(DmaAccessError::Dma(DmaError::UnmapFailed))
     ) {
         return Err("shared partial-map rollback failure was not reported");
     }
-    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(physical)? {
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(fixture.physical)? {
         return Err("failed shared rollback did not quarantine its reachable pages");
+    }
+    if !matches!(
+        fixture.access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ) {
+        return Err("failed shared rollback did not quarantine its shared access gate");
     }
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
@@ -175,19 +188,42 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     if backend.shared_phys_limit().is_some() {
         return Err("generic translated IOMMU applied a platform-specific shared limit");
     }
-    let (physical, pages, _) = make_shared_pages(1, PAGE_SIZE)?;
+    let fixture = make_shared_pages(1, PAGE_SIZE)?;
     if backend
         .clone()
-        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
+        .map_shared(
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )
         .is_ok()
-        || !page_free_at(physical)?
+        || !page_free_at(fixture.physical)?
+        || fixture.access.try_cpu_access().is_err()
     {
         return Err("a generic IOMMU published shared pages without a physical limit");
     }
     let domain =
         Arc::new(FailingDomain::new(9115, domain.window(), false).with_physical_limit(u64::MAX));
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
-    let (physical, pages, owner) = make_shared_pages(1, PAGE_SIZE)?;
+    let ok_fixture = make_shared_pages(1, PAGE_SIZE)?;
+    let ok_binding = backend
+        .clone()
+        .map_shared(
+            ok_fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )
+        .map_err(|_| "successful shared mapping failed before quarantine check")?;
+    drop(ok_binding);
+    if !page_free_at(ok_fixture.physical)? || ok_fixture.access.try_cpu_access().is_err() {
+        return Err("successful shared release quarantined or retained its backing");
+    }
+    let SharedPageFixture {
+        physical,
+        pages,
+        owner,
+        access,
+    } = make_shared_pages(1, PAGE_SIZE)?;
     let binding = backend
         .clone()
         .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
@@ -210,6 +246,7 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
             NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
             CpuMemoryType::WriteBack,
             owner,
+            Arc::clone(&access),
         )
     }
     .map_err(|_| "duplicate shared-page fixture validation failed")?;
@@ -228,6 +265,9 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(physical)? {
         return Err("failed shared invalidation released reachable pages");
     }
+    if !matches!(access.try_cpu_access(), Err(DmaAccessError::Quarantined)) {
+        return Err("failed shared invalidation did not quarantine its shared access gate");
+    }
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
     if !matches!(
@@ -239,11 +279,19 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Real page fixture backing a shared mapping test case.
+struct SharedPageFixture {
+    physical: u64,
+    pages: SharedPages,
+    owner: Arc<dyn Send + Sync>,
+    access: Arc<DmaMemoryAccess>,
+}
+
 /// Creates physically proven shared runs backed by real allocator-owned pages.
 fn make_shared_pages(
     page_count: usize,
     logical_len: usize,
-) -> Result<(u64, SharedPages, Arc<dyn Send + Sync>), &'static str> {
+) -> Result<SharedPageFixture, &'static str> {
     let count = NonZeroUsize::new(page_count).ok_or("empty shared page fixture")?;
     let pages = global_allocator()
         .allocate_pages(PageRequest::contiguous(count, UsageKind::Global))
@@ -262,6 +310,7 @@ fn make_shared_pages(
         (segment.virtual_start.as_usize() as *mut u8).write_bytes(0, run_len.get());
     }
     let owner: Arc<dyn Send + Sync> = Arc::new(pages);
+    let access = Arc::new(DmaMemoryAccess::default());
     // SAFETY: the allocator owner pins and initializes this exact contiguous run,
     // and all its CPU aliases use the allocator's normal write-back attributes.
     let shared = unsafe {
@@ -274,10 +323,16 @@ fn make_shared_pages(
             NonZeroUsize::new(logical_len).ok_or("empty shared logical length")?,
             CpuMemoryType::WriteBack,
             Arc::clone(&owner),
+            Arc::clone(&access),
         )
     }
     .map_err(|_| "shared page fixture validation failed")?;
-    Ok((physical, shared, owner))
+    Ok(SharedPageFixture {
+        physical,
+        pages: shared,
+        owner,
+        access,
+    })
 }
 
 /// Proves the adapter clears the complete mapped run before publishing it, and

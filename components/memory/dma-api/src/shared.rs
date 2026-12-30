@@ -2,8 +2,8 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use crate::{
-    CpuMemoryType, DeviceDma, DmaAccessError, DmaDirection, DmaDomainId, DmaError, DmaPhysAddr,
-    DmaSegment, mapping::validate_segments,
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaDirection, DmaDomainId, DmaError, DmaMemoryAccess,
+    DmaPhysAddr, DmaSegment, mapping::validate_segments,
 };
 
 /// A checked byte interval within a logical buffer.
@@ -57,6 +57,7 @@ pub struct SharedPages {
     len: NonZeroUsize,
     memory_type: CpuMemoryType,
     _owner: Arc<dyn Send + Sync>,
+    access: Arc<DmaMemoryAccess>,
 }
 
 impl SharedPages {
@@ -72,11 +73,14 @@ impl SharedPages {
     /// must describe the same buffer without aliasing its other runs. Every
     /// CPU alias of the buffer must use `memory_type`. The owner must retain
     /// any exporter on whose lifetime or mapping these guarantees depend.
+    /// `access` must be the exact access gate shared by every device view and
+    /// gated CPU access of this backing.
     pub unsafe fn new(
         runs: Box<[DmaPhysRun]>,
         len: NonZeroUsize,
         memory_type: CpuMemoryType,
         owner: Arc<dyn Send + Sync>,
+        access: Arc<DmaMemoryAccess>,
     ) -> Result<Self, DmaAccessError> {
         let mut covered = 0usize;
         for run in runs.iter() {
@@ -100,7 +104,17 @@ impl SharedPages {
             len,
             memory_type,
             _owner: owner,
+            access,
         })
+    }
+
+    /// Marks the backing's shared access gate as terminally quarantined.
+    ///
+    /// Call this only when rollback or invalidation fails and the backend
+    /// retains the pages and translation record so no new CPU or device
+    /// access may be acquired against the same storage.
+    pub fn quarantine(&self) {
+        self.access.quarantine();
     }
 
     /// Pinned physical runs in logical byte order.
@@ -221,8 +235,9 @@ impl DeviceDma {
     ///
     /// This is not the device DMA address mask. No limit is reported by direct
     /// capabilities, for which physical placement is derived from verified windows.
-    /// A translated backend may accept existing pinned pages without reporting
-    /// an allocation limit if it can validate them during binding.
+    /// A translated backend returning `None` supplies no proven limit, so
+    /// shared allocation and strict backends refuse to bind rather than
+    /// choosing an arbitrary address.
     pub fn shared_phys_limit(&self) -> Option<u64> {
         match self.info().domain() {
             DmaDomainId::Direct => None,
