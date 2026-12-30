@@ -177,20 +177,12 @@ mod tests {
     extern crate std;
 
     use rdif_vsock::{
-        VsockConnId, VsockError, VsockEvent, VsockHardIrqEndpoint, VsockHardIrqHandler,
-        VsockHardIrqResult, VsockPollIrqControl, VsockRearmResult,
+        VsockConnId, VsockError, VsockEvent, VsockHardIrqResult, VsockPollIrqControl,
+        VsockRearmResult,
     };
 
     use super::*;
     use crate::BindingInfo;
-
-    struct TestHardIrq;
-
-    impl VsockHardIrqHandler for TestHardIrq {
-        fn handle_irq(&mut self) -> VsockHardIrqResult {
-            VsockHardIrqResult::Spurious
-        }
-    }
 
     struct TestIrqControl;
 
@@ -215,10 +207,10 @@ mod tests {
     impl TestVsock {
         fn new() -> Self {
             Self {
-                irq_endpoints: Some(VsockIrqEndpoints::new(
-                    VsockHardIrqEndpoint::new(Box::new(TestHardIrq)),
-                    Box::new(TestIrqControl),
-                )),
+                irq_endpoints: Some(VsockIrqEndpoints {
+                    hard_irq: Box::new(|| VsockHardIrqResult::Spurious),
+                    control: Box::new(TestIrqControl),
+                }),
             }
         }
     }

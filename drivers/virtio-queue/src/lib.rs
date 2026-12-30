@@ -44,6 +44,23 @@ use virtio_drivers::{
 };
 use virtio_spec::virtq::{Avail, AvailF, Desc, DescF, Used, UsedElem, UsedF};
 
+/// Execution-context policy supplied by the adapter.
+///
+/// # Safety
+/// Each instance must retain exactly its initial register state, invoke each
+/// operation once under exclusive access (or return None on contention), and
+/// never exchange state between devices. Reset confirmation protects DMA.
+pub unsafe trait RegisterLock {
+    /// Opaque device-specific registers bound at probe.
+    type State;
+    /// Bind the window once at probe.
+    fn new(registers: Self::State) -> Self;
+    /// Serialize a short task-side transaction.
+    fn with<R>(&self, f: impl FnOnce(&mut Self::State) -> R) -> R;
+    /// Attempt one bounded IRQ transaction without waiting.
+    fn try_with<R>(&self, f: impl FnOnce(&mut Self::State) -> R) -> Option<R>;
+}
+
 /// Resets the device and waits a bounded number of status reads for it to stop.
 ///
 /// VirtIO 1.2 section 2.4 requires a zero status read before queues can be

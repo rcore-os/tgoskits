@@ -8,7 +8,9 @@
 
 extern crate alloc;
 
-use ax_virtio_queue::{confirm_reset, negotiate_split};
+use alloc::sync::Arc;
+
+use ax_virtio_queue::{RegisterLock, negotiate_split};
 use dma_api::DeviceDma;
 use rdif_vsock::{
     DriverGeneric, Interface, VsockConnId as Id, VsockError as Error, VsockEvent as Event,
@@ -17,9 +19,11 @@ use rdif_vsock::{
 use virtio_drivers::{Error as TransportError, transport::Transport};
 use virtio_spec::{F, vsock::EventId};
 
+mod irq;
 mod queue;
 mod stream;
 
+use irq::Irq;
 use queue::Queues;
 use stream::Streams;
 
@@ -63,54 +67,57 @@ impl<T: Transport> Negotiated<T> {
     }
 
     /// Program the queues after binding their common DMA domain.
-    pub fn start(
+    /// `set_irq` enables the platform interrupt after handler registration
+    /// and disables it before shutdown. MMIO transports can supply a no-op.
+    pub fn start<L: RegisterLock<State = T> + Send + Sync + 'static>(
         mut self,
         dma: &DeviceDma,
-        irq: VsockIrqEndpoints,
-    ) -> Result<Device<T>, TransportError> {
+        set_irq: impl FnMut(bool) + Send + 'static,
+    ) -> Result<Device<L>, TransportError> {
         let streams = Streams::new(self.cid);
         let queues = Queues::prepare(&mut self.transport, dma)?;
+        let irq = Arc::new(Irq::<L>::new(self.transport));
         let mut owner = Device {
-            transport: self.transport,
+            endpoints: Some(irq.endpoints(set_irq)),
+            irq,
             queues: Some(queues),
             streams,
-            irq: Some(irq),
         };
         owner
             .queues
             .as_mut()
             .expect("initialized")
-            .start(&mut owner.transport)?;
+            .start(&owner.irq.registers)?;
         Ok(owner)
     }
 }
 
 /// A task-owned device. The IRQ endpoints never access packet or connection state.
-pub struct Device<T: Transport> {
-    transport: T,
+pub struct Device<L: RegisterLock<State: Transport>> {
+    irq: Arc<Irq<L>>,
     queues: Option<Queues>,
     streams: Streams,
-    irq: Option<VsockIrqEndpoints>,
+    endpoints: Option<VsockIrqEndpoints>,
 }
 
-impl<T: Transport> Drop for Device<T> {
+impl<L: RegisterLock<State: Transport>> Drop for Device<L> {
     fn drop(&mut self) {
         // The IRQ shutdown path normally confirms reset before the worker exits.
         // Probe or registration failure may bypass that path.
-        if !self.transport.get_status().is_empty() && confirm_reset(&mut self.transport).is_err() {
+        if self.irq.shutdown().is_err() {
             log::warn!("retaining vsock DMA after an unconfirmed device reset");
             core::mem::forget(self.queues.take());
         }
     }
 }
 
-impl<T: Transport + Send + 'static> DriverGeneric for Device<T> {
+impl<L: RegisterLock<State: Transport> + Send + Sync + 'static> DriverGeneric for Device<L> {
     fn name(&self) -> &str {
         "virtio-socket"
     }
 }
 
-impl<T: Transport> Device<T> {
+impl<L: RegisterLock<State: Transport>> Device<L> {
     fn flush(&mut self) -> Result<usize, Error> {
         let tx = &mut self.queues.as_mut().expect("live device").tx;
         tx.reap().map_err(driver_error)?;
@@ -118,14 +125,14 @@ impl<T: Transport> Device<T> {
             let Some(header) = self.streams.next_control() else {
                 break;
             };
-            tx.transmit(&mut self.transport, header, &[])
+            tx.transmit(&self.irq.registers, header, &[])
                 .map_err(driver_error)?;
         }
         Ok(tx.available())
     }
 }
 
-impl<T: Transport + Send + 'static> Interface for Device<T> {
+impl<L: RegisterLock<State: Transport> + Send + Sync + 'static> Interface for Device<L> {
     fn guest_cid(&self) -> u64 {
         self.streams.cid
     }
@@ -166,7 +173,7 @@ impl<T: Transport + Send + 'static> Interface for Device<T> {
             .as_mut()
             .expect("live device")
             .tx
-            .transmit(&mut self.transport, header, &buf[..len])
+            .transmit(&self.irq.registers, header, &buf[..len])
             .map_err(driver_error)?;
         self.streams.sent(id, len);
         Ok(len)
@@ -204,14 +211,18 @@ impl<T: Transport + Send + 'static> Interface for Device<T> {
         let queues = self.queues.as_mut().expect("live device");
         if let Some(id) = queues
             .events
-            .receive(&mut self.transport, |bytes| {
+            .receive(&self.irq.registers, |bytes| {
                 bytes.try_into().ok().map(u32::from_le_bytes)
             })
             .map_err(driver_error)?
         {
             if id == Some(EventId::TransportReset.into()) {
-                self.streams
-                    .reset(read_cid(&self.transport).map_err(driver_error)?);
+                self.streams.reset(
+                    self.irq
+                        .registers
+                        .with(|t| read_cid(t))
+                        .map_err(driver_error)?,
+                );
             }
             return Ok(Some(Event::Unknown));
         }
@@ -225,7 +236,7 @@ impl<T: Transport + Send + 'static> Interface for Device<T> {
         let queues = self.queues.as_mut().expect("live device");
         let event = queues
             .rx
-            .receive(&mut self.transport, |data| self.streams.receive(data))
+            .receive(&self.irq.registers, |data| self.streams.receive(data))
             .map_err(driver_error)?;
         if event.is_some() {
             self.flush()?;
@@ -234,7 +245,7 @@ impl<T: Transport + Send + 'static> Interface for Device<T> {
     }
 
     fn take_irq_endpoints(&mut self) -> Result<VsockIrqEndpoints, Error> {
-        self.irq.take().ok_or(Error::NotAvailable)
+        self.endpoints.take().ok_or(Error::NotAvailable)
     }
 }
 

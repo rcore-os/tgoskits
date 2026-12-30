@@ -88,7 +88,10 @@ impl VsockIrqRuntime {
             irq,
             endpoints,
         } = input;
-        let (mut hard_irq, irq_control) = endpoints.into_parts();
+        let rdif_vsock::VsockIrqEndpoints {
+            mut hard_irq,
+            control: irq_control,
+        } = endpoints;
         let control = Arc::new(VsockWorkerControl::new(owner_cpu));
 
         let mut affinity = CpuSet::empty(topology_len);
@@ -111,7 +114,7 @@ impl VsockIrqRuntime {
         }
 
         let irq_control = Arc::clone(&control);
-        let action = PinnedNetIrqAction::new(move || match hard_irq.handle_irq() {
+        let action = PinnedNetIrqAction::new(move || match hard_irq() {
             VsockHardIrqResult::Spurious => PinnedNetIrqOutcome::Unhandled,
             VsockHardIrqResult::Handled => PinnedNetIrqOutcome::Handled,
             VsockHardIrqResult::Schedule | VsockHardIrqResult::ProbeDeferred => {

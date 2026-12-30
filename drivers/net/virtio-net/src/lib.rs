@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU16;
 
-use ax_virtio_queue::{Buffer, RingInterrupt, SplitRing, negotiate_split};
+use ax_virtio_queue::{Buffer, RegisterLock, RingInterrupt, SplitRing, negotiate_split};
 use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
     DmaBuffer, NetError, NetIrqSnapshot, QueueConfig, RxCompletion, SubmitError,
@@ -28,7 +28,7 @@ mod multiqueue;
 use header::{
     HEADER_LEN_MAX, HEADER_PREFIX, negotiated_header_len, prepare_tx_header, received_frame_len,
 };
-pub use multiqueue::{Device, RegisterLock, Registers};
+pub use multiqueue::{Device, Registers};
 use multiqueue::{Layout, PendingControl};
 
 /// Descriptors, available-ring slots and used-ring slots of each queue.
@@ -100,7 +100,7 @@ impl<T: Transport> Negotiated<T> {
     }
 
     /// Allocate and program queues. DRIVER_OK remains clear until owner startup.
-    pub fn prepare<L: RegisterLock<T>>(
+    pub fn prepare<L: RegisterLock<State = Registers<T>>>(
         self,
         dma: &DeviceDma,
     ) -> Result<Prepared<T, L>, VirtIoError> {
@@ -169,7 +169,7 @@ impl<T: Transport> Negotiated<T> {
 }
 
 /// Queue pairs and register access for a single physical function.
-pub struct Prepared<T: Transport, L: RegisterLock<T>> {
+pub struct Prepared<T: Transport, L: RegisterLock<State = Registers<T>>> {
     /// Device Ethernet address.
     pub mac: [u8; 6],
     /// Independently owned queue pairs.
@@ -279,7 +279,7 @@ pub type QueueNotifier = Box<dyn Fn(u16) + Send + Sync>;
 
 /// Each pair retains its DMA allocations until the shared device reset
 /// completes. No pair can restart the device after a sibling requested reset.
-pub struct QueuePair<T: Transport, L: RegisterLock<T>> {
+pub struct QueuePair<T: Transport, L: RegisterLock<State = Registers<T>>> {
     device: Arc<Device<T, L>>,
     dma: DeviceDma,
     id: u16,
@@ -288,7 +288,7 @@ pub struct QueuePair<T: Transport, L: RegisterLock<T>> {
     notifier: Option<QueueNotifier>,
 }
 
-impl<T: Transport, L: RegisterLock<T>> QueuePair<T, L> {
+impl<T: Transport, L: RegisterLock<State = Registers<T>>> QueuePair<T, L> {
     /// Retain the IRQ words before registering the pair with the runtime.
     pub fn interrupt(&self) -> Option<QueueInterrupt> {
         let backing = self.backing.as_ref()?;
@@ -623,7 +623,7 @@ impl<T: Transport, L: RegisterLock<T>> QueuePair<T, L> {
     }
 }
 
-impl<T: Transport, L: RegisterLock<T>> Drop for QueuePair<T, L> {
+impl<T: Transport, L: RegisterLock<State = Registers<T>>> Drop for QueuePair<T, L> {
     fn drop(&mut self) {
         if self.backing.is_none() || self.observe_reset() {
             return;

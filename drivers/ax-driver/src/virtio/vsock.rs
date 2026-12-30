@@ -7,15 +7,12 @@ use dma_api::DeviceDma;
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::transport::{DeviceType, Transport};
 
+use super::RegisterGate;
 use crate::{
     PciIrqRequirement, binding_info_from_fdt, binding_info_from_pci,
     binding_resolver::{VirtioAddressing, bind_virtio_mmio_dma},
     vsock::PlatformDeviceVsock,
 };
-
-mod irq;
-
-use irq::SharedVsockTransport;
 
 crate::model_register!(
     name: "VirtIO Socket",
@@ -69,13 +66,22 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
 
 fn open<T: Transport + Send + 'static>(
     transport: T,
-    intx: Option<crate::pci::VirtioPciIntxControl>,
+    mut intx: Option<crate::pci::VirtioPciIntxControl>,
     bind: impl FnOnce(bool) -> Result<DeviceDma, OnProbeError>,
-) -> Result<Device<SharedVsockTransport<T>>, OnProbeError> {
+) -> Result<Device<RegisterGate<T>>, OnProbeError> {
     let failure =
         |error| OnProbeError::other(format!("failed to initialize virtio-socket: {error:?}"));
-    let (transport, irq) = SharedVsockTransport::new(transport, intx);
     let negotiated = Negotiated::new(transport).map_err(failure)?;
     let dma = bind(negotiated.access_platform())?;
-    negotiated.start(&dma, irq).map_err(failure)
+    negotiated
+        .start(&dma, move |enabled| {
+            if let Some(intx) = &mut intx {
+                if enabled {
+                    intx.enable();
+                } else {
+                    intx.disable();
+                }
+            }
+        })
+        .map_err(failure)
 }

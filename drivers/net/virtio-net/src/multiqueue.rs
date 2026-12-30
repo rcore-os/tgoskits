@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use ax_virtio_queue::RingRegions;
+use ax_virtio_queue::{RegisterLock, RingRegions};
 use rd_net::NetOwnerStartupProgress;
 use virtio_spec::net::{Ctrl, ctrl::Mq};
 
@@ -174,21 +174,6 @@ fn completion(
     }
 }
 
-/// Execution-context policy supplied by the adapter.
-///
-/// # Safety
-/// Each instance must retain exactly its initial register state, invoke each
-/// operation once under exclusive access (or return None on contention), and
-/// never exchange state between devices. Reset confirmation protects DMA.
-pub unsafe trait RegisterLock<T: Transport> {
-    /// Bind the window once at probe.
-    fn new(registers: Registers<T>) -> Self;
-    /// Serialize a short task-side transaction.
-    fn with<R>(&self, f: impl FnOnce(&mut Registers<T>) -> R) -> R;
-    /// Attempt one bounded IRQ transaction without waiting.
-    fn try_with<R>(&self, f: impl FnOnce(&mut Registers<T>) -> R) -> Option<R>;
-}
-
 /// Transport registers and the sole control command, opaque to the adapter.
 pub struct Registers<T: Transport> {
     transport: T,
@@ -238,13 +223,13 @@ impl Notifications {
 }
 
 /// Shared transport operations. Data queue memory is pair-local.
-pub struct Device<T: Transport, L: RegisterLock<T>> {
+pub struct Device<T: Transport, L: RegisterLock<State = Registers<T>>> {
     lock: L,
     notifications: Notifications,
     transport: PhantomData<fn() -> T>,
 }
 
-impl<T: Transport, L: RegisterLock<T>> Device<T, L> {
+impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
     pub(super) fn new(transport: T, control: Option<Control>, pairs: u16) -> Self {
         Self {
             lock: L::new(Registers {

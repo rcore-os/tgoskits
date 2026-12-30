@@ -4,9 +4,7 @@ use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
 use core::hint::spin_loop;
 
 use ax_sync::RawSpinLock;
-use ax_virtio_net::{
-    Device, Negotiated, QueueInterrupt, QueueNotifier, QueuePair, RegisterLock, Registers,
-};
+use ax_virtio_net::{Device, Negotiated, QueueInterrupt, QueueNotifier, QueuePair, Registers};
 use ax_virtio_pci::PciIsr;
 use dma_api::DeviceDma;
 use rd_net::{
@@ -19,23 +17,10 @@ use rd_net::{
 use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
 use virtio_drivers::transport::Transport;
 
+use super::RegisterGate;
 use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
 
-struct RegisterGate<T: Transport>(RawSpinLock<Registers<T>>);
-// SAFETY: each gate owns exactly one register window for its lifetime.
-// IRQ-save guards serialize all register accesses. IRQ readers never wait.
-unsafe impl<T: Transport> RegisterLock<T> for RegisterGate<T> {
-    fn new(value: Registers<T>) -> Self {
-        Self(RawSpinLock::new(value))
-    }
-    fn with<R>(&self, f: impl FnOnce(&mut Registers<T>) -> R) -> R {
-        f(&mut self.0.lock_irqsave())
-    }
-    fn try_with<R>(&self, f: impl FnOnce(&mut Registers<T>) -> R) -> Option<R> {
-        Some(f(&mut *self.0.try_lock_irqsave()?))
-    }
-}
-type NetInner<T> = QueuePair<T, RegisterGate<T>>;
+type NetInner<T> = QueuePair<T, RegisterGate<Registers<T>>>;
 /// Time the shutdown path gives the device to confirm its reset.
 const SHUTDOWN_CONFIRM_NANOS: u64 = 100_000_000;
 
@@ -184,7 +169,7 @@ impl<T: Transport> VirtioNet<T> {
         let dma = bind(negotiated.access_platform())?;
         let routing = negotiated.configure(configure)?;
         let prepared = negotiated
-            .prepare::<RegisterGate<T>>(&dma)
+            .prepare::<RegisterGate<Registers<T>>>(&dma)
             .map_err(init_error)?;
         let Routing {
             dedicated,
@@ -280,7 +265,7 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
 struct NetCell<T: Transport> {
     id: u16,
     dedicated: bool,
-    device: Arc<Device<T, RegisterGate<T>>>,
+    device: Arc<Device<T, RegisterGate<Registers<T>>>>,
     inner: RawSpinLock<NetInner<T>>,
 }
 
@@ -398,7 +383,7 @@ impl<T: Transport + Send + 'static> NetOwnerStartup for OwnerStartup<T> {
 enum Source<T: Transport> {
     Queue,
     Intx(PciIsr),
-    Mmio(Arc<Device<T, RegisterGate<T>>>),
+    Mmio(Arc<Device<T, RegisterGate<Registers<T>>>>),
 }
 
 struct IrqHandler<T: Transport> {

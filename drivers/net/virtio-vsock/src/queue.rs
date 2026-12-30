@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::array;
 
-use ax_virtio_queue::{Buffer, RingRegions, SplitRing};
+use ax_virtio_queue::{Buffer, RegisterLock, RingRegions, SplitRing};
 use dma_api::{CoherentArray, DeviceDma};
 use virtio_drivers::{Error, transport::Transport};
 use virtio_spec::vsock::{Event, Hdr};
@@ -80,10 +80,10 @@ impl<const N: usize> Queue<N> {
         Ok(())
     }
 
-    fn notify(&self, transport: &mut impl Transport) {
+    fn notify(&self, registers: &impl RegisterLock<State: Transport>) {
         if self.ring.should_notify() {
             self.ring.order_before_notify();
-            transport.notify(self.index);
+            registers.with(|t| t.notify(self.index));
         }
     }
 
@@ -112,7 +112,7 @@ impl<const N: usize> Queue<N> {
 
     pub(super) fn receive<R>(
         &mut self,
-        transport: &mut impl Transport,
+        registers: &impl RegisterLock<State: Transport>,
         consume: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, Error> {
         let limit = if self.index == EVENTS {
@@ -125,7 +125,7 @@ impl<const N: usize> Queue<N> {
         };
         let value = slot.read_with_cpu(used, consume);
         self.post(slot, limit)?;
-        self.notify(transport);
+        self.notify(registers);
         Ok(Some(value))
     }
 
@@ -138,7 +138,7 @@ impl<const N: usize> Queue<N> {
 
     pub(super) fn transmit(
         &mut self,
-        transport: &mut impl Transport,
+        registers: &impl RegisterLock<State: Transport>,
         header: Hdr,
         data: &[u8],
     ) -> Result<(), Error> {
@@ -153,7 +153,7 @@ impl<const N: usize> Queue<N> {
             payload.copy_from_slice(data);
         });
         self.post(slot, len)?;
-        self.notify(transport);
+        self.notify(registers);
         Ok(())
     }
 }
@@ -176,12 +176,15 @@ impl Queues {
         })
     }
 
-    pub(super) fn start(&mut self, transport: &mut impl Transport) -> Result<(), Error> {
+    pub(super) fn start(
+        &mut self,
+        registers: &impl RegisterLock<State: Transport>,
+    ) -> Result<(), Error> {
         self.rx.fill()?;
         self.events.fill()?;
-        transport.finish_init();
-        self.rx.notify(transport);
-        self.events.notify(transport);
+        registers.with(Transport::finish_init);
+        self.rx.notify(registers);
+        self.events.notify(registers);
         Ok(())
     }
 }

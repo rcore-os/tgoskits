@@ -16,39 +16,6 @@ pub enum VsockHardIrqResult {
     ProbeDeferred,
 }
 
-/// Hard-IRQ capability separated from the task-context vsock interface.
-pub trait VsockHardIrqHandler: Send {
-    /// Acknowledge the device and report whether the fixed worker must run.
-    ///
-    /// Implementations must not block, allocate, parse packets, or wake socket
-    /// waiters directly.
-    fn handle_irq(&mut self) -> VsockHardIrqResult;
-}
-
-/// Move-only hard-IRQ endpoint for one vsock device.
-pub struct VsockHardIrqEndpoint {
-    handler: Box<dyn VsockHardIrqHandler>,
-}
-
-impl VsockHardIrqEndpoint {
-    /// Creates an endpoint from its driver-owned hard-IRQ capability.
-    pub fn new(handler: Box<dyn VsockHardIrqHandler>) -> Self {
-        Self { handler }
-    }
-
-    /// Runs one bounded hard-IRQ callback.
-    pub fn handle_irq(&mut self) -> VsockHardIrqResult {
-        self.handler.handle_irq()
-    }
-}
-
-impl fmt::Debug for VsockHardIrqEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VsockHardIrqEndpoint")
-            .finish_non_exhaustive()
-    }
-}
-
 /// Result of the task-context IRQ completion window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VsockRearmResult {
@@ -58,7 +25,7 @@ pub enum VsockRearmResult {
     WorkPending,
 }
 
-/// Task-context IRQ control paired with [`VsockHardIrqEndpoint`].
+/// Task-context IRQ control paired with a bounded hard-IRQ callback.
 pub trait VsockPollIrqControl: Send {
     /// Starts a logically quiesced drain cycle and consumes the triggering ACK.
     fn quiesce(&mut self) -> Result<(), VsockError>;
@@ -74,20 +41,11 @@ pub trait VsockPollIrqControl: Send {
 
 /// Driver-owned IRQ capabilities transferred together exactly once.
 pub struct VsockIrqEndpoints {
-    hard_irq: VsockHardIrqEndpoint,
-    control: Box<dyn VsockPollIrqControl>,
-}
-
-impl VsockIrqEndpoints {
-    /// Creates the paired hard-IRQ and task-context control capabilities.
-    pub fn new(hard_irq: VsockHardIrqEndpoint, control: Box<dyn VsockPollIrqControl>) -> Self {
-        Self { hard_irq, control }
-    }
-
-    /// Transfers the paired capabilities to the IRQ runtime.
-    pub fn into_parts(self) -> (VsockHardIrqEndpoint, Box<dyn VsockPollIrqControl>) {
-        (self.hard_irq, self.control)
-    }
+    /// Acknowledge the device and report whether the fixed worker must run.
+    /// The callback must not block, allocate, parse packets or wake socket waiters.
+    pub hard_irq: Box<dyn FnMut() -> VsockHardIrqResult + Send>,
+    /// Worker-only interrupt activation, rearm and shutdown.
+    pub control: Box<dyn VsockPollIrqControl>,
 }
 
 impl fmt::Debug for VsockIrqEndpoints {

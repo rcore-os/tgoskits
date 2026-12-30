@@ -22,6 +22,25 @@ pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
+#[cfg(any(feature = "virtio-net", feature = "virtio-socket"))]
+struct RegisterGate<S>(ax_sync::RawSpinLock<S>);
+
+#[cfg(any(feature = "virtio-net", feature = "virtio-socket"))]
+// SAFETY: each gate owns exactly one register window for its lifetime.
+// IRQ-save guards serialize all register accesses. IRQ readers never wait.
+unsafe impl<S> ax_virtio_queue::RegisterLock for RegisterGate<S> {
+    type State = S;
+    fn new(value: S) -> Self {
+        Self(ax_sync::RawSpinLock::new(value))
+    }
+    fn with<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+        f(&mut self.0.lock_irqsave())
+    }
+    fn try_with<R>(&self, f: impl FnOnce(&mut S) -> R) -> Option<R> {
+        Some(f(&mut *self.0.try_lock_irqsave()?))
+    }
+}
+
 /// Stable name used for VirtIO MMIO registrations and diagnostics.
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 
