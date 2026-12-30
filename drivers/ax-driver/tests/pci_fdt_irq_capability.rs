@@ -27,6 +27,15 @@ impl DriverGeneric for TestIntc {
 }
 
 impl rdif_intc::Interface for TestIntc {
+    fn validate_irq(&self, hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::IrqError> {
+        // This fixture's interrupt controller only translates line 42.
+        if hwirq.0 == 42 {
+            Ok(())
+        } else {
+            Err(rdif_intc::IrqError::InvalidIrq)
+        }
+    }
+
     fn translate_fdt(
         &self,
         _irq_prop: &[u32],

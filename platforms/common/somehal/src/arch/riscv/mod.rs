@@ -7,11 +7,10 @@ use crate::{
 
 #[cfg(target_arch = "riscv64")]
 mod aia;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod guest;
 mod irq;
 mod plic;
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) use irq::ExternalIrqClaim;
 
 use crate::irq_routing::{
     RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_local_irq_raw,
@@ -22,94 +21,13 @@ use crate::irq_routing::{
 pub struct Plat;
 
 #[cfg(target_arch = "riscv64")]
-pub(crate) fn take_external_claim(
-    active: &mut irq::ActiveIrq,
-) -> Option<crate::irq::RiscvExternalIrqClaim> {
-    active.take_external_claim()
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn external_irq_domain() -> Option<crate::irq::IrqDomainId> {
-    irq::external_backend().map(irq::ExternalIrqBackend::domain)
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn complete_external_claim(claim: &ExternalIrqClaim) -> bool {
-    match claim {
-        ExternalIrqClaim::Plic { context, source } => {
-            plic::complete_deferred_claim(*context, *source)
-        }
-        ExternalIrqClaim::Aplic { source } => aia::finish_deferred(*source),
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn activate_guest_aplic_sources(
-    sources: &[(u32, Option<rdif_intc::Trigger>)],
-    target_cpu: usize,
-) -> Result<(), IrqError> {
-    aia::activate_guest_sources(sources, target_cpu)
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn activate_guest_plic_sources(
-    sources: &[(u32, Option<rdif_intc::Trigger>)],
-    target_cpu: usize,
-) -> Result<(), IrqError> {
-    plic::activate_guest_sources(sources, target_cpu)
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn claim_host_external_line(irq: IrqId) -> Result<(), IrqError> {
-    use crate::irq::{IrqDomainKind, domain_is_kind};
-
-    if domain_is_kind(irq.domain, IrqDomainKind::RiscvPlic) {
-        plic::claim_host_line(irq.hwirq)
-    } else if domain_is_kind(irq.domain, IrqDomainKind::RiscvAplic) {
-        aia::claim_host_line(irq.hwirq)
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn release_host_external_line(irq: IrqId) {
-    use crate::irq::{IrqDomainKind, domain_is_kind};
-
-    if domain_is_kind(irq.domain, IrqDomainKind::RiscvPlic) {
-        plic::release_host_line(irq.hwirq);
-    } else if domain_is_kind(irq.domain, IrqDomainKind::RiscvAplic) {
-        aia::release_host_line(irq.hwirq);
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn deactivate_guest_plic_source(source: core::num::NonZeroU32) -> Result<(), IrqError> {
-    plic::deactivate_guest_source(source)
-}
-
-#[cfg(target_arch = "riscv64")]
-pub(crate) fn retire_guest_aplic_source(source: core::num::NonZeroU32) -> Result<(), IrqError> {
-    aia::retire_guest_source(source)
-}
-
-fn external_backend_for(
-    domain: crate::irq::IrqDomainId,
-) -> Result<&'static irq::ExternalIrqBackend, IrqError> {
-    irq::external_backend()
-        .filter(|backend| backend.domain() == domain)
-        .ok_or(IrqError::InvalidIrq)
-}
+pub(crate) use irq::ExternalIrqClaim;
 
 fn cpu_hart_from_intc(
-    info: &rdrive::register::FdtInfo<'_>,
-    phandle: rdrive::Phandle,
+    intc: rdrive::probe::fdt::NodeType<'_>,
 ) -> Result<usize, rdrive::probe::OnProbeError> {
     use rdrive::probe::OnProbeError;
 
-    let intc = info
-        .get_by_phandle(phandle)
-        .ok_or_else(|| OnProbeError::other("RISC-V CPU interrupt controller is missing"))?;
     let node = intc.as_node();
     if !node
         .compatibles()
@@ -150,6 +68,19 @@ fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
     }
 }
 
+fn with_external_controller<T>(
+    irq: IrqId,
+    operation: impl FnOnce(&mut rdif_intc::Intc) -> Result<T, IrqError>,
+) -> Result<T, IrqError> {
+    if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+        return Err(IrqError::Unsupported);
+    }
+    if !irq::is_external_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    crate::irq::with_intc_by_domain(irq.domain, operation)
+}
+
 impl PlatOp for Plat {
     type ActiveIrq = irq::ActiveIrq;
 
@@ -157,19 +88,22 @@ impl PlatOp for Plat {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return irq::local_irq_set_enable(riscv_local_irq_raw(irq)?, enable);
         }
-        external_backend_for(irq.domain)?;
-        crate::irq::set_controller_irq_enabled(irq, enable)
+        if irq::is_external_domain(irq.domain) {
+            return crate::irq::set_controller_irq_enabled(irq, enable);
+        }
+        Err(IrqError::InvalidIrq)
+    }
+
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+        with_external_controller(irq, |intc| intc.reachable_cpus(irq))
+    }
+
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        with_external_controller(irq, |intc| intc.global_state(irq))
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
-        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return Err(IrqError::Unsupported);
-        }
-        match external_backend_for(irq.domain)? {
-            irq::ExternalIrqBackend::Plic(_) => plic::irq_set_affinity(irq, affinity),
-            #[cfg(target_arch = "riscv64")]
-            irq::ExternalIrqBackend::AplicImsic(_) => aia::irq_set_affinity(irq, affinity),
-        }
+        with_external_controller(irq, |intc| intc.set_affinity(irq, affinity))
     }
 
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq> {
@@ -178,6 +112,10 @@ impl PlatOp for Plat {
 
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
         active.id()
+    }
+
+    fn active_irq_is_guest_forwardable(active: &Self::ActiveIrq) -> bool {
+        active.is_external()
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {
@@ -192,8 +130,7 @@ impl PlatOp for Plat {
         riscv_resolve_controller_line(source, || {
             matches!(
                 source,
-                IrqSource::ControllerLine { domain, .. }
-                    if external_backend_for(domain).is_ok()
+                IrqSource::ControllerLine { domain, .. } if irq::is_external_domain(domain)
             )
         })?;
         match source {
@@ -201,16 +138,9 @@ impl PlatOp for Plat {
                 checked_cpu_local_irq(hwirq)
             }
             IrqSource::ControllerLine { domain, hwirq } => {
-                match external_backend_for(domain)? {
-                    irq::ExternalIrqBackend::Plic(controller) => {
-                        controller.validate_hwirq(hwirq)?
-                    }
-                    #[cfg(target_arch = "riscv64")]
-                    irq::ExternalIrqBackend::AplicImsic(controller) => {
-                        controller.validate_hwirq(hwirq)?
-                    }
-                }
-                Ok(IrqId::new(domain, hwirq))
+                let irq = IrqId::new(domain, hwirq);
+                crate::irq::validate_controller_irq(irq)?;
+                Ok(irq)
             }
             IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => unreachable!(),
         }
@@ -218,8 +148,12 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(cpu_idx: usize, _role: crate::irq::CpuBootRole) {
-        irq::init_cpu(cpu_idx);
+    fn finalize_boot_irq_topology(cpu_idx: usize) -> Result<(), IrqError> {
+        plic::finalize_boot_irq_topology(cpu_idx)
+    }
+
+    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
+        irq::init_cpu(cpu_idx, role)
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {

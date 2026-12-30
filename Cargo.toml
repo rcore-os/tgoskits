@@ -140,6 +140,7 @@ members = [
     "apps/arceos/*",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
+    "apps/axvisor/normal/componentized-kernel/vm-startup-time-test/guest",
     "apps/common/ivshmem/demo-protocol",
     "apps/linux/ivshmem/message-peer",
     "apps/starry/claude-code/runner",
@@ -206,6 +207,7 @@ tinybmp = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 resvg = { version = "0.45", default-features = false }
 embedded-graphics = { version = "0.8.2", default-features = false }
+kvm-uapi = { version = "0.1", path = "drivers/interface/kvm-uapi" }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }

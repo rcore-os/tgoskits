@@ -65,7 +65,7 @@ pub(crate) fn start() -> bool {
             }
         };
         if let Err(error) = ax_irq::enable_irq(handle) {
-            if let Err(free_error) = ax_irq::free_irq(handle) {
+            if let Err(free_error) = ax_irq::retire_irq(handle) {
                 warn!("failed to release GPU IRQ after enable failure: {free_error:?}");
             }
             warn!("failed to enable GPU IRQ handler for {irq:?}: {error:?}");

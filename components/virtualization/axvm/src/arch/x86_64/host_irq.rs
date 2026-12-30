@@ -51,7 +51,9 @@ fn set_host_irq_enable_impl(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
 
 #[cfg(not(test))]
 fn set_host_irq_enable_impl(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
-    host_irq::set_enable(irq, enabled)
+    // Only the existing VM forwarding lease masks a physical GSI during
+    // guest EOI handling. Device-facing HAL operations require handles.
+    ax_plat::irq::set_enable(irq, enabled)
 }
 
 pub(crate) fn resolve_irq_source(source: IrqSource) -> Result<IrqId, host_irq::IrqError> {

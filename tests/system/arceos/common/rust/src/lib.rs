@@ -30,6 +30,12 @@ pub mod serial_rx;
 ))]
 mod virtio_block_lifecycle;
 
+#[cfg(all(feature = "plic0-uart-rx", target_arch = "riscv64"))]
+mod plic0_uart_rx;
+
+#[cfg(all(feature = "virtio-plic-routing", target_arch = "riscv64"))]
+mod virtio_plic_routing;
+
 // Board bindings are generated only for an explicitly selected board batch.
 #[cfg(feature = "board-cpu-tests")]
 use cpu_tests as _;

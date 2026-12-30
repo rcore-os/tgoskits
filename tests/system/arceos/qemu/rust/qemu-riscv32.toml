@@ -26,3 +26,8 @@ body = "ArceOS rust test suite host fixture\n"
 [host_udp_echo]
 bind = "127.0.0.1"
 port = 18184
+
+[[serial_steps]]
+expect = "NET_IRQ_READY"
+send = "ArceOS IRQ datagram "
+udp_echo_feature = "net-http"

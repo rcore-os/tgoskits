@@ -204,7 +204,7 @@ fn plan_run(
     if case.case.host_http_server.is_some() {
         host_fixtures.push("http-server");
     }
-    if profile == "serial-rx" {
+    if super::super::serial_rx::configured(&runtime, &case.features)? {
         host_fixtures.push("serial-rx");
     }
     if crate::execution::host_udp::HostUdpEchoGuard::is_configured(&runtime)? {

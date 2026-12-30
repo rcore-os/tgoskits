@@ -980,34 +980,103 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     /// page table. Existing destination root entries are left unchanged.
     ///
     /// If allocation fails, entries copied before the failure remain installed
-    /// and are reclaimed normally when this page table is dropped.
+    /// and are reclaimed normally when this page table is dropped. Visible
+    /// changes are flushed before returning either success or failure.
     ///
     /// # Errors
     ///
-    /// Returns an error if the range overflows or wraps around the root table,
-    /// or if an intermediate page-table frame cannot be allocated.
+    /// Returns an error for an invalid range, a borrowed destination, a
+    /// malformed subtree or failure to allocate an intermediate frame.
     pub fn clone_missing_root_entries_from(
         &mut self,
         other: &PageTableRef<T, A>,
         start_vaddr: VirtAddr,
         size: usize,
     ) -> PagingResult {
-        let Some(entries) = Self::root_entry_range(start_vaddr, size)? else {
+        self.copy_root_range(start_vaddr, size, |root, index, changed| {
+            // Each clone becomes visible only when its whole subtree is attached.
+            *changed |= root.clone_entry_from(&other.root, index, Frame::<T, A>::table_levels())?;
+            Ok(())
+        })
+    }
+
+    /// Fills missing leaves on base pages intersecting the requested byte range.
+    ///
+    /// Existing destination leaves (including non-present mappings) and the
+    /// source table are unchanged. Partial blocks are subdivided in the
+    /// destination only, retaining their physical offsets and configuration.
+    /// The destination owns the new table frames, never the mapped data.
+    ///
+    /// # Errors
+    ///
+    /// An invalid range, borrowed destination, malformed hierarchy or allocation
+    /// failure can stop the copy. Already installed entries remain in place and
+    /// cause a flush before return, including on error. Unlinked frames are freed.
+    pub fn copy_missing_leaves_from(
+        &mut self,
+        other: &PageTableRef<T, A>,
+        start_vaddr: VirtAddr,
+        size: usize,
+    ) -> PagingResult {
+        let level = Frame::<T, A>::table_levels();
+        let stride = Frame::<T, A>::level_size(level);
+        let mut offset = start_vaddr.as_usize() % stride;
+        let mut remaining = size;
+        self.copy_root_range(start_vaddr, size, |root, index, changed| {
+            let len = remaining.min(stride - offset);
+            let range = offset..offset + len;
+            remaining -= len;
+            offset = 0;
+            root.copy_missing_leaves_from(
+                &other.root,
+                other.root.as_slice()[index],
+                index,
+                level,
+                range,
+                changed,
+            )
+        })
+    }
+
+    fn copy_root_range(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        mut copy: impl FnMut(&mut Frame<T, A>, usize, &mut bool) -> PagingResult,
+    ) -> PagingResult {
+        let Some(mut entries) = Self::root_entry_range(start, size)? else {
             return Ok(());
         };
-
-        let root_level = Frame::<T, A>::table_levels();
-        let mut changed = false;
-        for index in entries {
-            changed |= self
-                .inner
-                .root
-                .clone_entry_from(&other.root, index, root_level)?;
+        // A copy must account for every requested byte. Masked endpoints
+        // alone can alias after crossing an entire root window. Other users
+        // (e.g. preallocation for a flat kernel) intentionally span all slots.
+        let width = PageTableRef::<T, A>::valid_bits();
+        let first = start.as_usize();
+        let last = first
+            .checked_add(size - 1)
+            .ok_or_else(|| PagingError::address_overflow("copy_root_range"))?;
+        if width < usize::BITS as usize && (first >> width) != (last >> width) {
+            return Err(PagingError::invalid_range(
+                "copy crosses a root address window",
+            ));
         }
+        #[cfg(feature = "copy-from")]
+        if self
+            .borrowed_root_entries
+            .as_ref()
+            .is_some_and(|borrowed| entries.start < borrowed.end && borrowed.start < entries.end)
+        {
+            return Err(PagingError::invalid_range(
+                "Cannot copy into borrowed root entries",
+            ));
+        }
+
+        let mut changed = false;
+        let result = entries.try_for_each(|index| copy(&mut self.inner.root, index, &mut changed));
         if changed {
             T::flush(None);
         }
-        Ok(())
+        result
     }
 
     /// Shares root page-table entries from another page table.
@@ -1082,6 +1151,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         if size == 0 {
             return Ok(None);
         }
+        PageTableRef::<T, A>::validate_address_width(start_vaddr, size, "root_entry_range")?;
         let end_vaddr = start_vaddr
             .as_usize()
             .checked_add(size)
@@ -2624,6 +2694,13 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// - `false`: 地址未映射
     pub fn is_mapped(&self, vaddr: VirtAddr) -> bool {
         self.translate(vaddr).is_ok()
+    }
+
+    /// Whether the root slot covering this address has no descriptor at all.
+    /// A directory with no mapped leaves still occupies its slot.
+    pub fn root_entry_is_unused(&self, vaddr: VirtAddr) -> bool {
+        let index = Frame::<T, A>::virt_to_index(vaddr, Frame::<T, A>::table_levels());
+        self.root.as_slice()[index].unused()
     }
 
     /// 获取页表的根帧物理地址

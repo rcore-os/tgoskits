@@ -94,3 +94,5 @@ offline-monitor-analysis*.html
 /tools/hardware-kit/web/test-results/
 
 tests/benchmarks/arceos/component-bench/module/target/
+tools/ci/ax-sync-contract/target/
+tools/ci/ax-sync-contract/Cargo.lock

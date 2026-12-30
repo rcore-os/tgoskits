@@ -73,7 +73,7 @@ struct RunState {
     joined_activations: Vec<u64>,
     topology: Vec<(usize, u64)>,
     failure: Option<AxVmError>,
-    retained_halt_started: bool,
+    halt: lifecycle::HaltStage,
     host_dma_suspended: bool,
     /// Managed owners whose terminal stop this run already confirmed.
     stopped_host_dma: Vec<Arc<dyn axdevice::DeviceLifecycle>>,
@@ -301,7 +301,7 @@ impl Owner {
             _ => (None, false),
         };
         if let Some(operation) = dma_operation
-            && !(retries_retirement && self.halted_retained())
+            && !(retries_retirement && self.can_retry_retirement())
             && let Err(error) = self.require_known_host_dma(operation)
         {
             command.reject(error);
@@ -342,7 +342,7 @@ impl Owner {
                 false
             }
             Command::Stop(reason, completion) => {
-                if self.state != VmStatus::Stopped {
+                if self.state != VmStatus::Stopped && !self.can_retry_retirement() {
                     self.last_stop_reason = Some(reason);
                 }
                 completion.accept();

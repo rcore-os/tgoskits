@@ -95,12 +95,10 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
         irq_handle: OnceLock::new(),
     });
     let irq_runtime = runtime.clone();
-    let request =
-        ax_irq::IrqRequest::new(move |_| handle_raw_input_irq(&mut producer, &irq_runtime))
-            .hard_handler()
-            .share_mode(ax_irq::ShareMode::Shared)
-            .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(owner_cpu)))
-            .auto_enable(ax_irq::AutoEnable::No);
+    let request = crate::serial::serial_irq_request(
+        ax_irq::IrqRequest::new(move |_| handle_raw_input_irq(&mut producer, &irq_runtime)),
+        owner_cpu,
+    );
     let handle = match ax_irq::request_irq(irq, request) {
         Ok(handle) => handle,
         Err(error) => {
@@ -114,7 +112,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
     ax_plat::console::set_input_irq_enabled(true);
     if let Err(error) = ax_irq::enable_irq(handle) {
         ax_plat::console::set_input_irq_enabled(false);
-        if let Err(free_error) = ax_irq::free_irq(handle) {
+        if let Err(free_error) = ax_irq::retire_irq(handle) {
             warn!("failed to release raw console IRQ after enable failure: {free_error:?}");
         }
         return Err(error.into());
@@ -131,7 +129,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
                 "failed to disable raw console IRQ after worker spawn failure: {disable_error:?}"
             );
         }
-        if let Err(free_error) = ax_irq::free_irq(handle) {
+        if let Err(free_error) = ax_irq::retire_irq(handle) {
             warn!("failed to release raw console IRQ after worker spawn failure: {free_error:?}");
         }
         return Err(error.into());

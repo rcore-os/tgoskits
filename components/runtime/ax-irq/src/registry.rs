@@ -2,49 +2,33 @@
 
 use ax_atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_lazyinit::OnceLock;
-use ax_plat::irq::{set_affinity, set_enable};
 use irq_framework::{
-    AutoEnable, CpuId, CpuMask, DeferredActivation, IrqAffinity, IrqContext, IrqError, IrqHandle,
-    IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqStatus, Registry,
-    ShareMode, ThreadedIrq, ThreadedRoute,
+    CpuId, CpuMask, DeferredActivation, IrqAffinity, IrqContext, IrqError, IrqFault, IrqHandle,
+    IrqId, IrqLineState, IrqOps, IrqOrigin, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn,
+    IrqScope, IrqStatus, Registry, ShareMode, ThreadedIrq, ThreadedRoute,
 };
+
+#[cfg(any(target_arch = "riscv64", test))]
+pub mod riscv64_hv;
+
+cfg_select! {
+    all(
+        target_arch = "riscv64",
+        feature = "host-test",
+        not(target_os = "none")
+    ) => {
+        pub mod host;
+        use host as platform;
+    }
+    _ => {
+        use ax_plat::irq as platform;
+    }
+}
 
 /// Raw synchronous cross-CPU call used by the IRQ registry.
 pub type RunOnCpuSync = unsafe fn(usize, unsafe fn(*mut ()), *mut ()) -> Result<(), IrqError>;
 
 static RUN_ON_CPU_SYNC: OnceLock<RunOnCpuSync> = OnceLock::new();
-
-#[cfg(target_arch = "riscv64")]
-struct HostIrqReservations {
-    claim: fn(IrqId) -> Result<(), IrqError>,
-    release: fn(IrqId),
-}
-
-#[cfg(target_arch = "riscv64")]
-static HOST_IRQ_RESERVATIONS: OnceLock<Option<HostIrqReservations>> = OnceLock::new();
-
-/// Installs optional controller reservations before the first host IRQ request.
-/// The pair is fixed for the boot lifetime so every successful claim has the
-/// same release implementation. Platforms without reservations omit this call.
-/// Both callbacks must support IRQ context, and failed claims must leave the
-/// original reservation state intact.
-#[cfg(target_arch = "riscv64")]
-pub fn init_host_irq_reservations(
-    claim: fn(IrqId) -> Result<(), IrqError>,
-    release: fn(IrqId),
-) -> Result<(), IrqError> {
-    let _irq = ax_sync::IrqSaveGuard::new();
-    let mut installed = false;
-    HOST_IRQ_RESERVATIONS.call_once(|| {
-        installed = true;
-        Some(HostIrqReservations { claim, release })
-    });
-    if installed {
-        Ok(())
-    } else {
-        Err(IrqError::Busy)
-    }
-}
 
 /// Installs the boot-lifetime synchronous cross-CPU call provider.
 ///
@@ -112,7 +96,7 @@ impl IrqOps for PlatIrqOps {
     }
 
     fn in_irq_context(&self) -> bool {
-        in_irq_context()
+        in_irq_context() || THREADED_IRQ.get().is_some_and(|hooks| (hooks.in_worker)())
     }
 
     fn local_irq_save(&self) -> Self::LocalIrqState {
@@ -130,14 +114,15 @@ impl IrqOps for PlatIrqOps {
         f: unsafe fn(*mut ()),
         arg: *mut (),
     ) -> Result<(), IrqError> {
-        {
-            let _guard = ax_sync::PreemptIrqSaveGuard::new();
-            if cpu == self.current_cpu() {
-                // SAFETY: the caller retains the argument and the guard keeps
-                // execution on the selected CPU with IRQs masked.
-                unsafe { f(arg) };
-                return Ok(());
-            }
+        // Keep the target check and the synchronous call on the same CPU.
+        // A remote rendezvous must still admit reciprocal IPIs.
+        let _pin = ax_sync::PreemptGuard::new();
+        if cpu == self.current_cpu() {
+            let _irq = ax_sync::IrqSaveGuard::new();
+            // SAFETY: the caller retains the argument until we return, and
+            // this CPU cannot migrate or take a nested maskable interrupt.
+            unsafe { f(arg) };
+            return Ok(());
         }
 
         let run_on_cpu_sync = RUN_ON_CPU_SYNC.get().ok_or(IrqError::Unsupported)?;
@@ -146,35 +131,39 @@ impl IrqOps for PlatIrqOps {
         unsafe { run_on_cpu_sync(cpu.0, f, arg) }
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "riscv64",
+            feature = "host-test",
+            not(target_os = "none")
+        )
+    ))]
+    fn synchronize_entry(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
+        platform::synchronize_entry(irq, cpu)
+    }
+
     fn set_enabled(&self, irq: IrqId, _cpu: Option<CpuId>, enabled: bool) -> Result<(), IrqError> {
-        set_enable(irq, enabled)
+        platform::set_enable(irq, enabled)
+    }
+
+    fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        platform::reachable_cpus(irq)
+    }
+
+    fn global_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        platform::global_state(irq)
     }
 
     fn set_affinity(&self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        set_affinity(irq, affinity)
+        platform::set_affinity(irq, affinity)
     }
 
-    #[cfg(target_arch = "riscv64")]
-    fn claim_line(&self, irq: IrqId) -> Result<(), IrqError> {
-        let reservations = HOST_IRQ_RESERVATIONS.get().unwrap_or_else(|| {
-            let _irq = ax_sync::IrqSaveGuard::new();
-            HOST_IRQ_RESERVATIONS.call_once(|| None)
-        });
-        match reservations {
-            Some(reservations) => (reservations.claim)(irq),
-            None => Ok(()),
+    fn is_enabled(&self, irq: IrqId, cpu: Option<CpuId>) -> Result<bool, IrqError> {
+        if cpu.is_some() {
+            return Err(IrqError::Unsupported);
         }
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    fn release_line(&self, irq: IrqId) {
-        if let Some(Some(reservations)) = HOST_IRQ_RESERVATIONS.get() {
-            (reservations.release)(irq);
-        }
-    }
-
-    fn is_enabled(&self, _irq: IrqId, _cpu: Option<CpuId>) -> Result<bool, IrqError> {
-        Err(IrqError::Unsupported)
+        Ok(platform::global_state(irq)?.enabled)
     }
 
     fn is_pending(&self, _irq: IrqId, _cpu: Option<CpuId>) -> Result<bool, IrqError> {
@@ -186,8 +175,8 @@ impl IrqOps for PlatIrqOps {
     }
 
     fn wait_for_dispatch(&self) {
-        if let Some(wait) = WAIT_THREADED_IRQ.get() {
-            wait();
+        if let Some(hooks) = THREADED_IRQ.get() {
+            (hooks.wait)();
         } else {
             self.relax();
         }
@@ -198,27 +187,55 @@ impl IrqOps for PlatIrqOps {
     }
 }
 
-static WAIT_THREADED_IRQ: OnceLock<fn()> = OnceLock::new();
+struct ThreadedIrqHooks {
+    wait: fn(),
+    in_worker: fn() -> bool,
+}
 
-/// Enables scheduler progress during task-context IRQ synchronization.
-pub fn set_threaded_irq_wait(wait: fn()) {
-    WAIT_THREADED_IRQ.call_once(|| wait);
+static THREADED_IRQ: OnceLock<ThreadedIrqHooks> = OnceLock::new();
+
+/// Provides scheduler progress for waits and rejects controller changes
+/// from a dispatcher which would have to wait for its own activation.
+pub fn set_threaded_irq_hooks(wait: fn(), in_worker: fn() -> bool) {
+    THREADED_IRQ.call_once(|| ThreadedIrqHooks { wait, in_worker });
 }
 
 /// A platform IRQ dispatch held until its hardware acknowledgement completes.
-pub struct PlatformIrqDispatch(ThreadedIrq<'static, PlatIrqOps>);
+pub struct PlatformIrqDispatch {
+    dispatch: ThreadedIrq<'static, PlatIrqOps>,
+    immediate_cpu: Option<CpuId>,
+}
 
 impl PlatformIrqDispatch {
     /// Returns the IRQ identity associated with this dispatch.
     pub fn irq(&self) -> IrqId {
-        self.0.irq()
+        self.dispatch.irq()
     }
 
     /// Dispatches on the owning CPU, then completes its activation.
     pub fn run<E>(self, complete: impl FnOnce() -> Result<(), E>) -> Result<IrqOutcome, (Self, E)> {
-        self.0
-            .run(complete)
-            .map_err(|(dispatch, error)| (Self(dispatch), error))
+        let Self {
+            dispatch,
+            immediate_cpu,
+        } = self;
+        let run = || {
+            dispatch.run(complete).map_err(|(dispatch, error)| {
+                (
+                    Self {
+                        dispatch,
+                        immediate_cpu,
+                    },
+                    error,
+                )
+            })
+        };
+        if let Some(cpu) = immediate_cpu {
+            // Immediate acknowledgements bypass dispatch_irq_on but retain
+            // exactly the same IRQ context and self-wait prohibition.
+            with_dispatch_context(Some(cpu), || {}, |_| run())
+        } else {
+            run()
+        }
     }
 }
 
@@ -227,24 +244,34 @@ pub fn publish_threaded_irq(
     irq: IrqId,
     activation: DeferredActivation,
 ) -> Result<ThreadedRoute<PlatformIrqDispatch>, IrqError> {
-    let route = registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)?;
+    let cpu = PlatIrqOps.current_cpu();
+    let route = registry().publish_threaded(irq, cpu, activation)?;
     Ok(match route {
         ThreadedRoute::Unclaimed => ThreadedRoute::Unclaimed,
         ThreadedRoute::Queued(cpu) => ThreadedRoute::Queued(cpu),
-        ThreadedRoute::Immediate(dispatch) => {
-            ThreadedRoute::Immediate(PlatformIrqDispatch(dispatch))
-        }
+        ThreadedRoute::Immediate(dispatch) => ThreadedRoute::Immediate(PlatformIrqDispatch {
+            dispatch,
+            immediate_cpu: Some(cpu),
+        }),
     })
 }
 
 /// Claims the current CPU's next queued callback.
 pub fn take_threaded_irq() -> Option<(PlatformIrqDispatch, DeferredActivation)> {
     let (dispatch, activation) = registry().take_threaded(PlatIrqOps.current_cpu())?;
-    Some((PlatformIrqDispatch(dispatch), activation))
+    Some((
+        PlatformIrqDispatch {
+            dispatch,
+            immediate_cpu: None,
+        },
+        activation,
+    ))
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();
-static ONLINE_CPUS: AtomicUsize = AtomicUsize::new(0);
+const WORD_BITS: usize = usize::BITS as usize;
+static ONLINE_CPUS: [AtomicUsize; CpuMask::CAPACITY / WORD_BITS] =
+    [const { AtomicUsize::new(0) }; CpuMask::CAPACITY / WORD_BITS];
 
 #[ax_percpu::def_percpu]
 static IRQ_CONTEXT_DEPTH: AtomicU32 = AtomicU32::new(0);
@@ -299,19 +326,41 @@ pub fn in_irq_context_pinned(pin: &ax_percpu::CpuPin<'_>) -> bool {
 }
 
 /// Requests an IRQ action through the dynamic IRQ framework.
+///
+/// CPU-local actions require a direct local source, even when registered
+/// disabled. Message sources must use [`IrqScope::Global`].
+///
+/// A shared request may return [`IrqError::Busy`] while messages for the
+/// previous handler list are queued. No action is installed. Let the worker
+/// drain, then construct a new request in task context if retry is possible.
 pub fn request_irq(irq: IrqId, request: IrqRequest) -> Result<IrqHandle, IrqError> {
-    let auto_enable = request.auto_enable_mode();
-    let handle = registry().request(irq, request)?;
-    if auto_enable == AutoEnable::Yes
-        && let Err(err) = registry().enable(handle)
-    {
-        let _ = registry().free(handle);
-        return Err(err);
+    if matches!(request.requested_scope(), IrqScope::PerCpu { .. }) {
+        platform::validate_percpu(irq)?;
     }
-    Ok(handle)
+    registry().request(irq, request)
 }
 
-/// Requests a shared IRQ action.
+/// Replaces a live action's placement without bypassing its shared owners.
+/// Call from a task with interrupts enabled for the old CPU rendezvous.
+pub fn set_affinity(handle: IrqHandle, policy: IrqPlacement) -> Result<(), IrqError> {
+    if !ax_plat::arch::interrupt::irqs_enabled() {
+        return Err(IrqError::InIrqContext);
+    }
+    registry().set_affinity(handle, policy)
+}
+
+/// Returns a controller rollback failure, including failed registrations.
+pub fn irq_fault(irq: IrqId) -> Option<IrqFault> {
+    registry().fault(irq)
+}
+
+/// Retries only the saved rollback of an isolated IRQ.
+pub fn retry_irq_recovery(irq: IrqId) -> Result<(), IrqError> {
+    registry().retry_recovery(irq)
+}
+
+/// Requests a shared IRQ action. As with [`request_irq`], a busy line
+/// consumes the handler without registering it.
 pub fn request_shared_irq(
     irq: IrqId,
     handler: impl FnMut(IrqContext) -> IrqReturn + Send + 'static,
@@ -319,7 +368,8 @@ pub fn request_shared_irq(
     request_irq(irq, IrqRequest::new(handler).share_mode(ShareMode::Shared))
 }
 
-/// Requests a per-CPU IRQ action.
+/// Requests a direct CPU-local action. Routed messages are rejected before
+/// installation, including logical leaves with local-looking IRQ numbers.
 pub fn request_percpu_irq(
     irq: IrqId,
     cpus: CpuMask,
@@ -334,6 +384,18 @@ pub fn request_percpu_irq(
 /// Frees an IRQ action.
 pub fn free_irq(handle: IrqHandle) -> Result<(), IrqError> {
     registry().free(handle)
+}
+
+/// Relinquishes a device action permanently, retaining failed releases for retry.
+/// The caller must keep backing alive unless callbacks were synchronized first.
+pub fn retire_irq(handle: IrqHandle) -> Result<(), IrqError> {
+    registry().retire(handle)
+}
+
+/// Retries outstanding device releases before reuse or CPU removal.
+/// Run in task context with reciprocal interrupts enabled.
+pub fn retry_retired_irqs(irq: IrqId) -> Result<(), IrqError> {
+    registry().retry_retired(irq)
 }
 
 /// Enables an IRQ action.
@@ -356,18 +418,30 @@ pub fn irq_status(handle: IrqHandle) -> Result<IrqStatus, IrqError> {
     registry().status(handle)
 }
 
+/// Returns the actual global route, including any placement fallback.
+pub fn irq_affinity(handle: IrqHandle) -> Result<IrqAffinity, IrqError> {
+    registry().affinity(handle)
+}
+
+/// Publishes the CPU set that the runtime is about to start.
+pub fn prepare_boot_irq_targets(cpus: CpuMask) -> Result<(), IrqError> {
+    registry().prepare_boot_cpus(cpus)
+}
+
 /// Marks a CPU online for pending per-CPU IRQ enables.
 pub fn cpu_online(cpu: usize) -> Result<(), IrqError> {
-    if cpu >= usize::BITS as usize {
-        return Err(IrqError::InvalidCpu);
-    }
-    ONLINE_CPUS.fetch_or(1usize << cpu, Ordering::AcqRel);
+    let word = ONLINE_CPUS
+        .get(cpu / WORD_BITS)
+        .ok_or(IrqError::InvalidCpu)?;
+    word.fetch_or(1usize << (cpu % WORD_BITS), Ordering::Release);
     registry().cpu_online(CpuId(cpu))
 }
 
 /// Returns whether a CPU has entered the platform IRQ runtime.
 pub fn is_cpu_online(cpu: usize) -> bool {
-    cpu < usize::BITS as usize && (ONLINE_CPUS.load(Ordering::Acquire) & (1usize << cpu)) != 0
+    ONLINE_CPUS
+        .get(cpu / WORD_BITS)
+        .is_some_and(|word| word.load(Ordering::Acquire) & (1usize << (cpu % WORD_BITS)) != 0)
 }
 
 /// Dispatches actions with local IRQs masked on the caller's current CPU.
@@ -385,6 +459,16 @@ fn dispatch_current(
     origin: IrqOrigin,
     acknowledge_controller: impl FnOnce(),
 ) -> IrqOutcome {
+    with_dispatch_context(expected_cpu, acknowledge_controller, |cpu| {
+        registry().dispatch(irq, cpu, origin)
+    })
+}
+
+fn with_dispatch_context<T>(
+    expected_cpu: Option<CpuId>,
+    acknowledge_controller: impl FnOnce(),
+    dispatch: impl FnOnce(CpuId) -> T,
+) -> T {
     struct IrqContext<'a>(&'a AtomicU32);
 
     impl Drop for IrqContext<'_> {
@@ -411,7 +495,7 @@ fn dispatch_current(
                     let previous = depth.fetch_add(1, Ordering::Relaxed);
                     assert_ne!(previous, u32::MAX, "IRQ action nesting overflow");
                     let _context = IrqContext(depth);
-                    registry().dispatch(irq, cpu, origin)
+                    dispatch(cpu)
                 })
             })
         })
@@ -473,14 +557,18 @@ mod tests {
         impl_plat_interface,
         irq::{
             CPU_LOCAL_IRQ_DOMAIN, HwIrq, IpiTarget, IrqDomainId, IrqIf, IrqSource, IrqTrigger,
-            TrapVector, send_ipi,
+            TrapVector, resolve_percpu, send_ipi,
         },
     };
+    use irq_framework::AutoEnable;
 
     use super::*;
     use crate::test_sync::IRQS_ENABLED;
 
+    static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LINE_WRITES: AtomicUsize = AtomicUsize::new(0);
+    static SOURCE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
     static FAIL_ENABLE: AtomicUsize = AtomicUsize::new(0);
     static FAIL_SEND_IPI: AtomicUsize = AtomicUsize::new(0);
 
@@ -500,17 +588,34 @@ mod tests {
         }
 
         fn set_enable(_irq: IrqId, enabled: bool) -> Result<(), IrqError> {
-            if !enabled {
-                return Ok(());
+            LINE_WRITES.fetch_add(1, Ordering::Relaxed);
+            if enabled {
+                ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
+                if FAIL_ENABLE.load(Ordering::Relaxed) != 0 {
+                    return Err(IrqError::Controller);
+                }
             }
-            ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
-            if FAIL_ENABLE.load(Ordering::Relaxed) != 0 {
-                return Err(IrqError::Controller);
-            }
+            ENABLED.store(enabled, Ordering::Relaxed);
             Ok(())
         }
 
         fn set_trigger(_irq: IrqId, _trigger: IrqTrigger) -> Result<(), IrqError> {
+            Ok(())
+        }
+
+        fn reachable_cpus(_irq: IrqId) -> Result<CpuMask, IrqError> {
+            Err(IrqError::Unsupported)
+        }
+
+        fn global_state(_irq: IrqId) -> Result<IrqLineState, IrqError> {
+            Ok(IrqLineState {
+                affinity: IrqAffinity::Any,
+                enabled: ENABLED.load(Ordering::Relaxed),
+            })
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        fn synchronize_entry(_irq: IrqId, _cpu: CpuId) -> Result<(), IrqError> {
             Ok(())
         }
 
@@ -533,12 +638,25 @@ mod tests {
             IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(0))
         }
 
-        fn resolve_source(_source: IrqSource) -> Result<IrqId, IrqError> {
-            Err(IrqError::Unsupported)
+        fn resolve_source(source: IrqSource) -> Result<IrqId, IrqError> {
+            SOURCE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            match source {
+                // Another CPU holds the physical controller while configuring an SPI.
+                IrqSource::ControllerLine {
+                    domain: CPU_LOCAL_IRQ_DOMAIN,
+                    ..
+                } => Err(IrqError::Busy),
+                _ => Err(IrqError::InvalidIrq),
+            }
         }
 
-        fn resolve_percpu(_hwirq: HwIrq) -> Result<IrqId, IrqError> {
-            Err(IrqError::Unsupported)
+        fn resolve_percpu(hwirq: HwIrq) -> Result<IrqId, IrqError> {
+            match hwirq.0 {
+                // The first routed LPI has the same leaf number as SGI 0.
+                8192 => Ok(IrqId::new(IrqDomainId(0xff), HwIrq(0))),
+                1 => Err(IrqError::Unsupported),
+                _ => Ok(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq)),
+            }
         }
     }
 
@@ -574,6 +692,7 @@ mod tests {
         ax_percpu::initialize_host_test_cpu();
         checks_registration_without_enabling_the_line();
         checks_failed_activation_can_be_retried();
+        checks_percpu_source_before_registration();
     }
 
     fn checks_registration_without_enabling_the_line() {
@@ -590,6 +709,9 @@ mod tests {
 
         assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 0);
         assert!(!irq_status(handle).unwrap().action_enabled);
+        let result = with_dispatch_context(Some(CpuId(0)), || {}, |_| enable_irq(handle));
+        assert_eq!(result, Err(IrqError::InIrqContext));
+        assert!(!irq_status(handle).unwrap().line_enabled);
         assert!(!in_irq_context());
         enable_irq(handle).unwrap();
         assert!(IRQS_ENABLED.get());
@@ -612,10 +734,67 @@ mod tests {
 
         assert_eq!(result.unwrap_err(), IrqError::Controller);
         assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 1);
+        assert!(!ENABLED.load(Ordering::Relaxed));
 
         let handle = request_irq(irq, request()).unwrap();
         assert!(irq_status(handle).unwrap().action_enabled);
+        assert!(irq_status(handle).unwrap().line_enabled);
+        assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 2);
 
         free_irq(handle).unwrap();
+    }
+
+    fn checks_percpu_source_before_registration() {
+        cpu_online(0).unwrap();
+        let cpus = CpuMask::from_cpu(CpuId(0));
+        let local = resolve_percpu(HwIrq(0)).unwrap();
+        let leaf = resolve_percpu(HwIrq(8192)).unwrap();
+        assert_eq!(local.hwirq, leaf.hwirq);
+        for irq in [local, resolve_percpu(HwIrq(23)).unwrap()] {
+            let before = SOURCE_LOOKUPS.load(Ordering::Relaxed);
+            let handle = request_percpu_irq(irq, cpus, |_| IrqReturn::Handled).unwrap();
+            assert_eq!(SOURCE_LOOKUPS.load(Ordering::Relaxed), before);
+            assert!(ENABLED.load(Ordering::Relaxed));
+            for enabled in [false, true] {
+                crate::set_local_irq_enabled(irq, enabled).unwrap();
+                assert_eq!(SOURCE_LOOKUPS.load(Ordering::Relaxed), before);
+                assert_eq!(ENABLED.load(Ordering::Relaxed), enabled);
+            }
+            assert_eq!(dispatch_irq_on(irq, CpuId(0), IrqOrigin::Kernel).called, 1);
+            free_irq(handle).unwrap();
+            assert!(!ENABLED.load(Ordering::Relaxed));
+        }
+
+        let writes = LINE_WRITES.load(Ordering::Relaxed);
+        let reject = |irq, error| {
+            let disabled = IrqRequest::new_concurrent(|_| IrqReturn::Handled)
+                .scope(IrqScope::PerCpu { cpus })
+                .auto_enable(AutoEnable::No);
+            assert_eq!(request_irq(irq, disabled), Err(error));
+            for enabled in [true, false] {
+                assert_eq!(crate::set_local_irq_enabled(irq, enabled), Err(error));
+            }
+        };
+        reject(leaf, IrqError::InvalidIrq);
+        assert_eq!(
+            request_percpu_irq(leaf, cpus, |_| IrqReturn::Handled),
+            Err(IrqError::InvalidIrq)
+        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            reject(
+                IrqId::new(IrqDomainId(0xfe), HwIrq(23)),
+                IrqError::InvalidIrq,
+            );
+            reject(resolve_percpu(HwIrq(32)).unwrap(), IrqError::InvalidIrq);
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        reject(IrqId::new(local.domain, HwIrq(1)), IrqError::Unsupported);
+        assert_eq!(LINE_WRITES.load(Ordering::Relaxed), writes);
+        assert!(!ENABLED.load(Ordering::Relaxed));
+        let global = request_irq(leaf, IrqRequest::new(|_| IrqReturn::Handled)).unwrap();
+        assert!(ENABLED.load(Ordering::Relaxed));
+        free_irq(global).unwrap();
+        assert!(!ENABLED.load(Ordering::Relaxed));
     }
 }

@@ -77,6 +77,8 @@ flowchart TD
 
 平台先准备启动栈和处理器本地状态，再交出只有一次使用权的启动参数。调度器取得当前任务和处理器状态后，才允许设备探测使用需要调度的服务。设备初始化、释放从核和进入应用要保持明确顺序。
 
+**中断域与路由**由 `platforms/common/somehal/src/irq/` 管理。`register_root` 与 `register_child` 区分控制器实例和父子关系。启动时发布逐核端点，运行时用 `ActiveIrq` 保留物理认领信息并按逻辑身份分发。
+
 ```mermaid
 sequenceDiagram
     participant P as 平台入口

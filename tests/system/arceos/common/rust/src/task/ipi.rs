@@ -2,7 +2,9 @@ use core::cmp::min;
 use std::{boxed::Box, println, sync::Arc, thread, time::Duration, vec::Vec};
 
 use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use ax_irq as irq;
 use ax_irq::{CpuId, IpiTarget, ipi::IpiNotification};
+use ax_percpu as percpu;
 use ax_percpu::this_cpu_id;
 use ax_std::os::arceos::{
     api::{
@@ -72,13 +74,48 @@ fn verify_local_timer(cpu_id: usize) {
     );
 }
 
+struct HardCallReceipt {
+    target: usize,
+    calls: AtomicUsize,
+}
+
+fn send_hard_call(target: usize) -> usize {
+    let receipt = HardCallReceipt {
+        target,
+        calls: AtomicUsize::new(0),
+    };
+    // SAFETY: each synchronous sender keeps its own receipt alive until
+    // the bounded hard-IRQ callback returns. Only the counter is mutated.
+    unsafe {
+        irq::ipi::call_on_cpu(
+            CpuId(target),
+            counting_hard_call,
+            core::ptr::from_ref(&receipt).cast_mut().cast(),
+        )
+    }
+    .expect("IPI hard call failed");
+    receipt.calls.load(Ordering::Acquire)
+}
+
 unsafe fn counting_hard_call(argument: *mut ()) {
-    let expected_cpu = unsafe { *(argument as *const usize) };
-    assert_eq!(
-        this_cpu_id(),
-        expected_cpu,
-        "IPI hard call ran on the wrong CPU"
-    );
+    // SAFETY: send_hard_call lends one initialized receipt for this call.
+    let receipt = unsafe { &*argument.cast::<HardCallReceipt>() };
+    assert!(!ax_cpu::interrupt::irqs_enabled());
+    // SAFETY: this remote hard call is executing on the IRQ stack with
+    // migration excluded for the entire CPU and context observation.
+    let (cpu, active) = unsafe {
+        percpu::with_cpu_pin(|pin| {
+            (
+                percpu::this_cpu_id_pinned(pin),
+                irq::in_irq_context_pinned(pin),
+            )
+        })
+    }
+    .unwrap();
+    assert_eq!(cpu, receipt.target, "IPI hard call ran on the wrong CPU");
+    assert!(active && irq::in_irq_context());
+    assert!(!ax_cpu::interrupt::irqs_enabled());
+    receipt.calls.fetch_add(1, Ordering::Release);
     EXECUTED_HARD_CALLS.fetch_add(1, Ordering::Release);
 }
 
@@ -148,12 +185,9 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
             thread::yield_now();
         }
         IDLE_IPI_ARMED.store(true, Ordering::Release);
-        ax_irq::ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
-        // SAFETY: the callback uses only static atomics and performs bounded
-        // hard-IRQ work. The handshake is published before the physical
-        // notification, and the target's masked wait handles either ordering
-        // between the notification and entering WFI. `call_on_cpu` verifies
-        // that the target claims that edge and drains logical work.
+        // Publish one logical wake. A second notification could coalesce
+        // and would leave the source of the acknowledgement ambiguous.
+        // SAFETY: the bounded callback only accesses static atomics.
         unsafe {
             ax_irq::ipi::call_on_cpu(CpuId(target_cpu), idle_wake_callback, core::ptr::null_mut())
         }
@@ -220,20 +254,9 @@ fn verify_wait_queue_deadlines_during_ipi(target_cpu: usize) {
         "deadline waiters did not enter their timed waits"
     );
 
-    let calls_before = EXECUTED_HARD_CALLS.load(Ordering::Relaxed);
-    // SAFETY: call_on_cpu is synchronous and the stack-local CPU id remains
-    // borrowed until the bounded hard-IRQ callback completes.
-    unsafe {
-        ax_irq::ipi::call_on_cpu(
-            CpuId(target_cpu),
-            counting_hard_call,
-            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
-        )
-    }
-    .expect("deadline-overlap hard call failed");
     assert_eq!(
-        EXECUTED_HARD_CALLS.load(Ordering::Relaxed),
-        calls_before + 1,
+        send_hard_call(target_cpu),
+        1,
         "hard call must complete while deadline waiters are active"
     );
 
@@ -314,16 +337,7 @@ fn run_concurrent_hard_calls(target_cpu: usize, sender_cpus: &[usize]) {
                 thread::yield_now();
             }
 
-            // SAFETY: call_on_cpu is synchronous, so the stack-local target
-            // remains borrowed until the bounded hard-IRQ callback returns.
-            unsafe {
-                ax_irq::ipi::call_on_cpu(
-                    CpuId(target_cpu),
-                    counting_hard_call,
-                    core::ptr::from_ref(&target_cpu).cast_mut().cast(),
-                )
-            }
-            .expect("failed to execute IPI hard call");
+            (sender_cpu, send_hard_call(target_cpu))
         }));
     }
 
@@ -339,80 +353,94 @@ fn run_concurrent_hard_calls(target_cpu: usize, sender_cpus: &[usize]) {
         sender_cpus.len()
     );
 
-    for sender in senders {
-        sender.join().expect("hard-call sender must exit cleanly");
+    let receipts = senders
+        .into_iter()
+        .map(|sender| sender.join().expect("hard-call sender must exit cleanly"))
+        .collect::<Vec<_>>();
+    for (sender, calls) in receipts {
+        assert_eq!(
+            calls, 1,
+            "wrong acknowledgement count for sender CPU {sender}"
+        );
     }
+    assert_eq!(
+        EXECUTED_HARD_CALLS.load(Ordering::Acquire),
+        sender_cpus.len()
+    );
+}
+
+fn local_preemption_depth() -> u32 {
+    let _irq = ax_std::os::arceos::guard::IrqSaveGuard::new();
+    // SAFETY: the local IRQ guard pins this CPU during the snapshot.
+    unsafe { percpu::with_cpu_pin(|pin| percpu::preemption_snapshot(pin).unwrap().depth()) }
+        .unwrap()
 }
 
 fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usize) {
     pin_current_to_cpu(target_cpu);
     let mut selected_target = None;
     ax_irq::ipi::send_ipi_with_before_send_for_test(CpuId(target_cpu), |target| {
-        selected_target = Some((target, this_cpu_id()));
+        let before_cpu = this_cpu_id();
         // Keep the real controller send after migration: a fixed logical CPU
         // must not become relative to the sender's new execution context.
         pin_current_to_cpu(sender_cpu);
+        let claims = irq::ipi::delivery_count_for_test(CpuId(target_cpu)).unwrap();
+        selected_target = Some((target, before_cpu, claims));
     })
     .expect("migration-overlap physical IPI send failed");
-    let (selected_target, before_cpu) =
+    let (selected_target, before_cpu, claims) =
         selected_target.expect("migration-overlap probe did not execute");
     let after_cpu = this_cpu_id();
     assert_eq!(before_cpu, target_cpu);
     assert_eq!(after_cpu, sender_cpu);
     assert_ne!(before_cpu, after_cpu);
-    // The hook has returned and the real send has completed. Affinity keeps
-    // this task on sender_cpu, so Current resolves to that CPU at send time.
-    let actual_destination = match selected_target {
-        IpiTarget::Cpu(cpu) => cpu.0,
-        IpiTarget::Current => after_cpu,
-    };
+    assert_eq!(selected_target, IpiTarget::Cpu(CpuId(target_cpu)));
+    // Sample a new physical claim before any follow-up hard call can wake
+    // the target. A claim identifies the receiver, not a unique IPI payload.
+    let deadline = ax_monotonic_time() + POST_IPI_PROGRESS_TIMEOUT;
+    while irq::ipi::delivery_count_for_test(CpuId(target_cpu)).unwrap() == claims {
+        assert!(
+            ax_monotonic_time() < deadline,
+            "no physical IPI claim on CPU {target_cpu}"
+        );
+        core::hint::spin_loop();
+    }
     println!(
-        "task_ipi: physical send completed: selected={selected_target:?}, \
-         before_cpu={before_cpu}, after_cpu={after_cpu}, actual_destination={actual_destination}, \
-         logical_target={target_cpu}"
+        "task_ipi: selected={selected_target:?} before_cpu={before_cpu} after_cpu={after_cpu} new \
+         claim on CPU {target_cpu}"
     );
-    assert_eq!(
-        actual_destination, target_cpu,
-        "fixed IPI destination changed when its sender migrated before the physical send"
-    );
+    assert!(!irq::in_irq_context());
     assert!(ax_cpu::interrupt::irqs_enabled());
-
-    let calls_before = EXECUTED_HARD_CALLS.load(Ordering::Relaxed);
-    // SAFETY: the call is synchronous and the stack-local target remains valid
-    // until the bounded hard-IRQ callback completes on the remote CPU.
+    unsafe fn sample_local_depth(arg: *mut ()) {
+        // SAFETY: the synchronous caller lends this stack slot exclusively.
+        unsafe { *arg.cast::<u32>() = local_preemption_depth() };
+    }
+    let before = local_preemption_depth();
+    let mut during = 0u32;
+    // SAFETY: the callback only samples CPU-local state and writes the
+    // borrowed result before returning to this task on the sender CPU.
     unsafe {
-        ax_irq::ipi::call_on_cpu(
-            CpuId(target_cpu),
-            counting_hard_call,
-            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
+        irq::run_on_cpu_sync(
+            CpuId(sender_cpu),
+            sample_local_depth,
+            core::ptr::from_mut(&mut during).cast(),
         )
     }
-    .expect("enabled-interrupt remote IPI call failed");
+    .unwrap();
+    println!("task_ipi: local preemption depth before={before}, during={during}");
+    assert!(during > before, "local IRQ operation was not pinned");
+    assert_eq!(local_preemption_depth(), before);
+
+    assert_eq!(send_hard_call(target_cpu), 1);
     assert!(ax_cpu::interrupt::irqs_enabled());
-    assert_eq!(
-        EXECUTED_HARD_CALLS.load(Ordering::Relaxed),
-        calls_before + 1
-    );
 
     ax_cpu::interrupt::disable_irqs();
     assert!(!ax_cpu::interrupt::irqs_enabled());
-    let calls_before = EXECUTED_HARD_CALLS.load(Ordering::Relaxed);
-    // SAFETY: the same synchronous hard-IRQ-safe callback contract applies;
-    // the sender intentionally enters the LAPIC path with local IRQs disabled.
-    unsafe {
-        ax_irq::ipi::call_on_cpu(
-            CpuId(target_cpu),
-            counting_hard_call,
-            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
-        )
-    }
-    .expect("disabled-interrupt remote IPI call failed");
+    let received = send_hard_call(target_cpu);
+    assert!(!irq::in_irq_context());
     assert!(!ax_cpu::interrupt::irqs_enabled());
     ax_cpu::interrupt::enable_irqs();
-    assert_eq!(
-        EXECUTED_HARD_CALLS.load(Ordering::Relaxed),
-        calls_before + 1
-    );
+    assert_eq!(received, 1);
 }
 
 pub fn run() -> crate::TestResult {
@@ -430,20 +458,10 @@ pub fn run() -> crate::TestResult {
     }
     pin_current_to_cpu(0);
     for destination in 1..cpu_num {
-        let before = EXECUTED_HARD_CALLS.load(Ordering::Acquire);
-        // SAFETY: synchronous bounded callback; destination lives until it returns.
-        unsafe {
-            ax_irq::ipi::call_on_cpu(
-                CpuId(destination),
-                counting_hard_call,
-                core::ptr::from_ref(&destination).cast_mut().cast(),
-            )
-        }
-        .unwrap();
         assert_eq!(
-            EXECUTED_HARD_CALLS.load(Ordering::Acquire),
-            before + 1,
-            "every online remote CPU must acknowledge its call"
+            send_hard_call(destination),
+            1,
+            "missing call on CPU {destination}"
         );
     }
     println!(
@@ -463,18 +481,7 @@ pub fn run() -> crate::TestResult {
     run_concurrent_hard_calls(target_cpu, &sender_cpus);
 
     pin_current_to_cpu(sender_cpus[0]);
-    EXECUTED_HARD_CALLS.store(0, Ordering::Relaxed);
-    // SAFETY: call_on_cpu is synchronous, so target_cpu remains borrowed until
-    // the hard-IRQ-safe counting callback completes on the target.
-    unsafe {
-        ax_irq::ipi::call_on_cpu(
-            CpuId(target_cpu),
-            counting_hard_call,
-            core::ptr::from_ref(&target_cpu).cast_mut().cast(),
-        )
-    }
-    .expect("failed to execute IPI hard call");
-    assert_eq!(EXECUTED_HARD_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(send_hard_call(target_cpu), 1);
     verify_wait_queue_deadlines_during_ipi(target_cpu);
 
     println!(

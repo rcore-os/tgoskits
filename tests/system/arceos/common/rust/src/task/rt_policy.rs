@@ -1,5 +1,7 @@
+mod comparison;
 mod priority_change;
 mod round_robin;
+mod stress;
 mod tick_accounting;
 
 use std::{
@@ -382,8 +384,12 @@ fn promoted_fifo_keeps_running_after_one_period() -> crate::TestResult {
 }
 
 pub fn run() -> crate::TestResult {
-    let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     round_robin::run()?;
+    stress::run()?;
+    if matches!(option_env!("RT_STRESS_COMPARISON"), Some("1" | "true")) {
+        comparison::run()?;
+    }
+    let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     initial_policy_and_affinity(cpu_count);
     priority_change::run(cpu_count);
     tick_accounting::run(cpu_count);

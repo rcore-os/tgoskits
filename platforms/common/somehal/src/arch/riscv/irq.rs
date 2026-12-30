@@ -1,7 +1,4 @@
 //! RISC-V trap transactions, local IRQ inputs, and SBI IPI delivery.
-#[cfg(target_arch = "riscv64")]
-use core::num::NonZeroU32;
-
 use ax_lazyinit::OnceLock;
 use rdrive::probe::OnProbeError;
 use riscv::register::{sie, sip};
@@ -9,9 +6,9 @@ use sbi_rt::HartMask;
 
 #[cfg(target_arch = "riscv64")]
 use super::aia::AplicController;
-use super::plic::RiscvPlicIrqHandler;
+use super::plic;
 use crate::{
-    irq::{HwIrq, IrqDomainId, IrqError, IrqId},
+    irq::{CpuBootRole, IrqDomainId, IrqDomainKind, IrqError, IrqId},
     irq_routing::{
         RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
         publish_riscv_external_backend, riscv_cpu_local_irq_from_raw,
@@ -19,20 +16,21 @@ use crate::{
 };
 
 pub(super) enum ExternalIrqBackend {
-    Plic(&'static RiscvPlicIrqHandler),
+    Plic,
     #[cfg(target_arch = "riscv64")]
     AplicImsic(&'static AplicController),
 }
 
 static EXTERNAL_IRQ: OnceLock<ExternalIrqBackend> = OnceLock::new();
 
-impl ExternalIrqBackend {
-    pub(super) fn domain(&self) -> IrqDomainId {
-        match self {
-            Self::Plic(controller) => controller.domain(),
-            #[cfg(target_arch = "riscv64")]
-            Self::AplicImsic(controller) => controller.domain(),
+pub(super) fn is_external_domain(domain: IrqDomainId) -> bool {
+    match external_backend() {
+        Some(ExternalIrqBackend::Plic) => {
+            crate::irq::domain_is_kind(domain, IrqDomainKind::RiscvPlic)
         }
+        #[cfg(target_arch = "riscv64")]
+        Some(ExternalIrqBackend::AplicImsic(controller)) => controller.domain() == domain,
+        None => false,
     }
 }
 
@@ -48,66 +46,77 @@ pub(super) fn external_backend() -> Option<&'static ExternalIrqBackend> {
     EXTERNAL_IRQ.get()
 }
 
-enum Completion {
-    None,
-    Plic(super::plic::PlicClaim),
+/// One physical gateway request. Each variant retains its original port
+/// and completes on drop unless ownership moved to the guest.
+pub(crate) enum ExternalIrqClaim {
+    Plic(plic::PlicClaim),
     #[cfg(target_arch = "riscv64")]
     Aplic(super::aia::AplicClaim),
 }
 
-/// Controller-specific completion owned exclusively by SomeHAL.
-#[cfg(target_arch = "riscv64")]
-#[derive(Debug)]
-pub(crate) enum ExternalIrqClaim {
-    Plic { context: usize, source: NonZeroU32 },
-    Aplic { source: NonZeroU32 },
-}
-
-#[cfg(target_arch = "riscv64")]
 impl ExternalIrqClaim {
-    pub(crate) const fn source(&self) -> u32 {
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn id(&self) -> IrqId {
         match self {
-            Self::Plic { source, .. } | Self::Aplic { source } => source.get(),
+            Self::Plic(claim) => claim.id(),
+            #[cfg(target_arch = "riscv64")]
+            Self::Aplic(claim) => claim.id(),
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn try_complete(self) -> Result<(), Self> {
+        match self {
+            Self::Plic(claim) => claim.try_complete().map_err(Self::Plic),
+            #[cfg(target_arch = "riscv64")]
+            Self::Aplic(claim) => claim.try_complete().map_err(Self::Aplic),
         }
     }
 }
 
 pub struct ActiveIrq {
     id: IrqId,
-    completion: Completion,
-}
-
-impl ActiveIrq {
-    pub(super) const fn id(&self) -> IrqId {
-        self.id
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    pub(super) fn take_external_claim(&mut self) -> Option<crate::irq::RiscvExternalIrqClaim> {
-        let claim = match &self.completion {
-            Completion::Plic(claim) if claim.guest_owned => {
-                let (context, source) = (*claim).into_parts();
-                ExternalIrqClaim::Plic { context, source }
-            }
-            #[cfg(target_arch = "riscv64")]
-            Completion::Aplic(claim) => ExternalIrqClaim::Aplic {
-                source: claim.defer()?,
-            },
-            _ => return None,
-        };
-        self.completion = Completion::None;
-        Some(crate::irq::RiscvExternalIrqClaim::new(claim))
-    }
+    completion: Option<ExternalIrqClaim>,
 }
 
 impl Drop for ActiveIrq {
     fn drop(&mut self) {
-        match core::mem::replace(&mut self.completion, Completion::None) {
-            Completion::None => {}
-            Completion::Plic(claim) => claim.complete(),
-            #[cfg(target_arch = "riscv64")]
-            Completion::Aplic(claim) => claim.complete(),
+        // A forwarded claim has already left this transaction. Host PLIC
+        // failures must be visible even if this source never fires again.
+        if let Some(ExternalIrqClaim::Plic(claim)) = self.completion.take() {
+            claim.complete_host();
         }
+    }
+}
+
+impl ActiveIrq {
+    pub(crate) const fn id(&self) -> IrqId {
+        self.id
+    }
+
+    pub(super) fn is_external(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn forward_external(
+        &mut self,
+        publish: impl FnOnce(ExternalIrqClaim) -> Result<(), ExternalIrqClaim>,
+    ) -> bool {
+        let Some(mut claim) = self.completion.take() else {
+            return false;
+        };
+        // An IMSIC read has already consumed the message. Only a guest APLIC
+        // source may defer the gateway, and it must be masked before handoff.
+        #[cfg(target_arch = "riscv64")]
+        if let ExternalIrqClaim::Aplic(aplic) = &mut claim
+            && !aplic.defer()
+        {
+            self.completion = Some(claim);
+            return false;
+        }
+        self.completion = publish(claim).err();
+        self.completion.is_none()
     }
 }
 
@@ -115,7 +124,7 @@ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     match classify_riscv_trap(raw) {
         RiscvTrapIrq::Timer => Some(ActiveIrq {
             id: systick_irq(),
-            completion: Completion::None,
+            completion: None,
         }),
         RiscvTrapIrq::Ipi => {
             // SAFETY: acknowledge only this hart's supervisor software IRQ;
@@ -125,7 +134,7 @@ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
             }
             Some(ActiveIrq {
                 id: riscv_cpu_local_irq_from_raw(raw).expect("classified supervisor software IRQ"),
-                completion: Completion::None,
+                completion: None,
             })
         }
         RiscvTrapIrq::External => begin_external_irq(),
@@ -184,7 +193,7 @@ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
 
 /// Initialize this hart's selected external controller before enabling SEIE.
 /// Called once on each hart with global supervisor interrupts still disabled.
-pub(super) fn init_cpu(cpu_idx: usize) {
+pub(super) fn init_cpu(cpu_idx: usize, role: CpuBootRole) -> Result<(), IrqError> {
     // SAFETY: only changes local supervisor IRQ inputs during boot.
     unsafe {
         sie::clear_sext();
@@ -192,9 +201,11 @@ pub(super) fn init_cpu(cpu_idx: usize) {
         sie::set_stimer();
     }
     let ready = match external_backend() {
-        Some(ExternalIrqBackend::Plic(controller)) => controller.init_context(cpu_idx),
+        Some(ExternalIrqBackend::Plic) => plic::init_cpu(cpu_idx, role)?,
         #[cfg(target_arch = "riscv64")]
-        Some(ExternalIrqBackend::AplicImsic(controller)) => controller.init_current_imsic(cpu_idx),
+        Some(ExternalIrqBackend::AplicImsic(controller)) => {
+            controller.init_current_imsic(cpu_idx, role)
+        }
         None => false,
     };
     if ready {
@@ -202,6 +213,7 @@ pub(super) fn init_cpu(cpu_idx: usize) {
         // opens the local external input without changing global SIE.
         unsafe { sie::set_sext() };
     }
+    Ok(())
 }
 
 fn begin_external_irq() -> Option<ActiveIrq> {
@@ -210,12 +222,11 @@ fn begin_external_irq() -> Option<ActiveIrq> {
         return None;
     }
     match external_backend()? {
-        ExternalIrqBackend::Plic(controller) => {
-            let claim = controller.claim_current()?;
-            let (_, source) = claim.into_parts();
+        ExternalIrqBackend::Plic => {
+            let claim = plic::claim_external_irq()?;
             Some(ActiveIrq {
-                id: IrqId::new(controller.domain(), HwIrq(source.get())),
-                completion: Completion::Plic(claim),
+                id: claim.id(),
+                completion: Some(ExternalIrqClaim::Plic(claim)),
             })
         }
         #[cfg(target_arch = "riscv64")]
@@ -223,7 +234,7 @@ fn begin_external_irq() -> Option<ActiveIrq> {
             let claim = controller.claim_current()?;
             Some(ActiveIrq {
                 id: claim.id(),
-                completion: Completion::Aplic(claim),
+                completion: Some(ExternalIrqClaim::Aplic(claim)),
             })
         }
     }
