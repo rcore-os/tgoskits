@@ -50,7 +50,8 @@ impl PageIndex {
     #[cfg(any(test, feature = "vfs"))]
     pub(super) fn try_lock(&self) -> Option<IndexEdit<'_>> {
         let owner = self.owner.try_lock()?;
-        let pages = self.take_index(&mut self.resident.try_lock_irqsave()?);
+        let mut resident = self.resident.try_lock_irqsave()?;
+        let pages = self.take_index(&mut resident);
         Some(IndexEdit {
             index: self,
             pages,
