@@ -19,7 +19,8 @@ Run a paired profile with its explicit board config, for example:
 )
 ```
 
-两条命令通过临时文件传递板卡编号，在同一块板上分别运行 Linux 和 StarryOS。
+The two commands share the board ID through a temporary file so Linux and
+StarryOS run on the same physical board.
 
 Linux uses an auto-login ordinary user shell and verifies `uname` and `/proc/version`; it never elevates privileges. The board must already allow access to the target block device and writes in the working directory, `HOME` and `/` must be on the same root device, and each run must upload the current helper rather than reuse an old program. Both sides need network access to download current-session assets and require `sha256sum` and `mktemp`; an offline board must not reuse an old persistent helper for unified pairing.
 
@@ -31,15 +32,39 @@ cargo xtask starry app board -t benchmark/block-rw-bench \
   --board-type OrangePi-5-Plus
 ```
 
+On ROC-RK3568-PC, Axloader loads the uncompressed AArch64 kernel image over
+HTTP. Once StarryOS starts its shell from the eMMC root partition, it uses
+its own network driver to download the current helper from the board pool.
+This profile sets `BLOCK_RW_BENCH_REQUIRE_SESSION=1` so a failed download
+fails the run even if a helper from a previous session is available.
+The `axfs.root_only` option prevents automatic mounts of other partitions.
+Before running the workload, the StarryOS benchmark checks `/proc/mounts` and
+fails if `/boot` or `/userdata` is mounted. This check does not apply to Linux.
+
+```bash
+cargo xtask starry app board -t benchmark/block-rw-bench \
+  --board-config board-roc-rk3568-pc.toml
+```
+
+Check the serial log for `helper=session-http` and
+`root_device=PARTLABEL=rootfs`. The benchmark writes files under
+`/root/block-rw-bench/` on eMMC. Check the boundary and concurrent I/O
+results and look for the final `RK3568_BLOCK_RW_BENCH_PASSED` marker.
+
+Use an Axloader build that restores the MAC address after resetting the
+DWMAC controller during handoff. If the device tree supplies no address,
+StarryOS reads it from the controller before starting DHCP.
+
 Axbuild cross-compiles the static helper from `rust/`, uploads it as an ostool
 session file, and expands `${sessionFile:usr/bin/block-rw-bench}` to the
-board-visible HTTP URL. A networked Starry guest tries that current session
-helper first and falls back to the staged Linux helper only when the transfer
-is unavailable. It does not call `ip` to guess readiness. If neither helper
-can execute successfully, the wrapper emits only the failure marker and
-cannot produce the benchmark success marker.
+board-visible HTTP URL. Other standalone profiles may fall back to the
+staged Linux helper when the session download is unavailable. The wrapper
+does not call `ip` to guess readiness. If no eligible helper succeeds, the
+wrapper emits only the failure marker.
 
-`starry app board --linux-stage` 仅用于手工排查。配对测量需要两端分别上传本次生成的程序。
+Use `--linux-stage` only for manual diagnostics. Paired runs require both
+systems to download the helper built for the current session.
+
 For a board whose Starry image has no network
 driver, the diagnostic helper upload flow can still connect to the board's
 default Linux without first booting Starry:

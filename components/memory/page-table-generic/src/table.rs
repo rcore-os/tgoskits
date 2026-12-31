@@ -729,27 +729,6 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         self.inner.root.paddr
     }
 
-    /// Snapshots every hardware root slot into a new, unpublished table.
-    ///
-    /// All page-table frames are private. Mapped data frames remain borrowed
-    /// and must stay alive for as long as the snapshot is used. The caller
-    /// must serialize changes to the source hierarchy during the copy.
-    /// Walking slots directly includes both halves of a sign-extended virtual
-    /// address space without constructing a range across its canonical hole.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on allocation failure or a malformed subtree. The
-    /// unpublished table releases any frames copied before the failure.
-    pub fn clone_private(&self) -> PagingResult<Self> {
-        let mut private = Self::new(self.inner.root.allocator.clone())?;
-        private
-            .inner
-            .root
-            .clone_children_from(&self.inner.root, Frame::<T, A>::table_levels())?;
-        Ok(private)
-    }
-
     /// Counts child frames needed to map this range into an empty page table.
     ///
     /// The count excludes the root and requires neither an allocator nor a

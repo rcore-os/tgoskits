@@ -247,12 +247,34 @@ fn session_steps_wire_command_and_inherit_without_rewaiting() {
         "axloader_file_ok: path=/etc/os-release-extra bytes=12 sha256={SAMPLE_FILE_SHA} \
          volume=disk0p2\n"
     )));
-    assert!(!step0_ok.is_match(&format!(
-        "axloader_file_ok: path=/etc/os-release bytes=0 sha256={SAMPLE_FILE_SHA} volume=disk0p2\n"
-    )));
-    assert!(!step0_ok.is_match(&format!(
-        "axloader_file_ok: path=/etc/os-release bytes=12 sha256={SAMPLE_FILE_SHA} volume=mem0\n"
-    )));
+    let path = "/boot/my file.dtb  ";
+    let line = format!(
+        "axloader_file_ok: path={path} bytes=12 sha256={SAMPLE_FILE_SHA} volume=disk0 partition 3 \
+         (boot)"
+    );
+    let gate = Regex::new(&direct::file_proof_pattern(Some(path))).unwrap();
+    assert!(gate.is_match(&line));
+    assert!(!gate.is_match(&line.replace(".dtb", "Xdtb")));
+    assert_eq!(direct::parse_file_proof(&line).unwrap().path, path);
+    let trimmed = Regex::new(&direct::file_proof_pattern(Some(path.trim_end()))).unwrap();
+    assert!(!trimmed.is_match(&line));
+    for (bytes, volume) in [
+        (0, " volume=disk0p2"),
+        (12, ""),
+        (12, " volume=mem0"),
+        (12, " volume=disk"),
+        (12, "\nvolume=disk0"),
+    ] {
+        let line = format!(
+            "axloader_file_ok: path=/etc/os-release bytes={bytes} \
+             sha256={SAMPLE_FILE_SHA}{volume}\n"
+        );
+        assert!(!step0_ok.is_match(&line), "{line}");
+        assert!(
+            direct::ConsoleEvidence::parse(&line).file_proof.is_none(),
+            "{line}"
+        );
+    }
     assert!(step0_err.is_match("axloader_file_error: path=/etc/os-release open failed\n"));
 
     let mut normalized = steps.clone();
@@ -312,7 +334,7 @@ fn session_beacon_gate_blocks_stale_partial_and_noisy_lines_before_send() {
         );
     }
 
-    let mut steps = build_session_steps(
+    let steps = build_session_steps(
         "/etc/os-release",
         SAMPLE_SEED,
         run_id,
@@ -321,8 +343,24 @@ fn session_beacon_gate_blocks_stale_partial_and_noisy_lines_before_send() {
         None,
     )
     .unwrap();
-    let resolved = normalize_shell_check_steps(&mut steps, "session split").unwrap();
+    let mut cfg = BoardRunConfig {
+        http_boot_image_file: Some("Image".into()),
+        ..Default::default()
+    };
+    install_boot_steps(&mut cfg, SAMPLE_SEED, &PayloadMode::BuiltinHello, steps);
+    let resolved =
+        normalize_shell_check_steps(&mut cfg.shell_check_steps, "session split").unwrap();
     let mut matcher = ShellCheckMatcher::from_steps(resolved).unwrap();
+    let stale = format!(
+        "axloader_probe_start: {stale_seed}\r\n{file_ok}AXLOADER-SERIAL/1 \
+         {SAMPLE_SEED}\r\naxloader_fetch_ready\r\n"
+    );
+    assert!(!matches!(
+        matcher.observe_chunk(stale.as_bytes()),
+        ShellCheckEvent::Send(_)
+    ));
+    let start = format!("axloader_probe_start: {SAMPLE_SEED}\r\n");
+    matcher.observe_chunk(start.as_bytes());
     assert!(!matches!(
         matcher.observe_chunk(format!("{file_ok}AXLOADER-SERIAL/1 ").as_bytes()),
         ShellCheckEvent::Send(_)
@@ -341,6 +379,55 @@ fn session_beacon_gate_blocks_stale_partial_and_noisy_lines_before_send() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn direct_capture_uses_only_the_tested_boot_for_live_and_final_checks() {
+    let resident = "fedcba9876543210fedcba9876543210";
+    let prefix = format!(
+        "axloader_file_error: resident\nnetwork_ready: arch=aarch64 ip=10.0.2.10 port=2999 \
+         epoch={resident}\nAXLOADER-SERIAL/1 \
+         {resident}\r\nready_to_handoff\r\nruntime_handoff_devices_stopped\r\n"
+    );
+    let live = format!(
+        "axloader_file_ok: path=/etc/hostname bytes=42 sha256={SAMPLE_FILE_SHA} \
+         volume=disk0p2\nnetwork_ready: arch=aarch64 ip=10.0.2.15 port=2999 \
+         epoch={SAMPLE_SEED}\nAXLOADER-SERIAL/1 {SAMPLE_SEED}\n"
+    );
+    let capture = Mutex::new(CaptureBuffer {
+        bytes: format!("{prefix}axloader_probe_start: {SAMPLE_SEED}\r").into_bytes(),
+        start_marker: format!("axloader_probe_start: {SAMPLE_SEED}"),
+        overflowed: false,
+    });
+    assert!(read_capture_bytes(&capture).0.is_empty());
+    capture
+        .lock()
+        .unwrap()
+        .bytes
+        .extend_from_slice(format!("\n{live}").as_bytes());
+    let (ev, _) = parse_capture(&capture);
+    assert_eq!(ev.boot_epoch.as_deref(), Some(SAMPLE_SEED));
+    assert!(!ev.ready_to_handoff && !ev.devices_stopped);
+    let (bytes, _) = read_capture_bytes(&capture);
+    assert_eq!(
+        serial::poll_matching_beacon(&bytes, SAMPLE_SEED).unwrap(),
+        Some(1)
+    );
+
+    capture.lock().unwrap().bytes.extend_from_slice(
+        b"ready_to_handoff\nruntime_handoff_devices_stopped\nHOST_CMDLINE: axloader.run_id=test\nHello, world!\n",
+    );
+    let (ev, _) = parse_capture(&capture);
+    ev.verify_complete("/etc/hostname", None, "test").unwrap();
+    let (bytes, _) = read_capture_bytes(&capture);
+    serial::verify_matching_beacon(&bytes, SAMPLE_SEED).unwrap();
+    capture
+        .lock()
+        .unwrap()
+        .bytes
+        .extend_from_slice(format!("AXLOADER-SERIAL/1 {resident}\n").as_bytes());
+    let (bytes, _) = read_capture_bytes(&capture);
+    assert!(serial::verify_matching_beacon(&bytes, SAMPLE_SEED).is_err());
 }
 
 #[test]
@@ -363,6 +450,16 @@ fn session_evidence_enforces_file_proof_fetch_and_handoff() {
          console=ttyS2 axloader.run_id={run_id}\nHello, world!\n",
         manifest.kernel_size, manifest.kernel_sha256
     );
+    let marker = format!("axloader_probe_start: {SAMPLE_SEED}");
+    let chained = format!(
+        "axloader_probe_start: {stale_seed}\naxloader_file_ok: path=/old\nAXLOADER-SERIAL/1 \
+         {stale_seed}\r\nready_to_handoff\r\nruntime_handoff_devices_stopped\r\n{marker}\n{ok_log}"
+    );
+    assert_eq!(
+        loader_console(chained.as_bytes(), &marker),
+        ok_log.as_bytes()
+    );
+    assert!(loader_console(ok_log.as_bytes(), &marker).is_empty());
     let ok_ev = direct::ConsoleEvidence::parse(&ok_log);
     verify_session_evidence(
         ok_log.as_bytes(),
@@ -579,6 +676,7 @@ fn custom_evidence_requires_success_regex_after_handoff_markers() {
     assert_eq!(
         direct_step_patterns(&mode, run_id),
         vec![
+            r"axloader_file_(?:ok|error):".to_owned(),
             READY_TO_HANDOFF_PATTERN.to_owned(),
             DEVICES_STOPPED_PATTERN.to_owned(),
             r"(?m)^Linux version 6\.".to_owned(),

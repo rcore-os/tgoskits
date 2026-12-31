@@ -308,16 +308,23 @@ impl HandoffPageTable {
     /// translation; split-root callers install their own low-half table
     /// separately.
     pub fn prepare(trampoline: PhysAddr) -> MmResult<Self> {
-        // A flat kernel can describe all machine addresses even when the
-        // active root covers fewer address bits. Copy the actual root once.
-        let mut table = kernel_aspace()
-            .lock_irqsave()
-            .page_table_mut()
-            .clone_private()
-            .map_err(|error| match error {
-                PagingError::NoMemory => MmError::NoMemory,
-                _ => MmError::BadState("cannot copy terminal kernel mappings"),
-            })?;
+        let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        {
+            let mut kernel = kernel_aspace().lock_irqsave();
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
+            let width = PageTableRef::valid_bits();
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
+            table
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot copy terminal kernel mappings"),
+                })?;
+        }
         if ax_plat::mem::user_aspace_needs_kernel_mappings() {
             let vaddr = VirtAddr::from_usize(trampoline.as_usize());
             let rx = MappingFlags::READ | MappingFlags::EXECUTE;

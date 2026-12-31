@@ -101,6 +101,11 @@ pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> 
     Ok(())
 }
 
+pub fn ax_udp_set_broadcast(socket: &AxUdpSocketHandle, enabled: bool) -> ApiResult {
+    socket.0.set_option(SetSocketOption::Broadcast(&enabled))?;
+    Ok(())
+}
+
 pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> ApiResult {
     socket.0.bind(SocketAddrEx::Ip(addr))?;
     Ok(())

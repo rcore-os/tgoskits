@@ -472,10 +472,7 @@ fn announce_status(interface: &Interface, epoch: &str, serial: &LoaderSerialStat
     };
     #[cfg(feature = "arceos-efi")]
     let bind_ip = Ipv4Addr::UNSPECIFIED;
-    let Ok(socket) = UdpSocket::bind((bind_ip, 0)) else {
-        return;
-    };
-    let Ok(payload) = serde_json::to_vec(&LoaderAnnouncement {
+    let payload = match serde_json::to_vec(&LoaderAnnouncement {
         protocol_version: DEVICE_PROTOCOL_VERSION,
         mac_address: interface.mac,
         current_mac_address: interface.mac,
@@ -485,16 +482,28 @@ fn announce_status(interface: &Interface, epoch: &str, serial: &LoaderSerialStat
         http_port: HTTP_PORT,
         serial_id: Some(serial.serial_id.clone()),
         serial_ready: serial.ready,
-    }) else {
-        return;
+    }) {
+        Ok(payload) if payload.len() <= MAX_UDP_ANNOUNCEMENT_BYTES => payload,
+        Ok(payload) => {
+            println!(
+                "loader_discovery_error: announcement too large: {} bytes",
+                payload.len()
+            );
+            return;
+        }
+        Err(error) => {
+            println!("loader_discovery_error: encode: {error}");
+            return;
+        }
     };
-    if payload.len() > MAX_UDP_ANNOUNCEMENT_BYTES {
-        return;
+    let destination = SocketAddrV4::new(interface.broadcast, DISCOVERY_PORT);
+    let result = UdpSocket::bind((bind_ip, 0)).and_then(|socket| {
+        socket.set_broadcast(true)?;
+        socket.send_to(&payload, destination)
+    });
+    if let Err(error) = result {
+        println!("loader_discovery_error: {bind_ip} -> {destination}: {error}");
     }
-    let _ = socket.send_to(
-        &payload,
-        SocketAddrV4::new(interface.broadcast, DISCOVERY_PORT),
-    );
 }
 
 #[cfg(feature = "arceos-efi")]

@@ -275,6 +275,7 @@ impl NetDevice for Dwmac {
                     rx: Some(RxQueue::new(regs.clone(), rx_ring)),
                     control: IrqControl {
                         regs: regs.clone(),
+                        mac,
                         irq_mask,
                         delay,
                     },
@@ -313,6 +314,7 @@ impl NetControlEndpoint for Control {
 
 struct IrqControl {
     regs: Registers,
+    mac: [u8; 6],
     irq_mask: u32,
     delay: fn(Duration),
 }
@@ -346,6 +348,10 @@ impl NetPollControl for IrqControl {
         {
             return Err(NetError::DmaShutdownUnconfirmed);
         }
+        // Reset clears address slot zero. Preserve the station identity for a
+        // chain-loaded kernel without re-enabling RX, TX, DMA or interrupts.
+        self.regs.write_mac_addr0(self.mac);
+        self.regs.commit();
         Ok(core::task::Poll::Ready(()))
     }
 
@@ -548,6 +554,7 @@ fn select_mac_address(preferred: Option<[u8; 6]>, existing: [u8; 6]) -> Result<[
         return Ok(mac);
     }
     if is_valid_unicast_mac(existing) {
+        log::info!("DWMAC station address from register: {existing:02x?}");
         return Ok(existing);
     }
     Err(Error::InvalidMacAddress)
@@ -571,6 +578,73 @@ mod tests {
             select_mac_address(Some([0; 6]), [0xff; 6]),
             Err(Error::InvalidMacAddress)
         ));
+    }
+
+    #[test]
+    fn shutdown_restores_station_address_only_after_reset() {
+        extern crate std;
+        use core::ptr::NonNull;
+
+        use mmio_api::{MapError, MmioRaw};
+
+        type Window = [u32; DWMAC_MIN_MMIO_SIZE / 4];
+        struct MemoryMmio;
+        impl MmioOp for MemoryMmio {
+            fn ioremap(&self, addr: MmioAddr, size: usize) -> Result<MmioRaw, MapError> {
+                if size != DWMAC_MIN_MMIO_SIZE {
+                    return Err(MapError::Invalid);
+                }
+                let window = Box::new([0u32; DWMAC_MIN_MMIO_SIZE / 4]);
+                let ptr = NonNull::from(Box::leak(window)).cast();
+                // SAFETY: Each mapping owns a zeroed, u32-aligned window of exactly
+                // size bytes until the last register handle releases it.
+                Ok(unsafe { MmioRaw::new(addr, ptr, size) })
+            }
+
+            fn iounmap(&self, mmio: &MmioRaw) {
+                // SAFETY: Mmio drops this backend's unique Window once, after
+                // all register accesses through the shared mapping have ended.
+                unsafe { drop(Box::from_raw(mmio.as_ptr().cast::<Window>())) };
+            }
+        }
+        mmio_api::init(&MemoryMmio);
+        std::thread_local! {
+            static REGS: Registers = Registers::new(mmio_api::ioremap(0usize.into(), DWMAC_MIN_MMIO_SIZE).unwrap());
+        }
+        let regs = REGS.with(Clone::clone);
+        let mac = [2, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut control = IrqControl {
+            regs: regs.clone(),
+            mac,
+            irq_mask: 1,
+            delay: |_| {},
+        };
+        // A stuck reset must not publish a station address.
+        assert!(matches!(
+            control.poll_shutdown(0),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
+        assert_eq!(regs.read_mac_addr0(), [0; 6]);
+
+        regs.write(DMA_BUS_MODE, 0);
+        regs.write_mac_addr0(mac);
+        regs.write(DMA_CHAN0_INTR_ENA, 1);
+        regs.write(DMA_CHAN0_TX_CONTROL, DMA_CONTROL_ST);
+        regs.write(DMA_CHAN0_RX_CONTROL, DMA_CONTROL_SR);
+        // Emulate hardware clearing slot zero before completing soft reset.
+        control.delay = |_| {
+            REGS.with(|regs| {
+                assert_ne!(regs.read(DMA_BUS_MODE) & DMA_BUS_MODE_SFT_RESET, 0);
+                regs.write(GMAC_ADDR0_HIGH, 0);
+                regs.write(GMAC_ADDR0_LOW, 0);
+                regs.write(DMA_BUS_MODE, 0);
+            });
+        };
+        assert_eq!(control.poll_shutdown(0).unwrap(), core::task::Poll::Ready(()));
+        assert_eq!(regs.read_mac_addr0(), mac);
+        assert_eq!(regs.read(DMA_CHAN0_INTR_ENA), 0);
+        assert_eq!(regs.read(DMA_CHAN0_TX_CONTROL) & DMA_CONTROL_ST, 0);
+        assert_eq!(regs.read(DMA_CHAN0_RX_CONTROL) & DMA_CONTROL_SR, 0);
     }
 
     #[test]

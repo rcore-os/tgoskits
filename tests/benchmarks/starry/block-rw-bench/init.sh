@@ -236,7 +236,8 @@ else
   helper_ready=0
   rm -f "$download"
 fi
-if [ "$helper_ready" = "0" ] && [ "$bench_mode" = 0 ] && [ -s "$staged_program" ]; then
+if [ "$helper_ready" = "0" ] && [ "$bench_mode" = 0 ] &&
+  [ "${BLOCK_RW_BENCH_REQUIRE_SESSION:-0}" = 0 ] && [ -s "$staged_program" ]; then
   helper_program="$staged_program"
   helper_ready=1
   echo "block-rw-bench: helper=linux-staged-fallback"

@@ -303,15 +303,20 @@ curl() {
 }
 
 #[test]
-fn exhausted_session_http_retries_emit_only_the_failure_marker() {
+fn rk3568_rejects_staged_helper_after_session_http_retries() {
     let dir = TestDir::new();
-    let staged = dir.path().join("missing-staged-helper");
+    let staged = dir.path().join("staged-helper");
+    fs::write(&staged, "#!/bin/sh\necho TEST_BLOCK_RW_BENCH_PASSED\n").unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = RK3568_PROFILE
+        .lines()
+        .find(|line| line.starts_with("export BLOCK_RW_BENCH_REQUIRE_SESSION="))
+        .unwrap_or_default();
     let program = dir.path().join("program");
     let workdir = dir.path().join("work");
     let counter = dir.path().join("curl-count");
 
-    let output = run_init_script(
-        r#"
+    let prelude = r#"
 curl() {
   count=0
   if [ -f "$BLOCK_RW_BENCH_CURL_COUNT" ]; then
@@ -324,8 +329,12 @@ curl() {
   fi
   return 1
 }
-"#,
+"#;
+    let output = run_init_script(
+        &format!("{policy}\n{prelude}"),
         &[
+            ("TG_BENCH_OS", Path::new("")),
+            ("BLOCK_RW_BENCH_REQUIRE_SESSION", Path::new("0")),
             ("BLOCK_RW_BENCH_STAGED_PROGRAM", &staged),
             ("BLOCK_RW_BENCH_PROGRAM", &program),
             ("BLOCK_RW_BENCH_WORKDIR", &workdir),
@@ -354,7 +363,7 @@ curl() {
         !stdout
             .lines()
             .any(|line| line == "TEST_BLOCK_RW_BENCH_PASSED"),
-        "a missing helper must never produce the workload success marker"
+        "a stale helper must never produce the workload success marker"
     );
     assert_eq!(fs::read_to_string(counter).unwrap(), "2");
 }
