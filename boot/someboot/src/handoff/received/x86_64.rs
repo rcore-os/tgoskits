@@ -86,9 +86,7 @@ unsafe fn publish(validated: &Validated<'_>) {
         super::register(&[]);
     }
     acpi::set_rsdp(validated.rsdp as *const core::ffi::c_void);
-    if !validated.cmdline.is_empty() {
-        cmdline::set_cmdline(validated.cmdline);
-    }
+    cmdline::set_cmdline(validated.cmdline);
     if record.archive.len != 0 {
         let end = record.archive.end().expect("validated archive range");
         boot_payload::stage_uefi(record.archive.start as usize, end as usize);

@@ -181,6 +181,9 @@ impl X86WarmHandoff {
 
     /// Builds a post-EBS Q35 plan with 2 MiB reserved for transition storage.
     ///
+    /// Passing an empty `cmdline` explicitly clears the receiver's built-in command
+    /// line without falling back to `KERNEL_BUILTIN_CMDLINE`.
+    ///
     /// Only unallocated pages inside `bank` are `FREE` before takeover. This
     /// check rejects layouts without one contiguous `FREE` gap for the minimum
     /// single-CPU per-CPU storage, primary stack, and root page-table frame;
@@ -282,6 +285,88 @@ mod tests {
             let result = append_previous(&mut record, bank, &entries);
             assert_eq!(result.map(|_| record.memory_map[3].kind), expected);
         }
+    }
+
+    #[test]
+    fn q35_empty_cmdline_clears_builtin_fallback() {
+        extern crate std;
+
+        use page_table_generic::{PhysAddr, VirtAddr};
+
+        const CHILD: &str = "SOMEBOOT_TEST_Q35_EMPTY_CMDLINE";
+        let Some(expected) = std::env::var_os(CHILD) else {
+            assert!(!crate::cmdline::has_handoff_cmdline());
+            assert_eq!(
+                crate::cmdline::cmdline(),
+                option_env!("KERNEL_BUILTIN_CMDLINE")
+            );
+            for expected in ["", "console=ttyS0"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .env(CHILD, expected)
+                    .args([
+                        "--exact",
+                        "handoff::bank::tests::q35_empty_cmdline_clears_builtin_fallback",
+                        "--nocapture",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let stdout = std::string::String::from_utf8_lossy(&output.stdout);
+                assert!(stdout.contains("1 passed"), "{output:?}");
+            }
+            return;
+        };
+        let expected = expected.to_str().unwrap();
+
+        #[repr(C, align(4096))]
+        struct Tables([u8; 36], [u8; 44], [u8; 44]);
+        let mut tables = Tables([0; 36], [0; 44], [0; 44]);
+        crate::acpi::init_test_tables(&mut tables.0, &mut tables.1, &mut tables.2);
+        let rsdp = tables.0.as_ptr() as usize;
+        let mut record = HandoffRecord::empty();
+        let start = core::ptr::from_ref(&record) as usize;
+        let end = (start + size_of::<HandoffRecord>()).next_multiple_of(4096);
+        let region = MemoryDescriptor::new_with_range;
+        let mut descriptors = [
+            region(0x10_0000..0x40_0000, MemoryType::KImage),
+            region(0x40_0000..0x200_0000, MemoryType::Free),
+            region((start & !4095)..end, MemoryType::Reserved),
+            region(rsdp..rsdp + size_of::<Tables>(), MemoryType::Reserved),
+        ];
+        descriptors.sort_unstable_by_key(|desc| desc.physical_start);
+
+        let bank = PhysicalRange::new(0x80_0000, 0x21_0000);
+        let caller = PhysicalRange::new(0x20_0000, 0x10_0000);
+        let image = PhysicalRange::new(0xa0_0000, 0xb000);
+        let archive = PhysicalRange::default();
+        let entry = 0xa0_0100;
+        record.set_cmdline("stale=1").unwrap();
+        let (_plan, _) = X86WarmHandoff::prepare_q35_map(
+            &mut record,
+            bank,
+            image,
+            archive,
+            expected,
+            entry,
+            (caller, rsdp as u64, &descriptors),
+        )
+        .unwrap();
+        assert_eq!(record.cmdline(), Ok(expected));
+        assert!(!crate::cmdline::has_handoff_cmdline());
+        assert!(!crate::handoff::received::has_pending_takeover());
+
+        let info = crate::entry::PrimaryCpuInitInfo {
+            kernel_start: PhysAddr::from_usize(image.start as usize),
+            kernel_end: PhysAddr::from_usize(image.end().unwrap() as usize),
+            kernel_start_link: VirtAddr::from_usize(image.start as usize),
+        };
+        // SAFETY: The isolated child publishes once while the initialized record
+        // and ACPI tables remain readable and immutable at their reserved addresses.
+        let map = unsafe { crate::handoff::received::x86_64::receive(&record, rsdp, &info) };
+        assert!(has_early_boot_free_space(&map));
+        assert!(crate::cmdline::has_handoff_cmdline());
+        assert_eq!(crate::cmdline::cmdline(), Some(expected));
+        assert!(crate::handoff::received::has_pending_takeover());
     }
 
     #[test]
