@@ -44,6 +44,10 @@ async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<ReadyVolume> {
                 ready = ReadyVolume::open(volume, MountMode::ReadWrite).await?;
                 let actual = ready.engine.core.superblock().blocks_count();
                 if actual < current || actual > blocks {
+                    log::error!(
+                        "kext4: invalid size after growth: {current} -> {actual}, device limit \
+                         {blocks} blocks"
+                    );
                     return Err(VfsError::FilesystemCorrupted);
                 }
                 if actual != current {
@@ -54,7 +58,10 @@ async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<ReadyVolume> {
                 log::warn!("ext4 root layout does not support automatic growth");
             }
             Ok(_) => return Err(VfsError::InvalidData),
-            Err(error) => return Err(error),
+            Err(error) => {
+                log::error!("kext4: cannot grow root from {current} to {blocks} blocks: {error:?}");
+                return Err(error);
+            }
         }
     }
     Ok(ready)

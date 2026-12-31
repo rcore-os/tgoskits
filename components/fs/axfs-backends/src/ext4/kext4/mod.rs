@@ -82,10 +82,15 @@ impl ReadyVolume {
         if matches!(mode, MountMode::CleanReadOnly) {
             engine.execute(Some(Operation::CheckClean)).await?;
         }
-        let Output::Metadata(root) = engine.execute(Some(Operation::Stat { ino: 2 })).await? else {
+        let Output::Metadata(root) = engine
+            .execute(Some(Operation::Stat { ino: 2 }))
+            .await
+            .inspect_err(mount_error("read root inode"))?
+        else {
             return Err(VfsError::InvalidData);
         };
         if NodeType::from((root.mode >> 12) as u8) != NodeType::Directory {
+            log::error!("kext4: unexpected root inode mode {:#o}", root.mode);
             return Err(VfsError::FilesystemCorrupted);
         }
         Ok(Self {
@@ -145,21 +150,33 @@ fn writeback_policy(flags: u32) -> WritebackPolicy {
 async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> {
     let mut progress = MountProgress::default();
     loop {
-        let core = volume.open(readonly).await?;
+        let core = volume
+            .open(readonly)
+            .await
+            .inspect_err(mount_error("open superblock"))?;
         let mut engine = Engine::new(core, volume.clone())?;
         loop {
-            let step = progress.next(&engine.core).map_err(vfs_error)?;
+            let step = progress
+                .next(&engine.core)
+                .map_err(vfs_error)
+                .inspect_err(mount_error("select recovery step"))?;
             let request = match step {
                 MountStep::Ready => return Ok(engine),
                 MountStep::ReadLayout => {
-                    let Output::Layout(window) =
-                        engine.execute(Some(Operation::ReadLayout)).await?
+                    let Output::Layout(window) = engine
+                        .execute(Some(Operation::ReadLayout))
+                        .await
+                        .inspect_err(mount_error("read group layout"))?
                     else {
                         return Err(VfsError::InvalidData);
                     };
                     // No root identity or journal timer can share this engine yet.
                     let owner = Arc::get_mut(&mut engine).ok_or(VfsError::BadState)?;
-                    owner.core.accept_layout(window).map_err(vfs_error)?;
+                    owner
+                        .core
+                        .accept_layout(window)
+                        .map_err(vfs_error)
+                        .inspect_err(mount_error("validate group layout"))?;
                     continue;
                 }
                 MountStep::Replay => None,
@@ -170,6 +187,14 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
                 log::error!("ext4: mount step {step:?} failed: {error:?}");
             })?;
             break;
+        }
+    }
+}
+
+fn mount_error(stage: &'static str) -> impl FnOnce(&VfsError) {
+    move |error| {
+        if matches!(error, VfsError::FilesystemCorrupted | VfsError::InvalidData) {
+            log::error!("kext4: cannot {stage}: {error:?}");
         }
     }
 }
