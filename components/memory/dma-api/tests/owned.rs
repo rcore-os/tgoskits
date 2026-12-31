@@ -258,7 +258,7 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
     assert!(out[..0x300].iter().all(|&byte| byte == 0x11));
     assert!(out[0x300..].iter().all(|&byte| byte == 0x22));
 
-    // One buffer crossing a 4096-byte boundary splits into two segments while
+    // One buffer crossing a 4096-byte boundary splits into four segments while
     // keeping part_count == 1 so try_into_cpu_buffer still recovers it.
     let crossing = buffer_with_byte(&alloc_dev, 0x1000, DmaDirection::ToDevice, 0x55);
     let split =
@@ -266,8 +266,10 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
     assert_eq!(
         split.segments(),
         &[
-            DmaSegment::new(DmaAddr::from(0x1800), nz(0x800)),
-            DmaSegment::new(DmaAddr::from(0x2000), nz(0x800)),
+            DmaSegment::new(DmaAddr::from(0x1800), nz(0x600)),
+            DmaSegment::new(DmaAddr::from(0x1e00), nz(0x200)),
+            DmaSegment::new(DmaAddr::from(0x2000), nz(0x600)),
+            DmaSegment::new(DmaAddr::from(0x2600), nz(0x200)),
         ]
     );
     assert_eq!(split.part_count(), 1);
@@ -393,11 +395,12 @@ fn scatter_preserves_descending_logical_order_and_rejects_invalid_inputs_lossles
 #[test]
 fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
     let op = ScriptedDmaOp::new([0x1000, 0x2000, 0x1_0000, 0x3000, 0x5000, 0x7000]);
-    let dev = device(
+    let wide_mask = device(
         Arc::clone(&op),
         DmaCoherency::NonCoherent,
-        DmaConstraints::new(0xffff).with_align(4096),
+        DmaConstraints::new(u64::MAX).with_align(4096),
     );
+    let dev = wide_mask.with_constraints(DmaConstraints::new(0xffff).with_align(4096));
 
     let empty = expect_err(
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, vec![], nz(2)),
@@ -425,7 +428,6 @@ fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
     assert_eq!(returned[1].as_slice_cpu()[0], 0x02);
 
     // Address mask exceeded: allocate from a wider same-scope view first.
-    let wide_mask = dev.with_constraints(DmaConstraints::new(u64::MAX).with_align(4096));
     let high = buffer_with_byte(&wide_mask, 4096, DmaDirection::ToDevice, 0x03);
     let err = expect_err(
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, vec![high], nz(4)),
