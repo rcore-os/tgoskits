@@ -39,6 +39,8 @@ bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh
 | 设备和权限 | 检查版本、能力、描述符标志和 MSR 列表。降权或进入子用户命名空间后，继承系统 fd 也不能创建 VM |
 | TSS 地址上界 | `check_guest` 确认三页预留区恰好止于 4 GiB 时可用，越界一页返回 `EINVAL` |
 | 退出与恢复 | 端口输入只完成一次，中断在恢复后投递。信号打断关闭中断的循环后还能继续执行 |
+| 64 位入口 | `check_long_mode` 比较直接导入和保护模式切换两条路径。端口输入 0x42 后均须在 `RIP=0xffff800000001224` 停机，检查 `EFER=0x500` 和 `R8=0x0807060504030743`。缺少 PAE 或 LMA 的导入返回 `EINVAL` 且保留原值。客户机清除 CR4.PAE 时，`check_long_fault` 核对 `#GP(0)` 的异常栈和故障 RIP |
+| 长模式设备访问 | `check_long_syscall` 检查 SYSCALL 的入口与标志掩码、SWAPGS 和 CR2、CR8。让用户态依次补全 MOV、TEST、OR、AND，覆盖以 R12 为基址访问 I/O APIC 的选择和数据寄存器、以缩放索引读取本地 APIC 中断位图，核对每次 MMIO 的 GPA、方向、长度、写回值及最终寄存器 |
 | 异常投递 | `check_resume` 核对非法 MSR 触发的 `#GP` 和 `UD2` 触发的 `#UD`。后者必须从栈中读出故障地址 `0x120d`，在处理程序停机后得到 `RIP=0x1302` |
 | 中断状态 | `check_mmio` 在首次进入前通过共享页置位 IF 并立即退出。`check_mmio_fragments` 在两次写分片之间通过 `KVM_SET_REGS` 清除 IF。两次都核对 `if_flag` 和 `ready_for_interrupt_injection` |
 | 临时中断屏蔽 | `check_interrupt_shadow` 核对 `STI; HLT` 和 `MOV SS; HLT` 返回时 IF 和 ready 均为 1。第一次 HLT 后排入的中断应先于下一条普通指令执行。`STI; IN` 补全后立即退出，不再次进入客户机也应看到 ready 为 1 |

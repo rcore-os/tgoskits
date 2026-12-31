@@ -13,8 +13,9 @@ use axvm_execution::{CpuSet, VcpuRunResult, VmExit};
 use kvm_uapi::{KvmRegs, KvmSregs};
 
 pub(crate) use self::{
-    model::{INDICES, Model, supported},
+    model::{INDICES, supported},
     pages::Pages,
+    state::{PHYS_BITS, canonical},
 };
 use super::{HostVm, Runner, UserRegion};
 use crate::{Errno, StarryResult, mm::MmPin, sync::Mutex};
@@ -37,13 +38,30 @@ pub(crate) type Exit = VmExit<X86Exit, EntryFailure>;
 pub(crate) struct State {
     pub regs: KvmRegs,
     pub sregs: KvmSregs,
-    pub model: Model,
+    pub model: model::Model,
+    reload_sregs: bool,
     interrupt_shadow: bool,
     pending_gp: bool,
     delivered: bool,
 }
 
 impl State {
+    fn reset() -> Self {
+        Self {
+            model: model::Model::reset(),
+            delivered: false,
+            interrupt_shadow: false,
+            pending_gp: false,
+            reload_sregs: true,
+            regs: KvmRegs {
+                rip: 0xfff0,
+                rflags: 2,
+                ..KvmRegs::default()
+            },
+            sregs: state::reset(),
+        }
+    }
+
     pub(crate) fn interrupts_enabled(&self) -> bool {
         self.regs.rflags & 0x200 != 0
     }

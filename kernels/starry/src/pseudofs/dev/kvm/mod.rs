@@ -328,7 +328,7 @@ impl FileLike for Descriptor {
                 }
                 result?;
             }
-            _ => return model::ioctl(&mut cpu.vcpu.state().model, task, cmd, arg),
+            _ => return model::ioctl(cpu.vcpu.state(), task, cmd, arg),
         }
         Ok(0)
     }

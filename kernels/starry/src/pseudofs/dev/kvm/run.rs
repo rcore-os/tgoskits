@@ -2,28 +2,34 @@
 //! ioctls, so completing I/O never requires re-entering the guest.
 #![forbid(unsafe_code)]
 
+mod mmio;
+
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
-use axvm_execution::NestedPageFaultExit;
 use kvm_uapi::{self as abi, KvmExitMmio};
 
 use super::{
     Cpu, Vm,
     area::{Request, RunArea},
-    slots::Slots,
 };
 use crate::{
     Errno, StarryResult,
-    mm::{MmPin, VmPtr},
+    mm::MmPin,
     task::UserTaskRef,
-    virt::{
-        MappingFlags,
-        x86::{Exit, State, X86Exit},
-    },
+    virt::x86::{Exit, State, X86Exit},
 };
 
 enum Target {
     Port(u16),
-    Mmio(u64),
+    Mmio { base: u64, op: MmioOp },
+}
+
+#[derive(Clone, Copy)]
+enum MmioOp {
+    Mov(u8),
+    // Snapshot the source on exit. None writes back to MMIO, Some to a GPR.
+    Or(u32, Option<u8>),
+    And(u32, Option<u8>),
+    Test(u32),
 }
 
 /// Kernel-owned decode state. Userspace supplies only the read bytes.
@@ -52,7 +58,7 @@ impl Pending {
         let remaining = self.width - self.done;
         match self.target {
             Target::Port(_) => remaining,
-            Target::Mmio(base) => remaining.min(PAGE - ((base as usize + self.done) % PAGE)),
+            Target::Mmio { base, .. } => remaining.min(PAGE - ((base as usize + self.done) % PAGE)),
         }
     }
 
@@ -64,7 +70,7 @@ impl Pending {
                 size,
                 self.write.then(|| u64::from_le_bytes(self.bytes)),
             ),
-            Target::Mmio(base) => {
+            Target::Mmio { base, .. } => {
                 let mut exit = KvmExitMmio {
                     phys_addr: base + self.done as u64,
                     len: size as u32,
@@ -79,11 +85,21 @@ impl Pending {
         }
     }
 
+    // An unlocked logical operation needs a second exit. Retire it only
+    // after userspace has consumed the kernel-owned write bytes.
+    fn write_back(mut self, area: &RunArea, value: u32) -> Self {
+        self.bytes = u64::from(value).to_le_bytes();
+        self.write = true;
+        self.done = 0;
+        self.publish(area);
+        self
+    }
+
     fn complete(mut self, area: &RunArea, state: &mut State) -> Option<Self> {
         let end = self.done + self.chunk();
         if !self.write {
             area.reply(
-                matches!(self.target, Target::Mmio(_)),
+                matches!(self.target, Target::Mmio { .. }),
                 &mut self.bytes[self.done..end],
             );
         }
@@ -92,15 +108,46 @@ impl Pending {
             self.publish(area);
             return Some(self);
         }
-        if !self.write {
-            // AL/AX preserve the high bits, EAX clears them.
-            let mut value = if self.width == 4 {
-                [0; 8]
-            } else {
-                state.regs.rax.to_le_bytes()
-            };
-            value[..self.width].copy_from_slice(&self.bytes[..self.width]);
-            state.regs.rax = u64::from_le_bytes(value);
+        let op = match self.target {
+            Target::Port(_) => MmioOp::Mov(0),
+            Target::Mmio { op, .. } => op,
+        };
+        let data = u64::from_le_bytes(self.bytes) as u32;
+        let result = match (op, self.write) {
+            (MmioOp::Mov(reg), false) => {
+                let dst = state.gpr(reg);
+                // AL/AX preserve the high bits, 32-bit loads clear them.
+                let mut value = if self.width == 4 {
+                    [0; 8]
+                } else {
+                    dst.to_le_bytes()
+                };
+                value[..self.width].copy_from_slice(&self.bytes[..self.width]);
+                *dst = u64::from_le_bytes(value);
+                None
+            }
+            (MmioOp::Mov(_), true) => None,
+            (MmioOp::Test(mask), _) => Some(data & mask),
+            (MmioOp::Or(..) | MmioOp::And(..), true) => Some(data),
+            (MmioOp::Or(mask, dst) | MmioOp::And(mask, dst), false) => {
+                let value = if matches!(op, MmioOp::Or(..)) {
+                    data | mask
+                } else {
+                    data & mask
+                };
+                let Some(reg) = dst else {
+                    return Some(self.write_back(area, value));
+                };
+                *state.gpr(reg) = u64::from(value);
+                Some(value)
+            }
+        };
+        if let Some(value) = result {
+            // Clear OF/CF and derive SF, ZF and even parity from the result.
+            state.regs.rflags = (state.regs.rflags & !0x8c5)
+                | (u64::from(value >> 31) << 7)
+                | (u64::from(value == 0) << 6)
+                | (u64::from((value as u8).count_ones().is_multiple_of(2)) << 2);
         }
         state.complete_instruction(self.next_rip);
         None
@@ -214,7 +261,7 @@ impl Cpu {
                     Some(exit.data),
                 ),
                 Exit::NestedPageFault(fault) => {
-                    decode_mmio(&vm.slots.lock(), task, self.vcpu.state(), fault)?
+                    mmio::decode(&vm.slots.lock(), task, self.vcpu.state(), fault)?
                 }
                 _ => return Err(Errno::EOPNOTSUPP.into()),
             };
@@ -223,71 +270,4 @@ impl Cpu {
             return Ok(());
         }
     }
-}
-
-// Only real-mode MOV moffs ↔ AL/AX/EAX is currently decoded. Verify both
-// the instruction and the hardware GPA. Never reinterpret a lost RAM grant,
-// an instruction-fetch fault, or an unsupported opcode as a device read.
-fn decode_mmio(
-    slots: &Slots,
-    task: &UserTaskRef,
-    state: &State,
-    fault: NestedPageFaultExit,
-) -> StarryResult<Pending> {
-    let addr = fault.addr.as_usize() as u64;
-    let write = fault.access_flags.contains(MappingFlags::WRITE);
-    if fault.access_flags.contains(MappingFlags::EXECUTE)
-        || slots
-            .lookup(addr)
-            .is_some_and(|(_, writable)| !write || writable)
-    {
-        return Err(Errno::EFAULT.into());
-    }
-    let s = &state.sregs;
-    if s.cr0 & 1 != 0 || s.cs.db != 0 || state.regs.rip > 0xffff {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
-    let mut ip = state.regs.rip;
-    let mut next = || -> StarryResult<u8> {
-        if ip > u64::from(s.cs.limit) {
-            return Err(Errno::EFAULT.into());
-        }
-        let code = s.cs.base.checked_add(ip).ok_or(Errno::EFAULT)?;
-        let (ptr, _) = slots.lookup(code).ok_or(Errno::EFAULT)?;
-        ip += 1;
-        Ok((ptr as *const u8).vm_read(task)?)
-    };
-    let first = next()?;
-    let opcode = if first == 0x66 { next()? } else { first };
-    if !(0xa0..=0xa3).contains(&opcode) || (opcode & 2 != 0) != write {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
-    let offset = u64::from(u16::from_le_bytes([next()?, next()?]));
-    let width = if opcode & 1 == 0 {
-        1
-    } else if first == 0x66 {
-        4
-    } else {
-        2
-    };
-    if s.ds.base.checked_add(offset) != Some(addr)
-        || offset + width as u64 - 1 > u64::from(s.ds.limit)
-    {
-        return Err(Errno::EFAULT.into());
-    }
-    for i in 1..width {
-        let other = addr.checked_add(i as u64).ok_or(Errno::EFAULT)?;
-        if slots
-            .lookup(other)
-            .is_some_and(|(_, writable)| !write || writable)
-        {
-            return Err(Errno::EOPNOTSUPP.into());
-        }
-    }
-    Ok(Pending::new(
-        Target::Mmio(addr),
-        ip & 0xffff,
-        width,
-        write.then_some(state.regs.rax),
-    ))
 }

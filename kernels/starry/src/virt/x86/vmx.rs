@@ -6,11 +6,11 @@ use alloc::sync::Arc;
 use ax_cpu::{
     PhysAddr,
     virtualization::{
-        Backend, EptPointer, Exit as HardwareExit, GuestXstate, PerCpu, Vcpu, VcpuControlMemory,
-        VirtualizationError, VmcsControl32, VmcsControl64, VmcsControlNW, VmcsGuest16 as S,
-        VmcsGuest32 as D, VmcsGuest64 as Q, VmcsGuestNW as N, VmcsReadOnly32, VmcsReadOnly64,
-        VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitInfo, VmxExitReason,
-        VmxInterruptInfo, XstateLayout,
+        Backend, CrAccessInfo, EptPointer, Exit as HardwareExit, GuestXstate, PerCpu, Vcpu,
+        VcpuControlMemory, VirtualizationError, VmcsControl32, VmcsControl64, VmcsControlNW,
+        VmcsGuest16 as S, VmcsGuest32 as D, VmcsGuest64 as Q, VmcsGuestNW as N, VmcsReadOnly32,
+        VmcsReadOnly64, VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitInfo,
+        VmxExitReason, VmxInterruptInfo, XstateLayout,
     },
 };
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
@@ -19,7 +19,7 @@ use axvm_execution::{
     RetirementFailure, RetirementStep,
 };
 use axvm_types::{AccessWidth, GuestPhysAddr, MappingFlags, Port};
-use kvm_uapi::{KvmRegs as Regs, KvmSregs as Sregs};
+use kvm_uapi::KvmSregs as Sregs;
 
 use super::{EntryFailure, Exit, State, X86Exit, pages::Pages, state};
 use crate::{Errno, StarryError, StarryResult, sync::PreemptIrqSaveGuard};
@@ -65,7 +65,6 @@ pub(crate) struct Cpu {
     local: PerCpu<Pages>,
     cpus: Arc<CpuSet>,
     pending_invalidation: Option<EptPointer>,
-    configured: bool,
     pub(super) state: State,
 }
 
@@ -166,34 +165,16 @@ impl Cpu {
             local: PerCpu::new(Pages::new(1)?).map_err(device_error)?,
             cpus,
             pending_invalidation: None,
-            configured: false,
-            state: State {
-                model: super::model::Model::reset(),
-                delivered: false,
-                interrupt_shadow: false,
-                pending_gp: false,
-                regs: Regs {
-                    rip: 0xfff0,
-                    rflags: 2,
-                    ..Regs::default()
-                },
-                sregs: state::reset(),
-            },
+            state: State::reset(),
         })
     }
 
     pub fn set_sregs(&mut self, sregs: Sregs) -> StarryResult {
-        if sregs.cr4 & !0x7ff != 0
-            || sregs.cr8 > 15
-            || sregs.cr2 != 0
-            || sregs.interrupt_bitmap != [0; 4]
-            || sregs.efer != 0
-            || (sregs.cr0 & (1 << 31) != 0 && sregs.cr0 & 1 == 0)
-        {
+        if !state::valid(&sregs) {
             return Err(StarryError::InvalidInput);
         }
         self.state.sregs = sregs;
-        self.configured = false;
+        self.state.reload_sregs = true;
         Ok(())
     }
 
@@ -210,7 +191,9 @@ impl Cpu {
         let inject = self.prepare_entry(ept, pending, window)?;
         // SAFETY: the bound machine owns its xstate and controls. EPT covers
         // only MM-authorized RAM. Port, MSR, debug and external interrupt exits
-        // are armed; host xstate is restored by ax-cpu before Rust resumes.
+        // are armed. The syscall bank and GS base come only from validated
+        // imports or stopped hardware state. ax-cpu restores the host MSRs,
+        // CR2 and xstate before Rust resumes.
         let exit = unsafe { self.cpu.run() }.map_err(|e| {
             warn!("KVM run: {e:?}");
             Errno::EIO
@@ -244,11 +227,13 @@ impl Cpu {
         window: bool,
     ) -> StarryResult<Option<u8>> {
         let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
-        if !self.configured {
+        if self.state.reload_sregs {
             configure(c, &mut self.state.sregs)?;
-            self.configured = true;
+            self.state.reload_sregs = false;
         }
         c.write(VmcsControl64::EPTP, ept.bits())
+            .map_err(device_error)?;
+        c.write(N::CR3, self.state.sregs.cr3 as usize)
             .map_err(device_error)?;
         c.write(N::RSP, self.state.regs.rsp as usize)
             .map_err(device_error)?;
@@ -298,6 +283,8 @@ impl Cpu {
             )
             .map_err(device_error)?;
         }
+        self.cpu.set_page_fault_address(self.state.sregs.cr2);
+        self.cpu.set_syscall_registers(self.state.model.syscall);
         let r = &self.state.regs;
         let g = self.cpu.registers_mut();
         g.rax = r.rax;
@@ -319,6 +306,8 @@ impl Cpu {
     }
 
     fn read_stopped_state(&mut self, exit: &VmxExitInfo, injected: bool) -> StarryResult {
+        self.state.sregs.cr2 = self.cpu.page_fault_address();
+        self.state.model.syscall = self.cpu.syscall_registers();
         let g = self.cpu.registers();
         let r = &mut self.state.regs;
         r.rax = g.rax;
@@ -378,10 +367,18 @@ impl Cpu {
                 Exit::Nothing
             }
             Ok(reason @ (VmxExitReason::MsrRead | VmxExitReason::MsrWrite)) => {
+                if self.state.emulate_msr(reason == VmxExitReason::MsrWrite) {
+                    self.state.complete_instruction(next);
+                } else {
+                    self.state.pending_gp = true;
+                }
+                Exit::Nothing
+            }
+            Ok(VmxExitReason::CrAccess) => {
+                let qualification = c.read(VmcsReadOnlyNW::EXIT_QUALIFICATION)?;
                 if self
                     .state
-                    .model
-                    .emulate_msr(r, reason == VmxExitReason::MsrWrite)
+                    .control_access(CrAccessInfo::decode(qualification))
                 {
                     self.state.complete_instruction(next);
                 } else {
@@ -424,6 +421,11 @@ impl Cpu {
                 let bits = c
                     .read(VmcsReadOnlyNW::EXIT_QUALIFICATION)
                     .map_err(device_error)?;
+                // Do not decode faults on a page-table walk as data MMIO.
+                // Bits 7 and 8 identify a translated guest linear address.
+                if self.state.sregs.cs.l != 0 && bits & 0x180 != 0x180 {
+                    return Err(Errno::EFAULT.into());
+                }
                 let mut access_flags = MappingFlags::empty();
                 access_flags.set(MappingFlags::READ, bits & 1 != 0);
                 access_flags.set(MappingFlags::WRITE, bits & 2 != 0);
@@ -468,13 +470,25 @@ fn configure(c: &mut VmxControls<Pages>, s: &mut Sregs) -> StarryResult {
     } else {
         0
     };
+    // Capture writes to the page-table root and keep the guest task
+    // priority separate from the host's interrupt mask.
+    const CR3_EXITS: u32 = (1 << 15) | (1 << 16);
+    const CR8_EXITS: u32 = (1 << 19) | (1 << 20);
     for (control, bits) in [
         // External-interrupt exiting (bit 0) applies even with guest IF=0.
         // We rely on host timer IRQs and drop the pin after every VM exit.
         (VmxControl::PinBased, 1 | 1 << 3),
         (
             VmxControl::Primary,
-            1 << 31 | msr_control | 1 << 24 | 1 << 23 | 1 << 11 | 1 << 7 | 1 << 3,
+            1 << 31
+                | msr_control
+                | 1 << 24
+                | 1 << 23
+                | CR8_EXITS
+                | CR3_EXITS
+                | 1 << 11
+                | 1 << 7
+                | 1 << 3,
         ),
         (VmxControl::Secondary, 1 << 1 | cache_exit | 1 << 7),
         (VmxControl::Exit, 1 << 9 | 15 << 18),
@@ -501,7 +515,6 @@ fn configure(c: &mut VmxControls<Pages>, s: &mut Sregs) -> StarryResult {
     let cr4 = s.cr4 | fixed4;
     for (field, value) in [
         (N::CR0, cr0),
-        (N::CR3, s.cr3),
         (N::CR4, cr4),
         (N::DR7, 0x400),
         (N::GDTR_BASE, s.gdt.base),

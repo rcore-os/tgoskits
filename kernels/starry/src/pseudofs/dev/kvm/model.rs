@@ -6,7 +6,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
     task::UserTaskRef,
-    virt::x86::{INDICES, Model},
+    virt::x86::{INDICES, State},
 };
 
 pub(super) fn msr_list(task: &UserTaskRef, arg: usize) -> StarryResult<usize> {
@@ -47,7 +47,7 @@ pub(super) fn write_cpuid(
 }
 
 pub(super) fn ioctl(
-    model: &mut Model,
+    state: &mut State,
     task: &UserTaskRef,
     cmd: u32,
     arg: usize,
@@ -62,15 +62,17 @@ pub(super) fn ioctl(
                 .checked_add(size_of::<abi::KvmCpuid2Header>())
                 .ok_or(Errno::EFAULT)? as *const Cpuid;
             let entries = vm_load(task, ptr, count)?;
-            if entries
-                .iter()
-                .any(|entry| entry.flags & !abi::KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0)
-            {
+            // QEMU still marks leaf 2 as stateful. Linux retains those
+            // legacy flags on readback but matches only the index bit.
+            const FLAGS: u32 = abi::KVM_CPUID_FLAG_SIGNIFCANT_INDEX
+                | abi::KVM_CPUID_FLAG_STATEFUL_FUNC
+                | abi::KVM_CPUID_FLAG_STATE_READ_NEXT;
+            if entries.iter().any(|entry| entry.flags & !FLAGS != 0) {
                 return Err(StarryError::InvalidInput);
             }
-            model.cpuid = entries;
+            state.model.cpuid = entries;
         }
-        abi::KVM_GET_CPUID2 => return write_cpuid(task, arg, &model.cpuid),
+        abi::KVM_GET_CPUID2 => return write_cpuid(task, arg, &state.model.cpuid),
         // With a userspace LAPIC, HLT exits to the VMM. Only RUNNABLE
         // is valid for GET/SET_MP_STATE (Linux kvm_arch_vcpu_ioctl_set_mpstate).
         abi::KVM_GET_MP_STATE => (arg as *mut abi::KvmMpState).vm_write(
@@ -88,7 +90,7 @@ pub(super) fn ioctl(
         abi::KVM_SET_FPU | abi::KVM_GET_FPU => {
             // Only the reset FPU image can be imported or exported before
             // the first entry. Live xstate is owned by ax-cpu.
-            if model.started {
+            if state.model.started {
                 return Err(Errno::EOPNOTSUPP.into());
             }
             let initial = Fpu {
@@ -117,7 +119,7 @@ pub(super) fn ioctl(
             let mut done = 0;
             for msr in &mut list {
                 let input = (cmd == abi::KVM_SET_MSRS).then_some(msr.data);
-                let Some(value) = model.msr(msr.index, input) else {
+                let Some(value) = state.msr(msr.index, input) else {
                     break;
                 };
                 msr.data = value;

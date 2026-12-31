@@ -1,19 +1,48 @@
-//! User-configured virtual CPU model. Never pass through host CPUID or
-//! guest-supplied MSR writes to the host processor.
+//! User-configured virtual CPU model. Only validated, per-vCPU state
+//! crosses the entry boundary. Guest MSR instructions always trap.
 
 use alloc::vec::Vec;
 
-use kvm_uapi::{KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KvmCpuidEntry2 as Cpuid, KvmRegs as Regs};
+use ax_cpu::virtualization::SyscallRegisters;
+use kvm_uapi::{KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KvmCpuidEntry2 as Cpuid};
+
+use super::{State, state};
 
 const SYSENTER_CS: u32 = 0x174;
 const SYSENTER_ESP: u32 = 0x175;
 const SYSENTER_EIP: u32 = 0x176;
 const PAT: u32 = 0x277;
 const TSC: u32 = 0x10;
-pub(crate) const INDICES: [u32; 5] = [TSC, SYSENTER_CS, SYSENTER_ESP, SYSENTER_EIP, PAT];
+const APIC_BASE: u32 = 0x1b;
+const EFER: u32 = 0xc000_0080;
+const STAR: u32 = 0xc000_0081;
+const LSTAR: u32 = 0xc000_0082;
+const CSTAR: u32 = 0xc000_0083;
+const FMASK: u32 = 0xc000_0084;
+const FS_BASE: u32 = 0xc000_0100;
+const GS_BASE: u32 = 0xc000_0101;
+const KERNEL_GS_BASE: u32 = 0xc000_0102;
+const LM: u32 = 1 << 29;
+const NX: u32 = 1 << 20;
+const SYSCALL: u32 = 1 << 11;
 
-pub(crate) fn supported() -> [Cpuid; 3] {
-    // A flat, uniprocessor i486-class model with an x87 FPU, TSC and MSRs.
+// Linux saves EFER and the FS/GS bases in SREGS, not this MSR list.
+pub(crate) const INDICES: [u32; 10] = [
+    TSC,
+    SYSENTER_CS,
+    SYSENTER_ESP,
+    SYSENTER_EIP,
+    PAT,
+    STAR,
+    LSTAR,
+    CSTAR,
+    FMASK,
+    KERNEL_GS_BASE,
+];
+
+pub(crate) fn supported() -> [Cpuid; 5] {
+    // Single CPU, four-level paging, legacy xstate. Never expose host
+    // virtualization or features that need additional control registers.
     [
         Cpuid {
             function: 0,
@@ -25,14 +54,25 @@ pub(crate) fn supported() -> [Cpuid; 3] {
         },
         Cpuid {
             function: 1,
-            eax: 0x480,
+            eax: 0x600,
             ebx: 0x10000,
-            edx: 0x39,
+            // FPU, PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, MMX, FXSR, SSE, SSE2.
+            edx: 0x0781_a379,
             ..Cpuid::default()
         },
         Cpuid {
             function: 0x80000000,
-            eax: 0x80000000,
+            eax: 0x8000_0008,
+            ..Cpuid::default()
+        },
+        Cpuid {
+            function: 0x8000_0001,
+            edx: LM | NX | SYSCALL,
+            ..Cpuid::default()
+        },
+        Cpuid {
+            function: 0x8000_0008,
+            eax: (48 << 8) | state::PHYS_BITS,
             ..Cpuid::default()
         },
     ]
@@ -42,6 +82,7 @@ pub(crate) fn supported() -> [Cpuid; 3] {
 pub(crate) struct Model {
     pub cpuid: Vec<Cpuid>,
     pub sysenter: [u64; 3],
+    pub syscall: SyscallRegisters,
     pub pat: u64,
     pub tsc_offset: u64,
     pub started: bool,
@@ -64,41 +105,94 @@ impl Model {
             })
             .map_or([0; 4], |e| [e.eax, e.ebx, e.ecx, e.edx])
     }
+}
 
-    // Guest instructions may access only the advertised model. In particular,
-    // the zero-only state accepted for VMM restore below is not a guest MSR.
-    pub fn emulate_msr(&mut self, regs: &mut Regs, write: bool) -> bool {
-        let index = regs.rcx as u32;
-        if !INDICES.contains(&index) {
+impl State {
+    // Disabled paravirtual clocks accepted on VMM restore are not guest MSRs.
+    pub(super) fn emulate_msr(&mut self, write: bool) -> bool {
+        let index = self.regs.rcx as u32;
+        if !matches!(index, APIC_BASE | EFER | FS_BASE | GS_BASE) && !INDICES.contains(&index) {
             return false;
         }
-        let input = write.then_some((regs.rdx << 32) | u64::from(regs.rax as u32));
+        let input = write.then_some((self.regs.rdx << 32) | u64::from(self.regs.rax as u32));
+        // Userspace can restore MSRs before configuring CPUID. Guest
+        // WRMSR must respect the CPU model selected by the VMM.
+        if index == EFER
+            && let Some(value) = input
+        {
+            let features = self.model.cpuid(0x8000_0001, 0)[3];
+            if (value & (state::LME | state::LMA) != 0 && features & LM == 0)
+                || (value & state::NXE != 0 && features & NX == 0)
+            {
+                return false;
+            }
+        }
         let Some(value) = self.msr(index, input) else {
             return false;
         };
         if !write {
-            regs.rax = u64::from(value as u32);
-            regs.rdx = value >> 32;
+            self.regs.rax = u64::from(value as u32);
+            self.regs.rdx = value >> 32;
         }
         true
     }
 
     pub(crate) fn msr(&mut self, index: u32, set: Option<u64>) -> Option<u64> {
+        let model = &mut self.model;
         match index {
+            // The userspace LAPIC uses kvm_run.apic_base. x2APIC MSRs
+            // require a different interrupt controller and are not exposed.
+            APIC_BASE => {
+                if let Some(new) = set {
+                    if !state::valid_apic_base(new) {
+                        return None;
+                    }
+                    self.sregs.apic_base = new;
+                }
+                Some(self.sregs.apic_base)
+            }
+            EFER => {
+                if let Some(new) = set {
+                    if !state::write_efer(&mut self.sregs, new) {
+                        return None;
+                    }
+                    self.reload_sregs = true;
+                }
+                Some(self.sregs.efer)
+            }
+            STAR..=FMASK | FS_BASE..=KERNEL_GS_BASE => {
+                let value = match index {
+                    STAR => &mut model.syscall.star,
+                    LSTAR => &mut model.syscall.lstar,
+                    CSTAR => &mut model.syscall.cstar,
+                    FMASK => &mut model.syscall.fmask,
+                    FS_BASE => &mut self.sregs.fs.base,
+                    GS_BASE => &mut self.sregs.gs.base,
+                    _ => &mut model.syscall.kernel_gs_base,
+                };
+                if let Some(new) = set {
+                    if (index == FMASK && new >> 32 != 0)
+                        || (!matches!(index, STAR | FMASK) && !state::canonical(new))
+                    {
+                        return None;
+                    }
+                    *value = new;
+                    self.reload_sregs |= matches!(index, FS_BASE | GS_BASE);
+                }
+                Some(*value)
+            }
             TSC => {
                 // SAFETY: kernel mode on x86-64 always permits RDTSC.
                 let now = unsafe { core::arch::x86_64::_rdtsc() };
                 if let Some(value) = set {
-                    self.tsc_offset = value.wrapping_sub(now);
+                    model.tsc_offset = value.wrapping_sub(now);
                 }
-                Some(now.wrapping_add(self.tsc_offset))
+                Some(now.wrapping_add(model.tsc_offset))
             }
             SYSENTER_CS..=SYSENTER_EIP => {
-                let value = &mut self.sysenter[(index - SYSENTER_CS) as usize];
+                let value = &mut model.sysenter[(index - SYSENTER_CS) as usize];
                 if let Some(new) = set {
-                    // The guest is 32-bit. Do not install a noncanonical
-                    // SYSENTER target into the VMCS on the next entry.
-                    if new > u32::MAX as u64 {
+                    if (index == SYSENTER_CS && new > u32::MAX as u64) || !state::canonical(new) {
                         return None;
                     }
                     *value = new;
@@ -114,17 +208,12 @@ impl Model {
                     {
                         return None;
                     }
-                    self.pat = new;
+                    model.pat = new;
                 }
-                Some(self.pat)
+                Some(model.pat)
             }
-            // The 32-bit model has no long mode or paravirtual clocks. Only
-            // their architecturally disabled (zero) state is representable.
-            0xc0000082..=0xc0000084 | 0xc0000102 | 0x11 | 0x12 | 0x4b564d00 | 0x4b564d01
-                if set.unwrap_or_default() == 0 =>
-            {
-                Some(0)
-            }
+            // Only disabled paravirtual clocks are representable.
+            0x11 | 0x12 | 0x4b564d00 | 0x4b564d01 if set.unwrap_or_default() == 0 => Some(0),
             _ => None,
         }
     }
@@ -132,27 +221,64 @@ impl Model {
 
 #[cfg(all(test, axtest))]
 mod tests {
-    use super::{Model, PAT, Regs};
+    use ax_cpu::virtualization::CrAccessInfo;
+
+    use super::{
+        EFER, PAT, State,
+        state::{LMA, LME, NXE},
+        supported,
+    };
+
+    #[axtest::axtest]
+    fn long_mode_faults_leave_guest_controls_unchanged() {
+        let mut cpu = State::reset();
+        cpu.regs.rcx = EFER.into();
+        for bit in [LME, NXE] {
+            cpu.regs.rax = bit;
+            assert!(!cpu.emulate_msr(true));
+            assert_eq!(cpu.sregs.efer, 0);
+        }
+        cpu.model.cpuid = supported().to_vec();
+        cpu.regs.rax = LME | LMA;
+        assert!(cpu.emulate_msr(true));
+        assert_eq!(cpu.sregs.efer, LME); // WRMSR cannot set LMA.
+
+        // MOV CR0, RAX without PAE must not enable paging.
+        let before = cpu.sregs.cr0;
+        cpu.regs.rax = before | 1 | (1 << 31);
+        assert!(!cpu.control_access(CrAccessInfo::decode(0)));
+        assert_eq!((cpu.sregs.cr0, cpu.sregs.efer), (before, LME));
+
+        cpu.sregs.cr4 = 1 << 5;
+        assert!(cpu.control_access(CrAccessInfo::decode(0)));
+        assert_eq!(cpu.sregs.efer, LME | LMA);
+        cpu.regs.rax = 0;
+        assert!(!cpu.emulate_msr(true)); // LME is locked while paging.
+        assert!(!cpu.control_access(CrAccessInfo::decode(4))); // MOV CR4, RAX
+        assert_eq!((cpu.sregs.cr4, cpu.sregs.efer), (1 << 5, LME | LMA));
+
+        // A compatibility-mode stub can disable paging and leave IA-32e.
+        cpu.regs.rax = before | 1;
+        assert!(cpu.control_access(CrAccessInfo::decode(0)));
+        assert_eq!(cpu.sregs.efer, LME);
+    }
 
     #[axtest::axtest]
     fn guest_msr_fault_preserves_the_vcpu_pat() {
-        let mut model = Model::reset();
-        let mut regs = Regs {
-            rcx: PAT.into(),
-            rdx: 0x0007_0406,
-            rax: 0x0604_0700,
-            ..Regs::default()
-        };
-        assert!(model.emulate_msr(&mut regs, true));
+        let mut state = State::reset();
+        state.regs.rcx = PAT.into();
+        state.regs.rdx = 0x0007_0406;
+        state.regs.rax = 0x0604_0700;
+        assert!(state.emulate_msr(true));
         // Reserved memory type in the top byte must reject the entire write.
-        regs.rdx = 0x0200_0000;
-        regs.rax = 0;
-        assert!(!model.emulate_msr(&mut regs, true));
-        assert!(model.emulate_msr(&mut regs, false));
-        assert_eq!((regs.rdx, regs.rax), (0x0007_0406, 0x0604_0700));
+        state.regs.rdx = 0x0200_0000;
+        state.regs.rax = 0;
+        assert!(!state.emulate_msr(true));
+        assert!(state.emulate_msr(false));
+        assert_eq!((state.regs.rdx, state.regs.rax), (0x0007_0406, 0x0604_0700));
 
         // A zero-only placeholder accepted on VMM restore is not guest-visible.
-        regs.rcx = 0xc000_0082;
-        assert!(!model.emulate_msr(&mut regs, false));
+        state.regs.rcx = 0x4b56_4d00;
+        assert!(!state.emulate_msr(false));
     }
 }
