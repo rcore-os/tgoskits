@@ -97,11 +97,7 @@ pub(super) fn register_mapping_with(
 fn run_bind_and_register<S, V>(
     session: &Mutex<S>,
     begin: fn(&mut S) -> Result<DeviceDma, Error>,
-    register: fn(
-        &mut S,
-        &mut Option<DmaMapping>,
-        &mut Vec<Arc<RegisteredBuffer>>,
-    ) -> Result<V, Error>,
+    register: RegisterFn<S, V>,
     finish: fn(&mut S, Option<&str>),
     bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>,
 ) -> Result<V, Error> {
@@ -139,17 +135,14 @@ fn run_bind_and_register<S, V>(
     };
     // Drop temporary snapshot references outside the session lock.
     drop(snapshot);
-    if mapping.is_none() {
+    let Some(unused) = mapping else {
         return register_result;
-    }
-    // Either registration rejected the candidate or reused an existing entry;
-    // tear down the leftover mapping outside the lock while binds.pending still
-    // blocks raw submissions.
-    let gate = mapping.as_ref().map(DmaMapping::quarantine_handle);
-    let was_quarantined = gate.as_ref().is_some_and(BackingQuarantine::is_quarantined);
-    drop(mapping);
-    let newly_quarantined =
-        !was_quarantined && gate.as_ref().is_some_and(BackingQuarantine::is_quarantined);
+    };
+    // Keep submission excluded until the unused candidate is unmapped.
+    let gate = unused.quarantine_handle();
+    let was_quarantined = gate.is_quarantined();
+    drop(unused);
+    let newly_quarantined = !was_quarantined && gate.is_quarantined();
     guard.quarantine_reason = newly_quarantined.then_some("rejected binding teardown failed");
     drop(guard);
     if newly_quarantined {
@@ -157,6 +150,9 @@ fn run_bind_and_register<S, V>(
     }
     register_result
 }
+
+type RegisterFn<S, V> =
+    fn(&mut S, &mut Option<DmaMapping>, &mut Vec<Arc<RegisteredBuffer>>) -> Result<V, Error>;
 
 struct BindGuard<'a, S> {
     session: &'a Mutex<S>,
@@ -301,15 +297,6 @@ impl Session {
         Ok(self.dma.clone())
     }
 
-    fn register_bound(
-        &mut self,
-        mapping: &mut Option<DmaMapping>,
-        snapshot: &mut Vec<Arc<RegisteredBuffer>>,
-    ) -> Result<Arc<RegisteredBuffer>, Error> {
-        self.check_admission()?;
-        self.register(mapping, snapshot)
-    }
-
     fn finish_bind(&mut self, quarantine_reason: Option<&str>) {
         if let Some(reason) = quarantine_reason {
             self.quarantine(reason);
@@ -317,11 +304,12 @@ impl Session {
         self.binds.finish(quarantine_reason.is_some());
     }
 
-    pub(super) fn register(
+    fn register_bound(
         &mut self,
         mapping: &mut Option<DmaMapping>,
         snapshot: &mut Vec<Arc<RegisteredBuffer>>,
     ) -> Result<Arc<RegisteredBuffer>, Error> {
+        self.check_admission()?;
         let candidate = mapping.as_ref().ok_or(Error::InvalidData)?;
         if candidate.is_quarantined() {
             return Err(Error::Quarantined);
@@ -391,7 +379,6 @@ impl Session {
         tasks: &mut [RknpuTask],
         snapshot: &mut Vec<Arc<RegisteredBuffer>>,
     ) -> Result<(), Error> {
-        self.binds.check_submit()?;
         snapshot_registrations(&mut self.registrations, snapshot)?;
         self.check_iommu()?;
         let prepared = self
@@ -705,12 +692,8 @@ mod tests {
 
     #[test]
     fn bind_and_register_excludes_submit_without_holding_lock() {
-        type RegisterFn = fn(
-            &mut BindAdmission,
-            &mut Option<DmaMapping>,
-            &mut Vec<Arc<RegisteredBuffer>>,
-        ) -> Result<(), Error>;
-        let cases: [(RegisterFn, bool, bool); 3] = [
+        type TestRegister = RegisterFn<BindAdmission, Option<DmaMapping>>;
+        let cases: [(TestRegister, bool, bool); 3] = [
             (accept_binding, false, false),
             (reuse_binding, false, true),
             (reject_binding, true, true),
@@ -738,7 +721,11 @@ mod tests {
                         let state = binds_for_drop
                             .try_lock()
                             .expect("rejected mapping teardown must not hold session lock");
-                        assert!(matches!(state.check_submit(), Err(Error::Busy)));
+                        if expect_drop {
+                            assert!(matches!(state.check_submit(), Err(Error::Busy)));
+                        } else {
+                            assert!(state.check_submit().is_ok());
+                        }
                         drop_flag.store(1, Ordering::Release);
                     });
                     Ok(mapping)
@@ -755,6 +742,9 @@ mod tests {
             assert_eq!(state.pending, 0);
             assert!(!state.quarantined);
             assert!(state.check_submit().is_ok());
+            drop(state);
+            drop(result);
+            assert_eq!(drop_saw_unlocked.load(Ordering::Acquire), 1);
         }
     }
 
@@ -905,28 +895,24 @@ mod tests {
         state: &mut BindAdmission,
         mapping: &mut Option<DmaMapping>,
         _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
-    ) -> Result<(), Error> {
-        state.check_submit().or_else(|err| match err {
-            Error::Busy => Ok(()),
-            other => Err(other),
-        })?;
-        let _ = mapping.take();
-        Ok(())
+    ) -> Result<Option<DmaMapping>, Error> {
+        assert!(matches!(state.check_submit(), Err(Error::Busy)));
+        Ok(mapping.take())
     }
 
     fn reuse_binding(
         _state: &mut BindAdmission,
         _mapping: &mut Option<DmaMapping>,
         _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
-    ) -> Result<(), Error> {
-        Ok(())
+    ) -> Result<Option<DmaMapping>, Error> {
+        Ok(None)
     }
 
     fn reject_binding(
         _state: &mut BindAdmission,
         _mapping: &mut Option<DmaMapping>,
         _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DmaMapping>, Error> {
         Err(Error::NoMemory)
     }
 

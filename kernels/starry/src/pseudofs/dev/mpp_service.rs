@@ -586,7 +586,7 @@ mod tests {
         fn new(len: usize, addr: u64) -> Arc<Self> {
             Arc::new(Self {
                 _bytes: vec![0u8; len],
-                segment: DmaSegment::new(DmaAddr::new(addr), NonZeroUsize::new(len).unwrap()),
+                segment: DmaSegment::new(DmaAddr::from(addr), NonZeroUsize::new(len).unwrap()),
                 gate: Arc::new(DmaMemoryAccess::default()),
                 to_cpu: AtomicUsize::new(0),
             })

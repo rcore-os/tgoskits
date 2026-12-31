@@ -497,7 +497,9 @@ fn transfer_plan_matches_dma_scatter_and_device_narrowing() {
         (wide, caps.with_align(8192), [4096, 4096]),
     ] {
         let dma = DeviceDma::new(base.with_constraints(bound), &TEST_DMA_OP);
-        let mut limits = QueueLimits::simple(512, base.with_constraints(declared));
+        let mut limits = QueueLimits::simple(512, base);
+        // `simple` deliberately restricts DMA to one logical block.
+        limits.dma = base.with_constraints(declared.with_align(512));
         limits.max_blocks_per_request = 64;
         limits.max_segments = 2;
         let info = QueueInfo {

@@ -47,6 +47,7 @@ struct Pending {
     batch: PublishedBatch,
 }
 
+#[derive(Debug)]
 enum AdmitError {
     Busy,
     Reject(BlitError),
@@ -152,11 +153,17 @@ impl NativeBlit {
         if self.pool.is_closed() {
             return Err(BlitError::Offline);
         }
-        // Addresses are deliberately unavailable without leases. Use relative
-        // byte offsets for the pure hardware layout/geometry check. Admission
-        // repeats it with actual addresses, including physical overlap checks.
-        self.lower(request, |_, plane, _, _| Ok(plane.start))
-            .map(|_| ())
+        // A pure layout check uses offsets. Only admission resolves actual
+        // device addresses and rejects overlaps before publishing the batch.
+        match lower(request, |image, range, plane, direction| {
+            let memory = &image.memories[image.layout.planes[plane].memory_index as usize];
+            self.pool.validate_mapping(memory, direction)?;
+            Ok(range.start)
+        }) {
+            Ok(_) => Ok(()),
+            Err(AdmitError::Reject(error)) => Err(error),
+            Err(AdmitError::Busy) => Err(mapping_error(DmaAccessError::Busy)),
+        }
     }
 
     pub(super) fn submit(
@@ -224,27 +231,6 @@ impl NativeBlit {
         if let Err(error) = unsafe { self.pool.retire_batch_after_stop(batch) } {
             log::error!("RGA2 could not retire DMA batch: {error}");
             self.pool.quarantine_backings();
-        }
-    }
-
-    fn lower(
-        &self,
-        request: &BlitOperation,
-        mut address: impl FnMut(
-            &ImageMapping,
-            Range<u64>,
-            usize,
-            DmaDirection,
-        ) -> Result<u64, BlitError>,
-    ) -> Result<RgaOperation, BlitError> {
-        match lower(request, |image, range, plane, direction| {
-            let memory = &image.memories[image.layout.planes[plane].memory_index as usize];
-            self.pool.validate_mapping(memory, direction)?;
-            Ok(address(image, range, plane, direction)?)
-        }) {
-            Ok(op) => Ok(op),
-            Err(AdmitError::Reject(error)) => Err(error),
-            Err(AdmitError::Busy) => unreachable!("pure layout check never acquires a reservation"),
         }
     }
 
@@ -708,7 +694,7 @@ mod tests {
             let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
             // SAFETY: `ptr` owns `layout` for the handle lifetime; mock backend uses
             // synthetic 32-bit direct address `0x1000_0000` without issuing DMA.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::new(0x1000_0000), layout) })
+            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x1000_0000), layout) })
         }
 
         unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
@@ -753,7 +739,7 @@ mod tests {
         fn new(len: usize, addr: u64) -> Arc<Self> {
             Arc::new(Self {
                 _bytes: vec![0u8; len],
-                segment: DmaSegment::new(DmaAddr::new(addr), NonZeroUsize::new(len).unwrap()),
+                segment: DmaSegment::new(DmaAddr::from(addr), NonZeroUsize::new(len).unwrap()),
                 gate: Arc::new(DmaMemoryAccess::default()),
                 to_device: AtomicUsize::new(0),
                 to_cpu: AtomicUsize::new(0),
