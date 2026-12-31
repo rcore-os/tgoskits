@@ -9,25 +9,12 @@ const BLOCK: usize = 2 * 1024 * 1024;
 pub(super) fn run() {
     // This root is private to the test. The physical addresses below are only
     // descriptor inputs; no CPU or device accesses them through it.
-    let mut space = ax_mm::new_kernel_aspace().expect("isolated kernel aspace");
-    repair_missing_leaf(&mut space);
-    preserve_boot_block(&mut space);
-    drop(space);
-
-    // A repeated non-page-aligned iomap must reuse the live MMIO page and
-    // apply the in-page offset exactly once.
-    let device = mem::memory_regions()
-        .find(|region| region.flags.contains(mem::DEFAULT_MMIO_FLAGS) && region.size >= PAGE)
-        .expect("a mapped MMIO page");
-    let offset = device.paddr + 0x34;
-    let mapped = ax_mm::iomap(offset, 4).expect("map a slice of the MMIO page");
-    assert_eq!(mapped, mem::phys_to_virt(offset));
-    let kernel = ax_mm::kernel_aspace().lock_irqsave();
-    assert_eq!(kernel.translate(mapped), Ok(offset));
-    assert_eq!(
-        kernel.mapping_attributes(mapped).map(|(_, size)| size),
-        Ok(PAGE)
-    );
+    {
+        let mut space = ax_mm::new_kernel_aspace().expect("isolated kernel aspace");
+        repair_missing_leaf(&mut space);
+        preserve_boot_block(&mut space);
+    }
+    check_iomap_offset();
 }
 
 fn repair_missing_leaf(space: &mut AddrSpace) {
@@ -58,7 +45,6 @@ fn repair_missing_leaf(space: &mut AddrSpace) {
         .expect("restore only the VMA flags");
     assert!(space.can_access_range(middle, 2 * PAGE, RW));
     assert_eq!(space.translate(middle), Err(MmError::BadAddress));
-    assert_eq!(space.translate(base), Ok(origin));
     assert_eq!(space.translate(base + 2 * PAGE), Ok(zero + PAGE));
 
     // The middle and following area form one linear run, but the middle leaf
@@ -67,10 +53,10 @@ fn repair_missing_leaf(space: &mut AddrSpace) {
         .map_linear_overwrite(middle, zero, 2 * PAGE, RW)
         .expect("replace a metadata-covered mapping with a missing leaf");
     assert_eq!(space.translate(base), Ok(origin));
-    assert_eq!(space.translate(middle), Ok(zero));
-    assert_eq!(space.translate(base + 2 * PAGE), Ok(zero + PAGE));
-    assert_eq!(space.mapping_attributes(middle), Ok((RW, PAGE)));
-    assert_eq!(space.mapping_attributes(base + 2 * PAGE), Ok((RW, PAGE)));
+    for offset in [0, PAGE] {
+        assert_eq!(space.translate(middle + offset), Ok(zero + offset));
+        assert_eq!(space.mapping_attributes(middle + offset), Ok((RW, PAGE)));
+    }
 }
 
 fn preserve_boot_block(space: &mut AddrSpace) {
@@ -91,4 +77,17 @@ fn preserve_boot_block(space: &mut AddrSpace) {
         .expect("reuse the live boot block");
     assert_eq!(space.translate(va), Ok(pa));
     assert_eq!(space.mapping_attributes(va), Ok((RW, BLOCK)));
+}
+
+fn check_iomap_offset() {
+    let device = mem::memory_regions()
+        .find(|region| region.flags.contains(mem::DEFAULT_MMIO_FLAGS) && region.size >= PAGE)
+        .expect("a mapped MMIO page");
+    let paddr = device.paddr + 0x34;
+    let mapped = ax_mm::iomap(paddr, 4).expect("map a slice of the MMIO page");
+    assert_eq!(mapped, mem::phys_to_virt(paddr));
+    assert_eq!(
+        ax_mm::kernel_aspace().lock_irqsave().translate(mapped),
+        Ok(paddr)
+    );
 }

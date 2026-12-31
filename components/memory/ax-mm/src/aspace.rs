@@ -7,19 +7,24 @@ use ax_memory_addr::{
 use ax_memory_set::{MemoryArea, MemorySet};
 use ax_plat::{arch::trap::PageFaultFlags, mem::phys_to_virt};
 
+#[cfg(feature = "copy")]
+use crate::paging::PagingError;
 use crate::{
     MmError, MmResult,
     backend::{
         Backend, KernelVirtualAllocationBackend, KernelVirtualAllocationId,
         KernelVirtualAllocationState, alloc::kernel_virtual_mapped_range,
     },
-    paging::{MappingFlags, PageTable, PagingAllocator, PagingError, normalized_leaf_flags},
+    paging::{MappingFlags, PageTable, PagingAllocator},
     tlb::{TlbGather, TlbQuarantine},
 };
 
+mod linear_reuse;
+
 #[derive(Clone, Copy)]
 enum LinearMappingKind {
-    Mutable,
+    Insert,
+    Overwrite,
     /// Immutable boot direct mapping.
     ///
     /// `max_leaf_size` bounds the block descriptors this area may install;
@@ -239,100 +244,6 @@ impl DirectMapTable {
             }
         }
     }
-}
-
-fn linear_delta(area: &MemoryArea<Backend>) -> Option<i128> {
-    match area.backend() {
-        Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. } => {
-            Some(*pa_to_va_delta)
-        }
-        _ => None,
-    }
-}
-
-/// Physical interval one linear area maps.
-///
-/// Returns `None` for a backend that materializes its frames on demand, whose
-/// physical ranges are therefore not part of the area metadata.
-fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
-    let delta = linear_delta(area)?;
-    Some((
-        area.start().as_usize() as i128 - delta,
-        area.end().as_usize() as i128 - delta,
-    ))
-}
-
-/// Checks that the complete VMA set covering `range` describes one linear run.
-fn linear_areas_cover_mapping(
-    areas: &MemorySet<Backend>,
-    range: VirtAddrRange,
-    start_paddr: PhysAddr,
-    flags: MappingFlags,
-) -> bool {
-    let delta = range.start.as_usize() as i128 - start_paddr.as_usize() as i128;
-    let mut covered = range.start;
-    for area in areas.iter_overlapping(range) {
-        if area.start() > covered || area.flags() != flags || linear_delta(area) != Some(delta) {
-            return false;
-        }
-        covered = area.end();
-    }
-    covered >= range.end
-}
-
-/// Checks every actual leaf covering `range`, allowing a request to start or
-/// end inside a block leaf. Only NotMapped and mismatched leaves request the
-/// replacement path; an unreadable hierarchy is an error, not a cache miss.
-fn verify_linear_leaves(
-    range: VirtAddrRange,
-    start_paddr: PhysAddr,
-    mut query: impl FnMut(VirtAddr) -> Result<(PhysAddr, MappingFlags, usize), PagingError>,
-    mut expected_flags: impl FnMut(bool) -> MappingFlags,
-) -> MmResult<bool> {
-    let end = range.end.as_usize();
-    let mut cursor = range.start;
-    while cursor.as_usize() < end {
-        let (paddr, flags, leaf_size) = match query(cursor) {
-            Ok(leaf) => leaf,
-            Err(PagingError::NotMapped) => return Ok(false),
-            Err(PagingError::NoMemory) => return Err(MmError::NoMemory),
-            Err(_) => return Err(MmError::BadState("linear page-table query failed")),
-        };
-        if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() {
-            return Err(MmError::BadState("linear page-table leaf size is invalid"));
-        }
-        let leaf_end = cursor
-            .align_down(leaf_size)
-            .as_usize()
-            .checked_add(leaf_size)
-            .ok_or(MmError::BadState("linear page-table leaf overflows"))?;
-        if leaf_end <= cursor.as_usize() {
-            return Err(MmError::BadState("linear page-table leaf does not advance"));
-        }
-        let offset = cursor
-            .as_usize()
-            .checked_sub(range.start.as_usize())
-            .ok_or(MmError::BadState("linear mapping cursor precedes range"))?;
-        let expected_paddr =
-            start_paddr
-                .as_usize()
-                .checked_add(offset)
-                .ok_or(MmError::BadState(
-                    "linear mapping physical address overflows",
-                ))?;
-        if paddr.as_usize() != expected_paddr {
-            return Ok(false);
-        }
-        if flags != expected_flags(leaf_size > PAGE_SIZE_4K) {
-            return Ok(false);
-        }
-        let next = leaf_end.min(end);
-        if next <= cursor.as_usize() {
-            return Err(MmError::BadState("linear mapping cursor did not advance"));
-        }
-        cursor = VirtAddr::from_usize(next);
-    }
-    Ok(true)
 }
 
 /// The virtual memory address space.
@@ -762,87 +673,6 @@ impl AddrSpace {
         self.areas.find_free_area(hint, size, limit, alignment)
     }
 
-    // Metadata covers only the shape of the VMA set. A previous partial
-    // unmap can leave those VMAs intact while their leaves are missing, so
-    // reuse also has to inspect the materialized page table under this lock.
-    fn covers_linear_mapping(
-        &self,
-        range: VirtAddrRange,
-        paddr: PhysAddr,
-        flags: MappingFlags,
-    ) -> MmResult<bool> {
-        if !linear_areas_cover_mapping(&self.areas, range, paddr, flags) {
-            return Ok(false);
-        }
-        verify_linear_leaves(
-            range,
-            paddr,
-            |vaddr| self.pt.query(vaddr),
-            |huge| normalized_leaf_flags(flags, huge),
-        )
-    }
-
-    /// Add a new linear mapping.
-    ///
-    /// See [`Backend`] for more details about the mapping backends.
-    ///
-    /// The `flags` parameter indicates the mapping permissions and attributes.
-    ///
-    /// Returns an error if the address range is out of the address space or not
-    /// aligned.
-    fn map_linear_with_overlap(
-        &mut self,
-        start_vaddr: VirtAddr,
-        start_paddr: PhysAddr,
-        size: usize,
-        flags: MappingFlags,
-        unmap_overlap: bool,
-        kind: LinearMappingKind,
-    ) -> MmResult {
-        self.retry_tlb_quarantine()?;
-        if !self.contains_range(start_vaddr, size) {
-            return Err(MmError::InvalidInput(
-                "mapping range is outside address space",
-            ));
-        }
-        if !start_vaddr.is_aligned_4k() || !start_paddr.is_aligned_4k() || !is_aligned_4k(size) {
-            return Err(MmError::InvalidInput("mapping range is not page aligned"));
-        }
-        // A new linear mapping is the one path that can alias frames an owner
-        // already switched to non-cacheable, including the overwrite fallback of
-        // the generic I/O mapper.
-        self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
-
-        let range = VirtAddrRange::from_start_size(start_vaddr, size);
-        if unmap_overlap && self.areas.overlaps(range) {
-            // A boot console may still be writing through this mapping, even
-            // from a diagnostic inside the replacement path itself.
-            if self.covers_linear_mapping(range, start_paddr, flags)? {
-                return Ok(());
-            }
-            // Complete invalidation before installing a replacement into the
-            // same VA, so no CPU can use a stale translation after reuse.
-            self.unmap(start_vaddr, size)?;
-            self.retry_tlb_quarantine()?;
-        }
-
-        let backend = match kind {
-            LinearMappingKind::Mutable => Backend::new_linear(start_vaddr, start_paddr),
-            LinearMappingKind::Boot { max_leaf_size } => {
-                Backend::new_boot_linear(start_vaddr, start_paddr, max_leaf_size)
-            }
-        };
-        let area = MemoryArea::new(start_vaddr, size, flags, backend);
-        let mut gather = TlbGather::new();
-        let mapping = self
-            .areas
-            .map(area, &mut gather, &mut self.pt, false)
-            .map_err(Into::into);
-        // A fresh VA has no translation to invalidate. Only a failed backend
-        // map can populate this gather by rolling published PTEs back.
-        self.finish_tlb_mutation(gather, mapping)
-    }
-
     pub(crate) fn map_boot_linear(
         &mut self,
         start_vaddr: VirtAddr,
@@ -851,16 +681,16 @@ impl AddrSpace {
         flags: MappingFlags,
         max_leaf_size: Option<usize>,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            false,
             LinearMappingKind::Boot { max_leaf_size },
         )
     }
 
+    /// Adds a linear mapping without replacing existing areas.
     pub fn map_linear(
         &mut self,
         start_vaddr: VirtAddr,
@@ -868,13 +698,12 @@ impl AddrSpace {
         size: usize,
         flags: MappingFlags,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            false,
-            LinearMappingKind::Mutable,
+            LinearMappingKind::Insert,
         )
     }
 
@@ -977,14 +806,67 @@ impl AddrSpace {
         size: usize,
         flags: MappingFlags,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            true,
-            LinearMappingKind::Mutable,
+            LinearMappingKind::Overwrite,
         )
+    }
+
+    fn map_linear_inner(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        flags: MappingFlags,
+        kind: LinearMappingKind,
+    ) -> MmResult {
+        self.retry_tlb_quarantine()?;
+        if !self.contains_range(start_vaddr, size) {
+            return Err(MmError::InvalidInput(
+                "mapping range is outside address space",
+            ));
+        }
+        if !start_vaddr.is_aligned_4k() || !start_paddr.is_aligned_4k() || !is_aligned_4k(size) {
+            return Err(MmError::InvalidInput("mapping range is not page aligned"));
+        }
+        // A new linear mapping is the one path that can alias frames an owner
+        // already switched to non-cacheable, including the overwrite fallback of
+        // the generic I/O mapper.
+        self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
+
+        let range = VirtAddrRange::from_start_size(start_vaddr, size);
+        if matches!(kind, LinearMappingKind::Overwrite) && self.areas.overlaps(range) {
+            // A boot console may still be writing through this mapping, even
+            // from a diagnostic inside the replacement path itself.
+            if self.covers_linear_mapping(range, start_paddr, flags)? {
+                return Ok(());
+            }
+            // Complete invalidation before installing a replacement into the
+            // same VA, so no CPU can use a stale translation after reuse.
+            self.unmap(start_vaddr, size)?;
+            self.retry_tlb_quarantine()?;
+        }
+
+        let backend = match kind {
+            LinearMappingKind::Insert | LinearMappingKind::Overwrite => {
+                Backend::new_linear(start_vaddr, start_paddr)
+            }
+            LinearMappingKind::Boot { max_leaf_size } => {
+                Backend::new_boot_linear(start_vaddr, start_paddr, max_leaf_size)
+            }
+        };
+        let area = MemoryArea::new(start_vaddr, size, flags, backend);
+        let mut gather = TlbGather::new();
+        let mapping = self
+            .areas
+            .map(area, &mut gather, &mut self.pt, false)
+            .map_err(Into::into);
+        // A fresh VA has no translation to invalidate. Only a failed backend
+        // map can populate this gather by rolling published PTEs back.
+        self.finish_tlb_mutation(gather, mapping)
     }
 
     /// Add a new allocation mapping.
@@ -1376,6 +1258,27 @@ impl AddrSpace {
     }
 }
 
+/// Physical interval one linear area maps.
+///
+/// Returns `None` for a backend that materializes its frames on demand, whose
+/// physical ranges are therefore not part of the area metadata.
+fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
+    let delta = linear_delta(area)?;
+    Some((
+        area.start().as_usize() as i128 - delta,
+        area.end().as_usize() as i128 - delta,
+    ))
+}
+
+fn linear_delta(area: &MemoryArea<Backend>) -> Option<i128> {
+    match area.backend() {
+        Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. } => {
+            Some(*pa_to_va_delta)
+        }
+        _ => None,
+    }
+}
+
 impl fmt::Debug for AddrSpace {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("AddrSpace")
@@ -1416,236 +1319,6 @@ impl Drop for AddrSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const LINEAR_VA: usize = 0x1000_0000;
-    const LINEAR_PA: usize = 0x4000_0000;
-    const LINEAR_RW: MappingFlags = MappingFlags::READ.union(MappingFlags::WRITE);
-    const LINEAR_DEVICE: MappingFlags = LINEAR_RW.union(MappingFlags::DEVICE);
-    const LINEAR_UNCACHED: MappingFlags = LINEAR_RW.union(MappingFlags::UNCACHED);
-
-    fn linear_set(areas: &[(usize, usize, usize, MappingFlags)]) -> MemorySet<Backend> {
-        let mut set = MemorySet::new();
-        for &(vaddr, paddr, size, flags) in areas {
-            let vaddr = VirtAddr::from_usize(vaddr);
-            set.insert_prepared_area(MemoryArea::new(
-                vaddr,
-                size,
-                flags,
-                Backend::new_linear(vaddr, PhysAddr::from_usize(paddr)),
-            ))
-            .expect("synthetic linear areas are disjoint");
-        }
-        set
-    }
-
-    #[test]
-    fn linear_metadata_requires_one_complete_linear_run() {
-        let range =
-            VirtAddrRange::from_start_size(VirtAddr::from_usize(LINEAR_VA), 2 * PAGE_SIZE_4K);
-        let one = linear_set(&[(LINEAR_VA, LINEAR_PA, 2 * PAGE_SIZE_4K, LINEAR_RW)]);
-        assert!(linear_areas_cover_mapping(
-            &one,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_RW
-        ));
-        assert!(linear_areas_cover_mapping(
-            &one,
-            VirtAddrRange::from_start_size(
-                VirtAddr::from_usize(LINEAR_VA + PAGE_SIZE_4K),
-                PAGE_SIZE_4K,
-            ),
-            PhysAddr::from_usize(LINEAR_PA + PAGE_SIZE_4K),
-            LINEAR_RW,
-        ));
-
-        let adjacent = linear_set(&[
-            (LINEAR_VA, LINEAR_PA, PAGE_SIZE_4K, LINEAR_DEVICE),
-            (
-                LINEAR_VA + PAGE_SIZE_4K,
-                LINEAR_PA + PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                LINEAR_DEVICE,
-            ),
-        ]);
-        assert!(linear_areas_cover_mapping(
-            &adjacent,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_DEVICE
-        ));
-
-        let hole = linear_set(&[
-            (LINEAR_VA, LINEAR_PA, PAGE_SIZE_4K, LINEAR_RW),
-            (
-                LINEAR_VA + 2 * PAGE_SIZE_4K,
-                LINEAR_PA + 2 * PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                LINEAR_RW,
-            ),
-        ]);
-        let whole =
-            VirtAddrRange::from_start_size(VirtAddr::from_usize(LINEAR_VA), 3 * PAGE_SIZE_4K);
-        assert!(!linear_areas_cover_mapping(
-            &hole,
-            whole,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_RW
-        ));
-        let disjoint_physical = linear_set(&[
-            (LINEAR_VA, LINEAR_PA, PAGE_SIZE_4K, LINEAR_RW),
-            (
-                LINEAR_VA + PAGE_SIZE_4K,
-                LINEAR_PA + 2 * PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                LINEAR_RW,
-            ),
-        ]);
-        assert!(!linear_areas_cover_mapping(
-            &disjoint_physical,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_RW
-        ));
-        let different_permissions = linear_set(&[
-            (LINEAR_VA, LINEAR_PA, PAGE_SIZE_4K, LINEAR_RW),
-            (
-                LINEAR_VA + PAGE_SIZE_4K,
-                LINEAR_PA + PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                MappingFlags::READ,
-            ),
-        ]);
-        assert!(!linear_areas_cover_mapping(
-            &different_permissions,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_RW
-        ));
-        let different_flags = linear_set(&[
-            (LINEAR_VA, LINEAR_PA, PAGE_SIZE_4K, LINEAR_DEVICE),
-            (
-                LINEAR_VA + PAGE_SIZE_4K,
-                LINEAR_PA + PAGE_SIZE_4K,
-                PAGE_SIZE_4K,
-                LINEAR_UNCACHED,
-            ),
-        ]);
-        assert!(!linear_areas_cover_mapping(
-            &different_flags,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_DEVICE
-        ));
-        assert!(!linear_areas_cover_mapping(
-            &different_flags,
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_UNCACHED
-        ));
-        let mut alloc = MemorySet::new();
-        alloc
-            .insert_prepared_area(MemoryArea::new(
-                VirtAddr::from_usize(LINEAR_VA),
-                PAGE_SIZE_4K,
-                LINEAR_RW,
-                Backend::new_alloc(false),
-            ))
-            .unwrap();
-        assert!(!linear_areas_cover_mapping(
-            &alloc,
-            VirtAddrRange::from_start_size(VirtAddr::from_usize(LINEAR_VA), PAGE_SIZE_4K),
-            PhysAddr::from_usize(LINEAR_PA),
-            LINEAR_RW
-        ));
-    }
-
-    #[test]
-    fn linear_leaf_scan_checks_every_leaf_and_propagates_errors() {
-        let range =
-            VirtAddrRange::from_start_size(VirtAddr::from_usize(LINEAR_VA), 2 * PAGE_SIZE_4K);
-        let mut visited = Vec::new();
-        let matched = verify_linear_leaves(
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            |vaddr| {
-                visited.push(vaddr);
-                let offset = vaddr.as_usize() - LINEAR_VA;
-                Ok((
-                    PhysAddr::from_usize(LINEAR_PA + offset),
-                    LINEAR_RW,
-                    PAGE_SIZE_4K,
-                ))
-            },
-            |_| LINEAR_RW,
-        );
-        assert_eq!(matched, Ok(true));
-        assert_eq!(
-            visited,
-            [
-                VirtAddr::from_usize(LINEAR_VA),
-                VirtAddr::from_usize(LINEAR_VA + PAGE_SIZE_4K)
-            ]
-        );
-
-        // Start in the middle of a block and cross into a mismatched next
-        // leaf: advancing by leaf_size from the unaligned cursor would skip it.
-        const BLOCK: usize = 2 * 1024 * 1024;
-        let block_range =
-            VirtAddrRange::from_start_size(VirtAddr::from_usize(LINEAR_VA + PAGE_SIZE_4K), BLOCK);
-        let mut visited = Vec::new();
-        let crossed = verify_linear_leaves(
-            block_range,
-            PhysAddr::from_usize(LINEAR_PA + PAGE_SIZE_4K),
-            |vaddr| {
-                visited.push(vaddr);
-                if vaddr.as_usize() == LINEAR_VA + PAGE_SIZE_4K {
-                    Ok((
-                        PhysAddr::from_usize(LINEAR_PA + PAGE_SIZE_4K),
-                        LINEAR_RW,
-                        BLOCK,
-                    ))
-                } else {
-                    Ok((
-                        PhysAddr::from_usize(LINEAR_PA + BLOCK),
-                        MappingFlags::READ,
-                        PAGE_SIZE_4K,
-                    ))
-                }
-            },
-            |_| LINEAR_RW,
-        );
-        assert_eq!(crossed, Ok(false));
-        assert_eq!(
-            visited,
-            [
-                VirtAddr::from_usize(LINEAR_VA + PAGE_SIZE_4K),
-                VirtAddr::from_usize(LINEAR_VA + BLOCK)
-            ]
-        );
-
-        let missing = verify_linear_leaves(
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            |_| Err(PagingError::NotMapped),
-            |_| LINEAR_RW,
-        );
-        assert_eq!(missing, Ok(false));
-        let broken = verify_linear_leaves(
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            |_| Err(PagingError::hierarchy_error("synthetic malformed table")),
-            |_| LINEAR_RW,
-        );
-        assert!(matches!(broken, Err(MmError::BadState(_))));
-        let invalid_size = verify_linear_leaves(
-            range,
-            PhysAddr::from_usize(LINEAR_PA),
-            |_| Ok((PhysAddr::from_usize(LINEAR_PA), LINEAR_RW, PAGE_SIZE_4K / 2)),
-            |_| LINEAR_RW,
-        );
-        assert!(matches!(invalid_size, Err(MmError::BadState(_))));
-    }
 
     #[test]
     fn linear_physical_interval_follows_each_area_delta() {
