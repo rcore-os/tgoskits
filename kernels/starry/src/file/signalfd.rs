@@ -165,8 +165,14 @@ impl FileLike for Signalfd {
 
                     loop {
                         let sfd_info = SignalfdSiginfo::from_signal_info(&sig_info);
-                        dst.write(sfd_info.as_bytes())?;
-                        written += SIGNALFD_SIGINFO_SIZE;
+                        // A failed copy consumes the signal, but only complete
+                        // records count toward the read result.
+                        match dst.write(sfd_info.as_bytes()) {
+                            Ok(SIGNALFD_SIGINFO_SIZE) => written += SIGNALFD_SIGINFO_SIZE,
+                            _ if written != 0 => break,
+                            Err(err) => return Err(err.into()),
+                            Ok(_) => return Err(StarryError::BadAddress),
+                        }
 
                         if written / SIGNALFD_SIGINFO_SIZE == max_records {
                             break;

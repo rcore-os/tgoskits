@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -96,6 +97,8 @@ static int drain_signalfd(int sfd)
     ssize_t n = read(sfd, &info, sizeof(info));
     return n == (ssize_t)sizeof(info) && info.ssi_signo == SIGUSR1 ? 0 : -1;
 }
+
+static void check_signalfd_copy_fault(int sfd, sigset_t mask);
 
 int main(void)
 {
@@ -338,6 +341,39 @@ int main(void)
     close(nested_et_inner);
 
     close(epfd);
+    check_signalfd_copy_fault(sfd, mask);
     close(sfd);
     TEST_DONE();
+}
+
+static void check_signalfd_copy_fault(int sfd, sigset_t mask)
+{
+    size_t page = getpagesize();
+    char *pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED, "map two pages for signalfd records");
+    if (pages == MAP_FAILED)
+        return;
+
+    char *guard = pages + page;
+    CHECK_RET(mprotect(guard, page, PROT_NONE), 0, "protect the second record");
+    CHECK_RET(sigaddset(&mask, SIGUSR2), 0, "include a second distinct signal");
+    CHECK_RET(pthread_sigmask(SIG_BLOCK, &mask, NULL), 0, "block both signals");
+    CHECK_RET(signalfd(sfd, &mask, SFD_NONBLOCK), sfd, "read both signals via signalfd");
+    CHECK_RET(raise(SIGUSR1), 0, "queue the first record");
+    CHECK_RET(raise(SIGUSR2), 0, "queue the second record");
+
+    struct signalfd_siginfo *first = (void *)(guard - sizeof(*first));
+    CHECK_RET(read(sfd, first, 2 * sizeof(*first)), sizeof(*first),
+              "a second copy fault returns one complete record");
+    CHECK(first->ssi_signo == SIGUSR1, "the first record contains SIGUSR1");
+    sigset_t pending;
+    CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2) == 0,
+          "SIGUSR2 is not merely hidden by the signalfd mask");
+    CHECK_ERR(read(sfd, first, sizeof(*first)), EAGAIN, "the faulting second signal was dequeued");
+
+    CHECK_RET(raise(SIGUSR1), 0, "queue a record for the first-copy fault");
+    CHECK_ERR(read(sfd, guard, sizeof(*first)), EFAULT, "a first copy fault returns EFAULT");
+    CHECK_ERR(read(sfd, first, sizeof(*first)), EAGAIN, "the faulting first signal was dequeued");
+    CHECK_CLEANUP(munmap(pages, 2 * page) == 0, "unmap the signalfd record pages");
 }
