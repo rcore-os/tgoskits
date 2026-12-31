@@ -196,8 +196,9 @@ impl DeviceDma {
         let (windows, effective) = self.direct_placement(size)?;
         let addr = windows.map_range(start, len, effective)?;
         let constraints = self.info().constraints();
+        let align = dma_alignment(constraints.align, 1)?;
         constraints.validate_range(addr, size.get())?;
-        check_dma_align(addr, constraints.align)?;
+        check_dma_align(addr, align)?;
         Ok(addr)
     }
 

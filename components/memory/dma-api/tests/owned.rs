@@ -18,9 +18,9 @@ use core::{
 use std::sync::Mutex;
 
 use dma_api::{
-    CpuDmaBuffer, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints,
-    DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaSegment,
-    PreparedDma,
+    CacheOps, CpuDmaBuffer, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaAllocation,
+    DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
+    DmaError, DmaMapHandle, DmaSegment, DmaStreaming, PreparedDma,
 };
 
 struct ScriptedDmaOp {
@@ -62,7 +62,19 @@ impl ScriptedDmaOp {
     }
 }
 
-impl DmaOp for ScriptedDmaOp {
+struct HostTestCacheOps;
+
+static HOST_TEST_CACHE_OPS: HostTestCacheOps = HostTestCacheOps;
+
+impl CacheOps for HostTestCacheOps {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+}
+
+// SAFETY: Host test allocations remain unique and live until release consumes
+// the handle and its exact layout.
+unsafe impl DmaAllocation for ScriptedDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -71,30 +83,39 @@ impl DmaOp for ScriptedDmaOp {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        let addr = self.forced_addrs.lock().unwrap().pop_front()?;
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+    ) -> Result<DmaAllocHandle, DmaError> {
+        let addr = self
+            .forced_addrs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or(DmaError::NoMemory)?;
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         self.alloc_count.fetch_add(1, Ordering::SeqCst);
-        Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         self.dealloc_count.fetch_add(1, Ordering::SeqCst);
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: DmaConstraints,
         _layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        None
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::NoMemory)
     }
 
     unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
         Ok(())
     }
+}
 
+// SAFETY: Test backend never creates streaming mappings.
+unsafe impl DmaStreaming for ScriptedDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -105,9 +126,19 @@ impl DmaOp for ScriptedDmaOp {
         Err(DmaError::NoMemory)
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
 
-    fn sync_alloc_for_device(
+impl DmaBinding for ScriptedDmaOp {}
+
+impl DmaCache for ScriptedDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(&HOST_TEST_CACHE_OPS)
+    }
+
+    unsafe fn sync_alloc_for_device(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,
@@ -117,7 +148,7 @@ impl DmaOp for ScriptedDmaOp {
         self.sync_to_device.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn sync_alloc_for_cpu(
+    unsafe fn sync_alloc_for_cpu(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,

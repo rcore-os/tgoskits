@@ -29,23 +29,39 @@ impl CountingDma {
     }
 }
 
-impl DmaOp for CountingDma {
+// SAFETY: Synthetic host allocations remain unique and live until their
+// corresponding release consumes the handle and its exact layout.
+unsafe impl DmaAllocation for CountingDma {
     fn page_size(&self) -> usize {
         4096
     }
 
-    unsafe fn alloc_coherent(&self, _: DmaConstraints, layout: Layout) -> Option<DmaAllocHandle> {
+    unsafe fn alloc_contiguous(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::Unsupported("contiguous DMA allocation"))
+    }
+
+    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
+        unreachable!()
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        _: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: DMA allocations require nonzero layouts. The returned handle
         // exclusively owns the host block until dealloc_coherent.
         if layout.size() == 0 {
-            return None;
+            return Err(DmaError::ZeroSizedBuffer);
         }
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         self.0.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the fake device uses the same address as its CPU mapping.
-        Some(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -54,13 +70,10 @@ impl DmaOp for CountingDma {
         self.0.fetch_sub(1, Ordering::Relaxed);
         Ok(())
     }
+}
 
-    unsafe fn alloc_contiguous(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-        None
-    }
-    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) {
-        unreachable!()
-    }
+// SAFETY: Host descriptor tracking never installs streaming mappings.
+unsafe impl DmaStreaming for CountingDma {
     unsafe fn map_streaming(
         &self,
         _: DmaConstraints,
@@ -70,7 +83,12 @@ impl DmaOp for CountingDma {
     ) -> Result<DmaMapHandle, DmaError> {
         Err(DmaError::MappingFailed)
     }
-    unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
+
+    unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
         unreachable!()
     }
 }
+
+impl DmaBinding for CountingDma {}
+
+impl DmaCache for CountingDma {}

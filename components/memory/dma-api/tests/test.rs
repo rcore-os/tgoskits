@@ -1114,3 +1114,90 @@ fn owned_leases_stay_exclusive_and_quarantine_keeps_retirement() {
     unsafe { pool.retire_after_stop(&quarantined) }.unwrap();
     assert_eq!(mapping.with_cpu_bytes(|bytes| bytes.len()).unwrap(), 64);
 }
+
+
+#[test]
+fn non_coherent_without_cache_ops_rejects_write_back_before_backend_and_keeps_coherent_alloc() {
+    let op = Box::leak(Box::new(NoCacheDmaOp(TrackingDmaOp::new())));
+    let dev = device(u64::MAX, DmaCoherency::NonCoherent, op);
+    assert_eq!(dev.cache_support(), CacheSupport::Unavailable);
+
+    assert!(matches!(
+        dev.contiguous_array_zero::<u8>(64, DmaDirection::ToDevice),
+        Err(DmaError::Unsupported(_))
+    ));
+    let mut backing = [0u8; 16];
+    assert!(matches!(
+        dev.map_streaming_slice(&mut backing, 16, DmaDirection::ToDevice),
+        Err(DmaError::Unsupported(_))
+    ));
+    assert!(op.0.operations().is_empty());
+
+    let coherent = dev.coherent_array_zero::<u8>(64).unwrap();
+    assert!(
+        op.0.operations()
+            .iter()
+            .any(|entry| matches!(entry, DmaOperation::AllocCoherent { size: 64, .. }))
+    );
+    op.0.clear();
+    drop(coherent);
+    assert!(
+        op.0.operations()
+            .iter()
+            .any(|entry| matches!(entry, DmaOperation::DeallocCoherent { size: 64 }))
+    );
+}
+
+struct NoCacheDmaOp(TrackingDmaOp);
+
+// SAFETY: Delegates allocation ownership and lifetime guarantees to TrackingDmaOp.
+unsafe impl DmaAllocation for NoCacheDmaOp {
+    fn page_size(&self) -> usize {
+        self.0.page_size()
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        unsafe { self.0.alloc_contiguous(constraints, layout) }
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        unsafe { self.0.dealloc_contiguous(handle) }
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        unsafe { self.0.alloc_coherent(constraints, layout) }
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        unsafe { self.0.dealloc_coherent(handle) }
+    }
+}
+
+// SAFETY: Delegates streaming mapping ownership and bounce lifetime to TrackingDmaOp.
+unsafe impl DmaStreaming for NoCacheDmaOp {
+    unsafe fn map_streaming(
+        &self,
+        constraints: DmaConstraints,
+        addr: core::ptr::NonNull<u8>,
+        size: NonZeroUsize,
+        direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        unsafe { self.0.map_streaming(constraints, addr, size, direction) }
+    }
+
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
+        unsafe { self.0.unmap_streaming(handle) }
+    }
+}
+
+impl DmaBinding for NoCacheDmaOp {}
+
+impl DmaCache for NoCacheDmaOp {}

@@ -10,7 +10,7 @@ use core::{
 
 use crate::{
     ContiguousArray, DeviceDma, DmaAccessError, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-    DmaDirection, DmaError, DmaSegment, check_dma_align, check_dma_range, dma_alignment,
+    DmaDirection, DmaError, DmaSegment, check_dma_align, dma_alignment,
 };
 
 /// Reserves one owner's storage across independently mapped DMA views.
@@ -619,7 +619,7 @@ pub(crate) fn validate_segments(
     let align = dma_alignment(constraints.align, 1)?;
     let mut len = 0usize;
     for segment in segments {
-        check_dma_range(segment.addr, segment.len.get(), constraints)?;
+        constraints.validate_range(segment.addr, segment.len.get())?;
         check_dma_align(segment.addr, align)?;
         len = len
             .checked_add(segment.len.get())
