@@ -17,9 +17,7 @@ use core::{ffi::c_int, mem::size_of};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
-use dma_api::{
-    DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch,
-};
+use dma_api::{DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch};
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
