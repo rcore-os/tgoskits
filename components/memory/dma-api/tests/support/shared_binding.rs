@@ -24,6 +24,68 @@ fn byte_ranges_check_bounds_and_allow_empty_at_end() {
 }
 
 #[test]
+fn transfer_layout_respects_both_segment_limits_and_exact_length() {
+    let layout = [segment(0x4000, 4096), segment(0x1000, 512)];
+    let (device, _) = translated_device(None, layout[0]);
+    let bytes = nz(4608);
+    device.validate_segments(&layout, bytes, nz(2)).unwrap();
+    let restricted =
+        device.with_constraints(DmaConstraints::new(u64::MAX).with_max_segments(nz(1)));
+    for result in [
+        device.validate_segments(&layout, bytes, nz(1)),
+        restricted.validate_segments(&layout, bytes, nz(2)),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+        ));
+    }
+    for size in [4607, 4609] {
+        assert!(matches!(
+            device.validate_segments(&layout, nz(size), nz(2)),
+            Err(DmaAccessError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn direct_binding_joins_device_neighbors_then_splits_at_descriptor_limits() {
+    let windows =
+        DirectWindows::new(vec![window(0x10000, 0x3000), window(0x20000, 0x4000)]).unwrap();
+    let tracker = Box::leak(Box::new(TrackingDmaOp::new().with_direct_windows(windows)));
+    let device = device(u32::MAX as u64, DmaCoherency::Coherent, tracker);
+    let bind = |limits| {
+        let pages = modeled_pages(
+            &[run(0x10000), run(0x20000)],
+            0x1810,
+            Arc::new([0u8; 0x2000]),
+            Arc::new(DmaMemoryAccess::default()),
+        );
+        device
+            .with_constraints(limits)
+            .bind_shared(pages, DmaDirection::ToDevice)
+    };
+    let limits = DmaConstraints::new(u64::MAX).with_align(0x100);
+    let joined = bind(limits.with_max_segments(nz(1))).unwrap();
+    assert_eq!(joined.segments(), &[segment(0x3000, 0x1810)]);
+    drop(joined);
+    let split = limits.with_max_segment_size(0x910).with_boundary(0x1000);
+    assert_eq!(
+        bind(split).unwrap().segments(),
+        &[
+            segment(0x3000, 0x900),
+            segment(0x3900, 0x700),
+            segment(0x4000, 0x810),
+        ]
+    );
+    assert!(matches!(
+        bind(split.with_max_segments(nz(2))),
+        Err(DmaAccessError::TooManySegments { actual: 3, max: 2 })
+    ));
+    assert!(bind(limits.with_max_segment_size(0xff)).is_err());
+}
+
+#[test]
 fn shared_direct_binding_walks_verified_windows_and_keeps_the_exporter() {
     let windows = DirectWindows::new(vec![
         window(0x1_0000_0000, 0x2000),

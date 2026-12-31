@@ -573,6 +573,31 @@ impl DmaMapping {
     }
 }
 
+impl DeviceDma {
+    /// Checks a device-visible layout in logical transfer order, without copying it.
+    ///
+    /// Both the queue and the device must accept the segment count. The layout
+    /// must cover exactly `bytes`; addresses need not increase across segments.
+    /// This checks geometry only. The caller must retain the mappings and verify
+    /// their device scope and access direction before publishing descriptors.
+    pub fn validate_segments(
+        &self,
+        segments: &[DmaSegment],
+        bytes: NonZeroUsize,
+        max_segments: NonZeroUsize,
+    ) -> Result<(), DmaAccessError> {
+        let mut constraints = self.info().constraints();
+        constraints.max_segments =
+            crate::narrower_limit(constraints.max_segments, Some(max_segments));
+        if validate_segments(constraints, segments)? != bytes {
+            return Err(DmaAccessError::InvalidArgument(
+                "DMA segments do not exactly cover the transfer",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn validate_segments(
     constraints: DmaConstraints,
     segments: &[DmaSegment],

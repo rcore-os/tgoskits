@@ -288,7 +288,7 @@ impl DeviceDma {
     ) -> Result<SharedBinding, DmaAccessError> {
         let access = pages.access_gate();
         access.check_not_quarantined()?;
-        let len = pages.len();
+        let len = pages.len;
         let constraints = self.info().constraints();
         let binding = match self.info().domain() {
             DmaDomainId::Direct => self.bind_shared_direct(pages)?,
@@ -315,11 +315,7 @@ impl DeviceDma {
                 }
             }
         };
-        if validate_segments(constraints, binding.segments())?.get() != len {
-            return Err(DmaAccessError::InvalidArgument(
-                "shared binding does not exactly cover the logical buffer",
-            ));
-        }
+        self.validate_segments(binding.segments(), len, NonZeroUsize::MAX)?;
         // If another backend quarantined the storage while this binding was
         // being installed, drop this unpublished binding via normal release
         // instead of publishing a new view or reverse-quarantining.
@@ -342,11 +338,14 @@ impl DeviceDma {
     }
 
     fn bind_shared_direct(&self, pages: SharedPages) -> Result<SharedBinding, DmaAccessError> {
-        let (windows, effective) = self.direct_placement(pages.len)?;
+        let (windows, backend) = self.direct_placement(pages.len)?;
+        let effective = crate::narrow_constraints(self.info().constraints(), backend);
+        // Prove reachability for every physical run before joining adjacent
+        // device addresses. Alignment and descriptor limits apply to the
+        // resulting segments, not to the exporter's choice of run boundaries.
+        let reachability = DmaConstraints::new(effective.addr_mask);
+        let mut pending: Option<DmaSegment> = None;
         let mut segments = Vec::new();
-        segments
-            .try_reserve_exact(pages.runs().len())
-            .map_err(|_| DmaError::NoMemory)?;
         let mut remaining = pages.len();
         for run in pages.runs() {
             let len = NonZeroUsize::new(remaining.min(run.len.get()))
@@ -354,9 +353,23 @@ impl DeviceDma {
             let physical_len =
                 u64::try_from(len.get()).map_err(|_| DmaAccessError::LengthOverflow)?;
             let physical_len = NonZeroU64::new(physical_len).expect("the run is nonempty");
-            let addr = windows.map_range(run.start, physical_len, effective)?;
-            segments.push(DmaSegment::new(addr, len));
+            let addr = windows.map_range(run.start, physical_len, reachability)?;
             remaining -= len.get();
+            if let Some(previous) = pending.take() {
+                if previous.addr.checked_add(previous.len.get() as u64) == Some(addr) {
+                    let joined = previous
+                        .len
+                        .checked_add(len.get())
+                        .ok_or(DmaAccessError::LengthOverflow)?;
+                    pending = Some(DmaSegment::new(previous.addr, joined));
+                    continue;
+                }
+                emit_segments(&mut segments, previous, effective)?;
+            }
+            pending = Some(DmaSegment::new(addr, len));
+        }
+        if let Some(last) = pending {
+            emit_segments(&mut segments, last, effective)?;
         }
         validate_segments(effective, &segments)?;
         // Verified windows produced these segments, with no IOVA installed.
@@ -367,6 +380,48 @@ impl DeviceDma {
                 _device: self.clone(),
             },
         })
+    }
+}
+
+fn emit_segments(
+    output: &mut Vec<DmaSegment>,
+    run: DmaSegment,
+    limits: DmaConstraints,
+) -> Result<(), DmaAccessError> {
+    let align = crate::dma_alignment(limits.align, 1)?;
+    let mut addr = run.addr;
+    let mut left = run.len.get();
+    crate::check_dma_align(addr, align)?;
+    loop {
+        if let Some(max) = limits.max_segments
+            && output.len() >= max.get()
+        {
+            return Err(DmaAccessError::TooManySegments {
+                actual: output.len() + 1,
+                max: max.get(),
+            });
+        }
+        let mut take = left.min(limits.max_segment_size.unwrap_or(usize::MAX));
+        if let Some(boundary) = limits.boundary {
+            let period = boundary.max(1);
+            take = take.min(period - (addr.as_u64() % period as u64) as usize);
+        }
+        if take < left {
+            // Non-final pieces must leave the next address aligned.
+            take -= take % align;
+        }
+        let len = NonZeroUsize::new(take).ok_or(DmaAccessError::InvalidArgument(
+            "no aligned split satisfies the DMA segment limits",
+        ))?;
+        output.try_reserve(1).map_err(|_| DmaError::NoMemory)?;
+        output.push(DmaSegment::new(addr, len));
+        left -= take;
+        if left == 0 {
+            return Ok(());
+        }
+        addr = addr
+            .checked_add(take as u64)
+            .ok_or(DmaAccessError::LengthOverflow)?;
     }
 }
 
