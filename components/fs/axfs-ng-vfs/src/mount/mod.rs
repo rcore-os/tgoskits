@@ -42,7 +42,7 @@ pub use namespace::{
     MountEventObserver, MountNamespace, MountNamespaceCloneMode, MountOwnerScope, NamespaceId,
 };
 pub use options::{AtimePolicy, MountFlags, MountLocks, MountOptions};
-pub use transaction::{RemoveReport, RemovedEntry};
+pub use transaction::{RemoveReport, RemovedEntry, RenameReport, RenamedEntry, ReplacedEntry};
 pub use unmount::*;
 
 struct SyntheticMountDir {

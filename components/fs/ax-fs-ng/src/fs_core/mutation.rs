@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, Location, NamespaceOutcome, NamespaceWrite,
-    NodePermission, RemoveReport, RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult,
-    path::Path,
+    NodePermission, RemoveReport, RenameEffect, RenameOptions, RenameReport, VfsDomain, VfsError,
+    VfsResult, path::Path,
 };
 
 use super::{
@@ -130,6 +130,19 @@ impl FsContext {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_paths_with_report(from, destination, options, policy)
+            .map(|report| report.outcome)
+    }
+
+    /// Resolves both rename slots like [`Self::rename_paths_with_effect`] and
+    /// returns the native outcome together with the pre-rename entry snapshot.
+    pub fn rename_paths_with_report(
+        &self,
+        from: &Path,
+        destination: (&Self, &Path),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<RenameReport> {
         let (target_context, to) = destination;
         if from.as_str().is_empty() || to.as_str().is_empty() {
             return Err(VfsError::NotFound);
@@ -177,7 +190,15 @@ impl FsContext {
                 origin.validate_namespace_origin_in(write.access())?;
             }
         }
-        source.rename_checked_in(&mut write, &name, (&target, &new_name), options, policy)
+        let report = source.rename_checked_report_in(
+            &mut write,
+            &name,
+            (&target, &new_name),
+            options,
+            policy,
+        )?;
+        drop(write);
+        Ok(report)
     }
 
     fn resolve_special_rename_anchor(

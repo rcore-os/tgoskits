@@ -28,19 +28,20 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{
     FilesystemId, InodeId, InodeIdentityToken, InodeLifecycleObserver, Location, LocationBinding,
-    NodeType, RemovedEntry, WeakObserverRegistry,
+    NodeType, RemovedEntry, RenamedEntry, WeakObserverRegistry,
 };
 use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,
-        IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
-        IN_ONLYDIR, IN_Q_OVERFLOW, IN_UNMOUNT,
+        IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
+        IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE,
+        IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_ONESHOT, IN_ONLYDIR, IN_Q_OVERFLOW,
+        IN_UNMOUNT,
     },
     ioctl::FIONREAD,
 };
@@ -177,6 +178,7 @@ enum WatchDispatch {
     Event {
         wd: i32,
         mask: u32,
+        cookie: u32,
         name: Option<Arc<str>>,
         retire_oneshot: bool,
     },
@@ -197,6 +199,7 @@ struct CommitOutcome<const N: usize> {
 struct QueuedEvent {
     wd: i32,
     mask: u32,
+    cookie: u32,
     name: Option<Arc<str>>,
 }
 
@@ -215,7 +218,7 @@ impl QueuedEvent {
         debug_assert_eq!(out.len(), total_len);
         out[0..4].copy_from_slice(&self.wd.to_ne_bytes());
         out[4..8].copy_from_slice(&self.mask.to_ne_bytes());
-        out[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.cookie.to_ne_bytes());
         out[12..16].copy_from_slice(&(name_len as u32).to_ne_bytes());
         if let Some(name) = self.name.as_deref().filter(|s| !s.is_empty()) {
             let bytes = name.as_bytes();
@@ -281,6 +284,17 @@ impl InodeLifecycleObserver for InotifyLifecycleObserver {
 
 static INOTIFY_INSTANCES: LazyLock<WeakObserverRegistry<Inotify>> =
     LazyLock::new(WeakObserverRegistry::new);
+
+static NEXT_RENAME_COOKIE: AtomicU32 = AtomicU32::new(1);
+
+fn next_rename_cookie() -> u32 {
+    loop {
+        let cookie = NEXT_RENAME_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if cookie != 0 {
+            return cookie;
+        }
+    }
+}
 
 static LIFECYCLE_OBSERVER: LazyLock<Arc<InotifyLifecycleObserver>> = LazyLock::new(|| {
     let observer = Arc::new(InotifyLifecycleObserver);
@@ -498,13 +512,18 @@ impl Inotify {
                 WatchDispatch::Event {
                     wd,
                     mask,
+                    cookie,
                     name,
                     retire_oneshot,
                 } => {
-                    evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, name);
+                    if !state.watches.contains_key(&wd) {
+                        continue;
+                    }
+                    evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, cookie, name);
                     woke = true;
                     if retire_oneshot && let Some(watch) = state.remove_watch(wd) {
-                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        evicted[idx][1] =
+                            Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
                         retired[idx] = Some(watch);
                     }
                 }
@@ -518,9 +537,10 @@ impl Inotify {
                         if emit_delete_self {
                             // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
                             evicted[idx][0] =
-                                Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
+                                Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, 0, None);
                         }
-                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        evicted[idx][1] =
+                            Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
                         retired[idx] = Some(watch);
                         woke = true;
                     }
@@ -538,10 +558,11 @@ impl Inotify {
         state: &InotifyState,
         inode: InodeKey,
         event_mask: u32,
+        cookie: u32,
         name: Option<&Arc<str>>,
         disconnected: bool,
     ) -> Option<WatchDispatch> {
-        if event_mask == 0 {
+        if event_mask & IN_ALL_EVENTS == 0 {
             return None;
         }
         let (wd, watch) = state.watch_by_inode(inode)?;
@@ -554,6 +575,7 @@ impl Inotify {
         Some(WatchDispatch::Event {
             wd,
             mask: event_mask,
+            cookie,
             name: name.cloned(),
             retire_oneshot: watch.oneshot,
         })
@@ -579,6 +601,7 @@ impl Inotify {
                                 state,
                                 *parent_inode,
                                 parent_mask,
+                                0,
                                 Some(name),
                                 disconnected,
                             )
@@ -589,8 +612,14 @@ impl Inotify {
                 None
             };
             let self_dispatch =
-                Self::match_watch_event(state, snapshot.inode, exact_mask, None, disconnected);
+                Self::match_watch_event(state, snapshot.inode, exact_mask, 0, None, disconnected);
             [parent_dispatch, self_dispatch]
+        });
+    }
+
+    fn notify_exact_event(&self, inode: InodeKey, mask: u32) {
+        self.dispatch_and_wake(|state| {
+            [Self::match_watch_event(state, inode, mask, 0, None, false)]
         });
     }
 
@@ -600,9 +629,119 @@ impl Inotify {
                 state,
                 parent,
                 mask,
+                0,
                 Some(name),
                 false,
             )]
+        });
+    }
+
+    fn notify_rename_entry(&self, renamed: &RenamedEntry, cookie1: u32, cookie2: u32) {
+        let fs_id = renamed.filesystem;
+        let old_parent = InodeKey::new(fs_id, renamed.old_parent.get());
+        let new_parent = InodeKey::new(fs_id, renamed.new_parent.get());
+        let source = InodeKey::new(fs_id, renamed.source_inode.get());
+        let source_dir_mask = if renamed.source_type == NodeType::Directory {
+            IN_ISDIR
+        } else {
+            0
+        };
+
+        self.dispatch_and_wake(|state| {
+            if renamed.exchange {
+                let Some(target) = &renamed.target else {
+                    return [None, None, None, None, None, None];
+                };
+                let target_inode = InodeKey::new(target.filesystem, target.inode.get());
+                let target_dir_mask = if target.node_type == NodeType::Directory {
+                    IN_ISDIR
+                } else {
+                    0
+                };
+                // Match Linux fs/namei.c RENAME_EXCHANGE ordering: emit each
+                // direction's IN_MOVED_FROM -> IN_MOVED_TO -> IN_MOVE_SELF
+                // (without IN_ISDIR on IN_MOVE_SELF).
+                [
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    Self::match_watch_event(state, source, IN_MOVE_SELF, 0, None, false),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_FROM | target_dir_mask,
+                        cookie2,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_TO | target_dir_mask,
+                        cookie2,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(state, target_inode, IN_MOVE_SELF, 0, None, false),
+                ]
+            } else {
+                let target_attrib = renamed.target.as_ref().and_then(|target| {
+                    let target_inode = InodeKey::new(target.filesystem, target.inode.get());
+                    let target_dir_mask = if target.node_type == NodeType::Directory {
+                        IN_ISDIR
+                    } else {
+                        0
+                    };
+                    // Linux fsnotify_move() invokes fsnotify_link_count(target) for
+                    // overwritten files and directories; terminal IN_DELETE_SELF /
+                    // IN_IGNORED retirement is driven by InodeLifecycleObserver when
+                    // the final reference drops.
+                    Self::match_watch_event(
+                        state,
+                        target_inode,
+                        IN_ATTRIB | target_dir_mask,
+                        0,
+                        None,
+                        false,
+                    )
+                });
+                [
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    target_attrib,
+                    // Linux fsnotify_move emits IN_MOVE_SELF without IN_ISDIR.
+                    Self::match_watch_event(state, source, IN_MOVE_SELF, 0, None, false),
+                    None,
+                    None,
+                ]
+            }
         });
     }
 
@@ -621,6 +760,7 @@ impl Inotify {
         queue: &mut VecDeque<QueuedEvent>,
         wd: i32,
         mask: u32,
+        cookie: u32,
         name: Option<Arc<str>>,
     ) -> Option<QueuedEvent> {
         let evicted = if queue.len() >= MAX_QUEUED_EVENTS {
@@ -629,7 +769,12 @@ impl Inotify {
             None
         };
         debug_assert!(queue.len() < queue.capacity());
-        queue.push_back(QueuedEvent { wd, mask, name });
+        queue.push_back(QueuedEvent {
+            wd,
+            mask,
+            cookie,
+            name,
+        });
         evicted
     }
 
@@ -783,23 +928,47 @@ fn live_inotify_instances() -> Vec<Arc<Inotify>> {
     INOTIFY_INSTANCES.snapshot()
 }
 
-fn notify_location(loc: &Location, event: u32) {
+fn notify_location_mask(loc: &Location, base_mask: u32, include_is_dir: bool) {
     let instances = live_inotify_instances();
     if instances.is_empty() {
         return;
     }
+    let mask = base_mask
+        | if include_is_dir && loc.is_dir() {
+            IN_ISDIR
+        } else {
+            0
+        };
     let snapshot = LocationSnapshot::from_location(loc);
     for inotify in instances {
-        inotify.notify_snapshot(&snapshot, event, event);
+        inotify.notify_snapshot(&snapshot, mask, mask);
     }
 }
 
+/// Dispatches an `IN_MODIFY` notification for a file write or truncation.
 pub fn notify_modify_location(loc: &Location) {
-    notify_location(loc, IN_MODIFY);
+    notify_location_mask(loc, IN_MODIFY, false);
+}
+
+/// Dispatches an `IN_MODIFY` notification preserving `IN_ISDIR` for directory
+/// mtime updates.
+pub fn notify_modify_kind_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, true);
+}
+
+/// Dispatches an `IN_ATTRIB` notification for metadata changes (`chmod`,
+/// `chown`, or `utimensat`).
+pub fn notify_attrib_location(loc: &Location) {
+    notify_location_mask(loc, IN_ATTRIB, true);
+}
+
+/// Dispatches an `IN_ACCESS` notification for atime-only updates.
+pub fn notify_access_location(loc: &Location) {
+    notify_location_mask(loc, IN_ACCESS, true);
 }
 
 pub fn notify_close_write_location(loc: &Location) {
-    notify_location(loc, IN_CLOSE_WRITE);
+    notify_location_mask(loc, IN_CLOSE_WRITE, false);
 }
 
 /// Dispatches an `IN_CREATE` notification to watches on `loc`'s parent directory.
@@ -812,6 +981,22 @@ pub fn notify_create_location(loc: &Location, is_dir: bool) {
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     for inotify in instances {
         inotify.notify_snapshot(&snapshot, 0, mask);
+    }
+}
+
+/// Dispatches `IN_ATTRIB` to watches on an unlinked non-directory inode before
+/// its final reference is released (matching Linux `fsnotify_link_count`).
+pub fn notify_unlink_attrib(removed: &RemovedEntry) {
+    if removed.node_type == NodeType::Directory {
+        return;
+    }
+    let instances = live_inotify_instances();
+    if instances.is_empty() {
+        return;
+    }
+    let inode = InodeKey::new(removed.filesystem, removed.inode.get());
+    for inotify in instances {
+        inotify.notify_exact_event(inode, IN_ATTRIB);
     }
 }
 
@@ -837,6 +1022,30 @@ pub fn notify_parent_delete(removed: &RemovedEntry) {
         };
     for inotify in instances {
         inotify.notify_parent_event(parent, mask, &removed.name);
+    }
+}
+
+/// Dispatches `IN_MOVED_FROM`, `IN_MOVED_TO`, `IN_MOVE_SELF`, and replacement
+/// `IN_ATTRIB` notifications for a completed rename or exchange.
+///
+/// Terminal `IN_DELETE_SELF` / `IN_IGNORED` retirement for an overwritten
+/// target is driven by `InodeLifecycleObserver` when its last reference drops.
+pub fn notify_rename(renamed: &RenamedEntry) {
+    if renamed.no_op {
+        return;
+    }
+    let instances = live_inotify_instances();
+    if instances.is_empty() {
+        return;
+    }
+    let cookie1 = next_rename_cookie();
+    let cookie2 = if renamed.exchange {
+        next_rename_cookie()
+    } else {
+        0
+    };
+    for inotify in instances {
+        inotify.notify_rename_entry(renamed, cookie1, cookie2);
     }
 }
 
@@ -1640,6 +1849,213 @@ mod tests {
                 IN_MODIFY,
                 Some(alloc::string::String::from("steady.txt"))
             )]
+        );
+    }
+
+    fn decode_events_with_cookies(
+        inotify: &Inotify,
+    ) -> Vec<(i32, u32, u32, Option<alloc::string::String>)> {
+        let mut state = inotify.state.lock_irqsave();
+        state
+            .queue
+            .drain(..)
+            .map(|event| {
+                let record_len = event.record_len();
+                let mut raw = vec![0xaa_u8; record_len];
+                event.write_encoded(&mut raw);
+                let wd = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
+                let mask = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                let cookie = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+                let len = u32::from_ne_bytes(raw[12..16].try_into().unwrap()) as usize;
+                assert_eq!(INOTIFY_EVENT_SIZE + len, record_len);
+                let name = if len == 0 {
+                    None
+                } else {
+                    let bytes = &raw[16..16 + len];
+                    let nul = bytes.iter().position(|&b| b == 0).unwrap();
+                    assert!(bytes[nul..].iter().all(|&b| b == 0));
+                    Some(alloc::string::String::from_utf8(bytes[..nul].to_vec()).unwrap())
+                };
+                (wd, mask, cookie, name)
+            })
+            .collect()
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn rename_overwrite_emits_attrib_without_premature_retirement_and_honors_oneshot() {
+        use axfs_ng_vfs::ReplacedEntry;
+
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir_inode = InodeId::new(100);
+        let src_inode = InodeId::new(101);
+        let dst_inode = InodeId::new(102);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_dir = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dir_inode.get()),
+                None,
+                parse_opts(IN_MOVED_FROM | IN_MOVED_TO | IN_ONESHOT),
+            )
+            .unwrap();
+        let wd_dst = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dst_inode.get()),
+                None,
+                parse_opts(IN_ATTRIB | IN_DELETE_SELF),
+            )
+            .unwrap();
+        let wd_src = inotify
+            .add_watch(
+                InodeKey::new(fs_id, src_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+
+        let renamed = RenamedEntry {
+            filesystem: fs_id,
+            old_parent: dir_inode,
+            old_name: Arc::from("src.txt"),
+            new_parent: dir_inode,
+            new_name: Arc::from("dst.txt"),
+            source_inode: src_inode,
+            source_type: NodeType::RegularFile,
+            target: Some(ReplacedEntry {
+                filesystem: fs_id,
+                inode: dst_inode,
+                node_type: NodeType::RegularFile,
+            }),
+            no_op: false,
+            exchange: false,
+        };
+        inotify.notify_rename_entry(&renamed, 77, 0);
+
+        // Same-dir rename with IN_ONESHOT fires IN_MOVED_FROM + IN_IGNORED once
+        // without emitting IN_MOVED_TO to the already-retired watch. The replaced
+        // target receives IN_ATTRIB and stays watched until lifecycle retirement.
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    77,
+                    Some(alloc::string::String::from("src.txt"))
+                ),
+                (wd_dir, IN_IGNORED, 0, None),
+                (wd_dst, IN_ATTRIB, 0, None),
+                (wd_src, IN_MOVE_SELF, 0, None),
+            ]
+        );
+        assert_index_bijection(&inotify);
+        assert!(inotify.state.lock_irqsave().watches.contains_key(&wd_dst));
+
+        inotify.retire_inode_watches(InodeKey::new(fs_id, dst_inode.get()));
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (wd_dst, IN_DELETE_SELF, 0, None),
+                (wd_dst, IN_IGNORED, 0, None),
+            ]
+        );
+        assert_index_bijection(&inotify);
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn steady_state_rename_notification_performs_zero_heap_allocations() {
+        use axfs_ng_vfs::ReplacedEntry;
+
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir_inode = InodeId::new(110);
+        let src_inode = InodeId::new(111);
+        let dst_inode = InodeId::new(112);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_dir = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dir_inode.get()),
+                None,
+                parse_opts(IN_MOVED_FROM | IN_MOVED_TO),
+            )
+            .unwrap();
+        let wd_src = inotify
+            .add_watch(
+                InodeKey::new(fs_id, src_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+        let wd_dst = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dst_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+
+        let exchange = RenamedEntry {
+            filesystem: fs_id,
+            old_parent: dir_inode,
+            old_name: Arc::from("a.txt"),
+            new_parent: dir_inode,
+            new_name: Arc::from("b.txt"),
+            source_inode: src_inode,
+            source_type: NodeType::RegularFile,
+            target: Some(ReplacedEntry {
+                filesystem: fs_id,
+                inode: dst_inode,
+                node_type: NodeType::RegularFile,
+            }),
+            no_op: false,
+            exchange: true,
+        };
+
+        // Warm up queue capacity outside the allocation audit.
+        inotify.notify_rename_entry(&exchange, 11, 22);
+        assert_eq!(decode_events_with_cookies(&inotify).len(), 6);
+
+        let allocs = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_rename_entry(&exchange, 33, 44);
+        });
+        assert_eq!(
+            allocs, 0,
+            "steady-state notify_rename_entry must not allocate under IRQ-save lock"
+        );
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    33,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (
+                    wd_dir,
+                    IN_MOVED_TO,
+                    33,
+                    Some(alloc::string::String::from("b.txt"))
+                ),
+                (wd_src, IN_MOVE_SELF, 0, None),
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    44,
+                    Some(alloc::string::String::from("b.txt"))
+                ),
+                (
+                    wd_dir,
+                    IN_MOVED_TO,
+                    44,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (wd_dst, IN_MOVE_SELF, 0, None),
+            ]
         );
     }
 }
