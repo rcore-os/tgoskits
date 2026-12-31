@@ -52,6 +52,7 @@ pub(crate) fn read_binary_file(
     );
 
     let output = Command::new("debugfs")
+        .env("LC_ALL", "C")
         .arg("-R")
         .arg(format!("cat {}", debugfs_argument(guest_path)?))
         .arg(rootfs_img)
@@ -670,13 +671,13 @@ pub(crate) fn inject_overlay(rootfs_img: &Path, overlay_dir: &Path) -> anyhow::R
         ),
     )?;
     // debugfs can exit successfully after an individual command failed. Make
-    // the image durable and verify regular files and empty directories before
+    // the image durable and verify regular files and directories before
     // QEMU or a post-injection cache consumes it.
     fs::File::open(rootfs_img)
         .with_context(|| format!("failed to open {} for sync", rootfs_img.display()))?
         .sync_all()
         .with_context(|| format!("failed to sync injected image {}", rootfs_img.display()))?;
-    verify_overlay_files_and_empty_dirs(rootfs_img, overlay_dir, Path::new(""))
+    verify_overlay_files_and_dirs(rootfs_img, overlay_dir, Path::new(""))
 }
 
 /// Returns whether an overlay directory contains at least one entry.
@@ -799,7 +800,7 @@ fn collect_overlay_debugfs_commands(
     Ok(())
 }
 
-fn verify_overlay_files_and_empty_dirs(
+fn verify_overlay_files_and_dirs(
     rootfs_img: &Path,
     overlay_dir: &Path,
     relative_dir: &Path,
@@ -809,29 +810,20 @@ fn verify_overlay_files_and_empty_dirs(
         .with_context(|| format!("failed to read {}", current_dir.display()))?
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("failed to read {}", current_dir.display()))?;
-    // An empty directory has no child whose readback could reveal a failed mkdir.
-    if entries.is_empty() {
-        let guest_path = debugfs_guest_path_argument(relative_dir)?;
-        ensure!(
-            read_inode_metadata(rootfs_img, &guest_path)?
-                .is_some_and(|metadata| metadata.file_type == "directory"),
-            "overlay injection did not create directory {guest_path} in {}",
-            rootfs_img.display()
-        );
-        return Ok(());
-    }
     entries.sort_by_key(|entry| entry.file_name());
 
+    let mut verified_child = false;
     for entry in entries {
         let relative_path = relative_dir.join(entry.file_name());
         let file_type = entry
             .file_type()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if file_type.is_dir() {
-            verify_overlay_files_and_empty_dirs(rootfs_img, overlay_dir, &relative_path)?;
+        if file_type.is_symlink() {
             continue;
         }
-        if file_type.is_symlink() {
+        verified_child = true;
+        if file_type.is_dir() {
+            verify_overlay_files_and_dirs(rootfs_img, overlay_dir, &relative_path)?;
             continue;
         }
 
@@ -851,6 +843,16 @@ fn verify_overlay_files_and_empty_dirs(
         );
     }
 
+    // Empty and symlink-only directories have no child readback to expose a failed mkdir.
+    if !verified_child {
+        let guest_path = debugfs_guest_path_argument(relative_dir)?;
+        ensure!(
+            read_inode_metadata(rootfs_img, &guest_path)?
+                .is_some_and(|metadata| metadata.file_type == "directory"),
+            "overlay injection did not create directory {guest_path} in {}",
+            rootfs_img.display()
+        );
+    }
     Ok(())
 }
 
@@ -1007,6 +1009,20 @@ mod tests {
             }
             let error = inject_overlay(&rootfs_img, &overflow).unwrap_err();
             assert!(error.to_string().contains("/level-"), "{error:#}");
+
+            // No inodes remain. Missing empty files must not compare equal to zero bytes.
+            let files = root.path().join("files");
+            fs::create_dir(&files).unwrap();
+            fs::write(files.join("empty-file"), b"").unwrap();
+            let error = inject_overlay(&rootfs_img, &files).unwrap_err();
+            assert!(error.to_string().contains("/empty-file"), "{error:#}");
+
+            // Symlinks are skipped during readback, so check their parent directly.
+            let links = root.path().join("links");
+            fs::create_dir_all(links.join("sbin")).unwrap();
+            std::os::unix::fs::symlink("/bin/busybox", links.join("sbin/init")).unwrap();
+            let error = inject_overlay(&rootfs_img, &links).unwrap_err();
+            assert!(error.to_string().contains("/sbin"), "{error:#}");
         }
 
         #[test]
