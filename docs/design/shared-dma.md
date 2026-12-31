@@ -80,7 +80,7 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 - `ax-mm` 保留 `SharedBuffer::attach_with_owner`，新增 `SharedBuffer::allocate_for_device(dma: &DeviceDma, size: NonZeroUsize, memory_type: CpuMemoryType) -> MmResult<Self>`。`ax_mm::CpuSync` 的 `PublishCpuWrites`、`AcquireDeviceWrites` 区分观察点；`SharedBuffer::sync_range(&self, action: CpuSync, range: dma_api::ByteRange) -> Result<(), DmaAccessError>` 获取访问门。`ByteRange::new(offset: usize, len: usize, limit: usize) -> Result<Self, DmaAccessError>` 与 `offset()`、`len()` 表示受检字节区间，实际操作时也校验后备长度。空区间不触碰缓存。
 - `DmaAccessPool::quarantine(&mut self)` 仅关闭本池并标记池内租约（确认停止后仍可退休恢复）；终态故障必须调用 `DmaAccessPool::quarantine_backings(&mut self)`，同时把池内每条记录的共享访问门置为终态隔离（幂等、不释放页/IOVA/导出者、不清除已持租约）。`DmaMapping::is_unique(&self) -> bool` 用于独占登记校验；`DmaMapping::quarantine_handle(&self) -> BackingQuarantine` 返回不保活页/映射的弱隔离句柄。
 - `DmaAccessPool::prepare_batch(&mut self, requests: &[(&DmaMapping, DmaDirection)]) -> Result<PreparedBatch<'_>, DmaAccessError>`。`PreparedBatch::segments(index)` 按输入下标借用 `Result<&[DmaSegment], DmaAccessError>`；`prepare_batch_iter` 可直接读取定长迭代器，无需调用方构造临时数组。`publish(self) -> Result<PublishedBatch, DmaAccessError>` 在移交记录前复核跨池终态隔离，失败不得通知硬件，未发布的准备对象析构回滚。`unsafe DmaAccessPool::retire_batch_after_stop(&mut self, batch: PublishedBatch) -> Result<(), DmaAccessError>` 逐项归还。已发布批次不能克隆，丢失时池仍保持访问，异常不得丢失隔离记录。
-- `ax_driver::rknpu` 提供 `dma() -> Result<DeviceDma, Error>` 与 `register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Error>`。登记表按后备访问门和设备约束复用，返回对象的 `dma_addr() -> DmaAddr` 与 `len() -> usize` 只读。相同后备的重复映射应在绑定前复用；Starry 的后备只弱引用对应登记，活跃句柄持有强引用，映射保活不反向拥有登记。保留 `submit_rawio`、`action`、`normalize_core_mask` 和 ABI 类型；`Error` 的新增错误在用户边界按类别转换。
+- `ax_driver::rknpu` 提供 `dma() -> Result<DeviceDma, Error>` 与 `register_mapping(bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>) -> Result<Arc<RegisteredBuffer>, Error>`。先在会话内阻止新提交，再在锁外绑定，直到登记成功或被拒映射撤销完毕才恢复提交，不能先装页表再申请登记。登记表按后备访问门和设备约束复用，返回对象的 `dma_addr() -> DmaAddr` 与 `len() -> usize` 只读。相同后备的重复映射应在绑定前复用；Starry 的后备只弱引用对应登记，活跃句柄持有强引用，映射保活不反向拥有登记。保留 `submit_rawio`、`action`、`normalize_core_mask` 和 ABI 类型；`Error` 的新增错误在用户边界按类别转换。
 
 ## 通用设备内存交接（0.11 迁移契约）
 
@@ -111,7 +111,7 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 
 ### 零额外复制与队列边界
 
-- 块缓存写回只读快照共享原帧字节，写回期间若有并发修改才分离副本（COW）。独立保留脏位与代际，旧完成不能清掉新写入。沿用帧预算上限与满额就地写回策略；共享只发生在 CPU 缓存内，不改变已发布的设备映射。
+- 块缓存写回只读快照共享原帧字节，写回期间若有并发修改才分离副本（COW）。独立保留脏位与代际，旧完成不能清掉新写入。沿用帧预算上限与满额就地写回策略；共享只发生在 CPU 缓存内，不改变已发布的设备映射。当前 `BlockDevice::write_block` 只接收连续切片，因此多帧合并写仍会拼接一次；这与 DMA 段的地址归并不同。
 - 已独占的 Buffer 移交令牌，不克隆数据。只读且调用期内有效的字节或描述符优先借用；只有私有派生数据确需修改时才分配副本。不得对已登记 DMA 地址、`MAP_SHARED`、PRIME 或在途设备写入做透明写时换页。需要不可变快照的用户命令、设备不可达的 bounce 和可变别名边界的必要复制分别记录。SG 传递地址视图，不拼接 payload。
-- 固定池连同令牌存储须足额预分配，现有 RX 启动预算至少容纳 ring 加上 `max(ring, QUEUE_BUDGET)` 及实际并发保留量。硬件只返回槽号时，新一代复用前必须排空旧完成，软件代际不能替代。批处理输入数与唯一租约数分别有界。封门与发布串行；队列已接收前缀不同于同一批映射的原子准备。无法确认停机需保留整条仍可达队列。
+- 固定池连同令牌存储须足额预分配，现有 RX 启动预算至少容纳 ring 加上 `max(ring, QUEUE_BUDGET)` 及实际并发保留量。硬件只返回槽号时，新一代复用前必须排空旧完成，软件代际不能替代。批处理输入数与唯一租约数分别有界。封门与发布串行；队列已接收前缀不同于同一批映射的原子准备。无法确认停机需保留整条仍可达队列。E1000、DWMAC、YT6801 和 RTL8125 通过 `rdif_eth::QueueStopState` 传递停机结果；开始停机即拒绝后续提交，只有设备复位及停止条件确立后才能释放已暴露的环。
 - NVMe 按逻辑顺序处理段，不按 DMA 地址排序。允许在页边界跳至更低的地址；禁止页内空洞与无法由 PRP 描述的布局。
