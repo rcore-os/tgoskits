@@ -39,7 +39,15 @@ struct ProbeReport {
 ///
 /// Errors are reported on the console and never prevent network startup.
 pub fn inspect() {
-    let line = match probe_file(ax_plat::boot::bootargs()) {
+    let args = ax_plat::boot::bootargs();
+    if let Some(seed) = args.and_then(axloader::http_session::parse_axloader_seed) {
+        let id = axloader::http_session::hex_encode(&seed);
+        let marker = format!("\naxloader_probe_start: {id}\n");
+        ax_runtime::console::output()
+            .and_then(|output| output.write_text_all(marker.as_bytes()))
+            .expect("write file probe start");
+    }
+    let line = match probe_file(args) {
         Ok(report) => format!(
             "axloader_file_ok: path={} bytes={} sha256={} volume={}\n",
             report.path, report.bytes, report.sha256, report.volume

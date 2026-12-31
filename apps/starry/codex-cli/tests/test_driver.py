@@ -12,6 +12,12 @@ import time
 import tty
 import unittest
 
+DRAFT_WORD = b'KeepThisUnsentDraftIntactAcrossTheTerminalResize'
+BAD_REFLOW = {
+    'unwrapped': b'\033[3;24Hturn\033[3;29H' + DRAFT_WORD,
+    'overwrite': b'\033[3;24Hturn\033[3;3H' + DRAFT_WORD,
+}
+
 
 def fixture():
     # The real driver owns the PTY. This executable plays just the peer.
@@ -55,6 +61,7 @@ def fixture():
     Path('peer').write_text(str(os.getpid()))
     if mode in ('terminate', 'orphan'):
         signal.pause()
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGWINCH})
     if mode == 'notification':
         os.write(1, b'\033]0;title FixtureReplyOne\007\033]9;FixtureReplyOne\007')
     elif mode == 'text':
@@ -66,7 +73,26 @@ def fixture():
         os.write(1, b'FixtureReplyOne\033[6n\033]9;Fixture')
         receive(b'\033[1;1R')
         os.write(1, b'ReplyOne\033\\')
-    receive(b'second turn')
+    draft = b'Codex fixture second turn ' + DRAFT_WORD
+    receive(draft + b'\033[201~')
+    # Split a cursor query across the resize, using SIGWINCH as the barrier.
+    split = mode == 'split_read'
+    os.write(1, b'\033[17;3H' + draft + (b'\033[' if split else b''))
+    if not signal.sigtimedwait({signal.SIGWINCH}, 4) or os.get_terminal_size() != (72, 24):
+        sys.exit(1)
+    if mode in BAD_REFLOW:
+        os.write(1, BAD_REFLOW[mode])
+    elif split:
+        os.write(1, b'6n')
+        receive(b'\033[1;1R')
+        # Each query forces the driver to consume the preceding fragment.
+        for chunk in (b'\033[11;24H\033[22mturn\033[1', b'2;3H\033[2', b'2mKeepThisUnsent'):
+            os.write(1, chunk + b'\033[6n')
+            receive(b'\033[1;1R')
+        os.write(1, b'DraftIntactAcrossTheTerminalResize')
+    else:
+        os.write(1, b'\033[3;24Hturn\033[4;3H' + DRAFT_WORD)
+    receive(b'\r')
     Path('second').touch()
     if mode != 'stale':
         os.write(1, b'\033]9;FixtureReplyTwo\007FixtureReplyTwo')
@@ -166,11 +192,16 @@ class DriverTest(unittest.TestCase):
             for name in ('peer', 'detached') if mode == 'terminate' else ('peer',):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int((work / name).read_text()), 0)
-            complete = mode in ('both', 'exit', 'termios')
+            success = mode in ('both', 'split_read')
+            complete = success or mode in ('exit', 'termios')
             self.assertEqual((work / 'second').exists(), complete or mode == 'stale', errors)
             self.assertEqual((work / 'exit_sent').exists(), complete, errors)
-            self.assertEqual(child.returncode, 0 if mode == 'both' else 1, errors)
-            if mode in ('notification', 'text', 'stale', 'terminate'):
+            self.assertEqual(child.returncode, 0 if success else 1, errors)
+            if mode in BAD_REFLOW:
+                # A silent peer also causes a timeout. Require the bad redraw in the trace.
+                self.assertIn(BAD_REFLOW[mode], errors)
+                self.assertIn(b'expected wrapped draft reflow after resize', errors)
+            elif mode in ('notification', 'text', 'stale', 'terminate'):
                 self.assertIn(b'PTY step failed', errors)
         finally:
             if child.poll() is None:
@@ -181,7 +212,8 @@ class DriverTest(unittest.TestCase):
     def test_turn_and_cleanup(self):
         sibling = subprocess.Popen(['sleep', '30'])
         try:
-            for mode in ('both', 'notification', 'text', 'stale', 'terminate', 'exit', 'termios'):
+            for mode in ('both', 'split_read', 'notification', 'text', 'stale',
+                         'unwrapped', 'overwrite', 'terminate', 'exit', 'termios'):
                 with self.subTest(mode=mode):
                     self.exercise(mode)
                     self.assertIsNone(sibling.poll())

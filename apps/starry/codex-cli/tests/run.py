@@ -143,9 +143,10 @@ class InteractiveScenario(Scenario):
                 raise ValueError('first terminal prompt not received')
             return message('FixtureReplyOne')
         if self.step == 1:
-            if not any(item.get('role') == 'user' and
-                       'Codex fixture second turn' in json.dumps(item.get('content')) for item in items):
-                raise ValueError('second terminal prompt not received')
+            prompt = 'Codex fixture second turn KeepThisUnsentDraftIntactAcrossTheTerminalResize'
+            users = [item for item in items if item.get('role') == 'user']
+            if not users or users[-1].get('content') != [{'type': 'input_text', 'text': prompt}]:
+                raise ValueError('draft changed or missing after terminal resize')
             if not any(item.get('role') == 'assistant' and
                        'FixtureReplyOne' in json.dumps(item.get('content')) for item in items):
                 raise ValueError('first reply missing from second turn context')
@@ -224,6 +225,50 @@ class InterruptScenario(Scenario):
         if len(results) != 1:
             raise ValueError(f'missing or ambiguous output for {name}')
         return results[0]
+
+
+class CrashScenario(Scenario):
+    """Recover an unfinished command using the workspace seen by the new CLI."""
+
+    def __init__(self, token, output, before):
+        super().__init__(token, output)
+        self.expected = '1' if before else '1\n2'
+        self.expected_requests = 4 if before else 3
+        self.observed = None
+
+    def next_item(self, request):
+        items = request['input']
+        command = InterruptScenario.command
+        result = InterruptScenario.tool_result
+        if self.step == 0:
+            return command('append', 'exec sh writer.sh', 30000)
+        if self.step == 1:
+            users = [part['text'] for item in items if item.get('role') == 'user'
+                     for part in item['content'] if part.get('type') == 'input_text']
+            calls = [i for i in items if i.get('type') == 'function_call']
+            if (users[-2:] != ['Append 2 once.', 'Continue.'] or len(calls) != 1
+                    or calls[0].get('call_id') != 'append'
+                    or calls[0].get('name') != 'exec_command'
+                    or json.loads(calls[0]['arguments'])['cmd'] != 'exec sh writer.sh'
+                    or result(items, 'append') != 'aborted'):
+                raise ValueError('missing or incorrect interrupted history')
+            return command('inspect', 'cat numbers', 10000)
+        if self.step not in (2, 3) or self.step >= self.expected_requests:
+            raise ValueError('unexpected extra request after recovery')
+        name = 'inspect' if self.step == 2 else 'complete'
+        status, sep, output = result(items, name).partition('\nOutput:\n')
+        if not sep or re.findall(r'^Process exited with code (.+)$', status, re.M) != ['0']:
+            raise ValueError(f'{name} did not exit successfully')
+        numbers = output.removesuffix('\n')
+        if self.step == 2:
+            self.observed = numbers
+            if numbers != self.expected:
+                raise ValueError(f'unexpected pre-recovery content: {numbers!r}')
+            if numbers == '1':
+                return command('complete', 'echo 2 >> numbers && cat numbers', 10000)
+        if numbers != '1\n2':
+            raise ValueError('missing or duplicate append')
+        return message('Recovered')
 
 
 class ResumeScenario(Scenario):
@@ -364,6 +409,8 @@ def summarize_scenario(name, scenario, markers):
     if name == 'noninteractive':
         result['resource_fetched'] = scenario.resource_read
         result['passed'] = passed and scenario.resource_read
+    if isinstance(scenario, CrashScenario):
+        result['observed_before_recovery'] = scenario.observed
     if name == 'resume':
         result['history_check'] = scenario.history_check
     return result
@@ -381,6 +428,8 @@ def main():
                            help='compare an active turn with Ctrl+C and Ctrl+C followed by /stop')
     selection.add_argument('--resume', dest='suite', action='store_const', const='resume',
                            help='restore one specific session by ID across separate CLI processes')
+    selection.add_argument('--crash', dest='suite', action='store_const', const='crash',
+                           help='kill the CLI before and after an append and resume by ID')
     parser.set_defaults(suite='all')
     parser.add_argument('--codex', type=Path, default=Path('target/codex/assets/codex'))
     parser.add_argument('--output-dir', type=Path, required=True)
@@ -399,6 +448,11 @@ def main():
             directory = output / name
             directory.mkdir()
             scenarios[name] = InterruptScenario(token, directory, name)
+    if args.suite == 'crash':
+        for name in ('before', 'after'):
+            directory = output / name
+            directory.mkdir()
+            scenarios[name] = CrashScenario(token, directory, name == 'before')
     if args.suite == 'resume':
         scenarios['resume'] = ResumeScenario(token, output)
     app = Path(__file__).resolve().parents[1]
@@ -415,7 +469,7 @@ def main():
         subprocess.run(['/bin/bash', app / 'prebuild.sh', '--verify-assets', codex.parent],
                        check=True, env=env, timeout=30)
         command = ['/bin/sh', str(app / 'tests/suite.sh')]
-        if args.suite in ('all', 'tui', 'interrupt'):
+        if args.suite in ('all', 'tui', 'interrupt', 'crash'):
             driver = output / 'codex-tui-drive'
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(app / 'tests/tui.c'),
                             '-lutil', '-o', str(driver)], check=True, timeout=60)
