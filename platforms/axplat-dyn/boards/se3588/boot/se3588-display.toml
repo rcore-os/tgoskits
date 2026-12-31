@@ -1,0 +1,5 @@
+# Test inherited DSI or native HDMI0 without mounting the system disk.
+target = "aarch64-unknown-none-softfloat"
+features = ["boot-splash", "graphics", "ax-driver/se3588-hdmi"]
+log = "Info"
+max_cpu_num = 4

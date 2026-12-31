@@ -64,5 +64,7 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 - panic无帧而符号图已经加载：核对真实FP所处的永久boot stack是否在回溯器可读范围；LoongArch DMW boot stack可能不在最终高地址内核区。通过HAL实际boot_stack_bounds精确登记保留栈范围并检查整条Frame边界，不扩大成含未映射空洞的全地址范围。panic profile须完成AXBT文件系统加载，严格检查符号与行号。
 - 次处理器没有输出：检查固件标识映射、启动参数缓存可见性、次处理器栈、逐处理器基址、页表根和逐处理器陷阱设置。
 - Starry 启动但交互或系统测试失败：检查根文件系统准备、输入与控制台功能、终端尺寸假设和成功匹配规则。
+- SE3588 的 [开机显示实验](../../../../platforms/axplat-dyn/boards/se3588/boot/display/README.md)要求厂商固件已启用 VP3 和 Esmart3。原生 HDMI0 路径要求固件未开启 HDMI0，由 StarryOS 读取 EDID、配置 PHY 与 VP0 并观察换帧。不要在 U-Boot 中访问未上电的 HDMI 控制器。仅固件对照路径需要匹配的 U-Boot 构建产物。分别检查帧缓冲、接收端画面和桌面图标，SCDC 未报告状态时不能据此认定已出图。
+- SE3588 的 [Mali-G610 检查](../../../../apps/starry/ubuntu-desktop/se3588/README.md#61-csf-固件通信)使用根总线上的 `gpu@fb000000` 和独立的非一致性 DMA 映射。改动地址窗口时，分别验证复位中断、AS0 固件启动和 PING 应答。外部 IOMMU 或总线重映射需要单独适配。加速桌面另用 `--ubuntu --glamor` 检查上下文切换、GBM 和原生 HDMI0 指针。仅在独占的临时桌面中启用[拖动检查](../../../../apps/starry/ubuntu-desktop/se3588/README.md#32-窗口移动)。
 - 非易失性存储或根文件系统缺失：检查外围部件互连总线命令启用、设备映射、直接内存访问转换、消息信号扩展中断或传统中断注册、启动硬件上下文和根文件系统修补路径；不得重新启用 `virtio-blk` 掩盖失败。
 - Axvisor 只在 LoongArch 虚拟化扩展容器失败：检查容器 QEMU 路径、`cargo xtask ovmf --arch loongarch64`、`TGOS_OVMF_DIR`、目标工具链、虚拟化标志，以及 `xtask` 是否在挂载工作区内构建。

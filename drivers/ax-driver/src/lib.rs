@@ -116,6 +116,8 @@ pub mod vsock;
 
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
+#[cfg(feature = "se3588-mali")]
+pub mod mali;
 #[cfg(feature = "pci")]
 /// PCI endpoint discovery, ECAM registration, and interrupt binding.
 pub mod pci;

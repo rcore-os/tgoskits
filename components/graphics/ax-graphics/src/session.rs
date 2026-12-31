@@ -582,7 +582,7 @@ impl DisplaySession {
     /// Import retained shared pages into a CPU-driven output.
     pub fn cpu_image_view(
         &self,
-        image: Arc<super::SharedFramebuffer>,
+        image: Arc<dyn rdif_display::transaction::CpuImage>,
         layout: &ImageLayout,
     ) -> Result<DisplayImageId, DisplayError> {
         let mut runtime = self.owner.control.lock();

@@ -77,6 +77,8 @@ xhci-mmio = ["usb"]
 xhci-pci = ["usb", "pci"]
 serial = ["dep:rdif-serial", "dep:some-serial"]
 rknpu = ["rockchip-pm", "rockchip-soc", "dep:rockchip-npu"]
+se3588-hdmi = ["display", "rockchip-pm", "dep:rk3588-hdmi"]
+se3588-mali = ["rockchip-pm", "dep:mali-csf"]
 rga = ["rockchip-pm", "rockchip-soc", "dep:rockchip-rga"]
 jpeg = ["rockchip-pm", "rockchip-soc", "dep:rockchip-jpeg"]
 rockchip-sdhci = [
@@ -218,6 +220,7 @@ rdif-block = { workspace = true, optional = true }
 rdif-clk = { workspace = true, optional = true }
 rdif-cpufreq = { workspace = true, optional = true }
 simple-display = { workspace = true, optional = true }
+rk3588-hdmi = { workspace = true, optional = true }
 rdif-display = { workspace = true, optional = true }
 rdif-input = { workspace = true, optional = true }
 rdif-serial = { workspace = true, optional = true }
@@ -239,6 +242,7 @@ rdrive-macros.workspace = true
 rk3588-pci = { workspace = true, optional = true }
 rockchip-npu = { workspace = true, optional = true }
 rockchip-pwm = { workspace = true, optional = true }
+mali-csf = { workspace = true, optional = true }
 rockchip-rga = { workspace = true, optional = true }
 rockchip-jpeg = { workspace = true, optional = true }
 rockchip-pm = { workspace = true, optional = true }

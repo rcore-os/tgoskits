@@ -102,6 +102,10 @@ const DRM_MAJOR: u32 = 226;
 const FB_MAJOR: u32 = 29;
 #[cfg(feature = "graphics")]
 fn gpu_identity() -> Option<GpuIdentity> {
+    #[cfg(feature = "panthor")]
+    if let Some(identity) = crate::compat::drm::panthor::identity() {
+        return Some(identity);
+    }
     let id = ax_graphics::default_render_id()?;
     ax_graphics::registered_gpu_devices()
         .into_iter()
@@ -991,22 +995,32 @@ struct PlatformDeviceDir {
 #[cfg(any(feature = "graphics", feature = "input"))]
 const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
     sysfs_entry!("uevent", |device| {
-        let driver = device.driver.clone();
+        let body = format!("DRIVER={}\nSUBSYSTEM=platform\n", device.driver);
         #[cfg(feature = "graphics")]
-        let modalias = device
-            .identity
-            .as_ref()
-            .and_then(|identity| identity.modalias.clone());
-        Ok(sysfs_file(device.fs.clone(), move || {
-            #[cfg(feature = "graphics")]
-            if let Some(modalias) = &modalias {
-                return Ok(format!(
-                    "DRIVER={driver}\nSUBSYSTEM=platform\nMODALIAS={modalias}\n"
+        let body = if let Some(identity) = &device.identity {
+            let mut body = body;
+            // Publish OF data only for a complete firmware node path. A
+            // platform device name alone does not establish an OF binding.
+            if let BusIdentity::Platform {
+                name,
+                compatible: Some(compatible),
+            } = &identity.bus
+                && name.starts_with('/')
+                && let Some(node) = name.rsplit('/').next().and_then(|s| s.split('@').next())
+            {
+                body.push_str(&format!("OF_NAME={node}\nOF_FULLNAME={name}\n"));
+                body.push_str(&format!(
+                    "OF_COMPATIBLE_0={compatible}\nOF_COMPATIBLE_N=1\n"
                 ));
             }
-            Ok(format!("DRIVER={driver}\nSUBSYSTEM=platform\n"))
-        })
-        .into())
+            if let Some(modalias) = &identity.modalias {
+                body.push_str(&format!("MODALIAS={modalias}\n"));
+            }
+            body
+        } else {
+            body
+        };
+        Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
     }),
     sysfs_entry!("subsystem", |device| Ok(sysfs_link(
         device.fs.clone(),

@@ -1,0 +1,14 @@
+[package]
+name = "mali-csf"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Arm Mali G610 reset, firmware boot and isolated CSF command execution"
+categories = ["embedded", "hardware-support", "no-std"]
+
+[dependencies]
+mmio-api.workspace = true
+dma-api.workspace = true
+sha2.workspace = true

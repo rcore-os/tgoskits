@@ -4,6 +4,8 @@ mod backend;
 mod device;
 mod ioctl;
 mod mapping;
+#[cfg(feature = "panthor")]
+pub(crate) mod panthor;
 pub(crate) mod runtime;
 mod syncobj;
 pub(crate) mod user_memory;
@@ -25,6 +27,8 @@ const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
 /// One VFS open description owns its handles until final close. Release
 /// references that can deliver callbacks before closing the device client.
 pub(crate) struct Client {
+    #[cfg(feature = "panthor")]
+    panthor: panthor::Session,
     syncobjs: syncobj::SyncobjHandles,
     pub(crate) core: OpenFile,
 }
@@ -32,6 +36,8 @@ pub(crate) struct Client {
 impl Client {
     pub(crate) fn open(index: u32) -> Result<Self, i32> {
         Ok(Self {
+            #[cfg(feature = "panthor")]
+            panthor: panthor::Session::new(),
             syncobjs: Default::default(),
             core: OpenFile::open(index)?,
         })

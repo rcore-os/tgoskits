@@ -1,0 +1,17 @@
+// Vendor RK3588 U-Boot only. Apply before driver-model binding, not to Linux.
+/dts-v1/;
+/plugin/;
+
+&hdptxphy_hdmi0 {
+    hdmi0_link: clk-port {
+        #clock-cells = <0>;
+        clock-output-names = "clk_hdmiphy_pixel0";
+    };
+};
+
+&hdmi0 {
+    // Preserve the first ten SE3588 clocks. Only link_clk moves to the child.
+    clocks = <&cru 0x221>, <&cru 0x265>, <&cru 0x222>, <&cru 0x223>,
+             <&cru 0x246>, <&cru 0x274>, <&cru 0x275>, <&cru 0x276>,
+             <&cru 0x277>, <&hclk_vo1>, <&hdmi0_link>;
+};

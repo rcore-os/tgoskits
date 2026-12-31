@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicBool;
 
 use ax_memory_addr::VirtAddr;
 use ax_plat::mem::{DCacheOp, dcache_range};
-use simple_display::{FixedOutput, Scanout, SimpleDisplay};
+use simple_display::{Scanout, SimpleDisplay};
 
 use super::{
     BootPath, BootPixels, BootWriter, DisplayError, GRAPHICS, RegisteredGraphics, Registry,
@@ -31,7 +31,12 @@ pub unsafe fn init_firmware_display(
     // Once registered, the same owner lock serializes every output operation.
     let target =
         unsafe { SimpleDisplay::new(base.as_usize(), layout) }.ok_or(DisplayError::InvalidState)?;
-    let mut owner = FixedOutput::new(target, (!device).then_some(clean));
+    // SAFETY: The caller transfers exclusive ownership of the initialized,
+    // permanently reserved aperture during bootstrap, before any other writer.
+    let mut owner = unsafe {
+        ax_driver::display::configure_firmware_output(target, (!device).then_some(clean))
+    }
+    .ok_or(DisplayError::InvalidState)?;
     let boot = NativeBoot::create(&mut owner, super::native_boot::BootStorage::Cpu, &mut paint)?;
     let writer = paint.map(|_| BootWriter {
         memory: boot.memory.clone(),

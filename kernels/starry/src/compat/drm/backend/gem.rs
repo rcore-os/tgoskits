@@ -7,6 +7,7 @@ use core::{ffi::c_void, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
     MappableBacking, RenderSession,
+    rdif_display::transaction::CpuImage,
     render::{BufferDescriptor, BufferHandle, GpuError, PixelFormat, Resource3d},
 };
 use dma_api::{DeviceDma, DmaDirection, DmaMapping};
@@ -52,8 +53,8 @@ static CPU_GEM_FUNCS: DrmGemObjectFuncs = DrmGemObjectFuncs {
     free: Some(gem_free),
     open: None,
     close: None,
-    export: None,
-    map_dma: None,
+    export: Some(gem_export),
+    map_dma: Some(gem_map_dma),
 };
 
 #[repr(C)]
@@ -99,6 +100,8 @@ struct ObjectState {
     stride: u32,
     format: Option<PixelFormat>,
     cpu: Option<Arc<ax_graphics::SharedFramebuffer>>,
+    #[cfg(feature = "panthor")]
+    mali: Option<Arc<crate::compat::drm::panthor::Buffer>>,
     mapping: Option<Arc<MappableBacking>>,
     host_mapping: Option<super::host_blob::HostMapping>,
     backing: Option<DmaMapping>,
@@ -120,6 +123,8 @@ impl ObjectState {
             stride: 0,
             format: None,
             cpu: None,
+            #[cfg(feature = "panthor")]
+            mali: None,
             mapping: None,
             host_mapping: None,
             backing: None,
@@ -177,7 +182,10 @@ unsafe fn allocate_gem_object(
     // SAFETY: This allocation is exclusive and unpublished. The caller
     // holds the device and the base stays in place through the final put.
     unsafe { drm_gem_object_init(dev, &mut allocation.base, size) };
-    allocation.base.funcs = if allocation.private.cpu.is_some() {
+    let local = allocation.private.cpu.is_some();
+    #[cfg(feature = "panthor")]
+    let local = local || allocation.private.mali.is_some();
+    allocation.base.funcs = if local {
         ptr::addr_of!(CPU_GEM_FUNCS)
     } else {
         ptr::addr_of!(GEM_FUNCS)
@@ -196,6 +204,30 @@ fn allocate_for_file(open: &OpenFile, state: ObjectState) -> Result<GemPin, i32>
             ptr::NonNull::new(obj).ok_or(NEG_ENOMEM)?,
         ))
     }
+}
+
+#[cfg(feature = "panthor")]
+pub(in crate::compat::drm) fn create_mali(
+    open: &OpenFile,
+    buffer: Arc<crate::compat::drm::panthor::Buffer>,
+) -> Result<u32, i32> {
+    let mut state = ObjectState::new(buffer.size());
+    state.mali = Some(buffer);
+    let pin = allocate_for_file(open, state)?;
+    open.publish_handle(&pin, || Ok(()))
+}
+
+#[cfg(feature = "panthor")]
+pub(in crate::compat::drm) fn mali_buffer(
+    open: &OpenFile,
+    handle: u32,
+) -> Result<Arc<crate::compat::drm::panthor::Buffer>, i32> {
+    let pin = GemPin::lookup(open, handle).ok_or(NEG_ENOENT)?;
+    // SAFETY: The handle lookup took a reference before releasing the
+    // file's handle lock. Clone the backing while that reference is held.
+    unsafe { private_from_object(pin.as_ptr()) }
+        .and_then(|state| state.mali.clone())
+        .ok_or(NEG_EINVAL)
 }
 
 pub(in crate::compat::drm) fn dumb_create(
@@ -669,6 +701,14 @@ unsafe extern "C" fn gem_export(obj: *mut DrmGemObject, flags: i32) -> *mut c_vo
     if obj.is_null() {
         return err_ptr::<c_void>(NEG_EINVAL);
     }
+    #[cfg(feature = "panthor")]
+    // SAFETY: PRIME pins the GEM object while its export callback runs.
+    if unsafe { private_from_object(obj) }
+        .and_then(|state| state.mali.as_ref())
+        .is_some_and(|bo| bo.exclusive())
+    {
+        return err_ptr(NEG_EINVAL);
+    }
     // SAFETY: Called by the DRM core with a live GEM reference.
     unsafe { drm_gem_prime_export(obj, flags).cast() }
 }
@@ -683,6 +723,10 @@ unsafe fn gem_map_dma(
 ) -> Result<DmaMapping, i32> {
     // SAFETY: The attachment retains the exported object and its backing.
     let private = unsafe { private_from_object(obj) }.ok_or(NEG_EINVAL)?;
+    #[cfg(feature = "panthor")]
+    if let Some(buffer) = &private.mali {
+        return buffer.attach(dma, direction);
+    }
     let mapping = private.mapping.clone().ok_or(NEG_EOPNOTSUPP)?;
     mapping.attach(dma, direction).map_err(attachment_errno)
 }
@@ -785,14 +829,23 @@ pub(crate) struct CpuMapping {
 }
 
 /// The framebuffer pins the GEM object for the entire lookup.
-pub(super) fn cpu_surface(fb: &DrmFramebuffer) -> Option<Arc<ax_graphics::SharedFramebuffer>> {
+pub(super) fn cpu_surface(fb: &DrmFramebuffer) -> Option<Arc<dyn CpuImage>> {
     // SAFETY: the live framebuffer owns a GEM reference to its first plane.
-    unsafe { private_from_object(fb.object(0)) }?.cpu.clone()
+    let state = unsafe { private_from_object(fb.object(0)) }?;
+    #[cfg(feature = "panthor")]
+    if let Some(buffer) = &state.mali {
+        return Some(buffer.clone());
+    }
+    Some(state.cpu.clone()?)
 }
 
 pub(crate) fn cpu_mapping(obj: *mut DrmGemObject) -> Option<CpuMapping> {
     // SAFETY: The caller holds a live GEM reference throughout mapping lookup.
     let state = unsafe { private_from_object(obj) }?;
+    #[cfg(feature = "panthor")]
+    if let Some(buffer) = &state.mali {
+        return buffer.mapping();
+    }
     if let Some(cpu) = &state.cpu {
         return Some(CpuMapping {
             physical: cpu.physical(),

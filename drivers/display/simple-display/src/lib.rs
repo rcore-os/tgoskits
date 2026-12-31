@@ -3,7 +3,7 @@
 
 extern crate alloc;
 mod controller;
-pub use controller::FixedOutput;
+pub use controller::{CursorUpdate, FixedOutput, Presentation, Presenter, Source};
 pub use rdif_image_core::{FourCc, Point, Rect, Scanout};
 
 /// The only writer to a mapped aperture. No device DMA or IRQ is involved.

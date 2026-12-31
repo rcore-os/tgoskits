@@ -294,6 +294,10 @@ impl FileLike for Card0File {
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
+        #[cfg(feature = "panthor")]
+        if let Some(mapping) = drm::panthor::registers(&self.session, offset, length)? {
+            return Ok(Some(mapping));
+        }
         // SAFETY: The borrowed session pins the client throughout lookup.
         let lease = unsafe { drm::mmap(self.session.core.as_ptr(), offset, length) }
             .map_err(errno_from_linux)?;

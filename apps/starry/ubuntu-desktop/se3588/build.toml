@@ -1,0 +1,5 @@
+# Native HDMI0 and Mali on SE3588. The desktop runs entirely in RAM.
+target = "aarch64-unknown-none-softfloat"
+features = ["local-terminal", "graphics", "input", "usb", "linkr-input", "se3588-panthor", "ax-driver/se3588-hdmi"]
+log = "Info"
+max_cpu_num = 8

@@ -1,4 +1,33 @@
 mod binding;
+#[cfg(feature = "se3588-hdmi")]
+mod se3588;
+
+/// Configure an explicitly requested output or identify an inherited connector.
+///
+/// # Safety
+/// Call once at bootstrap with exclusive control of the display and clocks.
+/// The sealed aperture must be initialized and remain reserved for scanout.
+pub unsafe fn configure_firmware_output(
+    target: simple_display::SimpleDisplay,
+    clean: Option<fn(usize, usize)>,
+) -> Option<simple_display::FixedOutput> {
+    #[cfg(feature = "se3588-hdmi")]
+    // SAFETY: The caller transfers the sealed display. The board adapter
+    // checks its address and layout before touching the hardware.
+    let kind = unsafe { se3588::configure() }?;
+    #[cfg(not(feature = "se3588-hdmi"))]
+    let kind = rdif_display::OutputKind::Unknown;
+    #[cfg(all(feature = "se3588-mali", feature = "se3588-hdmi"))]
+    let layout = target.layout();
+    let owner = simple_display::FixedOutput::with_kind(target, clean, kind);
+    #[cfg(all(feature = "se3588-mali", feature = "se3588-hdmi"))]
+    // SAFETY: This is the same exclusive owner and permanent aperture. No
+    // other writer has started, and the GPU is initialized later.
+    if let Some(presenter) = unsafe { crate::mali::primary::attach(layout) } {
+        return Some(owner.with_presenter(presenter));
+    }
+    Some(owner)
+}
 
 use core::ops::Range;
 
@@ -42,6 +71,11 @@ impl Aperture {
 }
 
 static BOOT: RawSpinLock<Aperture> = RawSpinLock::new(Aperture::Absent);
+
+#[cfg(feature = "se3588-hdmi")]
+pub(super) fn sealed_aperture(expected: Range<usize>) -> bool {
+    matches!(&*BOOT.lock_irqsave(), Aperture::Firmware(range) if *range == expected)
+}
 
 /// Record the physical interval after the last early writer has returned.
 pub fn inherit_display(aperture: Range<usize>) {

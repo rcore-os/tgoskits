@@ -350,7 +350,8 @@ pub(crate) fn install_builtin_direct_dma() {
 /// driver has verified bypass. Only bind the documented root-bus instances.
 fn bind_rk3588_master(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeError> {
     let Some((_, base)) = [
-        ("rockchip,rga2_core0", 0xfdb8_0000_u64),
+        ("arm,mali-bifrost", 0xfb00_0000_u64),
+        ("rockchip,rga2_core0", 0xfdb8_0000),
         ("rockchip,rkv-jpeg-decoder-v1", 0xfdb9_0000),
         ("rockchip,rk3588-rknpu", 0xfdab_0000),
     ]
@@ -370,10 +371,15 @@ fn bind_rk3588_master(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeEr
     for node in [root, info.node] {
         reject_translation(node, &path, &["dma-ranges", "interconnects", "iommu-map"])?;
     }
+    if base == 0xfb00_0000 {
+        // The GPU MMU translates firmware VAs onto the physical bus. An
+        // external translation stage would invalidate that address space.
+        reject_translation(info.node, &path, &["iommus", "iommu-parent"])?;
+    }
     let windows = identity_windows(&path)?;
-    // SAFETY: these bypass ports reach system RAM through the physical bus.
-    // Restrict all three to their common low 32 bits and require cache
-    // maintenance. A driver must establish bypass before requesting this port.
+    // SAFETY: these ports reach RAM via the physical bus, with bypass
+    // established by the multimedia drivers or via the GPU's own MMU.
+    // Restrict allocations to 32 bits and require cache maintenance.
     unsafe {
         axklib::dma::bind_direct(
             windows,

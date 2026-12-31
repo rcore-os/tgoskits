@@ -165,6 +165,21 @@ impl UsbDeviceHandle {
             .control_transfer(b_request_type, b_request, w_value, w_index, data)
     }
 
+    #[cfg(feature = "linkr-input")]
+    pub(crate) fn interrupt_in(&self, endpoint: u8, data: &mut [u8]) -> StarryResult<usize> {
+        // EHCI self-wakes pending requests. Park between checks so idle
+        // HID endpoints cannot monopolize the CPUs running the desktop.
+        let transfer = self
+            .lease
+            .submit_endpoint_transfer(endpoint, TransferRequest::interrupt_in(data))?;
+        loop {
+            if let Some(done) = transfer.try_reclaim()? {
+                return Ok(done.actual_length);
+            }
+            crate::task::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub(crate) fn bulk_in(&self, endpoint: u8, data: &mut [u8]) -> StarryResult<usize> {
         self.lease.bulk_in(endpoint, data)
     }
@@ -233,6 +248,46 @@ pub(crate) fn acquire_usb_device_generation(
     manager
         .acquire_device(bus_num, device_num, Some("uvcvideo"), Some(generation))
         .map(|lease| UsbDeviceHandle { lease })
+}
+
+// Linkr uses the generic Linux gadget VID/PID. Require its complete, known
+// three-interface configuration before claiming any interrupt pipe.
+#[cfg(feature = "linkr-input")]
+pub(crate) fn linkr_interfaces() -> Vec<(UsbDeviceHandle, u8)> {
+    const CONFIG: &[u8] = &[
+        9, 2, 91, 0, 3, 1, 4, 160, 250, 9, 4, 0, 0, 2, 3, 1, 1, 5, 9, 33, 1, 1, 0, 1, 34, 60, 0, 7,
+        5, 129, 3, 8, 0, 4, 7, 5, 1, 3, 8, 0, 4, 9, 4, 1, 0, 1, 3, 0, 0, 7, 9, 33, 1, 1, 0, 1, 34,
+        68, 0, 7, 5, 130, 3, 7, 0, 4, 9, 4, 2, 0, 1, 3, 1, 2, 9, 9, 33, 1, 1, 0, 1, 34, 61, 0, 7,
+        5, 131, 3, 5, 0, 4,
+    ];
+    let mut result = Vec::new();
+    let Some(manager) = manager() else {
+        return result;
+    };
+    for bus in manager.bus_numbers() {
+        for addr in manager.device_numbers(bus) {
+            let Some((snapshot, generation)) = manager.device_snapshot_with_generation(bus, addr)
+            else {
+                continue;
+            };
+            let data = &snapshot.descriptor_blob;
+            if data.get(8..12) != Some(&[0x6b, 0x1d, 4, 1]) || data.get(18..) != Some(CONFIG) {
+                continue;
+            }
+            for interface in 0..3 {
+                match manager
+                    .acquire_device(bus, addr, Some("usbhid"), Some(generation))
+                    .and_then(|lease| {
+                        lease.claim_interface(interface, 0)?;
+                        Ok(UsbDeviceHandle { lease })
+                    }) {
+                    Ok(handle) => result.push((handle, interface)),
+                    Err(err) => log::warn!("Linkr interface {interface} claim failed: {err:?}"),
+                }
+            }
+        }
+    }
+    result
 }
 
 fn open_usbfs_file(

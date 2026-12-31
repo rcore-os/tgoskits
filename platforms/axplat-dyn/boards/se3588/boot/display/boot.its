@@ -1,0 +1,27 @@
+/dts-v1/;
+/ {
+ description = "SE3588 StarryOS display";
+ #address-cells = <1>;
+ images {
+  kernel {
+   description = "StarryOS"; data = /incbin/("starry.bin");
+   type = "kernel"; arch = "arm64"; os = "linux"; compression = "none";
+   load = <0x02000000>; entry = <0x02000000>;
+   hash { algo = "sha256"; };
+  };
+  fdt {
+   description = "SE3588"; data = /incbin/("se.dtb");
+   type = "flat_dt"; arch = "arm64"; compression = "none"; load = <0>;
+   hash { algo = "sha256"; };
+  };
+  ramdisk {
+   description = "Display init"; data = /incbin/("ram.cpio");
+   type = "ramdisk"; arch = "arm64"; os = "linux"; compression = "none"; load = <0>;
+   hash { algo = "sha256"; };
+  };
+ };
+ configurations {
+  default = "conf";
+  conf { kernel = "kernel"; fdt = "fdt"; ramdisk = "ramdisk"; };
+ };
+};

@@ -14,7 +14,7 @@ use ax_graphics::{
     rdif_display::{OutputId, transaction},
 };
 use ax_lazyinit::LazyInit;
-use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
+use linux_drm_uapi::uapi_drm_consts::{DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_VIRTUAL};
 
 use crate::compat::drm::{
     backend::{fence, gem, host_blob::BarSlots, kms, output::OutputObjects, virtgpu},
@@ -113,6 +113,7 @@ impl DriverPrivate {
 /// The core retains their stable addresses through its private reference.
 pub(super) struct KmsPrivate {
     pub(crate) output: OutputId,
+    connector_type: u32,
     /// Native display session of the same registration, opened once at
     /// initialization. All display queries, admission and retirement travel
     /// through it; there is no second display interface on this owner.
@@ -159,6 +160,42 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | super::DRIVER_SYNCOBJ
         | super::DRIVER_SYNCOBJ_TIMELINE,
 });
+
+#[cfg(feature = "panthor")]
+static PANTHOR_DRIVER: SyncDriver = SyncDriver(DrmDriver {
+    load: None,
+    open: None,
+    postclose: None,
+    unload: None,
+    release: Some(drm_release),
+    debugfs_init: None,
+    gem_prime_import: None,
+    prime_dma_device: None,
+    gem_prime_import_mapping: None,
+    major: super::panthor::VERSION.numbers[0],
+    minor: super::panthor::VERSION.numbers[1],
+    patchlevel: super::panthor::VERSION.numbers[2],
+    name: super::panthor::VERSION.name.as_ptr().cast_mut(),
+    desc: super::panthor::VERSION.description.as_ptr().cast_mut(),
+    driver_features: DRIVER_GEM
+        | DRIVER_MODESET
+        | DRIVER_ATOMIC
+        | DRIVER_RENDER
+        | super::DRIVER_SYNCOBJ
+        | super::DRIVER_SYNCOBJ_TIMELINE,
+});
+
+#[cfg(feature = "panthor")]
+pub(super) fn is_panthor(open: &OpenFile) -> bool {
+    // SAFETY: The open file pins both immutable links and the device driver.
+    let driver = unsafe { (*(*(*open.as_ptr()).minor).dev).driver };
+    is_panthor_driver(driver)
+}
+
+#[cfg(feature = "panthor")]
+pub(super) fn is_panthor_driver(driver: *const DrmDriver) -> bool {
+    ptr::eq(driver, &PANTHOR_DRIVER.0)
+}
 
 static SOFTWARE_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     load: None,
@@ -233,6 +270,8 @@ impl DeviceRef {
                 &DRM_DRIVER.0,
                 ptr::from_ref(&gpu.prime_dma).cast_mut().cast(),
             ),
+            #[cfg(feature = "panthor")]
+            None if ax_driver::mali::properties().is_some() => (&PANTHOR_DRIVER.0, ptr::null_mut()),
             None => (&SOFTWARE_DRIVER.0, ptr::null_mut()),
         };
         // SAFETY: The driver is static. The core retains the parent through
@@ -419,17 +458,21 @@ fn open_kms(render: &RenderSession) -> Option<(KmsPrivate, Vec<u32>)> {
 }
 fn display_kms(session: DisplaySession) -> Option<(KmsPrivate, Vec<u32>)> {
     let (topology, _) = session.snapshot().ok()?;
-    let (output, formats) = topology
+    let (output, kind, formats) = topology
         .outputs
         .iter()
         .filter(|output| output.connection == transaction::ConnectionState::Connected)
         .find_map(|output| {
             kms::scanout_formats(&topology, output.id)
                 .ok()
-                .map(|formats| (output.id, formats))
+                .map(|formats| (output.id, output.kind, formats))
         })?;
     let kms = KmsPrivate {
         output,
+        connector_type: match kind {
+            ax_graphics::rdif_display::OutputKind::Hdmi => DRM_MODE_CONNECTOR_HDMIA,
+            _ => DRM_MODE_CONNECTOR_VIRTUAL,
+        },
         cursor: kms::CursorPlane::discover(&session, output),
         session,
         scanout: RtSpinLock::new([kms::Binding::default(); 2]),
@@ -470,7 +513,7 @@ unsafe fn init_kms(drm: *mut DrmDevice, private: &KmsPrivate, formats: &[u32]) -
             drm,
             connector,
             ptr::addr_of!(CONNECTOR_FUNCS),
-            DRM_MODE_CONNECTOR_VIRTUAL as i32,
+            private.connector_type as i32,
         );
         if ret != 0 {
             return ret;
@@ -498,13 +541,17 @@ unsafe fn init_kms(drm: *mut DrmDevice, private: &KmsPrivate, formats: &[u32]) -
 ///
 /// `drm` must be null or remain live for the returned borrow.
 pub(super) unsafe fn private_from_device<'a>(drm: *mut DrmDevice) -> Option<&'a DriverPrivate> {
+    if drm.is_null() {
+        return None;
+    }
     // SAFETY: The caller holds the live device. The immutable driver table
     // identifies the type of the private Arc installed before publication.
     unsafe {
-        if drm.is_null()
-            || (!ptr::eq((*drm).driver, &DRM_DRIVER.0)
-                && !ptr::eq((*drm).driver, &SOFTWARE_DRIVER.0))
-        {
+        let driver = (*drm).driver;
+        let known = ptr::eq(driver, &DRM_DRIVER.0) || ptr::eq(driver, &SOFTWARE_DRIVER.0);
+        #[cfg(feature = "panthor")]
+        let known = known || is_panthor_driver(driver);
+        if !known {
             return None;
         }
         (*drm).dev_private.cast::<DriverPrivate>().as_ref()

@@ -1,0 +1,5 @@
+# Use with the Linkr USB handoff and a RAM-only desktop or input probe.
+target = "aarch64-unknown-none-softfloat"
+features = ["boot-splash", "graphics", "input", "usb", "linkr-input", "ax-driver/se3588-hdmi"]
+log = "Info"
+max_cpu_num = 4

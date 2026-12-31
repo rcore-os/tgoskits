@@ -22,7 +22,7 @@ use crate::{StarryError, StarryResult, sync::Mutex};
 /// Ordinary linear mappings are unrestricted. Device payload mappings use a
 /// data-only policy so a later `mprotect` cannot recreate an executable or
 /// writable alias that the device did not approve.
-#[cfg(feature = "ivshmem")]
+#[cfg(any(feature = "ivshmem", feature = "panthor"))]
 #[derive(Clone, Copy)]
 enum LinearAccessPolicy {
     ReadOnly,
@@ -61,7 +61,7 @@ pub struct LinearBackend {
     /// process address space, preventing use-after-free when the fd is closed
     /// before `munmap`.
     anchor: Option<Arc<dyn core::any::Any + Send + Sync>>,
-    #[cfg(feature = "ivshmem")]
+    #[cfg(any(feature = "ivshmem", feature = "panthor"))]
     access_policy: Option<LinearAccessPolicy>,
 }
 
@@ -111,7 +111,7 @@ impl LinearBackend {
     }
 
     pub(crate) fn maximum_mapping_flags(&self, current: MappingFlags) -> MappingFlags {
-        #[cfg(feature = "ivshmem")]
+        #[cfg(any(feature = "ivshmem", feature = "panthor"))]
         {
             let Some(access_policy) = self.access_policy else {
                 return current;
@@ -129,14 +129,14 @@ impl LinearBackend {
             };
             attributes | permissions
         }
-        #[cfg(not(feature = "ivshmem"))]
+        #[cfg(not(any(feature = "ivshmem", feature = "panthor")))]
         {
             current
         }
     }
 
     pub(crate) fn check_mprotect_flags(&self, flags: MappingFlags) -> StarryResult {
-        #[cfg(feature = "ivshmem")]
+        #[cfg(any(feature = "ivshmem", feature = "panthor"))]
         {
             if self.access_policy.is_none() {
                 return Ok(());
@@ -153,7 +153,7 @@ impl LinearBackend {
                 Err(StarryError::PermissionDenied)
             }
         }
-        #[cfg(not(feature = "ivshmem"))]
+        #[cfg(not(any(feature = "ivshmem", feature = "panthor")))]
         {
             let _ = flags;
             Ok(())
@@ -274,7 +274,7 @@ impl MappingExecution for LinearBackend {
             shared: self.shared,
             page_objects: self.page_objects.clone(),
             anchor: self.anchor.clone(),
-            #[cfg(feature = "ivshmem")]
+            #[cfg(any(feature = "ivshmem", feature = "panthor"))]
             access_policy: self.access_policy,
         }))
     }
@@ -309,7 +309,7 @@ impl MappingOperation {
             shared,
             page_objects: Arc::new(Mutex::new(BTreeMap::new())),
             anchor: None,
-            #[cfg(feature = "ivshmem")]
+            #[cfg(any(feature = "ivshmem", feature = "panthor"))]
             access_policy: None,
         })
     }
@@ -327,12 +327,12 @@ impl MappingOperation {
             shared,
             page_objects: Arc::new(Mutex::new(BTreeMap::new())),
             anchor: Some(anchor),
-            #[cfg(feature = "ivshmem")]
+            #[cfg(any(feature = "ivshmem", feature = "panthor"))]
             access_policy: None,
         })
     }
 
-    #[cfg(feature = "ivshmem")]
+    #[cfg(any(feature = "ivshmem", feature = "panthor"))]
     pub(crate) fn new_linear_anchored_device_read_only(
         start: VirtAddr,
         start_paddr: PhysAddr,
@@ -350,7 +350,7 @@ impl MappingOperation {
         })
     }
 
-    #[cfg(feature = "ivshmem")]
+    #[cfg(any(feature = "ivshmem", feature = "panthor"))]
     pub(crate) fn new_linear_anchored_device_read_write(
         start: VirtAddr,
         start_paddr: PhysAddr,

@@ -1147,6 +1147,7 @@ dependencies = [
  "intel-hda",
  "irq-framework",
  "log",
+ "mali-csf",
  "mmio-api",
  "motorcomm-yt6801",
  "nvme-driver",
@@ -1174,6 +1175,7 @@ dependencies = [
  "rdrive-macros",
  "realtek-rtl8125",
  "riscv_goldfish",
+ "rk3588-hdmi",
  "rk3588-pci",
  "rockchip-jpeg",
  "rockchip-npu",
@@ -5872,6 +5874,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mali-csf"
+version = "0.1.0"
+dependencies = [
+ "dma-api",
+ "mmio-api",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8071,6 +8082,13 @@ dependencies = [
  "axvm-types",
  "bitmaps",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rk3588-hdmi"
+version = "0.1.0"
+dependencies = [
+ "mmio-api",
 ]
 
 [[package]]

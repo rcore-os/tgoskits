@@ -72,10 +72,13 @@ impl OutputObjects {
                 return status;
             }
             let clips = (*dev).mode_config.prop_fb_damage_clips;
-            if !clips.is_null()
-                && (*dev).driver_features & crate::compat::drm::display::mode_object::DRIVER_RENDER
-                    == 0
-            {
+            // Panthor shares the damage-aware scanout path with simple displays.
+            let damage = (*dev).driver_features
+                & crate::compat::drm::display::mode_object::DRIVER_RENDER
+                == 0;
+            #[cfg(feature = "panthor")]
+            let damage = damage || crate::compat::drm::device::is_panthor_driver((*dev).driver);
+            if !clips.is_null() && damage {
                 crate::compat::drm::display::mode_object::drm_object_attach_property(
                     &raw mut self.plane.base,
                     clips,

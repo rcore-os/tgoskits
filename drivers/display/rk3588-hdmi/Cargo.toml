@@ -1,0 +1,12 @@
+[package]
+name = "rk3588-hdmi"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RK3588 VOP2 VP0, HDMI QP and HDPTX0 1080p60 display startup"
+categories = ["embedded", "hardware-support", "no-std"]
+
+[dependencies]
+mmio-api.workspace = true

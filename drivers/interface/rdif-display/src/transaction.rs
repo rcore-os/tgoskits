@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 pub use rdif_base::operation::{Completion, OperationId, Submission, SubmitError};
-pub use rdif_image::{Damage, ImageFormat, ImageLayout, ImageMapping, Point, Rect, Size};
+pub use rdif_image::{
+    Damage, DmaMapping, ImageFormat, ImageLayout, ImageMapping, Point, Rect, Size,
+};
 
 use crate::OutputId;
 
@@ -713,8 +715,23 @@ pub enum DisplayError {
 pub trait CpuImage: Send + Sync {
     /// Accessible extent, in bytes, stable for this object's lifetime.
     fn byte_len(&self) -> usize;
-    /// Read a single aligned XRGB8888 pixel, returning zero outside the backing.
+    /// Read a single aligned 32-bit pixel in the image's format, or zero
+    /// outside the backing. Preserve the alpha byte of ARGB8888 images.
     fn read_pixel(&self, index: usize) -> u32;
+
+    /// Optional device-readable view of these same bytes. A presenter must
+    /// acquire a DMA read lease in the mapping's own device scope, validate
+    /// the layout, and retain the lease until the device has stopped reading.
+    fn dma_read_view(&self) -> Option<&DmaMapping> {
+        None
+    }
+
+    /// Read consecutive pixels with the same out-of-bounds semantics.
+    fn read_pixels(&self, start: usize, out: &mut [u32]) {
+        for (i, pixel) in out.iter_mut().enumerate() {
+            *pixel = self.read_pixel(start.saturating_add(i));
+        }
+    }
 }
 
 /// Display capability of a single device owner. This interface does not

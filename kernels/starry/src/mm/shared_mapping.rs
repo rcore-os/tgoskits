@@ -170,6 +170,27 @@ impl SharedMapping {
         writable: bool,
         uncached: bool,
     ) -> Self {
+        let flags = if uncached {
+            MappingFlags::UNCACHED
+        } else {
+            MappingFlags::empty()
+        };
+        Self::restricted_linear(range, owner, writable, flags)
+    }
+
+    /// The only user-visible register page is read-only Device memory.
+    #[cfg(feature = "panthor")]
+    pub(crate) fn readonly_registers(range: PhysAddrRange, owner: BackingOwner) -> Self {
+        Self::restricted_linear(range, owner, false, MappingFlags::DEVICE)
+    }
+
+    #[cfg(any(feature = "ivshmem", feature = "panthor"))]
+    fn restricted_linear(
+        range: PhysAddrRange,
+        owner: BackingOwner,
+        writable: bool,
+        flags: MappingFlags,
+    ) -> Self {
         Self::new(move |placement| {
             if range.is_empty() {
                 return Err(StarryError::InvalidInput);
@@ -195,11 +216,7 @@ impl SharedMapping {
             };
             Ok(SharedMappingParts {
                 length,
-                flags: if uncached {
-                    MappingFlags::UNCACHED
-                } else {
-                    MappingFlags::empty()
-                },
+                flags,
                 backend,
             })
         })

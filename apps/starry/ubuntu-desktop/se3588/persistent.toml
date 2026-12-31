@@ -1,0 +1,5 @@
+# Use an initramfs root and explicit eMMC storage for the test account.
+target = "aarch64-unknown-none-softfloat"
+features = ["local-terminal", "graphics", "input", "usb", "linkr-input", "se3588-panthor", "ax-driver/se3588-hdmi", "ax-driver/rockchip-sdhci", "ext4"]
+log = "Info"
+max_cpu_num = 8

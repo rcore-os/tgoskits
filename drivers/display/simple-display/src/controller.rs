@@ -1,6 +1,11 @@
-//! Fixed primary plane. All validation and allocation precedes the first store.
-use alloc::{sync::Arc, vec, vec::Vec};
+//! Fixed primary and optional independent cursor. Validate before writing.
+mod cursor;
+mod validation;
 
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use core::num::NonZeroU64;
+
+use cursor::CURSOR;
 use rdif_display::{OutputId, OutputKind, transaction::*};
 use rdif_image::{FourCc, RowPadding};
 
@@ -12,20 +17,83 @@ const PRIMARY: LayerId = LayerId::new(1);
 
 pub(super) struct View {
     id: DisplayImageId,
+    layer: LayerId,
     image: Arc<dyn CpuImage>,
     offset: usize,
     pitch: usize,
 }
 
 impl View {
+    fn source(&self) -> Source<'_> {
+        Source {
+            image: self.image.as_ref(),
+            offset: self.offset,
+            pitch: self.pitch,
+        }
+    }
+
     pub(super) fn read(&self, x: usize, y: usize) -> u32 {
         self.image.read_pixel(self.offset + y * self.pitch + x)
     }
 }
 
+/// Selection made after the optional presenter consumes a transaction.
+pub enum Presentation {
+    /// The alternate primary handled the complete update.
+    Presented,
+    /// The original aperture is active. Update the requested damage.
+    Cpu,
+    /// Retire the alternate primary and rebuild the original aperture in full.
+    Fallback,
+}
+
+/// An optional synchronous primary. It receives validated damage and owns
+/// any alternate scanout storage until the controller stops using it.
+pub trait Presenter: Send {
+    /// On return, all source reads are finished. CPU fallback requires
+    /// confirmation that the original aperture is active again.
+    fn present(
+        &mut self,
+        source: Option<Source<'_>>,
+        damage: &[Rect],
+    ) -> Result<Presentation, DisplayError>;
+
+    /// Fixed size of an independently positioned, premultiplied ARGB plane.
+    /// A presenter advertising a cursor must keep it usable in CPU fallback.
+    fn cursor_size(&self) -> Option<Size> {
+        None
+    }
+
+    /// Copy the new shape, move the existing shape or stop its scanout.
+    /// Positions are the top left of the image, including any offscreen
+    /// portion. The caller retains no obligation to keep source data stable.
+    fn cursor(&mut self, _update: CursorUpdate<'_>) -> Result<(), DisplayError> {
+        Err(DisplayError::Unsupported)
+    }
+}
+
+/// One cursor update, independent of the primary's damage.
+pub enum CursorUpdate<'a> {
+    /// Copy all pixels before returning. The caller has applied the hotspot.
+    Set(Source<'a>, Point),
+    /// Reposition the copied pixels without rereading the client buffer.
+    Move(Point),
+    /// Stop showing the current cursor image.
+    Hide,
+}
+
+/// A validated XRGB8888 primary or ARGB8888 cursor. Pitch and offset are in pixels.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub image: &'a dyn CpuImage,
+    pub offset: usize,
+    pub pitch: usize,
+}
+
 /// Single-output controller over a permanently reserved platform aperture.
 pub struct FixedOutput {
     target: SimpleDisplay,
+    presenter: Option<Box<dyn Presenter>>,
     clean: Option<fn(usize, usize)>,
     topology: DisplayTopology,
     state: DisplayState,
@@ -33,11 +101,23 @@ pub struct FixedOutput {
     retired: Vec<ImageUseId>,
     serial: u64,
     stopped: bool,
+    lost: bool,
+    failure: Option<Completion<CommitId, DisplayError>>,
+    cpu_only: bool,
 }
 
 impl FixedOutput {
     /// The optional callback cleans the supplied virtual address range after writes.
     pub fn new(target: SimpleDisplay, clean: Option<fn(usize, usize)>) -> Self {
+        Self::with_kind(target, clean, OutputKind::Unknown)
+    }
+
+    /// Bind a fixed scanout to the connector identified by the platform.
+    pub fn with_kind(
+        target: SimpleDisplay,
+        clean: Option<fn(usize, usize)>,
+        kind: OutputKind,
+    ) -> Self {
         let size = target.layout().size();
         let mode = Mode::Virtual(VirtualMode {
             size,
@@ -47,7 +127,7 @@ impl FixedOutput {
             outputs: vec![OutputInfo {
                 id: OUTPUT,
                 connection: ConnectionState::Connected,
-                kind: OutputKind::Unknown,
+                kind,
                 modes: vec![ModeInfo {
                     mode,
                     preferred: true,
@@ -89,6 +169,7 @@ impl FixedOutput {
         };
         Self {
             target,
+            presenter: None,
             clean,
             topology,
             state,
@@ -96,15 +177,35 @@ impl FixedOutput {
             retired: Vec::new(),
             serial: 0,
             stopped: false,
+            lost: false,
+            failure: None,
+            cpu_only: false,
         }
     }
-    /// Whether a synchronous commit still has retirement events to deliver.
+    /// Install a platform presenter before importing images or committing.
+    ///
+    /// # Panics
+    /// Panics on a second installation or after the controller was used.
+    pub fn with_presenter(mut self, presenter: Box<dyn Presenter>) -> Self {
+        assert!(self.presenter.is_none() && self.serial == 0 && !self.stopped);
+        if let Some(size) = presenter.cursor_size()
+            && size.width > 0
+            && size.height > 0
+        {
+            self.add_cursor(size);
+        }
+        self.presenter = Some(presenter);
+        self
+    }
+
+    /// Whether a commit still has completion or retirement events to deliver.
     pub fn pending(&self) -> bool {
-        !self.retired.is_empty()
+        self.failure.is_some() || !self.retired.is_empty()
     }
     /// Revoke access before dropping the retained source images.
     pub fn stop(&mut self) {
         self.stopped = true;
+        self.presenter = None;
         self.views.clear();
     }
     /// Whether all writes have ceased.
@@ -116,138 +217,51 @@ impl FixedOutput {
         self.serial = self.serial.checked_add(1).ok_or(DisplayError::DeviceLost)?;
         Ok(self.serial)
     }
-    fn layout(&self, layout: &ImageLayout, len: u64) -> Result<(), DisplayError> {
-        if layout.size != self.target.layout().size()
-            || layout.format != ImageFormat::linear(FourCc::XRGB8888)
-        {
-            return Err(DisplayError::Unsupported);
-        }
-        layout
-            .validate_linear(&[len], RowPadding::VisibleExtent)
-            .map_err(|_| DisplayError::InvalidImage)?;
-        let plane = layout.planes[0];
-        if !plane.offset.is_multiple_of(4) || !plane.stride.is_multiple_of(4) {
-            return Err(DisplayError::InvalidImage);
-        }
-        Ok(())
-    }
-    fn full(&self) -> Rect {
-        Rect {
-            origin: Point { x: 0, y: 0 },
-            size: self.target.layout().size(),
-        }
-    }
-    fn validate(
-        &self,
-        t: &DisplayTransaction,
-        candidates: &[ImageCandidate],
-    ) -> Result<(), DisplayError> {
-        use DisplayError::{InvalidObject, InvalidState, Unsupported};
-        if self.stopped {
-            return Err(DisplayError::DeviceLost);
-        }
-        t.validate_intent().map_err(|_| InvalidState)?;
-        if t.policy != CommitPolicy::Ordered {
-            return Err(Unsupported);
-        }
-        let mut connected = self.state.outputs[0].pipeline.is_some();
-        for change in &t.outputs {
-            connected = match change {
-                OutputChange::Bind {
-                    output: OUTPUT,
-                    pipeline: PIPE,
-                } => true,
-                OutputChange::Unbind(OUTPUT) => false,
-                _ => return Err(InvalidObject),
-            };
-        }
-        let mut active = matches!(
-            self.state.pipelines[0].config,
-            PipelineConfig::Active { .. }
-        );
-        for change in &t.pipelines {
-            active = match change {
-                PipelineChange::SetMode {
-                    pipeline: PIPE,
-                    mode,
-                } if *mode == self.topology.pipelines[0].modes[0] => true,
-                PipelineChange::Disable(PIPE) => false,
-                _ => return Err(Unsupported),
-            };
-        }
-        let mut visible = matches!(self.state.layers[0].config, LayerConfig::Surface { .. });
-        let mut candidate = candidates;
-        let full = self.full();
-        for change in &t.layers {
-            let damage = match change {
-                LayerChange::Disable(PRIMARY) => {
-                    visible = false;
-                    continue;
-                }
-                LayerChange::Surface {
-                    layer: PRIMARY,
-                    change: SurfaceChange::Set { state, damage },
-                } => {
-                    if state.pipeline != PIPE
-                        || state.geometry.destination != full
-                        || state.geometry.source
-                            != (Crop {
-                                x: 0,
-                                y: 0,
-                                width: full.size.width.checked_mul(65536).ok_or(Unsupported)?,
-                                height: full.size.height.checked_mul(65536).ok_or(Unsupported)?,
-                            })
-                        || state.composition
-                            != (Composition {
-                                z_order: 0,
-                                alpha: u16::MAX,
-                                blend: BlendMode::Opaque,
-                            })
-                    {
-                        return Err(Unsupported);
-                    }
-                    match candidate {
-                        [c] if c.layer == PRIMARY => {
-                            self.layout(&c.layout, usize::MAX as u64)?;
-                            candidate = &[];
-                        }
-                        [] if self.views.iter().any(|v| v.id == state.image) => {}
-                        _ => return Err(DisplayError::InvalidImage),
-                    }
-                    visible = true;
-                    damage
-                }
-                LayerChange::Surface {
-                    layer: PRIMARY,
-                    change: SurfaceChange::Refresh(d),
-                } if visible => d,
-                _ => return Err(Unsupported),
-            };
-            if let Damage::Regions(rects) = damage {
-                for r in rects {
-                    let end = r.end().ok_or(InvalidState)?;
-                    if r.origin.x < 0
-                        || r.origin.y < 0
-                        || end.x as u32 > full.size.width
-                        || end.y as u32 > full.size.height
-                    {
-                        return Err(InvalidState);
-                    }
-                }
-            }
-        }
-        if !candidate.is_empty() || connected != active || visible != active {
-            return Err(InvalidState);
-        }
-        Ok(())
-    }
-    fn update(&mut self, t: &DisplayTransaction) -> Result<CommitId, DisplayError> {
+
+    fn update(&mut self, t: &DisplayTransaction) -> Result<Submission<CommitId>, DisplayError> {
         self.validate(t, &[])?;
-        let old = self.state.layers[0].config;
+        // No allocation or sequence exhaustion after we touch either plane.
+        self.retired
+            .try_reserve(t.layers.len())
+            .map_err(|_| DisplayError::OutOfMemory)?;
         let serial = self.next()?;
-        let Some(change) = t.layers.first() else {
-            return Ok(CommitId::new(serial));
+        let cursor = t.layers.iter().find_map(cursor::change);
+        let shape = if matches!(cursor, Some(CursorChange::Set(_))) {
+            self.next()?
+        } else {
+            serial
         };
+        let primary = t.layers.iter().find(|change| change.layer() == PRIMARY);
+        let result = (|| {
+            if let Some(command) = cursor {
+                self.update_cursor(command, shape)?;
+            }
+            if let Some(change) = primary {
+                self.update_primary(change, serial)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // A latch may have reached the display. Never return it as an
+            // unaccepted transaction, even if the first plane failed.
+            self.lost = true;
+            let operation = OperationId {
+                // One permanent aperture per owner, with no reset support.
+                device: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(serial).expect("serial starts at one"),
+            };
+            self.failure = Some(Completion {
+                operation,
+                result: Err(error),
+            });
+            return Ok(Submission::Pending(operation));
+        }
+        Ok(Submission::Complete(CommitId::new(serial)))
+    }
+
+    fn update_primary(&mut self, change: &LayerChange, serial: u64) -> Result<(), DisplayError> {
+        let old = self.state.layers[0].config;
         let full = self.full();
         let (config, damage) = match change {
             LayerChange::Disable(_) => (LayerConfig::Disabled, &Damage::Full),
@@ -280,23 +294,38 @@ impl FixedOutput {
             } => (old, damage),
             _ => return Err(DisplayError::Unsupported),
         };
-        if let LayerConfig::Surface { usage, .. } = old
+        let retiring = if let LayerConfig::Surface { usage, .. } = old
             && old != config
         {
-            self.retired
-                .try_reserve(1)
-                .map_err(|_| DisplayError::OutOfMemory)?;
-            self.retired.push(usage);
-        }
+            Some(usage)
+        } else {
+            None
+        };
         let source = match config {
             LayerConfig::Surface { state, .. } => self.views.iter().find(|v| v.id == state.image),
             _ => None,
         };
-        let regions = match damage {
+        let mut regions = match damage {
             Damage::Unchanged => &[][..],
             Damage::Full => core::slice::from_ref(&full),
             Damage::Regions(r) => r.as_slice(),
         };
+        if !regions.is_empty()
+            && !self.cpu_only
+            && let Some(presenter) = self.presenter.as_mut()
+        {
+            let view = source.map(View::source);
+            match presenter.present(view, regions)? {
+                Presentation::Presented => regions = &[],
+                Presentation::Cpu => {}
+                // The alternate primary was retired. The previous CPU image
+                // may be older than damage, so rebuild the whole aperture.
+                Presentation::Fallback => {
+                    self.cpu_only = true;
+                    regions = core::slice::from_ref(&full);
+                }
+            }
+        }
         for &region in regions {
             self.target.blit(rdif_blit::Surface {
                 image: source,
@@ -310,6 +339,9 @@ impl FixedOutput {
                 );
             }
         }
+        if let Some(usage) = retiring {
+            self.retired.push(usage);
+        }
         self.state.layers[0].config = config;
         self.state.outputs[0].pipeline = source.map(|_| PIPE);
         self.state.pipelines[0].config = if source.is_some() {
@@ -319,7 +351,7 @@ impl FixedOutput {
         } else {
             PipelineConfig::Disabled
         };
-        Ok(CommitId::new(serial))
+        Ok(())
     }
 }
 
@@ -340,10 +372,10 @@ impl DisplayController for FixedOutput {
         image: Arc<dyn CpuImage>,
         layout: &ImageLayout,
     ) -> Result<DisplayImageId, DisplayError> {
-        if self.stopped {
+        if self.stopped || self.lost {
             return Err(DisplayError::DeviceLost);
         }
-        self.layout(layout, image.byte_len() as u64)?;
+        let layer = self.layout(layout, image.byte_len() as u64)?;
         self.views
             .try_reserve(1)
             .map_err(|_| DisplayError::OutOfMemory)?;
@@ -351,6 +383,7 @@ impl DisplayController for FixedOutput {
         let plane = layout.planes[0];
         self.views.push(View {
             id,
+            layer,
             image,
             offset: plane.offset as usize / 4,
             pitch: plane.stride as usize / 4,
@@ -367,7 +400,11 @@ impl DisplayController for FixedOutput {
         })
     }
     fn release_image(&mut self, id: DisplayImageId) -> Result<Submission<()>, DisplayError> {
-        if matches!(self.state.layers[0].config,LayerConfig::Surface{state,..} if state.image==id) {
+        if self.state.layers.iter().any(|l| match l.config {
+            LayerConfig::Surface { state, .. } => state.image == id,
+            LayerConfig::Cursor { state, .. } => state.image == id,
+            LayerConfig::Disabled => false,
+        }) {
             return Err(DisplayError::Busy);
         }
         let index = self
@@ -386,10 +423,12 @@ impl DisplayController for FixedOutput {
         request: DisplayTransaction,
     ) -> Result<Submission<CommitId>, SubmitError<DisplayTransaction, DisplayError>> {
         self.update(&request)
-            .map(Submission::Complete)
             .map_err(|error| SubmitError::Rejected { request, error })
     }
     fn service(&mut self, sink: &mut dyn DisplayEventSink) -> Result<(), DisplayError> {
+        if let Some(completion) = self.failure.take() {
+            sink.publish(DisplayEvent::CommitCompleted(completion));
+        }
         for usage in self.retired.drain(..) {
             sink.publish(DisplayEvent::Retired(usage))
         }
@@ -415,6 +454,39 @@ mod tests {
         }
     }
 
+    struct Pointer(Arc<AtomicUsize>);
+
+    impl Presenter for Pointer {
+        fn present(
+            &mut self,
+            _: Option<super::Source<'_>>,
+            _: &[Rect],
+        ) -> Result<Presentation, DisplayError> {
+            // The alternate primary may retire before the first pointer
+            // update. Its independent cursor must remain installed.
+            Ok(Presentation::Fallback)
+        }
+
+        fn cursor_size(&self) -> Option<Size> {
+            Some(Size {
+                width: 2,
+                height: 2,
+            })
+        }
+
+        fn cursor(&mut self, update: CursorUpdate<'_>) -> Result<(), DisplayError> {
+            let step = self.0.fetch_add(1, Ordering::Relaxed);
+            match (step, update) {
+                (0, CursorUpdate::Set(view, Point { x: 0, y: 1 })) => {
+                    assert_eq!(view.image.read_pixel(view.offset + view.pitch), 5);
+                }
+                (1, CursorUpdate::Move(Point { x: -1, y: 0 })) | (2, CursorUpdate::Hide) => {}
+                _ => panic!("unexpected cursor transition"),
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn replacement_and_damage_preserve_padding_and_reject_partial_updates() {
         let mut pixels = [42u32; 6];
@@ -426,7 +498,9 @@ mod tests {
         // SAFETY: the controller is dropped before this aligned allocation,
         // and no other writer accesses it during any transaction.
         let target = unsafe { SimpleDisplay::new(pixels.as_mut_ptr() as usize, scanout) }.unwrap();
-        let mut controller = FixedOutput::new(target, None);
+        let pointer = Arc::new(AtomicUsize::new(0));
+        let mut controller =
+            FixedOutput::new(target, None).with_presenter(Box::new(Pointer(pointer.clone())));
         let layout = ImageLayout {
             size,
             format: ImageFormat::linear(FourCc::XRGB8888),
@@ -521,5 +595,132 @@ mod tests {
             controller.release_image(image),
             Ok(Submission::Complete(()))
         ));
+        let cursor = controller
+            .topology()
+            .layers
+            .iter()
+            .find(|l| matches!(l.capabilities, LayerCapabilities::Cursor(_)))
+            .unwrap()
+            .id;
+        let mut cursor_layout = layout.clone();
+        cursor_layout.format = ImageFormat::linear(FourCc::ARGB8888);
+        let shape = controller
+            .import_cpu_image(source.clone(), &cursor_layout)
+            .unwrap();
+        let set = |image| LayerChange::Cursor {
+            layer: cursor,
+            change: CursorChange::Set(CursorState {
+                pipeline: PIPE,
+                image,
+                position: Point { x: 0, y: 1 },
+                hotspot: Point { x: 0, y: 0 },
+            }),
+        };
+        t.outputs.clear();
+        t.pipelines.clear();
+        // A modeset can supply both unpublished images in either order.
+        // Validation must not consume a slot or publish a partial update.
+        t.layers.push(set(shape));
+        let mut candidates = [
+            ImageCandidate {
+                layer: cursor,
+                resource: 8,
+                layout: cursor_layout,
+            },
+            ImageCandidate {
+                layer: PRIMARY,
+                resource: 9,
+                layout: layout.clone(),
+            },
+        ];
+        controller.check(&t, &candidates).unwrap();
+        candidates[0].layer = PRIMARY;
+        assert!(controller.check(&t, &candidates).is_err());
+        t.layers[0] = LayerChange::Surface {
+            layer: PRIMARY,
+            change: SurfaceChange::Refresh(Damage::Regions(vec![bad])),
+        };
+        t.layers.reverse();
+        assert_eq!(controller.update(&t), Err(DisplayError::InvalidState));
+        t.layers = vec![set(next)];
+        assert_eq!(controller.update(&t), Err(DisplayError::InvalidImage));
+        assert_eq!(pointer.load(Ordering::Relaxed), 0);
+        t.layers[0] = set(shape);
+        controller.update(&t).unwrap();
+        assert!(matches!(
+            controller.release_image(shape),
+            Err(DisplayError::Busy)
+        ));
+        let reads = source.0.load(Ordering::Relaxed);
+        t.layers[0] = LayerChange::Cursor {
+            layer: cursor,
+            change: CursorChange::Move(Point { x: -1, y: 0 }),
+        };
+        controller.update(&t).unwrap();
+        t.layers[0] = LayerChange::Cursor {
+            layer: cursor,
+            change: CursorChange::Hide,
+        };
+        controller.update(&t).unwrap();
+        assert_eq!(pointer.load(Ordering::Relaxed), 3);
+        assert_eq!(source.0.load(Ordering::Relaxed), reads);
+        assert!(matches!(
+            controller.release_image(shape),
+            Ok(Submission::Complete(()))
+        ));
+    }
+
+    #[test]
+    fn failed_latch_is_accepted_once_and_prevents_replay() {
+        struct Latch;
+        impl Presenter for Latch {
+            fn present(
+                &mut self,
+                _: Option<super::Source<'_>>,
+                _: &[Rect],
+            ) -> Result<Presentation, DisplayError> {
+                Err(DisplayError::DeviceLost)
+            }
+        }
+        #[derive(Default)]
+        struct Sink(Vec<DisplayEvent>);
+        impl DisplayEventSink for Sink {
+            fn publish(&mut self, event: DisplayEvent) {
+                self.0.push(event);
+            }
+        }
+
+        let mut pixel = 0_u32;
+        let size = Size {
+            width: 1,
+            height: 1,
+        };
+        let layout = Scanout::new(size, 4, FourCc::XRGB8888, 4).unwrap();
+        // SAFETY: The aligned stack pixel outlives the exclusive controller.
+        let target =
+            unsafe { SimpleDisplay::new(core::ptr::addr_of_mut!(pixel) as usize, layout) }.unwrap();
+        let mut controller = FixedOutput::new(target, None).with_presenter(Box::new(Latch));
+        let t = DisplayTransaction {
+            outputs: vec![],
+            pipelines: vec![],
+            layers: vec![LayerChange::Disable(PRIMARY)],
+            policy: CommitPolicy::Ordered,
+        };
+        let Ok(Submission::Pending(operation)) = controller.submit(t.clone()) else {
+            panic!("an attempted latch must retain its completion");
+        };
+        assert!(controller.pending());
+        assert_eq!(controller.check(&t, &[]), Err(DisplayError::DeviceLost));
+        let mut sink = Sink::default();
+        controller.service(&mut sink).unwrap();
+        controller.service(&mut sink).unwrap();
+        assert!(!controller.pending());
+        assert_eq!(
+            sink.0,
+            [DisplayEvent::CommitCompleted(Completion {
+                operation,
+                result: Err(DisplayError::DeviceLost),
+            })]
+        );
     }
 }

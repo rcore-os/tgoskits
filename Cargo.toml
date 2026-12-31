@@ -300,6 +300,7 @@ rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
 simple-display = { version = "0.1", path = "drivers/display/simple-display" }
+rk3588-hdmi = { version = "0.1", path = "drivers/display/rk3588-hdmi" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }
@@ -315,6 +316,7 @@ rdif-serial = { version = "0.10", path = "drivers/interface/rdif-serial" }
 rdif-vsock = { version = "0.3", path = "drivers/interface/rdif-vsock" }
 rk3588-pci = { version = "0.2", path = "drivers/pci/rk3588-pci" }
 rockchip-npu = { version = "0.7", path = "drivers/npu/rockchip-npu" }
+mali-csf = { version = "0.1", path = "drivers/gpu/mali-csf" }
 rockchip-rga = { version = "0.3", path = "drivers/gpu/rockchip-rga" }
 rockchip-jpeg = { version = "0.2", path = "drivers/vpu/rockchip-jpeg" }
 cv181x-clock = { version = "0.1", path = "drivers/soc/cv181x-clock" }

@@ -77,7 +77,17 @@ unsafe fn dispatch(
     if (cmd >> 8) & 0xff != u32::from(b'd') {
         return -ENOTTY;
     }
-    let Some(request) = table::lookup(cmd) else {
+    #[cfg(feature = "panthor")]
+    let panthor = super::device::is_panthor(&open.core);
+    #[cfg(feature = "panthor")]
+    let lookup = if panthor && (0x40..0xa0).contains(&(cmd as u8)) {
+        table::panthor(cmd)
+    } else {
+        table::lookup(cmd)
+    };
+    #[cfg(not(feature = "panthor"))]
+    let lookup = table::lookup(cmd);
+    let Some(request) = lookup else {
         return -EINVAL;
     };
     envelope::with_ioctl_payload(cmd, request.cmd, read, write, |payload| {
@@ -93,7 +103,16 @@ unsafe fn dispatch(
         } else {
             super::device::SOFTWARE_VERSION
         };
+        #[cfg(feature = "panthor")]
+        let version = if panthor {
+            super::panthor::VERSION
+        } else {
+            version
+        };
         match request.handler {
+            #[cfg(feature = "panthor")]
+            Handler::Panthor => super::panthor::handle(current, open, request.cmd, payload)
+                .map_or_else(|error| error, |()| 0),
             Handler::Version => version
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),

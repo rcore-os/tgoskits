@@ -1,5 +1,7 @@
 # Ubuntu Desktop 的 Wayland 启动
 
+在 SE3588 真板上运行 Ubuntu 22.04 ARM64 的 Xorg 和 Xfce 组件，请参阅 [SE3588 图形实验](se3588/README.md)。下文介绍 x86_64 的 QEMU 路径。
+
 本配置用 Starry 内核直接启动已有的 Ubuntu Desktop 系统盘。`MemoryFs`、设备节点、文件打开上下文和网络接口的兼容性修复共同服务于原装 GNOME、终端和 Firefox；用户态程序使用发行版或 Mozilla 的原始二进制。
 
 ## 1. 运行条件

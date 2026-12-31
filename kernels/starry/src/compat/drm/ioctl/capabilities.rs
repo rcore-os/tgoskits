@@ -39,6 +39,10 @@ fn query(open: &Client, cap: u32) -> Result<u64, i32> {
     let features = open.core.driver_features();
     match cap {
         DRM_CAP_TIMESTAMP_MONOTONIC => return Ok(1),
+        #[cfg(feature = "panthor")]
+        DRM_CAP_PRIME if super::super::device::is_panthor(&open.core) => {
+            return Ok(u64::from(DRM_PRIME_CAP_EXPORT));
+        }
         DRM_CAP_PRIME
             if features & crate::compat::drm::display::mode_object::DRIVER_RENDER == 0 =>
         {

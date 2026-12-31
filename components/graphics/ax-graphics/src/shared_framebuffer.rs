@@ -145,6 +145,18 @@ impl rdif_display::transaction::CpuImage for SharedFramebuffer {
     fn byte_len(&self) -> usize {
         self.storage.len().get()
     }
+    fn read_pixels(&self, start: usize, out: &mut [u32]) {
+        let count = out.len().min((self.byte_len() / 4).saturating_sub(start));
+        let (visible, padding) = out.split_at_mut(count);
+        padding.fill(0);
+        let src = self.cpu_address().as_ptr().cast::<u32>();
+        for (i, pixel) in visible.iter_mut().enumerate() {
+            // SAFETY: The retained aligned page run covers the validated span.
+            // Shared mappings may change between volatile loads. No Rust
+            // reference or slice is formed over the externally writable data.
+            *pixel = unsafe { src.add(start + i).read_volatile() };
+        }
+    }
     fn read_pixel(&self, index: usize) -> u32 {
         if index >= self.byte_len() / 4 {
             return 0;

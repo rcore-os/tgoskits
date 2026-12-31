@@ -6,6 +6,8 @@ extern crate axplat_arch as _;
 
 #[cfg(feature = "intel-ax210-probe")]
 mod ax210;
+#[cfg(feature = "se3588-mali")]
+mod mali;
 #[cfg(feature = "se3588-powerkey")]
 mod power_key;
 
@@ -33,6 +35,8 @@ fn primary(boot: PrimaryBoot) -> ! {
 }
 
 fn init_board() {
+    #[cfg(feature = "se3588-mali")]
+    mali::check_reset();
     #[cfg(feature = "intel-ax210-probe")]
     let options = ax210::kernel_options(platform::boot::bootargs().unwrap_or_default());
     #[cfg(feature = "se3588-wifi")]

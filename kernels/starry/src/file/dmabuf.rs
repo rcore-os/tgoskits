@@ -5,7 +5,7 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use core::ffi::c_int;
 use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, ptr};
 
-#[cfg(feature = "rknpu")]
+#[cfg(any(feature = "rknpu", feature = "panthor"))]
 use ax_alloc::PageSegment;
 use ax_alloc::{PageRequest, Placement, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
@@ -33,7 +33,7 @@ use crate::{
 
 struct DmaBufAlloc {
     buffer: ManuallyDrop<Arc<SharedBuffer>>,
-    #[cfg(feature = "rknpu")]
+    #[cfg(any(feature = "rknpu", feature = "panthor"))]
     segment: PageSegment,
     #[cfg(feature = "rknpu")]
     _quota: Option<ax_driver::rknpu::GemReservation>,
@@ -99,11 +99,11 @@ impl DmaBufFile {
             unsafe { buffer.release_after_retirement() }.map_err(|_| StarryError::BadState)?;
             return Err(StarryError::BadState);
         };
-        #[cfg(not(feature = "rknpu"))]
+        #[cfg(not(any(feature = "rknpu", feature = "panthor")))]
         let _ = segment;
         let alloc = Arc::try_new(DmaBufAlloc {
             buffer: ManuallyDrop::new(Arc::new(buffer)),
-            #[cfg(feature = "rknpu")]
+            #[cfg(any(feature = "rknpu", feature = "panthor"))]
             segment,
             #[cfg(feature = "rknpu")]
             _quota: None,
@@ -195,6 +195,26 @@ impl DmaBufFile {
             })
     }
 
+    /// Export a GPU allocation through the same storage gate as rendering.
+    #[cfg(feature = "panthor")]
+    pub(crate) fn attach_gpu_buffer(
+        &self,
+        device: &DeviceDma,
+        direction: DmaDirection,
+    ) -> Result<DmaMapping, i32> {
+        self.alloc
+            .buffer
+            .attach_with_owner(device, direction, self.alloc.clone())
+            .map_err(attachment_errno)
+    }
+
+    /// Kernel and bus-independent physical addresses. The caller must
+    /// retain the allocation throughout access to these shared bytes.
+    #[cfg(feature = "panthor")]
+    pub(crate) fn segment(&self) -> PageSegment {
+        self.alloc.segment
+    }
+
     /// Physical base address.
     #[cfg(feature = "rknpu")]
     pub fn phys_base(&self) -> usize {
@@ -205,16 +225,21 @@ impl DmaBufFile {
     ///
     /// Accelerator import paths use this to bound-check every imported buffer before
     /// an MMU-off DMA (a plane must not address past its buffer).
-    #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
+    #[cfg(any(
+        feature = "jpeg",
+        feature = "rknpu",
+        feature = "rga",
+        feature = "panthor"
+    ))]
     pub fn size(&self) -> usize {
         self.alloc.buffer.mapped_len()
     }
 }
 
-#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+#[cfg(any(feature = "jpeg", feature = "rknpu", feature = "panthor"))]
 pub(crate) use access::DmaBufAccess;
 
-#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+#[cfg(any(feature = "jpeg", feature = "rknpu", feature = "panthor"))]
 mod access {
     use alloc::vec::Vec;
 

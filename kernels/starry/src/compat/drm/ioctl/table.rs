@@ -55,6 +55,8 @@ pub(super) enum Handler {
     Noop,
     Invalid,
     Syncobj,
+    #[cfg(feature = "panthor")]
+    Panthor,
     VirtGpu,
     Gem,
     Registered(Callback),
@@ -109,6 +111,16 @@ const fn request(cmd: u32, handler: Handler, flags: u32) -> Request {
         flags,
         handler,
     }
+}
+
+#[cfg(feature = "panthor")]
+pub(super) fn panthor(cmd: u32) -> Option<Request> {
+    let canonical = super::super::panthor::request(cmd as u8)?;
+    Some(request(
+        canonical,
+        Handler::Panthor,
+        DRM_RENDER_ALLOW | DRM_ROOT_ONLY,
+    ))
 }
 
 const fn virtgpu(cmd: u32) -> Request {

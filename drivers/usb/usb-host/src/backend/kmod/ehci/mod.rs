@@ -15,10 +15,7 @@ use futures::{
 };
 use mbarrier::{mb, wmb};
 use usb_if::{
-    descriptor::{
-        ConfigurationDescriptor, DescriptorType, DeviceDescriptor, DeviceDescriptorBase,
-        EndpointDescriptor, EndpointType,
-    },
+    descriptor::{ConfigurationDescriptor, DeviceDescriptor, EndpointDescriptor, EndpointType},
     endpoint::{EndpointInfo, RequestId, TransferCompletion, TransferRequest, TransferStatus},
     err::{TransferError, USBError},
     host::{ControlSetup, hub::Speed},
@@ -628,11 +625,14 @@ struct QueueHead {
     overlay: QueueTransferDescriptor,
 }
 
+// EHCI puts the overlay immediately after the four queue-head words.
+const _: () = assert!(core::mem::offset_of!(QueueHead, overlay) == 16);
+
 impl QueueHead {
     fn async_head(addr: u32) -> Self {
         Self {
             horizontal_link: ehci_qh_link(addr),
-            endpoint_chars: (1 << 15) | (64 << 16),
+            endpoint_chars: (1 << 15) | (0b10 << 12) | (64 << 16),
             endpoint_caps: 1 << 30,
             current_qtd: 0,
             overlay: QueueTransferDescriptor::terminated(),
@@ -643,8 +643,11 @@ impl QueueHead {
         let mut endpoint_chars = (addr as u32 & 0x7f)
             | ((ep_num as u32 & 0x0f) << 8)
             | (0b10 << 12)
-            | ((max_packet_size as u32) << 16)
-            | (0x0f << 28);
+            | ((max_packet_size as u32) << 16);
+        // NAK reload applies only to the asynchronous schedule.
+        if !matches!(ep_type, EndpointType::Interrupt) {
+            endpoint_chars |= 0x0f << 28;
+        }
 
         if matches!(ep_type, EndpointType::Control) {
             endpoint_chars |= 1 << 14;
@@ -667,12 +670,13 @@ impl QueueHead {
     fn set_next_qtd(&mut self, qtd_addr: u32) {
         self.overlay.next_qtd = qtd_addr & !0x1f;
         self.overlay.alt_next_qtd = EHCI_LINK_TERMINATE;
-        self.overlay.token = 0;
+        self.overlay.token &= QtdToken::DATA_TOGGLE;
     }
 }
 
 #[derive(Clone, Copy)]
-#[repr(C, align(32))]
+// Only standalone qTD allocations require 32-byte alignment (see new_qtd).
+#[repr(C)]
 struct QueueTransferDescriptor {
     next_qtd: u32,
     alt_next_qtd: u32,
@@ -801,7 +805,6 @@ impl Ehci {
             .op_write32(PERIODICLISTBASE, self.schedule.periodic_addr());
         self.regs
             .op_write32(ASYNCLISTADDR, self.schedule.head_addr());
-        self.regs.op_write32(CONFIGFLAG, 1);
         self.regs.op_write32(
             USBSTS,
             USBSTS_USBINT
@@ -812,10 +815,12 @@ impl Ehci {
                 | USBSTS_INTERRUPT_ASYNC_ADVANCE,
         );
 
-        self.regs.op_update32(USBCMD, |cmd| {
-            cmd | USBCMD_RUN_STOP | USBCMD_ASYNC_ENABLE | USBCMD_PERIODIC_ENABLE
-        });
+        // start_transfer enables the schedules once work has been published.
+        self.regs.op_update32(USBCMD, |cmd| cmd | USBCMD_RUN_STOP);
         self.wait_until(|| self.regs.op_read32(USBSTS) & USBSTS_HALTED == 0)?;
+        // Route ports only after the EHCI engine can drive reset signalling.
+        self.regs.op_write32(CONFIGFLAG, 1);
+        let _ = self.regs.op_read32(CONFIGFLAG);
         self.kernel.delay(Duration::from_millis(100));
         Ok(())
     }
@@ -960,10 +965,16 @@ impl EhciRootHub {
 
             if matches!(self.ports[idx], PortState::Uninit) {
                 self.reset_port(port_id);
+                let status = self.regs.port_read(port_id);
+                if status.connected() && !status.enabled() && status.0 & PORT_ENABLE_CHANGE != 0 {
+                    self.kernel.delay(Duration::from_millis(100));
+                    self.reset_port(port_id);
+                }
                 self.ports[idx] = PortState::Reseted;
             }
 
             let status = self.regs.port_read(port_id);
+            log::debug!("EHCI configured {:#x}", status.0);
             if status.is_high_speed_device_ready() {
                 self.ports[idx] = PortState::Probed;
                 out.push(PortEvent::Connected(PortChangeInfo {
@@ -986,12 +997,18 @@ impl EhciRootHub {
     }
 
     fn reset_port(&self, port_id: u8) {
+        log::debug!("EHCI before reset {:#x}", self.regs.port_read(port_id).0);
         self.regs.port_update(port_id, |value| {
             (value | PORT_POWER | PORT_RESET)
-                & !(PORT_CONNECT_CHANGE | PORT_ENABLE_CHANGE | PORT_OVER_CURRENT_CHANGE)
+                & !(EhciPortStatus::PORT_ENABLED
+                    | PORT_CONNECT_CHANGE
+                    | PORT_ENABLE_CHANGE
+                    | PORT_OVER_CURRENT_CHANGE)
         });
+        let _ = self.regs.port_read(port_id);
         self.kernel.delay(Duration::from_millis(50));
         self.regs.port_update(port_id, |value| value & !PORT_RESET);
+        let _ = self.regs.port_read(port_id);
         self.kernel.delay(Duration::from_millis(20));
     }
 }
@@ -1183,15 +1200,20 @@ impl EhciDevice {
     }
 
     async fn init(&mut self) -> Result<()> {
-        let base = self.get_device_descriptor_base().await?;
+        // new_device admits only high-speed devices. EP0 is always 64 bytes
+        // at high speed, including the first request at address zero.
         self.set_address().await?;
         self.ctrl_ep
             .with_raw_mut::<EhciEndpoint, _>(|ep| ep.set_device_address(self.address));
-        self.ctrl_ep
-            .with_raw_mut::<EhciEndpoint, _>(|ep| ep.set_max_packet_size(base.max_packet_size_0));
+
         self.kernel.delay(Duration::from_millis(10));
 
         self.desc = self.ctrl_ep.get_device_descriptor().await?;
+        log::info!(
+            "EHCI device {:04x}:{:04x}",
+            self.desc.vendor_id,
+            self.desc.product_id
+        );
         self.current_config_value = Some(self.ctrl_ep.get_configuration().await?);
         for index in 0..self.desc.num_configurations {
             let config = self.ctrl_ep.get_configuration_descriptor(index).await?;
@@ -1202,14 +1224,6 @@ impl EhciDevice {
                 .await?;
         }
         Ok(())
-    }
-
-    async fn get_device_descriptor_base(&mut self) -> Result<DeviceDescriptorBase> {
-        let mut data = [0u8; 8];
-        self.ctrl_ep
-            .get_descriptor(DescriptorType::DEVICE, 0, 0, &mut data)
-            .await?;
-        Ok(unsafe { (data.as_ptr() as *const DeviceDescriptorBase).read_unaligned() })
     }
 
     async fn set_address(&mut self) -> Result<()> {
@@ -1496,7 +1510,7 @@ impl EhciEndpoint {
             device_address,
             endpoint_number(info.address.raw()),
             info.transfer_type,
-            info.max_packet_size.max(8),
+            info.max_packet_size.max(1),
         ));
 
         Ok(Self {
@@ -1514,13 +1528,6 @@ impl EhciEndpoint {
     fn set_device_address(&mut self, address: u8) {
         self.qh.modify_cpu(|qh| {
             qh.endpoint_chars = (qh.endpoint_chars & !0x7f) | (address as u32 & 0x7f);
-        });
-    }
-
-    fn set_max_packet_size(&mut self, max_packet_size: u8) {
-        let max_packet_size = max_packet_size.max(8) as u32;
-        self.qh.modify_cpu(|qh| {
-            qh.endpoint_chars = (qh.endpoint_chars & !(0x7ff << 16)) | (max_packet_size << 16);
         });
     }
 
@@ -1640,7 +1647,10 @@ impl EhciEndpoint {
             let mut submitted = self.inflight.take()?;
             self.qh.modify_cpu(|qh| {
                 qh.current_qtd = 0;
+                // Only explicit endpoint reset returns the hardware toggle to DATA0.
+                let toggle = qh.overlay.token & QtdToken::DATA_TOGGLE;
                 qh.overlay = QueueTransferDescriptor::terminated();
+                qh.overlay.token = toggle;
             });
             mb();
             if submitted.cancelled {
@@ -1739,7 +1749,7 @@ impl crate::backend::ty::ep::EndpointOp for EhciEndpoint {
         }
 
         let transfer = Transfer::from_request(&self.kernel, request.clone())?;
-        if transfer.buffer_len() > 0 && matches!(transfer.direction, Direction::Out) {
+        if transfer.buffer_len() > 0 {
             transfer.prepare_for_device();
         }
         let mut submitted = self

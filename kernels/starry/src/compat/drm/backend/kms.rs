@@ -398,7 +398,35 @@ struct Resolved {
 
 enum Storage {
     Native(BufferHandle),
-    Cpu(alloc::sync::Arc<ax_graphics::SharedFramebuffer>, u32),
+    Cpu(alloc::sync::Arc<dyn tx::CpuImage>, u32),
+}
+
+impl Storage {
+    // A cursor and a primary may both come from ordinary GEM pages. Validate
+    // the same byte extent for the candidate check and the actual import.
+    fn from_framebuffer(fb: &DrmFramebuffer, cpp: usize) -> Result<Self, i32> {
+        let object = fb.object(0);
+        let pitch = fb.pitches[0] as usize;
+        let row = (fb.width as usize).checked_mul(cpp).ok_or(NEG_EINVAL)?;
+        let required = (fb.height as usize)
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(pitch))
+            .and_then(|n| n.checked_add(row))
+            .and_then(|n| n.checked_add(fb.offsets[0] as usize))
+            .ok_or(NEG_EINVAL)?;
+        if pitch < row || !gem::framebuffer_storage_valid(object, required, fb.width, fb.height) {
+            return Err(NEG_EINVAL);
+        }
+        if let Some(pages) = gem::cpu_surface(fb) {
+            return Ok(Self::Cpu(pages, fb.base.id));
+        }
+        if gem::is_imported(object) {
+            return Err(NEG_EOPNOTSUPP);
+        }
+        Ok(Self::Native(
+            gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?,
+        ))
+    }
 }
 
 struct Surface {
@@ -600,32 +628,11 @@ unsafe fn resolve(
         return Err(NEG_EOPNOTSUPP);
     }
     let object = fb.object(0);
-    let buffer = if let Some(pages) = gem::cpu_surface(fb) {
+    let buffer = Storage::from_framebuffer(fb, pixel.bytes_per_pixel())?;
+    if matches!(buffer, Storage::Cpu(..)) {
         // SAFETY: this atomic state pins the plane and its immutable property blob
         // until resolve returns. Copy rectangles without retaining blob pointers.
         resolved.damage = unsafe { cpu_damage(plane, mode_size) }?;
-        Storage::Cpu(pages, fb.base.id)
-    } else {
-        if gem::is_imported(object) {
-            return Err(NEG_EOPNOTSUPP);
-        }
-        Storage::Native(gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?)
-    };
-    // The GEM backing is fixed-size and is retained by the object through the
-    // core framebuffer reference. Reject geometry exceeding that allocation.
-    let Some(required) = (fb_height as usize - 1)
-        .checked_mul(stride as usize)
-        .and_then(|bytes| bytes.checked_add(mode_size.width as usize * pixel.bytes_per_pixel()))
-        .and_then(|bytes| {
-            usize::try_from(offset)
-                .ok()
-                .and_then(|o| bytes.checked_add(o))
-        })
-    else {
-        return Err(NEG_EINVAL);
-    };
-    if !gem::framebuffer_storage_valid(object, required, fb_width, fb_height) {
-        return Err(NEG_EINVAL);
     }
     resolved.surface = Some(Surface {
         object,

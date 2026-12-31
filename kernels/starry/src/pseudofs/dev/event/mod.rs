@@ -34,6 +34,8 @@ const READ_AHEAD_CAP: usize = 256;
 mod client;
 mod info;
 mod ioctl;
+#[cfg(feature = "linkr-input")]
+mod linkr;
 
 use client::{EventClient, EventTimes};
 pub(crate) use info::InputDeviceInfo;
@@ -332,7 +334,17 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
     let mut mice_alias = None;
     let mut registered = Vec::new();
     let family = INPUT_FAMILY.register();
-    for mut device in ax_input::take_inputs() {
+    let devices = ax_input::take_inputs();
+    #[cfg(feature = "linkr-input")]
+    let devices = devices
+        .into_iter()
+        .map(|d| (d, None))
+        .chain(linkr::devices());
+    for entry in devices {
+        #[cfg(feature = "linkr-input")]
+        let (mut device, reader) = entry;
+        #[cfg(not(feature = "linkr-input"))]
+        let mut device = entry;
         let index = registered.len();
         let dev_id = family.device_id(64 + index as u32);
         let info = match InputDeviceInfo::probe(&mut device, dev_id) {
@@ -347,6 +359,10 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
         };
         let event = Arc::new(EventDevice::new(device, info.clone()));
         event.register_irq();
+        #[cfg(feature = "linkr-input")]
+        if let Some(reader) = reader {
+            reader.start(event.clone());
+        }
         if info.is_mouse() && mice_alias.is_none() {
             mice_alias = Some(event.clone());
         }
