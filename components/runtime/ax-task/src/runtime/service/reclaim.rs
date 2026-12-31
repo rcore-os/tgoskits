@@ -177,8 +177,8 @@ pub(crate) fn service_task_work_pass(
 /// executor clears it as its final access, and `irq_work_sync()` on the hard
 /// path busy-waits for that clear. The IRQ cell follows the same rule: the
 /// notifier's `Notifying` claim covers every access to the registration and
-/// its wake payload and publishes `Detached` last, so this quiesce step only
-/// waits for that publication before storage may be reused.
+/// its wake payload and publishes `Notified` last. This quiesce step observes
+/// that publication before releasing the pin and allowing storage reuse.
 ///
 /// Callers must invoke this in task context before reusing or releasing
 /// storage reachable through the matching [`IrqWaitRegistration`]. Hard-IRQ

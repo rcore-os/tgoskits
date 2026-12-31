@@ -13,9 +13,11 @@ const DETACHED_GENERATION_0: usize = 0;
 const DETACHED_GENERATION_1: usize = 1 << 2;
 const ATTACHED_GENERATION_1: usize = DETACHED_GENERATION_1 | 1;
 const NOTIFYING_GENERATION_1: usize = DETACHED_GENERATION_1 | 2;
+const NOTIFIED_GENERATION_1: usize = DETACHED_GENERATION_1 | 3;
 const DETACHED_GENERATION_2: usize = 2 << 2;
 const ATTACHED_GENERATION_2: usize = DETACHED_GENERATION_2 | 1;
 const NOTIFYING_GENERATION_2: usize = DETACHED_GENERATION_2 | 2;
+const NOTIFIED_GENERATION_2: usize = DETACHED_GENERATION_2 | 3;
 
 fn model_register_notify_winner() {
     loom::model(|| {
@@ -134,7 +136,7 @@ fn model_register_notify_winner() {
                             registration
                                 .compare_exchange(
                                     NOTIFYING_GENERATION_1,
-                                    DETACHED_GENERATION_1,
+                                    NOTIFIED_GENERATION_1,
                                     Ordering::Release,
                                     Ordering::Acquire,
                                 )
@@ -154,7 +156,12 @@ fn model_register_notify_winner() {
             1
         );
         assert_eq!(waiter.load(Ordering::Acquire), EMPTY);
-        assert_eq!(registration.load(Ordering::Acquire), DETACHED_GENERATION_1);
+        let expected = if wakes.load(Ordering::Acquire) == 1 {
+            NOTIFIED_GENERATION_1
+        } else {
+            DETACHED_GENERATION_1
+        };
+        assert_eq!(registration.load(Ordering::Acquire), expected);
     });
 }
 
@@ -171,17 +178,17 @@ fn model_generation_release_closes_pointer_aba() {
                     .compare_exchange(WAITER, EMPTY, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    let (attached, notifying, detached) = match registration.load(Ordering::Acquire)
+                    let (attached, notifying, notified) = match registration.load(Ordering::Acquire)
                     {
                         ATTACHED_GENERATION_1 => (
                             ATTACHED_GENERATION_1,
                             NOTIFYING_GENERATION_1,
-                            DETACHED_GENERATION_1,
+                            NOTIFIED_GENERATION_1,
                         ),
                         ATTACHED_GENERATION_2 => (
                             ATTACHED_GENERATION_2,
                             NOTIFYING_GENERATION_2,
-                            DETACHED_GENERATION_2,
+                            NOTIFIED_GENERATION_2,
                         ),
                         state => panic!("IRQ removed a waiter in invalid state {state}"),
                     };
@@ -190,7 +197,7 @@ fn model_generation_release_closes_pointer_aba() {
                         .unwrap();
                     thread::yield_now();
                     registration
-                        .compare_exchange(notifying, detached, Ordering::Release, Ordering::Acquire)
+                        .compare_exchange(notifying, notified, Ordering::Release, Ordering::Acquire)
                         .unwrap();
                 }
             })
@@ -218,13 +225,27 @@ fn model_generation_release_closes_pointer_aba() {
                         )
                         .unwrap();
                 }
-                // The drain only observes the notifier's release; it
-                // never writes registration state itself.
-                while registration.load(Ordering::Acquire) == NOTIFYING_GENERATION_1 {
-                    thread::yield_now();
+                // A notifier can win the pointer before setting its busy
+                // bit. Neither that gap nor the completed claim permits reuse
+                // until the matching drain releases the generation.
+                loop {
+                    match registration.load(Ordering::Acquire) {
+                        ATTACHED_GENERATION_1 | NOTIFYING_GENERATION_1 => thread::yield_now(),
+                        DETACHED_GENERATION_1 => break,
+                        NOTIFIED_GENERATION_1 => {
+                            registration
+                                .compare_exchange(
+                                    NOTIFIED_GENERATION_1,
+                                    DETACHED_GENERATION_1,
+                                    Ordering::Release,
+                                    Ordering::Acquire,
+                                )
+                                .unwrap();
+                            break;
+                        }
+                        other => panic!("unexpected drain state {other}"),
+                    }
                 }
-                // Registration reuse happens strictly after the drain
-                // finishes, on the same owner thread.
                 if registration
                     .compare_exchange(
                         DETACHED_GENERATION_1,
@@ -245,7 +266,7 @@ fn model_generation_release_closes_pointer_aba() {
         old_owner.join().unwrap();
         match registration.load(Ordering::Acquire) {
             ATTACHED_GENERATION_2 => assert_eq!(waiter.load(Ordering::Acquire), WAITER),
-            DETACHED_GENERATION_1 => assert_eq!(waiter.load(Ordering::Acquire), EMPTY),
+            NOTIFIED_GENERATION_2 => assert_eq!(waiter.load(Ordering::Acquire), EMPTY),
             state => panic!("registration ended in invalid state {state}"),
         }
     });
@@ -257,7 +278,7 @@ fn model_generation_release_closes_pointer_aba() {
 /// The ghost `payload_epoch` stands in for the reusable
 /// `ThreadWakeHandle` payload: the waiter may re-arm it (advance the
 /// epoch) only after observing the notifier's release publication
-/// (`Detached`, or a newer generation). Because the notifier reads the
+/// (`Notified`). Because the notifier reads the
 /// payload strictly before publishing that release, no interleaving can
 /// hand the payload to a new generation underneath an in-flight read.
 fn model_notification_owns_payload_until_release_publication() {
@@ -274,7 +295,7 @@ fn model_notification_owns_payload_until_release_publication() {
                 // notify(): claim the published waiter out of the cell.
                 slot.compare_exchange(WAITER, EMPTY, Ordering::AcqRel, Ordering::Acquire)
                     .unwrap();
-                // begin_notification(): ATTACHED -> NOTIFIING (BUSY).
+                // begin_notification(): ATTACHED -> NOTIFYING (BUSY).
                 registration
                     .compare_exchange(
                         ATTACHED_GENERATION_1,
@@ -290,12 +311,12 @@ fn model_notification_owns_payload_until_release_publication() {
                     1,
                     "the direct wake must read its own generation's payload"
                 );
-                // finish_notification(): publishes Detached as the final
+                // finish_notification(): publishes Notified as the final
                 // node access; the notifier touches nothing afterwards.
                 registration
                     .compare_exchange(
                         NOTIFYING_GENERATION_1,
-                        DETACHED_GENERATION_1,
+                        NOTIFIED_GENERATION_1,
                         Ordering::Release,
                         Ordering::Acquire,
                     )
@@ -308,12 +329,11 @@ fn model_notification_owns_payload_until_release_publication() {
             thread::spawn(move || {
                 // quiesce_irq_wait(): reuse is permitted only after the
                 // release publication is observed.
-                while registration.load(Ordering::Acquire) == NOTIFYING_GENERATION_1 {
+                while registration.load(Ordering::Acquire) != NOTIFIED_GENERATION_1 {
                     thread::yield_now();
                 }
-                if registration.load(Ordering::Acquire) == DETACHED_GENERATION_1 {
-                    payload_epoch.store(2, Ordering::Release);
-                }
+                payload_epoch.store(2, Ordering::Release);
+                registration.store(DETACHED_GENERATION_1, Ordering::Release);
             })
         };
 

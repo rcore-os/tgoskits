@@ -33,11 +33,12 @@ use ax_std::os::arceos::{
 use super::{single_cpu_affinity, wait_for_probe};
 
 pub(super) fn run(cpus: usize) {
-    notification_during_park(cpus);
+    notification_during_park(cpus, false);
+    notification_during_park(cpus, true);
     last_remote_wake(cpus);
 }
 
-fn notification_during_park(cpus: usize) {
+fn notification_during_park(cpus: usize, abandon: bool) {
     let receiver = current_thread_handle().unwrap();
     let cell = Arc::new(IrqWaitCell::new());
     let registration = IrqWaitRegistration::new(receiver.wake_handle());
@@ -78,18 +79,46 @@ fn notification_during_park(cpus: usize) {
         cell.register(&registration),
         IrqRegisterResult::Occupied
     ));
+    if abandon {
+        // A caller may drop both owners instead of synchronously draining.
+        // The task worker must retain the pin across the notifier's borrow.
+        drop(registration);
+        drop(drain);
+        assert!(!gate.irq_reclaimed_in_task());
+        gate.release_publisher();
+        assert_eq!(
+            park.commit().unwrap().disposition(),
+            CurrentParkDisposition::NotifiedBeforeBlock
+        );
+        assert_eq!(publisher.join(), Ok(0));
+        let started = Instant::now();
+        while !gate.irq_reclaimed_in_task() {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "abandoned pin was not reclaimed"
+            );
+            thread::yield_now();
+        }
+        return;
+    }
     gate.release_publisher();
     assert_eq!(
         park.commit().unwrap().disposition(),
         CurrentParkDisposition::NotifiedBeforeBlock
     );
-    drain.finish();
     assert_eq!(publisher.join(), Ok(0));
+    assert!(drain.is_quiescent());
+    assert!(matches!(
+        cell.register(&registration),
+        IrqRegisterResult::Occupied
+    ));
+    drain.finish();
     assert!(!cell.is_pending());
     let IrqRegisterResult::Registered(token) = cell.register(&registration) else {
         panic!("the completed notification must not reach a later generation");
     };
-    token.detach().finish();
+    drop(token);
+    assert!(!cell.has_waiter_for_test());
     drop(registration);
     assert!(gate.irq_reclaimed_in_task());
 }

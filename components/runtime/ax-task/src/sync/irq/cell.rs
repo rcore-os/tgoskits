@@ -6,12 +6,12 @@
 //! The registration lifecycle follows Linux v7.1 `irq_work` ownership: the
 //! `Notifying` phase is the executor's `IRQ_WORK_BUSY` claim. It covers the
 //! direct wake, the cell-sentinel cleanup, and every other access to the
-//! registration and its wake payload, and the release publication back to
-//! `Detached` is the notifier's final action. A waiter that observes
-//! `Detached` for its generation owns the registration and its wake payload
-//! again, exactly like `irq_work_sync()` observing a cleared BUSY bit.
+//! registration and its wake payload. The notifier publishes `Notified` as
+//! its final access. Only the matching drain can return that generation to
+//! `Detached`, so an old token cannot withdraw a new publication at the same
+//! address even if the owner registers from multiple CPUs.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     hint::spin_loop,
     ptr,
@@ -36,6 +36,7 @@ enum RegistrationPhase {
     Detached  = 0,
     Attached  = 1,
     Notifying = 2,
+    Notified  = 3,
 }
 
 const fn registration_state(generation: u64, phase: RegistrationPhase) -> u64 {
@@ -80,6 +81,7 @@ fn registration_phase(state: u64) -> RegistrationPhase {
         0 => RegistrationPhase::Detached,
         1 => RegistrationPhase::Attached,
         2 => RegistrationPhase::Notifying,
+        3 => RegistrationPhase::Notified,
         _ => unreachable!("registration phase exceeds its bit mask"),
     }
 }
@@ -88,20 +90,24 @@ fn registration_phase(state: u64) -> RegistrationPhase {
 #[derive(Debug)]
 struct IrqWaitNode {
     wake: ThreadWakeHandle,
+    retry_owner: Weak<IrqWaitNode>,
     state: AtomicU64,
     // Independent of the cell generation: a deferred delivery can only
     // target the exact scheduler park that failed, never a later wait.
     retry_link: LinkedListAtomicLink,
     retry_park: AtomicU64,
+    abandoned: AtomicU64,
 }
 
 impl IrqWaitNode {
-    fn new(wake: ThreadWakeHandle) -> Self {
+    fn new(wake: ThreadWakeHandle, owner: &Weak<Self>) -> Self {
         Self {
             wake,
+            retry_owner: owner.clone(),
             state: AtomicU64::new(registration_state(0, RegistrationPhase::Detached)),
             retry_link: LinkedListAtomicLink::new(),
             retry_park: AtomicU64::new(0),
+            abandoned: AtomicU64::new(0),
         }
     }
 
@@ -163,14 +169,13 @@ impl IrqWaitNode {
     /// Linux `irq_work_single()` clears `IRQ_WORK_BUSY` only after the whole
     /// callback has returned, and `irq_work_sync()` treats that clear as the
     /// executor's last access to the work item. This transition carries the
-    /// same contract: a waiter that observes `Detached` for its generation
-    /// may reuse the registration and its wake payload because no notifier
-    /// touches them afterwards.
+    /// same contract: the drain can release the pin as soon as it acquires
+    /// `Notified`. No interrupt owns a reference beyond that point.
     fn finish_notification(&self, generation: u64) {
         self.state
             .compare_exchange(
                 registration_state(generation, RegistrationPhase::Notifying),
-                registration_state(generation, RegistrationPhase::Detached),
+                registration_state(generation, RegistrationPhase::Notified),
                 Ordering::Release,
                 Ordering::Acquire,
             )
@@ -185,7 +190,10 @@ impl IrqWaitNode {
     fn is_quiescent(&self, generation: u64) -> bool {
         let state = self.state.load(Ordering::Acquire);
         registration_generation(state) != generation
-            || registration_phase(state) == RegistrationPhase::Detached
+            || matches!(
+                registration_phase(state),
+                RegistrationPhase::Detached | RegistrationPhase::Notified
+            )
     }
 }
 
@@ -196,24 +204,11 @@ impl Drop for IrqWaitNode {
     }
 }
 
-fn publish_cell_owner(node: Arc<IrqWaitNode>) -> *mut IrqWaitNode {
-    Arc::into_raw(node).cast_mut()
-}
-
-unsafe fn take_cell_owner(node: *mut IrqWaitNode) -> Arc<IrqWaitNode> {
-    unsafe {
-        // SAFETY: callers invoke this exactly once after atomically removing a
-        // real node pointer previously produced by publish_cell_owner().
-        Arc::from_raw(node)
-    }
-}
-
 /// Task-context owner of a reusable one-shot registration.
 ///
-/// The node is reference-owned. Publishing it transfers one owning reference
-/// to the cell, while tokens and drains retain their own references. Dropping
-/// this task-context handle therefore never relies on a destructor leak and
-/// cannot invalidate an in-flight hard-IRQ reader.
+/// The cell borrows the pin owned by the token and its subsequent drain.
+/// The IRQ never owns a reference that could be released after it publishes
+/// completion. Dropping this handle cannot invalidate a published pin.
 #[derive(Debug)]
 pub struct IrqWaitRegistration {
     node: Arc<IrqWaitNode>,
@@ -223,7 +218,7 @@ impl IrqWaitRegistration {
     /// Creates a detached registration reusable across one-shot waits.
     pub fn new(wake: ThreadWakeHandle) -> Self {
         Self {
-            node: Arc::new(IrqWaitNode::new(wake)),
+            node: Arc::new_cyclic(|owner| IrqWaitNode::new(wake, owner)),
         }
     }
 }
@@ -232,19 +227,19 @@ impl IrqWaitRegistration {
 ///
 /// A token remains attached while its cell owns the waiter. Once
 /// [`is_attached`](Self::is_attached) becomes false, the task may avoid or
-/// abort its park. It must then be consumed by [`detach`](Self::detach) before
-/// the backing registration or wake payload is reused.
+/// abort its park. Consume it with [`detach`](Self::detach) and finish the
+/// drain before reuse. Dropping a token withdraws it and may defer an
+/// in-flight drain, leaving the registration occupied until the worker runs.
 #[must_use = "an IRQ wait token must enter its drain lifetime before storage is reused"]
 pub struct IrqWaitToken<'cell> {
-    registration: Arc<IrqWaitNode>,
-    generation: u64,
+    drain: Option<IrqWaitDrain>,
     cell: &'cell IrqWaitCell,
 }
 
 impl IrqWaitToken<'_> {
     /// Returns this one-shot registration generation.
     pub const fn generation(&self) -> u64 {
-        self.generation
+        self.drain.as_ref().unwrap().generation
     }
 
     /// Returns whether the cell still owns this generation.
@@ -253,7 +248,8 @@ impl IrqWaitToken<'_> {
     /// imply that an IRQ notifier has finished reading the wake payload; only
     /// the drain returned by [`Self::detach`] publishes that guarantee.
     pub fn is_attached(&self) -> bool {
-        self.registration.is_attached(self.generation)
+        let drain = self.drain.as_ref().unwrap();
+        drain.registration.is_attached(drain.generation)
     }
 
     /// Stops publication of this generation and enters its drain lifetime.
@@ -262,13 +258,19 @@ impl IrqWaitToken<'_> {
     /// the returned drain observes that notifier until it publishes its claim
     /// release; [`IrqWaitDrain::finish`] performs that bounded wait. Hard-IRQ
     /// teardown must defer the drain to a task-context worker.
-    pub fn detach(self) -> IrqWaitDrain {
-        let cell = self.cell;
-        cell.detach(self)
+    pub fn detach(mut self) -> IrqWaitDrain {
+        let drain = self.drain.take().unwrap();
+        self.cell.withdraw(&drain);
+        drain
     }
+}
 
-    fn belongs_to(&self, cell: &IrqWaitCell) -> bool {
-        ptr::eq(self.cell, cell)
+impl Drop for IrqWaitToken<'_> {
+    fn drop(&mut self) {
+        if let Some(drain) = &self.drain {
+            // Even an abandoned token cannot leave a dangling cell pointer.
+            self.cell.withdraw(drain);
+        }
     }
 }
 
@@ -276,7 +278,7 @@ impl core::fmt::Debug for IrqWaitToken<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
             .debug_struct("IrqWaitToken")
-            .field("generation", &self.generation)
+            .field("generation", &self.generation())
             .field("attached", &self.is_attached())
             .finish()
     }
@@ -284,10 +286,9 @@ impl core::fmt::Debug for IrqWaitToken<'_> {
 
 /// Revoked IRQ registration waiting out an in-flight notification claim.
 ///
-/// A drain never writes registration state. The notifier's `Notifying` claim
-/// covers every access to the node and its wake payload, and publishes
-/// `Detached` as its final action, so this type only needs to observe that
-/// publication before the registration may be reused.
+/// The drain retains the pin until the notifier has published `Notified`.
+/// Finishing the drain releases the generation for reuse. An abandoned
+/// in-flight drain transfers that responsibility to the task worker.
 #[must_use = "an IRQ wait drain must finish before registration storage is reused"]
 pub struct IrqWaitDrain {
     registration: Arc<IrqWaitNode>,
@@ -311,6 +312,26 @@ impl IrqWaitDrain {
         while !self.is_quiescent() {
             spin_loop();
         }
+    }
+}
+
+impl Drop for IrqWaitDrain {
+    fn drop(&mut self) {
+        // The ordinary finish path already observed the end of the borrow.
+        // Never spin in an implicit destructor: the interrupted CPU could
+        // itself own the claim. Give an abandoned pin to the task worker.
+        if !self.is_quiescent() {
+            retry::retain_until_released(&self.registration, self.generation);
+            return;
+        }
+        // A successful withdrawal already cancelled the generation. Only
+        // the owner of a completed notification has a transition left to do.
+        let _ = self.registration.state.compare_exchange(
+            registration_state(self.generation, RegistrationPhase::Notified),
+            registration_state(self.generation, RegistrationPhase::Detached),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -384,12 +405,7 @@ impl IrqWaitCell {
         let Some(generation) = registration.reserve() else {
             return IrqRegisterResult::Occupied;
         };
-        let registration_ptr = publish_cell_owner(Arc::clone(&registration));
-        let token = IrqWaitToken {
-            registration,
-            generation,
-            cell: self,
-        };
+        let registration_ptr = Arc::as_ptr(&registration).cast_mut();
         let pending = pending_waiter();
         let mut observed = self.waiter.load(Ordering::Acquire);
         loop {
@@ -401,10 +417,7 @@ impl IrqWaitCell {
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        token.registration.cancel(generation);
-                        // SAFETY: this raw reference was never published, so
-                        // the registering task still exclusively owns it.
-                        unsafe { drop(take_cell_owner(registration_ptr)) };
+                        registration.cancel(generation);
                         return IrqRegisterResult::ConsumedPending;
                     }
                     Err(current) => {
@@ -414,10 +427,7 @@ impl IrqWaitCell {
                 }
             }
             if !observed.is_null() {
-                token.registration.cancel(generation);
-                // SAFETY: this raw reference was never published, so the
-                // registering task still exclusively owns it.
-                unsafe { drop(take_cell_owner(registration_ptr)) };
+                registration.cancel(generation);
                 return IrqRegisterResult::Occupied;
             }
             match self.waiter.compare_exchange(
@@ -431,6 +441,13 @@ impl IrqWaitCell {
             }
         }
 
+        let token = IrqWaitToken {
+            drain: Some(IrqWaitDrain {
+                registration,
+                generation,
+            }),
+            cell: self,
+        };
         if self.waiter.load(Ordering::Acquire) == registration_ptr {
             IrqRegisterResult::Registered(token)
         } else {
@@ -439,34 +456,20 @@ impl IrqWaitCell {
         }
     }
 
-    fn detach(&self, token: IrqWaitToken<'_>) -> IrqWaitDrain {
-        assert!(
-            token.belongs_to(self),
-            "an IRQ wait token must be detached by its publishing cell"
-        );
-        let registration = token.registration;
-        let state = registration.state.load(Ordering::Acquire);
-        if registration_generation(state) == token.generation {
-            let registration_ptr = Arc::as_ptr(&registration).cast_mut();
-            if self
+    fn withdraw(&self, drain: &IrqWaitDrain) {
+        let registration = &drain.registration;
+        if registration.is_attached(drain.generation)
+            && self
                 .waiter
                 .compare_exchange(
-                    registration_ptr,
+                    Arc::as_ptr(registration).cast_mut(),
                     ptr::null_mut(),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
                 .is_ok()
-            {
-                registration.cancel(token.generation);
-                // SAFETY: the successful CAS transferred the cell-owned raw
-                // reference to this task-context detach operation.
-                unsafe { drop(take_cell_owner(registration_ptr)) };
-            }
-        }
-        IrqWaitDrain {
-            registration,
-            generation: token.generation,
+        {
+            registration.cancel(drain.generation);
         }
     }
 
@@ -549,13 +552,9 @@ impl IrqWaitCell {
                 Ordering::Acquire,
             ) {
                 Ok(waiter) => {
-                    // SAFETY: the successful CAS transferred the cell-owned
-                    // raw reference to this notifier.
-                    let registration = unsafe { take_cell_owner(waiter) };
-                    let (generation, result) = self.wake_registration(&registration);
-                    self.finish_notification(result);
-                    registration.finish_notification(generation);
-                    return Self::notification_result(result);
+                    // SAFETY: CAS acquired a live publication and excluded
+                    // cancellation. The drain pins it until claim release.
+                    return unsafe { self.notify_pinned(waiter, false) };
                 }
                 Err(current) => observed = current,
             }
@@ -568,12 +567,9 @@ impl IrqWaitCell {
         if waiter.is_null() || waiter == pending || is_notification_sentinel(waiter) {
             return IrqNotifyResult::Pending;
         }
-        // SAFETY: swap transferred the displaced cell-owned raw reference to
-        // this notifier; null and the sentinel were rejected above.
-        let registration = unsafe { take_cell_owner(waiter) };
-        let (generation, result) = self.wake_registration(&registration);
-        registration.finish_notification(generation);
-        Self::notification_result(result)
+        // SAFETY: swap excluded cancellation of a live, non-sentinel
+        // publication. The displaced drain remains pinned as above.
+        unsafe { self.notify_pinned(waiter, true) }
     }
 
     /// Reports whether an IRQ is coalesced for the next registration.
@@ -584,7 +580,7 @@ impl IrqWaitCell {
         )
     }
 
-    /// Observes an attached waiter without dereferencing its published owner.
+    /// Observes an attached waiter without dereferencing its published pin.
     #[cfg(feature = "fault-injection")]
     pub fn has_waiter_for_test(&self) -> bool {
         let waiter = self.waiter.load(Ordering::Acquire);
@@ -597,18 +593,35 @@ impl IrqWaitCell {
         self.fail_wake.store(true, Ordering::Release);
     }
 
-    fn wake_registration(&self, registration: &Arc<IrqWaitNode>) -> (u64, WakeResult) {
+    /// # Safety
+    /// The caller must have removed a real publication with an acquire RMW.
+    /// Only its winner may access the node until the final release store.
+    unsafe fn notify_pinned(&self, waiter: *mut IrqWaitNode, pending: bool) -> IrqNotifyResult {
+        // SAFETY: the publishing task transferred the pin to its token;
+        // detach cannot cancel after our RMW. Even a discarded drain keeps
+        // that pin alive through the task worker until finish_notification.
+        let registration = unsafe { &*waiter };
         let generation = registration.begin_notification();
         let result = self.direct_wake(&registration.wake);
         if result == WakeResult::Unavailable {
-            // An already retained notification needs no second wake. A
-            // blocked thread with no placement, however, cannot consume a
-            // pending cell bit until someone actually makes it runnable.
-            retry::defer(registration);
+            // The borrowed pin is still live. A queued retry keeps its own
+            // reference and can only target the captured scheduler park.
+            let retry = registration.retry_owner.upgrade().expect("live IRQ pin");
+            retry::defer(&retry);
         }
         #[cfg(feature = "fault-injection")]
-        crate::diagnostics::park_wake_race::before_irq_completion(registration.wake.thread_id());
-        (generation, result)
+        let receiver = registration.wake.thread_id();
+        #[cfg(feature = "fault-injection")]
+        crate::diagnostics::park_wake_race::before_irq_completion(receiver);
+        if !pending {
+            self.finish_notification(result);
+        }
+        registration.finish_notification(generation);
+        // No notifier-owned Arc or borrow survives the release, even if the
+        // task destroys the registration before the interrupt returns.
+        #[cfg(feature = "fault-injection")]
+        crate::diagnostics::park_wake_race::after_irq_completion(receiver);
+        Self::notification_result(result)
     }
 
     fn direct_wake(&self, wake: &ThreadWakeHandle) -> WakeResult {
@@ -673,9 +686,10 @@ impl Drop for IrqWaitCell {
             "exclusive IRQ wait cell teardown found an in-flight notifier",
         );
 
-        // SAFETY: exclusive cell teardown removes the sole cell-owned raw
-        // reference, and safe Rust prevents a concurrent notifier borrow.
-        let registration = unsafe { take_cell_owner(waiter) };
+        // SAFETY: only a forgotten token can outlive exclusive teardown.
+        // Its pin was leaked with the token and is therefore still valid;
+        // the cell itself has no owning reference to release.
+        let registration = unsafe { &*waiter };
         let state = registration.state.load(Ordering::Acquire);
         assert_eq!(
             registration_phase(state),

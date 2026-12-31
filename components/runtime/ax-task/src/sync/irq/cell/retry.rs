@@ -1,11 +1,12 @@
-//! Task-context activation for an IRQ wake that found no eligible CPU.
+//! Task-context activation for an IRQ wake that found no eligible CPU, and
+//! release of pins abandoned by a caller before its notifier finished.
 
 use alloc::sync::Arc;
-use core::{fmt, sync::atomic::Ordering::Relaxed};
+use core::{fmt, mem::ManuallyDrop, sync::atomic::Ordering::Relaxed};
 
 use intrusive_collections::{LinkedList, LinkedListAtomicLink, intrusive_adapter};
 
-use super::IrqWaitNode;
+use super::{IrqWaitDrain, IrqWaitNode};
 use crate::{
     runtime::{TaskSystem, context::runtime_task_system},
     sync::RawSpinLock,
@@ -37,6 +38,27 @@ pub(super) fn defer(node: &Arc<IrqWaitNode>) {
     system.publish_resource_release_ready();
 }
 
+pub(super) fn retain_until_released(node: &Arc<IrqWaitNode>, generation: u64) {
+    // Establish the replacement pin before calling any runtime hook. Even
+    // unwinding from a broken hook must not free a borrowed allocation.
+    let pin = ManuallyDrop::new(Arc::clone(node));
+    let system = runtime_task_system().expect("a published IRQ wait has a live scheduler");
+    // No later generation can start until the worker finishes this drain.
+    // A pending activation and a pin can share the same intrusive link.
+    let mut queue = system.irq_wake_retries.0.lock_irqsave();
+    node.abandoned.store(generation, Relaxed);
+    if node.retry_link.is_linked() {
+        // The queued pin is still protected by the lock.
+        drop(ManuallyDrop::into_inner(pin));
+    } else {
+        queue
+            .get_or_insert_with(|| LinkedList::new(Retry::new()))
+            .push_back(ManuallyDrop::into_inner(pin));
+    }
+    drop(queue);
+    system.publish_resource_release_ready();
+}
+
 impl IrqWakeRetries {
     pub(crate) const fn new() -> Self {
         Self(RawSpinLock::new(None))
@@ -59,14 +81,25 @@ impl IrqWakeRetries {
 
     pub(crate) fn drain(&self, system: &TaskSystem, limit: usize) -> RetryPass {
         for _ in 0..limit {
-            let (node, generation) = {
+            let (node, generation, abandoned) = {
                 let mut queue = self.0.lock_irqsave();
                 let Some(node) = queue.as_mut().and_then(LinkedList::pop_front) else {
                     return RetryPass::Empty;
                 };
-                let generation = node.retry_park.load(Relaxed);
-                (node, generation)
+                let generation = node.retry_park.swap(0, Relaxed);
+                let abandoned = node.abandoned.swap(0, Relaxed);
+                (node, generation, abandoned)
             };
+            if abandoned != 0 {
+                IrqWaitDrain {
+                    registration: Arc::clone(&node),
+                    generation: abandoned,
+                }
+                .finish();
+            }
+            if generation == 0 {
+                continue;
+            }
             // Only the immutable thread identity and the captured park are
             // needed. Never re-read or mutate the reusable cell registration.
             if system.wake_park_generation(&node.wake.core, generation)

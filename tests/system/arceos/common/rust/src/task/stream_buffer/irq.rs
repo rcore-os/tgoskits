@@ -390,7 +390,8 @@ fn blocking_entries_reject_hard_irq_context() -> crate::TestResult {
 }
 
 /// The task cannot finish its wait while the IRQ still owns the claim.
-/// The final registration release also requires the timer to retire its writer.
+/// Once the claim is released, the task can destroy the registration even
+/// before the IRQ returns to its still-live writer.
 fn in_flight_registration() -> crate::TestResult {
     use ax_std::os::arceos::task::diagnostics::ParkWakeGate;
 
@@ -445,15 +446,19 @@ fn in_flight_registration() -> crate::TestResult {
     )?;
     assert!(!DONE.load(Ordering::Acquire));
     assert!(!gate.irq_reclaimed_in_task());
-    gate.release_publisher();
+    gate.release_to_irq_return();
+    wait_until(
+        || DONE.load(Ordering::Acquire) && gate.irq_reclaimed_in_task(),
+        "the IRQ or producer retained the registration after completion",
+    )?;
+    assert_eq!(SENT.load(Ordering::Acquire), 0);
+    gate.finish_irq_return();
     assert_eq!(owner.join(), Ok(0));
     assert_eq!(worker.join(), Ok(0));
     wait_until(
-        || gate.irq_reclaimed_in_task(),
-        "registration not released in task context",
+        || SENT.load(Ordering::Acquire) == 4,
+        "IRQ send did not return",
     )?;
-    assert_eq!(SENT.load(Ordering::Acquire), 4);
-    assert!(DONE.load(Ordering::Acquire));
     set_current_thread_affinity(old_affinity).unwrap();
     println!("task_stream_buffer: IRQ claim drained and released in task context OK");
     Ok(())

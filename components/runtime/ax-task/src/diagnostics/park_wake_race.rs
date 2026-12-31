@@ -2,7 +2,7 @@
 
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -25,6 +25,7 @@ const IRQ_RELEASED_EARLY: u8 = 10;
 
 static RECEIVER: AtomicU64 = AtomicU64::new(0);
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
+static HOLD_IRQ_RETURN: AtomicBool = AtomicBool::new(false);
 
 /// Single-use fault-injection gate for a cross-CPU park wake test.
 pub struct ParkWakeGate(());
@@ -44,6 +45,20 @@ impl ParkWakeGate {
     /// releases the busy claim on this receiver's IRQ registration.
     pub fn for_irq_notification(receiver: ThreadId) -> Self {
         Self::arm(receiver, IRQ_ARMED)
+    }
+
+    /// Let the notifier publish completion but not return to the IRQ owner.
+    pub fn release_to_irq_return(&self) {
+        HOLD_IRQ_RETURN.store(true, Ordering::Release);
+        self.release_publisher();
+    }
+
+    /// Release the second gate after observing the task-side destructor.
+    pub fn finish_irq_return(&self) {
+        assert!(
+            HOLD_IRQ_RETURN.swap(false, Ordering::AcqRel),
+            "IRQ return gate expired"
+        );
     }
 
     /// True only after the selected registration was destroyed in task
@@ -90,6 +105,7 @@ impl ParkWakeGate {
 
 impl Drop for ParkWakeGate {
     fn drop(&mut self) {
+        HOLD_IRQ_RETURN.store(false, Ordering::Release);
         PHASE.store(IDLE, Ordering::Release);
         RECEIVER.store(0, Ordering::Release);
     }
@@ -111,6 +127,22 @@ pub(crate) fn before_publish(receiver: ThreadId) {
 pub(crate) fn before_irq_completion(receiver: ThreadId) {
     if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
         pause(IRQ_ARMED, PUBLISHER_HELD);
+    }
+}
+
+pub(crate) fn after_irq_completion(receiver: ThreadId) {
+    if RECEIVER.load(Ordering::Acquire) != receiver.as_u64()
+        || !HOLD_IRQ_RETURN.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let deadline = task_runtime::monotonic_now().deadline_after(Duration::from_secs(2));
+    while HOLD_IRQ_RETURN.load(Ordering::Acquire) {
+        if task_runtime::monotonic_now().reached(deadline) {
+            HOLD_IRQ_RETURN.store(false, Ordering::Release);
+            break;
+        }
+        spin_loop();
     }
 }
 

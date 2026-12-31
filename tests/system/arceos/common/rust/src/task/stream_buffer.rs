@@ -668,7 +668,7 @@ fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
     let stream = StreamBuffer::new(8, 4).map_err(|_| "capacity 8 stream must construct")?;
     // Keep the producer endpoint alive on the test task so every empty wait
     // is an open, idle wait rather than a closed-stream completion.
-    let (_producer, consumer) = stream.into_endpoints();
+    let (mut producer, consumer) = stream.into_endpoints();
     let worker = ax_std::os::arceos::thread::builder(String::from("stream-idle-alloc-recv"))
         .affinity(single_cpu(1))
         .spawn(move || {
@@ -713,7 +713,15 @@ fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
         },
         "idle wait windows did not finish",
     )?;
+    let reader = worker.id();
     assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
+    // A weak upgrade can fail during a temporary reap claim even when a
+    // leaked lease prevents removal. Require the registry to retire the ID.
+    wait_until(
+        || matches!(ThreadHandle::lookup(reader), Err(TaskError::StaleThreadId)),
+        "writer still pins the exited reader",
+    )?;
+    assert_eq!(producer.try_send(b"x"), Err(StreamSendError::Closed));
     assert_eq!(
         SHORT_ALLOCATIONS.load(Ordering::Acquire),
         0,

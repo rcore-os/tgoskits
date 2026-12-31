@@ -12,11 +12,11 @@ use core::{
 
 use ax_task::{
     runtime::task_runtime,
-    sync::{RawSpinLock, WaitQueue},
+    sync::{RawSpinLock, WaitQueue, irq::IrqWaitCell},
     thread::{TaskError, current::validate_blocking_context},
 };
 
-use crate::{irq::FixedIrqWorkerSignal, spsc};
+use crate::{irq::FixedIrqWaiter, spsc};
 
 #[cfg(feature = "fault-injection")]
 mod probe;
@@ -42,6 +42,7 @@ pub struct StreamProducer {
 pub struct StreamConsumer {
     core: Arc<StreamCore>,
     rx: spsc::Consumer<u8>,
+    waiter: FixedIrqWaiter,
 }
 
 /// Unique hard-IRQ writer. The source owner must disable the source and
@@ -55,9 +56,8 @@ struct StreamCore {
     trigger_level: usize,
     producer_closed: AtomicBool,
     consumer_closed: RawSpinLock<bool>,
-    // Both endpoints keep the fixed registration alive. A borrowed IRQ
-    // writer cannot release its last reference even if the reader exits.
-    data_ready: FixedIrqWorkerSignal,
+    // A writer can outlive the receiver, but never owns its task lease.
+    data_ready: IrqWaitCell,
     space_ready: WaitQueue,
     #[cfg(feature = "fault-injection")]
     probe: probe::StreamProbeState,
@@ -82,7 +82,7 @@ impl StreamBuffer {
             trigger_level,
             producer_closed: AtomicBool::new(false),
             consumer_closed: RawSpinLock::new(false),
-            data_ready: FixedIrqWorkerSignal::new(),
+            data_ready: IrqWaitCell::new(),
             space_ready: WaitQueue::new(),
             #[cfg(feature = "fault-injection")]
             probe: probe::StreamProbeState::default(),
@@ -101,6 +101,7 @@ impl StreamBuffer {
             StreamConsumer {
                 core: self.core,
                 rx: self.rx,
+                waiter: FixedIrqWaiter::new(),
             },
         )
     }
@@ -232,7 +233,9 @@ impl StreamConsumer {
             required = self.core.trigger_level;
             #[cfg(feature = "fault-injection")]
             self.core.probe.before_register.pause();
-            self.core.data_ready.wait_until_deadline(deadline)?;
+            self.waiter
+                .current()?
+                .wait_until_deadline(&self.core.data_ready, deadline)?;
         }
     }
 
@@ -287,7 +290,7 @@ impl StreamProducer {
         // The reader can advance between any two snapshots. Notify on the
         // level, not on a crossing inferred from a stale pre-write length.
         if self.tx.available() >= self.core.trigger_level {
-            let _result = self.core.data_ready.notify_with_result();
+            let _result = self.core.data_ready.notify();
             #[cfg(feature = "fault-injection")]
             self.core.probe.record_notification(_result);
         }
