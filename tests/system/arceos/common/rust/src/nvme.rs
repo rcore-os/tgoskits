@@ -103,9 +103,9 @@ fn verify_scatter_read() -> Result<u64, &'static str> {
         return Err("NVMe volume read did not complete multi-segment DMA");
     }
     let mut page = [0u8; 4096];
-    for (index, bytes) in wide.chunks_exact(4096).enumerate() {
+    for (index, bytes) in wide.as_chunks::<4096>().0.iter().enumerate() {
         read((index * 4096) as u64, &mut page)?;
-        if bytes != page {
+        if bytes != &page {
             return Err("NVMe scatter read differs from individual pages");
         }
     }
