@@ -4,8 +4,7 @@ use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use ax_cpu::user::UserContext;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_std::os::arceos::task::sync::WaitQueue;
 
 use super::{PidIdentity, PidSnapshot, PidView, ProcessData, TidNumber};
 use crate::{
@@ -190,7 +189,7 @@ pub(super) struct ProcessPtraceState {
     traceme: AtomicBool,
     stops: Mutex<BTreeMap<TidNumber, PtraceStopRecord>>,
     selected_tid: AtomicU32,
-    stop_event: Arc<PollSet>,
+    stop_event: WaitQueue,
     resume_signo: Mutex<BTreeMap<TidNumber, u32>>,
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
@@ -210,7 +209,7 @@ impl ProcessPtraceState {
             traceme: AtomicBool::new(false),
             stops: Mutex::new(BTreeMap::new()),
             selected_tid: AtomicU32::new(0),
-            stop_event: Arc::default(),
+            stop_event: WaitQueue::new(),
             resume_signo: Mutex::new(BTreeMap::new()),
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
@@ -539,7 +538,7 @@ impl ProcessData {
             stop.event_msg = PtraceEventMessage::Value(0);
         }
         // Ptrace stop state is updated before waking waiters.
-        unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        self.ptrace.stop_event.notify_all();
     }
 
     /// Consume the signal chosen by the tracer on resume.
@@ -585,7 +584,7 @@ impl ProcessData {
         self.ptrace.ss_saved_insn.lock().clear();
         self.ptrace.stop_fp_data.lock().clear();
         // Ptrace stop state is cleared before waking waiters.
-        unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        self.ptrace.stop_event.notify_all();
     }
 
     pub fn set_ptrace_exec_stop_pending(&self, former_tid: PidSnapshot) {
@@ -597,7 +596,7 @@ impl ProcessData {
     }
 
     /// Returns the readiness source for ptrace-stop state changes.
-    pub(crate) fn ptrace_stop_event(&self) -> &PollSet {
+    pub(crate) fn ptrace_stop_event(&self) -> &WaitQueue {
         &self.ptrace.stop_event
     }
 

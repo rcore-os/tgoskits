@@ -1,13 +1,10 @@
 use core::ffi::c_int;
 
 use ax_time::monotonic_time;
+use axpoll::IoEvents;
 
+use super::temporary;
 use crate::{PosixError, ctypes, imp::fd_ops::get_file_like};
-
-const POLLIN_EVENT: i16 = ctypes::POLLIN as i16;
-const POLLOUT_EVENT: i16 = ctypes::POLLOUT as i16;
-const POLLERR_EVENT: i16 = ctypes::POLLERR as i16;
-const POLLNVAL_EVENT: i16 = ctypes::POLLNVAL as i16;
 
 /// Poll file descriptors for I/O readiness (POSIX `poll` semantics).
 ///
@@ -29,69 +26,28 @@ pub fn sys_poll(fds: *mut ctypes::pollfd, nfds: ctypes::nfds_t, timeout: c_int) 
             &mut []
         };
 
-        // Clear all revents
-        for pfd in fds_slice.iter_mut() {
-            pfd.revents = 0;
-        }
-
-        // Compute deadline
-        let deadline = if timeout < 0 {
-            None // block indefinitely
-        } else if timeout == 0 {
-            Some(monotonic_time()) // immediate, non-blocking
-        } else {
-            Some(monotonic_time() + core::time::Duration::from_millis(timeout as u64))
-        };
-
-        loop {
-            #[cfg(feature = "net")]
-            ax_net::request_poll();
-
-            let mut ready_count: usize = 0;
-
+        let deadline = (timeout >= 0)
+            .then(|| monotonic_time() + core::time::Duration::from_millis(timeout as u64));
+        temporary::wait(deadline, |files| {
+            let mut count = 0;
             for pfd in fds_slice.iter_mut() {
+                pfd.revents = 0;
                 if pfd.fd < 0 {
-                    // Negative fd: ignore (POSIX behavior)
                     continue;
                 }
-
-                match get_file_like(pfd.fd) {
-                    Ok(file) => match file.poll() {
-                        Ok(state) => {
-                            let mut revents = 0;
-                            if state.readable && (pfd.events & POLLIN_EVENT) != 0 {
-                                revents |= POLLIN_EVENT;
-                            }
-                            if state.writable && (pfd.events & POLLOUT_EVENT) != 0 {
-                                revents |= POLLOUT_EVENT;
-                            }
-                            if revents != 0 {
-                                pfd.revents = revents;
-                                ready_count += 1;
-                            }
-                        }
-                        Err(_) => {
-                            pfd.revents = POLLERR_EVENT;
-                            ready_count += 1;
-                        }
-                    },
-                    Err(_) => {
-                        pfd.revents = POLLNVAL_EVENT;
-                        ready_count += 1;
-                    }
+                let mask =
+                    IoEvents::from_bits_truncate(pfd.events as u16 as u32) | IoEvents::ALWAYS_POLL;
+                let ready = match get_file_like(pfd.fd) {
+                    Ok(file) => temporary::observe(files, file, mask),
+                    Err(_) => IoEvents::NVAL,
+                };
+                pfd.revents = ready.bits() as i16;
+                if !ready.is_empty() {
+                    files.stop_registering();
+                    count += 1;
                 }
             }
-
-            if ready_count > 0 {
-                return Ok(ready_count);
-            }
-
-            if deadline.is_some_and(|ddl| monotonic_time() >= ddl) {
-                debug!("    poll timeout!");
-                return Ok(0);
-            }
-
-            crate::sys_sched_yield();
-        }
+            Ok(count)
+        })
     })
 }

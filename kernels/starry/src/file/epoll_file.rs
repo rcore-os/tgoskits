@@ -2,11 +2,15 @@
 
 use alloc::borrow::Cow;
 
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness};
 
 use super::{FileLike, StatfsIdentity, epoll::Epoll};
 
 impl FileLike for Epoll {
+    fn epoll_links(&self) -> Option<&super::EpollLinks> {
+        Some(&self.links)
+    }
+
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
     }
@@ -26,28 +30,8 @@ impl FileLike for Epoll {
     }
 }
 
-impl Pollable for Epoll {
-    fn poll(&self) -> IoEvents {
-        if self.inner.has_ready_events() {
-            IoEvents::IN
-        } else {
-            IoEvents::empty()
-        }
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if events.contains(IoEvents::IN) {
-            unsafe { self.inner.register_shared_poll_waiter(sink) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { self.inner.register_exclusive_poll_waiter(sink) };
-        }
+impl Readiness for Epoll {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.probe(q)
     }
 }

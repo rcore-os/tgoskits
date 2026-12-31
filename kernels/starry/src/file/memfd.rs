@@ -36,7 +36,7 @@ use ax_io::IoBuf;
 use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_down_4k};
 use ax_mm::paging::MappingFlags;
 use axfs_ng_vfs::{FileRangeOperation, Location, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 
 use super::{File, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, get_file_like};
 use crate::{
@@ -772,24 +772,8 @@ impl FileLike for Memfd {
     }
 }
 
-impl Pollable for Memfd {
-    fn poll(&self) -> IoEvents {
-        self.inner.poll()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.register_exclusive(sink, events) };
+impl Readiness for Memfd {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.inner.poll_ready(q)
     }
 }

@@ -28,8 +28,7 @@ use core::{
 
 use ax_lazyinit::LazyLock;
 use ax_time::monotonic_time;
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use event_listener::{Event, listener};
 use syscalls::Errno;
 
@@ -134,11 +133,12 @@ static TIMERFD_INSTANCES: LazyLock<Mutex<Vec<Weak<Timerfd>>>> =
 /// A timerfd. Held behind `Arc` and referenced both from the fd table and
 /// from the background timer task (as a `Weak<Timerfd>`).
 pub struct Timerfd {
+    epoll_links: crate::file::EpollLinks,
     /// The clock domain the user passed to `timerfd_create`.
     clockid: u32,
     state: Mutex<State>,
     expire_count: AtomicU64,
-    poll_rx: PollSet,
+    poll_rx: Source,
     non_blocking: AtomicBool,
     /// Pulsed when a timer is rearmed or dropped to wake the background task so it
     /// re-reads `state` and either re-arms or exits. `Arc` so the task
@@ -157,10 +157,11 @@ impl Timerfd {
             _ => return Err(StarryError::InvalidInput),
         }
         let this = Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             clockid,
             state: Mutex::new(State::default()),
             expire_count: AtomicU64::new(0),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
             non_blocking: AtomicBool::new(false),
             arm_event: Arc::new(Event::new()),
         });
@@ -308,7 +309,7 @@ pub fn notify_realtime_clock_changed() {
             drop(state);
             timerfd.arm_event.notify(usize::MAX);
             // The cancellation marker is visible before readers are woken.
-            unsafe { timerfd.poll_rx.wake(IoEvents::IN) };
+            timerfd.poll_rx.notify(IoEvents::IN);
         }
     }
 }
@@ -405,7 +406,7 @@ async fn run_timer(weak: alloc::sync::Weak<Timerfd>) {
                     tfd.expire_count.fetch_add(1, Ordering::AcqRel);
                     drop(state);
                     // expire_count is published before waking readers.
-                    unsafe { tfd.poll_rx.wake(IoEvents::IN) };
+                    tfd.poll_rx.notify(IoEvents::IN);
                 }
             }
         }
@@ -413,6 +414,10 @@ async fn run_timer(weak: alloc::sync::Weak<Timerfd>) {
 }
 
 impl FileLike for Timerfd {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
     }
@@ -464,31 +469,12 @@ impl FileLike for Timerfd {
     }
 }
 
-impl Pollable for Timerfd {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Timerfd {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_rx, IoEvents::IN);
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, self.expire_count.load(Ordering::Acquire) > 0);
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
-        }
     }
 }
 
@@ -496,22 +482,20 @@ impl Pollable for Timerfd {
 mod tests {
     use super::*;
 
-    fn unspawned_timerfd() -> Arc<Timerfd> {
-        Arc::new(Timerfd {
+    #[axtest::axtest]
+    fn dropping_timerfd_unregisters_clock_change_observer() {
+        // Keep the final strong reference here, without a timer worker racing Drop.
+        let timerfd = Arc::new(Timerfd {
+            epoll_links: crate::file::EpollLinks::new(),
             clockid: CLOCK_REALTIME,
             state: Mutex::new(State::default()),
             expire_count: AtomicU64::new(0),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
             non_blocking: AtomicBool::new(false),
             arm_event: Arc::new(Event::new()),
-        })
-    }
-
-    #[axtest::axtest]
-    fn dropping_timerfd_unregisters_clock_change_observer() {
-        let timerfd = unspawned_timerfd();
-        let timerfd_ptr = Arc::as_ptr(&timerfd);
-        TIMERFD_INSTANCES.lock().push(Arc::downgrade(&timerfd));
+        });
+        let observer = Arc::downgrade(&timerfd);
+        TIMERFD_INSTANCES.lock().push(observer.clone());
 
         drop(timerfd);
 
@@ -519,7 +503,7 @@ mod tests {
             !TIMERFD_INSTANCES
                 .lock()
                 .iter()
-                .any(|weak| weak.as_ptr() == timerfd_ptr),
+                .any(|weak| weak.ptr_eq(&observer)),
             "closed timerfd remained in the realtime clock observer registry"
         );
     }

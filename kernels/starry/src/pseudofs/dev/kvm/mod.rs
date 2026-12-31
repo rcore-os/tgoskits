@@ -12,7 +12,7 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 
 use ax_memory_addr::PhysAddrRange;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Readiness};
 use kvm_uapi as abi;
 
 use self::{
@@ -221,11 +221,10 @@ impl Vm {
     }
 }
 
-impl Pollable for Descriptor {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Descriptor {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
     }
-    unsafe fn register_shared(&self, _: &mut dyn SharedRegistrationSink, _: IoEvents) {}
 }
 
 impl FileLike for Descriptor {
@@ -254,9 +253,6 @@ impl FileLike for Descriptor {
             Self::System(file, _) => file.statfs_identity(),
             _ => None,
         }
-    }
-    fn supports_epoll(&self) -> bool {
-        false
     }
     fn validate_write_access(&self) -> StarryResult {
         match self {

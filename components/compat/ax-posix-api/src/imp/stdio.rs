@@ -1,7 +1,11 @@
 use ax_io::{BufReader, IoResult, prelude::*};
 use ax_lazyinit::OnceLock;
 #[cfg(feature = "fd")]
-use {crate::PosixError, crate::PosixResult, alloc::sync::Arc, ax_io::PollState};
+use {
+    crate::PosixError,
+    crate::PosixResult,
+    axpoll::{IoEvents, Query, Readiness},
+};
 
 use crate::sync::Mutex;
 
@@ -99,6 +103,17 @@ pub fn stdout() -> Stdout {
 }
 
 #[cfg(feature = "fd")]
+impl Readiness for Stdin {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        let mut ready = ax_api::stdio::ax_console_poll_ready(q);
+        if !self.inner.lock().buffer().is_empty() {
+            ready |= IoEvents::IN | IoEvents::RDNORM;
+        }
+        ready
+    }
+}
+
+#[cfg(feature = "fd")]
 impl super::fd_ops::FileLike for Stdin {
     fn read(&self, buf: &mut [u8]) -> PosixResult<usize> {
         Ok(self.read_blocked(buf)?)
@@ -118,21 +133,18 @@ impl super::fd_ops::FileLike for Stdin {
         })
     }
 
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: true,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
-    }
-
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
         Ok(())
+    }
+}
+
+#[cfg(feature = "fd")]
+impl Readiness for Stdout {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        match ax_runtime::console::output() {
+            Ok(output) => output.poll_ready(q),
+            Err(_) => IoEvents::ERR,
+        }
     }
 }
 
@@ -153,19 +165,6 @@ impl super::fd_ops::FileLike for Stdout {
             st_nlink: 1,
             st_mode,
             ..Default::default()
-        })
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: true,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
         })
     }
 

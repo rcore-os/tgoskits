@@ -35,8 +35,7 @@ use axfs_ng_vfs::{
     FilesystemId, InodeId, InodeIdentityToken, InodeLifecycleObserver, Location, LocationBinding,
     NodeType, RemovedEntry, WeakObserverRegistry,
 };
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,
@@ -266,9 +265,10 @@ impl InotifyState {
 }
 
 pub struct Inotify {
+    epoll_links: crate::file::EpollLinks,
     non_blocking: AtomicBool,
     state: RawSpinLock<InotifyState>,
-    poll_rx: PollSet,
+    poll_rx: Source,
 }
 
 struct InotifyLifecycleObserver;
@@ -294,12 +294,13 @@ impl Inotify {
     pub fn new() -> StarryResult<Arc<Self>> {
         let _ = &*LIFECYCLE_OBSERVER;
         let inotify = Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             non_blocking: AtomicBool::new(false),
             state: RawSpinLock::new(InotifyState {
                 next_wd: 1,
                 ..InotifyState::default()
             }),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
         });
         INOTIFY_INSTANCES
             .try_register(Arc::downgrade(&inotify))
@@ -469,7 +470,7 @@ impl Inotify {
                     drop(evicted);
                     if woke {
                         // Inotify events are queued before waking readers.
-                        unsafe { self.poll_rx.wake(IoEvents::IN) };
+                        self.poll_rx.notify(IoEvents::IN);
                     }
                     return woke;
                 }
@@ -694,6 +695,10 @@ impl Inotify {
 }
 
 impl FileLike for Inotify {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
@@ -756,31 +761,12 @@ impl FileLike for Inotify {
     }
 }
 
-impl Pollable for Inotify {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Inotify {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_rx, IoEvents::IN);
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, !self.state.lock_irqsave().queue.is_empty());
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
-        }
     }
 }
 
@@ -1540,11 +1526,17 @@ mod tests {
                 .unwrap();
 
             let wake_counter = TestWakeCounter::new();
-            let waker = core::task::Waker::from(wake_counter.clone());
-            let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
-            unsafe {
-                inotify.register_shared(&mut registrar, IoEvents::IN);
-            }
+            let target = Arc::new(core::task::Waker::from(wake_counter.clone()));
+            let mut subscriptions = axpoll::Subscriptions::default();
+            let mut query = Query::observe(
+                IoEvents::IN,
+                axpoll::Role::Shared,
+                false,
+                target,
+                &mut subscriptions,
+            );
+            let _ = inotify.poll_ready(&mut query);
+            query.finish().unwrap();
 
             let barrier = Arc::new(std::sync::Barrier::new(3));
             let t1_inotify = inotify.clone();
@@ -1601,7 +1593,7 @@ mod tests {
                 }
                 Err(other) => panic!("unexpected rm_watch error: {other:?}"),
             }
-            drop(registrar);
+            drop(subscriptions);
         }
     }
 

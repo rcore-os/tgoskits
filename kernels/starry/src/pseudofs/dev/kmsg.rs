@@ -9,7 +9,7 @@
 //! EOF.
 
 use axfs_ng_vfs::{NodeFlags, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 
 use crate::device::DeviceDriver;
 
@@ -72,7 +72,7 @@ impl DeviceDriver for Kmsg {
         Ok(buf.len())
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -81,33 +81,22 @@ impl DeviceDriver for Kmsg {
     }
 }
 
-impl Pollable for Kmsg {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Kmsg {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         // Linux reports /dev/kmsg readiness only when a log record can be
         // read. Starry has no read-history implementation yet, so publishing
         // any readiness would make pollers spin on an event they cannot consume.
         IoEvents::empty()
     }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-    }
-}
-
-#[cfg(all(test, not(axtest)))]
-fn reports_no_readiness_without_read_side_for_test() -> bool {
-    let kmsg = Kmsg;
-    kmsg.as_pollable()
-        .is_some_and(|pollable| pollable.poll().is_empty())
 }
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    use super::*;
+
     #[test]
     fn reports_no_readiness_without_read_side() {
-        assert!(super::reports_no_readiness_without_read_side_for_test());
+        let device: &dyn DeviceDriver = &Kmsg;
+        assert!(device.readiness().is_empty());
     }
 }
