@@ -8,13 +8,14 @@ use ax_memory_addr::{PAGE_SIZE_4K as PAGE, VirtAddr};
 use kvm_uapi::{KVM_MEM_READONLY, KvmUserspaceMemoryRegion as Region};
 
 use crate::{
-    Errno, StarryResult,
+    Errno, StarryError, StarryResult,
     mm::{MmPin, check_access},
     virt::{GuestPhysAddr, UserRegion, x86::Machine},
 };
 
 pub(super) const SLOTS: usize = 32;
-const MAX_RAM: u64 = 256 << 20;
+const MAX_WRITABLE_BYTES: u64 = 256 << 20;
+const MAX_READONLY_BYTES: u64 = 4 << 20;
 const TSS_BYTES: u64 = 3 * PAGE as u64;
 
 #[derive(Default)]
@@ -47,6 +48,15 @@ impl Slots {
         pin: &MmPin,
         region: Region,
     ) -> StarryResult {
+        let next = self.next_entries(region)?;
+        // No writer or fault resolver can see the new slot before the
+        // corresponding root has been accepted. The MM never takes this lock.
+        Self::publish(&next, machine, pin)?;
+        self.entries = next;
+        Ok(())
+    }
+
+    fn next_entries(&self, region: Region) -> StarryResult<[Option<Region>; SLOTS]> {
         let mut next = self.entries;
         let slot = next.get_mut(region.slot as usize).ok_or(Errno::EINVAL)?;
         if region.flags & !KVM_MEM_READONLY != 0
@@ -80,23 +90,16 @@ impl Slots {
             }
             *slot = Some(region);
         }
-        // No writer or fault resolver can see the new slot before the
-        // corresponding root has been accepted. The MM never takes this lock.
-        Self::publish(&next, machine, pin)?;
-        self.entries = next;
-        Ok(())
+        Ok(next)
     }
 
     fn publish(entries: &[Option<Region>; SLOTS], machine: &Machine, pin: &MmPin) -> StarryResult {
-        let mut budget = MAX_RAM;
+        validate_region_budget(entries)?;
         let mut regions = Vec::new();
         regions
             .try_reserve_exact(SLOTS)
             .map_err(|_| Errno::ENOMEM)?;
         for region in entries.iter().flatten() {
-            budget = budget
-                .checked_sub(region.memory_size)
-                .ok_or(Errno::ENOMEM)?;
             regions.push(UserRegion {
                 guest: GuestPhysAddr::from(region.guest_phys_addr as usize),
                 user: VirtAddr::from_usize(region.userspace_addr as usize),
@@ -127,9 +130,123 @@ impl Slots {
     }
 }
 
+fn validate_region_budget(entries: &[Option<Region>]) -> StarryResult {
+    let mut writable = MAX_WRITABLE_BYTES;
+    let mut readonly = MAX_READONLY_BYTES;
+    for region in entries.iter().flatten() {
+        let budget = if region.flags & KVM_MEM_READONLY == 0 {
+            &mut writable
+        } else {
+            &mut readonly
+        };
+        *budget = budget
+            .checked_sub(region.memory_size)
+            .ok_or(StarryError::NoMemory)?;
+    }
+    Ok(())
+}
+
 // Both ranges were checked before publication. Avoid computing the end of
 // the queried byte so that even a malformed hardware address cannot wrap.
 fn overlaps(region: &Region, start: u64, len: u64) -> bool {
     start < region.guest_phys_addr + region.memory_size
         && region.guest_phys_addr.saturating_sub(start) < len
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::{
+        Errno, KVM_MEM_READONLY, PAGE, Region, Slots, StarryError, validate_region_budget,
+    };
+
+    fn region(memory_size: u64, flags: u32) -> Region {
+        Region {
+            flags,
+            memory_size,
+            ..Region::default()
+        }
+    }
+
+    #[test]
+    fn accepts_full_writable_ram_with_readonly_rom() {
+        let ram = region(256 << 20, 0);
+        let rom = region(256 << 10, KVM_MEM_READONLY);
+        validate_region_budget(&[Some(ram), Some(rom)]).expect("RAM and ROM fit their budgets");
+    }
+
+    #[test]
+    fn rejects_writable_slots_over_budget() {
+        let ram = region(256 << 20, 0);
+        let extra = region(PAGE as u64, 0);
+        assert!(matches!(
+            validate_region_budget(&[Some(ram), Some(extra)]),
+            Err(StarryError::NoMemory)
+        ));
+    }
+
+    #[test]
+    fn rejects_readonly_slots_over_budget() {
+        let readonly = region(4 << 20, KVM_MEM_READONLY);
+        let extra = region(PAGE as u64, KVM_MEM_READONLY);
+        validate_region_budget(&[Some(readonly)]).expect("exact read-only limit fits");
+        assert!(matches!(
+            validate_region_budget(&[Some(readonly), Some(extra)]),
+            Err(StarryError::NoMemory)
+        ));
+    }
+
+    #[test]
+    fn replacement_and_deletion_charge_only_the_candidate_slots() {
+        let ram = Region {
+            userspace_addr: 0x4000_0000,
+            ..region(256 << 20, 0)
+        };
+        let rom = Region {
+            slot: 1,
+            guest_phys_addr: 0xfffc_0000,
+            userspace_addr: 0x6000_0000,
+            ..region(256 << 10, KVM_MEM_READONLY)
+        };
+        let delete = Region {
+            slot: 1,
+            ..Region::default()
+        };
+        let writable = Region { flags: 0, ..rom };
+        let mut slots = Slots::default();
+        slots.entries = slots.next_entries(ram).unwrap();
+        slots.entries = slots.next_entries(rom).unwrap();
+
+        let moved = Region {
+            guest_phys_addr: 0xfff8_0000,
+            ..rom
+        };
+        let next = slots.next_entries(moved).unwrap();
+        validate_region_budget(&next).unwrap();
+        assert_eq!(next[1].unwrap().guest_phys_addr, moved.guest_phys_addr);
+        assert_eq!(
+            slots.entries[1].unwrap().guest_phys_addr,
+            rom.guest_phys_addr
+        );
+
+        assert_eq!(
+            slots.next_entries(writable).err().unwrap().linux_errno(),
+            Errno::EINVAL
+        );
+        slots.entries = slots.next_entries(delete).unwrap();
+        assert!(slots.entries[1].is_none());
+        assert!(matches!(
+            validate_region_budget(&slots.next_entries(writable).unwrap()),
+            Err(StarryError::NoMemory)
+        ));
+
+        slots.entries = slots.next_entries(Region::default()).unwrap();
+        slots.entries = slots.next_entries(writable).unwrap();
+        validate_region_budget(&slots.entries).unwrap();
+        assert_eq!(
+            slots.next_entries(rom).err().unwrap().linux_errno(),
+            Errno::EINVAL
+        );
+        slots.entries = slots.next_entries(delete).unwrap();
+        validate_region_budget(&slots.next_entries(rom).unwrap()).unwrap();
+    }
 }
