@@ -497,6 +497,11 @@ impl BlockController for SgRollbackController {
 
 fn sg_rollback_queue_info() -> QueueInfo {
     let mut limits = QueueLimits::simple(512, test_dma_info());
+    limits.dma = limits.dma.with_constraints(dma_api::DmaConstraints {
+        max_segment_size: Some(64 * 1024),
+        max_segments: Some(NonZeroUsize::new(4).unwrap()),
+        ..limits.dma.constraints()
+    });
     limits.dma_length_alignment = 512;
     limits.max_inflight = 4;
     limits.max_submit_batch = 4;

@@ -180,10 +180,30 @@ fn transfer_plan(
     byte_len: usize,
     op: RequestOp,
 ) -> Result<TransferPlan, BlockError> {
+    let constraints = info.limits.dma.constraints();
+    let max_segments = match constraints.max_segments {
+        Some(limit) => info.limits.max_segments.min(limit.get()),
+        None => info.limits.max_segments,
+    };
+    if max_segments == 0 {
+        return Err(block_io_error(
+            "create transfer plan",
+            op,
+            block_id,
+            BlkError::InvalidRequest,
+        ));
+    }
+    let seg_cap = constraints
+        .max_segment_size
+        .unwrap_or(MAX_RUNTIME_TRANSFER_BYTES)
+        .min(constraints.boundary.unwrap_or(MAX_RUNTIME_TRANSFER_BYTES));
+    let max_transfer_bytes = seg_cap
+        .saturating_mul(max_segments)
+        .min(MAX_RUNTIME_TRANSFER_BYTES);
     let planner = TransferPlanner::new(
         info.device,
         info.limits,
-        TransferRuntimeCaps::new(MAX_RUNTIME_TRANSFER_BYTES, info.limits.max_segments.max(1)),
+        TransferRuntimeCaps::new(max_transfer_bytes, max_segments),
     )
     .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
     planner

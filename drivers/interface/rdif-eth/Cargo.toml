@@ -10,13 +10,10 @@ repository.workspace = true
 version = "0.7.0"
 
 [dependencies]
-dma-api = { workspace = true }
+dma-api = { workspace = true, features = ["pool"] }
 rdif-base = { workspace = true }
 thiserror.workspace = true
 zeroize.workspace = true
-
-[dev-dependencies]
-dma-api = { workspace = true, features = ["pool"] }
 
 [features]
 

@@ -606,7 +606,7 @@ impl DmaAccessPool {
             return Err(error);
         }
         let (batch_slot, batch_generation) = self.allocate_batch_slot();
-        let mut prepared = PreparedBatch {
+        let prepared = PreparedBatch {
             pool: self,
             batch_slot,
             batch_generation,

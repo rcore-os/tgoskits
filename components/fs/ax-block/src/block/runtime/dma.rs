@@ -159,7 +159,7 @@ fn select_sg_plan(
     constraints: DmaConstraints,
     len: usize,
 ) -> Option<SgPlan> {
-    if len <= SG_PART_BYTES || page_size == 0 || !page_size.is_power_of_two() {
+    if page_size == 0 || !page_size.is_power_of_two() {
         return None;
     }
     let max_segments = match constraints.max_segments {
@@ -180,6 +180,11 @@ fn select_sg_plan(
     let boundary_bytes = constraints.boundary.unwrap_or(usize::MAX);
     let cap = max_seg_bytes.min(boundary_bytes);
     if cap < unit {
+        return None;
+    }
+    // Keep the inline single-segment fast path only when the transfer fits
+    // within both the target part size and the device segment/boundary cap.
+    if len <= SG_PART_BYTES && len <= cap {
         return None;
     }
 
@@ -432,6 +437,19 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].addr.as_u64() > pair[1].addr.as_u64())
         );
+
+        let capped_info = info.with_constraints(DmaConstraints {
+            max_segment_size: Some(4096),
+            boundary: Some(4096),
+            ..info.constraints()
+        });
+        let capped_dma = DeviceDma::new(capped_info, &OP);
+        let capped = match prepare_read(&capped_dma, sg_limits(capped_info, 4), 8 * 1024) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("expected 2-segment capped read: {error:?}"),
+        };
+        assert_eq!(capped.segments().len(), 2);
+        assert_eq!(capped.part_count(), 2);
 
         let single = match prepare_read(&dma, sg_limits(info, 1), 64 * 1024) {
             Ok(prepared) => prepared,

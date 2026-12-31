@@ -29,6 +29,7 @@ mod dbox;
 mod def;
 mod mapping;
 mod owned;
+#[cfg(feature = "pool")]
 mod pool;
 mod shared;
 mod streaming;
@@ -47,6 +48,7 @@ pub use mapping::{
 };
 pub use op::DmaOp;
 pub use owned::*;
+#[cfg(feature = "pool")]
 pub use pool::*;
 pub use shared::{ByteRange, DmaPhysRun, SharedBinding, SharedBindingProof, SharedPages};
 pub use streaming::*;

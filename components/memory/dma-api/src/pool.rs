@@ -1,17 +1,10 @@
-#[cfg(feature = "pool")]
 mod storage;
 
-#[cfg(feature = "pool")]
 use alloc::{sync::Arc, vec::Vec};
-use core::marker::PhantomData;
-#[cfg(feature = "pool")]
-use core::{alloc::Layout, cell::Cell, num::NonZeroUsize};
+use core::{alloc::Layout, cell::Cell, marker::PhantomData, num::NonZeroUsize};
 
-#[cfg(feature = "pool")]
 use storage::PoolShared;
 
-use crate::ContiguousArray;
-#[cfg(feature = "pool")]
 use crate::{DeviceDma, DmaAccessError, DmaDirection, DmaError};
 
 /// Ownership and cache-synchronization phase of a pooled DMA buffer token.
@@ -27,7 +20,6 @@ pub enum BufferHandoffState {
     Quarantined,
 }
 
-#[cfg(feature = "pool")]
 #[derive(Clone, Debug)]
 pub(crate) struct ContiguousBufferConfig {
     pub size: usize,
@@ -36,7 +28,6 @@ pub(crate) struct ContiguousBufferConfig {
 }
 
 /// Growth policy for a [`ContiguousBufferPool`].
-#[cfg(feature = "pool")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolGrowthPolicy {
     /// Preallocate at creation and reject exhaustion with backpressure instead
@@ -50,7 +41,6 @@ pub enum PoolGrowthPolicy {
 }
 
 /// Diagnostic snapshot read from a pool's authoritative slot state.
-#[cfg(feature = "pool")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BufferPoolStats {
     /// Maximum number of slots this pool may ever own.
@@ -99,13 +89,11 @@ pub struct BufferPoolStats {
 /// small handles with no per-packet heap boxing. Returned tokens recycle
 /// through a queue-local cache or the pool's bounded cross-core return ring
 /// without dropping tokens under pressure.
-#[cfg(feature = "pool")]
 #[derive(Clone)]
 pub struct ContiguousBufferPool {
     shared: Arc<PoolShared>,
 }
 
-#[cfg(feature = "pool")]
 impl ContiguousBufferPool {
     /// Creates a fixed-capacity pool, rolling back all allocations if any slot fails.
     pub fn new_fixed(
@@ -203,13 +191,11 @@ impl ContiguousBufferPool {
 ///
 /// Checking out and recycling tokens on the owning queue avoids touching the
 /// shared cross-core return ring until the local cache runs empty.
-#[cfg(feature = "pool")]
 pub struct ContiguousBufferLocal {
     shared: Arc<PoolShared>,
     free: Vec<usize>,
 }
 
-#[cfg(feature = "pool")]
 impl ContiguousBufferLocal {
     /// Checks out a token from the local free list, draining the shared rings
     /// only when empty.
@@ -279,7 +265,6 @@ impl ContiguousBufferLocal {
     }
 }
 
-#[cfg(feature = "pool")]
 impl Drop for ContiguousBufferLocal {
     fn drop(&mut self) {
         self.shared.flush_local_indices(&mut self.free);
@@ -288,9 +273,8 @@ impl Drop for ContiguousBufferLocal {
 
 /// Move-only handle to one preallocated contiguous DMA buffer slot.
 ///
-/// The token dereferences to [`ContiguousArray<u8>`] and returns its slot to
+/// The token returns its slot to
 /// the originating pool on drop unless it was marked in flight or quarantined.
-#[cfg(feature = "pool")]
 pub struct ContiguousBuffer {
     shared: Option<Arc<PoolShared>>,
     slot: usize,
@@ -298,20 +282,10 @@ pub struct ContiguousBuffer {
     _not_sync: PhantomData<Cell<()>>,
 }
 
-#[cfg(not(feature = "pool"))]
-/// Move-only handle to one preallocated contiguous DMA buffer slot.
-///
-/// This type cannot be constructed when the `pool` feature is disabled.
-pub struct ContiguousBuffer {
-    _uninhabited: core::convert::Infallible,
-}
-
-#[cfg(feature = "pool")]
 // SAFETY: each `ContiguousBuffer` holds exclusive ownership of `(slot, generation)`
 // and is `!Sync`, so moving it to another thread transfers sole access.
 unsafe impl Send for ContiguousBuffer {}
 
-#[cfg(feature = "pool")]
 impl ContiguousBuffer {
     fn from_slot(shared: Arc<PoolShared>, slot: usize, generation: u64) -> Self {
         Self {
@@ -461,7 +435,7 @@ impl ContiguousBuffer {
         // SAFETY: `&mut self` proves exclusive ownership, state checks reject
         // in-flight and quarantined tokens, and the caller upholds the aliasing
         // and device-quiescence contract.
-        unsafe { slot.backing_mut().as_mut_slice_cpu() }
+        unsafe { (&mut *slot.backing_ptr()).as_mut_slice_cpu() }
     }
 
     /// Runs a CPU read closure over the leading `len` bytes while CPU-owned or prepared.
@@ -666,7 +640,7 @@ impl ContiguousBuffer {
             slot.set_cpu_owned();
         }
         // SAFETY: `&mut self` proves exclusive ownership of this slot.
-        unsafe { slot.backing_mut() }.write_with_cpu(len, f)
+        unsafe { &mut *slot.backing_ptr() }.write_with_cpu(len, f)
     }
 
     /// Clears a prepared prefix if the requested logical length grew past it.
@@ -688,158 +662,8 @@ impl ContiguousBuffer {
     }
 }
 
-#[cfg(not(feature = "pool"))]
-impl ContiguousBuffer {
-    /// Returns the ownership state of this token.
-    pub fn handoff_state(&self) -> BufferHandoffState {
-        match self._uninhabited {}
-    }
-
-    /// Reports whether this token has been quarantined.
-    pub fn is_quarantined(&self) -> bool {
-        match self._uninhabited {}
-    }
-
-    /// Reports whether this token is currently owned by hardware.
-    pub fn is_in_flight(&self) -> bool {
-        match self._uninhabited {}
-    }
-
-    /// Returns the CPU virtual address of the backing allocation.
-    pub fn as_ptr(&self) -> core::ptr::NonNull<u8> {
-        match self._uninhabited {}
-    }
-
-    /// Returns the device-visible DMA address of the backing allocation.
-    pub fn dma_addr(&self) -> crate::DmaAddr {
-        match self._uninhabited {}
-    }
-
-    /// Returns the backing allocation length in bytes.
-    pub fn len(&self) -> usize {
-        match self._uninhabited {}
-    }
-
-    /// Returns whether the backing allocation has zero length.
-    pub fn is_empty(&self) -> bool {
-        match self._uninhabited {}
-    }
-
-    /// Returns the backing allocation length in bytes.
-    pub fn bytes_len(&self) -> usize {
-        match self._uninhabited {}
-    }
-
-    /// Returns the DMA direction configured for the owning pool.
-    pub fn direction(&self) -> DmaDirection {
-        match self._uninhabited {}
-    }
-
-    /// Returns the cache coherency model of the backing allocation.
-    pub fn coherency(&self) -> crate::DmaCoherency {
-        match self._uninhabited {}
-    }
-
-    /// Reports whether the backing allocation belongs to `device`'s scope.
-    pub fn belongs_to(&self, _device: &DeviceDma) -> bool {
-        match self._uninhabited {}
-    }
-
-    /// Returns a read-only CPU slice view.
-    pub fn as_slice_cpu(&self) -> &[u8] {
-        match self._uninhabited {}
-    }
-
-    /// Returns a mutable CPU slice view.
-    ///
-    /// # Safety
-    ///
-    /// Uninhabited when the `pool` feature is disabled.
-    pub unsafe fn as_mut_slice_cpu(&mut self) -> &mut [u8] {
-        match self._uninhabited {}
-    }
-
-    /// Runs a CPU read closure over the leading `len` bytes.
-    pub fn read_with_cpu<R>(&self, _len: usize, _f: impl FnOnce(&[u8]) -> R) -> R {
-        match self._uninhabited {}
-    }
-
-    /// Returns the monotonic checkout generation of this token.
-    pub fn generation(&self) -> u64 {
-        match self._uninhabited {}
-    }
-
-    /// Returns the owning pool identifier.
-    pub fn pool_id(&self) -> core::num::NonZeroUsize {
-        match self._uninhabited {}
-    }
-
-    /// Prepares `0..len` for device access.
-    pub fn prepare_prefix_for_device(&self, _len: usize) -> Result<(), crate::DmaAccessError> {
-        match self._uninhabited {}
-    }
-
-    /// Transitions a prepared token into hardware-owned state.
-    pub fn mark_in_flight(&self) -> Result<(), crate::DmaAccessError> {
-        match self._uninhabited {}
-    }
-
-    /// Rolls back an unpublished prepared token to CPU ownership.
-    pub fn rollback_to_cpu(&self) -> Result<(), crate::DmaAccessError> {
-        match self._uninhabited {}
-    }
-
-    /// Rolls back an unpublished in-flight token to CPU ownership.
-    ///
-    /// # Safety
-    ///
-    /// Uninhabited when the `pool` feature is disabled.
-    pub unsafe fn rollback_unpublished_to_cpu(&self) {
-        match self._uninhabited {}
-    }
-
-    /// Completes a device-written prefix for CPU reads.
-    ///
-    /// # Safety
-    ///
-    /// Uninhabited when the `pool` feature is disabled.
-    pub unsafe fn complete_prefix_for_cpu(&self, _len: usize) {
-        match self._uninhabited {}
-    }
-
-    /// Marks an unpublished token CPU-owned without invalidating CPU writes.
-    pub fn complete_from_cpu(&self) -> Result<(), crate::DmaAccessError> {
-        match self._uninhabited {}
-    }
-
-    /// Marks an in-flight token CPU-owned after confirmed stop.
-    ///
-    /// # Safety
-    ///
-    /// Uninhabited when the `pool` feature is disabled.
-    pub unsafe fn complete_from_cpu_after_stop(&self) {
-        match self._uninhabited {}
-    }
-
-    /// Grants mutable CPU access to `0..len`.
-    pub fn write_cpu_checked<R>(&mut self, _len: usize, _f: impl FnOnce(&mut [u8]) -> R) -> R {
-        match self._uninhabited {}
-    }
-
-    /// Clears a prepared prefix if `new_len` grew beyond it.
-    pub fn invalidate_prepared_if_expanded(&self, _new_len: usize) {
-        match self._uninhabited {}
-    }
-
-    /// Permanently quarantines this token's slot.
-    pub fn quarantine(&self) {
-        match self._uninhabited {}
-    }
-}
-
 impl Drop for ContiguousBuffer {
     fn drop(&mut self) {
-        #[cfg(feature = "pool")]
         if let Some(shared) = self.shared.take() {
             shared.return_from_drop(self.slot, self.generation);
         }

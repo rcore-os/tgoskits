@@ -430,7 +430,7 @@ impl PreparedDma {
     pub fn try_into_cpu_buffer(self) -> Result<CpuDmaBuffer, Self> {
         match self.inner {
             PreparedBacking::Single { buffer, .. } => Ok(buffer),
-            PreparedBacking::Scatter(mut scatter) if scatter.parts.len() == 1 => Ok(scatter
+            PreparedBacking::Scatter(scatter) if scatter.parts.len() == 1 => Ok(scatter
                 .parts
                 .into_vec()
                 .pop()

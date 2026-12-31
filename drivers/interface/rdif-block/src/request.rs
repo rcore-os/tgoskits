@@ -333,8 +333,8 @@ pub fn validate_owned_request(
         if !data.belongs_to(dma) || !request_direction_matches(request.op, data.direction()) {
             return Err(BlkError::InvalidRequest);
         }
-        let max_segments =
-            NonZeroUsize::new(info.limits.max_segments).ok_or(BlkError::InvalidRequest)?;
+        let max_segments = NonZeroUsize::new(effective_max_segments(info.limits))
+            .ok_or(BlkError::InvalidRequest)?;
         dma.validate_segments(data.segments(), data.len(), max_segments)
             .map_err(|_| BlkError::InvalidRequest)?;
     }
@@ -378,8 +378,9 @@ pub fn validate_owned_request_shape(
             let segments = data.segments();
             let dma = limits.dma;
             let constraints = dma.constraints();
+            let max_segments = effective_max_segments(limits);
             if segments.is_empty()
-                || segments.len() > limits.max_segments
+                || segments.len() > max_segments
                 || data.domain_id() != dma.domain()
                 || data.coherency() != dma.coherency()
                 || segments.iter().any(|segment| {
@@ -479,6 +480,13 @@ fn validate_request_flags(info: QueueInfo, flags: RequestFlags) -> Result<(), Bl
         return Err(BlkError::NotSupported);
     }
     Ok(())
+}
+
+fn effective_max_segments(limits: QueueLimits) -> usize {
+    match limits.dma.constraints().max_segments {
+        Some(limit) => limits.max_segments.min(limit.get()),
+        None => limits.max_segments,
+    }
 }
 
 fn request_direction_matches(op: RequestOp, direction: DmaDirection) -> bool {

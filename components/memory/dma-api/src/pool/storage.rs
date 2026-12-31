@@ -81,7 +81,7 @@ impl PoolSlot {
     /// # Safety
     ///
     /// The caller must hold `&mut` to the unique live token for `(slot, generation)`.
-    pub(super) unsafe fn backing_mut(&self) -> &mut ContiguousArray<u8> {
+    pub(super) unsafe fn backing_ptr(&self) -> *mut ContiguousArray<u8> {
         // SAFETY: `&mut` on the unique live token excludes all other borrows.
         unsafe { (*self.backing.get()).as_mut() }
             .expect("checked-out pool slot must retain its backing")
@@ -160,15 +160,6 @@ pub(super) struct FixedIndexRing {
 }
 
 impl FixedIndexRing {
-    fn new(capacity: usize) -> Self {
-        Self {
-            buf: alloc::vec![0; capacity].into_boxed_slice(),
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
     fn try_new(capacity: usize) -> Result<Self, DmaError> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(capacity)

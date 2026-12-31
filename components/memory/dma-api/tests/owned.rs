@@ -223,9 +223,12 @@ fn inline_single_buffer_fast_path_preserves_single_accessors() {
 #[test]
 fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
     let op = ScriptedDmaOp::new([0x1000, 0x1300, 0x1800, 0x2000, 0x2800]);
-    let dev = device(
+    let alloc_dev = device(
         Arc::clone(&op),
         DmaCoherency::NonCoherent,
+        DmaConstraints::new(u64::MAX).with_align(1),
+    );
+    let dev = alloc_dev.with_constraints(
         DmaConstraints::new(u64::MAX)
             .with_align(512)
             .with_boundary(4096)
@@ -235,8 +238,8 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
     // Adjacent logical buffers join before splitting:
     // [0x1000, 0x300] + [0x1300, 0x500] = [0x1000, 0x800] (2048 bytes)
     //   -> split by max_segment_size=1536 and align=512: [0x1000, 0x600], [0x1600, 0x200]
-    let a = buffer_with_byte(&dev, 0x300, DmaDirection::ToDevice, 0x11);
-    let b = buffer_with_byte(&dev, 0x500, DmaDirection::ToDevice, 0x22);
+    let a = buffer_with_byte(&alloc_dev, 0x300, DmaDirection::ToDevice, 0x11);
+    let b = buffer_with_byte(&alloc_dev, 0x500, DmaDirection::ToDevice, 0x22);
     let coalesced =
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, vec![a, b], nz(4)).unwrap();
     assert_eq!(
@@ -258,7 +261,7 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
 
     // One buffer crossing a 4096-byte boundary splits into two segments while
     // keeping part_count == 1 so try_into_cpu_buffer still recovers it.
-    let crossing = buffer_with_byte(&dev, 0x1000, DmaDirection::ToDevice, 0x55);
+    let crossing = buffer_with_byte(&alloc_dev, 0x1000, DmaDirection::ToDevice, 0x55);
     let split =
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, vec![crossing], nz(4)).unwrap();
     assert_eq!(
@@ -281,7 +284,7 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
 
     // Two adjacent buffers that coalesce into one segment keep single_segment()
     // while refusing single_cpu_ptr() and try_into_cpu_buffer().
-    let wide = dev.with_constraints(
+    let wide = alloc_dev.with_constraints(
         DmaConstraints::new(u64::MAX)
             .with_align(512)
             .with_boundary(8192)
@@ -422,8 +425,9 @@ fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
     assert_eq!(returned[0].as_slice_cpu()[0], 0x01);
     assert_eq!(returned[1].as_slice_cpu()[0], 0x02);
 
-    // Address mask exceeded.
-    let high = buffer_with_byte(&dev, 4096, DmaDirection::ToDevice, 0x03);
+    // Address mask exceeded: allocate from a wider same-scope view first.
+    let wide_mask = dev.with_constraints(DmaConstraints::new(u64::MAX).with_align(4096));
+    let high = buffer_with_byte(&wide_mask, 4096, DmaDirection::ToDevice, 0x03);
     let err = expect_err(
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, vec![high], nz(4)),
         "address beyond mask must fail",
