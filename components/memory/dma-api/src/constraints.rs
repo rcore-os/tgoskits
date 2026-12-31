@@ -63,21 +63,14 @@ fn check_dma_range(
     constraints: DmaConstraints,
 ) -> Result<(), DmaError> {
     let start = addr.as_u64();
-    let end = if size == 0 {
-        Some(start)
-    } else {
-        size.checked_sub(1)
-            .and_then(|last| u64::try_from(last).ok())
-            .and_then(|last| start.checked_add(last))
-    };
-    let in_range = end.is_some_and(|end| end <= constraints.max_dma_addr);
-
-    if !in_range {
-        return Err(DmaError::DmaMaskNotMatch {
+    let end = u64::try_from(size.saturating_sub(1))
+        .ok()
+        .and_then(|last| start.checked_add(last))
+        .filter(|&end| end <= constraints.max_dma_addr)
+        .ok_or(DmaError::AddressOutOfRange {
             addr,
-            mask: constraints.max_dma_addr,
-        });
-    }
+            max_dma_addr: constraints.max_dma_addr,
+        })?;
 
     if let Some(max) = constraints.max_segment_size
         && size > max
@@ -89,12 +82,6 @@ fn check_dma_range(
         && size > 0
     {
         let boundary = boundary.max(1) as u64;
-        let Some(end) = end else {
-            return Err(DmaError::DmaMaskNotMatch {
-                addr,
-                mask: constraints.max_dma_addr,
-            });
-        };
         if start / boundary != end / boundary {
             return Err(DmaError::BoundaryCross {
                 addr,

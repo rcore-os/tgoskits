@@ -260,7 +260,12 @@ pub(super) fn reserve_growing_unique(
     Ok(())
 }
 
-pub(super) fn insert_dedup_entry(table: &mut [DedupBucket], epoch: u64, key: usize, unique_index: usize) {
+pub(super) fn insert_dedup_entry(
+    table: &mut [DedupBucket],
+    epoch: u64,
+    key: usize,
+    unique_index: usize,
+) {
     debug_assert!(table.len().is_power_of_two());
     let mask = table.len() - 1;
     let mut bucket_index = mix_key(key) & mask;

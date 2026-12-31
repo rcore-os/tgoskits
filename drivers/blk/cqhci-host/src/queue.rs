@@ -527,10 +527,12 @@ impl CommandQueueAccelerator for CqhciQueue {
             .min(u32::from(u16::MAX))
             .min(descriptor_blocks);
         let constraints = config.limits.dma.constraints();
-        config.limits.dma = config.limits.dma.with_constraints(constraints.intersect(
-            dma_api::DmaConstraints::new(u64::from(u32::MAX))
-                .with_max_segment_size(config.limits.max_blocks_per_request as usize * 512),
-        ));
+        config.limits.dma = config.limits.dma.with_constraints(
+            constraints.intersect(
+                dma_api::DmaConstraints::new(u64::from(u32::MAX))
+                    .with_max_segment_size(config.limits.max_blocks_per_request as usize * 512),
+            ),
+        );
         config.limits.supports_flush = true;
         config.limits.max_write_zeroes_blocks = 0;
         // FUA and PREFLUSH require hardware/task semantics not encoded here.

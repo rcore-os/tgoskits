@@ -64,8 +64,7 @@ static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 use dma_api::{
     CacheOps, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
-    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
-    DmaStreaming,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 use rdif_eth::{
     DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
@@ -93,9 +92,7 @@ struct TestDma;
 impl TestDma {
     unsafe fn allocate(layout: Layout) -> Result<DmaAllocHandle, DmaError> {
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
-        Ok(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 }
 

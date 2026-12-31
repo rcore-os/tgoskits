@@ -11,9 +11,8 @@ use alloc::alloc::{alloc_zeroed, dealloc};
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{
-    ContiguousBuffer, DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-    DmaAllocation, DmaBinding, DmaCache, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
-    DmaStreaming,
+    ContiguousBuffer, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 use rdif_eth::DmaBuffer;
 

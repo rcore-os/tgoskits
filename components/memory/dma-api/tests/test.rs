@@ -344,7 +344,38 @@ fn allocation_rejects_backend_address_outside_mask() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .coherent_array_zero_with_align::<u8>(4096, 4096);
 
-    assert!(matches!(result, Err(DmaError::DmaMaskNotMatch { .. })));
+    assert_eq!(
+        result.err(),
+        Some(DmaError::AddressOutOfRange {
+            addr: DmaAddr::from(0x1_0000_0000),
+            max_dma_addr: u32::MAX as u64,
+        })
+    );
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::DeallocCoherent { .. }))
+            .count(),
+        1
+    );
+
+    tracker.clear();
+    tracker.fail_coherent_release();
+    tracker.force_next_dma_addr(0x1_0000_0000);
+    let result = dev
+        .with_constraints(DmaConstraints::new(u32::MAX as u64))
+        .coherent_array_zero_with_align::<u8>(4096, 4096);
+
+    assert_eq!(result.err(), Some(DmaError::CoherentReleaseFailed));
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::DeallocCoherent { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -567,7 +598,21 @@ fn streaming_map_rejects_backend_address_outside_mask() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .map_streaming_slice(&mut backing, 64, DmaDirection::FromDevice);
 
-    assert!(matches!(result, Err(DmaError::DmaMaskNotMatch { .. })));
+    assert_eq!(
+        result.err(),
+        Some(DmaError::AddressOutOfRange {
+            addr: DmaAddr::from(0x1_0000_0000),
+            max_dma_addr: u32::MAX as u64,
+        })
+    );
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::UnmapStreaming { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1114,7 +1159,6 @@ fn owned_leases_stay_exclusive_and_quarantine_keeps_retirement() {
     unsafe { pool.retire_after_stop(&quarantined) }.unwrap();
     assert_eq!(mapping.with_cpu_bytes(|bytes| bytes.len()).unwrap(), 64);
 }
-
 
 #[test]
 fn non_coherent_without_cache_ops_rejects_write_back_before_backend_and_keeps_coherent_alloc() {

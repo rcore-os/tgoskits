@@ -538,7 +538,7 @@ pub(crate) fn map_dma_error(err: dma_api::DmaError) -> Error {
         }
         dma_api::DmaError::LayoutError(_)
         | dma_api::DmaError::DirectLengthTooLarge { .. }
-        | dma_api::DmaError::DmaMaskNotMatch { .. }
+        | dma_api::DmaError::AddressOutOfRange { .. }
         | dma_api::DmaError::AlignMismatch { .. }
         | dma_api::DmaError::DirectAlignUnsupported { .. }
         | dma_api::DmaError::SegmentTooLarge { .. }

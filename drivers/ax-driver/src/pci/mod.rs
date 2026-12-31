@@ -16,6 +16,8 @@ use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
     all(feature = "net", feature = "pci")
 ))]
 use dma_api::DeviceDma;
+#[cfg(feature = "arm-smmu-v3")]
+use dma_api::DmaBinding;
 #[cfg(any(
     feature = "arm-smmu-v3",
     feature = "ahci",
@@ -27,8 +29,6 @@ use dma_api::DeviceDma;
     all(feature = "net", feature = "pci")
 ))]
 use dma_api::DmaCoherency;
-#[cfg(feature = "arm-smmu-v3")]
-use dma_api::DmaBinding;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]

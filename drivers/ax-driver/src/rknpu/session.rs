@@ -1124,7 +1124,10 @@ mod tests {
             ) -> Result<dma_api::DmaAllocHandle, DmaError> {
                 Err(DmaError::NoMemory)
             }
-            unsafe fn dealloc_contiguous(&self, _: dma_api::DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe fn dealloc_contiguous(
+                &self,
+                _: dma_api::DmaAllocHandle,
+            ) -> Result<(), DmaError> {
                 Ok(())
             }
             unsafe fn alloc_coherent(

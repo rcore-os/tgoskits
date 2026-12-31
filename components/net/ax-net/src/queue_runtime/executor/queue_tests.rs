@@ -8,8 +8,9 @@ use rd_net::{
     NetOwnerStartupProgress, NetPollGroupId, NetPollGroupParts, NetPollIrqControl, NetQueueId,
     NetQueuePairParts, QueueConfig, SubmitError, TxNotify,
     dma_api::{
-        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaAllocation, DmaBinding, DmaCache, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
     },
 };
 

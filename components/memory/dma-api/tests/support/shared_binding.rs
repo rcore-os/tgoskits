@@ -172,7 +172,7 @@ fn shared_translation_checks_physical_tail_and_validates_backend_output() {
     let wide = DmaConstraints::new(u64::MAX);
     assert!(matches!(
         bind_narrow(DmaConstraints::new(0x3000)),
-        Err(DmaAccessError::Dma(DmaError::DmaMaskNotMatch { .. }))
+        Err(DmaAccessError::Dma(DmaError::AddressOutOfRange { .. }))
     ));
     assert!(matches!(
         bind_narrow(wide.with_align(64)),

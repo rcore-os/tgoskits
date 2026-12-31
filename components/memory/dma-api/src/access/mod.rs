@@ -15,10 +15,10 @@ mod dedup;
 mod index;
 mod slots;
 
-pub use batch::{PreparedBatch, PublishedBatch, RetireBatchError};
 #[cfg(test)]
 use batch::BatchSlotState;
 use batch::{BatchLink, BatchSlot, preallocate_batch_slots};
+pub use batch::{PreparedBatch, PublishedBatch, RetireBatchError};
 use dedup::BatchScratch;
 #[cfg(test)]
 use dedup::DedupBucket;
@@ -578,7 +578,6 @@ impl DmaAccessPool {
             Ok(())
         }
     }
-
 }
 
 impl Drop for DmaAccessPool {

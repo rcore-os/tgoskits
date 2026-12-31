@@ -569,7 +569,8 @@ mod tests {
             // SAFETY: The pool supplies a nonempty layout and keeps this allocation
             // until the last mapping or device access drops.
             unsafe {
-                let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout)).ok_or(DmaError::NoMemory)?;
+                let ptr =
+                    NonNull::new(alloc::alloc::alloc_zeroed(layout)).ok_or(DmaError::NoMemory)?;
                 // The simulated device uses the allocation's CPU address.
                 Ok(DmaAllocHandle::new(
                     ptr,

@@ -199,8 +199,11 @@ impl PciDirectDma {
     /// addresses this requester may emit, so the narrower of the two is the only
     /// true one.
     fn capability_with_mask(&self, dma_mask: u64) -> DeviceDma {
-        self.capability
-            .with_constraints(self.proven.ceiling().intersect(DmaConstraints::new(dma_mask)))
+        self.capability.with_constraints(
+            self.proven
+                .ceiling()
+                .intersect(DmaConstraints::new(dma_mask)),
+        )
     }
 
     /// Rejects a request that describes a different route than this binding.

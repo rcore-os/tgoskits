@@ -91,8 +91,8 @@ mod duplex {
     use std::{collections::BTreeMap, sync::Mutex};
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
-        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaMapHandle, DmaStreaming,
+        DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+        DmaDeviceInfo, DmaDirection, DmaDomainId, DmaMapHandle, DmaStreaming,
     };
     use rdif_audio::{
         AudioDevice, ControlStep, Direction, Error as AudioError, Finish, Parts, Run,
@@ -130,8 +130,8 @@ mod duplex {
             layout: Layout,
         ) -> core::result::Result<DmaAllocHandle, DmaError> {
             // SAFETY: The DMA API supplied a validated nonzero layout.
-            let ptr =
-                NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+                .ok_or(DmaError::NoMemory)?;
             let address = ptr.as_ptr() as u64;
             assert_eq!(constraints.max_dma_addr, u64::MAX);
             assert!(address.is_multiple_of(constraints.align as u64));
@@ -180,10 +180,7 @@ mod duplex {
             Err(DmaError::MappingFailed)
         }
 
-        unsafe fn unmap_streaming(
-            &self,
-            _: DmaMapHandle,
-        ) -> core::result::Result<(), DmaError> {
+        unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> core::result::Result<(), DmaError> {
             Ok(())
         }
     }

@@ -194,9 +194,10 @@ impl DmaAccessPool {
         for unique_index in 0..unique_count {
             let mapping = prepared.pool.scratch.unique_mappings[unique_index].clone();
             let direction = prepared.pool.scratch.unique_directions[unique_index];
-            let id = prepared
-                .pool
-                .begin_validated(&mapping, direction, identity.map(|id| id.slot))?;
+            let id =
+                prepared
+                    .pool
+                    .begin_validated(&mapping, direction, identity.map(|id| id.slot))?;
             prepared.pool.scratch.unique_ids.push(id);
         }
         // Release temporary mapping references before returning `PreparedBatch`;

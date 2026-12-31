@@ -455,7 +455,7 @@ mod tests {
 
         assert!(matches!(
             high.map_range(start, nz(0x10), DmaConstraints::new(u32::MAX as u64)),
-            Err(DmaError::DmaMaskNotMatch { .. })
+            Err(DmaError::AddressOutOfRange { .. })
         ));
         assert_eq!(
             high.map_range(start, nz(0x10), DmaConstraints::new(0xFF_FFFF_FFFF)),
@@ -476,7 +476,7 @@ mod tests {
         );
         assert!(matches!(
             low.map_range(low_start, nz(0x11), DmaConstraints::new(u32::MAX as u64)),
-            Err(DmaError::DmaMaskNotMatch { .. })
+            Err(DmaError::AddressOutOfRange { .. })
         ));
         assert!(
             low.map_range(low_start, nz(0x1000), DmaConstraints::new(u64::MAX))

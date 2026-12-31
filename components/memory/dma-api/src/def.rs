@@ -151,7 +151,6 @@ impl DmaConstraints {
         self.max_segments = Some(max_segments);
         self
     }
-
 }
 
 /// Complete device-scoped DMA capability metadata.
@@ -251,13 +250,13 @@ pub enum DmaError {
         #[from]
         core::alloc::LayoutError,
     ),
-    /// The allocated DMA address range exceeds the device's inclusive mask.
-    #[error("DMA address {addr} does not match device mask {mask:#X}")]
-    DmaMaskNotMatch {
-        /// Address returned by the backend.
+    /// The DMA address range exceeds the device's inclusive upper bound.
+    #[error("DMA address range starting at {addr} exceeds max_dma_addr {max_dma_addr:#X}")]
+    AddressOutOfRange {
+        /// Starting address of the rejected range.
         addr: DmaAddr,
-        /// Inclusive address limit imposed by the device.
-        mask: u64,
+        /// Inclusive maximum address accepted by the device.
+        max_dma_addr: u64,
     },
     /// The DMA address does not satisfy the required alignment.
     #[error("DMA align mismatch: required={required:#X}, but address={address}")]

@@ -108,7 +108,11 @@ pub trait DmaCache {
             let target = unsafe { base.add(offset) };
             if direction != DmaDirection::FromDevice {
                 // SAFETY: The initialized source and unique target do not overlap.
-                unsafe { target.as_ptr().copy_from_nonoverlapping(source.as_ptr(), size) };
+                unsafe {
+                    target
+                        .as_ptr()
+                        .copy_from_nonoverlapping(source.as_ptr(), size)
+                };
             }
             target
         } else {
@@ -157,12 +161,18 @@ pub trait DmaCache {
             // SAFETY: A distinct bounce allocation is disjoint from the live
             // caller buffer. Both retain the checked logical byte range.
             unsafe {
-                handle.as_ptr().add(offset).as_ptr().copy_from_nonoverlapping(device_bytes.as_ptr(), size);
+                handle
+                    .as_ptr()
+                    .add(offset)
+                    .as_ptr()
+                    .copy_from_nonoverlapping(device_bytes.as_ptr(), size);
             }
         }
     }
 }
 
 fn admitted_cache(backend: &(impl DmaCache + ?Sized)) -> &dyn CacheOps {
-    backend.cache_ops().expect("admitted DMA backend lost cache maintenance")
+    backend
+        .cache_ops()
+        .expect("admitted DMA backend lost cache maintenance")
 }

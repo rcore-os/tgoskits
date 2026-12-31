@@ -248,7 +248,11 @@ impl DmaAccessPool {
         record.active_next = None;
     }
 
-    pub(super) fn release_slot(&mut self, slot: usize, kind: ReleaseKind) -> ManuallyDrop<DmaAccessRecord> {
+    pub(super) fn release_slot(
+        &mut self,
+        slot: usize,
+        kind: ReleaseKind,
+    ) -> ManuallyDrop<DmaAccessRecord> {
         let entry = &mut self.slots[slot];
         let next_state = match entry.next_generation.checked_add(1) {
             Some(next_gen) => {
@@ -383,7 +387,9 @@ pub(super) fn preallocate_lease_slots(count: usize) -> Result<Vec<Slot>, DmaErro
     Ok(slots)
 }
 
-pub(super) fn preallocate_active_index(count: usize) -> Result<Vec<Option<NonZeroUsize>>, DmaError> {
+pub(super) fn preallocate_active_index(
+    count: usize,
+) -> Result<Vec<Option<NonZeroUsize>>, DmaError> {
     let table_len = open_table_len(count)?;
     let mut table = Vec::new();
     table

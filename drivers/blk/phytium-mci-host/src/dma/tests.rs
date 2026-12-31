@@ -64,9 +64,7 @@ unsafe impl dma_api::DmaAllocation for TestDma {
     ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).ok_or(dma_api::DmaError::NoMemory)?;
-        Ok(unsafe {
-            dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout)
-        })
+        Ok(unsafe { dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout) })
     }
 
     unsafe fn dealloc_contiguous(
@@ -84,9 +82,7 @@ unsafe impl dma_api::DmaAllocation for TestDma {
     ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).ok_or(dma_api::DmaError::NoMemory)?;
-        Ok(unsafe {
-            dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout)
-        })
+        Ok(unsafe { dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout) })
     }
 
     unsafe fn dealloc_coherent(

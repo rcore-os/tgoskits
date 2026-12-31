@@ -191,7 +191,7 @@ fn map_init_dma_error(error: DmaError) -> Error {
         | DmaError::UnmapFailed
         | DmaError::DomainMismatch { .. }
         | DmaError::CoherentReleaseFailed
-        | DmaError::DmaMaskNotMatch { .. }
+        | DmaError::AddressOutOfRange { .. }
         | DmaError::SegmentTooLarge { .. }
         | DmaError::NoDirectWindows
         | DmaError::DirectPhysWindowOverflow { .. }

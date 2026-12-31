@@ -730,8 +730,8 @@ mod tests {
             layout: Layout,
         ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: `layout` is non-zero in tests; freed by `dealloc_contiguous`.
-            let ptr =
-                NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                .ok_or(DmaError::NoMemory)?;
             // SAFETY: `ptr` owns `layout` for the handle lifetime; mock backend uses
             // synthetic 32-bit direct address `0x1000_0000` without issuing DMA.
             Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x1000_0000), layout) })

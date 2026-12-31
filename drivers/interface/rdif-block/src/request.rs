@@ -430,7 +430,10 @@ fn dma_segment_matches_limits(segment: DmaSegment, limits: QueueLimits) -> bool 
     let constraints = limits.dma.constraints();
     if constraints.align == 0
         || limits.dma_length_alignment == 0
-        || !segment.len.get().is_multiple_of(limits.dma_length_alignment)
+        || !segment
+            .len
+            .get()
+            .is_multiple_of(limits.dma_length_alignment)
         || constraints
             .boundary
             .is_some_and(|boundary| !boundary.is_power_of_two())
@@ -632,7 +635,11 @@ mod tests {
         // The inclusive limit is not a bitmask: 0x1000 is below 0x2fff.
         let limits = queue_limits_with(DmaConstraints::new(0x2fff).with_align(512));
         assert_eq!(
-            validate_owned_request_shape(info_with(limits).device, limits, &request_with(0x1000, 512)),
+            validate_owned_request_shape(
+                info_with(limits).device,
+                limits,
+                &request_with(0x1000, 512)
+            ),
             Ok(())
         );
         let limits = queue_limits_with(

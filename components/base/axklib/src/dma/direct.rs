@@ -283,9 +283,9 @@ impl DmaCache for DirectDma {
             // A write-capable device may replace any byte of the range, and the range
             // can start or end inside a line whose remaining bytes are still
             // CPU-owned, so the line reaches memory before it is dropped.
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { ops.flush_invalidate(addr, size) }
-            }
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => unsafe {
+                ops.flush_invalidate(addr, size)
+            },
         }
     }
 
@@ -390,7 +390,10 @@ impl DirectDma {
                 period(boundary, transfer)?;
             }
         }
-        Ok(DmaConstraints { align, ..self.bounds.intersect(requested) })
+        Ok(DmaConstraints {
+            align,
+            ..self.bounds.intersect(requested)
+        })
     }
 
     /// Refuses cacheable memory for a non-coherent device without real maintenance.

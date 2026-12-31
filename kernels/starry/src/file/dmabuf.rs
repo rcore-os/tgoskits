@@ -794,9 +794,7 @@ pub(crate) fn map_access_error(error: DmaAccessError) -> VfsError {
         DmaAccessError::IdExhausted => VfsError::StorageFull,
         DmaAccessError::Unsupported(_)
         | DmaAccessError::Dma(DmaError::Unsupported(_))
-        | DmaAccessError::CpuAccessUnsupported => {
-            VfsError::OperationNotSupported
-        }
+        | DmaAccessError::CpuAccessUnsupported => VfsError::OperationNotSupported,
         _ => VfsError::InvalidInput,
     }
 }

@@ -483,8 +483,8 @@ unsafe impl dma_api::DmaAllocation for TestDmaOp {
         _constraints: dma_api::DmaConstraints,
         layout: Layout,
     ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .ok_or(dma_api::DmaError::NoMemory)?;
+        let ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(dma_api::DmaError::NoMemory)?;
         Ok(unsafe {
             dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
         })

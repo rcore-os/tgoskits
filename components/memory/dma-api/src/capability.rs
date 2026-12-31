@@ -7,9 +7,9 @@ use core::{
 
 use crate::{
     CoherentArray, CoherentBox, ContiguousArray, ContiguousBox, DirectWindows, DmaAccessError,
-    DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
-    DmaError, DmaMapHandle, DmaOp, DmaPhysAddr, DmaPod, SharedBinding, SharedPages, StreamingMap,
-    check_dma_align, dma_alignment,
+    DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
+    DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr, DmaPod, SharedBinding, SharedPages,
+    StreamingMap, check_dma_align, dma_alignment,
 };
 
 /// Visibility guarantees for normal cacheable DMA memory on this device.
@@ -350,18 +350,19 @@ impl DeviceDma {
         self.require_write_back_support()?;
         // SAFETY: The owning wrapper initializes the allocation and retains this backend.
         let res = unsafe { self.op().alloc_contiguous(constraints, layout) }?;
-        match self.check_alloc_handle(&res, constraints) {
-            Ok(()) => Ok(res),
-            Err(e) => {
-                if let Err(release_err) = unsafe { self.op().dealloc_contiguous(res) } {
-                    log::error!(
-                        "failed to release invalid DMA allocation; allocation quarantined: \
-                         {release_err}"
-                    );
-                }
-                Err(e)
+        if let Err(err) = self.check_alloc_handle(&res, constraints) {
+            // SAFETY: `res` was just returned by `alloc_contiguous`, has not been
+            // published, and is handed back once to the matching deallocator.
+            if let Err(release_err) = unsafe { self.dealloc_contiguous(res) } {
+                log::error!(
+                    "failed to release invalid DMA allocation ({err}); allocation quarantined: \
+                     {release_err}"
+                );
+                return Err(release_err);
             }
+            return Err(err);
         }
+        Ok(res)
     }
 
     pub(crate) unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -375,37 +376,24 @@ impl DeviceDma {
         let mut constraints = self.info.constraints();
         constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = match self.info.coherency() {
-            DmaCoherency::Coherent => unsafe {
-                self.op().alloc_contiguous(constraints, layout)
-            },
-            DmaCoherency::NonCoherent => unsafe {
-                self.op().alloc_coherent(constraints, layout)
-            },
+            // SAFETY: The owning wrapper initializes the allocation and retains this backend.
+            DmaCoherency::Coherent => unsafe { self.op().alloc_contiguous(constraints, layout) },
+            // SAFETY: The owning wrapper initializes the allocation and retains this backend.
+            DmaCoherency::NonCoherent => unsafe { self.op().alloc_coherent(constraints, layout) },
         }?;
-        match self.check_alloc_handle(&res, constraints) {
-            Ok(()) => Ok(res),
-            Err(e) => {
-                match self.info.coherency() {
-                    DmaCoherency::Coherent => {
-                        if let Err(release_err) = unsafe { self.op().dealloc_contiguous(res) } {
-                            log::error!(
-                                "failed to release invalid DMA allocation; allocation \
-                                 quarantined: {release_err}"
-                            );
-                        }
-                    }
-                    DmaCoherency::NonCoherent => {
-                        if let Err(release_err) = unsafe { self.op().dealloc_coherent(res) } {
-                            log::error!(
-                                "failed to release invalid coherent DMA allocation; allocation \
-                                 quarantined: {release_err}"
-                            );
-                        }
-                    }
-                }
-                Err(e)
+        if let Err(err) = self.check_alloc_handle(&res, constraints) {
+            // SAFETY: `res` was just returned by the matching allocation branch above, has not
+            // been published, and is handed back once through `dealloc_coherent`.
+            if let Err(release_err) = unsafe { self.dealloc_coherent(res) } {
+                log::error!(
+                    "failed to release invalid coherent DMA allocation ({err}); allocation \
+                     quarantined: {release_err}"
+                );
+                return Err(release_err);
             }
+            return Err(err);
         }
+        Ok(res)
     }
 
     pub(crate) unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -427,17 +415,19 @@ impl DeviceDma {
         self.require_write_back_support()?;
         // SAFETY: The exclusive source borrow outlives the mapping and its teardown.
         let res = unsafe { self.op().map_streaming(constraints, addr, size, direction) }?;
-        match self.check_map_handle(&res, constraints) {
-            Ok(()) => Ok(res),
-            Err(e) => {
-                if let Err(release_err) = unsafe { self.op().unmap_streaming(res) } {
-                    log::error!(
-                        "failed to release invalid DMA mapping; mapping quarantined: {release_err}"
-                    );
-                }
-                Err(e)
+        if let Err(err) = self.check_map_handle(&res, constraints) {
+            // SAFETY: `res` was just returned by `map_streaming`, has not been
+            // published, and is unmapped once through `unmap_streaming`.
+            if let Err(release_err) = unsafe { self.unmap_streaming(res) } {
+                log::error!(
+                    "failed to release invalid DMA mapping ({err}); mapping quarantined: \
+                     {release_err}"
+                );
+                return Err(release_err);
             }
+            return Err(err);
         }
+        Ok(res)
     }
 
     pub(crate) unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
@@ -453,7 +443,10 @@ impl DeviceDma {
     ) {
         if self.info.coherency() == DmaCoherency::NonCoherent {
             // SAFETY: The checked range is CPU-owned and has not yet been published.
-            unsafe { self.op().sync_alloc_for_device(handle, offset, size, direction) };
+            unsafe {
+                self.op()
+                    .sync_alloc_for_device(handle, offset, size, direction)
+            };
         }
     }
 
@@ -466,7 +459,10 @@ impl DeviceDma {
     ) {
         if self.info.coherency() == DmaCoherency::NonCoherent {
             // SAFETY: The owner has completed device access to this checked range.
-            unsafe { self.op().sync_alloc_for_cpu(handle, offset, size, direction) };
+            unsafe {
+                self.op()
+                    .sync_alloc_for_cpu(handle, offset, size, direction)
+            };
         }
     }
 
@@ -478,7 +474,10 @@ impl DeviceDma {
         direction: DmaDirection,
     ) {
         // SAFETY: The checked range is CPU-owned and has not yet been published.
-        unsafe { self.op().sync_map_for_device(handle, offset, size, direction, self.info.coherency()) };
+        unsafe {
+            self.op()
+                .sync_map_for_device(handle, offset, size, direction, self.info.coherency())
+        };
     }
 
     pub(crate) fn sync_map_for_cpu(
@@ -489,7 +488,10 @@ impl DeviceDma {
         direction: DmaDirection,
     ) {
         // SAFETY: The owner has completed device access to this checked range.
-        unsafe { self.op().sync_map_for_cpu(handle, offset, size, direction, self.info.coherency()) };
+        unsafe {
+            self.op()
+                .sync_map_for_cpu(handle, offset, size, direction, self.info.coherency())
+        };
     }
 
     pub(crate) fn map_shared_translated(

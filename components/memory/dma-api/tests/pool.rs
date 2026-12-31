@@ -118,9 +118,11 @@ unsafe impl DmaStreaming for CountingDmaOp {
     ) -> Result<DmaMapHandle, DmaError> {
         self.map_streaming.fetch_add(1, Ordering::SeqCst);
         let layout = Layout::from_size_align(size.get(), 1)?;
-        Ok(unsafe {
-            DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
-        })
+        Ok(
+            unsafe {
+                DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+            },
+        )
     }
 
     unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {

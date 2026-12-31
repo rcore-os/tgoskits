@@ -38,9 +38,9 @@ use ax_sync::RawSpinLock;
 use axklib::{KlibError, dma::NonCacheableDmaOwner};
 use dma_api::{
     CacheOps, CpuMemoryType, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaAllocation,
-    DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaPhysAddr, DmaPhysRun, DmaSegment, DmaStreaming,
-    SharedBinding, SharedPages,
+    DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
+    DmaError, DmaMapHandle, DmaPhysAddr, DmaPhysRun, DmaSegment, DmaStreaming, SharedBinding,
+    SharedPages,
 };
 use rdif_iommu::{IommuDomain, IommuError, MapPermissions};
 
@@ -454,9 +454,9 @@ impl DmaCache for IommuDma {
             // range can start or end inside a line whose remaining bytes are still
             // CPU-owned, so the line reaches memory before it is dropped for the
             // device's writes.
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { ops.flush_invalidate(addr, size) }
-            }
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => unsafe {
+                ops.flush_invalidate(addr, size)
+            },
         }
     }
 
@@ -502,9 +502,9 @@ impl DmaCache for IommuDma {
         // SAFETY: the caller grants exclusive ownership of this valid handle range.
         match direction {
             DmaDirection::ToDevice => unsafe { ops.flush(device_view, size) },
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { ops.flush_invalidate(device_view, size) }
-            }
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => unsafe {
+                ops.flush_invalidate(device_view, size)
+            },
         }
     }
 }
@@ -1012,7 +1012,9 @@ fn map_shared_pages(
     let logical_len = pages.len();
     constraints.validate_range(DmaAddr::from(0), logical_len)?;
     Layout::from_size_align(0, constraints.align.max(1)).map_err(DmaError::from)?;
-    let phys_limit = backend.shared_phys_limit.ok_or(DmaError::Unsupported("shared physical limit"))?;
+    let phys_limit = backend
+        .shared_phys_limit
+        .ok_or(DmaError::Unsupported("shared physical limit"))?;
     let (iova_len, covered_runs) = shared_mapping_runs(pages.runs(), logical_len)?;
     for run in &covered_runs {
         let tail = run
@@ -1507,8 +1509,8 @@ mod panic_tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use dma_api::{
-        CpuMemoryType, DmaConstraints, DmaDirection, DmaMemoryAccess, DmaPhysAddr,
-        DmaPhysRun, SharedPages,
+        CpuMemoryType, DmaConstraints, DmaDirection, DmaMemoryAccess, DmaPhysAddr, DmaPhysRun,
+        SharedPages,
     };
     use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 

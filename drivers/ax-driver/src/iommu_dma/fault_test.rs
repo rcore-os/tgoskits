@@ -500,8 +500,7 @@ fn verify_zeroed_backing() -> Result<(), &'static str> {
     }
     let first_iova = streaming.dma_addr().as_u64();
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.unmap_streaming(streaming) }
-        .map_err(|_| "dirty-page streaming release failed")?;
+    unsafe { dma.unmap_streaming(streaming) }.map_err(|_| "dirty-page streaming release failed")?;
 
     let mut second_source = [0x5a; 17];
     // A retired streaming mapping releases its IOVA reservation, so the lowest free
@@ -764,9 +763,8 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
     // SAFETY: this backend is the only owner of the returned handle and it is
     // destroyed below without releasing it.
     let proven = {
-        let published =
-            unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
-                .map_err(|_| "could not publish a retained translation")?;
+        let published = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+            .map_err(|_| "could not publish a retained translation")?;
         published
             .physical_addr()
             .ok_or("retained handle lost its physical backing")?
@@ -959,8 +957,7 @@ fn verify_coherency_requirement() -> Result<(), &'static str> {
         .ok_or("cacheable handle lost its physical backing")?
         .as_u64();
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.dealloc_contiguous(mapped) }
-        .map_err(|_| "cacheable allocation release failed")?;
+    unsafe { dma.dealloc_contiguous(mapped) }.map_err(|_| "cacheable allocation release failed")?;
     if !page_free_at(proven)? {
         return Err("cacheable allocation release did not return its page");
     }

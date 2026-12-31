@@ -525,9 +525,11 @@ mod tests {
             let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             // SAFETY: both CPU and allocation addresses name the live
             // allocation above, which remains owned until deallocation.
-            Ok(unsafe {
-                DmaAllocHandle::new(ptr, ptr, DmaAddr::from(ptr.as_ptr() as u64), layout)
-            })
+            Ok(
+                unsafe {
+                    DmaAllocHandle::new(ptr, ptr, DmaAddr::from(ptr.as_ptr() as u64), layout)
+                },
+            )
         }
 
         unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {

@@ -83,9 +83,7 @@ impl TrackingDmaOp {
         let ptr = unsafe { alloc_zeroed(layout) };
         let cpu_addr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
         let dma_addr = self.alloc_dma_addr(layout, constraints);
-        Ok(unsafe {
-            DmaAllocHandle::new(cpu_addr, cpu_addr, (dma_addr as u64).into(), layout)
-        })
+        Ok(unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, (dma_addr as u64).into(), layout) })
     }
 }
 
@@ -508,7 +506,7 @@ fn dma_api_rejects_mask_alignment_segment_boundary_and_zero_sized_errors() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .coherent_array_zero_with_align::<u8>(4096, 4096);
     assert!(
-        matches!(mask_result, Err(DmaError::DmaMaskNotMatch { .. })),
+        matches!(mask_result, Err(DmaError::AddressOutOfRange { .. })),
         "mask constraint should reject the forced DMA address"
     );
 

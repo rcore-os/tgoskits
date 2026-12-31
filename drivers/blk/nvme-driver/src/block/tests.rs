@@ -27,9 +27,7 @@ unsafe impl DmaAllocation for TestDmaOp {
         // SAFETY: `layout` is valid and the returned allocation is owned by the test DMA handle.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         // SAFETY: `ptr` names the allocation above for exactly `layout` bytes in this direct domain.
-        Ok(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 
     unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {

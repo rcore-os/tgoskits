@@ -15,7 +15,10 @@ pub use streaming::DmaStreaming;
 /// Implement the four constituent contracts on the same domain owner.
 /// The driver only receives `DeviceDma`, never independent parts from
 /// different devices. There is no additional dispatch or registration.
-pub trait DmaOp: DmaAllocation + DmaStreaming + DmaBinding + DmaCache + Send + Sync + 'static {}
+pub trait DmaOp:
+    DmaAllocation + DmaStreaming + DmaBinding + DmaCache + Send + Sync + 'static
+{
+}
 
 impl<T> DmaOp for T where
     T: DmaAllocation + DmaStreaming + DmaBinding + DmaCache + Send + Sync + 'static

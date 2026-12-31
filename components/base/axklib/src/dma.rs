@@ -5,8 +5,8 @@ use ax_alloc::{OwnedPages, PageRequest, PageSegment, Placement, UsageKind, globa
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
     CacheOps, DeviceDma, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
-    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMapHandle, DmaPhysAddr,
-    DmaSegment, DmaStreaming,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMapHandle, DmaPhysAddr, DmaSegment,
+    DmaStreaming,
 };
 use mbarrier::mb;
 
@@ -284,7 +284,9 @@ fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageReque
 fn layout_align(layout: Layout, constraints: DmaConstraints) -> Result<usize, DmaError> {
     let device_align = constraints.align.max(1);
     if !device_align.is_power_of_two() {
-        return Err(DmaError::DirectAlignUnsupported { align: device_align });
+        return Err(DmaError::DirectAlignUnsupported {
+            align: device_align,
+        });
     }
     Ok(layout.align().max(device_align).max(PAGE_SIZE_4K))
 }
@@ -459,9 +461,9 @@ mod tests {
         );
         assert_eq!(
             validate_allocated_segment(segment(0x1000, 0x2000, 2), constraints, PAGE_SIZE_4K),
-            Err(DmaError::DmaMaskNotMatch {
+            Err(DmaError::AddressOutOfRange {
                 addr: DmaAddr::from(0x1000),
-                mask: 0x1FFF,
+                max_dma_addr: 0x1FFF,
             }),
             "a block that runs past the mask is rejected even when its transfer would fit"
         );
@@ -502,9 +504,11 @@ mod tests {
 
     #[test]
     fn zero_device_dma_address_remains_a_valid_numerical_address() {
-        assert!(DmaConstraints::new(u64::MAX)
-            .validate_range(DmaAddr::from(0), PAGE_SIZE_4K)
-            .is_ok());
+        assert!(
+            DmaConstraints::new(u64::MAX)
+                .validate_range(DmaAddr::from(0), PAGE_SIZE_4K)
+                .is_ok()
+        );
         assert!(dma_addr_is_aligned(0, PAGE_SIZE_4K));
     }
 

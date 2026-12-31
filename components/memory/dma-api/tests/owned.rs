@@ -466,7 +466,7 @@ fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
     );
     assert!(matches!(
         err.error(),
-        DmaAccessError::Dma(DmaError::DmaMaskNotMatch { .. })
+        DmaAccessError::Dma(DmaError::AddressOutOfRange { .. })
     ));
     assert_eq!(op.sync_counts(), (0, 0));
     assert_eq!(err.into_buffers()[0].as_slice_cpu()[0], 0x03);

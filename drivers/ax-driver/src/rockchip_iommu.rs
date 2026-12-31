@@ -12,7 +12,7 @@ use core::{
 use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use ax_sync::RawSpinLock;
-use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaOp};
+use dma_api::{DeviceDma, DmaBinding, DmaCoherency, DmaConstraints, DmaDeviceInfo};
 use fdt_edit::NodeType;
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 use rdrive::probe::OnProbeError;
