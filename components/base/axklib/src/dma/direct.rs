@@ -266,6 +266,9 @@ impl DmaCache for DirectDma {
         if size == 0 {
             return;
         }
+        let ops = self
+            .cache_ops()
+            .expect("admitted DMA backend lost cache maintenance");
         // The range starts inside a page-owned allocation aligned to a whole page, so
         // every cache line it touches belongs to this allocation and an invalidate
         // can never discard another owner's dirty data.
@@ -276,12 +279,12 @@ impl DmaCache for DirectDma {
             // A device that only reads cannot replace memory, so writing the CPU's
             // dirty lines back is enough and discarding them would only cost the CPU
             // its copy.
-            DmaDirection::ToDevice => unsafe { self.flush(addr, size) },
+            DmaDirection::ToDevice => unsafe { ops.flush(addr, size) },
             // A write-capable device may replace any byte of the range, and the range
             // can start or end inside a line whose remaining bytes are still
             // CPU-owned, so the line reaches memory before it is dropped.
             DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { self.flush_invalidate(addr, size) }
+                unsafe { ops.flush_invalidate(addr, size) }
             }
         }
     }
@@ -322,15 +325,18 @@ impl DmaCache for DirectDma {
         if coherency != DmaCoherency::NonCoherent {
             return;
         }
+        let ops = self
+            .cache_ops()
+            .expect("admitted DMA backend lost cache maintenance");
         // SAFETY: the bounce range is valid and exclusively owned for this transition.
         if matches!(direction, DmaDirection::ToDevice) {
             // The device only reads, so publishing the bytes the CPU wrote is enough.
-            unsafe { self.flush(device_view, size) };
+            unsafe { ops.flush(device_view, size) };
         } else {
             // A write-capable device may replace any byte of the range, so the
             // remaining bytes reach memory before the lines are dropped for the
             // device's writes.
-            unsafe { self.flush_invalidate(device_view, size) };
+            unsafe { ops.flush_invalidate(device_view, size) };
         }
     }
 }
@@ -393,8 +399,7 @@ impl DirectDma {
     /// non-cacheable allocation carries its own attributes and needs no transition,
     /// so its readiness is the platform mapping owner's responsibility.
     fn require_cache_maintenance(&self) -> Result<(), DmaError> {
-        if self.coherency == DmaCoherency::NonCoherent && !crate::klib::dma_has_cache_maintenance()
-        {
+        if self.coherency == DmaCoherency::NonCoherent && self.cache_ops().is_none() {
             return Err(DmaError::Unsupported("cache maintenance"));
         }
         Ok(())

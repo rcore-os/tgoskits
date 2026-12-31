@@ -437,6 +437,9 @@ impl DmaCache for IommuDma {
         if size == 0 {
             return;
         }
+        let ops = self
+            .cache_ops()
+            .expect("admitted DMA backend lost cache maintenance");
         // The range starts inside a page-owned allocation aligned to a whole page,
         // so every cache line it touches belongs to this allocation.
         // SAFETY: the caller supplies an in-bounds range of this live handle.
@@ -446,13 +449,13 @@ impl DmaCache for IommuDma {
             // A device that only reads cannot replace memory, so writing the CPU's
             // dirty lines back is enough and discarding them would only cost the
             // CPU its copy.
-            DmaDirection::ToDevice => unsafe { self.flush(addr, size) },
+            DmaDirection::ToDevice => unsafe { ops.flush(addr, size) },
             // A write-capable device may replace any byte of the range, and the
             // range can start or end inside a line whose remaining bytes are still
             // CPU-owned, so the line reaches memory before it is dropped for the
             // device's writes.
             DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { self.flush_invalidate(addr, size) }
+                unsafe { ops.flush_invalidate(addr, size) }
             }
         }
     }
@@ -493,11 +496,14 @@ impl DmaCache for IommuDma {
         if coherency != DmaCoherency::NonCoherent {
             return;
         }
+        let ops = self
+            .cache_ops()
+            .expect("admitted DMA backend lost cache maintenance");
         // SAFETY: the caller grants exclusive ownership of this valid handle range.
         match direction {
-            DmaDirection::ToDevice => unsafe { self.flush(device_view, size) },
+            DmaDirection::ToDevice => unsafe { ops.flush(device_view, size) },
             DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                unsafe { self.flush_invalidate(device_view, size) }
+                unsafe { ops.flush_invalidate(device_view, size) }
             }
         }
     }
@@ -543,6 +549,7 @@ impl IommuDma {
         kind: RecordKind,
     ) -> Result<DmaAllocHandle, DmaError> {
         constraints.validate_range(DmaAddr::from(0), layout.size())?;
+        Layout::from_size_align(0, constraints.align.max(1))?;
         // The whole-page extent exists before a backing does, so nothing fallible
         // runs while this backend already owns pages.
         let extent = Extent::new(layout)?;
@@ -586,8 +593,7 @@ impl IommuDma {
     /// device observes the CPU's caches through hardware, so neither needs a
     /// transition. A barrier never stands in for a missing maintenance operation.
     fn require_cache_maintenance(&self) -> Result<(), DmaError> {
-        if self.coherency == DmaCoherency::NonCoherent && !axklib::klib::dma_has_cache_maintenance()
-        {
+        if self.coherency == DmaCoherency::NonCoherent && self.cache_ops().is_none() {
             log::error!(
                 "non-coherent IOMMU requester has no cache maintenance; refusing cacheable DMA \
                  memory"
@@ -711,8 +717,11 @@ impl IommuDma {
         // its own attributes and a coherent requester snoops the CPU's caches, so
         // both only need the store ordering.
         if allocated.is_cacheable() && self.coherency == DmaCoherency::NonCoherent {
+            let ops = self
+                .cache_ops()
+                .expect("admitted DMA backend lost cache maintenance");
             // SAFETY: the unpublished backing exclusively owns this complete mapped extent.
-            unsafe { self.flush(cpu_addr, extent.mapped_len) };
+            unsafe { ops.flush(cpu_addr, extent.mapped_len) };
         } else {
             barrier();
         }
@@ -840,7 +849,13 @@ impl IommuDma {
         let floor = (window.start as u128).max(PAGE_SIZE as u128);
         let window_end = window.end as u128;
         let mask_end = constraints.max_dma_addr as u128 + 1;
-        let alignment = align.max(constraints.align).max(PAGE_SIZE) as u128;
+        let align = Layout::from_size_align(0, align.max(1))
+            .map_err(DmaError::from)?
+            .align();
+        let constraint_align = Layout::from_size_align(0, constraints.align.max(1))
+            .map_err(DmaError::from)?
+            .align();
+        let alignment = align.max(constraint_align).max(PAGE_SIZE) as u128;
         let request = IovaRequest {
             iova_len: iova_len as u128,
             visible_len: visible_len as u128,
@@ -996,6 +1011,7 @@ fn map_shared_pages(
 ) -> Result<SharedBinding, DmaAccessError> {
     let logical_len = pages.len();
     constraints.validate_range(DmaAddr::from(0), logical_len)?;
+    Layout::from_size_align(0, constraints.align.max(1)).map_err(DmaError::from)?;
     let phys_limit = backend.shared_phys_limit.ok_or(DmaError::Unsupported("shared physical limit"))?;
     let (iova_len, covered_runs) = shared_mapping_runs(pages.runs(), logical_len)?;
     for run in &covered_runs {
@@ -1384,6 +1400,7 @@ fn non_cacheable_error(error: KlibError) -> DmaError {
 fn map_install_error(error: IommuError) -> DmaError {
     match error {
         IommuError::OutOfMemory => DmaError::NoMemory,
+        IommuError::UnsupportedHardware => DmaError::Unsupported("IOMMU page-table mapping"),
         _ => DmaError::MappingFailed,
     }
 }

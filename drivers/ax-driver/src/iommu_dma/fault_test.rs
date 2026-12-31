@@ -29,9 +29,9 @@ use core::{
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
-    CpuMemoryType, DeviceDma, DmaAccessError, DmaAllocation, DmaCoherency, DmaConstraints,
-    DmaDeviceInfo, DmaDirection, DmaError, DmaMemoryAccess, DmaPhysAddr, DmaPhysRun,
-    DmaStreaming, SharedPages,
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaAllocation, DmaBinding, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMemoryAccess, DmaPhysAddr,
+    DmaPhysRun, DmaStreaming, SharedPages,
 };
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
