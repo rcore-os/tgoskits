@@ -1,7 +1,11 @@
 extern crate alloc;
 
-use alloc::{boxed::Box, vec};
-use core::mem::size_of;
+use alloc::{boxed::Box, sync::Arc, vec};
+use core::{
+    mem::{ManuallyDrop, size_of},
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use dma_api::{CoherentArray, DeviceDma};
 use mmio_api::{Mmio, MmioAddr, MmioOp};
@@ -117,13 +121,17 @@ impl NetDevice for E1000 {
         regs.write(TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
         regs.write(TIPG, 10 | (8 << 10) | (6 << 20));
 
+        let dma_stopped = Arc::new(AtomicBool::new(false));
         let tx = E1000TxQueue {
             regs,
-            desc: tx_desc,
+            desc: ManuallyDrop::new(tx_desc),
+            dma: dma.clone(),
             dma_mask: dma.info().constraints().addr_mask,
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
+            dma_stopped: Arc::clone(&dma_stopped),
+            submitted: false,
         };
 
         let rx_desc = dma
@@ -143,11 +151,14 @@ impl NetDevice for E1000 {
 
         let rx = E1000RxQueue {
             regs,
-            desc: rx_desc,
+            desc: ManuallyDrop::new(rx_desc),
             dma_mask: dma.info().constraints().addr_mask,
+            dma,
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
+            dma_stopped: Arc::clone(&dma_stopped),
+            submitted: false,
         };
 
         Ok(NetDeviceParts {
@@ -160,7 +171,11 @@ impl NetDevice for E1000 {
                     tx: Box::new(tx),
                     rx: Box::new(rx),
                 },
-                irq_control: Box::new(E1000IrqControl { regs, _mmio }),
+                irq_control: Box::new(E1000IrqControl {
+                    regs,
+                    _mmio,
+                    dma_stopped,
+                }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     IRQ_SOURCE0,
@@ -174,6 +189,7 @@ impl NetDevice for E1000 {
 struct E1000IrqControl {
     regs: Regs,
     _mmio: Mmio,
+    dma_stopped: Arc<AtomicBool>,
 }
 
 impl NetPollIrqControl for E1000IrqControl {
@@ -184,10 +200,12 @@ impl NetPollIrqControl for E1000IrqControl {
 
     fn shutdown(&mut self) -> core::result::Result<(), NetError> {
         self.regs.disable_all_irq();
-        self.regs
-            .reset()
-            .then_some(())
-            .ok_or(NetError::DmaShutdownUnconfirmed)
+        if self.regs.reset() {
+            self.dma_stopped.store(true, Ordering::Release);
+            Ok(())
+        } else {
+            Err(NetError::DmaShutdownUnconfirmed)
+        }
     }
 
     fn rearm_and_check(
@@ -235,11 +253,33 @@ fn e1000_irq_snapshot(icr: u32) -> NetIrqSnapshot {
 
 struct E1000TxQueue {
     regs: Regs,
-    desc: CoherentArray<TxDesc>,
+    desc: ManuallyDrop<CoherentArray<TxDesc>>,
+    dma: DeviceDma,
     dma_mask: u64,
     buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     next_submit: usize,
     next_reclaim: usize,
+    dma_stopped: Arc<AtomicBool>,
+    submitted: bool,
+}
+
+impl Drop for E1000TxQueue {
+    fn drop(&mut self) {
+        if self.submitted && !self.dma_stopped.load(Ordering::Acquire) {
+            for buffer in self.buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            return;
+        }
+        for buffer in self.buffers.iter_mut().filter_map(Option::take) {
+            // SAFETY: either no descriptor was ever published or `shutdown()`
+            // confirmed the controller reset before releasing queued buffers.
+            unsafe { buffer.complete_from_cpu_after_stop() };
+        }
+        // SAFETY: either no descriptor was ever published or `shutdown()`
+        // confirmed the controller reset before freeing the descriptor ring.
+        unsafe { ManuallyDrop::drop(&mut self.desc) };
+    }
 }
 
 impl ITxQueue for E1000TxQueue {
@@ -257,49 +297,92 @@ impl ITxQueue for E1000TxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
-        if buffer.len() > MAX_PACKET {
+        let len = buffer.len();
+        if len == 0 || len > MAX_PACKET {
             return Err(SubmitError::new(
                 buffer,
-                NetError::Other(Box::new(Error::InvalidArgument("tx packet too large"))),
+                NetError::Other(Box::new(Error::InvalidArgument("tx packet length invalid"))),
             ));
+        }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            len,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::ToDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
         }
 
         let idx = self.next_submit;
         let next = (idx + 1) % QUEUE_SIZE;
         let hw_head = self.regs.read(TDH) as usize;
-
-        if next == hw_head {
+        if self.buffers[idx].is_some() || next == hw_head {
             return Err(SubmitError::new(buffer, NetError::Retry));
+        }
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
         }
 
         self.desc
-            .set_cpu(idx, TxDesc::new(buffer.bus_addr(), buffer.len() as u16));
+            .set_cpu(idx, TxDesc::new(buffer.bus_addr(), len as u16));
+        mbarrier::wmb();
         self.buffers[idx] = Some(buffer);
+        self.submitted = true;
         self.next_submit = next;
         self.regs.write(TDT, next as u32);
-
         Ok(())
     }
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {
         let idx = self.next_reclaim;
+        self.buffers[idx].as_ref()?;
         let desc = self.desc.read_cpu(idx)?;
         if !desc.is_done() {
             return None;
         }
-
+        mbarrier::rmb();
+        self.desc.set_cpu(idx, TxDesc::default());
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
-        self.buffers[idx].take()
+        let buffer = self.buffers[idx].take()?;
+        // SAFETY: descriptor DD bit was observed set and ordered by `io_rmb()`.
+        unsafe { buffer.complete_tx() };
+        Some(buffer)
     }
 }
 
 struct E1000RxQueue {
     regs: Regs,
-    desc: CoherentArray<RxDesc>,
+    desc: ManuallyDrop<CoherentArray<RxDesc>>,
+    dma: DeviceDma,
     dma_mask: u64,
     buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     next_submit: usize,
     next_reclaim: usize,
+    dma_stopped: Arc<AtomicBool>,
+    submitted: bool,
+}
+
+impl Drop for E1000RxQueue {
+    fn drop(&mut self) {
+        if self.submitted && !self.dma_stopped.load(Ordering::Acquire) {
+            for buffer in self.buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            return;
+        }
+        for buffer in self.buffers.iter_mut().filter_map(Option::take) {
+            // SAFETY: either no descriptor was ever published or `shutdown()`
+            // confirmed the controller reset before releasing queued buffers.
+            unsafe { buffer.complete_from_cpu_after_stop() };
+        }
+        // SAFETY: either no descriptor was ever published or `shutdown()`
+        // confirmed the controller reset before freeing the descriptor ring.
+        unsafe { ManuallyDrop::drop(&mut self.desc) };
+    }
 }
 
 impl IRxQueue for E1000RxQueue {
@@ -317,39 +400,57 @@ impl IRxQueue for E1000RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
-        if buffer.len() > MAX_PACKET {
+        if buffer.len() < MAX_PACKET {
             return Err(SubmitError::new(
                 buffer,
-                NetError::Other(Box::new(Error::InvalidArgument("rx buffer too large"))),
+                NetError::Other(Box::new(Error::InvalidArgument("rx buffer too small"))),
             ));
+        }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            MAX_PACKET,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::FromDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
         }
 
         let idx = self.next_submit;
         let next = (idx + 1) % QUEUE_SIZE;
         let hw_head = self.regs.read(RDH) as usize;
-
-        if next == hw_head {
+        if self.buffers[idx].is_some() || next == hw_head {
             return Err(SubmitError::new(buffer, NetError::Retry));
+        }
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
         }
 
         self.desc.set_cpu(idx, RxDesc::new(buffer.bus_addr()));
+        mbarrier::wmb();
         self.buffers[idx] = Some(buffer);
+        self.submitted = true;
         self.next_submit = next;
         self.regs.write(RDT, next as u32);
-
         Ok(())
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {
         let idx = self.next_reclaim;
+        self.buffers[idx].as_ref()?;
         let desc = self.desc.read_cpu(idx)?;
         if !desc.is_done() {
             return None;
         }
-
+        mbarrier::rmb();
+        self.desc.set_cpu(idx, RxDesc::default());
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
-        self.buffers[idx]
-            .take()
-            .map(|buffer| RxCompletion::from_dma(buffer, desc.length as usize))
+        self.buffers[idx].take().map(|buffer| {
+            // SAFETY: descriptor DD bit was observed set and ordered by `io_rmb()`.
+            unsafe { RxCompletion::from_dma(buffer, desc.length as usize) }
+        })
     }
 }

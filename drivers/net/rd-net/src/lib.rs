@@ -9,14 +9,58 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
-use core::alloc::Layout;
+use core::{alloc::Layout, num::NonZeroUsize};
 
-use dma_api::{ContiguousBufferPool, DeviceDma, DmaDirection};
+use dma_api::{
+    BufferPoolStats, ContiguousBufferLocal, ContiguousBufferPool, DeviceDma, DmaDirection,
+    PoolGrowthPolicy,
+};
 /// Re-exports the portable Ethernet device and queue interfaces used here.
 pub use rdif_eth::*;
 
 fn other_error(message: &'static str) -> NetError {
     NetError::Other(Box::new(KError::Unknown(message)))
+}
+
+/// Default per-queue batch budget reserved when sizing fixed RX pools.
+pub const DEFAULT_RX_QUEUE_BUDGET: usize = 64;
+
+/// Computes the startup RX pool capacity: `ring + max(ring, queue_budget) + extra_reserve`.
+pub const fn rx_pool_capacity(
+    ring_size: usize,
+    queue_budget: usize,
+    extra_reserve: usize,
+) -> Option<usize> {
+    let detached = if ring_size > queue_budget {
+        ring_size
+    } else {
+        queue_budget
+    };
+    let Some(base) = ring_size.checked_add(detached) else {
+        return None;
+    };
+    base.checked_add(extra_reserve)
+}
+
+/// Pool sizing and growth policy used when preparing a network device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetPrepareOptions {
+    /// Per-queue detached RX batch budget (defaults to [`DEFAULT_RX_QUEUE_BUDGET`]).
+    pub rx_queue_budget: usize,
+    /// Additional concurrent RX tokens reserved beyond `ring + max(ring, budget)`.
+    pub rx_extra_reserve: usize,
+    /// Growth policy applied to preallocated DMA pools (defaults to [`PoolGrowthPolicy::Fixed`]).
+    pub growth: PoolGrowthPolicy,
+}
+
+impl Default for NetPrepareOptions {
+    fn default() -> Self {
+        Self {
+            rx_queue_budget: DEFAULT_RX_QUEUE_BUDGET,
+            rx_extra_reserve: 0,
+            growth: PoolGrowthPolicy::Fixed,
+        }
+    }
 }
 
 /// DMA allocation pool shared with one queue ownership pipeline.
@@ -40,9 +84,82 @@ impl NetBufferPool {
         DmaBuffer::new(buffer, len).map_err(|_| NetError::InvalidParts)
     }
 
+    /// Returns a queue-local handle backed by a preallocated free list.
+    pub fn local(&self) -> NetBufferLocal {
+        NetBufferLocal {
+            local: self.pool.local(),
+            buffer_size: self.buffer_size,
+        }
+    }
+
     /// Returns the allocation size of every token in this pool.
     pub const fn buffer_size(&self) -> usize {
         self.buffer_size
+    }
+
+    /// Returns the number of slots currently backed by DMA memory.
+    pub fn capacity(&self) -> usize {
+        self.pool.stats().allocated_slots
+    }
+
+    /// Returns the hard slot ceiling configured for this pool.
+    pub fn max_capacity(&self) -> usize {
+        self.pool.max_capacity()
+    }
+
+    /// Returns the pool's unique monotonic identifier.
+    pub fn pool_id(&self) -> NonZeroUsize {
+        self.pool.pool_id()
+    }
+
+    /// Returns the device DMA capability bound to this pool.
+    pub fn device_dma(&self) -> &DeviceDma {
+        self.pool.device_dma()
+    }
+
+    /// Returns whether this pool has been permanently quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.pool.is_quarantined()
+    }
+
+    /// Permanently closes this pool to new checkouts and quarantines in-flight slots.
+    pub fn quarantine(&self) {
+        self.pool.quarantine();
+    }
+
+    /// Returns an authoritative diagnostic snapshot from the pool state.
+    pub fn stats(&self) -> BufferPoolStats {
+        self.pool.stats()
+    }
+}
+
+/// Queue-local fast-path handle over a [`NetBufferPool`].
+pub struct NetBufferLocal {
+    local: ContiguousBufferLocal,
+    buffer_size: usize,
+}
+
+impl NetBufferLocal {
+    /// Checks out a token from the queue-local free list before touching shared rings.
+    pub fn allocate(&mut self, len: usize) -> Result<DmaBuffer, NetError> {
+        if len > self.buffer_size {
+            return Err(NetError::InvalidParts);
+        }
+        let buffer = self.local.alloc()?;
+        DmaBuffer::new(buffer, len).map_err(|_| NetError::InvalidParts)
+    }
+
+    /// Returns an unpublished CPU-owned token to the queue-local free list.
+    pub fn recycle(&mut self, buffer: DmaBuffer) -> Result<(), DmaBuffer> {
+        let len = buffer.len();
+        self.local
+            .recycle(buffer.into_inner())
+            .map_err(|raw| DmaBuffer::new(raw, len).expect("token length remains valid"))
+    }
+
+    /// Returns an authoritative diagnostic snapshot from the underlying pool.
+    pub fn stats(&self) -> BufferPoolStats {
+        self.local.stats()
     }
 }
 
@@ -73,19 +190,24 @@ impl TxQueue {
         self.queue.checksum_capabilities()
     }
 
-    /// Transfers one prepared token to the device.
+    /// Transfers one token to the device. The driver queue validates scope,
+    /// prepares the valid prefix once, and transitions the token into flight.
     pub fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        buffer.prepare_for_device();
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         self.queue.submit(buffer)
     }
 
-    /// Transfers one prepared token with checksum and notification options.
+    /// Transfers one token with checksum and notification options.
     pub fn submit_with_options(
         &mut self,
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> Result<(), SubmitError> {
-        buffer.prepare_for_device();
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         self.queue.submit_with_options(buffer, options)
     }
 
@@ -104,6 +226,7 @@ impl TxQueue {
 pub struct RxQueue {
     queue: Box<dyn IRxQueue>,
     pool: NetBufferPool,
+    local_pool: NetBufferLocal,
     config: QueueConfig,
     posted: usize,
 }
@@ -111,9 +234,11 @@ pub struct RxQueue {
 impl RxQueue {
     fn new(queue: Box<dyn IRxQueue>, pool: NetBufferPool) -> Self {
         let config = queue.config();
+        let local_pool = pool.local();
         Self {
             queue,
             pool,
+            local_pool,
             config,
             posted: 0,
         }
@@ -129,20 +254,38 @@ impl RxQueue {
         self.config.ring_size.saturating_sub(1)
     }
 
-    /// Allocates one queue-compatible token for replacement-before-delivery.
-    pub fn allocate_replacement(&self) -> Result<DmaBuffer, NetError> {
-        self.pool.allocate(self.config.buf_size)
+    /// Returns the backing RX pool for diagnostics and explicit quarantine.
+    pub fn pool(&self) -> &NetBufferPool {
+        &self.pool
+    }
+
+    /// Returns an authoritative diagnostic snapshot of the RX buffer pool.
+    pub fn pool_stats(&self) -> BufferPoolStats {
+        self.pool.stats()
+    }
+
+    /// Allocates one queue-compatible token from the queue-local free list.
+    pub fn allocate_replacement(&mut self) -> Result<DmaBuffer, NetError> {
+        self.local_pool.allocate(self.config.buf_size)
+    }
+
+    /// Returns an unpublished replacement token directly to the queue-local free list.
+    pub fn return_unused_replacement(&mut self, buffer: DmaBuffer) -> Result<(), DmaBuffer> {
+        self.local_pool.recycle(buffer)
     }
 
     /// Posts fresh buffers up to `budget` or until the queue reaches capacity.
     pub fn initial_refill(&mut self, budget: usize) -> Result<usize, NetError> {
         let mut submitted = 0;
         while submitted < budget && self.posted < self.capacity() {
-            let buffer = self.pool.allocate(self.config.buf_size)?;
+            let buffer = self.local_pool.allocate(self.config.buf_size)?;
             match self.submit(buffer) {
                 Ok(()) => submitted += 1,
                 Err(error) => {
-                    let (_, reason) = error.into_parts();
+                    let (buffer, reason) = error.into_parts();
+                    if let Err(unreturned) = self.local_pool.recycle(buffer) {
+                        drop(unreturned);
+                    }
                     return Err(reason);
                 }
             }
@@ -169,7 +312,9 @@ impl RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        buffer.prepare_for_device();
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         self.queue.submit(buffer)?;
         self.posted += 1;
         Ok(())
@@ -213,10 +358,20 @@ pub struct PreparedNetDevice {
 }
 
 /// Consumes a portable device into independently owned queue/control parts and
-/// allocates every queue's DMA pool. No device IRQ is armed by this function.
+/// strictly preallocates fixed DMA pools. No device IRQ is armed by this function.
 pub fn prepare_device(
     device: Box<dyn NetDevice>,
     device_dma: DeviceDma,
+) -> Result<PreparedNetDevice, NetError> {
+    prepare_device_with_options(device, device_dma, NetPrepareOptions::default())
+}
+
+/// Consumes a portable device and preallocates every queue's DMA pool according
+/// to `options`.
+pub fn prepare_device_with_options(
+    device: Box<dyn NetDevice>,
+    device_dma: DeviceDma,
+    options: NetPrepareOptions,
 ) -> Result<PreparedNetDevice, NetError> {
     let parts = device.into_parts()?;
     if let Err(error) = validate_parts(&parts) {
@@ -231,14 +386,37 @@ pub fn prepare_device(
     for group in &parts.poll_groups {
         let tx_config = group.queues.tx.config();
         let rx_config = group.queues.rx.config();
-        let tx_pool = match make_pool(&device_dma, tx_config, DmaDirection::ToDevice) {
+        let rx_cap = match rx_pool_capacity(
+            rx_config.ring_size,
+            options.rx_queue_budget,
+            options.rx_extra_reserve,
+        ) {
+            Some(cap) => cap,
+            None => {
+                core::mem::forget(parts);
+                return Err(NetError::InvalidParts);
+            }
+        };
+        let tx_pool = match make_pool(
+            &device_dma,
+            tx_config,
+            DmaDirection::ToDevice,
+            tx_config.ring_size,
+            options.growth,
+        ) {
             Ok(pool) => pool,
             Err(error) => {
                 core::mem::forget(parts);
                 return Err(error);
             }
         };
-        let rx_pool = match make_pool(&device_dma, rx_config, DmaDirection::FromDevice) {
+        let rx_pool = match make_pool(
+            &device_dma,
+            rx_config,
+            DmaDirection::FromDevice,
+            rx_cap,
+            options.growth,
+        ) {
             Ok(pool) => pool,
             Err(error) => {
                 core::mem::forget(parts);
@@ -303,11 +481,20 @@ fn make_pool(
     device_dma: &DeviceDma,
     config: QueueConfig,
     direction: DmaDirection,
+    initial_cap: usize,
+    growth: PoolGrowthPolicy,
 ) -> Result<NetBufferPool, NetError> {
     let layout = Layout::from_size_align(config.buf_size, config.align.max(1))
         .map_err(|_| other_error("invalid queue DMA layout"))?;
     let dma = queue_dma(device_dma, config);
-    let pool = dma.contiguous_buffer_pool(layout, direction, config.ring_size);
+    let growth = match growth {
+        PoolGrowthPolicy::Fixed => PoolGrowthPolicy::Fixed,
+        PoolGrowthPolicy::Growable { max_capacity } if max_capacity < initial_cap => {
+            return Err(NetError::InvalidParts);
+        }
+        PoolGrowthPolicy::Growable { max_capacity } => PoolGrowthPolicy::Growable { max_capacity },
+    };
+    let pool = ContiguousBufferPool::new_with_growth(dma, layout, direction, initial_cap, growth)?;
     Ok(NetBufferPool::new(pool, config.buf_size))
 }
 
@@ -471,6 +658,13 @@ mod tests {
         }
 
         fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+            if let Err(error) = buffer.prepare_for_device() {
+                return Err(SubmitError::new(buffer, error));
+            }
+            if let Err(error) = buffer.mark_in_flight() {
+                let _ = buffer.rollback_to_cpu();
+                return Err(SubmitError::new(buffer, error));
+            }
             self.buffers.push_back(buffer);
             Ok(())
         }
@@ -478,8 +672,13 @@ mod tests {
         fn reclaim(&mut self) -> Option<RxCompletion> {
             let mut buffer = self.buffers.pop_front()?;
             Some(match self.packets.pop_front()? {
-                Received::Dma(length) => RxCompletion::from_dma(buffer, length),
+                Received::Dma(length) => {
+                    // SAFETY: scripted test queue simulates device completion before reclaim.
+                    unsafe { RxCompletion::from_dma(buffer, length) }
+                }
                 Received::Copied(length) => {
+                    // SAFETY: scripted test queue performs no hardware DMA on `buffer`.
+                    unsafe { buffer.complete_from_cpu_after_stop() };
                     buffer.write_with_cpu(|data| data[..length].fill(0x5a));
                     RxCompletion::from_cpu(buffer, length)
                 }
@@ -502,7 +701,14 @@ mod tests {
     #[test]
     fn unsupported_checksum_submission_returns_the_move_only_token() {
         let config = PlainTxQueue.config();
-        let pool = make_pool(&test_device_dma(), config, DmaDirection::ToDevice).unwrap();
+        let pool = make_pool(
+            &test_device_dma(),
+            config,
+            DmaDirection::ToDevice,
+            config.ring_size,
+            PoolGrowthPolicy::Fixed,
+        )
+        .unwrap();
         let buffer = pool.allocate(128).unwrap();
         let bus_addr = buffer.bus_addr();
         let mut tx = TxQueue::new(Box::new(PlainTxQueue));
@@ -527,7 +733,14 @@ mod tests {
     #[test]
     fn initial_refill_propagates_retry_instead_of_publishing_an_empty_queue() {
         let config = RetryRxQueue.config();
-        let pool = make_pool(&test_device_dma(), config, DmaDirection::FromDevice).unwrap();
+        let pool = make_pool(
+            &test_device_dma(),
+            config,
+            DmaDirection::FromDevice,
+            config.ring_size,
+            PoolGrowthPolicy::Fixed,
+        )
+        .unwrap();
         let mut rx = RxQueue::new(Box::new(RetryRxQueue), pool);
 
         let error = rx.initial_refill(1).unwrap_err();
@@ -552,7 +765,14 @@ mod tests {
             ),
             &DMA,
         );
-        let pool = make_pool(&device, config, DmaDirection::FromDevice).unwrap();
+        let pool = make_pool(
+            &device,
+            config,
+            DmaDirection::FromDevice,
+            config.ring_size,
+            PoolGrowthPolicy::Fixed,
+        )
+        .unwrap();
         let mut rx = RxQueue::new(Box::new(queue), pool);
         assert_eq!(rx.initial_refill(2).unwrap(), 2);
 
@@ -597,5 +817,48 @@ mod tests {
         assert_eq!(queue.info().constraints().align, 128);
         assert_eq!(queue.info().constraints().boundary, Some(4096));
         assert_eq!(queue.info().constraints().max_segment_size, Some(8192));
+    }
+
+    #[test]
+    fn rx_pool_capacity_covers_ring_and_detached_batch_budget() {
+        assert_eq!(rx_pool_capacity(3, DEFAULT_RX_QUEUE_BUDGET, 0), Some(67));
+        assert_eq!(rx_pool_capacity(128, DEFAULT_RX_QUEUE_BUDGET, 4), Some(260));
+        assert_eq!(rx_pool_capacity(usize::MAX, 1, 0), None);
+    }
+
+    #[test]
+    fn fixed_pool_local_replacement_allocates_zero_after_init() {
+        let device = test_device_dma();
+        let config = QueueConfig {
+            dma_mask: u64::MAX,
+            align: 64,
+            buf_size: 256,
+            ring_size: 3,
+        };
+        let cap = rx_pool_capacity(config.ring_size, DEFAULT_RX_QUEUE_BUDGET, 0).unwrap();
+        let pool = make_pool(
+            &device,
+            config,
+            DmaDirection::FromDevice,
+            cap,
+            PoolGrowthPolicy::Fixed,
+        )
+        .unwrap();
+        let mut rx = RxQueue::new(
+            Box::new(ScriptedRxQueue {
+                buffers: VecDeque::new(),
+                packets: VecDeque::new(),
+            }),
+            pool,
+        );
+        let init_stats = rx.pool_stats();
+        assert_eq!(init_stats.init_allocs, cap as u64);
+        assert_eq!(init_stats.grow_allocs, 0);
+
+        let token = rx.allocate_replacement().unwrap();
+        assert!(rx.return_unused_replacement(token).is_ok());
+        let after = rx.pool_stats();
+        assert_eq!(after.grow_allocs, 0);
+        assert_eq!(after.local_returns, 1);
     }
 }

@@ -101,11 +101,13 @@ fn allocate() -> ContiguousBuffer {
         ),
         &TEST_DMA,
     );
-    let pool = dma.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dma.clone(),
         Layout::from_size_align(TEST_BUFFER_BYTES, 64).expect("test layout is valid"),
         DmaDirection::Bidirectional,
         1,
-    );
+    )
+    .unwrap();
     match pool.alloc() {
         Ok(buffer) => buffer,
         Err(_) => panic!("test DMA allocation must succeed"),

@@ -13,6 +13,7 @@ version = "0.2.4"
 [dependencies]
 dma-api.workspace = true
 log.workspace = true
+mbarrier.workspace = true
 mmio-api.workspace = true
 rdif-eth.workspace = true
 thiserror.workspace = true

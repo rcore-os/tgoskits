@@ -31,6 +31,21 @@ ax-sync = { path = "../../sync/ax-sync", default-features = false, features = ["
 aarch64-cpu-ext = "0.1"
 
 [[test]]
+name = "access"
+path = "tests/access.rs"
+required-features = ["host-test"]
+
+[[test]]
+name = "owned"
+path = "tests/owned.rs"
+required-features = ["host-test"]
+
+[[test]]
+name = "pool"
+path = "tests/pool.rs"
+required-features = ["host-test"]
+
+[[test]]
 name = "std"
 path = "tests/std.rs"
 required-features = ["host-test"]

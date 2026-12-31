@@ -125,11 +125,13 @@ fn dma_buffer(capacity: usize, len: usize) -> DmaBuffer {
         ),
         &TEST_DMA,
     );
-    let pool = device.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        device.clone(),
         Layout::from_size_align(capacity, 64).unwrap(),
         DmaDirection::Bidirectional,
         1,
-    );
+    )
+    .unwrap();
     DmaBuffer::new(pool.alloc().unwrap(), len)
         .unwrap_or_else(|_| panic!("test DMA token length exceeds its allocation"))
 }

@@ -1,8 +1,11 @@
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering, fence};
+use core::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering, fence},
+};
 
 use ax_sync::RawSpinLock;
-use dma_api::CoherentArray;
+use dma_api::{CoherentArray, DeviceDma};
 use log::{Level, debug, info, warn};
 use mbarrier::wmb;
 use rdif_eth::{
@@ -57,6 +60,7 @@ pub(crate) struct QueueStartState {
 pub(crate) struct Rtl8125TxQueue {
     pub(crate) regs: Regs,
     pub(crate) desc: CoherentArray<TxDesc>,
+    pub(crate) dma: DeviceDma,
     pub(crate) dma_mask: u64,
     pub(crate) buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     pub(crate) next_submit: usize,
@@ -112,8 +116,11 @@ impl ITxQueue for Rtl8125TxQueue {
             return None;
         }
 
+        acquire_dma_descriptor();
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         let buffer = self.buffers[idx].take()?;
+        // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`.
+        unsafe { buffer.complete_tx() };
         self.reclaimed = self.reclaimed.saturating_add(1);
         if let Some(level) = packet_progress_log_level(self.reclaimed, TX_RECLAIM_LOG_INTERVAL) {
             log::log!(
@@ -135,11 +142,20 @@ impl Rtl8125TxQueue {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> core::result::Result<(), SubmitError> {
-        if buffer.len() > MAX_PACKET {
+        let len = buffer.len();
+        if len == 0 || len > MAX_PACKET {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            len,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::ToDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
+        }
 
-        if !self.observe_link_before_tx(buffer.len()) {
+        if !self.observe_link_before_tx(len) {
             self.link_down_drops = self.link_down_drops.saturating_add(1);
             return Err(SubmitError::new(buffer, NetError::LinkDown));
         }
@@ -151,11 +167,17 @@ impl Rtl8125TxQueue {
         }
 
         let ring_end = idx == QUEUE_SIZE - 1;
-        let len = buffer.len();
         let Some(desc) = TxDesc::new_cpu_owned(buffer.bus_addr(), len, ring_end, options.checksum)
         else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
+        }
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
         self.desc.set_cpu(idx, desc.release_to_hw());
@@ -218,6 +240,7 @@ impl Rtl8125TxQueue {
 pub(crate) struct Rtl8125RxQueue {
     pub(crate) regs: Regs,
     pub(crate) desc: CoherentArray<RxDesc>,
+    pub(crate) dma: DeviceDma,
     pub(crate) dma_mask: u64,
     pub(crate) start: QueueStart,
     pub(crate) filter: Arc<RxFilter>,
@@ -249,6 +272,14 @@ impl IRxQueue for Rtl8125RxQueue {
         if buffer.len() < RX_BUF_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            RX_BUF_SIZE,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::FromDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
+        }
 
         if self.submitted >= RX_START_THRESHOLD {
             return self.submit_buffer(buffer);
@@ -258,6 +289,13 @@ impl IRxQueue for Rtl8125RxQueue {
         let next = (idx + 1) % QUEUE_SIZE;
         if self.buffers[idx].is_some() {
             return Err(SubmitError::new(buffer, NetError::Retry));
+        }
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
         }
 
         let ring_end = idx == QUEUE_SIZE - 1;
@@ -347,8 +385,12 @@ impl IRxQueue for Rtl8125RxQueue {
                 self.rx_errors,
                 read_status(self.regs),
             );
-            return Some(RxCompletion::from_dma(buffer, 0));
+            // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`;
+            // invalidate the full posted RX buffer range because an error frame has no trusted length.
+            unsafe { buffer.complete_for_cpu(RX_BUF_SIZE.min(buffer.len())) };
+            return Some(RxCompletion::from_cpu(buffer, 0));
         }
+        let dma_len = desc.dma_written_len().min(buffer.len());
         let len = desc.packet_len();
         self.reclaimed = self.reclaimed.saturating_add(1);
         if let Some(level) = packet_progress_log_level(self.reclaimed, RX_RECLAIM_LOG_INTERVAL) {
@@ -360,7 +402,10 @@ impl IRxQueue for Rtl8125RxQueue {
                 read_status(self.regs),
             );
         }
-        Some(RxCompletion::from_dma(buffer, len))
+        // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`;
+        // `dma_len` covers the raw DMA-written bytes including FCS before delivering `len`.
+        unsafe { buffer.complete_for_cpu(dma_len) };
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 
@@ -380,6 +425,13 @@ impl Rtl8125RxQueue {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
+        }
         let ring_end = idx == QUEUE_SIZE - 1;
         let desc = RxDesc::new_cpu_owned(buffer.bus_addr(), RX_BUF_SIZE, ring_end);
         self.desc.set_cpu(idx, desc);

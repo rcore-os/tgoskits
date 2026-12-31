@@ -687,10 +687,17 @@ impl NetPollIrqControl for GmacIrqControl {
         let inner = self.inner.lock_irqsave();
         inner.regs.disable_irq();
         inner.regs.stop_tx_rx();
-        inner
-            .regs
-            .reset_dma()
-            .map_err(|_| NetError::DmaShutdownUnconfirmed)
+        if inner.regs.reset_dma().is_ok() {
+            Ok(())
+        } else {
+            for buffer in inner.tx_buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            for buffer in inner.rx_buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            Err(NetError::DmaShutdownUnconfirmed)
+        }
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
@@ -859,6 +866,12 @@ impl ITxQueue for GmacTxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         let len = buffer.len();
         if len == 0 || len > BUFFER_SIZE || len > DESC_SIZE1_MASK as usize {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
@@ -976,6 +989,7 @@ impl ITxQueue for GmacTxQueue {
             );
         }
 
+        let _ = buffer.complete_from_cpu();
         Some(buffer)
     }
 }
@@ -999,6 +1013,13 @@ impl IRxQueue for GmacRxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        // CPU-copy path: GMAC DMAs into `inner.buffers.rx`, never into `buffer`.
         if buffer.capacity() < BUFFER_SIZE {
             warn!(
                 "{DEVICE_NAME}: reject rx buffer len={}, required={BUFFER_SIZE}",

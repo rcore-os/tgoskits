@@ -185,17 +185,19 @@ impl NetDevice for FxmacNet {
                 queues: NetQueuePairParts {
                     tx: Box::new(FxmacTxQueue {
                         hw: Arc::clone(&hw),
-                        tx_state,
+                        tx_state: Arc::clone(&tx_state),
                         irq_state: Arc::clone(&irq_state),
                     }),
                     rx: Box::new(FxmacRxQueue {
                         hw: Arc::clone(&hw),
-                        rx_state,
+                        rx_state: Arc::clone(&rx_state),
                         irq_state: Arc::clone(&irq_state),
                     }),
                 },
                 irq_control: Box::new(FxmacIrqControl {
                     hw: Arc::clone(&hw),
+                    tx_state,
+                    rx_state,
                     irq_state: Arc::clone(&irq_state),
                 }),
                 owner_startup: None,
@@ -298,6 +300,8 @@ impl NetHardIrqHandler for FxmacIrqHandler {
 
 struct FxmacIrqControl {
     hw: Arc<RawSpinLock<FxmacHw>>,
+    tx_state: Arc<RawSpinLock<FxmacTxState>>,
+    rx_state: Arc<RawSpinLock<FxmacRxState>>,
     irq_state: Arc<FxmacIrqState>,
 }
 
@@ -310,8 +314,14 @@ impl NetPollIrqControl for FxmacIrqControl {
 
     fn shutdown(&mut self) -> Result<(), NetError> {
         // The current FXMAC core exposes no DMA-idle completion proof. Keep
-        // every descriptor and buffer quarantined after masking the source.
+        // every descriptor and queued buffer quarantined after masking the source.
         unsafe { self.hw.lock_raw() }.device.disable_irq();
+        for buffer in &unsafe { self.tx_state.lock_raw() }.tx_done {
+            buffer.quarantine();
+        }
+        for buffer in &unsafe { self.rx_state.lock_raw() }.rx_buffers {
+            buffer.quarantine();
+        }
         Err(NetError::DmaShutdownUnconfirmed)
     }
 
@@ -349,6 +359,13 @@ impl ITxQueue for FxmacTxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        // CPU-copy path: FXmac never receives `buffer`'s DMA address.
         let packet = buffer.read_with_cpu(buffer.len(), |packet| packet.to_vec());
         // SAFETY: TX submission is serialized against local device re-entry.
         let mut hw = unsafe { self.hw.lock_raw() };
@@ -372,7 +389,9 @@ impl ITxQueue for FxmacTxQueue {
         let _ = self.irq_state.drain_pending_irq(&mut hw);
         drop(hw);
         // SAFETY: the queue consumer excludes local re-entry.
-        unsafe { self.tx_state.lock_raw() }.tx_done.pop_front()
+        let buffer = unsafe { self.tx_state.lock_raw() }.tx_done.pop_front()?;
+        let _ = buffer.complete_from_cpu();
+        Some(buffer)
     }
 }
 
@@ -392,6 +411,13 @@ impl IRxQueue for FxmacRxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        // CPU-copy path: FXmac DMAs into its internal ring, never into `buffer`.
         // SAFETY: RX buffer installation is serialized by the queue owner.
         unsafe { self.rx_state.lock_raw() }
             .rx_buffers

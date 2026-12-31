@@ -1,4 +1,4 @@
-use core::array;
+use core::{array, num::NonZeroUsize};
 
 use dma_api::{CoherentArray, DeviceDma};
 use rdif_eth::{
@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub(crate) struct Ring {
+    dma: DeviceDma,
     words: CoherentArray<u32>,
     buffers: [Option<DmaBuffer>; RING_SIZE],
     next_submit: usize,
@@ -30,6 +31,7 @@ impl Ring {
             return Err(NetError::InvalidParts);
         }
         Ok(Self {
+            dma: dma.clone(),
             words,
             buffers: array::from_fn(|_| None),
             next_submit: 0,
@@ -88,11 +90,13 @@ impl Ring {
         self.buffers[self.next_submit].is_none()
     }
 
-    fn address_fits(&self, buffer: &DmaBuffer, length: usize) -> bool {
-        buffer
-            .bus_addr()
-            .checked_add(length.saturating_sub(1) as u64)
-            .is_some_and(|last| last & !self.dma_mask == 0)
+    fn accepts_buffer(
+        &self,
+        buffer: &DmaBuffer,
+        length: usize,
+        direction: dma_api::DmaDirection,
+    ) -> Result<(), NetError> {
+        buffer.validate_for_device(&self.dma, length, NonZeroUsize::MIN, direction)
     }
 }
 
@@ -117,13 +121,25 @@ impl ITxQueue for TxQueue {
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
         let length = buffer.len();
-        if length == 0 || length > 1518 || !self.ring.address_fits(&buffer, length) {
+        if length == 0 || length > 1518 {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
+        }
+        if let Err(error) =
+            self.ring
+                .accepts_buffer(&buffer, length, dma_api::DmaDirection::ToDevice)
+        {
+            return Err(SubmitError::new(buffer, error));
         }
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        buffer.prepare_for_device();
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
+        }
         self.ring.publish(
             buffer,
             length as u32 | 1 << 31,
@@ -139,7 +155,10 @@ impl ITxQueue for TxQueue {
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {
         self.ring.completed()?;
-        self.ring.take_completed()
+        let buffer = self.ring.take_completed()?;
+        // SAFETY: `completed()` confirmed the hardware OWN bit cleared.
+        unsafe { buffer.complete_tx() };
+        Some(buffer)
     }
 }
 
@@ -168,13 +187,25 @@ impl IRxQueue for RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        if buffer.len() < BUFFER_SIZE || !self.ring.address_fits(&buffer, BUFFER_SIZE) {
+        if buffer.len() < BUFFER_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
+        }
+        if let Err(error) =
+            self.ring
+                .accepts_buffer(&buffer, BUFFER_SIZE, dma_api::DmaDirection::FromDevice)
+        {
+            return Err(SubmitError::new(buffer, error));
         }
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        buffer.prepare_for_device();
+        if let Err(error) = buffer.prepare_for_device() {
+            return Err(SubmitError::new(buffer, error));
+        }
+        if let Err(error) = buffer.mark_in_flight() {
+            let _ = buffer.rollback_to_cpu();
+            return Err(SubmitError::new(buffer, error));
+        }
         self.ring.publish(buffer, 0, 1 << 24 | 1 << 30);
         if self.posted < RING_SIZE {
             self.posted += 1;
@@ -203,7 +234,15 @@ impl IRxQueue for RxQueue {
         let length = (status & 0x7fff) as usize;
         let valid = status & (1 << 29 | 1 << 28 | 1 << 15) == (1 << 29 | 1 << 28)
             && (4..=BUFFER_SIZE).contains(&length);
-        let packet_len = if valid { length - 4 } else { 0 };
-        Some(RxCompletion::from_dma(buffer, packet_len))
+        let (dma_len, packet_len) = if valid {
+            (length, length - 4)
+        } else {
+            (BUFFER_SIZE, 0)
+        };
+        // SAFETY: `completed()` confirmed hardware returned the RX descriptor;
+        // `dma_len` covers the raw device-written bytes (including FCS) or the full
+        // posted range on error/malformed descriptors.
+        unsafe { buffer.complete_for_cpu(dma_len.min(buffer.len())) };
+        Some(RxCompletion::from_cpu(buffer, packet_len))
     }
 }

@@ -34,8 +34,8 @@ mod shared;
 mod streaming;
 
 pub use access::{
-    DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState, PreparedBatch,
-    PublishedBatch,
+    DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState, DmaAccessStats,
+    PreparedBatch, PublishedBatch,
 };
 pub use address::*;
 pub use array::*;
@@ -503,26 +503,6 @@ impl DeviceDma {
         direction: DmaDirection,
     ) -> Result<StreamingMap<'static, T>, DmaError> {
         unsafe { StreamingMap::map_raw(self, ptr, len, align, direction) }
-    }
-
-    #[cfg(feature = "pool")]
-    /// Creates a pool that recycles contiguous byte buffers matching `layout`,
-    /// `direction`, and the device constraints.
-    ///
-    /// Up to `cap` buffers are preallocated; allocation failures during
-    /// preallocation are ignored so the pool can still serve later requests.
-    pub fn contiguous_buffer_pool(
-        &self,
-        layout: core::alloc::Layout,
-        direction: DmaDirection,
-        cap: usize,
-    ) -> ContiguousBufferPool {
-        let config = ContiguousBufferConfig {
-            size: layout.size(),
-            align: layout.align(),
-            direction,
-        };
-        ContiguousBufferPool::with_capacity(self.clone(), config, cap)
     }
 
     fn op(&self) -> &dyn DmaOp {

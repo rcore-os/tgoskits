@@ -409,11 +409,13 @@ fn dma_api_boxes_and_pool_cover_drop_reuse_and_sync_paths() {
     }
     assert_eq!(op.dealloc_contiguous.load(Ordering::SeqCst), 1);
 
-    let pool = dev.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dev.clone(),
         Layout::from_size_align(32, 32).unwrap(),
         DmaDirection::ToDevice,
         1,
-    );
+    )
+    .unwrap();
     {
         let mut buffer = pool.alloc().unwrap();
         unsafe { buffer.as_mut_slice_cpu()[0] = 0x5a };

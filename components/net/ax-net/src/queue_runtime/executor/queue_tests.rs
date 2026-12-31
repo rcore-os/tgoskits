@@ -108,9 +108,13 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
     .unwrap();
     let mut group = device.poll_groups.pop().unwrap();
     group.rx.initial_refill(2).unwrap();
-    // Hold the third preallocated pool token so the next replacement reaches
-    // the allocator. Only this device's allocator can fail in this test.
-    let spare = group.rx.allocate_replacement().unwrap();
+    // Exhaust the fixed preallocated RX pool (`ring + max(ring, QUEUE_BUDGET)`).
+    let mut held_spares = Vec::new();
+    while let Ok(buffer) = group.rx.allocate_replacement() {
+        held_spares.push(buffer);
+    }
+    assert_eq!(held_spares.len(), 65);
+    assert_eq!(group.rx.pool_stats().grow_allocs, 0);
     let (rx_ready, mut received) = spsc_ring(2);
     let (recycle, rx_recycle) = spsc_ring(2);
     let (mut transmit, tx_ready) = spsc_ring(2);
@@ -149,7 +153,9 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
         "packet escaped without a replacement"
     );
 
-    drop(spare);
+    assert_eq!(executor.group.rx.pool_stats().grow_allocs, 0);
+    assert!(executor.group.rx.pool_stats().backpressure_events >= 1);
+    drop(held_spares);
     let buffer = executor.group.tx_pool.allocate(60).unwrap();
     assert!(
         transmit
@@ -205,6 +211,43 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
         address
     );
     assert_eq!(executor.rx_extra_buffers, limit);
+    assert_eq!(executor.group.rx.pool_stats().grow_allocs, 0);
+}
+
+#[test]
+fn tx_pool_exhaustion_recovers_after_reclaim() {
+    static TX_DMA: FailingDma = FailingDma(AtomicBool::new(false));
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let dma = DeviceDma::new(
+        DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u64::MAX),
+        ),
+        &TX_DMA,
+    );
+    let mut device = rd_net::prepare_device(
+        Box::new(TestDevice(Arc::clone(&trace), TestTx(Arc::clone(&trace)))),
+        dma,
+    )
+    .unwrap();
+    let group = device.poll_groups.pop().unwrap();
+    let tx_cap = group.tx.capacity();
+    let mut held = Vec::with_capacity(tx_cap);
+    for _ in 0..tx_cap {
+        held.push(group.tx_pool.allocate(60).unwrap());
+    }
+    assert!(group.tx_pool.allocate(60).is_err());
+    assert_eq!(group.tx_pool.stats().grow_allocs, 0);
+    assert!(group.tx_pool.stats().backpressure_events >= 1);
+
+    let returned = held.pop().unwrap();
+    drop(returned);
+    let recovered = group.tx_pool.allocate(60).unwrap();
+    assert_eq!(recovered.len(), 60);
+    assert_eq!(group.tx_pool.stats().grow_allocs, 0);
+    drop(recovered);
+    drop(held);
 }
 
 fn queue_config() -> QueueConfig {

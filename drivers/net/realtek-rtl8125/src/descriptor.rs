@@ -110,9 +110,12 @@ impl RxDesc {
         self.opts1 & (FIRST_FRAG | LAST_FRAG) == FIRST_FRAG | LAST_FRAG
     }
 
+    pub fn dma_written_len(&self) -> usize {
+        (self.opts1 & RX_PACKET_LEN_MASK) as usize
+    }
+
     pub fn packet_len(&self) -> usize {
-        let len = (self.opts1 & RX_PACKET_LEN_MASK) as usize;
-        len.saturating_sub(ETH_FCS_LEN)
+        self.dma_written_len().saturating_sub(ETH_FCS_LEN)
     }
 }
 

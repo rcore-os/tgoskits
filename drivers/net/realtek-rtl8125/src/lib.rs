@@ -428,6 +428,7 @@ impl NetDevice for Rtl8125 {
         let tx = Rtl8125TxQueue {
             regs,
             desc: tx_desc,
+            dma: dma.clone(),
             dma_mask: dma.info().constraints().addr_mask,
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
@@ -453,6 +454,7 @@ impl NetDevice for Rtl8125 {
             regs,
             desc: rx_desc,
             dma_mask: dma.info().constraints().addr_mask,
+            dma,
             start: queue_start.clone(),
             filter: Arc::clone(&rx_filter),
             buffers: core::array::from_fn(|_| None),
