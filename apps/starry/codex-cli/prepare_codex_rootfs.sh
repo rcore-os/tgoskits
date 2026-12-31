@@ -156,6 +156,7 @@ overlay="$tmp_dir/overlay"
 mkdir -p "$overlay/usr/local/bin" "$overlay/root/.codex"
 install -m 0755 "$codex_bin" "$overlay/usr/local/bin/codex"
 install -m 0755 "$rg_bin" "$overlay/usr/local/bin/rg"
+install -Dm0755 "$script_dir/tests/offline-smoke.sh" "$overlay/usr/bin/codex-offline-smoke.sh"
 if [[ -n "$auth_json" ]]; then
     install -m 0600 "$auth_json" "$overlay/root/.codex/auth.json"
 fi
