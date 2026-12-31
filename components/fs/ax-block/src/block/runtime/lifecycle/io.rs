@@ -211,7 +211,8 @@ fn transfer_plan(
         .map_err(|error| block_io_error("plan transfer", op, block_id, error))
 }
 
-/// Applies the same DMA boundary and device limits to ordinary and zero writes.
+/// Restricts zero writes to a single DMA segment per request.
+#[cfg(feature = "write-zeroes")]
 pub(super) fn transfer_planner(
     info: QueueInfo,
     maximum_bytes: usize,

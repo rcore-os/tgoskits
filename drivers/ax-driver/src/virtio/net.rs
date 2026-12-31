@@ -1338,7 +1338,7 @@ mod tests {
         let stopped = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
         stopped.prepare_for_device().unwrap();
         stopped.mark_in_flight().unwrap();
-        let mut inflight = Inflight::new(2);
+        let mut inflight = Inflight::new();
         assert!(inflight.try_insert(0, stopped).is_ok());
         // SAFETY: test simulates confirmed device reset before draining inflight table.
         unsafe { inflight.complete_after_stop() };

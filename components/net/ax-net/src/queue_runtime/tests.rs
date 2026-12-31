@@ -125,7 +125,7 @@ fn dma_buffer(capacity: usize, len: usize) -> DmaBuffer {
         ),
         &TEST_DMA,
     );
-    let pool = dma_api::ContiguousBufferPool::new_fixed(
+    let pool = rd_net::dma_api::ContiguousBufferPool::new_fixed(
         device.clone(),
         Layout::from_size_align(capacity, 64).unwrap(),
         DmaDirection::Bidirectional,

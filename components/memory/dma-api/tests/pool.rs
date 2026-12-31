@@ -143,7 +143,7 @@ fn non_coherent_device() -> (DeviceDma, Arc<CountingDmaOp>) {
             DmaCoherency::NonCoherent,
             DmaConstraints::new(u64::MAX).with_align(64),
         ),
-        Arc::clone(&op),
+        op.clone(),
     )
     .unwrap();
     (dev, op)

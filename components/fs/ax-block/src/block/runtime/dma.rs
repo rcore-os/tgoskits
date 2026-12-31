@@ -324,7 +324,6 @@ fn stricter<T: Ord>(capability: Option<T>, declared: Option<T>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use core::{
         alloc::Layout,
         num::NonZeroUsize,

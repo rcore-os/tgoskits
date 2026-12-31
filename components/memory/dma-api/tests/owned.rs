@@ -8,7 +8,6 @@ use alloc::{
     collections::VecDeque,
     sync::Arc,
     vec,
-    vec::Vec,
 };
 use core::{
     alloc::Layout,
@@ -16,8 +15,8 @@ use core::{
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use std::sync::Mutex;
 
-use ax_sync::spin::SpinMutex;
 use dma_api::{
     CpuDmaBuffer, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints,
     DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaSegment,
@@ -25,7 +24,7 @@ use dma_api::{
 };
 
 struct ScriptedDmaOp {
-    forced_addrs: SpinMutex<VecDeque<u64>>,
+    forced_addrs: Mutex<VecDeque<u64>>,
     alloc_count: AtomicUsize,
     dealloc_count: AtomicUsize,
     sync_to_device: AtomicUsize,
@@ -35,7 +34,7 @@ struct ScriptedDmaOp {
 impl ScriptedDmaOp {
     fn new(addrs: impl IntoIterator<Item = u64>) -> Arc<Self> {
         Arc::new(Self {
-            forced_addrs: SpinMutex::new(addrs.into_iter().collect()),
+            forced_addrs: Mutex::new(addrs.into_iter().collect()),
             alloc_count: AtomicUsize::new(0),
             dealloc_count: AtomicUsize::new(0),
             sync_to_device: AtomicUsize::new(0),
@@ -73,7 +72,7 @@ impl DmaOp for ScriptedDmaOp {
         _constraints: DmaConstraints,
         layout: Layout,
     ) -> Option<DmaAllocHandle> {
-        let addr = self.forced_addrs.lock().pop_front()?;
+        let addr = self.forced_addrs.lock().unwrap().pop_front()?;
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
         self.alloc_count.fetch_add(1, Ordering::SeqCst);
         Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
