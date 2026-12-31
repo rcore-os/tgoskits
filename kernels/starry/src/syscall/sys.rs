@@ -925,6 +925,14 @@ pub fn sys_sysinfo(
     kinfo.mem_unit = 1;
     kinfo.totalswap = (total / 2) as _;
     kinfo.freeswap = crate::mm::swap_free_bytes() as _;
+    // Linux: sysinfo.loads shares avenrun with /proc/loadavg (SI_LOAD_SHIFT=16).
+    for (slot, value) in kinfo
+        .loads
+        .iter_mut()
+        .zip(crate::pseudofs::proc::loadavg_loads_q16())
+    {
+        *slot = value as _;
+    }
 
     write_sysinfo(current, info, kinfo)?;
     Ok(0)
