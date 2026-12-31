@@ -32,10 +32,11 @@ pub(crate) fn verify_nvme_io() -> TestResult {
         .sectors_written
         .saturating_sub(io_before.sectors_written);
     if io_after_write.writes <= io_before.writes
+        || io_after_write.sg_writes <= io_before.sg_writes
         || write_sectors < (NVME_BYTES / 512) as u64
         || io_after_write.failed_requests != io_before.failed_requests
     {
-        return Err("NVMe file writeback did not complete the expected device writes");
+        return Err("NVMe file writeback did not complete the expected multi-segment writes");
     }
 
     // Reclaim all now-clean file pages and block folios, then independently
@@ -55,17 +56,23 @@ pub(crate) fn verify_nvme_io() -> TestResult {
         .sectors_read
         .saturating_sub(io_before_read.sectors_read);
     if io_after_read.reads <= io_before_read.reads
+        || io_after_read.sg_reads <= io_before_read.sg_reads
         || read_sectors < (NVME_BYTES / 512) as u64
         || io_after_read.failed_requests != io_before_read.failed_requests
     {
-        return Err("NVMe file readback did not complete the expected device reads");
+        return Err("NVMe file readback did not complete the expected multi-segment reads");
     }
     println!(
-        "NVME_DEVICE_IO read_ios={} read_sectors={} write_ios={} write_sectors={}",
+        "NVME_DEVICE_IO read_ios={} read_sectors={} sg_reads={} write_ios={} write_sectors={} \
+         sg_writes={}",
         io_after_read.reads.saturating_sub(io_before_read.reads),
         read_sectors,
+        io_after_read
+            .sg_reads
+            .saturating_sub(io_before_read.sg_reads),
         io_after_read.writes.saturating_sub(io_before.writes),
-        write_sectors
+        write_sectors,
+        io_after_write.sg_writes.saturating_sub(io_before.sg_writes),
     );
 
     fs::remove_file(NVME_FILE).map_err(|_| "NVMe namespace file cleanup failed")?;

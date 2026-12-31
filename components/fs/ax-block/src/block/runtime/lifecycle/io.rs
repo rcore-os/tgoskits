@@ -180,8 +180,12 @@ fn transfer_plan(
     byte_len: usize,
     op: RequestOp,
 ) -> Result<TransferPlan, BlockError> {
-    let planner = transfer_planner(info, MAX_RUNTIME_TRANSFER_BYTES)
-        .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
+    let planner = TransferPlanner::new(
+        info.device,
+        info.limits,
+        TransferRuntimeCaps::new(MAX_RUNTIME_TRANSFER_BYTES, info.limits.max_segments.max(1)),
+    )
+    .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
     planner
         .plan(block_id, byte_len)
         .map_err(|error| block_io_error("plan transfer", op, block_id, error))

@@ -220,9 +220,11 @@ impl sdmmc_host::SdMmcHost for MockHost {
                         else {
                             return Err(sdmmc_host::Error::Unsupported);
                         };
+                        let cpu_ptr = buffer
+                            .single_cpu_ptr()
+                            .ok_or(sdmmc_host::Error::Unsupported)?;
                         unsafe {
-                            buffer
-                                .cpu_ptr()
+                            cpu_ptr
                                 .as_ptr()
                                 .copy_from_nonoverlapping(payload.as_ptr(), payload.len());
                         }

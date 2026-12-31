@@ -26,7 +26,9 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
                             .inner
                             .take_completed_dma()
                             .ok_or(Error::BusError(ErrorContext::new(Phase::Init)))?;
-                        let ext_csd = completed.into_cpu_buffer();
+                        let ext_csd = completed
+                            .try_into_cpu_buffer()
+                            .map_err(|_| Error::InvalidArgument)?;
                         let bytes: [u8; 512] = ext_csd
                             .as_slice_cpu()
                             .try_into()
@@ -49,7 +51,9 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
                             .inner
                             .take_completed_dma()
                             .ok_or(Error::BusError(ErrorContext::new(Phase::Init)))?;
-                        request.ext_csd_buf = Some(completed.into_cpu_buffer());
+                        if let Ok(buffer) = completed.try_into_cpu_buffer() {
+                            request.ext_csd_buf = Some(buffer);
+                        }
                         Err(error)
                     }
                 }

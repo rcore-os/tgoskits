@@ -1,4 +1,4 @@
-use std::{fs, num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use ax_driver::pci::PciIommuFault;
 use ax_mm::SharedBuffer;
@@ -10,7 +10,6 @@ use rdrive::probe::pci::PciAddress;
 
 use crate::TestResult;
 
-const NVME_FILE: &str = "/arceos-iommu-dma.bin";
 const TESTDEV_BAR_SIZE: usize = 0x1000;
 const DMA_TRIGGER: usize = 0x00;
 const DMA_IOVA_LO: usize = 0x04;
@@ -29,7 +28,7 @@ pub fn run() -> TestResult {
     verify_pci_bindings()?;
     verify_iova_limits_and_rebinding()?;
     ax_driver::pci::verify_iommu_dma_failure_paths()?;
-    verify_nvme_io()?;
+    crate::nvme::verify_nvme_io()?;
     verify_iommu_testdev()?;
     println!("IOMMU_DMA_TEST_OK");
     Ok(())
@@ -154,20 +153,6 @@ fn verify_pci_bindings() -> TestResult {
     buffer
         .try_release()
         .map_err(|_| "NVMe translated DMA buffer could not be released")?;
-    Ok(())
-}
-
-fn verify_nvme_io() -> TestResult {
-    let expected = (0..16 * 1024)
-        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x53))
-        .collect::<Vec<_>>();
-
-    fs::write(NVME_FILE, &expected).map_err(|_| "NVMe-backed write failed")?;
-    let actual = fs::read(NVME_FILE).map_err(|_| "NVMe-backed read failed")?;
-    fs::remove_file(NVME_FILE).map_err(|_| "NVMe-backed file cleanup failed")?;
-    if actual != expected {
-        return Err("NVMe-backed read returned different bytes");
-    }
     Ok(())
 }
 
@@ -301,7 +286,9 @@ fn verify_shared_iommu_testdev_transfer(
         .ok_or("prepared shared DMA access has an empty segment list")?
         .addr
         .as_u64();
-    let batch = prepared.publish();
+    let batch = prepared
+        .publish()
+        .map_err(|_| "shared DMA publication rejected")?;
 
     let faults_before = ax_driver::pci::iommu_fault_count(address)
         .map_err(|_| "failed to inspect SMMU event queue before shared transfer")?;

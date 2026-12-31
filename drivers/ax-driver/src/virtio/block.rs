@@ -205,10 +205,12 @@ impl<T: Transport> RawBlock<T> {
         // A read moves data into the caller's buffer, a write moves it out.
         let payload = match (pending.op, pending.data.as_ref()) {
             (RequestOp::Read, Some(data)) => {
-                Some(Buffer::new(data.dma_addr(), data.len().get(), true)?)
+                let segment = data.single_segment().ok_or(VirtIoError::InvalidParam)?;
+                Some(Buffer::new(segment.addr, segment.len.get(), true)?)
             }
             (RequestOp::Write, Some(data)) => {
-                Some(Buffer::new(data.dma_addr(), data.len().get(), false)?)
+                let segment = data.single_segment().ok_or(VirtIoError::InvalidParam)?;
+                Some(Buffer::new(segment.addr, segment.len.get(), false)?)
             }
             (RequestOp::Flush, None) => None,
             _ => return Err(VirtIoError::InvalidParam),
@@ -723,9 +725,7 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
                 // visible, so this backing was never exposed to the device.
                 request.data = request_pending.data.take().map(|data| {
                     // SAFETY: no descriptor names this backing yet.
-                    unsafe { data.complete_after_quiesce() }
-                        .into_cpu_buffer()
-                        .prepare_for_device()
+                    unsafe { data.rollback_unpublished() }
                 });
                 requests.push_front(request);
                 let disposition = if error == VirtIoError::QueueFull {

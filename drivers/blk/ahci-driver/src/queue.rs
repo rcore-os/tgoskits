@@ -211,8 +211,13 @@ impl AhciQueue {
         )
         .map_err(|_| BlkError::NoMemory)?
         .prepare_for_device();
-        let (header, table) =
-            identify_command(self.command_table_dma(0), prepared.dma_addr().as_u64())?;
+        let (header, table) = identify_command(
+            self.command_table_dma(0),
+            prepared
+                .single_dma_addr()
+                .ok_or(BlkError::InvalidRequest)?
+                .as_u64(),
+        )?;
         self.write_command(0, header, table);
         // SAFETY: Slot zero is reserved until PxCI clears or the engine is
         // stopped. Completion and shutdown retain this backing until then.
@@ -310,7 +315,14 @@ impl AhciQueue {
             op: request.op,
             lba: request.lba,
             blocks: request.block_count,
-            data_dma: request.data.as_ref().map(|data| data.dma_addr().as_u64()),
+            data_dma: match request.data.as_ref() {
+                Some(data) => Some(
+                    data.single_dma_addr()
+                        .ok_or(BlkError::InvalidRequest)?
+                        .as_u64(),
+                ),
+                None => None,
+            },
             data_len: request.data_len(),
             flags: request.flags,
             lba48: self.lba48,
@@ -404,7 +416,7 @@ impl AhciQueue {
     fn complete_identify(&mut self, data: InFlightDma) -> Result<(), BlkError> {
         // SAFETY: Slot zero has cleared, so the HBA no longer owns the buffer.
         let completed = unsafe { data.complete_after_quiesce() };
-        let buffer = completed.into_cpu_buffer();
+        let buffer = completed.try_into_cpu_buffer().map_err(|_| BlkError::Io)?;
         let geometry = parse_identify(buffer.as_slice_cpu())?;
         (self.ncq, self.queue_depth) =
             negotiate_queue(geometry, self.hba_slots, self.hba_ncq, self.ncq_policy);

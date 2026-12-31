@@ -266,7 +266,8 @@ fn recycle_completion(
     let payload = completion
         .data
         .ok_or(BlockError::InvalidState)?
-        .into_cpu_buffer();
+        .try_into_cpu_buffer()
+        .map_err(|_| BlockError::InvalidState)?;
     if payload.len().get() != chunk.byte_len
         || payload.direction() != DmaDirection::ToDevice
         || payload.domain_id() != info.limits.dma.domain()

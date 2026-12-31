@@ -211,7 +211,7 @@ impl CqhciQueue {
             requests.push_front(request);
             return Err(BlkError::Retry);
         };
-        let Some(segment) = request.data.as_ref().map(|data| data.segment()) else {
+        let Some(segment) = request.data.as_ref().and_then(|data| data.single_segment()) else {
             self.free_tags.push(tag);
             requests.push_front(request);
             return Err(BlkError::InvalidRequest);

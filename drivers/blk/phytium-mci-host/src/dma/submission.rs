@@ -398,8 +398,11 @@ impl PhytiumMci {
             }
             _ => return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer)),
         };
+        let Some(dma_addr) = buffer.single_dma_addr() else {
+            return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
+        };
         let len = buffer.len().get();
-        let desc_dma = match self.prepare_idmac_ring(buffer.dma_addr().as_u64(), len) {
+        let desc_dma = match self.prepare_idmac_ring(dma_addr.as_u64(), len) {
             Ok(desc_dma) => desc_dma,
             Err(err) => return Err(PreparedDmaSubmitError::new(err, buffer)),
         };

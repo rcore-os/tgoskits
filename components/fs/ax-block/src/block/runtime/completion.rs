@@ -629,6 +629,7 @@ mod tests {
             Arc::clone(&metrics),
             RequestOp::Read,
             8,
+            false,
         ));
         drop(receiver);
         assert_eq!(metrics.snapshot().inflight, 1);
@@ -651,6 +652,7 @@ mod tests {
             Arc::clone(&metrics),
             RequestOp::Write,
             8,
+            true,
         ));
         drop(receiver);
         sender.complete(CompletedRequest::new(
@@ -682,6 +684,7 @@ mod tests {
             Arc::clone(&metrics),
             RequestOp::Write,
             8,
+            true,
         ));
         drop(receiver);
         drop(sender);

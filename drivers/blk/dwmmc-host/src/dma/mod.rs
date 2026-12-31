@@ -445,13 +445,17 @@ impl DwMmc {
         dma: &DeviceDma,
         id: RequestId,
     ) -> Result<BlockRequest, PreparedDmaSubmitError> {
-        if buffer.direction() != transfer.dma_direction()
+        if !buffer.belongs_to(dma)
+            || buffer.direction() != transfer.dma_direction()
             || buffer.domain_id() != dma.info().domain()
             || buffer.len() != transfer.byte_count
         {
             return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
         }
-        match self.submit_idmac_transfer_mapped(transfer, buffer.dma_addr().as_u64()) {
+        let Some(dma_addr) = buffer.single_dma_addr() else {
+            return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
+        };
+        match self.submit_idmac_transfer_mapped(transfer, dma_addr.as_u64()) {
             Ok(()) => {}
             Err(error) => return Err(PreparedDmaSubmitError::new(error, buffer)),
         }

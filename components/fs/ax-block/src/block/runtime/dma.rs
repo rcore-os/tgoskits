@@ -1,14 +1,32 @@
+use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
-use dma_api::{CompletedDma, CpuDmaBuffer, DeviceDma, DmaConstraints, DmaDirection, PreparedDma};
+use dma_api::{
+    CompletedDma, CpuDmaBuffer, DeviceDma, DmaAccessError, DmaConstraints, DmaDirection,
+    PreparedDma,
+};
 use rdif_block::{BlkError, QueueLimits};
+
+/// Target per-part buffer size for scatter-gather DMA on SG-capable queues.
+const SG_PART_BYTES: usize = 16 * 1024;
+
+struct SgPlan {
+    part_len: usize,
+    max_segments: NonZeroUsize,
+    align: usize,
+}
 
 pub(super) fn prepare_read(
     dma: &DeviceDma,
     limits: QueueLimits,
     len: usize,
 ) -> Result<PreparedDma, BlkError> {
-    allocate(dma, limits, len, DmaDirection::FromDevice).map(CpuDmaBuffer::prepare_for_device)
+    let constraints = validate_and_narrow(dma, limits, len)?;
+    if let Some(plan) = select_sg_plan(dma.page_size(), limits, constraints, len) {
+        return prepare_scatter_read(dma, constraints, limits, len, plan);
+    }
+    allocate_single(dma, constraints, len, DmaDirection::FromDevice)
+        .map(CpuDmaBuffer::prepare_for_device)
 }
 
 /// Creates an owned zero payload without copying from a second CPU buffer.
@@ -18,7 +36,9 @@ pub(super) fn prepare_zero(
     limits: QueueLimits,
     len: usize,
 ) -> Result<PreparedDma, BlkError> {
-    allocate(dma, limits, len, DmaDirection::ToDevice).map(CpuDmaBuffer::prepare_for_device)
+    let constraints = validate_and_narrow(dma, limits, len)?;
+    allocate_single(dma, constraints, len, DmaDirection::ToDevice)
+        .map(CpuDmaBuffer::prepare_for_device)
 }
 
 #[cfg(any(feature = "cache", axtest))]
@@ -27,7 +47,11 @@ pub(super) fn prepare_write(
     limits: QueueLimits,
     source: &[u8],
 ) -> Result<PreparedDma, BlkError> {
-    let mut buffer = allocate(dma, limits, source.len(), DmaDirection::ToDevice)?;
+    let constraints = validate_and_narrow(dma, limits, source.len())?;
+    if let Some(plan) = select_sg_plan(dma.page_size(), limits, constraints, source.len()) {
+        return prepare_scatter_write(dma, constraints, limits, source, plan);
+    }
+    let mut buffer = allocate_single(dma, constraints, source.len(), DmaDirection::ToDevice)?;
     buffer.copy_from_slice_cpu(source);
     Ok(buffer.prepare_for_device())
 }
@@ -36,17 +60,167 @@ pub(super) fn complete_without_submit(data: Option<PreparedDma>) -> Option<Compl
     data.map(PreparedDma::complete_without_device)
 }
 
-/// Allocates one device-visible buffer inside the capability of the queue that
-/// will carry the request, narrowed by the limits that queue publishes.
-///
-/// The device capability owns the DMA domain, so a queue may only tighten what
-/// it allows: its limits never rebuild a capability from metadata alone.
-fn allocate(
+fn prepare_scatter_read(
+    dma: &DeviceDma,
+    constraints: DmaConstraints,
+    limits: QueueLimits,
+    len: usize,
+    plan: SgPlan,
+) -> Result<PreparedDma, BlkError> {
+    let scoped = dma.with_constraints(DmaConstraints {
+        align: plan.align,
+        ..constraints
+    });
+    let buffers = allocate_scatter_buffers(
+        &scoped,
+        limits.dma_length_alignment,
+        len,
+        plan.part_len,
+        plan.align,
+        DmaDirection::FromDevice,
+    )?;
+    PreparedDma::prepare_scatter(
+        &scoped,
+        DmaDirection::FromDevice,
+        buffers,
+        plan.max_segments,
+    )
+    .map_err(|error| map_dma_access_error(error.error()))
+}
+
+#[cfg(any(feature = "cache", axtest))]
+fn prepare_scatter_write(
+    dma: &DeviceDma,
+    constraints: DmaConstraints,
+    limits: QueueLimits,
+    source: &[u8],
+    plan: SgPlan,
+) -> Result<PreparedDma, BlkError> {
+    let scoped = dma.with_constraints(DmaConstraints {
+        align: plan.align,
+        ..constraints
+    });
+    let mut buffers = allocate_scatter_buffers(
+        &scoped,
+        limits.dma_length_alignment,
+        source.len(),
+        plan.part_len,
+        plan.align,
+        DmaDirection::ToDevice,
+    )?;
+    let mut offset = 0;
+    for buffer in &mut buffers {
+        let len = buffer.len().get();
+        buffer.copy_from_slice_cpu(&source[offset..offset + len]);
+        offset += len;
+    }
+    PreparedDma::prepare_scatter(&scoped, DmaDirection::ToDevice, buffers, plan.max_segments)
+        .map_err(|error| map_dma_access_error(error.error()))
+}
+
+/// Allocates part buffers from tail to head and reverses the vector before
+/// filling logical payload order so ascending buddy allocations do not
+/// silently coalesce into a single forward segment.
+fn allocate_scatter_buffers(
+    scoped: &DeviceDma,
+    length_align: usize,
+    total_len: usize,
+    part_len: usize,
+    align: usize,
+    direction: DmaDirection,
+) -> Result<Vec<CpuDmaBuffer>, BlkError> {
+    let part_count = total_len.div_ceil(part_len);
+    let mut buffers = Vec::new();
+    buffers
+        .try_reserve_exact(part_count)
+        .map_err(|_| BlkError::NoMemory)?;
+    let remainder = total_len % part_len;
+    for index in (0..part_count).rev() {
+        let len = if index + 1 == part_count && remainder != 0 {
+            remainder
+        } else {
+            part_len
+        };
+        if len == 0 || !len.is_multiple_of(length_align) {
+            return Err(BlkError::InvalidRequest);
+        }
+        let len_nz = NonZeroUsize::new(len).ok_or(BlkError::InvalidRequest)?;
+        let buffer =
+            CpuDmaBuffer::new_zero(scoped, len_nz, align, direction).map_err(BlkError::from)?;
+        buffers.push(buffer);
+    }
+    buffers.reverse();
+    Ok(buffers)
+}
+
+fn select_sg_plan(
+    page_size: usize,
+    limits: QueueLimits,
+    constraints: DmaConstraints,
+    len: usize,
+) -> Option<SgPlan> {
+    if len <= SG_PART_BYTES || page_size == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
+    let max_segments = match constraints.max_segments {
+        Some(limit) => limits.max_segments.min(limit.get()),
+        None => limits.max_segments,
+    };
+    if max_segments < 2 {
+        return None;
+    }
+
+    let unit = page_size
+        .max(constraints.align)
+        .max(limits.dma_length_alignment);
+    if unit == 0 || !unit.is_power_of_two() || !unit.is_multiple_of(limits.dma_length_alignment) {
+        return None;
+    }
+    let max_seg_bytes = constraints.max_segment_size.unwrap_or(usize::MAX);
+    let boundary_bytes = constraints.boundary.unwrap_or(usize::MAX);
+    let cap = max_seg_bytes.min(boundary_bytes);
+    if cap < unit {
+        return None;
+    }
+
+    let mut part_len = SG_PART_BYTES.min(cap);
+    if part_len < unit {
+        part_len = unit;
+    } else {
+        part_len -= part_len % unit;
+    }
+    if part_len == 0 {
+        return None;
+    }
+    if len.div_ceil(part_len) > max_segments {
+        let min_part = len.div_ceil(max_segments);
+        let rounded = min_part.next_multiple_of(unit);
+        if rounded > cap {
+            return None;
+        }
+        part_len = rounded;
+    }
+    if len <= part_len || len.div_ceil(part_len) < 2 {
+        return None;
+    }
+
+    let remainder = len % part_len;
+    if remainder != 0 && !remainder.is_multiple_of(limits.dma_length_alignment) {
+        return None;
+    }
+    let max_segments = NonZeroUsize::new(max_segments)?;
+    Some(SgPlan {
+        part_len,
+        max_segments,
+        align: constraints.align.max(page_size),
+    })
+}
+
+fn validate_and_narrow(
     dma: &DeviceDma,
     limits: QueueLimits,
     len: usize,
-    direction: DmaDirection,
-) -> Result<CpuDmaBuffer, BlkError> {
+) -> Result<DmaConstraints, BlkError> {
     let capability = dma.info();
     if capability.domain() != limits.dma.domain()
         || capability.coherency() != limits.dma.coherency()
@@ -54,9 +228,26 @@ fn allocate(
         return Err(BlkError::Io);
     }
     let constraints = narrowed_constraints(capability.constraints(), limits.dma.constraints())?;
-    if limits.dma_length_alignment == 0 || !len.is_multiple_of(limits.dma_length_alignment) {
+    if limits.dma_length_alignment == 0
+        || len == 0
+        || !len.is_multiple_of(limits.dma_length_alignment)
+    {
         return Err(BlkError::InvalidRequest);
     }
+    Ok(constraints)
+}
+
+/// Allocates one device-visible buffer inside the capability of the queue that
+/// will carry the request, narrowed by the limits that queue publishes.
+///
+/// The device capability owns the DMA domain, so a queue may only tighten what
+/// it allows: its limits never rebuild a capability from metadata alone.
+fn allocate_single(
+    dma: &DeviceDma,
+    constraints: DmaConstraints,
+    len: usize,
+    direction: DmaDirection,
+) -> Result<CpuDmaBuffer, BlkError> {
     CpuDmaBuffer::new_zero(
         &dma.with_constraints(constraints),
         NonZeroUsize::new(len).ok_or(BlkError::InvalidRequest)?,
@@ -64,6 +255,19 @@ fn allocate(
         direction,
     )
     .map_err(BlkError::from)
+}
+
+fn map_dma_access_error(error: &DmaAccessError) -> BlkError {
+    match error {
+        DmaAccessError::Dma(error) => BlkError::from(*error),
+        DmaAccessError::CoherencyMismatch
+        | DmaAccessError::LengthOverflow
+        | DmaAccessError::TooManySegments { .. }
+        | DmaAccessError::WrongOwner
+        | DmaAccessError::Direction { .. }
+        | DmaAccessError::InvalidArgument(_) => BlkError::InvalidRequest,
+        _ => BlkError::Io,
+    }
 }
 
 /// Intersects the constraints of the bound device capability with the limits a
@@ -115,17 +319,143 @@ fn stricter<T: Ord>(capability: Option<T>, declared: Option<T>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
+    use alloc::vec;
+    use core::{
+        alloc::Layout,
+        num::NonZeroUsize,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use std::alloc::{alloc_zeroed, dealloc};
 
-    use dma_api::DmaConstraints;
-    use rdif_block::BlkError;
+    use dma_api::{
+        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
+        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    };
+    use rdif_block::{BlkError, QueueLimits, RequestFlags};
 
-    use super::narrowed_constraints;
+    use super::{narrowed_constraints, prepare_read};
+
+    struct BumpTestDmaOp {
+        next: AtomicUsize,
+    }
+
+    impl DmaOp for BumpTestDmaOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            let cpu = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            let addr = self.next.fetch_add(layout.size(), Ordering::Relaxed) as u64;
+            Some(unsafe { DmaAllocHandle::new(cpu, cpu, addr.into(), layout) })
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            unsafe { self.alloc_contiguous(constraints, layout) }
+        }
+
+        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe { self.dealloc_contiguous(handle) };
+            Ok(())
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            addr: NonNull<u8>,
+            size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            let layout = Layout::from_size_align(size.get(), 1)?;
+            Ok(unsafe { DmaMapHandle::new(addr, (addr.as_ptr() as u64).into(), layout, None) })
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    }
 
     fn constraints(addr_mask: u64, align: usize) -> DmaConstraints {
         DmaConstraints {
             align,
             ..DmaConstraints::new(addr_mask)
+        }
+    }
+
+    fn sg_limits(info: DmaDeviceInfo, max_segments: usize) -> QueueLimits {
+        QueueLimits {
+            dma: info,
+            dma_length_alignment: 512,
+            max_inflight: 4,
+            max_submit_batch: 4,
+            max_blocks_per_request: 256,
+            max_write_zeroes_blocks: 0,
+            max_segments,
+            supported_flags: RequestFlags::NONE,
+            supports_flush: true,
+        }
+    }
+
+    #[test]
+    fn large_read_uses_descending_multi_segment_dma_and_preserves_single_path() {
+        static OP: BumpTestDmaOp = BumpTestDmaOp {
+            next: AtomicUsize::new(0x10_0000),
+        };
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::NonCoherent,
+            constraints(u64::MAX, 4096),
+        );
+        let dma = DeviceDma::new(info, &OP);
+
+        let prepared = match prepare_read(&dma, sg_limits(info, 4), 64 * 1024) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("expected multi-segment read: {error:?}"),
+        };
+        assert_eq!(prepared.part_count(), 4);
+        assert_eq!(prepared.segments().len(), 4);
+        assert!(prepared.single_segment().is_none());
+        assert!(
+            prepared
+                .segments()
+                .windows(2)
+                .all(|pair| pair[0].addr.as_u64() > pair[1].addr.as_u64())
+        );
+
+        let single = match prepare_read(&dma, sg_limits(info, 1), 64 * 1024) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("expected single-segment fallback: {error:?}"),
+        };
+        assert_eq!(single.part_count(), 1);
+        assert!(single.single_cpu_ptr().is_some());
+
+        #[cfg(any(feature = "cache", axtest))]
+        {
+            let source = (0..64 * 1024)
+                .map(|index| (index / 16384 + 1) as u8)
+                .collect::<Vec<_>>();
+            let prepared = match super::prepare_write(&dma, sg_limits(info, 4), &source) {
+                Ok(prepared) => prepared,
+                Err(error) => panic!("expected multi-segment write: {error:?}"),
+            };
+            assert_eq!(prepared.part_count(), 4);
+            assert_eq!(prepared.segments().len(), 4);
+            let mut readback = vec![0u8; source.len()];
+            prepared
+                .complete_without_device()
+                .copy_to_slice_cpu(&mut readback);
+            assert_eq!(readback, source);
         }
     }
 
