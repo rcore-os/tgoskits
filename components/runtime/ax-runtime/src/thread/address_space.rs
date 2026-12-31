@@ -21,7 +21,7 @@ use ax_task::{
 };
 
 use super::mm_activation::UserAddressSpaceOwner;
-#[cfg(feature = "uspace")]
+#[cfg(any(feature = "uspace", test))]
 use super::mm_activation::{AddressSpaceSwitchProof, SchedulerAddressSpaceActivation};
 #[cfg(feature = "uspace")]
 use super::with_current_cpu_pin;
@@ -899,7 +899,7 @@ impl PreparedAddressSpaceSwitch<'_, '_> {
                         let previous = replace_active_activation(pin, activation.take());
                         ACTIVE_ADDRESS_SPACE.write_current(pin, active);
                         if let Some(previous) = previous {
-                            previous.release(AddressSpaceSwitchProof::new(cpu_id));
+                            release_previous_activation(previous, cpu_id, next.root());
                         }
                     },
                 );
@@ -1024,14 +1024,17 @@ pub(super) fn prepare_runtime_address_space_switch<'pin, 'cpu>(
             (None, PreparedAddressSpaceAction::KernelLazy)
         } else {
             let next = runtime_address_space(next_selected)?;
+            let same_logical =
+                previous.is_some_and(|previous| same_logical_address_space(previous, next));
+            if !same_logical && active_activation_uses_root(pin, next.root()) {
+                return Err(RuntimeStatus::InvalidArgument);
+            }
             (
                 Some(next),
                 PreparedAddressSpaceAction::User {
                     next_raw: next_selected.into_raw(),
                     next,
-                    activation: if previous
-                        .is_some_and(|previous| same_logical_address_space(previous, next))
-                    {
+                    activation: if same_logical {
                         None
                     } else {
                         next._owner.prepare_activation(cpu_id)?
@@ -1086,17 +1089,16 @@ fn release_active_address_space(pin: &CpuPin<'_>) -> bool {
     if previous_raw == 0 {
         return false;
     }
+    let kernel_root = offline_kernel_root();
     install_hardware_root(
-        offline_kernel_root(),
+        kernel_root,
         HardwareAddressSpaceTransition::DifferentAddressSpace,
     );
     // Invalidate every local tag before dropping the MM's CPU lease,
     // including entries retained across AArch64's lazy ASID-zero root.
     ax_plat::arch::paging::user_mmu::flush_user_tlb();
     if let Some(activation) = replace_active_activation(pin, None) {
-        activation.release(AddressSpaceSwitchProof::new(
-            pin.area().cpu_index().as_usize(),
-        ));
+        release_previous_activation(activation, pin.area().cpu_index().as_usize(), kernel_root);
     }
     ACTIVE_ADDRESS_SPACE.write_current(pin, 0);
     // SAFETY: the CPU-local handle retains its active runtime lease
@@ -1110,6 +1112,34 @@ fn release_active_address_space(pin: &CpuPin<'_>) -> bool {
     #[cfg(feature = "qperf-metrics")]
     ACTIVE_MM_LEASE_DEACTIVATIONS.fetch_add(1, Ordering::Relaxed);
     release_active_cpu(previous)
+}
+
+#[cfg(feature = "uspace")]
+fn active_activation_uses_root(pin: &CpuPin<'_>, root: usize) -> bool {
+    ACTIVE_MM_ACTIVATION.with_current(pin, |active| activation_aliases_root(active.as_ref(), root))
+}
+
+#[cfg(any(feature = "uspace", test))]
+fn activation_aliases_root(
+    active: Option<&SchedulerAddressSpaceActivation>,
+    next_root: usize,
+) -> bool {
+    active.is_some_and(|active| active.installed().root().as_usize() == next_root)
+}
+
+#[cfg(any(feature = "uspace", test))]
+fn release_previous_activation(
+    previous: SchedulerAddressSpaceActivation,
+    cpu_id: usize,
+    installed_root: usize,
+) {
+    // Only issue a switch proof after hardware has actually left the previous
+    // activation's physical root. If the roots still match, dropping without a
+    // proof triggers `abandon()` so the owner keeps the root quarantined rather
+    // than reclaiming an active page table.
+    if installed_root != previous.installed().root().as_usize() {
+        previous.release(AddressSpaceSwitchProof::new(cpu_id));
+    }
 }
 
 /// Consumes an MM retirement request on a CPU already executing a kernel task.
@@ -1817,5 +1847,75 @@ mod tests {
             0x4000,
             HardwareAddressSpaceTransition::SameAddressSpace,
         ));
+    }
+
+    #[test]
+    fn managed_activation_release_requires_leaving_its_physical_root() {
+        use core::sync::atomic::AtomicUsize;
+
+        use crate::{
+            address_space::{InstalledAddressSpace, InstalledAddressSpaceMode},
+            thread::mm_activation::SchedulerAddressSpaceOwner,
+        };
+
+        struct RecordingOwner {
+            released: AtomicUsize,
+            abandoned: AtomicUsize,
+            canceled: AtomicUsize,
+        }
+
+        impl SchedulerAddressSpaceOwner for RecordingOwner {
+            fn release_after_root_switch(self: Arc<Self>, _proof: AddressSpaceSwitchProof) {
+                self.released.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn cancel_before_install(self: Arc<Self>, _cpu: usize) {
+                self.canceled.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn abandon(self: Arc<Self>, _cpu: usize) {
+                self.abandoned.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let installed = InstalledAddressSpace::user(
+            1,
+            PhysAddr::from(0x4000),
+            0,
+            0,
+            1,
+            InstalledAddressSpaceMode::FullFlush,
+        )
+        .unwrap();
+        let owner = Arc::new(RecordingOwner {
+            released: AtomicUsize::new(0),
+            abandoned: AtomicUsize::new(0),
+            canceled: AtomicUsize::new(0),
+        });
+
+        let mut aliased = SchedulerAddressSpaceActivation::new(
+            installed,
+            0,
+            Arc::clone(&owner) as Arc<dyn SchedulerAddressSpaceOwner>,
+        );
+        aliased.commit(0);
+        assert!(activation_aliases_root(Some(&aliased), 0x4000));
+        assert!(!activation_aliases_root(Some(&aliased), 0x8000));
+        assert!(!activation_aliases_root(None, 0x4000));
+        release_previous_activation(aliased, 0, 0x4000);
+        assert_eq!(owner.released.load(Ordering::Acquire), 0);
+        assert_eq!(owner.abandoned.load(Ordering::Acquire), 1);
+        assert_eq!(owner.canceled.load(Ordering::Acquire), 0);
+
+        let mut departed = SchedulerAddressSpaceActivation::new(
+            installed,
+            0,
+            Arc::clone(&owner) as Arc<dyn SchedulerAddressSpaceOwner>,
+        );
+        departed.commit(0);
+        release_previous_activation(departed, 0, 0x8000);
+        assert_eq!(owner.released.load(Ordering::Acquire), 1);
+        assert_eq!(owner.abandoned.load(Ordering::Acquire), 1);
+        assert_eq!(owner.canceled.load(Ordering::Acquire), 0);
     }
 }

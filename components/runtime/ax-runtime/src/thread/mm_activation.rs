@@ -12,7 +12,7 @@ pub struct AddressSpaceSwitchProof {
 }
 
 impl AddressSpaceSwitchProof {
-    #[cfg(feature = "uspace")]
+    #[cfg(any(feature = "uspace", test))]
     pub(super) const fn new(cpu: usize) -> Self {
         Self { cpu }
     }
@@ -80,14 +80,14 @@ impl SchedulerAddressSpaceActivation {
         self.installed
     }
 
-    #[cfg(feature = "uspace")]
+    #[cfg(any(feature = "uspace", test))]
     pub(super) fn commit(&mut self, cpu: usize) {
         assert_eq!(self.cpu, cpu);
         assert!(!self.committed);
         self.committed = true;
     }
 
-    #[cfg(feature = "uspace")]
+    #[cfg(any(feature = "uspace", test))]
     pub(super) fn release(mut self, proof: AddressSpaceSwitchProof) {
         assert_eq!(self.cpu, proof.cpu());
         assert!(self.committed);

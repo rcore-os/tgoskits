@@ -50,13 +50,10 @@ pub(crate) fn run_workspace_clippy_command(args: &crate::ClippyArgs) -> anyhow::
     let workspace_root = metadata.workspace_root.clone().into_std_path_buf();
     let target_dir = metadata.target_directory.clone().into_std_path_buf();
     let all_packages = workspace_packages(&metadata);
-    let packages = skip_unsupported_packages(resolve_requested_packages(
-        args,
-        &workspace_root,
-        &metadata,
-        &all_packages,
-    )?);
-    if packages.is_empty() {
+    let selection = resolve_requested_packages(args, &workspace_root, &metadata, &all_packages)?;
+    let packages = skip_unsupported_packages(selection.lint);
+    let package_count = packages.len() + selection.check.len();
+    if package_count == 0 {
         println!(
             "no clippy packages selected from {}; skipping",
             workspace_root.display()
@@ -64,11 +61,11 @@ pub(crate) fn run_workspace_clippy_command(args: &crate::ClippyArgs) -> anyhow::
         print_clippy_timing(timer.elapsed());
         return Ok(());
     }
-    let checks = expand_clippy_checks(&packages, &metadata)?;
+    let checks = expand_clippy_checks(&packages, &selection.check, &metadata)?;
 
     println!(
         "running clippy for {} package(s) with {} check(s) from {}",
-        packages.len(),
+        package_count,
         checks.len(),
         workspace_root.display()
     );

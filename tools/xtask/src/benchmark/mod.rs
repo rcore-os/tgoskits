@@ -328,7 +328,7 @@ fn resolve_plan(
             "--board",
             "orangepi-5-plus",
             "--test-case",
-            "ivshmem-benchmark",
+            "ivshmem-benchmark,ivshmem-latency",
         ]),
         BenchmarkSpec::AxVisorKtest {
             test,

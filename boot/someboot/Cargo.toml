@@ -100,7 +100,7 @@ yaxpeax-x86 = { version = "2.2.1", default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
 efi-boot.workspace = true
-loongArch64 = "0.2"
+loongArch64 = "0.2.7"
 uefi.workspace = true
 uefi-raw.workspace = true
 

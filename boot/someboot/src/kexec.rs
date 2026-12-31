@@ -31,11 +31,15 @@
 //! ```
 
 mod memory;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+mod trampoline;
 
 use core::mem::size_of;
 
 /// Completes the handoff by retiring validated ranges into the allocator.
 pub use memory::complete_boot_takeover;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub use trampoline::Trampoline;
 
 pub use crate::handoff::{MAX_CMDLINE, memory::memory_kind as map_kind};
 use crate::{

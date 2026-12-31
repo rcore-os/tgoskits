@@ -1221,6 +1221,54 @@ fn passthrough_device(
 }
 
 #[test]
+fn root_handoff_requires_the_bound_disk_regardless_of_display_name() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    configure_test_irq_registrar(Arc::clone(&log));
+    let make_disk = |name: &str| {
+        RdifBlockDevice::new_with_irqs(
+            name,
+            [BlockIrqSource {
+                source_id: 0,
+                irq: IrqId::new(IrqDomainId(1), HwIrq(20)),
+            }],
+            Box::new(LifecycleController {
+                queue: Some(LifecycleQueue {
+                    log: Arc::clone(&log),
+                }),
+                log: Arc::clone(&log),
+                repeat_device_info_on_quiesce: false,
+            }),
+        )
+    };
+    let original = BlockRuntime::from_rdif_devices([make_disk("nvme0n1")]);
+    let renamed = BlockRuntime::from_rdif_devices([make_disk("system disk")]);
+    let root = &renamed.devices()[0];
+    assert!(original.can_handoff_root(&original.devices()[0], 42));
+    assert!(renamed.can_handoff_root(root, 42));
+    assert!(!renamed.can_handoff_root(&original.devices()[0], 42));
+    assert!(!renamed.can_handoff_root(root, 43));
+    let other = || {
+        RdifBlockDevice::new_with_irqs(
+            "nvme0n1",
+            [],
+            Box::new(AsyncSubmissionController {
+                queue: Some(LifecycleQueue {
+                    log: Arc::clone(&log),
+                }),
+            }),
+        )
+    };
+    let unsupported = BlockRuntime::from_rdif_devices([other()]);
+    assert!(!unsupported.can_handoff_root(&unsupported.devices()[0], 42));
+    let multiple = BlockRuntime::from_rdif_devices([make_disk("nvme0n1"), other()]);
+    assert!(!multiple.can_handoff_root(&multiple.devices()[0], 42));
+    renamed.release_irqs_for_passthrough().unwrap();
+    assert!(!renamed.can_handoff_root(root, 42));
+}
+
+#[test]
 fn passthrough_drains_data_and_flushes_before_disabling_irqs() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();

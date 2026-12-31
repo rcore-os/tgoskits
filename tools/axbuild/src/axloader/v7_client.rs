@@ -788,12 +788,12 @@ fn check_unbound_status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use httpboot_protocol::{BootCapabilities, LoaderHardwareInfo, LoaderSerialStatus, MacAddress};
 
     use super::*;
 
-    fn sample_status(
+    pub(in crate::axloader) fn sample_status(
         epoch: &str,
         serial_id: &str,
         binding: Option<SerialBinding>,

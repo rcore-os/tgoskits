@@ -6,6 +6,7 @@ import math
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 
 VCPU_SAMPLE_PATTERN = re.compile(r"VCPU_PERF_SAMPLE\s+(?P<fields>.+)")
@@ -19,6 +20,178 @@ IVSHMEM_CASE_PATTERN = re.compile(
     r"testTime\s*=\s*(?P<test_time>\d+)\s*,\s*"
     r"datasize\s*=\s*(?P<datasize>\d+)"
 )
+
+# A statistics line is either the current microsecond form (six `*_us` fields,
+# each with exactly three decimals) or the legacy nanosecond form (six `*_ns`
+# integers). The alternation also keeps one line from mixing the two: a row that
+# names some statistics in `_us` and others in `_ns` matches neither branch and
+# is dropped instead of being read under a guessed unit.
+IVSHMEM_LATENCY_PATTERN = re.compile(
+    # `strip_line_prefixes` removes the leading `[test_output] ` marker, so the
+    # marker only has to be optional here.
+    r"(?:\[test_output\]\s+)?latency\s+roundtrip\s+"
+    r"frame_bytes\s*=\s*(?P<frame_bytes>\d+)\s+"
+    r"iterations\s*=\s*(?P<iterations>\d+)\s+"
+    r"warmup\s*=\s*(?P<warmup>\d+)\s+"
+    r"(?:"
+    r"min_us\s*=\s*(?P<min_us>\d+\.\d{3})\s+"
+    r"avg_us\s*=\s*(?P<avg_us>\d+\.\d{3})\s+"
+    r"p50_us\s*=\s*(?P<p50_us>\d+\.\d{3})\s+"
+    r"p95_us\s*=\s*(?P<p95_us>\d+\.\d{3})\s+"
+    r"p99_us\s*=\s*(?P<p99_us>\d+\.\d{3})\s+"
+    r"max_us\s*=\s*(?P<max_us>\d+\.\d{3})"
+    r"|"
+    r"min_ns\s*=\s*(?P<min_ns>\d+)\s+"
+    r"avg_ns\s*=\s*(?P<avg_ns>\d+)\s+"
+    r"p50_ns\s*=\s*(?P<p50_ns>\d+)\s+"
+    r"p95_ns\s*=\s*(?P<p95_ns>\d+)\s+"
+    r"p99_ns\s*=\s*(?P<p99_ns>\d+)\s+"
+    r"max_ns\s*=\s*(?P<max_ns>\d+)"
+    r")"
+    # The trailing notification mode is optional: historical logs without it
+    # still parse, and parse_log marks them unknown instead of guessing poll.
+    r"(?:\s+notify\s*=\s*(?P<notify>\S+))?\s*$"
+)
+IVSHMEM_LATENCY_STATISTICS = ("min", "avg", "p50", "p95", "p99", "max")
+IVSHMEM_LATENCY_ORDERED = ("min", "p50", "p95", "p99", "max")
+IVSHMEM_LATENCY_FIELDS = {
+    "us": tuple(f"{name}_us" for name in IVSHMEM_LATENCY_STATISTICS),
+    "ns": tuple(f"{name}_ns" for name in IVSHMEM_LATENCY_STATISTICS),
+}
+IVSHMEM_LATENCY_FRAME_BYTES = 48
+IVSHMEM_LATENCY_UNKNOWN_NOTIFY = "unknown"
+# `unknown` marks historical rows that predate the notify token. Doorbell and
+# unknown rows stay visible in report details but never enter the formal poll
+# series.
+IVSHMEM_LATENCY_NOTIFY_MODES = (
+    "poll",
+    "doorbell",
+    IVSHMEM_LATENCY_UNKNOWN_NOTIFY,
+)
+IVSHMEM_LATENCY_PUBLISHED_NOTIFY = "poll"
+IVSHMEM_LATENCY_FORMAL_CHECK_PREFIX = "test-axvisor-self-hosted-board-"
+IVSHMEM_LATENCY_FORMAL_CHECK_SUFFIXES = ("-ivshmem", "-ivshmem-latency")
+IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD = "publish_status"
+
+
+def ivshmem_latency_row_unit(row: dict[str, str]) -> str | None:
+    """Return the unit a statistics row was written in, or None when unclear.
+
+    A row carries either the six `*_us` fields or the six `*_ns` fields; a row
+    with only part of one set, or a mix of the two, has no single unit.
+    """
+    for unit, names in IVSHMEM_LATENCY_FIELDS.items():
+        if all(row.get(name) is not None for name in names):
+            return unit
+    return None
+
+
+def ivshmem_latency_nanoseconds(row: dict[str, str], unit: str) -> dict[str, int] | None:
+    """Convert one statistics row to integer nanoseconds.
+
+    The microsecond form keeps the nanosecond remainder as three decimals, so
+    scaling by 1000 restores the exact integer the program measured; comparing
+    those integers keeps the ordering checks free of floating point error.
+    """
+    values: dict[str, int] = {}
+    for name in IVSHMEM_LATENCY_STATISTICS:
+        text = row.get(f"{name}_{unit}")
+        if text is None:
+            return None
+        if unit == "us":
+            whole, _, fraction = text.partition(".")
+            if len(fraction) != 3 or not whole.isascii() or not fraction.isascii():
+                return None
+            if not whole.isdigit() or not fraction.isdigit():
+                return None
+            values[name] = int(whole) * 1000 + int(fraction)
+        else:
+            if not text.isascii() or not text.isdigit():
+                return None
+            values[name] = int(text)
+    return values
+
+
+class IvshmemLatencySample(NamedTuple):
+    iterations: int
+    warmup: int
+    values_ns: dict[str, int]
+
+
+def ivshmem_latency_sample(row: dict[str, str]) -> IvshmemLatencySample | None:
+    """Reject a latency sample that cannot describe a real measurement.
+
+    The app publishes one probe size and positive monotonic percentiles; a
+    sample with a different frame size, a non-positive iteration/avg/min value
+    or out-of-order percentiles is a corrupted log line and must not become a
+    metric. Both the microsecond and the legacy nanosecond form are checked on
+    the same integer nanosecond scale.
+    """
+    if row.get("frame_bytes") != str(IVSHMEM_LATENCY_FRAME_BYTES):
+        return None
+    notify = row.get("notify")
+    if notify not in IVSHMEM_LATENCY_NOTIFY_MODES:
+        return None
+    unit = ivshmem_latency_row_unit(row)
+    if unit is None:
+        return None
+    values = ivshmem_latency_nanoseconds(row, unit)
+    if values is None:
+        return None
+    try:
+        iterations = int(row["iterations"])
+        warmup = int(row["warmup"])
+    except (KeyError, ValueError):
+        return None
+    ordered = [values[name] for name in IVSHMEM_LATENCY_ORDERED]
+    average = values["avg"]
+    if iterations <= 0 or warmup < 0 or average <= 0 or ordered[0] <= 0:
+        return None
+    if any(left > right for left, right in zip(ordered, ordered[1:])):
+        return None
+    if not ordered[0] <= average <= ordered[-1]:
+        return None
+    return IvshmemLatencySample(iterations, warmup, values)
+
+
+class IvshmemLatencySelection(NamedTuple):
+    details: list[dict[str, str]]
+    values_ns: dict[str, int] | None
+    conflict: bool
+
+
+def _select_ivshmem_latency(rows: list[dict[str, str]]) -> IvshmemLatencySelection:
+    """Select one measurement while keeping every valid row in its original unit."""
+    details = []
+    selected = None
+    conflict = False
+    for row in rows:
+        sample = ivshmem_latency_sample(row)
+        if sample is None:
+            continue
+        status = "not published: notify must be poll"
+        if row["notify"] == IVSHMEM_LATENCY_PUBLISHED_NOTIFY:
+            # Replayed console lines must agree on the run parameters and all
+            # six integer durations, even across the two log formats.
+            if selected is None:
+                selected = sample
+                status = "published"
+            elif sample == selected:
+                status = "not published: duplicate poll sample"
+            else:
+                conflict = True
+        details.append({**row, IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD: status})
+
+    if conflict:
+        for detail in details:
+            if detail["notify"] == IVSHMEM_LATENCY_PUBLISHED_NOTIFY:
+                detail[IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD] = (
+                    "not published: conflicting poll samples"
+                )
+        return IvshmemLatencySelection(details, None, True)
+    return IvshmemLatencySelection(details, selected.values_ns if selected else None, False)
+
+
 RUNTIME_MEMORY_MARKER = "ARCEOS_RUNTIME_MEMORY_RESULT"
 RUNTIME_MEMORY_PATTERN = re.compile(
     r"linux_pss_mib=(?P<linux>\S+) arceos_pss_mib=(?P<arceos>\S+) "
@@ -319,6 +492,25 @@ COLUMN_ORDER = (
     "sent_bytes",
     "received_bytes",
     "verified_chunks",
+    "frame_bytes",
+    "iterations",
+    "roundtrips",
+    "verified",
+    "warmup",
+    "min_ns",
+    "avg_ns",
+    "p50_ns",
+    "p95_ns",
+    "p99_ns",
+    "max_ns",
+    "min_us",
+    "avg_us",
+    "p50_us",
+    "p95_us",
+    "p99_us",
+    "max_us",
+    "notify",
+    IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD,
 )
 
 
@@ -557,6 +749,7 @@ def _reject_mixed_starry_pair(log_text: str) -> None:
             or VCPU_SAMPLE_PATTERN.search(line)
             or VCPU_RESULT_PATTERN.search(line)
             or IVSHMEM_CASE_PATTERN.search(line)
+            or IVSHMEM_LATENCY_PATTERN.search(line)
             or IVSHMEM_RESULT_PATTERN.search(line)
             or marker == RUNTIME_MEMORY_MARKER
         ):
@@ -664,6 +857,7 @@ def _parse_report_data(check_id: str, log_text: str) -> dict[str, object]:
         "mode": mode,
         "component_metrics": component_metrics,
         "axvisor_results": axvisor_results,
+        "ivshmem_latency": _select_ivshmem_latency(axvisor_results[-1]),
         "starry_metrics": starry_metrics,
         "runtime_metrics": runtime_metrics,
         "task_switch_prefix": task_switch_prefix,
@@ -697,9 +891,26 @@ def _render_report_from_data(
         if task_switch_prefix == "task-switch-pmu"
         else "Task switch cycles (per group)"
     )
-    vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = axvisor_results
+    (
+        vcpu_samples,
+        vcpu_results,
+        ivshmem_cases,
+        ivshmem_results,
+        task_switch_groups,
+        ivshmem_latency,
+    ) = axvisor_results
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
+    latency_detail_rows = data["ivshmem_latency"].details
+    # The microsecond and the legacy nanosecond batches never share a table:
+    # each section title carries the unit of every number it lists.
+    latency_us_rows = [
+        row for row in latency_detail_rows if ivshmem_latency_row_unit(row) == "us"
+    ]
+    latency_ns_rows = [
+        row for row in latency_detail_rows if ivshmem_latency_row_unit(row) == "ns"
+    ]
+    rejected_latency = len(ivshmem_latency) - len(latency_detail_rows)
 
     sections = [
         section
@@ -715,6 +926,15 @@ def _render_report_from_data(
             else "",
             ivshmem_case_table(legacy_cases, roundtrip=False) if legacy_cases else "",
             ivshmem_case_table(roundtrip_cases, roundtrip=True) if roundtrip_cases else "",
+            key_value_table("IVSHMEM latency metrics (us)", latency_us_rows)
+            if latency_us_rows
+            else "",
+            key_value_table("IVSHMEM latency metrics (ns)", latency_ns_rows)
+            if latency_ns_rows
+            else "",
+            f"> 已忽略 {rejected_latency} 条不一致的 IVSHMEM 延迟样本"
+            if rejected_latency
+            else "",
             key_value_table("IVSHMEM benchmark result", ivshmem_results)
             if ivshmem_results
             else "",
@@ -755,12 +975,13 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
 def parse_log(log_text: str) -> tuple[
     list[dict[str, str]], list[dict[str, str]],
     list[dict[str, str]], list[dict[str, str]],
-    list[dict[str, str]],
+    list[dict[str, str]], list[dict[str, str]],
 ]:
     vcpu_samples: list[dict[str, str]] = []
     vcpu_results: list[dict[str, str]] = []
     ivshmem_cases: list[dict[str, str]] = []
     ivshmem_results: list[dict[str, str]] = []
+    ivshmem_latency: list[dict[str, str]] = []
     task_switch_groups: list[dict[str, str]] = []
     roundtrip = False
     for raw_line in log_text.splitlines():
@@ -778,16 +999,46 @@ def parse_log(log_text: str) -> tuple[
             if roundtrip:
                 case["mode"] = "roundtrip"
             ivshmem_cases.append(case)
+        if match := IVSHMEM_LATENCY_PATTERN.search(line):
+            # A statistics line names either the `*_us` or the `*_ns` fields.
+            # Keep the original notify token when present, and make historical
+            # rows without one explicit so publication never guesses poll.
+            row = {key: value for key, value in match.groupdict().items() if value is not None}
+            row.setdefault("notify", IVSHMEM_LATENCY_UNKNOWN_NOTIFY)
+            ivshmem_latency.append(row)
         if match := IVSHMEM_RESULT_PATTERN.search(line):
             fields = {"status": match.group("status")}
             fields.update(parse_fields(match.group("fields")))
             ivshmem_results.append(fields)
             roundtrip = False
-    return vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups
+    return (
+        vcpu_samples,
+        vcpu_results,
+        ivshmem_cases,
+        ivshmem_results,
+        task_switch_groups,
+        ivshmem_latency,
+    )
 
 
 def metric_datasize(datasize: str) -> str:
     return human_datasize(int(datasize)).replace(" ", "")
+
+
+def _validate_ivshmem_publication(check_id: str, data: dict[str, object]) -> None:
+    selection = data.get("ivshmem_latency")
+    if selection is None:
+        return
+    if selection.conflict:
+        raise ValueError(f"conflicting poll IVSHMEM latency results for {check_id or 'input log'}")
+    if (
+        selection.values_ns is None
+        and check_id.startswith(IVSHMEM_LATENCY_FORMAL_CHECK_PREFIX)
+        and check_id.endswith(IVSHMEM_LATENCY_FORMAL_CHECK_SUFFIXES)
+    ):
+        raise ValueError(
+            f"missing valid poll IVSHMEM latency result for formal board benchmark: {check_id}"
+        )
 
 
 def _render_benchmarks_from_data(data: dict[str, object]) -> list[dict[str, object]]:
@@ -801,7 +1052,14 @@ def _render_benchmarks_from_data(data: dict[str, object]) -> list[dict[str, obje
     task_switch_prefix = data.get("task_switch_prefix", "task-switch")
     if runtime_metrics:
         return runtime_metrics
-    _, vcpu_results, ivshmem_cases, _, task_switch_groups = axvisor_results
+    (
+        _,
+        vcpu_results,
+        ivshmem_cases,
+        _,
+        task_switch_groups,
+        _,
+    ) = axvisor_results
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
         if "blocks_per_second" in result:
@@ -836,6 +1094,16 @@ def _render_benchmarks_from_data(data: dict[str, object]) -> list[dict[str, obje
                 "value": float(group["avg_cycles"]),
             }
         )
+    values_ns = data["ivshmem_latency"].values_ns
+    if values_ns is not None:
+        for label in IVSHMEM_LATENCY_STATISTICS:
+            benchmarks.append(
+                {
+                    "name": f"ivshmem-latency/roundtrip/{label}",
+                    "unit": "us",
+                    "value": values_ns[label] / 1000,
+                }
+            )
     for metric in component_metrics:
         benchmarks.append(
             {
@@ -850,7 +1118,9 @@ def _render_benchmarks_from_data(data: dict[str, object]) -> list[dict[str, obje
 
 def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, object]]:
     """Metrics in github-action-benchmark's custom JSON format."""
-    return _render_benchmarks_from_data(_parse_report_data(check_id, log_text))
+    data = _parse_report_data(check_id, log_text)
+    _validate_ivshmem_publication(check_id, data)
+    return _render_benchmarks_from_data(data)
 
 
 def _append_metric(
@@ -2044,15 +2314,21 @@ def _validate_formal_axvisor_contract(
         return "task-switch"
     profile, expected_module, expected_name = spec
     context = f"formal AxVisor {profile}"
-    vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = (
-        axvisor_results
-    )
+    (
+        vcpu_samples,
+        vcpu_results,
+        ivshmem_cases,
+        ivshmem_results,
+        task_switch_groups,
+        ivshmem_latency,
+    ) = axvisor_results
     if (
         component_metrics
         or starry_metrics
         or runtime_metrics
         or ivshmem_cases
         or ivshmem_results
+        or ivshmem_latency
     ):
         raise ValueError(f"{context}: mixed performance results")
 
@@ -2241,14 +2517,12 @@ def main() -> int:
             return 0
         data = _parse_report_data(args.check_id, log_text)
         report = _render_report_from_data(data, args.check_id, args.check_name)
-        benchmarks = (
-            _render_benchmarks_from_data(data)
-            if args.json_output is not None
-            else None
-        )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(report, encoding="utf-8")
-        if args.json_output is not None and benchmarks is not None:
+        # Keep the diagnostic report if the formal IVSHMEM poll check fails.
+        _validate_ivshmem_publication(args.check_id, data)
+        if args.json_output is not None:
+            benchmarks = _render_benchmarks_from_data(data)
             args.json_output.parent.mkdir(parents=True, exist_ok=True)
             args.json_output.write_text(
                 json.dumps(benchmarks, indent=2, ensure_ascii=False), encoding="utf-8"

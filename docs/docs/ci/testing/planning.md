@@ -20,7 +20,7 @@ sidebar_label: "检查规划"
 | 情况 | `since_ref` 来源 |
 | --- | --- |
 | PR | 事件中的 `pull_request.base.sha` |
-| 同仓普通分支 push，存在精确匹配的 open PR | `ci_push_base.select_base()` 验证当前仓库、分支和 head SHA 后，取得唯一可确定的 `base.sha` |
+| 同仓普通分支 push，存在精确匹配的 open PR | `ci_push_base.select_base()` 确定唯一的 `base.sha`，再取它与本次 push 的共同祖先 |
 | 同仓普通分支 push，已确认查询结果没有 open PR | GitHub compare API 返回的默认分支 fork point；必须在当前检出中验证为 HEAD 的祖先 |
 | 同仓普通分支 push，元数据不匹配、含糊、查询失败或 fork point 不可验证 | 空基线，回退完整矩阵和全量命令 |
 | 其他 push 且 `before` 非空、非全零 | 事件中的 `before` SHA；不用于普通分支的完整 topic 范围 |
@@ -29,6 +29,8 @@ sidebar_label: "检查规划"
 | 无可用父提交 | 空基线，增量检查回退到全量 |
 
 普通分支指 `refs/heads/*` 中除 `dev`、`main` 外的分支。`ci_push_base.select_base()` 读取分页 PR 元数据，要求 head 与 base 仓库均为当前仓库、head 分支及 SHA 与本次 push 一致，并且匹配记录只指向一个有效的 base SHA。只有成功查询且全部页面为空时，工作流才尝试默认分支的 fork point；陈旧、含糊或无法解析的 PR 元数据不能证明这个默认目标。普通分支始终验证整个 topic，不能退化为只看 `before` 或最后一个提交。
+
+当 PR 的目标分支向前推进时，新的 `base.sha` 可能不在普通分支的浅检出中。`ci_resolve_since.sh` 先用 `git merge-base --is-ancestor` 判断该提交是否已在 HEAD 的历史中，命中时直接使用。否则，规划任务用精确的 `base.sha` 和 `head.sha` 调用 GitHub Compare API，只把本地能验证为 HEAD 祖先的共同祖先传给下游。这样各任务无需单独拉取目标分支。查询失败或共同祖先超出浅检出范围时，输出空基线并执行全量检查。
 
 `CI_INCREMENTAL_FETCH_DEPTH` 统一设置规划 job、Std 和 Clippy 的浅检出深度，当前为 50 层。基线解析不会补抓历史。缺少基线或共同祖先时，`analyze_pull_request()` 保留完整矩阵；`cargo xtask clippy --since "$SINCE_REF" --fallback-full` 与 `cargo xtask test --since "$SINCE_REF" --fallback-full` 也会记录不可验证的原因并回退到相应全量检查。
 

@@ -36,6 +36,8 @@ mod ebpf;
 mod error;
 mod file;
 mod ipc;
+#[cfg(starry_kexec)]
+mod kexec;
 mod kmod;
 pub mod kprobe;
 mod mm;

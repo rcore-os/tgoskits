@@ -173,7 +173,7 @@ fn lazy_mm_failed_notification_retries_on_the_production_reclaimer() {
     // different real user context only AFTER saving the failed measurement.
     // The target IRQ handshake is already released on every expected path.
     if !completed {
-        let replacement = TaskAddressSpace::new(ax_cpu::mmu::read_kernel_page_table(), ()).unwrap();
+        let replacement = TaskAddressSpace::new(ax_mm::kernel_page_table_root(), ()).unwrap();
         // SAFETY: the replacement permanently owned kernel root is valid and
         // this cleanup entry cannot enter user mode or access user mappings.
         let cleanup = unsafe {

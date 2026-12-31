@@ -1,6 +1,6 @@
 use pcie::{
-    Controller, PciAddress, PciMem32, PcieController, enumerate_by_controller,
-    enumerate_by_controller_skipping,
+    Controller, PciAddress, PciMem32, PcieController, enumerate_by_controller_skipping,
+    enumerate_observing_functions,
 };
 use rdif_pcie::DriverGeneric;
 
@@ -75,9 +75,22 @@ fn enumeration_reaches_each_root_ports_own_endpoint() {
     let model = TwoRootPorts::default();
     let writes = Arc::clone(&model.bar_writes);
     let mut controller = PcieController::new(model);
-    let endpoints: alloc::vec::Vec<_> = enumerate_by_controller(&mut controller, None)
-        .map(|endpoint| (endpoint.address().bus(), endpoint.device_id()))
-        .collect();
+    let mut functions = Vec::new();
+    let endpoints: Vec<_> = enumerate_observing_functions(
+        &mut controller,
+        None,
+        |_| false,
+        |function| functions.push(function),
+    )
+    .map(|entry| (entry.endpoint.address().bus(), entry.endpoint.device_id()))
+    .collect();
+    assert_eq!(
+        functions
+            .iter()
+            .filter(|function| !function.endpoint)
+            .count(),
+        2
+    );
     assert_eq!(endpoints, [(1, 0x1000), (2, 0x1001)]);
 
     controller.set_mem32(
@@ -99,7 +112,7 @@ fn enumeration_reaches_each_root_ports_own_endpoint() {
     );
     assert!(writes[1].load(Ordering::Relaxed) > 0);
 }
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 use fdt_edit::NodeId;
@@ -117,9 +130,92 @@ fn enumerator_for(descriptor: Descriptor) -> (DeviceOwner, PcieEnumterator) {
     let ctrl = owner.weak::<PcieController>().unwrap();
     let enumerator = PcieEnumterator {
         ctrl,
-        probed: BTreeSet::new(),
+        probed: BTreeMap::new(),
+        direct: None,
     };
     (owner, enumerator)
+}
+
+// This hierarchy always exposes a host bridge and an NVMe controller. An
+// optional third function has no matching driver, including when it is a
+// bridge with no downstream devices or an unsupported header type.
+struct FlatRoot {
+    extra_header: Option<u8>,
+    buses: u32,
+}
+
+impl DriverGeneric for FlatRoot {
+    fn name(&self) -> &str {
+        "fixed PCI test bus"
+    }
+}
+
+impl Controller for FlatRoot {
+    fn read(&mut self, address: PciAddress, offset: u16) -> u32 {
+        if address.bus() != 0 || address.function() != 0 {
+            return u32::MAX;
+        }
+        let (class, header) = match (address.device(), self.extra_header) {
+            (0, _) => (0x0600_0000, 0),
+            (1, _) => (0x0108_0200, 0),
+            (31, Some(header)) => (0x0200_0000, header),
+            _ => return u32::MAX,
+        };
+        match offset {
+            0 => 0x1000_1234,
+            8 => class,
+            12 => u32::from(header) << 16,
+            0x18 if header == 1 => self.buses,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, address: PciAddress, offset: u16, value: u32) {
+        assert_eq!(address, PciAddress::new(0, 0, 31, 0));
+        assert_eq!(offset, 0x18);
+        self.buses = value;
+    }
+}
+
+#[test]
+fn only_a_bound_direct_endpoint_survives_the_full_function_walk() {
+    let disk = DriverRegister {
+        name: "disk",
+        level: ProbeLevel::PostKernel,
+        priority: ProbePriority::DEFAULT,
+        probe_kinds: &[ProbeKind::Pci {
+            on_probe: |probe| {
+                if probe.info().address.device() != 1 {
+                    return Err(OnProbeError::NotMatch);
+                }
+                Ok(())
+            },
+        }],
+    };
+    for extra_header in [None, Some(0), Some(1), Some(2), Some(0x7f)] {
+        let owner = DeviceOwner::new(
+            Descriptor::new(),
+            PcieController::new(FlatRoot {
+                extra_header,
+                buses: 0,
+            }),
+        );
+        let mut enumerator = PcieEnumterator {
+            ctrl: owner.weak().unwrap(),
+            probed: BTreeMap::new(),
+            direct: None,
+        };
+        enumerator.probe(&[], true).unwrap();
+        assert!(enumerator.direct.is_none(), "unbound disk");
+        enumerator
+            .probe(core::slice::from_ref(&disk), true)
+            .unwrap();
+        let address = PciAddress::new(0, 0, 1, 0);
+        assert_eq!(
+            enumerator.direct.map(|binding| binding.endpoint.address),
+            extra_header.is_none().then_some(address),
+        );
+    }
 }
 
 const FDT_ROOT_PATH: &str = "/soc/pci@8000000";

@@ -91,7 +91,7 @@ riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-loongArch64 = "0.2"
+loongArch64 = "0.2.7"
 loongarch-intc-driver = { workspace = true, features = ["rdif"] }
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "x86_64"))'.dependencies]

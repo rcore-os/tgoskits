@@ -56,11 +56,36 @@ export const CASES = {
     description:
       'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
-    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']},
+    suite: {
+      kind: 'axvisor-board',
+      board: 'orangepi-5-plus',
+      cases: [
+        'board-orangepi-5-plus/ivshmem-benchmark',
+        'board-orangepi-5-plus/ivshmem-latency',
+      ],
+    },
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     // The report writes the two directions of the roundtrip as
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
     groups: {'linux-send': 'Linux 发送', 'linux-receive': 'Linux 接收'},
+  },
+  'ivshmem-latency': {
+    title: '客户机共享内存通信延迟',
+    origin: 'custom',
+    description:
+      'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返一次 48 字节探针消息的延迟。两侧打开连接后都关闭门铃通知，一次往返只读写共享内存，按最小值、平均值与分位数分别记录，单位 µs（统计行以微秒给出三位小数）。',
+    category: 'virtualization',
+    suite: {
+      kind: 'axvisor-board',
+      board: 'orangepi-5-plus',
+      cases: [
+        'board-orangepi-5-plus/ivshmem-benchmark',
+        'board-orangepi-5-plus/ivshmem-latency',
+      ],
+    },
+    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency',
+    // All six roundtrip series use us, including normalized legacy ns readings.
+    groups: {roundtrip: '往返'},
   },
   'vcpu-perf': {
     title: 'vCPU 整数运算吞吐',
