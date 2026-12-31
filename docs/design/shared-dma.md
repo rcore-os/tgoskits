@@ -76,10 +76,10 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 下面以 Rust 签名简记边界，省略命名空间、文档和错误转换。底层的 `unsafe` 只能在能证明固定页、访问独占或硬件停止的地方调用。
 
 - `dma-api` 的 `SharedPages` 用 `unsafe fn new(runs: Box<[DmaPhysRun]>, len: NonZeroUsize, memory_type: CpuMemoryType, owner: Arc<dyn Send + Sync>, access: Arc<DmaMemoryAccess>) -> Result<Self, DmaAccessError>` 构造；`DmaPhysRun { start: DmaPhysAddr, len: NonZeroUsize }` 表示已固定物理段，`runs()`、`len()`、`memory_type()` 可读，`quarantine(&self)` 在回滚或失效失败时把共享访问门置为终态隔离，使后续新设备视图与 CPU 申请均以 `DmaAccessError::Quarantined` 拒绝，同时不清除已持租约（成功释放不得调用）。所有页（含末页可达尾部）归这一保活对象所有。只通过 `DeviceDma::bind_shared(&self, pages: SharedPages, direction: DmaDirection) -> Result<SharedBinding, DmaAccessError>` 建立地址；`SharedBinding::segments()` 借用结果，绑定本身保留释放义务。
-- 直连走已有验证窗口；转换由共享后端实现 `DmaOp::map_shared(self: Arc<Self>, pages: SharedPages, direction: DmaDirection, constraints: DmaConstraints) -> Result<SharedBinding, DmaAccessError>`。后端通过 `SharedPages::binding_proof(&self) -> Result<SharedBindingProof, DmaAccessError>` 取得绑定本次请求的不可伪造证明（私有字段、不可克隆），并以 `unsafe SharedBinding::new(segments: Box<[DmaSegment]>, owner: Box<dyn Send + Sync>, proof: SharedBindingProof) -> Self` 交付绑定，owner 是持有页的撤销令牌；必须把 `SharedPages` 留在可隔离的记录中。`DeviceDma::bind_shared` 在发布前校验 `proof` 与本次请求（请求序号、作用域、方向、约束、长度、访问门）完全一致，并校验段约束与精确覆盖；不匹配时正常释放错误绑定并返回 `WrongOwner`（不反向隔离）。用 `DmaOp::shared_phys_limit(&self) -> Option<u64>` 表达转换后端可接受的物理地址**含尾**上限，由 `DeviceDma` 同名方法查询；转换后端返回 `None` 时 `bind_shared` 统一返回 `Unsupported`，没有证据不选任意地址。
+- 直连走已有验证窗口；转换由共享后端实现 `DmaBinding::map_shared(self: Arc<Self>, pages: SharedPages, direction: DmaDirection, constraints: DmaConstraints) -> Result<SharedBinding, DmaAccessError>`。后端通过 `SharedPages::binding_proof(&self) -> Result<SharedBindingProof, DmaAccessError>` 取得绑定本次请求的不可伪造证明（私有字段、不可克隆），并以 `unsafe SharedBinding::new(segments: Box<[DmaSegment]>, owner: Box<dyn Send + Sync>, proof: SharedBindingProof) -> Self` 交付绑定，owner 是持有页的撤销令牌；必须把 `SharedPages` 留在可隔离的记录中。`DeviceDma::bind_shared` 在发布前校验 `proof` 与本次请求（请求序号、作用域、方向、约束、长度、访问门）完全一致，并校验段约束与精确覆盖；不匹配时正常释放错误绑定并返回 `WrongOwner`（不反向隔离）。用 `DmaBinding::shared_phys_limit(&self) -> Option<u64>` 表达转换后端可接受的物理地址**含尾**上限，由 `DeviceDma` 同名方法查询；转换后端返回 `None` 时 `bind_shared` 统一返回 `Unsupported`，没有证据不选任意地址。
 - `ax-mm` 保留 `SharedBuffer::attach_with_owner`，新增 `SharedBuffer::allocate_for_device(dma: &DeviceDma, size: NonZeroUsize, memory_type: CpuMemoryType) -> MmResult<Self>`。`ax_mm::CpuSync` 的 `PublishCpuWrites`、`AcquireDeviceWrites` 区分观察点；`SharedBuffer::sync_range(&self, action: CpuSync, range: dma_api::ByteRange) -> Result<(), DmaAccessError>` 获取访问门。`ByteRange::new(offset: usize, len: usize, limit: usize) -> Result<Self, DmaAccessError>` 与 `offset()`、`len()` 表示受检字节区间，实际操作时也校验后备长度。空区间不触碰缓存。
 - `DmaAccessPool::quarantine(&mut self)` 仅关闭本池并标记池内租约（确认停止后仍可退休恢复）；终态故障必须调用 `DmaAccessPool::quarantine_backings(&mut self)`，同时把池内每条记录的共享访问门置为终态隔离（幂等、不释放页/IOVA/导出者、不清除已持租约）。`DmaMapping::is_unique(&self) -> bool` 用于独占登记校验；`DmaMapping::quarantine_handle(&self) -> BackingQuarantine` 返回不保活页/映射的弱隔离句柄。
-- `DmaAccessPool::prepare_batch(&mut self, requests: &[(&DmaMapping, DmaDirection)]) -> Result<PreparedBatch<'_>, DmaAccessError>`。`PreparedBatch::segments(index)` 按输入下标借用 `Result<&[DmaSegment], DmaAccessError>`；`prepare_batch_iter` 可直接读取定长迭代器，无需调用方构造临时数组。`publish(self) -> Result<PublishedBatch, DmaAccessError>` 在移交记录前复核跨池终态隔离，失败不得通知硬件，未发布的准备对象析构回滚。`unsafe DmaAccessPool::retire_batch_after_stop(&mut self, batch: PublishedBatch) -> Result<(), DmaAccessError>` 逐项归还。已发布批次不能克隆，丢失时池仍保持访问，异常不得丢失隔离记录。
+- `DmaAccessPool::prepare_batch(&mut self, requests: &[(&DmaMapping, DmaDirection)]) -> Result<PreparedBatch<'_>, DmaAccessError>`。`PreparedBatch::segments(index)` 按输入下标借用 `Result<&[DmaSegment], DmaAccessError>`；`prepare_batch_iter` 可直接读取定长迭代器，无需调用方构造临时数组。`publish(self) -> Result<PublishedBatch, DmaAccessError>` 在移交记录前复核跨池终态隔离，失败不得通知硬件，未发布的准备对象析构回滚。`unsafe DmaAccessPool::retire_batch_after_stop(&mut self, batch: PublishedBatch) -> Result<(), RetireBatchError>` 验证通过后逐项归还。校验拒绝时错误携带原令牌与原因，调用方可向正确的池重试。空批次没有访问，也不占用槽或消耗代际，丢弃不影响后续容量。已发布批次不能克隆，丢失时池仍保持访问，异常不得丢失隔离记录。
 - `ax_driver::rknpu` 提供 `dma() -> Result<DeviceDma, Error>` 与 `register_mapping(bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>) -> Result<Arc<RegisteredBuffer>, Error>`。先在会话内阻止新提交，再在锁外绑定，直到登记成功或被拒映射撤销完毕才恢复提交，不能先装页表再申请登记。登记表按后备访问门和设备约束复用，返回对象的 `dma_addr() -> DmaAddr` 与 `len() -> usize` 只读。相同后备的重复映射应在绑定前复用；Starry 的后备只弱引用对应登记，活跃句柄持有强引用，映射保活不反向拥有登记。保留 `submit_rawio`、`action`、`normalize_core_mask` 和 ABI 类型；`Error` 的新增错误在用户边界按类别转换。
 
 ## 通用设备内存交接（0.11 迁移契约）
@@ -97,6 +97,15 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 块请求持有全部片段而不是仅保存地址。受检设备段按逻辑顺序精确覆盖数据；仅相邻且符合 mask、边界、长度、对齐的段可合并。单段走内联路径；不支持的布局在发布前拒绝或上层拆单。NVMe PRP 首页可有偏移，后续页按控制器页对齐，跨片段的逻辑页不能有物理设备地址空洞；检查列表容量。PRP/PRD/ADMA 的编码不是 DMA 核心职责。多段部分失败退还所有未发布资源，已安装翻译须先撤销并确认失效，失败则隔离。
 
 取消、关闭、超时、热拔插、复位都先阻止不安全的新发布。已发布请求须匹配完成或已证明静止的设备；否则保留队列和资源，迟到完成不可命中新一代。恢复失败终态隔离，不把超时当作停止。诊断计数从池/队列权威状态取得，不引入第二份所有权表。
+
+### 0.11 接口的职责与失败边界
+
+`dma-api` 保留一个包和一个面向设备的 `DeviceDma` 入口。设备能力定义可达范围，内存与映射持有真实存储，所有权层处理交接和隔离，后端完成实际分配、地址转换与缓存维护。槽位、活动索引和批次去重属于池的内部实现，不由消费者维护。
+
+- `DmaConstraints.max_dma_addr` 是设备可达的**含尾地址上限**，不是地址位集合。通用交集取两者较小值；校验末地址须检查加法溢出。比如 `0x2fff` 和 `0x1fff` 共同允许 `0x1000..=0x1fff`。队列只补充协议长度、分配周期等特有限制，不再用位运算重算上界。寄存器的真实位域和物理页编码上限另计。
+- 后端按分配、流式映射、设备绑定和缓存操作组合。分配、释放、映射、撤销使用单套 `Result`，区分能力缺失、物理内存、IOVA、安装和撤销失败。释放失败由后端保留仍可达的资源，不能让调用者重复释放。非一致设备使用写回内存必须先确认真实维护能力；一致设备和经批准的非缓存映射不需要这些操作，但仍执行必要的反弹复制和硬件屏障。
+- 网卡缓冲区统一执行发布前的准备、转入在途和失败恢复。描述符写入、所有权位、门铃和停止证据仍归队列。批次校验失败不撤销任何未证实停止的访问；丢失非空批次令牌后只可根据真实停止证据逐租约释放。
+- NPU 原始提交扫描设备全部存活登记，复用快照容量，消除重复遍历而不缓存上次的可达集合。对正在释放的登记仍检测隔离及撤销进度；快照失败不能在锁内释放最后一个强引用。不得由优化推断某个文件或缓冲区可以不受保护。
 
 ### 迁移与证明
 
