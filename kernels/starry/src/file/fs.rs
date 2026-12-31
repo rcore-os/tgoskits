@@ -240,11 +240,7 @@ impl File {
         if let Ok(file) = any.clone().downcast_arc::<File>() {
             return Ok(file);
         }
-        // Memfd wraps a regular File and is meant to behave as one for
-        // every read-data / size-changing syscall (lseek, fallocate,
-        // sendfile, pread, pwrite, ...). Hand back the inner File so
-        // those paths don't trip on the wrapper. Seal-aware ftruncate
-        // already takes a separate Memfd::from_fd branch upstream.
+        // All descriptions of a memfd share the seal state on its inode.
         if let Some(memfd) = any.downcast_ref::<crate::file::memfd::Memfd>() {
             return Ok(memfd.inner().clone());
         }

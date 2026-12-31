@@ -12,16 +12,10 @@ use linux_raw_sys::general::{
     FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_PATH,
 };
 
-use super::memfd::{
-    memfd_check_resize_seals, memfd_check_write_seal, memfd_checks_before_stream_write,
-    memfd_checks_before_write_at,
-};
+use super::memfd::{memfd_checks_before_stream_write, memfd_checks_before_write_at};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{
-        Directory, File, FileLike, MountTableFile, Pipe, get_file_like,
-        memfd::{F_SEAL_ANY_WRITE, F_SEAL_GROW, Memfd},
-    },
+    file::{Directory, File, FileLike, MountTableFile, Pipe, get_file_like, memfd::Memfd},
     ipc::mqueue::MqDescriptor,
     mm::{
         IoVec, IoVectorBuf, UserConstPtr, VmBytes, VmBytesMut, VmMutPtr, VmPtr, check_access,
@@ -44,21 +38,6 @@ fn file_or_espipe(fd: c_int) -> StarryResult<Arc<File>> {
             StarryError::from(Errno::ESPIPE)
         }
     })
-}
-
-/// Like `file_or_espipe`, but for write operations: converts IsADirectory
-/// to BadFileDescriptor because directories cannot be opened for writing.
-/// and verifies that the file descriptor is writable.
-fn file_or_espipe_write(fd: c_int) -> StarryResult<Arc<File>> {
-    let f = file_or_espipe(fd).map_err(|e| {
-        if matches!(e, StarryError::IsADirectory) {
-            StarryError::BadFileDescriptor
-        } else {
-            e
-        }
-    })?;
-    let _ = f.inner().access(FileFlags::WRITE)?;
-    Ok(f)
 }
 
 /// Resolve the regular-file backend for a positioned write.
@@ -265,16 +244,13 @@ pub fn sys_truncate(
     if location.is_readonly() {
         return Err(StarryError::ReadOnlyFilesystem);
     }
-    if (length as u64) > u32::MAX as u64 * 4096 {
-        return Err(StarryError::from(Errno::EFBIG));
-    }
     axfs_ng_vfs::AccessPolicy::check_access(cred.as_ref(), &location, NodePermission::OTHER_WRITE)?;
     // Linux checks write permission before acquiring inode write access.
     let file = OpenOptions::new()
         .write(true)
         .open_loc(location)?
         .into_file()?;
-    file.set_len(length as _)?;
+    Memfd::set_len_sealed(file.access(FileFlags::WRITE)?, length as u64)?;
     Ok(0)
 }
 
@@ -282,10 +258,6 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     debug!("sys_ftruncate <= {fd} {length}");
     if length < 0 {
         return Err(StarryError::InvalidInput);
-    }
-    if let Ok(memfd) = Memfd::from_fd(fd) {
-        memfd.set_len_sealed(length as u64)?;
-        return Ok(0);
     }
     let f = File::from_fd(fd).map_err(|e| {
         if matches!(e, StarryError::IsADirectory) {
@@ -303,10 +275,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     if !f.inner().flags().contains(FileFlags::WRITE) {
         return Err(StarryError::from(Errno::EINVAL));
     }
-    if (length as u64) > u32::MAX as u64 * 4096 {
-        return Err(StarryError::from(Errno::EFBIG));
-    }
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    Memfd::set_len_sealed(f.inner().access(FileFlags::WRITE)?, length as u64)?;
     Ok(0)
 }
 
@@ -323,100 +292,36 @@ pub fn sys_fallocate(
     if offset < 0 || len <= 0 {
         return Err(StarryError::InvalidInput);
     }
-    let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
-    let operation = mode & !FALLOC_FL_KEEP_SIZE;
-    let supported_mode = operation == 0
-        || operation == FALLOC_FL_ZERO_RANGE
-        || operation == FALLOC_FL_PUNCH_HOLE && keep_size
-        || operation == FALLOC_FL_COLLAPSE_RANGE && !keep_size
-        || operation == FALLOC_FL_INSERT_RANGE && !keep_size;
-    if !supported_mode {
-        return Err(StarryError::OperationNotSupported);
-    }
-    let f = file_or_espipe_write(fd)?;
-    memfd_check_write_seal(&f_like)?;
-    let end = (offset as u64)
-        .checked_add(len as u64)
+    let operation = fallocate_operation(mode)?;
+    let file = File::from_file_like(&f_like).map_err(|e| match e {
+        StarryError::IsADirectory => StarryError::BadFileDescriptor,
+        _ => StarryError::from(Errno::ESPIPE),
+    })?;
+    let backend = file.inner().access(FileFlags::WRITE)?;
+    let end = offset
+        .checked_add(len)
         .ok_or(StarryError::from(Errno::EFBIG))?;
-    // Reject sizes beyond what ext4 can represent (u32 block numbers × 4 KiB blocks).
-    if end > u32::MAX as u64 * 4096 {
-        return Err(StarryError::from(Errno::EFBIG));
-    }
-    // For memfd fds, enforce the seal mask before changing the size.
-    // `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE` already forbid any data-mutating
-    // path; `F_SEAL_GROW` additionally forbids a fallocate that would extend
-    // EOF. Linux surfaces all as EPERM (shmem_fallocate checks the same
-    // `F_SEAL_WRITE | F_SEAL_FUTURE_WRITE` mask; memfd_test.c covers this).
-    if let Ok(memfd) = Memfd::from_fd(fd) {
-        let seals = memfd.get_seals();
-        if seals & F_SEAL_ANY_WRITE != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let cur_len = f.inner().backend()?.location().len()?;
-        if !keep_size && end > cur_len && seals & F_SEAL_GROW != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-    }
-    let inner = f.inner();
-    let file = inner.access(FileFlags::WRITE)?;
-    let old_len = file.location().len()?;
-    let new_len = match operation {
-        FALLOC_FL_COLLAPSE_RANGE => old_len
-            .checked_sub(len as u64)
-            .ok_or(StarryError::InvalidInput)?,
-        FALLOC_FL_INSERT_RANGE => old_len
-            .checked_add(len as u64)
-            .ok_or(StarryError::from(Errno::EFBIG))?,
-        _ if keep_size => old_len,
-        _ => old_len.max(end),
-    };
-    if new_len > u32::MAX as u64 * 4096 {
-        return Err(StarryError::from(Errno::EFBIG));
-    }
-    memfd_check_resize_seals(&f_like, old_len, new_len)?;
-
-    match operation {
-        0 => {
-            if Memfd::from_fd(fd).is_ok() {
-                if keep_size {
-                    return Err(StarryError::OperationNotSupported);
-                }
-                if new_len != old_len {
-                    file.set_len(new_len)?;
-                }
-            } else {
-                let mode = if keep_size {
-                    PreallocationMode::KeepSize
-                } else {
-                    PreallocationMode::ExtendSize
-                };
-                file.preallocate(offset as u64, len as u64, mode)?;
-            }
-        }
-        FALLOC_FL_ZERO_RANGE => {
-            let mode = if keep_size {
-                PreallocationMode::KeepSize
-            } else {
-                PreallocationMode::ExtendSize
-            };
-            file.operate_range(
-                offset as u64,
-                len as u64,
-                FileRangeOperation::ZeroRange(mode),
-            )?;
-        }
-        FALLOC_FL_PUNCH_HOLE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::PunchHole)?;
-        }
-        FALLOC_FL_COLLAPSE_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::CollapseRange)?;
-        }
-        FALLOC_FL_INSERT_RANGE => {
-            file.operate_range(offset as u64, len as u64, FileRangeOperation::InsertRange)?;
-        }
-        _ => unreachable!(),
-    }
+    Memfd::operate_range_sealed(backend, offset as u64..end as u64, operation)?;
     Ok(0)
+}
+
+fn fallocate_operation(mode: u32) -> StarryResult<FileRangeOperation> {
+    use FileRangeOperation::*;
+    use PreallocationMode::*;
+
+    let size = if mode & FALLOC_FL_KEEP_SIZE != 0 {
+        KeepSize
+    } else {
+        ExtendSize
+    };
+    match (mode & !FALLOC_FL_KEEP_SIZE, size) {
+        (0, _) => Ok(Allocate(size)),
+        (FALLOC_FL_ZERO_RANGE, _) => Ok(ZeroRange(size)),
+        (FALLOC_FL_PUNCH_HOLE, KeepSize) => Ok(PunchHole),
+        (FALLOC_FL_COLLAPSE_RANGE, ExtendSize) => Ok(CollapseRange),
+        (FALLOC_FL_INSERT_RANGE, ExtendSize) => Ok(InsertRange),
+        _ => Err(StarryError::OperationNotSupported),
+    }
 }
 
 pub fn sys_fsync(fd: c_int) -> StarryResult<isize> {

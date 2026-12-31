@@ -21,7 +21,7 @@ use crate::{
     StarryError, StarryResult,
     file::{
         File, FileLike, add_file_like,
-        memfd::{Memfd, MemfdInode, MemfdRef},
+        memfd::{Memfd, MemfdInode},
     },
     mm::vm_load,
 };
@@ -114,17 +114,11 @@ fn load_memfd_name(
 }
 
 fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<MemfdInode>> {
-    if let Ok(memfd) = file_like.clone().downcast_arc::<Memfd>() {
+    if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
         return Some(memfd.inode().clone());
     }
     let file = file_like.downcast_ref::<File>()?;
-    file.inner()
-        .backend()
-        .ok()?
-        .location()
-        .user_data()
-        .get::<MemfdRef>()
-        .map(|memfd| memfd.0.clone())
+    MemfdInode::from_location(file.inner().backend().ok()?.location())
 }
 
 pub fn memfd_check_write_seal(file_like: &Arc<dyn FileLike>) -> StarryResult<()> {
@@ -132,24 +126,6 @@ pub fn memfd_check_write_seal(file_like: &Arc<dyn FileLike>) -> StarryResult<()>
         return Ok(());
     };
     memfd.check_write_seal()
-}
-
-pub fn memfd_check_resize_seals(
-    file_like: &Arc<dyn FileLike>,
-    old_len: u64,
-    new_len: u64,
-) -> StarryResult<()> {
-    let Some(memfd) = memfd_from_file_like(file_like) else {
-        return Ok(());
-    };
-    let seals = memfd.get_seals();
-    if new_len < old_len && seals & crate::file::memfd::F_SEAL_SHRINK != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    if new_len > old_len && seals & crate::file::memfd::F_SEAL_GROW != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    Ok(())
 }
 
 pub fn memfd_checks_before_stream_write(
