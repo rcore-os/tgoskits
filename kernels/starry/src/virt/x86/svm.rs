@@ -12,7 +12,8 @@ use ax_cpu::{
     virtualization::{
         Backend, Exit as HardwareExit, GuestXstate, PerCpu, Readable, SvmControlMemory,
         SvmExitCode, SvmExitInfo, SvmIntercept, Vcpu, VcpuControlMemory, VirtualizationError,
-        VmcbExceptionIntercept, VmcbImage, VmcbNestedControl, VmcbSegment, Writeable, XstateLayout,
+        VmcbCrIntercept, VmcbExceptionIntercept, VmcbImage, VmcbNestedControl, VmcbSegment,
+        Writeable, XstateLayout,
     },
 };
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
@@ -25,7 +26,6 @@ use kvm_uapi::{KvmDtable as Table, KvmRegs as Regs, KvmSegment as Segment, KvmSr
 
 use super::{
     EntryFailure, Exit, State, X86Exit,
-    npt::physical_address_bits,
     pages::Pages,
     state::{self, from_vmcb_segment, vmcb_attr},
 };
@@ -286,7 +286,7 @@ impl Cpu {
     }
 
     pub(super) fn set_sregs(&mut self, sregs: Sregs) -> StarryResult {
-        validate_sregs(&sregs, physical_address_bits())?;
+        validate_sregs(&sregs)?;
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
         write_sregs_to_vmcb(&sregs, self.state.regs.rflags, svm.image_mut());
         self.state.sregs = sregs;
@@ -827,32 +827,22 @@ fn host_supported_cr4_mask() -> u64 {
 
 /// Validates control, segment, and 48-bit canonical-address invariants required
 /// by the 32-bit guest model, host `VMLOAD`, and AMD64 APM Vol. 2 §15.5.
-fn validate_sregs(sregs: &Sregs, max_phys_bits: u8) -> StarryResult {
-    validate_sregs_with_cr4(sregs, max_phys_bits, host_supported_cr4_mask())
+fn validate_sregs(sregs: &Sregs) -> StarryResult {
+    validate_sregs_with_cr4(sregs, host_supported_cr4_mask())
 }
 
-fn validate_sregs_with_cr4(sregs: &Sregs, max_phys_bits: u8, cr4_mask: u64) -> StarryResult {
+fn validate_sregs_with_cr4(sregs: &Sregs, cr4_mask: u64) -> StarryResult {
     if sregs.interrupt_bitmap != [0; 4]
         || sregs.cr0 & !CR0_DEFINED_MASK != 0
         || (sregs.cr0 & CR0_NW != 0 && sregs.cr0 & CR0_CD == 0)
         || (sregs.cr0 & CR0_PG != 0 && sregs.cr0 & CR0_PE == 0)
         || sregs.cr2 >> 32 != 0
+        || sregs.cr3 >> 32 != 0
         || sregs.cr4 & !cr4_mask != 0
         || sregs.cr8 > 15
         || sregs.efer != 0
         || sregs.cs.l != 0
     {
-        return Err(StarryError::InvalidInput);
-    }
-
-    let phys_bits = u32::from(max_phys_bits.clamp(32, 52));
-    let phys_mask = if phys_bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << phys_bits) - 1
-    };
-    let paging = sregs.cr0 & CR0_PG != 0;
-    if sregs.cr3 >> 32 != 0 || (paging && (sregs.cr3 & !phys_mask) != 0) {
         return Err(StarryError::InvalidInput);
     }
 
@@ -955,6 +945,15 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
 
     let img = svm.image_mut();
     img.clear_control();
+    // Match VMX's `CR4_GUEST_HOST_MASK = u64::MAX`: 32-bit `CR4` is configured
+    // via validated `KVM_SET_SREGS`, preventing CPL0 guests from enabling
+    // host-only extensions (such as `OSXSAVE` or `PKE`) that would expose host
+    // `XCR0` or break `KVM_GET_SREGS` -> `KVM_SET_SREGS` round-trips.
+    // `WRITE_CR0` stays unintercepted because AMD VMCB lacks bit-granular CR0
+    // masking and 32-bit guests toggle `CR0.PE`/`CR0.PG` directly.
+    img.control
+        .intercept_cr
+        .set(VmcbCrIntercept::WRITE_CR4.bits());
     // `VMRUN` switches only `DR6`/`DR7`; intercept all `DR0..15` accesses so
     // the guest can never read or overwrite host physical `DR0..3`.
     img.control.intercept_dr.set(u32::MAX);
@@ -1119,7 +1118,7 @@ mod tests {
         );
 
         let reset = state::reset();
-        validate_sregs_with_cr4(&reset, 48, CR4_32BIT_MASK).unwrap();
+        validate_sregs_with_cr4(&reset, CR4_32BIT_MASK).unwrap();
 
         // Reserved CR0 bits, CR0.NW=1 with CR0.CD=0, CR0.PG=1 with CR0.PE=0,
         // non-zero EFER (including SVME/LME), CR4 bits outside 0x7ff (such as
@@ -1172,7 +1171,7 @@ mod tests {
                 ..reset
             },
         ] {
-            assert!(validate_sregs_with_cr4(&bad, 48, CR4_32BIT_MASK).is_err());
+            assert!(validate_sregs_with_cr4(&bad, CR4_32BIT_MASK).is_err());
         }
 
         let paged32 = Sregs {
@@ -1181,7 +1180,7 @@ mod tests {
             cr4: 1 << 5,
             ..reset
         };
-        validate_sregs_with_cr4(&paged32, 36, CR4_32BIT_MASK).unwrap();
+        validate_sregs_with_cr4(&paged32, CR4_32BIT_MASK).unwrap();
         assert_eq!(effective_cpl(0, RFLAGS_VM, 0), 0);
         assert_eq!(effective_cpl(CR0_PE, RFLAGS_VM, 0), 3);
         assert_eq!(effective_cpl(CR0_PE, 0, 3), 3);
@@ -1275,9 +1274,11 @@ mod tests {
         //   -> out 0xe9, al -> sti; in al, 0xe9 (traps under 1-insn STI shadow)
         //   -> xor eax, eax; 66 0f a2 (3-byte prefixed cpuid)
         //   -> int 0x21 (with SP=0x2100 on initially unmapped GPA 0x2000..0x3000)
-        //   -> hlt
+        //   -> hlt; plus a CPL0 `mov cr4, eax` probe at 0x0320 to prove
+        //   `WRITE_CR4` traps before enabling `CR4.OSXSAVE` or poisoning `sregs`.
         const ENTRY_IP: u64 = 0x0200;
         const HANDLER_IP: u16 = 0x0300;
+        const CR4_PROBE_IP: u64 = 0x0320;
         const CODE: &[u8] = &[
             0xc6, 0x06, 0x00, 0x01, 0x5a, // mov byte ptr [0x0100], 0x5a
             0xa0, 0x00, 0x11, // mov al, [0x1100]
@@ -1296,6 +1297,11 @@ mod tests {
             0x58, // pop ax
             0xcf, // iret
         ];
+        const CR4_PROBE: &[u8] = &[
+            0x66, 0xb8, 0x00, 0x00, 0x04, 0x00, // mov eax, 1 << 18 (CR4.OSXSAVE)
+            0x0f, 0x22, 0xe0, // mov cr4, eax
+            0xf4, // hlt (must not be reached)
+        ];
         let host_pa = mm.secondary_page(user, true).unwrap().physical();
         // SAFETY: `host_pa` backs a private zeroed page in `mm` before guest creation.
         unsafe {
@@ -1307,6 +1313,11 @@ mod tests {
                 HANDLER.as_ptr(),
                 base.add(usize::from(HANDLER_IP)),
                 HANDLER.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                CR4_PROBE.as_ptr(),
+                base.add(CR4_PROBE_IP as usize),
+                CR4_PROBE.len(),
             );
         }
 
@@ -1335,6 +1346,7 @@ mod tests {
         };
         {
             let ctrl = &svm_cpu.cpu.svm_controls().unwrap().image().control;
+            assert_eq!(ctrl.intercept_cr.get(), VmcbCrIntercept::WRITE_CR4.bits());
             assert_eq!(ctrl.intercept_dr.get(), u32::MAX);
             assert!(!ctrl.intercepts(SvmIntercept::Invlpg));
             assert!(ctrl.intercepts(SvmIntercept::Invlpga));
@@ -1494,6 +1506,20 @@ mod tests {
             other => panic!("expected Halt, got {other:?}"),
         }
 
+        // Guest CPL0 `mov cr4, eax` attempting to enable `CR4.OSXSAVE` must
+        // trap before modifying `CR4`, preserving `GET_SREGS -> SET_SREGS`.
+        vcpu.state().regs.rip = CR4_PROBE_IP;
+        match next_exit(&mut session, &mut vcpu) {
+            Exit::Arch(X86Exit::Unknown(code)) => {
+                assert_eq!(code, raw_exit_code(SvmExitCode::CrWrite(4)));
+                assert_eq!(vcpu.state().regs.rip, CR4_PROBE_IP + 6);
+                assert_eq!(vcpu.state().sregs.cr4, 0);
+                let roundtrip_sregs = vcpu.state().sregs;
+                vcpu.set_sregs(roundtrip_sregs).unwrap();
+            }
+            other => panic!("expected Unknown(CR4_WRITE) exit, got {other:?}"),
+        }
+
         drop(session);
         drop(vcpu);
         drop(machine);
@@ -1572,6 +1598,7 @@ mod tests {
                 (SvmExitCode::Msr, 0, 0x277, 0x9999, 0x8888),
                 (SvmExitCode::Msr, 0, 0xdead, 0x9999, 0x8888),
                 (SvmExitCode::Hlt, 0, 0, 0, 0),
+                (SvmExitCode::Invd, 0, 0, 0, 0),
                 (SvmExitCode::Wbinvd, 0, 0, 0, 0),
             ] {
                 state.regs.rcx = rcx;
@@ -1693,6 +1720,21 @@ mod tests {
                     exit_info_2: 0,
                     guest_rip: 0x1003,
                     guest_next_rip: 0,
+                },
+                None,
+            ),
+            Err(e) if e.linux_errno() == Errno::EIO
+        ));
+        assert!(matches!(
+            classify_exit_state(
+                &mut state,
+                &mut pending_excp,
+                SvmExitInfo {
+                    exit_code: Ok(SvmExitCode::Ioio),
+                    exit_info_1: io_info1,
+                    exit_info_2: 0x1005,
+                    guest_rip: 0x1003,
+                    guest_next_rip: 0x1020,
                 },
                 None,
             ),

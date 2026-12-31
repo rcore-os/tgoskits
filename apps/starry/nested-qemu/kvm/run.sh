@@ -7,9 +7,27 @@ if [[ $# != 4 ]]; then
 fi
 # Require the host's nested virtualization extension on the outer QEMU.
 if grep -qw vmx /proc/cpuinfo; then
+    nested=/sys/module/kvm_intel/parameters/nested
+    if [[ -r $nested ]] && grep -Eq '^(N|0)$' "$nested"; then
+        echo "Nested VMX is disabled in kvm_intel" >&2
+        exit 1
+    fi
     export NESTED_KVM_EXT=vmx
 elif grep -qw svm /proc/cpuinfo; then
-    export NESTED_KVM_EXT=svm
+    grep -qw npt /proc/cpuinfo || {
+        echo "Nested SVM requires host NPT (npt) support" >&2
+        exit 1
+    }
+    grep -qw nrip_save /proc/cpuinfo || {
+        echo "Nested SVM requires host NRIPS (nrip_save) support" >&2
+        exit 1
+    }
+    nested=/sys/module/kvm_amd/parameters/nested
+    if [[ -r $nested ]] && grep -Eq '^(N|0)$' "$nested"; then
+        echo "Nested SVM is disabled in kvm_amd" >&2
+        exit 1
+    fi
+    export NESTED_KVM_EXT=svm,+npt,+nrip-save
 else
     echo "Nested KVM requires Intel VMX or AMD SVM on the host" >&2
     exit 1

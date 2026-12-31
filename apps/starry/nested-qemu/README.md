@@ -105,8 +105,8 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 仅在可信的 x86_64 Linux 环境中运行。宿主机需允许嵌套虚拟化，开发容器需传入
 `--device /dev/kvm` 并具备读写权限。[启动脚本](kvm/run.sh) 根据 `/proc/cpuinfo`
-设置 `NESTED_KVM_EXT`，外层 QEMU 在 Intel 上要求 `+vmx`，在 AMD 上要求 `+svm`。
-两者都不可用时脚本直接报错。内层使用 StarryOS 的 `/dev/kvm`，内核同时提供 Intel VMX 与 AMD SVM（要求 `NP` 与 `NRIPS`）后端。
+设置 `NESTED_KVM_EXT`，外层 QEMU 在 Intel 上要求 `+vmx`，在 AMD 上要求 `+svm,+npt,+nrip-save`。
+任一必要硬件扩展不可用或嵌套虚拟化未开启时脚本直接报错。内层使用 StarryOS 的 `/dev/kvm`，内核同时提供 Intel VMX 与 AMD SVM（要求 `NP` 与 `NRIPS`）后端。
 本演示验证指定负载。共享页和运行中撤权由[接口回归](../../../tests/system/starry/qemu/x86_64/kvm/README.md)单独验证。
 
 ### 3.1 准备镜像

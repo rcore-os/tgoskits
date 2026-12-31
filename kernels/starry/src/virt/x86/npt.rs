@@ -19,21 +19,41 @@ const CPUID_EXT_MAX: u32 = 0x8000_0000;
 const CPUID_ADDR_SIZES: u32 = 0x8000_0008;
 const NPT_FOUR_LEVEL_BITS: u8 = 48;
 
-/// Queries the processor's implemented physical-address width (`32..=52` bits).
-pub(super) fn physical_address_bits() -> u8 {
-    if __cpuid(CPUID_EXT_MAX).eax >= CPUID_ADDR_SIZES {
-        let bits = (__cpuid(CPUID_ADDR_SIZES).eax & 0xff) as u8;
-        if (32..=52).contains(&bits) {
-            return bits;
-        }
+/// Decodes the effective 4-level NPT guest physical-address width (`32..=48`
+/// bits) from `CPUID.8000_0000H:EAX` and `CPUID.8000_0008H:EAX`.
+///
+/// Per AMD64 APM Vol. 3 Appendix E.4.7, `EAX[7:0]` reports `PhysAddrSize` and
+/// `EAX[23:16]` reports `GuestPhysAddrSize` for Nested Paging (`0` falls back
+/// to `PhysAddrSize`).
+const fn decode_npt_gpa_bits(ext_max_eax: u32, addr_sizes_eax: u32) -> u8 {
+    if ext_max_eax < CPUID_ADDR_SIZES {
+        return 36;
     }
-    36
+    let phys = (addr_sizes_eax & 0xff) as u8;
+    let phys_bits = if phys >= 32 && phys <= 52 { phys } else { 36 };
+    let guest_phys = ((addr_sizes_eax >> 16) & 0xff) as u8;
+    let guest_bits = if guest_phys >= 32 && guest_phys <= 52 {
+        guest_phys
+    } else {
+        phys_bits
+    };
+    if guest_bits < NPT_FOUR_LEVEL_BITS {
+        guest_bits
+    } else {
+        NPT_FOUR_LEVEL_BITS
+    }
 }
 
 /// Exclusive upper bound on guest physical addresses representable by 4-level
-/// NPT on the current processor (`min(2^MAXPHYADDR, 2^48)`).
+/// NPT on the current processor (`min(2^GuestPhysAddrSize, 2^48)`).
 pub(super) fn max_guest_physical_end() -> usize {
-    let bits = physical_address_bits().min(NPT_FOUR_LEVEL_BITS);
+    let ext_max_eax = __cpuid(CPUID_EXT_MAX).eax;
+    let addr_sizes_eax = if ext_max_eax >= CPUID_ADDR_SIZES {
+        __cpuid(CPUID_ADDR_SIZES).eax
+    } else {
+        0
+    };
+    let bits = decode_npt_gpa_bits(ext_max_eax, addr_sizes_eax);
     1usize << u32::from(bits)
 }
 
@@ -77,7 +97,8 @@ impl Npt {
 // 2. `NptPageTableMetadata` encodes exact R/W/X/U permissions (keeping `USER`
 //    set for guest RAM via `axaddrspace::guest_ram_flags`) and sets
 //    `STRICT_ADDRESS_WIDTH = true`; `check_gpa_range` rejects any GPA above
-//    `min(2^MAXPHYADDR, 2^48)` without silent truncation.
+//    `min(2^GuestPhysAddrSize, 2^48)` (falling back to `MAXPHYADDR` when
+//    `GuestPhysAddrSize == 0`) without silent truncation.
 // 3. `PageTable::drop` frees only intermediate page-table frames allocated
 //    from `PagingAllocator` and never frees borrowed user RAM frames.
 // 4. Only 4 KiB leaves are installed, so unmapping never splits huge leaves,
@@ -233,6 +254,12 @@ mod tests {
 
     #[axtest::axtest]
     fn npt_enforces_user_aliases_gpa_bounds_and_mm_revocation() {
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES - 1, 0x0000_3030), 36);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0000_3028), 40);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0028_3030), 40);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0030_3028), 48);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0034_3934), 48);
+
         let mut bounded = Npt::with_gpa_limit(4 * PAGE).unwrap();
         let sample_frame = PhysAddr::from_usize(0x1000);
         let user_ram = MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER;
