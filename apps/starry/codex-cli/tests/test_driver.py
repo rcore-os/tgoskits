@@ -136,6 +136,51 @@ class ResumeTest(unittest.TestCase):
                                              'call_id': 'call-2', 'output': result}]})
 
 
+class ScenarioTest(unittest.TestCase):
+    # Exercise the first command through the mock server. Its expected output
+    # must be present even in the failing cases so only the exit check can fail.
+    markers = 'CODEX_INPUT_test\n1:CODEX_INPUT_test\n'
+
+    def respond(self, result):
+        from run import Scenario
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scenario = Scenario('test', Path(tmp))
+            scenario.base_url = 'http://127.0.0.1:9'
+            tools = [{'name': 'exec_command'}, {'name': 'apply_patch'}]
+            _, call_id, _ = scenario.respond({'tools': tools, 'input': []})
+            item = {'type': 'function_call_output', 'call_id': call_id, 'output': result}
+            return scenario.respond({'tools': tools, 'input': [item]})[1]
+
+    def test_command_status_ignores_echo_and_stdout(self):
+        def result(code, command='cat input.txt', stdout=''):
+            return (f'Command: /bin/sh -c "{command}"\nChunk ID: ab12cd\n'
+                    f'Wall time: 0.0000 seconds\nProcess exited with code {code}\n'
+                    f'Original token count: 12\nOutput:\n{self.markers}{stdout}')
+
+        success = 'Process exited with code 0\n'
+        echo = f": 'echo only\n{success}end'"
+        self.assertEqual(self.respond(result(0, echo)), 'call-1')
+        failures = {
+            'multiline echo': result(17, f": 'echo only\n{success}Output:\nend'; exit 17"),
+            'stdout': result(17, stdout=success),
+            'JSON in stdout': result(17, stdout='{"exit_code":0}\n'),
+            'missing metadata': success + self.markers,
+            'duplicate in echo': result(0, f": 'echo only\n{result(0)}end'"),
+            'duplicate in stdout': result(0, stdout=result(0)),
+        }
+        for name, value in failures.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'call-0 did not exit successfully'):
+                self.respond(value)
+
+    def test_structured_status_requires_integer_zero(self):
+        output = {'stdout': self.markers + 'Process exited with code 0\n'}
+        self.assertEqual(self.respond(dict(output, exit_code=0)), 'call-1')
+        for fields in ({}, {'exit_code': 17}, {'exit_code': '0'}, {'exit_code': False}):
+            with self.subTest(fields), self.assertRaisesRegex(ValueError, 'call-0 did not exit successfully'):
+                self.respond({**output, **fields})
+
+
 class DriverTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

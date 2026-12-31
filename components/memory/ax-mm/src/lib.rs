@@ -258,15 +258,7 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     let mut tb = kernel_aspace().lock_irqsave();
 
     let mapped = if tb.contains_range(virt_aligned, size_aligned) {
-        match tb.map_linear(virt_aligned, addr_aligned, size_aligned, flags) {
-            Err(MmError::AlreadyExists) => {
-                tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
-            }
-            Err(e) => {
-                return Err(e);
-            }
-            Ok(_) => {}
-        }
+        tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
         virt_aligned
     } else {
         // On platforms where `phys_to_virt()` is a hardware direct map outside

@@ -119,6 +119,15 @@ impl TableMeta for ArchPagingMeta {
     }
 }
 
+/// Returns the attributes this build can read back from an encoded leaf.
+///
+/// Some architectures normalize attributes (for example, x86 encodes DEVICE
+/// and UNCACHED identically, and RISC-V without MAE has no cache field). A
+/// mapping comparison must use the same round-trip as an actual PTE query.
+pub(crate) fn normalized_leaf_flags(flags: MappingFlags, huge: bool) -> MappingFlags {
+    StageOneEntry::new_page(PhysAddr::from_usize(0), flags, huge).config(huge)
+}
+
 /// One hardware descriptor interpreted only by the linked stage-one backend.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]

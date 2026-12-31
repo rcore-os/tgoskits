@@ -24,8 +24,9 @@ use smallvec::SmallVec;
 pub use times::{AccessTimeUpdate, BufferedFileTimes, PendingWriteTime};
 
 use crate::{
-    FilesystemOps, InodeLock, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
-    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
+    FilesystemOps, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate, NamespaceAccess,
+    NodeType, RawSpinLock, RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy,
+    namespace::BindingCheck, path::PathBuf,
 };
 
 bitflags! {
@@ -128,6 +129,19 @@ pub trait NodeOps: Send + Sync + 'static {
     /// expose shared inode state here so page caches and other VFS extensions
     /// stay attached to the inode.
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        None
+    }
+
+    /// Returns an optional identity-retention token that keeps this node's
+    /// `(FilesystemId, InodeId)` stable across dentry or object cache eviction
+    /// and prevents premature inode-number reuse while held.
+    ///
+    /// Backends whose inode numbers already persist without slab-style reuse
+    /// (such as on-disk ext4) return `None`; backends with reusable slab-backed
+    /// inode tables (such as FAT and ramfs) return a token. Returned tokens must
+    /// not hold open file handles, data storage, or strong filesystem/mount
+    /// references that would block unlink retirement or unmount.
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
         None
     }
 
@@ -1118,6 +1132,12 @@ impl DirEntry {
             Some(state) => state.lock(),
             None => self.0.user_data.lock(),
         }
+    }
+
+    /// Returns an optional token retaining this node's `(FilesystemId, InodeId)`
+    /// across dentry cache eviction and re-lookup while linked.
+    pub fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        self.0.node.retain_inode_identity()
     }
 
     /// Returns the extended attribute `name`, or [`VfsError::OperationNotSupported`]

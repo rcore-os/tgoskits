@@ -335,8 +335,8 @@ impl Location {
                     is_dir,
                     trailing_slash,
                     policy,
-                    |_| {},
                 )?
+                .outcome
                 .status;
         }
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
