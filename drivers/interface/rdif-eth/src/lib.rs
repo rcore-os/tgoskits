@@ -119,6 +119,24 @@ impl From<dma_api::DmaAccessError> for NetError {
     }
 }
 
+#[derive(Debug)]
+struct DmaHandoffRollbackError {
+    handoff: NetError,
+    rollback: NetError,
+}
+
+impl fmt::Display for DmaHandoffRollbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "DMA handoff failed: {}; restoring CPU ownership also failed: {}",
+            self.handoff, self.rollback
+        )
+    }
+}
+
+impl core::error::Error for DmaHandoffRollbackError {}
+
 // ---------------------------------------------------------------------------
 // DMA buffer helpers
 // ---------------------------------------------------------------------------
@@ -424,6 +442,26 @@ impl DmaBuffer {
         self.buffer
             .prepare_prefix_for_device(self.len)
             .map_err(NetError::from)
+    }
+
+    /// Prepares this buffer for DMA and transfers its ownership to the device.
+    ///
+    /// If the ownership transition fails after preparation, restores CPU
+    /// ownership before returning. A failed restoration is retained in the
+    /// returned error rather than discarded.
+    pub fn prepare_and_mark_in_flight(&self) -> Result<(), NetError> {
+        self.prepare_for_device()?;
+        if let Err(handoff) = self.buffer.mark_in_flight() {
+            let handoff = NetError::from(handoff);
+            return match self.buffer.rollback_to_cpu() {
+                Ok(()) => Err(handoff),
+                Err(rollback) => Err(NetError::Other(Box::new(DmaHandoffRollbackError {
+                    handoff,
+                    rollback: NetError::from(rollback),
+                }))),
+            };
+        }
+        Ok(())
     }
 
     /// Transitions a prepared token into hardware-owned state prior to doorbell publication.

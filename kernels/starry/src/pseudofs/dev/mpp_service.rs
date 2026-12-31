@@ -17,7 +17,9 @@ use core::{ffi::c_int, mem::size_of};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
-use dma_api::{DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch};
+use dma_api::{
+    DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch, RetireBatchError,
+};
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
@@ -47,6 +49,7 @@ struct DeviceEngine {
     dma: DeviceDma,
     pool: DmaAccessPool,
     pending: Option<PublishedBatch>,
+    retirement_error: Option<RetireBatchError>,
     quarantined: bool,
 }
 
@@ -235,6 +238,7 @@ fn run_decode(
             dma: dma.clone(),
             pool,
             pending: None,
+            retirement_error: None,
             quarantined: false,
         });
     }
@@ -422,6 +426,9 @@ where
 }
 
 fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
+    if let Some(error) = &engine.retirement_error {
+        return Err(retirement_errno(error.error()));
+    }
     let Some(batch) = engine.pending.take() else {
         return Ok(());
     };
@@ -431,10 +438,33 @@ fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
     if let Err(error) = unsafe { engine.pool.retire_batch_after_stop(batch) } {
         engine.pool.quarantine_backings();
         engine.quarantined = true;
-        log::error!("mpp: JPEG DMA batch retirement failed: {error}");
-        return Err(map_access_error(error));
+        log::error!("mpp: JPEG DMA batch retirement failed: {}", error.error());
+        // Batch validation rejects ownership or generation, not hardware stop.
+        // Preserve the original token and cause rather than claiming release.
+        let errno = retirement_errno(error.error());
+        engine.retirement_error = Some(error);
+        return Err(errno);
     }
     Ok(())
+}
+
+fn retirement_errno(error: &DmaAccessError) -> VfsError {
+    // Keep the Linux errno mapping while borrowing the retained failure cause.
+    match error {
+        DmaAccessError::Dma(dma_api::DmaError::NoMemory) => VfsError::NoMemory,
+        DmaAccessError::Dma(dma_api::DmaError::NoIova) | DmaAccessError::IdExhausted => {
+            VfsError::StorageFull
+        }
+        DmaAccessError::Dma(dma_api::DmaError::MappingFailed | dma_api::DmaError::UnmapFailed)
+        | DmaAccessError::Closed
+        | DmaAccessError::Quarantined
+        | DmaAccessError::RetirementFailed => VfsError::Io,
+        DmaAccessError::Busy | DmaAccessError::Full => VfsError::ResourceBusy,
+        DmaAccessError::Unsupported(_) | DmaAccessError::CpuAccessUnsupported => {
+            VfsError::OperationNotSupported
+        }
+        _ => VfsError::InvalidInput,
+    }
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -532,6 +562,43 @@ mod tests {
         assert_eq!(storage.to_cpu_syncs(), 0);
     }
 
+    #[test]
+    fn rejected_retirement_retains_cause_and_recoverable_batch() {
+        let mut owner = new_test_engine();
+        let mut other = new_test_engine();
+        let storage = TestStorage::new(4096, 0x1000_0000);
+        let mapping = import_test_mapping(&owner, &storage);
+        let batch = owner
+            .pool
+            .prepare_batch(&[(&mapping, DmaDirection::Bidirectional)])
+            .unwrap()
+            .publish()
+            .unwrap();
+        other.pending = Some(batch);
+
+        // The model batch was never handed to hardware, so it is stopped.
+        assert_eq!(retire_pending(&mut other), Err(VfsError::InvalidInput));
+        assert_eq!(retire_pending(&mut other), Err(VfsError::InvalidInput));
+        assert!(other.quarantined);
+        assert_eq!(owner.pool.stats().active_leases, 1);
+        assert_eq!(owner.pool.stats().retired_batches, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+        assert!(matches!(
+            storage.gate.try_cpu_access(),
+            Err(DmaAccessError::Busy)
+        ));
+        let error = other.retirement_error.take().unwrap();
+        assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+        let (reason, batch) = error.into_parts();
+        assert!(matches!(reason, DmaAccessError::WrongOwner));
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { owner.pool.retire_batch_after_stop(batch) }.unwrap();
+        assert_eq!(owner.pool.stats().active_leases, 0);
+        assert_eq!(owner.pool.stats().retired_batches, 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+        assert!(storage.gate.try_cpu_access().is_ok());
+    }
+
     fn new_test_engine() -> DeviceEngine {
         let info = DmaDeviceInfo::new(
             DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
@@ -544,6 +611,7 @@ mod tests {
             dma,
             pool,
             pending: None,
+            retirement_error: None,
             quarantined: false,
         }
     }

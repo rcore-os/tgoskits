@@ -744,7 +744,7 @@ fn validate_scatter_buffers(
         ));
     }
     let info = device.info();
-    let reachability = DmaConstraints::new(effective.addr_mask);
+    let reachability = DmaConstraints::new(effective.max_dma_addr);
     let mut total = 0usize;
     for buffer in buffers {
         if !buffer.belongs_to(device) || buffer.domain_id() != info.domain() {

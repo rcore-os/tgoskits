@@ -238,12 +238,12 @@ impl Sdhci {
             return Err(Error::UnsupportedCommand);
         }
         let hardware_mask = if self.supports_64bit_system_addressing() {
-            dma.info().constraints().addr_mask
+            dma.info().constraints().max_dma_addr
         } else {
-            dma.info().constraints().addr_mask.min(u32::MAX as u64)
+            dma.info().constraints().max_dma_addr.min(u32::MAX as u64)
         };
         let mut constraints = dma.info().constraints();
-        constraints.addr_mask = hardware_mask;
+        constraints.max_dma_addr = hardware_mask;
         constraints.align = constraints.align.max(4);
         let dma = dma.with_constraints(constraints);
         let use_64bit = hardware_mask > u32::MAX as u64 && self.supports_64bit_system_addressing();

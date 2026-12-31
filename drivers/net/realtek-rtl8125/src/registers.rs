@@ -423,10 +423,10 @@ impl Regs {
         );
     }
 
-    pub fn configure_cplus(&self, dma_mask: u64) {
+    pub fn configure_cplus(&self, max_dma_addr: u64) {
         let mut value = (self.regs().cplus_cmd.get() & CPLUS_CMD_KEEP_MASK)
             | CPLUS_CMD::PCI_MULTIPLE_RW::SET.value;
-        if dma_mask > u32::MAX as u64 {
+        if max_dma_addr > u32::MAX as u64 {
             value |= CPLUS_CMD::PCI_DAC::SET.value;
         }
         self.regs().cplus_cmd.set(value);

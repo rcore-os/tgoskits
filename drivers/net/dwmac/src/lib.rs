@@ -171,10 +171,7 @@ impl Dwmac {
 
         let features = HwFeatures::decode(regs.read(GMAC_HW_FEATURE0), regs.read(GMAC_HW_FEATURE1));
         let mut constraints = dma.info().constraints();
-        constraints.addr_mask &= features.dma_addr_mask();
-        if constraints.addr_mask == 0 {
-            return Err(Error::InvalidDmaConstraints);
-        }
+        constraints.max_dma_addr = constraints.max_dma_addr.min(features.dma_addr_mask());
         let dma = dma.with_constraints(constraints);
 
         let csr_code = mdio_csr_clock_code(config.csr_clk_hz);

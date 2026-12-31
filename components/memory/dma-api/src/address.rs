@@ -292,7 +292,7 @@ impl DirectWindows {
         if !align.is_power_of_two() {
             return Err(DmaError::DirectAlignUnsupported { align });
         }
-        let device_limit = constraints.addr_mask;
+        let device_limit = constraints.max_dma_addr;
         Ok(self.windows.iter().filter_map(move |window| {
             let dma_start = window.dma_start().as_u64();
             if dma_start > device_limit {

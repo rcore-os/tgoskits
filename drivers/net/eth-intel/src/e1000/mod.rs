@@ -278,7 +278,7 @@ impl ITxQueue for E1000Queue<TxDesc> {
 
     fn config(&self) -> QueueConfig {
         QueueConfig {
-            dma_mask: self.dma.info().constraints().addr_mask,
+            dma_mask: self.dma.info().constraints().max_dma_addr,
             align: 16,
             buf_size: MAX_PACKET,
             ring_size: QUEUE_SIZE,
@@ -311,11 +311,7 @@ impl ITxQueue for E1000Queue<TxDesc> {
         if self.buffers[idx].is_some() || next == hw_head {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
 
@@ -355,7 +351,7 @@ impl IRxQueue for E1000Queue<RxDesc> {
 
     fn config(&self) -> QueueConfig {
         QueueConfig {
-            dma_mask: self.dma.info().constraints().addr_mask,
+            dma_mask: self.dma.info().constraints().max_dma_addr,
             align: 16,
             buf_size: MAX_PACKET,
             ring_size: QUEUE_SIZE,
@@ -387,11 +383,7 @@ impl IRxQueue for E1000Queue<RxDesc> {
         if self.buffers[idx].is_some() || next == hw_head {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
 

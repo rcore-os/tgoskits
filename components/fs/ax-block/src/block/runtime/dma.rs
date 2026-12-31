@@ -392,32 +392,7 @@ fn narrowed_constraints(
     if !is_allocation_period(capability.boundary) || !is_allocation_period(declared.boundary) {
         return Err(BlkError::InvalidRequest);
     }
-    Ok(DmaConstraints {
-        // The mask is intersected instead of replaced: the bitwise AND cannot
-        // exceed either input, so the result is no wider than what the device
-        // and the queue declare, whether a backend compares addresses bit by
-        // bit or by their numeric last address.
-        addr_mask: capability.addr_mask & declared.addr_mask,
-        // Powers of two nest, so the stricter value of each pair satisfies
-        // both declarations.
-        align: capability.align.max(declared.align),
-        boundary: stricter(capability.boundary, declared.boundary),
-        max_segment_size: stricter(capability.max_segment_size, declared.max_segment_size),
-        max_segments: stricter(capability.max_segments, declared.max_segments),
-    })
-}
-
-/// Reports whether an optional allocation period is usable on its own.
-fn is_allocation_period(period: Option<usize>) -> bool {
-    period.is_none_or(usize::is_power_of_two)
-}
-
-/// Returns the tighter of two optional upper bounds.
-fn stricter<T: Ord>(capability: Option<T>, declared: Option<T>) -> Option<T> {
-    match (capability, declared) {
-        (Some(capability), Some(declared)) => Some(capability.min(declared)),
-        (bound, None) | (None, bound) => bound,
-    }
+    Ok(capability.intersect(declared))
 }
 
 #[cfg(test)]

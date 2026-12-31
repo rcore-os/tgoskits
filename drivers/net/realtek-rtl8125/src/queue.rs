@@ -194,11 +194,7 @@ impl Rtl8125TxQueue {
         else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         self.desc.set_cpu(idx, desc);
@@ -329,11 +325,7 @@ impl IRxQueue for Rtl8125RxQueue {
         if self.buffers[idx].is_some() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
 
@@ -465,11 +457,7 @@ impl Rtl8125RxQueue {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         let ring_end = idx == QUEUE_SIZE - 1;

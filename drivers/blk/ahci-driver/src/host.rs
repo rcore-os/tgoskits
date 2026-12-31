@@ -152,7 +152,7 @@ impl AhciHost {
             hba.max_ports(),
             hba.implemented_ports(),
             hba.command_slots(),
-            dma.info().constraints().addr_mask
+            dma.info().constraints().max_dma_addr
         );
         Ok(Self {
             name,
@@ -612,7 +612,7 @@ fn narrow_dma_capability(dma: &DeviceDma, hba_mask: u64) -> DeviceDma {
         .max_segment_size
         .map_or(MAX_TRANSFER_BYTES, |limit| limit.min(MAX_TRANSFER_BYTES));
     dma.with_constraints(DmaConstraints {
-        addr_mask: current.addr_mask.min(hba_mask),
+        max_dma_addr: current.max_dma_addr.min(hba_mask),
         align: current.align.max(2),
         boundary: current.boundary,
         max_segment_size: Some(max_segment_size),
@@ -655,7 +655,7 @@ mod tests {
             constraints: dma_api::DmaConstraints,
             layout: core::alloc::Layout,
         ) -> Option<dma_api::DmaAllocHandle> {
-            assert_eq!(constraints.addr_mask, u64::MAX);
+            assert_eq!(constraints.max_dma_addr, u64::MAX);
             assert!(layout.align() >= constraints.align);
             // SAFETY: The nonzero DMA layout is allocated with its requested
             // alignment and retained until the paired deallocation below.

@@ -127,7 +127,7 @@ impl<H: CompletionIrqRearmHost + Send + 'static> AicRdifDevice<H> {
             .map_err(|_| AicRdifError::DmaUnavailable)?
             .info()
             .constraints()
-            .addr_mask;
+            .max_dma_addr;
         Ok(Self {
             host,
             options,

@@ -102,14 +102,7 @@ impl<'a> DirectPagePlan<'a> {
             .ok_or(DmaError::DirectLengthTooLarge {
                 len: transfer.get(),
             })?;
-        if let Some(max) = constraints.max_segment_size
-            && layout.size() > max
-        {
-            return Err(DmaError::SegmentTooLarge {
-                size: layout.size(),
-                max,
-            });
-        }
+        constraints.validate_range(DmaAddr::from(0), layout.size())?;
         let boundary = constraints
             .boundary
             .map(|period| boundary_period(period, layout.size()))
@@ -421,7 +414,7 @@ mod tests {
         let trimmed = DirectPagePlan::new(
             &windows,
             DmaConstraints {
-                addr_mask: 0x8000_1FFF,
+                max_dma_addr: 0x8000_1FFF,
                 ..constraints()
             },
             layout(PAGE_SIZE_4K, PAGE_SIZE_4K),

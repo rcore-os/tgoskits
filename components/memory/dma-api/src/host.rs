@@ -1,5 +1,6 @@
 //! Host-only coherent allocation tracking for descriptor lifetime tests.
 use alloc::alloc::{alloc_zeroed, dealloc};
+use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull, sync::atomic::{AtomicUsize, Ordering}};
 
 use super::*;
 

@@ -328,7 +328,7 @@ impl Rtl8125 {
         self.mac = self.read_mac_address()?;
         self.set_mac_address(self.mac);
         self.regs
-            .configure_cplus(self.dma.info().constraints().addr_mask);
+            .configure_cplus(self.dma.info().constraints().max_dma_addr);
         self.rx_filter.write_default();
         self.regs.write_default_tx_config();
         self.regs.write_rx_max_size(RX_BUF_SIZE as u16 + 1);
@@ -434,7 +434,7 @@ impl NetDevice for Rtl8125 {
             regs,
             desc: ManuallyDrop::new(tx_desc),
             dma: dma.clone(),
-            dma_mask: dma.info().constraints().addr_mask,
+            dma_mask: dma.info().constraints().max_dma_addr,
             start: queue_start.clone(),
             stop: stop.clone(),
             buffers: core::array::from_fn(|_| None),
@@ -460,7 +460,7 @@ impl NetDevice for Rtl8125 {
         let rx = Rtl8125RxQueue {
             regs,
             desc: ManuallyDrop::new(rx_desc),
-            dma_mask: dma.info().constraints().addr_mask,
+            dma_mask: dma.info().constraints().max_dma_addr,
             dma,
             start: queue_start.clone(),
             stop: stop.clone(),

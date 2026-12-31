@@ -1024,10 +1024,10 @@ fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
     );
 
     // SAFETY: No real device can observe this batch, including on failure.
-    assert!(matches!(
-        unsafe { replacement.retire_batch_after_stop(published) },
-        Err(DmaAccessError::WrongOwner)
-    ));
+    let error = unsafe { replacement.retire_batch_after_stop(published) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+    let (reason, published) = error.into_parts();
+    assert!(matches!(reason, DmaAccessError::WrongOwner));
     assert_eq!(pool.records().len(), 1);
     assert_eq!(replacement.records().len(), 1);
     drop(replacement_batch);
@@ -1042,15 +1042,19 @@ fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
     assert_eq!(storage.cache_ops().len(), 1);
     assert_eq!(other_storage.cache_ops().len(), 1);
 
-    for pool in [&mut pool, &mut replacement] {
-        pool.quarantine();
-        let record = pool.records().next().unwrap();
-        assert_eq!(record.state(), DmaAccessState::Quarantined);
-        let id = record.id().clone();
-        // SAFETY: Simulated device-wide stop: no address was ever submitted.
-        unsafe { pool.retire_after_stop(&id) }.unwrap();
-        assert_eq!(pool.records().len(), 0);
-    }
+    // SAFETY: Retry with the issuing pool; no DMA was ever submitted.
+    unsafe { pool.retire_batch_after_stop(published) }.unwrap();
+    assert_eq!(pool.records().len(), 0);
+    assert_eq!(storage.cache_ops().len(), 2);
+    assert_eq!(replacement.records().len(), 1);
+
+    replacement.quarantine();
+    let record = replacement.records().next().unwrap();
+    assert_eq!(record.state(), DmaAccessState::Quarantined);
+    let id = record.id().clone();
+    // SAFETY: Simulated device-wide stop: no address was ever submitted.
+    unsafe { replacement.retire_after_stop(&id) }.unwrap();
+    assert_eq!(replacement.records().len(), 0);
 }
 
 fn shared_view(

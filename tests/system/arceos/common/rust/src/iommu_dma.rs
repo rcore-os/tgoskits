@@ -264,7 +264,7 @@ fn verify_shared_iommu_testdev_transfer(
     // permissions explicitly, then lease only the operation we will perform.
     if !matches!(
         buffer.attach_with_owner(dma, DmaDirection::FromDevice, ()),
-        Err(dma_api::DmaAccessError::Unsupported(_))
+        Err(dma_api::DmaAccessError::Dma(dma_api::DmaError::Unsupported(_)))
     ) {
         return Err("SMMUv3 accepted an unrepresentable write-only shared binding");
     }

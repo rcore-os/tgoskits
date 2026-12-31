@@ -85,7 +85,7 @@ pub enum DmaDomainId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaConstraints {
     /// Inclusive maximum device-visible address accepted by the device.
-    pub addr_mask: u64,
+    pub max_dma_addr: u64,
     /// Minimum required alignment of the DMA address in bytes.
     pub align: usize,
     /// Optional byte boundary that a single DMA segment must not cross.
@@ -112,10 +112,10 @@ pub enum DmaCoherency {
 
 impl DmaConstraints {
     /// Creates constraints that accept addresses up to and including
-    /// `addr_mask` with byte alignment and no boundary or segment-size limit.
-    pub const fn new(addr_mask: u64) -> Self {
+    /// `max_dma_addr` with byte alignment and no boundary or segment-size limit.
+    pub const fn new(max_dma_addr: u64) -> Self {
         Self {
-            addr_mask,
+            max_dma_addr,
             align: 1,
             boundary: None,
             max_segment_size: None,
@@ -151,6 +151,7 @@ impl DmaConstraints {
         self.max_segments = Some(max_segments);
         self
     }
+
 }
 
 /// Complete device-scoped DMA capability metadata.
@@ -218,6 +219,9 @@ pub enum DmaDirection {
 /// Errors reported while allocating, validating, mapping, or releasing DMA
 /// resources.
 pub enum DmaError {
+    /// The device or backend does not provide a required DMA capability.
+    #[error("unsupported DMA capability: {0}")]
+    Unsupported(&'static str),
     /// The backend could not allocate physical memory for the request.
     #[error("DMA allocation failed")]
     NoMemory,

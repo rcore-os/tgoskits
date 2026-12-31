@@ -55,16 +55,32 @@ fn batch_generation_exhaustion_retires_batch_slot_without_wrapping() {
     let mapping = make_mapping(&pool, 64);
 
     pool.batches[0].next_generation = u64::MAX;
-    let batch = pool.prepare_batch(&[]).unwrap().publish().unwrap();
-    assert_eq!(batch.slot(), 0);
-    assert_eq!(batch.generation(), u64::MAX);
+    let before = pool.stats();
+    drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
+    assert_eq!(pool.batches[0].next_generation, u64::MAX);
+    assert_eq!(pool.stats(), before);
 
-    // SAFETY: Empty batch has no hardware DMA.
+    let batch = pool
+        .prepare_batch(&[(&mapping, DmaDirection::ToDevice)])
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(batch.slot(), Some(0));
+    assert_eq!(batch.generation(), Some(u64::MAX));
+
+    // SAFETY: Test fixture submits no hardware DMA.
     unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
     assert!(matches!(pool.batches[0].state, BatchSlotState::Exhausted));
     assert_eq!(pool.batch_free_head, None);
     assert_eq!(pool.stats().exhausted_batches, 1);
     assert_eq!(pool.stats().free_batches, 0);
+    let before = pool.stats();
+    let empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
+    assert_eq!(empty.slot(), None);
+    assert_eq!(empty.generation(), None);
+    // SAFETY: Empty batches have no hardware DMA.
+    unsafe { pool.retire_batch_after_stop(empty) }.unwrap();
+    assert_eq!(pool.stats(), before);
 
     assert!(matches!(
         pool.prepare_batch(&[(&mapping, DmaDirection::ToDevice)]),
@@ -103,11 +119,16 @@ fn batch_partial_individual_retire_rejects_whole_batch_retire() {
     assert_eq!(pool.stats().active_batches, 1);
 
     // SAFETY: Verifies partial retirement prevents blind whole-batch retirement.
-    assert!(matches!(
-        unsafe { pool.retire_batch_after_stop(batch) },
-        Err(DmaAccessError::UnknownLease)
-    ));
-    assert_eq!(pool.stats().rejected_stale_or_unknown, 1);
+    let error = unsafe { pool.retire_batch_after_stop(batch) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::UnknownLease));
+    let (reason, batch) = error.into_parts();
+    assert!(matches!(reason, DmaAccessError::UnknownLease));
+    // Retrying the intact token must still reject without releasing the survivor.
+    // SAFETY: Test fixture submits no hardware DMA.
+    let error = unsafe { pool.retire_batch_after_stop(batch) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::UnknownLease));
+    drop(error);
+    assert_eq!(pool.stats().rejected_stale_or_unknown, 2);
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);
 

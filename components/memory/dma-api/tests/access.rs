@@ -373,10 +373,10 @@ fn multiple_active_batches_retire_out_of_order_and_reject_stale_or_cross_pool_id
         Err(DmaAccessError::WrongOwner)
     ));
     // SAFETY: Verifies cross-pool batch rejection.
-    assert!(matches!(
-        unsafe { pool.retire_batch_after_stop(other_batch) },
-        Err(DmaAccessError::WrongOwner)
-    ));
+    let error = unsafe { pool.retire_batch_after_stop(other_batch) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+    let (reason, other_batch) = error.into_parts();
+    assert!(matches!(reason, DmaAccessError::WrongOwner));
     assert_eq!(pool.stats().rejected_wrong_owner, 2);
     assert_eq!(other_pool.stats().active_leases, 1);
 
@@ -390,7 +390,7 @@ fn multiple_active_batches_retire_out_of_order_and_reject_stale_or_cross_pool_id
     // SAFETY: Drain remaining test batches.
     unsafe { pool.retire_batch_after_stop(batch_c) }.unwrap();
     // SAFETY: Drain other pool before drop.
-    unsafe { other_pool.retire_after_stop(&other_id) }.unwrap();
+    unsafe { other_pool.retire_batch_after_stop(other_batch) }.unwrap();
     assert_pool_invariants(&pool, true);
     assert_pool_invariants(&other_pool, true);
 }
@@ -552,20 +552,44 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
 
     // No lease exists to recover a lost empty token. It must never tie up
     // the only batch slot or prevent the next real submission.
-    drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
+    let before = pool.stats();
+    let ((), allocs, bytes) = measure_allocs(|| {
+        drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
+        drop(pool.prepare_batch(&[]).unwrap());
+    });
+    assert_eq!((allocs, bytes), (0, 0));
+    assert_eq!(pool.stats(), before);
     let empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
+    assert_eq!(empty.pool_id(), pool.stats().pool_id);
+    assert_eq!(empty.slot(), None);
+    assert_eq!(empty.generation(), None);
+    let mut wrong_pool = DmaAccessPool::new(dev.clone(), nz(1)).unwrap();
+    // SAFETY: Empty batches have no hardware DMA.
+    let error = unsafe { wrong_pool.retire_batch_after_stop(empty) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+    assert_eq!(wrong_pool.stats().rejected_wrong_owner, 1);
+    let (_, empty) = error.into_parts();
     assert_eq!(pool.stats().active_leases, 0);
     assert_eq!(pool.stats().active_batches, 0);
     // SAFETY: Empty batch has no hardware DMA.
     unsafe { pool.retire_batch_after_stop(empty) }.unwrap();
     assert_eq!(pool.stats().active_batches, 0);
-    assert_eq!(pool.stats().retired_batches, 1);
+    assert_eq!(pool.stats().retired_batches, 0);
+    assert_eq!(pool.stats().published_batches, 0);
+    assert_eq!(pool.stats().cancelled_batches, 0);
 
     let lost = pool
         .prepare_batch(&[(&mapping, DmaDirection::ToDevice)])
         .unwrap()
         .publish()
         .unwrap();
+    assert_eq!(lost.slot(), Some(0));
+    assert_eq!(lost.generation(), Some(1));
+    let before = pool.stats();
+    let empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
+    // SAFETY: Empty batches have no hardware DMA, even with a real batch live.
+    unsafe { pool.retire_batch_after_stop(empty) }.unwrap();
+    assert_eq!(pool.stats(), before);
     drop(lost);
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);
@@ -575,7 +599,7 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     unsafe { pool.retire_after_stop(&id) }.unwrap();
     assert_eq!(pool.stats().active_leases, 0);
     assert_eq!(pool.stats().active_batches, 0);
-    assert_eq!(pool.stats().retired_batches, 2);
+    assert_eq!(pool.stats().retired_batches, 1);
     assert_pool_invariants(&pool, true);
 }
 

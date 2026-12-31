@@ -9,7 +9,7 @@ use core::{
 
 use dma_api::{
     DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaDomainId, DmaError, DmaMapping,
-    DmaMappingBacking, PreparedBatch, PublishedBatch,
+    DmaMappingBacking, PreparedBatch, PublishedBatch, RetireBatchError,
 };
 use rdif_blit::{
     BlitCompletion, BlitError, BlitOperation, BlitSubmission, Completion, OperationId, Submission,
@@ -40,6 +40,7 @@ pub(super) struct NativeBlit {
     pool: DmaAccessPool,
     command: Option<DmaMapping>,
     pending: Option<Pending>,
+    retirement_error: Option<RetireBatchError>,
 }
 
 struct Pending {
@@ -102,6 +103,7 @@ impl NativeBlit {
             pool,
             command: None,
             pending: None,
+            retirement_error: None,
         })
     }
 
@@ -229,7 +231,8 @@ impl NativeBlit {
     unsafe fn retire_batch(&mut self, batch: PublishedBatch) {
         // SAFETY: the caller proved non-publication or completion for the whole batch.
         if let Err(error) = unsafe { self.pool.retire_batch_after_stop(batch) } {
-            log::error!("RGA2 could not retire DMA batch: {error}");
+            log::error!("RGA2 could not retire DMA batch: {}", error.error());
+            self.retirement_error = Some(error);
             self.pool.quarantine_backings();
         }
     }
@@ -605,6 +608,40 @@ mod tests {
         assert_eq!(stats.active_leases, 0);
         assert_eq!(storage.to_device_syncs(), 1);
         assert_eq!(storage.to_cpu_syncs(), 1);
+    }
+
+    #[test]
+    fn rejected_retirement_retains_cause_and_recoverable_batch() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let mut owner = DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&owner, &dma, &storage, DmaDirection::Bidirectional);
+        let batch = owner
+            .prepare_batch(&[(&mapping, DmaDirection::Bidirectional)])
+            .unwrap()
+            .publish()
+            .unwrap();
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { native.retire_batch(batch) };
+        assert!(native.pool.is_closed());
+        assert_eq!(owner.stats().active_leases, 1);
+        assert_eq!(owner.stats().retired_batches, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+        assert!(matches!(
+            storage.gate.try_cpu_access(),
+            Err(DmaAccessError::Busy)
+        ));
+        let error = native.retirement_error.take().unwrap();
+        assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+        let (reason, batch) = error.into_parts();
+        assert!(matches!(reason, DmaAccessError::WrongOwner));
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { owner.retire_batch_after_stop(batch) }.unwrap();
+        assert_eq!(owner.stats().active_leases, 0);
+        assert_eq!(owner.stats().retired_batches, 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+        assert!(storage.gate.try_cpu_access().is_ok());
     }
 
     fn new_direct_dma() -> DeviceDma {

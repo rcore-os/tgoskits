@@ -39,7 +39,7 @@ impl Ring {
             buffers: array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
-            dma_mask: dma.info().constraints().addr_mask,
+            dma_mask: dma.info().constraints().max_dma_addr,
             stop,
             exposed: false,
         })
@@ -169,11 +169,7 @@ impl ITxQueue for TxQueue {
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         self.ring.publish(
@@ -238,11 +234,7 @@ impl IRxQueue for RxQueue {
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         self.ring.publish(buffer, 0, 1 << 24 | 1 << 30);

@@ -34,8 +34,9 @@ use core::{alloc::Layout, any::Any, mem::MaybeUninit, num::NonZeroUsize, ptr::No
 use ax_alloc::{OwnedPages, PageSegment};
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use dma_api::{
-    DeviceDma, DirectWindows, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-    DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
+    CacheOps, DeviceDma, DirectWindows, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding,
+    DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError,
+    DmaMapHandle, DmaPhysAddr, DmaStreaming,
 };
 use mbarrier::mb;
 
@@ -129,6 +130,240 @@ struct DirectDma {
     bounds: DmaConstraints,
 }
 
+/// Unpublished streaming storage and the addresses derived from its owner.
+struct BounceAllocation {
+    cpu: NonNull<u8>,
+    device: DmaAddr,
+    owner: Box<BouncePages>,
+}
+
+// SAFETY: successful handles retain their unique backing until retirement;
+// failed retirement leaves the backing quarantined instead of reusing it.
+unsafe impl DmaAllocation for DirectDma {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE_4K
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        if layout.size() == 0 {
+            return Ok(empty_handle(layout));
+        }
+        self.require_cache_maintenance()?;
+        let constraints = self.constrain(constraints, layout.size())?;
+        self.allocate_write_back(constraints, layout)
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        if handle.size() == 0 {
+            // No page and no record exist for a zero-sized request.
+            return Ok(());
+        }
+        // SAFETY: the handle was created by `allocate_write_back`, which owns the
+        // only release record of these pages.
+        // A recovered record releases the pages through `Drop`; a handle of another
+        // path matches no record, so its owner stays alive and the pages stay
+        // quarantined instead of being freed through the wrong protocol.
+        unsafe { handle.into_backend_owner::<WriteBackPages>() }
+            .map(drop)
+            .map_err(|_| DmaError::UnmapFailed)
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        if layout.size() == 0 {
+            return Ok(empty_handle(layout));
+        }
+        // A non-cacheable allocation is ready once the platform mapping exists, so
+        // the write-back maintenance requirement does not apply to it.
+        let constraints = self.constrain(constraints, layout.size())?;
+        self.allocate_non_cacheable(constraints, layout)
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        // SAFETY: the caller has retired all access to this handle.
+        unsafe { release_nc(handle) }
+    }
+}
+
+// SAFETY: mappings retain their device backing until retirement, and borrowed
+// caller buffers remain separate from any translation retained on failure.
+unsafe impl DmaStreaming for DirectDma {
+    unsafe fn map_streaming(
+        &self,
+        constraints: DmaConstraints,
+        addr: NonNull<u8>,
+        size: NonZeroUsize,
+        _direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        let align = constraints.align.max(1);
+        let layout = Layout::from_size_align(size.get(), align)?;
+        // A mapping is a device range like any other, so the bounds from binding still
+        // cap it: a restricted capability cannot obtain a wider mask, alignment or
+        // boundary by mapping a borrowed buffer.
+        let constraints = self.constrain(constraints, size.get())?;
+        self.require_cache_maintenance()?;
+        let BounceAllocation {
+            cpu: bounce,
+            device: dma_addr,
+            owner,
+        } = self.allocate_bounce(constraints, layout)?;
+        // SAFETY: `bounce` is the CPU mapping of the bounce owner moved into this
+        // handle, and `addr` stays caller-owned for the mapping lifetime by the
+        // `DmaStreaming` contract. The handle publishes the bounce pages as its device
+        // buffer, so the borrowed source never reaches the device and never has to
+        // survive a failed release.
+        Ok(unsafe { DmaMapHandle::new_with_owner(addr, dma_addr, layout, Some(bounce), owner) })
+    }
+
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
+        // A mapping is released without copying: the sync protocol already moved the
+        // bytes in the declared direction.
+        //
+        // SAFETY: the handle was created by `map_streaming`, which owns the only
+        // release record of its bounce pages.
+        unsafe { handle.into_backend_owner::<BouncePages>() }
+            .map(drop)
+            .map_err(|_| DmaError::UnmapFailed)
+    }
+}
+
+impl DmaBinding for DirectDma {
+    fn domain_id(&self) -> DmaDomainId {
+        // The windows translate physical addresses into device addresses, but the
+        // backend installs no translation of its own: the device still reaches
+        // memory, not an IOMMU domain.
+        DmaDomainId::Direct
+    }
+
+    fn direct_placement(
+        &self,
+        size: NonZeroUsize,
+        constraints: DmaConstraints,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        Ok((&self.windows, self.constrain(constraints, size.get())?))
+    }
+}
+
+impl DmaCache for DirectDma {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        crate::klib::dma_has_cache_maintenance().then_some(self)
+    }
+
+    unsafe fn sync_alloc_for_device(
+        &self,
+        handle: &DmaAllocHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+    ) {
+        if size == 0 {
+            return;
+        }
+        // The range starts inside a page-owned allocation aligned to a whole page, so
+        // every cache line it touches belongs to this allocation and an invalidate
+        // can never discard another owner's dirty data.
+        // SAFETY: the caller supplies an in-bounds range of this live handle.
+        let addr = unsafe { handle.as_ptr().add(offset) };
+        // SAFETY: the caller grants exclusive ownership of this valid handle range.
+        match direction {
+            // A device that only reads cannot replace memory, so writing the CPU's
+            // dirty lines back is enough and discarding them would only cost the CPU
+            // its copy.
+            DmaDirection::ToDevice => unsafe { self.flush(addr, size) },
+            // A write-capable device may replace any byte of the range, and the range
+            // can start or end inside a line whose remaining bytes are still
+            // CPU-owned, so the line reaches memory before it is dropped.
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
+                unsafe { self.flush_invalidate(addr, size) }
+            }
+        }
+    }
+
+    unsafe fn sync_map_for_device(
+        &self,
+        handle: &DmaMapHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+        coherency: DmaCoherency,
+    ) {
+        if size == 0 {
+            return;
+        }
+        // Every streaming mapping of this backend is served by its own bounce pages.
+        // A handle without them breaks that invariant, and maintaining the caller's
+        // buffer instead would move data no device ever reads.
+        let bounce = handle
+            .bounce_ptr()
+            .expect("direct DMA streaming handles always own bounce pages");
+        // SAFETY: the caller supplies an in-bounds range of the owned bounce extent.
+        let device_view = unsafe { bounce.add(offset) };
+        if matches!(
+            direction,
+            DmaDirection::ToDevice | DmaDirection::Bidirectional
+        ) {
+            // SAFETY: the caller keeps the source range live and exclusively owned.
+            let source = unsafe { handle.as_ptr().add(offset) };
+            // SAFETY: both pointers cover `size` valid bytes of this mapping, and the
+            // bounce allocation is separate from the caller's buffer.
+            unsafe {
+                device_view
+                    .as_ptr()
+                    .copy_from_nonoverlapping(source.as_ptr(), size);
+            }
+        }
+        if coherency != DmaCoherency::NonCoherent {
+            return;
+        }
+        // SAFETY: the bounce range is valid and exclusively owned for this transition.
+        if matches!(direction, DmaDirection::ToDevice) {
+            // The device only reads, so publishing the bytes the CPU wrote is enough.
+            unsafe { self.flush(device_view, size) };
+        } else {
+            // A write-capable device may replace any byte of the range, so the
+            // remaining bytes reach memory before the lines are dropped for the
+            // device's writes.
+            unsafe { self.flush_invalidate(device_view, size) };
+        }
+    }
+}
+
+impl CacheOps for DirectDma {
+    unsafe fn flush(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
+        // The barrier orders this CPU's earlier stores before the maintenance
+        // operation; the write-back itself is the platform's real cache operation.
+        mb();
+        crate::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+    }
+
+    unsafe fn invalidate(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
+        crate::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+        mb();
+    }
+
+    unsafe fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
+        mb();
+        crate::klib::dma_cache_clean_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+        mb();
+    }
+}
+
 impl DirectDma {
     /// Intersects one request with the constraint ceiling captured at binding.
     ///
@@ -144,21 +379,12 @@ impl DirectDma {
         transfer: usize,
     ) -> Result<DmaConstraints, DmaError> {
         let align = normalized_align(self.bounds.align)?.max(normalized_align(requested.align)?);
-        let boundary = match (self.bounds.boundary, requested.boundary) {
-            (Some(bounds), Some(requested)) => {
-                Some(period(bounds, transfer)?.min(period(requested, transfer)?))
+        for constraints in [self.bounds, requested] {
+            if let Some(boundary) = constraints.boundary {
+                period(boundary, transfer)?;
             }
-            (Some(bounds), None) => Some(period(bounds, transfer)?),
-            (None, Some(requested)) => Some(period(requested, transfer)?),
-            (None, None) => None,
-        };
-        Ok(DmaConstraints {
-            addr_mask: self.bounds.addr_mask & requested.addr_mask,
-            align,
-            boundary,
-            max_segment_size: narrower(self.bounds.max_segment_size, requested.max_segment_size),
-            max_segments: narrower(self.bounds.max_segments, requested.max_segments),
-        })
+        }
+        Ok(DmaConstraints { align, ..self.bounds.intersect(requested) })
     }
 
     /// Refuses cacheable memory for a non-coherent device without real maintenance.
@@ -169,10 +395,7 @@ impl DirectDma {
     fn require_cache_maintenance(&self) -> Result<(), DmaError> {
         if self.coherency == DmaCoherency::NonCoherent && !crate::klib::dma_has_cache_maintenance()
         {
-            // `DmaError` has no variant for a missing platform capability, so the
-            // request is reported as a mapping failure: no mapping could be
-            // established for this device.
-            return Err(DmaError::MappingFailed);
+            return Err(DmaError::Unsupported("cache maintenance"));
         }
         Ok(())
     }
@@ -250,247 +473,6 @@ impl DirectDma {
     }
 }
 
-/// Unpublished streaming storage and the addresses derived from its owner.
-struct BounceAllocation {
-    cpu: NonNull<u8>,
-    device: DmaAddr,
-    owner: Box<BouncePages>,
-}
-
-impl DmaOp for DirectDma {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE_4K
-    }
-
-    fn domain_id(&self) -> DmaDomainId {
-        // The windows translate physical addresses into device addresses, but the
-        // backend installs no translation of its own: the device still reaches
-        // memory, not an IOMMU domain.
-        DmaDomainId::Direct
-    }
-
-    fn direct_placement(
-        &self,
-        size: NonZeroUsize,
-        constraints: DmaConstraints,
-    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
-        Ok((&self.windows, self.constrain(constraints, size.get())?))
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        unsafe { self.try_alloc_contiguous(constraints, layout) }.ok()
-    }
-
-    unsafe fn try_alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Result<DmaAllocHandle, DmaError> {
-        if layout.size() == 0 {
-            return Ok(empty_handle(layout));
-        }
-        self.require_cache_maintenance()?;
-        let constraints = self.constrain(constraints, layout.size())?;
-        self.allocate_write_back(constraints, layout)
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        // The record is the only release path, so a handle that cannot be matched is
-        // left quarantined; there is no second chance to take it back.
-        let _ = unsafe { self.try_dealloc_contiguous(handle) };
-    }
-
-    unsafe fn try_dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        if handle.size() == 0 {
-            // No page and no record exist for a zero-sized request.
-            return Ok(());
-        }
-        // SAFETY: the handle was created by `allocate_write_back`, which owns the
-        // only release record of these pages.
-        // A recovered record releases the pages through `Drop`; a handle of another
-        // path matches no record, so its owner stays alive and the pages stay
-        // quarantined instead of being freed through the wrong protocol.
-        unsafe { handle.into_backend_owner::<WriteBackPages>() }
-            .map(drop)
-            .map_err(|_| DmaError::UnmapFailed)
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        unsafe { self.try_alloc_coherent(constraints, layout) }.ok()
-    }
-
-    unsafe fn try_alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Result<DmaAllocHandle, DmaError> {
-        if layout.size() == 0 {
-            return Ok(empty_handle(layout));
-        }
-        // A non-cacheable allocation is ready once the platform mapping exists, so
-        // the write-back maintenance requirement does not apply to it.
-        let constraints = self.constrain(constraints, layout.size())?;
-        self.allocate_non_cacheable(constraints, layout)
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        // SAFETY: the caller has retired all access to this handle.
-        unsafe { release_nc(handle) }
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        constraints: DmaConstraints,
-        addr: NonNull<u8>,
-        size: NonZeroUsize,
-        _direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        let align = constraints.align.max(1);
-        let layout = Layout::from_size_align(size.get(), align)?;
-        // A mapping is a device range like any other, so the bounds from binding still
-        // cap it: a restricted capability cannot obtain a wider mask, alignment or
-        // boundary by mapping a borrowed buffer.
-        let constraints = self.constrain(constraints, size.get())?;
-        self.require_cache_maintenance()?;
-        let BounceAllocation {
-            cpu: bounce,
-            device: dma_addr,
-            owner,
-        } = self.allocate_bounce(constraints, layout)?;
-        // SAFETY: `bounce` is the CPU mapping of the bounce owner moved into this
-        // handle, and `addr` stays caller-owned for the mapping lifetime by the
-        // `DmaOp` contract. The handle publishes the bounce pages as its device
-        // buffer, so the borrowed source never reaches the device and never has to
-        // survive a failed release.
-        Ok(unsafe { DmaMapHandle::new_with_owner(addr, dma_addr, layout, Some(bounce), owner) })
-    }
-
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
-        // Once the record is gone nothing else can return the bounce pages, so a
-        // failed release stays quarantined.
-        let _ = unsafe { self.try_unmap_streaming(handle) };
-    }
-
-    unsafe fn try_unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
-        // A mapping is released without copying: the sync protocol already moved the
-        // bytes in the declared direction.
-        //
-        // SAFETY: the handle was created by `map_streaming`, which owns the only
-        // release record of its bounce pages.
-        unsafe { handle.into_backend_owner::<BouncePages>() }
-            .map(drop)
-            .map_err(|_| DmaError::UnmapFailed)
-    }
-
-    fn flush(&self, addr: NonNull<u8>, size: usize) {
-        if size == 0 {
-            return;
-        }
-        // The barrier orders this CPU's earlier stores before the maintenance
-        // operation; the write-back itself is the platform's real cache operation.
-        mb();
-        crate::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-    }
-
-    fn invalidate(&self, addr: NonNull<u8>, size: usize) {
-        if size == 0 {
-            return;
-        }
-        crate::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-        mb();
-    }
-
-    fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
-        if size == 0 {
-            return;
-        }
-        mb();
-        crate::klib::dma_cache_clean_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-        mb();
-    }
-
-    fn sync_alloc_for_device(
-        &self,
-        handle: &DmaAllocHandle,
-        offset: usize,
-        size: usize,
-        direction: DmaDirection,
-    ) {
-        if size == 0 {
-            return;
-        }
-        // The range starts inside a page-owned allocation aligned to a whole page, so
-        // every cache line it touches belongs to this allocation and an invalidate
-        // can never discard another owner's dirty data.
-        let addr = unsafe { handle.as_ptr().add(offset) };
-        match direction {
-            // A device that only reads cannot replace memory, so writing the CPU's
-            // dirty lines back is enough and discarding them would only cost the CPU
-            // its copy.
-            DmaDirection::ToDevice => self.flush(addr, size),
-            // A write-capable device may replace any byte of the range, and the range
-            // can start or end inside a line whose remaining bytes are still
-            // CPU-owned, so the line reaches memory before it is dropped.
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
-                self.flush_invalidate(addr, size)
-            }
-        }
-    }
-
-    fn sync_map_for_device(
-        &self,
-        handle: &DmaMapHandle,
-        offset: usize,
-        size: usize,
-        direction: DmaDirection,
-        coherency: DmaCoherency,
-    ) {
-        if size == 0 {
-            return;
-        }
-        // Every streaming mapping of this backend is served by its own bounce pages.
-        // A handle without them breaks that invariant, and maintaining the caller's
-        // buffer instead would move data no device ever reads.
-        let bounce = handle
-            .bounce_ptr()
-            .expect("direct DMA streaming handles always own bounce pages");
-        let device_view = unsafe { bounce.add(offset) };
-        if matches!(
-            direction,
-            DmaDirection::ToDevice | DmaDirection::Bidirectional
-        ) {
-            let source = unsafe { handle.as_ptr().add(offset) };
-            // SAFETY: both pointers cover `size` valid bytes of this mapping, and the
-            // bounce allocation is separate from the caller's buffer.
-            unsafe {
-                device_view
-                    .as_ptr()
-                    .copy_from_nonoverlapping(source.as_ptr(), size);
-            }
-        }
-        if coherency != DmaCoherency::NonCoherent {
-            return;
-        }
-        if matches!(direction, DmaDirection::ToDevice) {
-            // The device only reads, so publishing the bytes the CPU wrote is enough.
-            self.flush(device_view, size);
-        } else {
-            // A write-capable device may replace any byte of the range, so the
-            // remaining bytes reach memory before the lines are dropped for the
-            // device's writes.
-            self.flush_invalidate(device_view, size);
-        }
-    }
-}
-
 /// Release record of one cacheable contiguous allocation.
 ///
 /// The pages are only dropped: the allocator that served the plan takes them back,
@@ -505,32 +487,6 @@ struct CoherentMapping(Box<dyn NonCacheableDmaOwner>);
 /// Release record of the bounce pages of one streaming mapping.
 struct BouncePages {
     _pages: OwnedPages,
-}
-
-/// Maps a platform refusal onto the error the caller can act on.
-///
-/// Out of memory stays out of memory; every other refusal means the non-cacheable
-/// mapping could not be established, which is a mapping failure rather than a memory
-/// shortage. The platform owner keeps its own quarantine record for the extent.
-fn non_cacheable_error(error: KlibError) -> DmaError {
-    match error {
-        KlibError::NoMemory => DmaError::NoMemory,
-        _ => DmaError::MappingFailed,
-    }
-}
-
-/// Gives a rejected non-cacheable allocation back and reports what happened.
-///
-/// The extent was never published to a device, so releasing it is legal. A failed
-/// release stays quarantined: the platform keeps the extent and the caller learns
-/// that the pages cannot be reused.
-fn release_unpublished(owner: Box<dyn NonCacheableDmaOwner>, error: DmaError) -> DmaError {
-    // SAFETY: the mapping was never handed to a device, and this owner is the only
-    // one that references the extent.
-    match unsafe { owner.release() } {
-        Ok(()) => error,
-        Err(_) => DmaError::CoherentReleaseFailed,
-    }
 }
 
 /// Normalizes and validates one alignment of a [`DmaConstraints`] value.
@@ -562,15 +518,6 @@ fn period(boundary: usize, transfer: usize) -> Result<usize, DmaError> {
         });
     }
     Ok(boundary)
-}
-
-/// Keeps the narrower of two optional limits.
-fn narrower<T: Ord>(bounds: Option<T>, requested: Option<T>) -> Option<T> {
-    match (bounds, requested) {
-        (Some(bounds), Some(requested)) => Some(bounds.min(requested)),
-        (Some(limit), None) | (None, Some(limit)) => Some(limit),
-        (None, None) => None,
-    }
 }
 
 /// Acquire one canonical NC run, then validate its device-specific translation
@@ -646,5 +593,32 @@ pub(super) unsafe fn release_nc(handle: DmaAllocHandle) -> Result<(), DmaError> 
         }
         // The owner is unknown, so nothing here can prove how to release it.
         Err(_) => Err(DmaError::CoherentReleaseFailed),
+    }
+}
+
+/// Maps a platform refusal onto the error the caller can act on.
+///
+/// Missing capabilities and memory exhaustion stay distinct; other refusals mean the non-cacheable
+/// mapping could not be established, which is a mapping failure rather than a memory
+/// shortage. The platform owner keeps its own quarantine record for the extent.
+fn non_cacheable_error(error: KlibError) -> DmaError {
+    match error {
+        KlibError::NoMemory => DmaError::NoMemory,
+        KlibError::Unsupported => DmaError::Unsupported("non-cacheable platform memory"),
+        _ => DmaError::MappingFailed,
+    }
+}
+
+/// Gives a rejected non-cacheable allocation back and reports what happened.
+///
+/// The extent was never published to a device, so releasing it is legal. A failed
+/// release stays quarantined: the platform keeps the extent and the caller learns
+/// that the pages cannot be reused.
+fn release_unpublished(owner: Box<dyn NonCacheableDmaOwner>, error: DmaError) -> DmaError {
+    // SAFETY: the mapping was never handed to a device, and this owner is the only
+    // one that references the extent.
+    match unsafe { owner.release() } {
+        Ok(()) => error,
+        Err(_) => DmaError::CoherentReleaseFailed,
     }
 }

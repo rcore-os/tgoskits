@@ -705,11 +705,7 @@ impl<T: Transport> NetInner<T> {
             Ok(packet) => packet,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         // SAFETY: the header is a read-only constant the device never writes, and
@@ -791,11 +787,7 @@ impl<T: Transport> NetInner<T> {
             Ok(descriptor) => descriptor,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
-        if let Err(error) = buffer.prepare_for_device() {
-            return Err(SubmitError::new(buffer, error));
-        }
-        if let Err(error) = buffer.mark_in_flight() {
-            let _ = buffer.rollback_to_cpu();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
             return Err(SubmitError::new(buffer, error));
         }
         // SAFETY: the descriptor names the device range of this buffer, which

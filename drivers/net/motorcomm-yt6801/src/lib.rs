@@ -119,7 +119,7 @@ impl Yt6801 {
             _ => return Err(Error::InvalidDmaWidth),
         };
         let mut constraints = dma.info().constraints();
-        constraints.addr_mask &= (1u64 << width) - 1;
+        constraints.max_dma_addr = constraints.max_dma_addr.min((1u64 << width) - 1);
         let dma = dma.with_constraints(constraints);
         let version = regs.read(MAC_VERSION);
         let summaries = if version & 0xff >= 0x41 {

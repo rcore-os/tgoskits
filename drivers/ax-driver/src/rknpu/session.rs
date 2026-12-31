@@ -17,7 +17,7 @@ use ax_task::time::{
 };
 use dma_api::{
     BackingQuarantine, DeviceDma, DmaAccessError, DmaAccessPool, DmaAddr, DmaDirection, DmaError,
-    DmaMapping, DmaSegment, PublishedBatch,
+    DmaMapping, DmaSegment, PublishedBatch, RetireBatchError,
 };
 use log::{info, warn};
 use rockchip_npu::{Rknpu, RknpuError, RknpuTask, ioctrl::RknpuSubmit};
@@ -55,6 +55,7 @@ struct Registration {
 
 struct InFlight {
     batch: Option<PublishedBatch>,
+    retirement_error: Option<RetireBatchError>,
     buffers: Vec<Arc<RegisteredBuffer>>,
 }
 
@@ -396,6 +397,7 @@ impl Session {
                 .submit_rawio(args, tasks, &mut axklib::time::monotonic_nanos, || {
                     *inflight = Some(InFlight {
                         batch: Some(prepared.publish().map_err(|_| RknpuError::HardwareFault)?),
+                        retirement_error: None,
                         buffers: mem::take(snapshot),
                     });
                     stats.submissions.fetch_add(1, Ordering::Relaxed);
@@ -479,7 +481,9 @@ impl Session {
         // under this session lock. The buffer retainers are dropped outside
         // the lock, after ownership has transferred back to the CPU.
         if let Err(error) = unsafe { self.pool.retire_batch_after_stop(batch) } {
-            warn!("RK3588 NPU failed to retire DMA batch: {error}");
+            warn!("RK3588 NPU failed to retire DMA batch: {}", error.error());
+            // Keep both the rejected token and its cause with the retained views.
+            inflight.retirement_error = Some(error);
             self.quarantine("access retirement failed");
             return Err(Error::Quarantined);
         }
@@ -604,10 +608,18 @@ fn snapshot_registrations(
     registrations: &mut Vec<Registration>,
     out: &mut Vec<Arc<RegisteredBuffer>>,
 ) -> Result<(), Error> {
-    registrations.retain(|reg| reg.state.load(Ordering::Acquire) != REG_RELEASED);
-    if registrations.iter().any(|reg| {
-        reg.state.load(Ordering::Acquire) == REG_QUARANTINED || reg.gate.is_quarantined()
-    }) {
+    // Prune and check quarantine in one pass. Do not upgrade here: quarantine
+    // must win over allocation failure or an address teardown still in progress.
+    let mut quarantined = false;
+    registrations.retain(|reg| {
+        let state = reg.state.load(Ordering::Acquire);
+        if state == REG_RELEASED {
+            return false;
+        }
+        quarantined |= state == REG_QUARANTINED || reg.gate.is_quarantined();
+        true
+    });
+    if quarantined {
         return Err(Error::Quarantined);
     }
     out.try_reserve_exact(registrations.len())
@@ -884,6 +896,116 @@ mod tests {
         ));
         assert_eq!(registry.len(), 1);
         assert!(released_gate.try_cpu_access().is_ok());
+    }
+
+    #[test]
+    fn live_snapshot_reuses_storage_and_observes_registry_changes() {
+        let registry = Arc::new(Mutex::new_initialized(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let first = test_registration(&registry, &drops);
+        let second = test_registration(&registry, &drops);
+        let mut snapshot = Vec::new();
+        snapshot_registrations(&mut registry.lock(), &mut snapshot).unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert!(Arc::ptr_eq(&snapshot[0], &first));
+        assert!(Arc::ptr_eq(&snapshot[1], &second));
+        let capacity = snapshot.capacity();
+        let storage = snapshot.as_ptr();
+
+        // Warm snapshots reuse their allocation, but never cache the live set.
+        for _ in 0..4 {
+            snapshot.clear();
+            snapshot_registrations(&mut registry.lock(), &mut snapshot).unwrap();
+            assert_eq!(snapshot.len(), 2);
+            assert_eq!(snapshot.capacity(), capacity);
+            assert_eq!(snapshot.as_ptr(), storage);
+        }
+        drop(first);
+        drop(second);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        snapshot.clear(); // Last references must be released without the lock.
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        let third = test_registration(&registry, &drops);
+        snapshot_registrations(&mut registry.lock(), &mut snapshot).unwrap();
+        assert_eq!(registry.lock().len(), 1);
+        assert_eq!(snapshot.len(), 1);
+        assert!(Arc::ptr_eq(&snapshot[0], &third));
+        assert_eq!(snapshot.capacity(), capacity);
+        assert_eq!(snapshot.as_ptr(), storage);
+        drop(third);
+        snapshot.clear();
+        assert_eq!(drops.load(Ordering::Acquire), 3);
+        snapshot_registrations(&mut registry.lock(), &mut snapshot).unwrap();
+        assert!(registry.lock().is_empty());
+        assert!(snapshot.is_empty());
+    }
+
+    #[test]
+    fn failed_snapshot_retains_partial_views_and_quarantine_precedes_busy() {
+        let registry = Arc::new(Mutex::new_initialized(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let live = test_registration(&registry, &drops);
+        let pending_state = Arc::new(AtomicU8::new(REG_LIVE));
+        let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        registry.lock().push(Registration {
+            view: Weak::new(),
+            state: pending_state.clone(),
+            gate: test_quarantine_handle(&gate),
+        });
+        let mut snapshot = Vec::new();
+        assert!(matches!(
+            snapshot_registrations(&mut registry.lock(), &mut snapshot),
+            Err(Error::Busy)
+        ));
+        assert_eq!(snapshot.len(), 1);
+        assert!(Arc::ptr_eq(&snapshot[0], &live));
+        drop(live);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        snapshot.clear();
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        // Even an earlier teardown in progress must not hide later isolation.
+        let quarantined = test_registration(&registry, &drops);
+        quarantined.mapping().quarantine_handle().quarantine();
+        assert!(matches!(
+            snapshot_registrations(&mut registry.lock(), &mut snapshot),
+            Err(Error::Quarantined)
+        ));
+        assert!(snapshot.is_empty());
+        assert_eq!(registry.lock().len(), 2);
+        pending_state.store(REG_RELEASED, Ordering::Release);
+        drop(quarantined);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+    }
+
+    fn test_registration(
+        registry: &Arc<Mutex<Vec<Registration>>>,
+        drops: &Arc<AtomicUsize>,
+    ) -> Arc<RegisteredBuffer> {
+        let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let weak_registry = Arc::downgrade(registry);
+        let drops = drops.clone();
+        let mapping = test_mapping_with_drop(&gate, move || {
+            let registry = weak_registry.upgrade().unwrap();
+            assert!(registry.try_lock().is_some(), "teardown must run unlocked");
+            drops.fetch_add(1, Ordering::AcqRel);
+        });
+        let state = Arc::new(AtomicU8::new(REG_LIVE));
+        let quarantine = mapping.quarantine_handle();
+        let stats = Arc::new(SessionStats::default());
+        stats.register();
+        let view = Arc::new(RegisteredBuffer {
+            mapping: Some(mapping),
+            segment: DmaSegment::new(DmaAddr::from(0x2000), NonZeroUsize::new(4096).unwrap()),
+            state: state.clone(),
+            stats,
+        });
+        registry.lock().push(Registration {
+            view: Arc::downgrade(&view),
+            state,
+            gate: quarantine,
+        });
+        view
     }
 
     fn begin_admission(state: &mut BindAdmission) -> Result<DeviceDma, Error> {

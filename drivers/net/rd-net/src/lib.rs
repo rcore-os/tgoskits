@@ -485,7 +485,7 @@ fn make_pool(
 
 fn queue_dma(device_dma: &DeviceDma, config: QueueConfig) -> DeviceDma {
     let mut constraints = device_dma.info().constraints();
-    constraints.addr_mask = constraints.addr_mask.min(config.dma_mask);
+    constraints.max_dma_addr = constraints.max_dma_addr.min(config.dma_mask);
     device_dma.with_constraints(constraints)
 }
 
@@ -643,11 +643,7 @@ mod tests {
         }
 
         fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-            if let Err(error) = buffer.prepare_for_device() {
-                return Err(SubmitError::new(buffer, error));
-            }
-            if let Err(error) = buffer.mark_in_flight() {
-                let _ = buffer.rollback_to_cpu();
+            if let Err(error) = buffer.prepare_and_mark_in_flight() {
                 return Err(SubmitError::new(buffer, error));
             }
             self.buffers.push_back(buffer);
@@ -780,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_dma_preserves_coherency_and_narrows_only_the_address_mask() {
+    fn queue_dma_preserves_coherency_and_narrows_only_the_address_limit() {
         let device = test_device_dma().with_constraints(
             DmaConstraints::new(u64::MAX)
                 .with_align(128)
@@ -798,7 +794,7 @@ mod tests {
         );
 
         assert_eq!(queue.info().coherency(), dma_api::DmaCoherency::Coherent);
-        assert_eq!(queue.info().constraints().addr_mask, u32::MAX as u64);
+        assert_eq!(queue.info().constraints().max_dma_addr, u32::MAX as u64);
         assert_eq!(queue.info().constraints().align, 128);
         assert_eq!(queue.info().constraints().boundary, Some(4096));
         assert_eq!(queue.info().constraints().max_segment_size, Some(8192));

@@ -157,7 +157,7 @@ impl CqhciQueue {
             || supplied.coherency() != dma_info.coherency()
             || config.device.logical_block_size != 512
             || config.limits.max_blocks_per_request == 0
-            || limits.addr_mask & !host.addr_mask != 0
+            || limits.max_dma_addr > host.max_dma_addr
             || host.align == 0
             || limits.align == 0
             || !limits.align.is_multiple_of(host.align)
@@ -528,7 +528,7 @@ impl CommandQueueAccelerator for CqhciQueue {
             .min(descriptor_blocks);
         let constraints = config.limits.dma.constraints();
         config.limits.dma = config.limits.dma.with_constraints(dma_api::DmaConstraints {
-            addr_mask: constraints.addr_mask & u64::from(u32::MAX),
+            max_dma_addr: constraints.max_dma_addr.min(u64::from(u32::MAX)),
             max_segment_size: Some(
                 constraints
                     .max_segment_size

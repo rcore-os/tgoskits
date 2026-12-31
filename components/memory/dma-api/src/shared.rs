@@ -343,7 +343,7 @@ impl DeviceDma {
         // Prove reachability for every physical run before joining adjacent
         // device addresses. Alignment and descriptor limits apply to the
         // resulting segments, not to the exporter's choice of run boundaries.
-        let reachability = DmaConstraints::new(effective.addr_mask);
+        let reachability = DmaConstraints::new(effective.max_dma_addr);
         let mut pending: Option<DmaSegment> = None;
         let mut segments = Vec::new();
         let mut remaining = pages.len();

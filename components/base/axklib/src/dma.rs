@@ -4,8 +4,9 @@ use core::{alloc::Layout, any::Any, num::NonZeroUsize, ptr::NonNull};
 use ax_alloc::{OwnedPages, PageRequest, PageSegment, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
-    DeviceDma, DmaAddr, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError,
-    DmaMapHandle, DmaOp, DmaPhysAddr,
+    CacheOps, DeviceDma, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMapHandle, DmaPhysAddr,
+    DmaSegment, DmaStreaming,
 };
 use mbarrier::mb;
 
@@ -23,14 +24,14 @@ pub struct KlibDma;
 
 static DMA: KlibDma = KlibDma;
 
-/// Returns the shared DMA operation provider.
-pub fn op() -> &'static KlibDma {
-    &DMA
-}
-
 /// Creates a DMA view for one device using this kernel DMA backend.
 pub fn device(info: DmaDeviceInfo) -> DeviceDma {
     DeviceDma::new(info, op())
+}
+
+/// Returns the shared DMA operation provider.
+pub fn op() -> &'static KlibDma {
+    &DMA
 }
 
 /// Release record of one cacheable contiguous allocation.
@@ -58,20 +59,179 @@ struct Allocation {
     segment: PageSegment,
 }
 
-/// Apply the same address mask and CPU alignment to WB and NC allocations.
-fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageRequest, DmaError> {
-    let align = layout_align(layout, constraints)?;
-    let request = PageRequest::contiguous(layout_page_count(layout)?, UsageKind::Dma)
-        .with_physical_alignment(align)
-        .with_virtual_alignment(align)
-        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure);
-    // The mask decides where the pages may live. The range is half open and is
-    // never widened, so the complete allocated block stays inside the device
-    // address range.
-    Ok(match placement_for_mask(constraints.addr_mask) {
-        Placement::Anywhere => request,
-        Placement::Within(range) => request.within(range),
-    })
+// SAFETY: successful handles retain their unique backing until retirement;
+// failed retirement leaves the backing quarantined instead of reusing it.
+unsafe impl DmaAllocation for KlibDma {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE_4K
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        if layout.size() == 0 {
+            // A zero-sized request owns no page and carries no release record.
+            return Ok(empty_handle(layout));
+        }
+        constraints.validate_range(DmaAddr::from(0), layout.size())?;
+        let allocation = allocate_pages(constraints, layout)?;
+        let cpu_addr = cpu_pointer(allocation.segment)?;
+        let owner: Box<dyn Any + Send> = Box::try_new(WriteBackPages {
+            _pages: allocation.pages,
+        })
+        .map_err(|_| DmaError::NoMemory)?;
+        // SAFETY: the record is the only owner of the pages, `cpu_addr` is that
+        // owner's CPU mapping and the device address comes from the same allocator
+        // segment.
+        Ok(unsafe {
+            DmaAllocHandle::new_contiguous_physical_with_owner(
+                cpu_addr,
+                cpu_addr,
+                DmaPhysAddr::new(allocation.segment.physical_start.as_usize() as u64),
+                segment_dma_addr(allocation.segment),
+                layout,
+                owner,
+            )
+        })
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        if handle.size() == 0 {
+            // A zero-sized allocation owns no page and no record.
+            return Ok(());
+        }
+        // The record is the only release path: dropping it returns the pages. A
+        // handle published by another path matches no record, so it keeps its owner
+        // instead of being freed through the wrong protocol.
+        // SAFETY: the caller retired access to this backend-owned extent.
+        unsafe { handle.into_backend_owner::<WriteBackPages>() }
+            .map(drop)
+            .map_err(|_| DmaError::UnmapFailed)
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        if layout.size() == 0 {
+            return Ok(empty_handle(layout));
+        }
+        constraints.validate_range(DmaAddr::from(0), layout.size())?;
+        let request = page_request(constraints, layout)?;
+        let count = request.count;
+        let align = request.physical_alignment;
+        let handle = direct::allocate_nc(
+            layout,
+            || [request],
+            |segment| {
+                if segment.page_count != count {
+                    return Err(DmaError::MappingFailed);
+                }
+                validate_allocated_segment(segment, constraints, align)?;
+                constraints.validate_range(segment_dma_addr(segment), layout.size())?;
+                Ok(segment_dma_addr(segment))
+            },
+        )?;
+        // SAFETY: the validated run is exclusive and has not been published.
+        unsafe { handle.as_ptr().write_bytes(0, layout.size()) };
+        Ok(handle)
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        // SAFETY: the caller has retired all CPU and device access.
+        unsafe { direct::release_nc(handle) }
+    }
+}
+
+// SAFETY: mappings retain their device backing until retirement, and borrowed
+// caller buffers remain separate from any translation retained on failure.
+unsafe impl DmaStreaming for KlibDma {
+    unsafe fn map_streaming(
+        &self,
+        constraints: DmaConstraints,
+        addr: NonNull<u8>,
+        size: NonZeroUsize,
+        _direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        constraints.validate_range(DmaAddr::from(0), size.get())?;
+        let align = constraints.align.max(1);
+        let layout = Layout::from_size_align(size.get(), align)?;
+        let dma_addr = direct_dma_addr(addr);
+
+        // A caller buffer that already fits the device range is mapped in place.
+        // This backend programs no translation, so it only owns storage when the
+        // buffer has to be bounced.
+        if dma_mapping_can_be_direct(dma_addr.as_u64(), size.get(), constraints) {
+            // SAFETY: the caller pins this live range until unmap, and its direct
+            // device address has just been validated.
+            return Ok(unsafe { DmaMapHandle::new(addr, dma_addr, layout, None) });
+        }
+
+        let mut allocation = allocate_pages(constraints, layout)?;
+        let bounce = cpu_pointer(allocation.segment)?;
+        // Every byte of the bounce extent gets defined contents while the CPU is its
+        // only owner: a device that writes only part of a `FromDevice` mapping must
+        // not hand another owner's previous bytes to the copied-back range.
+        allocation.pages.zero();
+        let owner: Box<dyn Any + Send> = Box::try_new(BouncePages {
+            _pages: allocation.pages,
+        })
+        .map_err(|_| DmaError::NoMemory)?;
+        // SAFETY: `bounce` is the CPU mapping of the pages moved into `owner`, `addr`
+        // stays caller-owned for the mapping lifetime by the `DmaStreaming` contract, and
+        // the device address comes from the same segment.
+        Ok(unsafe {
+            DmaMapHandle::new_with_owner(
+                addr,
+                segment_dma_addr(allocation.segment),
+                layout,
+                Some(bounce),
+                owner,
+            )
+        })
+    }
+
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
+        if handle.bounce_ptr().is_none() {
+            // A mapping of the caller's own buffer owns no storage here.
+            return Ok(());
+        }
+        // The record is the only release path: a handle that matches no record
+        // keeps its pages instead of freeing another backend's storage.
+        // SAFETY: the caller retired access to this backend-owned extent.
+        unsafe { handle.into_backend_owner::<BouncePages>() }
+            .map(drop)
+            .map_err(|_| DmaError::UnmapFailed)
+    }
+}
+
+impl DmaBinding for KlibDma {}
+
+impl DmaCache for KlibDma {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        crate::klib::dma_has_cache_maintenance().then_some(self)
+    }
+}
+
+impl CacheOps for KlibDma {
+    unsafe fn flush(&self, addr: NonNull<u8>, size: usize) {
+        mb();
+        crate::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+    }
+
+    unsafe fn invalidate(&self, addr: NonNull<u8>, size: usize) {
+        crate::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+        mb();
+    }
+
+    unsafe fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
+        mb();
+        crate::klib::dma_cache_clean_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
+        mb();
+    }
 }
 
 fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocation, DmaError> {
@@ -85,12 +245,24 @@ fn allocate_pages(constraints: DmaConstraints, layout: Layout) -> Result<Allocat
     // dropped.
     let segment = pages.contiguous_segment().ok_or(DmaError::NoMemory)?;
     validate_allocated_segment(segment, constraints, align)?;
+    constraints.validate_range(segment_dma_addr(segment), layout.size())?;
     Ok(Allocation { pages, segment })
 }
 
-/// Number of base pages one nonzero layout needs.
-fn layout_page_count(layout: Layout) -> Result<NonZeroUsize, DmaError> {
-    NonZeroUsize::new(layout.size().div_ceil(PAGE_SIZE_4K)).ok_or(DmaError::NoMemory)
+/// Apply the same address mask and CPU alignment to WB and NC allocations.
+fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageRequest, DmaError> {
+    let align = layout_align(layout, constraints)?;
+    let request = PageRequest::contiguous(layout_page_count(layout)?, UsageKind::Dma)
+        .with_physical_alignment(align)
+        .with_virtual_alignment(align)
+        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure);
+    // The mask decides where the pages may live. The range is half open and is
+    // never widened, so the complete allocated block stays inside the device
+    // address range.
+    Ok(match placement_for_mask(constraints.max_dma_addr) {
+        Placement::Anywhere => request,
+        Placement::Within(range) => request.within(range),
+    })
 }
 
 /// Alignment one allocation has to satisfy on both sides.
@@ -101,11 +273,16 @@ fn layout_page_count(layout: Layout) -> Result<NonZeroUsize, DmaError> {
 /// as a power-of-two mask, so an unexpressible value is refused instead of being
 /// rounded into one that no longer describes the request.
 fn layout_align(layout: Layout, constraints: DmaConstraints) -> Result<usize, DmaError> {
-    let align = layout.align().max(constraints.align).max(PAGE_SIZE_4K);
-    if !align.is_power_of_two() {
-        return Err(DmaError::DirectAlignUnsupported { align });
+    let device_align = constraints.align.max(1);
+    if !device_align.is_power_of_two() {
+        return Err(DmaError::DirectAlignUnsupported { align: device_align });
     }
-    Ok(align)
+    Ok(layout.align().max(device_align).max(PAGE_SIZE_4K))
+}
+
+/// Number of base pages one nonzero layout needs.
+fn layout_page_count(layout: Layout) -> Result<NonZeroUsize, DmaError> {
+    NonZeroUsize::new(layout.size().div_ceil(PAGE_SIZE_4K)).ok_or(DmaError::NoMemory)
 }
 
 /// Placement the device address mask allows.
@@ -143,12 +320,7 @@ fn validate_allocated_segment(
     // The complete carrier, not only the transfer, has to stay inside the mask: a
     // rounded block that runs past it would place device-visible memory outside
     // the window the device can address.
-    if !dma_range_fits_mask(dma_addr.as_u64(), carrier_bytes, constraints.addr_mask) {
-        return Err(DmaError::DmaMaskNotMatch {
-            addr: dma_addr,
-            mask: constraints.addr_mask,
-        });
-    }
+    DmaConstraints::new(constraints.max_dma_addr).validate_range(dma_addr, carrier_bytes)?;
     if !dma_addr_is_aligned(dma_addr.as_u64(), align) {
         return Err(DmaError::AlignMismatch {
             required: align,
@@ -200,167 +372,6 @@ fn empty_handle(layout: Layout) -> DmaAllocHandle {
     unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, DmaAddr::from(0), layout) }
 }
 
-impl DmaOp for KlibDma {
-    fn page_size(&self) -> usize {
-        PAGE_SIZE_4K
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        if layout.size() == 0 {
-            // A zero-sized request owns no page and carries no release record.
-            return Some(empty_handle(layout));
-        }
-        let allocation = allocate_pages(constraints, layout).ok()?;
-        let cpu_addr = cpu_pointer(allocation.segment).ok()?;
-        let owner: Box<dyn Any + Send> = Box::try_new(WriteBackPages {
-            _pages: allocation.pages,
-        })
-        .ok()?;
-        // SAFETY: the record is the only owner of the pages, `cpu_addr` is that
-        // owner's CPU mapping and the device address comes from the same allocator
-        // segment.
-        Some(unsafe {
-            DmaAllocHandle::new_contiguous_physical_with_owner(
-                cpu_addr,
-                cpu_addr,
-                DmaPhysAddr::new(allocation.segment.physical_start.as_usize() as u64),
-                segment_dma_addr(allocation.segment),
-                layout,
-                owner,
-            )
-        })
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        if handle.size() == 0 {
-            // A zero-sized allocation owns no page and no record.
-            return;
-        }
-        // The record is the only release path: dropping it returns the pages. A
-        // handle published by another path matches no record, so it keeps its owner
-        // instead of being freed through the wrong protocol.
-        let _ = unsafe { handle.into_backend_owner::<WriteBackPages>() }.map(drop);
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: forwards the same allocation contract.
-        unsafe { self.try_alloc_coherent(constraints, layout) }.ok()
-    }
-
-    unsafe fn try_alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Result<DmaAllocHandle, DmaError> {
-        if layout.size() == 0 {
-            return Ok(empty_handle(layout));
-        }
-        let request = page_request(constraints, layout)?;
-        let count = request.count;
-        let align = request.physical_alignment;
-        let handle = direct::allocate_nc(
-            layout,
-            || [request],
-            |segment| {
-                if segment.page_count != count {
-                    return Err(DmaError::MappingFailed);
-                }
-                validate_allocated_segment(segment, constraints, align)?;
-                Ok(segment_dma_addr(segment))
-            },
-        )?;
-        // SAFETY: the validated run is exclusive and has not been published.
-        unsafe { handle.as_ptr().write_bytes(0, layout.size()) };
-        Ok(handle)
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        // SAFETY: the caller has retired all CPU and device access.
-        unsafe { direct::release_nc(handle) }
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        constraints: DmaConstraints,
-        addr: NonNull<u8>,
-        size: NonZeroUsize,
-        _direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        let align = constraints.align.max(1);
-        let layout = Layout::from_size_align(size.get(), align)?;
-        let dma_addr = direct_dma_addr(addr);
-
-        // A caller buffer that already fits the device range is mapped in place.
-        // This backend programs no translation, so it only owns storage when the
-        // buffer has to be bounced.
-        if dma_mapping_can_be_direct(dma_addr.as_u64(), size.get(), constraints) {
-            return Ok(unsafe { DmaMapHandle::new(addr, dma_addr, layout, None) });
-        }
-
-        let mut allocation = allocate_pages(constraints, layout)?;
-        let bounce = cpu_pointer(allocation.segment)?;
-        // Every byte of the bounce extent gets defined contents while the CPU is its
-        // only owner: a device that writes only part of a `FromDevice` mapping must
-        // not hand another owner's previous bytes to the copied-back range.
-        allocation.pages.zero();
-        let owner: Box<dyn Any + Send> = Box::try_new(BouncePages {
-            _pages: allocation.pages,
-        })
-        .map_err(|_| DmaError::NoMemory)?;
-        // SAFETY: `bounce` is the CPU mapping of the pages moved into `owner`, `addr`
-        // stays caller-owned for the mapping lifetime by the `DmaOp` contract, and
-        // the device address comes from the same segment.
-        Ok(unsafe {
-            DmaMapHandle::new_with_owner(
-                addr,
-                segment_dma_addr(allocation.segment),
-                layout,
-                Some(bounce),
-                owner,
-            )
-        })
-    }
-
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
-        if handle.bounce_ptr().is_none() {
-            // A mapping of the caller's own buffer owns no storage here.
-            return;
-        }
-        // The record is the only release path: a handle that matches no record
-        // keeps its pages instead of freeing another backend's storage.
-        let _ = unsafe { handle.into_backend_owner::<BouncePages>() }.map(drop);
-    }
-
-    fn flush(&self, addr: NonNull<u8>, size: usize) {
-        mb();
-        crate::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-    }
-
-    fn invalidate(&self, addr: NonNull<u8>, size: usize) {
-        crate::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-        mb();
-    }
-
-    fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
-        mb();
-        crate::klib::dma_cache_clean_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
-        mb();
-    }
-}
-
-fn phys_addr_from_ptr(ptr: NonNull<u8>) -> DmaPhysAddr {
-    let virt = VirtAddr::from_usize(ptr.as_ptr() as usize);
-    DmaPhysAddr::new(crate::klib::mem_virt_to_phys(virt).as_usize() as u64)
-}
-
 /// Direct devices consume physical addresses, so one translation of the CPU
 /// pointer also yields the device address of a buffer without a window between
 /// the two spaces.
@@ -368,42 +379,30 @@ fn direct_dma_addr(ptr: NonNull<u8>) -> DmaAddr {
     DmaAddr::from(phys_addr_from_ptr(ptr).as_u64())
 }
 
-fn dma_range_fits_mask(dma_addr: u64, size: usize, dma_mask: u64) -> bool {
-    if size == 0 {
-        dma_addr <= dma_mask
-    } else {
-        dma_addr
-            .checked_add(size.saturating_sub(1) as u64)
-            .map(|end| end <= dma_mask)
-            .unwrap_or(false)
-    }
-}
-
-fn dma_addr_is_aligned(dma_addr: u64, align: usize) -> bool {
-    dma_addr.is_multiple_of(align.max(1) as u64)
+fn phys_addr_from_ptr(ptr: NonNull<u8>) -> DmaPhysAddr {
+    let virt = VirtAddr::from_usize(ptr.as_ptr() as usize);
+    DmaPhysAddr::new(crate::klib::mem_virt_to_phys(virt).as_usize() as u64)
 }
 
 fn dma_mapping_can_be_direct(dma_addr: u64, size: usize, constraints: DmaConstraints) -> bool {
     let align = constraints.align.max(1);
     // A direct streaming mapping transfers cache-line ownership to the device.
     // Keep both ends aligned so unrelated heap objects cannot share that range.
-    dma_range_fits_mask(dma_addr, size, constraints.addr_mask)
-        && dma_addr_is_aligned(dma_addr, align)
-        && size.is_multiple_of(align)
+    NonZeroUsize::new(size).is_some_and(|len| {
+        constraints
+            .validate_segment(DmaSegment::new(DmaAddr::from(dma_addr), len))
+            .is_ok()
+    }) && size.is_multiple_of(align)
+}
+
+fn dma_addr_is_aligned(dma_addr: u64, align: usize) -> bool {
+    dma_addr.is_multiple_of(align.max(1) as u64)
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
-
-    fn segment(physical_start: usize, virtual_start: usize, pages: usize) -> PageSegment {
-        PageSegment {
-            physical_start: PhysAddr::from_usize(physical_start),
-            virtual_start: VirtAddr::from_usize(virtual_start),
-            page_count: NonZeroUsize::new(pages).expect("a test segment owns pages"),
-        }
-    }
 
     #[test]
     fn device_mask_becomes_a_half_open_placement() {
@@ -494,7 +493,9 @@ mod tests {
 
     #[test]
     fn zero_device_dma_address_remains_a_valid_numerical_address() {
-        assert!(dma_range_fits_mask(0, PAGE_SIZE_4K, u64::MAX));
+        assert!(DmaConstraints::new(u64::MAX)
+            .validate_range(DmaAddr::from(0), PAGE_SIZE_4K)
+            .is_ok());
         assert!(dma_addr_is_aligned(0, PAGE_SIZE_4K));
     }
 
@@ -506,5 +507,13 @@ mod tests {
         assert!(dma_mapping_can_be_direct(0x1000, 128, constraints));
         assert!(!dma_mapping_can_be_direct(0x1000, 9, constraints));
         assert!(!dma_mapping_can_be_direct(0x1001, 64, constraints));
+    }
+
+    fn segment(physical_start: usize, virtual_start: usize, pages: usize) -> PageSegment {
+        PageSegment {
+            physical_start: PhysAddr::from_usize(physical_start),
+            virtual_start: VirtAddr::from_usize(virtual_start),
+            page_count: NonZeroUsize::new(pages).expect("a test segment owns pages"),
+        }
     }
 }

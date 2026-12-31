@@ -442,7 +442,7 @@ fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
 
     // Boundary zero constructed directly is rejected.
     let zero_boundary = dev.with_constraints(DmaConstraints {
-        addr_mask: 0xffff,
+        max_dma_addr: 0xffff,
         align: 4096,
         boundary: Some(0),
         max_segment_size: None,

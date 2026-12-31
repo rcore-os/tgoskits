@@ -99,7 +99,7 @@ fn frozen_queue_info_rejects_every_admission_contract_change() {
         changed_queue_info(baseline, |info| {
             let dma = info.limits.dma;
             let mut constraints = dma.constraints();
-            constraints.addr_mask -= 1;
+            constraints.max_dma_addr -= 1;
             info.limits.dma =
                 dma_api::DmaDeviceInfo::new(dma.domain(), dma.coherency(), constraints);
         }),
