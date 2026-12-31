@@ -613,9 +613,17 @@ impl DeviceInner {
     }
 
     pub(super) fn online_smp(&self) -> Result<(), BlkError> {
-        if self.state.load(Ordering::Acquire) != DEVICE_READY {
-            return Err(BlkError::Io);
-        }
+        // Start may publish provisional queues while card/controller discovery
+        // continues asynchronously. CPU readiness does not imply device
+        // readiness, even when only one CPU is online. Reuse the existing
+        // bounded notification wait before issuing the queue expansion event.
+        self.wait_until_ready(CONTROLLER_TRANSITION_TIMEOUT)
+            .inspect_err(|error| {
+                error!(
+                    "block device {} not ready before queue expansion: {error:?}",
+                    self.name
+                );
+            })?;
         let cpus = runtime_ops()
             .map_err(|_| BlkError::Other("block runtime adapter is not installed"))?
             .online_cpu_count()
