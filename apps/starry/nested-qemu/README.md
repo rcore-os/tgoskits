@@ -148,3 +148,39 @@ bash apps/starry/nested-qemu/run.sh --kvm /tmp/qemu62 /tmp/freertos.tar.gz \
    KVM 使用用户态中断控制器，初始化失败直接报错，禁止回退。
 
 两个启动器和两种加速方式都通过后才输出 `QEMU_NESTED_KVM_PASSED`。这项检查只验证启动和运行结果，不比较耗时。
+
+## 4. 用同一份 x86_64 StarryOS 对照 TCG 和 KVM
+
+这个按需运行的实验沿用 1.2 的 q35 和 OVMF。先在 Linux 上验证客机和 QEMU，
+再把同样的启动脚本放进启用 Intel VMX 的 StarryOS，检查其 `/dev/kvm` 能否启动
+64 位客机。两个入口均需要读写宿主的 `/dev/kvm`，QEMU 需支持
+`-trace enable=kvm_create_vcpu,file=...`。下列命令在仓库根目录执行。
+
+```bash
+app=apps/starry/nested-qemu
+bash "$app/run.sh" --compare-x86_64 linux
+
+# StarryOS 外层还需要嵌套 VMX、debugfs、mkfs.ext4 和项目的 Alpine 镜像。
+work=$(mktemp -d)
+tar -xJf "$TGOS_IMAGE_DOWNLOAD_DIR/rootfs-x86_64-alpine.img.tar.xz" \
+    -C "$work" rootfs-x86_64-alpine.img
+bash "$app/run.sh" --compare-x86_64 starry "$work/rootfs-x86_64-alpine.img"
+```
+
+默认按 1.2 构建内核。复验已有的自编译内核时，在运行前设置
+`export NESTED_KERNEL=/path/to/starry`，指向 x86_64 ELF。
+[外层启动脚本](kvm/compare.sh) 只从 Alpine 镜像读取 BusyBox 和 musl 加载器，
+用独立的临时磁盘运行测试。每次调用生成新的启动标识，输出内核、initramfs、
+固件与命令行的 SHA-256。一次调用内两轮共用这些输入，分别复制可写 ESP 和 VARS。
+两轮均使用 1 个 vCPU、192 MiB、`qemu64,svm=off,enforce`，由内核选择控制台。
+
+- 先跑单线程 TCG，再显式指定 `-accel kvm`。任一轮失败立即退出。
+- PID 1 核对启动标识、子进程退出码 42、管道数据和重命名后的文件内容。
+  两轮都要求 QEMU 正常退出，KVM 轮另查独立跟踪文件中的 `kvm_create_vcpu`。
+- `NESTED_TIME` 记录执行环境的 `/proc/uptime` 差值，覆盖每轮
+  `boot.sh` 的文件准备、启动、测例、关机和校验。两轮均通过才输出
+  `NESTED_PAIR_PASSED boot=<本次标识>`。
+
+在 `df069981` 和 QEMU 11.1.1 上，Linux 对照两轮通过。StarryOS 内的 TCG 轮通过，
+KVM 轮在初始化时报缺少 `KVM_CAP_INTERNAL_ERROR_DATA`，QEMU 退出码为 1。
+该组合可用于复现这个问题，目前没有 StarryOS 内的 KVM 耗时。

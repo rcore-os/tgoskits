@@ -5,6 +5,7 @@ cd "$app/../../.."
 
 usage() {
     echo "usage: $0 [--inner-arch riscv64|x86_64|aarch64|loongarch64] [--codex]"
+    echo "       $0 --compare-x86_64 linux|starry [ALPINE_IMG]"
     echo "       $0 --kvm QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ"
 }
 
@@ -15,6 +16,27 @@ if [[ ${1:-} == --kvm ]]; then
 fi
 
 inner_arch=riscv64
+compare=
+init_flags=()
+if [[ ${1:-} == --compare-x86_64 ]]; then
+    case "${2:-}:$#" in
+        linux:2) ;;
+        starry:3) rootfs=$(realpath -e "$3") ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+        echo "comparison requires read/write access to /dev/kvm" >&2
+        exit 1
+    fi
+    if [[ $2 == starry ]] && ! grep -qw vmx /proc/cpuinfo; then
+        echo "nested comparison requires Intel VMX" >&2
+        exit 1
+    fi
+    init_flags=(-DNESTED_COMPARE)
+    compare=$2
+    inner_arch=x86_64
+    set --
+fi
 unset NESTED_CODEX
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -69,7 +91,8 @@ id=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 printf '%s' "$id" > "$NESTED_ASSETS/boot-id"
 echo "NESTED_EXPECTED_BOOT=$id"
 mkdir -p "$NESTED_ASSETS/initrd/tmp"
-"${inner_arch}-linux-musl-gcc" -static -O2 -Wall -Wextra -Werror "$app/init.c" -o "$NESTED_ASSETS/initrd/init"
+"${inner_arch}-linux-musl-gcc" -static -O2 -Wall -Wextra -Werror "${init_flags[@]}" \
+    "$app/init.c" -o "$NESTED_ASSETS/initrd/init"
 cp "$NESTED_ASSETS/boot-id" "$NESTED_ASSETS/initrd/"
 
 case "$inner_arch" in
@@ -96,7 +119,12 @@ case "$inner_arch" in
             fi
             "$llvm_objcopy" --strip-all -O binary "$NESTED_KERNEL" "$kernel"
         fi
-        printf 'console=ttyS0 rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
+        if [[ -n $compare ]]; then
+            # Allow self-built kernels with different serial numbering to pick the console.
+            printf 'rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
+        else
+            printf 'console=ttyS0 rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
+        fi
 
         firmware=$(cargo xtask ovmf --arch "$inner_arch")
         code=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["code"])' <<<"$firmware")
@@ -109,7 +137,9 @@ esac
 cargo xtask image pack-initramfs "$NESTED_ASSETS/initrd" "$initramfs"
 sha256sum "$kernel" "$initramfs"
 
-if [[ ${NESTED_CODEX:-} == 1 ]]; then
+if [[ -n $compare ]]; then
+    bash "$app/kvm/compare.sh" "$compare" "${rootfs:-}"
+elif [[ ${NESTED_CODEX:-} == 1 ]]; then
     python3 -B "$app/codex.py"
 else
     qemu_config="$(realpath "$NESTED_ASSETS")/qemu-x86_64.toml"

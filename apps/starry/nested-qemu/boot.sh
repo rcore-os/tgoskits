@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd /usr/libexec/nested-qemu
+cd "$(dirname "$0")"
 id=$(cat boot-id)
 inner_arch=$(cat inner-arch)
 dir=$(mktemp -d)
@@ -10,8 +10,21 @@ trap 'rm -rf -- "$dir"' EXIT
 loader=./lib/ld-linux-x86-64.so.2
 qemu=./qemu-system-$inner_arch
 time_limit=300
-set -- -accel tcg,thread=single,tb-size=32 -smp 1 \
+mode=${1:-default}
+cpu=IvyBridge
+memory=512M
+if [ "$mode" != default ]; then
+    test "$inner_arch" = x86_64
+    cpu=qemu64,svm=off,enforce
+    memory=192M
+fi
+set -- -smp 1 \
     -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot
+case "$mode" in
+    default|tcg) set -- "$@" -accel tcg,thread=single,tb-size=32 ;;
+    kvm) set -- "$@" -accel kvm -trace "enable=kvm_create_vcpu,file=$dir/trace" ;;
+    *) exit 2 ;;
+esac
 case "$inner_arch" in
     riscv64)
         # Advance virtual timers with guest instructions under two layers of TCG.
@@ -23,13 +36,13 @@ case "$inner_arch" in
         cp OVMF_VARS.fd "$dir/vars.fd"
         cp -R esp "$dir/esp"
         if [ "$inner_arch" = x86_64 ]; then
-            set -- "$@" -L ./qemu-data -machine q35 -cpu IvyBridge
+            set -- "$@" -L ./qemu-data -machine q35 -cpu "$cpu"
         else
             # Leave room for UEFI and the guest under double TCG.
             time_limit=780
             set -- "$@" -machine virt -cpu la464
         fi
-        set -- "$@" -m 512M \
+        set -- "$@" -m "$memory" \
             -drive if=pflash,format=raw,unit=0,readonly=on,file=./OVMF_CODE.fd \
             -drive "if=pflash,format=raw,unit=1,file=$dir/vars.fd" \
             -drive "format=raw,file=fat:rw:$dir/esp"
@@ -76,4 +89,7 @@ tr -d '\r' < "$log" | awk -v id="$id" -v arch="$inner_arch" '
             exit 1
         }
     }'
+if [ "$mode" = kvm ]; then
+    grep '^kvm_create_vcpu ' "$dir/trace"
+fi
 echo "NESTED_RETURNED boot=$id"
