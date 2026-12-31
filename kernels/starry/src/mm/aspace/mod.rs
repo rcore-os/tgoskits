@@ -4589,25 +4589,28 @@ impl AddrSpace {
         range: VirtAddrRange,
         access_flags: MappingFlags,
     ) -> bool {
-        let required = access_flags | MappingFlags::USER;
         let mut cursor = range.start;
         while cursor < range.end {
-            let Ok((_, flags, leaf_size)) = self.pt.query(cursor) else {
+            let Some(leaf_end) = self.materialized_leaf_end(cursor, access_flags) else {
                 return false;
             };
-            if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() || !flags.contains(required)
-            {
-                return false;
-            }
-            let Some(leaf_end) = cursor.align_down(leaf_size).checked_add(leaf_size) else {
-                return false;
-            };
-            if leaf_end <= cursor {
-                return false;
-            }
             cursor = leaf_end.min(range.end);
         }
         true
+    }
+
+    /// Exclusive end of the current user-accessible leaf under the MM lock.
+    /// Use the installed translation, which may be smaller than the VMA policy.
+    fn materialized_leaf_end(&self, cursor: VirtAddr, access: MappingFlags) -> Option<VirtAddr> {
+        let (_, flags, size) = self.pt.query(cursor).ok()?;
+        if size < PAGE_SIZE_4K
+            || !size.is_power_of_two()
+            || !flags.contains(access | MappingFlags::USER)
+        {
+            return None;
+        }
+        let end = cursor.align_down(size).checked_add(size)?;
+        (cursor < end).then_some(end)
     }
 
     /// Populates an already-published area with physical frames.

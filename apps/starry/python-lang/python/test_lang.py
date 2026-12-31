@@ -39,7 +39,7 @@ chk("complex", (complex(1, 2) * complex(3, 4)) == complex(-5, 10))
 
 # --- strings / f-strings / bytes ---
 s = "Starry"
-chk("str_slice", s[::-1] == "SOyrratS" and s[2:5] == "arr" and s.lower() == "starry")
+chk("str_slice", s[::-1] == "yrratS" and s[2:5] == "arr" and s.lower() == "starry")
 chk("str_methods", " a,b,c ".strip().split(",") == ["a", "b", "c"] and "x".join("123") == "1x2x3")
 v, w = 42, 3.14159
 chk("fstring", f"{v:#06x}|{w:.2f}|{v=}" == "0x002a|3.14|v=42")
