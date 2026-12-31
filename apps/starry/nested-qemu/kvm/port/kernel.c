@@ -50,7 +50,7 @@ static StaticTask_t tasks[2];
 static StackType_t stacks[2][512];
 static volatile unsigned consumed;
 
-static void sender(void *arg)
+static void workload(void *arg)
 {
     (void)arg;
     for (unsigned i = 1; i <= QUEUE_ROUNDS; i++) {
@@ -59,10 +59,11 @@ static void sender(void *arg)
         configASSERT(consumed == i);
     }
     output('Q');
-    /* A fixed integer workload. Check the result before reporting success. */
-    uint32_t v = 1;
-    for (unsigned i = 0; i < 100000000; i++) v = v * 1664525u + 1013904223u;
-    configASSERT(v == 0xcf434901u);
+    if (RUN_INTEGER) {
+        uint32_t v = 1;
+        for (unsigned i = 0; i < 100000000; i++) v = v * 1664525u + 1013904223u;
+        configASSERT(v == 0xcf434901u);
+    }
     output('K');
     finish(0x2a);
 }
@@ -81,10 +82,14 @@ static void receiver(void *arg)
 
 void kernel(void)
 {
-    queue = xQueueCreateStatic(1, sizeof(unsigned), slot, &control);
-    configASSERT(queue);
-    configASSERT(xTaskCreateStatic(receiver, "rx", 512, NULL, 1, stacks[0], &tasks[0]));
-    configASSERT(xTaskCreateStatic(sender, "tx", 512, NULL, 1, stacks[1], &tasks[1]));
+    if (QUEUE_ROUNDS) {
+        queue = xQueueCreateStatic(1, sizeof(unsigned), slot, &control);
+        configASSERT(queue);
+        configASSERT(xTaskCreateStatic(receiver, "rx", 512, NULL, 1, stacks[0], &tasks[0]));
+        configASSERT(xTaskCreateStatic(workload, "tx", 512, NULL, 1, stacks[1], &tasks[1]));
+    } else {
+        configASSERT(xTaskCreateStatic(workload, "solo", 512, NULL, 1, stacks[0], &tasks[0]));
+    }
     output('F');
     vTaskStartScheduler();
     fail();
