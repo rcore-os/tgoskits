@@ -67,7 +67,7 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
     let ControlFlow::Continue(admitted) = options.admit(missing, &AllowAllPolicy).unwrap();
     assert!(admitted.newly_created);
     let opened = options
-        .open_admitted(admitted)
+        .open_admitted(admitted, &AllowAllPolicy)
         .unwrap()
         .into_file()
         .unwrap();
@@ -139,7 +139,7 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
         .unwrap();
     replacement.entry().as_file().unwrap().set_len(24).unwrap();
     let opened = truncate
-        .open_admitted(admitted)
+        .open_admitted(admitted, &AllowAllPolicy)
         .unwrap()
         .into_file()
         .unwrap();
@@ -1872,4 +1872,252 @@ fn guarded_retries_are_bounded_and_unrecoverable_states_terminate_immediately() 
             .open_with_credentials(&lazy_fs, "lazy-file", &AllowAllPolicy)
             .is_ok()
     );
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn policy_open_and_create_hooks_gate_opens_before_side_effects() {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static TRUNCATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn record_truncate(backend: &crate::file::FileBackend) -> VfsResult<()> {
+        TRUNCATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        backend.set_len(0)
+    }
+
+    struct Policy {
+        allow_read: bool,
+        allow_write: bool,
+        allow_truncate: bool,
+        allow_create: bool,
+        saw_truncate: AtomicBool,
+    }
+    impl Policy {
+        fn new(
+            allow_read: bool,
+            allow_write: bool,
+            allow_truncate: bool,
+            allow_create: bool,
+        ) -> Self {
+            Self {
+                allow_read,
+                allow_write,
+                allow_truncate,
+                allow_create,
+                saw_truncate: AtomicBool::new(false),
+            }
+        }
+    }
+    impl AccessPolicy for Policy {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_open(
+            &self,
+            _: &Location,
+            access: axfs_ng_vfs::OpenAccess,
+            truncate: bool,
+        ) -> VfsResult<()> {
+            self.saw_truncate.store(truncate, Ordering::Relaxed);
+            if truncate && !self.allow_truncate {
+                return Err(VfsError::PermissionDenied);
+            }
+            if access.contains(axfs_ng_vfs::OpenAccess::READ) && !self.allow_read {
+                return Err(VfsError::PermissionDenied);
+            }
+            if access.contains(axfs_ng_vfs::OpenAccess::WRITE) && !self.allow_write {
+                return Err(VfsError::PermissionDenied);
+            }
+            Ok(())
+        }
+        fn check_create(&self, _: &Location, _: CreateSpec<'_>) -> VfsResult<()> {
+            if self.allow_create {
+                Ok(())
+            } else {
+                Err(VfsError::PermissionDenied)
+            }
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    let deny_all = Policy::new(false, false, false, false);
+    let read_only_no_truncate = Policy::new(true, false, false, false);
+    let read_and_truncate = Policy::new(true, false, true, false);
+    let create_only = Policy::new(false, false, false, true);
+    let create_and_write_no_truncate = Policy::new(false, true, false, true);
+    let allow_all_track = Policy::new(true, true, true, true);
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let file = root.create("file", CreateSpec::Regular, attr).unwrap();
+    root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+    assert_eq!(
+        file.entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"keep", 0)
+            .unwrap(),
+        4
+    );
+
+    // Denied O_WRONLY|O_TRUNC and O_RDONLY|O_TRUNC on an existing file leave content intact.
+    TRUNCATE_CALLS.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .truncate_with(record_truncate)
+            .open_with_credentials(&fs, "file", &deny_all),
+        Err(VfsError::PermissionDenied)
+    ));
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .open_with_credentials(&fs, "file", &read_only_no_truncate)
+            .is_ok()
+    );
+    assert!(matches!(
+        OpenOptions::new()
+            .read(true)
+            .truncate(true)
+            .truncate_with(record_truncate)
+            .open_with_credentials(&fs, "file", &read_only_no_truncate),
+        Err(VfsError::PermissionDenied)
+    ));
+    assert!(read_only_no_truncate.saw_truncate.load(Ordering::Relaxed));
+    assert_eq!(TRUNCATE_CALLS.load(Ordering::Relaxed), 0);
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        file.entry()
+            .as_file()
+            .unwrap()
+            .read_at(&mut buf, 0)
+            .unwrap(),
+        4
+    );
+    assert_eq!(&buf, b"keep");
+
+    // Allowed O_RDONLY|O_TRUNC invokes truncation once without turning READ into WRITE.
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .truncate(true)
+            .truncate_with(record_truncate)
+            .open_with_credentials(&fs, "file", &read_and_truncate)
+            .is_ok()
+    );
+    assert!(read_and_truncate.saw_truncate.load(Ordering::Relaxed));
+    assert_eq!(TRUNCATE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(file.metadata().unwrap().size, 0);
+
+    // Newly created O_CREAT|O_WRONLY|O_TRUNC reports truncate=false, skips truncate_with,
+    // and still retains its writable lease.
+    TRUNCATE_CALLS.store(0, Ordering::Relaxed);
+    let created_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .truncate_with(record_truncate)
+        .open_with_credentials(&fs, "fresh-trunc", &create_and_write_no_truncate)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(
+        !create_and_write_no_truncate
+            .saw_truncate
+            .load(Ordering::Relaxed)
+    );
+    assert_eq!(TRUNCATE_CALLS.load(Ordering::Relaxed), 0);
+    assert!(created_file.write_access.is_some());
+    drop(created_file);
+
+    // Creation racing with a concurrent creator falls back to existing-file truncation semantics.
+    TRUNCATE_CALLS.store(0, Ordering::Relaxed);
+    let mut raced_opts = OpenOptions::new();
+    raced_opts
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .truncate_with(record_truncate);
+    let mut prepared = prepare(&fs, &raced_opts, "raced-file");
+    // Guarded admission (`epoch == None`) probes the slot and transitions into
+    // `admit_raced_existing` when another creator installs the entry concurrently.
+    prepared.epoch = None;
+    let raced_node = root
+        .create("raced-file", CreateSpec::Regular, attr)
+        .unwrap();
+    assert_eq!(
+        raced_node
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"race", 0)
+            .unwrap(),
+        4
+    );
+    let ControlFlow::Continue(admitted) = raced_opts.admit(prepared, &allow_all_track).unwrap();
+    assert!(!admitted.newly_created);
+    assert!(allow_all_track.saw_truncate.load(Ordering::Relaxed));
+    let opened_raced = raced_opts
+        .open_admitted(admitted, &allow_all_track)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert_eq!(TRUNCATE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(raced_node.metadata().unwrap().size, 0);
+    assert!(opened_raced.write_access.is_some());
+    drop(opened_raced);
+
+    // Denied O_CREAT via check_create rejects before installing a directory entry.
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open_with_credentials(&fs, "blocked-create", &deny_all),
+        Err(VfsError::PermissionDenied)
+    ));
+    assert!(matches!(
+        fs.resolve("blocked-create"),
+        Err(VfsError::NotFound)
+    ));
+
+    // Allowed check_create with denied check_open leaves the newly created entry in place.
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open_with_credentials(&fs, "created-then-denied", &create_only),
+        Err(VfsError::PermissionDenied)
+    ));
+    assert!(fs.resolve("created-then-denied").is_ok());
+
+    // O_PATH skips open authorization for both files and directories.
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .path(true)
+            .open_with_credentials(&fs, "file", &deny_all)
+            .is_ok()
+    );
+    assert!(
+        OpenOptions::new()
+            .read(true)
+            .path(true)
+            .open_with_credentials(&fs, "dir", &deny_all)
+            .is_ok()
+    );
+    // Writable directory opens still report EISDIR before check_open.
+    assert!(matches!(
+        OpenOptions::new()
+            .write(true)
+            .open_with_credentials(&fs, "dir", &deny_all),
+        Err(VfsError::IsADirectory)
+    ));
 }

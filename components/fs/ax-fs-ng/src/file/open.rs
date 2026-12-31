@@ -216,6 +216,7 @@ impl OpenOptions {
         pin: PinnedLocation,
         credentials: &dyn AccessPolicy,
         access_checked: bool,
+        newly_created: bool,
     ) -> VfsResult<OpenResult> {
         let loc = pin.location().clone();
         let flags = self.to_flags()?;
@@ -269,26 +270,22 @@ impl OpenOptions {
             return Err(VfsError::NoSuchDeviceOrAddress);
         }
 
+        if !self.path && loc.is_dir() && (self.truncate || flags.contains(FileFlags::WRITE)) {
+            return Err(VfsError::IsADirectory);
+        }
+        if !access_checked {
+            self.check_open_access(&loc, &flags, credentials)?;
+        }
+
         Ok(if loc.is_dir() {
-            if self.truncate && !self.path {
-                return Err(VfsError::IsADirectory);
-            }
-            if flags.contains(FileFlags::WRITE) && !self.path {
-                return Err(VfsError::IsADirectory);
-            }
-            if !access_checked {
-                self.check_open_access(&loc, &flags, credentials)?;
-            }
             OpenResult::Dir(pin)
         } else {
-            if !access_checked {
-                self.check_open_access(&loc, &flags, credentials)?;
-            }
+            let will_truncate = self.will_truncate(&loc, newly_created);
             // Acquire before truncation and retain the lease for writable open
             // descriptions. O_RDONLY|O_TRUNC needs only a temporary lease.
             let write_access = if !self.path
-                && loc.node_type() == NodeType::RegularFile
-                && (flags.contains(FileFlags::WRITE) || self.truncate)
+                && node_type == NodeType::RegularFile
+                && (flags.contains(FileFlags::WRITE) || will_truncate)
             {
                 Some(WriteAccess::acquire(loc.clone())?)
             } else {
@@ -299,7 +296,7 @@ impl OpenOptions {
             } else {
                 self.regular_backend(loc, flags)?
             };
-            if self.truncate && !self.path && node_type == NodeType::RegularFile {
+            if will_truncate {
                 match self.truncate_with {
                     Some(truncate) => truncate(&backend)?,
                     None => backend.set_len(0)?,
@@ -316,9 +313,7 @@ impl OpenOptions {
     // The caller has admitted this exact object and acquired any writer
     // lease. Run the factory before truncation, outside namespace guards.
     fn regular_backend(&self, loc: Location, flags: FileFlags) -> VfsResult<FileBackend> {
-        let mut access = OpenAccess::empty();
-        access.set(OpenAccess::READ, flags.contains(FileFlags::READ));
-        access.set(OpenAccess::WRITE, flags.contains(FileFlags::WRITE));
+        let access = Self::open_access(&flags);
         let node_flags = loc.flags();
         let always_cache = node_flags.contains(NodeFlags::ALWAYS_CACHE);
         if let Some(operations) = loc.entry().as_file()?.open(access)? {
@@ -352,7 +347,7 @@ impl OpenOptions {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-        self._open(PinnedLocation::new(loc)?, credentials, false)
+        self._open(PinnedLocation::new(loc)?, credentials, false, false)
     }
 
     /// Opens a file at the given path relative to the provided [`FsContext`].
@@ -420,7 +415,7 @@ impl OpenOptions {
             ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
             ControlFlow::Continue(admitted) => {
                 let created = admitted.newly_created;
-                self.open_admitted(admitted)
+                self.open_admitted(admitted, credentials)
                     .map(|opened| ControlFlow::Continue((opened, created)))
             }
         }
@@ -586,6 +581,10 @@ impl OpenOptions {
             }
         }
 
+        let spec = match self.create_kind {
+            OpenCreateKind::Regular => CreateSpec::Regular,
+            OpenCreateKind::Socket => CreateSpec::Socket,
+        };
         // Search was checked at each real component during prepare.
         // Check the actual held parent outside the namespace gate, never its
         // untraversed ancestors.
@@ -609,13 +608,10 @@ impl OpenOptions {
         if parent.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem.into());
         }
+        credentials.check_create(parent, spec)?;
         // Acquire a mount use before mutation. A successful installation
         // uses exactly this mount, never a covering mount or fresh lookup.
         let parent_pin = PinnedLocation::new(parent.clone())?;
-        let spec = match self.create_kind {
-            OpenCreateKind::Regular => CreateSpec::Regular,
-            OpenCreateKind::Socket => CreateSpec::Socket,
-        };
         let outcome = parent.create_in(&mut write, name, spec, self.create_attributes());
         // Publication has already happened. Preserve the original
         // status, and retain the effect until the writer is released.
@@ -682,10 +678,49 @@ impl OpenOptions {
         Ok(ControlFlow::Break(target))
     }
 
-    fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
-        // No pathname operation or second access admission after this point.
+    fn open_admitted(
+        &self,
+        admitted: AdmittedPath,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<OpenResult> {
+        if admitted.newly_created {
+            let flags = self.to_flags()?;
+            self.authorize_open_policy(admitted.pin.location(), &flags, true, credentials)?;
+        }
+        // No pathname operation or second DAC admission after this point.
         // The pin stays live throughout factory preparation and truncation.
-        self._open(admitted.pin, &AllowAllPolicy, true)
+        self._open(admitted.pin, &AllowAllPolicy, true, admitted.newly_created)
+    }
+
+    fn will_truncate(&self, location: &Location, newly_created: bool) -> bool {
+        self.truncate
+            && !self.path
+            && !newly_created
+            && location.node_type() == NodeType::RegularFile
+    }
+
+    fn open_access(flags: &FileFlags) -> OpenAccess {
+        let mut access = OpenAccess::empty();
+        access.set(OpenAccess::READ, flags.contains(FileFlags::READ));
+        access.set(OpenAccess::WRITE, flags.contains(FileFlags::WRITE));
+        access
+    }
+
+    fn authorize_open_policy(
+        &self,
+        location: &Location,
+        flags: &FileFlags,
+        newly_created: bool,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<()> {
+        if self.path {
+            return Ok(());
+        }
+        credentials.check_open(
+            location,
+            Self::open_access(flags),
+            self.will_truncate(location, newly_created),
+        )
     }
 
     fn check_open_access(
@@ -710,7 +745,7 @@ impl OpenOptions {
         if !required.is_empty() {
             credentials.check_access(location, required)?;
         }
-        Ok(())
+        self.authorize_open_policy(location, flags, false, credentials)
     }
 
     pub(crate) fn to_flags(&self) -> VfsResult<FileFlags> {
@@ -1013,12 +1048,18 @@ mod tests {
                 ._open(
                     PinnedLocation::new(location.clone()).unwrap(),
                     &credentials,
-                    true
+                    true,
+                    true,
                 )
                 .is_ok()
         );
         assert!(matches!(
-            options._open(PinnedLocation::new(location).unwrap(), &credentials, false),
+            options._open(
+                PinnedLocation::new(location).unwrap(),
+                &credentials,
+                false,
+                false,
+            ),
             Err(VfsError::PermissionDenied)
         ));
     }
