@@ -141,6 +141,20 @@ impl AddrSpace {
         });
     }
 
+    /// Bound a prefault step by the current leaf and VMA. This does not
+    /// authorize any guest mapping and must not survive an MM unlock.
+    pub(crate) fn secondary_prefault_end(
+        &self,
+        user: VirtAddr,
+        required: MappingFlags,
+    ) -> Option<VirtAddr> {
+        let end = self.materialized_leaf_end(user, required)?;
+        if end - user <= PAGE_SIZE_4K {
+            return Some(end);
+        }
+        Some(end.min(self.vma_root.lookup_entry(user)?.end()))
+    }
+
     /// Resolve an already faulted-in page. The caller installs the reference
     /// under this same mapping lock. Only normal, write-back user RAM is eligible.
     pub(crate) fn secondary_page(

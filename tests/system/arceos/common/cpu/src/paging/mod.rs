@@ -1,6 +1,8 @@
 #[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
 mod alignment;
 mod cache;
+#[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
+mod linear;
 
 #[cfg(target_arch = "x86_64")]
 mod ept;
@@ -97,7 +99,10 @@ pub fn run() {
     #[cfg(target_arch = "loongarch64")]
     check_boot_read_permission();
     #[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
-    alignment::run();
+    {
+        alignment::run();
+        linear::run();
+    }
     cache::run();
     ax_mm::run_kernel_virtual_paging_tests();
     std::println!("CPU_PAGING_OK");

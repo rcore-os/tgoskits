@@ -19,9 +19,12 @@ use crate::{
     tlb::{TlbGather, TlbQuarantine},
 };
 
+mod linear_reuse;
+
 #[derive(Clone, Copy)]
 enum LinearMappingKind {
-    Mutable,
+    Insert,
+    Overwrite,
     /// Immutable boot direct mapping.
     ///
     /// `max_leaf_size` bounds the block descriptors this area may install;
@@ -243,22 +246,6 @@ impl DirectMapTable {
     }
 }
 
-/// Physical interval one linear area maps.
-///
-/// Returns `None` for a backend that materializes its frames on demand, whose
-/// physical ranges are therefore not part of the area metadata.
-fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
-    let (Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }) =
-        area.backend()
-    else {
-        return None;
-    };
-    Some((
-        area.start().as_usize() as i128 - *pa_to_va_delta,
-        area.end().as_usize() as i128 - *pa_to_va_delta,
-    ))
-}
-
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
@@ -445,14 +432,10 @@ impl AddrSpace {
             .areas
             .find(start_vaddr)
             .ok_or(MmError::BadState("direct-map run is not mapped"))?;
-        match direct_area.backend() {
-            Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }
-                if *pa_to_va_delta == delta as i128 => {}
-            _ => {
-                return Err(MmError::BadState(
-                    "direct-map run is not one kernel linear mapping",
-                ));
-            }
+        if linear_delta(direct_area) != Some(delta as i128) {
+            return Err(MmError::BadState(
+                "direct-map run is not one kernel linear mapping",
+            ));
         }
         if direct_area.end().as_usize() < end {
             return Err(MmError::BadState(
@@ -690,65 +673,6 @@ impl AddrSpace {
         self.areas.find_free_area(hint, size, limit, alignment)
     }
 
-    /// Add a new linear mapping.
-    ///
-    /// See [`Backend`] for more details about the mapping backends.
-    ///
-    /// The `flags` parameter indicates the mapping permissions and attributes.
-    ///
-    /// Returns an error if the address range is out of the address space or not
-    /// aligned.
-    fn map_linear_with_overlap(
-        &mut self,
-        start_vaddr: VirtAddr,
-        start_paddr: PhysAddr,
-        size: usize,
-        flags: MappingFlags,
-        unmap_overlap: bool,
-        kind: LinearMappingKind,
-    ) -> MmResult {
-        self.retry_tlb_quarantine()?;
-        if !self.contains_range(start_vaddr, size) {
-            return Err(MmError::InvalidInput(
-                "mapping range is outside address space",
-            ));
-        }
-        if !start_vaddr.is_aligned_4k() || !start_paddr.is_aligned_4k() || !is_aligned_4k(size) {
-            return Err(MmError::InvalidInput("mapping range is not page aligned"));
-        }
-        // A new linear mapping is the one path that can alias frames an owner
-        // already switched to non-cacheable, including the overwrite fallback of
-        // the generic I/O mapper.
-        self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
-
-        if unmap_overlap
-            && self
-                .areas
-                .overlaps(VirtAddrRange::from_start_size(start_vaddr, size))
-        {
-            // Complete invalidation before installing a replacement into the
-            // same VA, so no CPU can use a stale translation after reuse.
-            self.unmap(start_vaddr, size)?;
-            self.retry_tlb_quarantine()?;
-        }
-
-        let backend = match kind {
-            LinearMappingKind::Mutable => Backend::new_linear(start_vaddr, start_paddr),
-            LinearMappingKind::Boot { max_leaf_size } => {
-                Backend::new_boot_linear(start_vaddr, start_paddr, max_leaf_size)
-            }
-        };
-        let area = MemoryArea::new(start_vaddr, size, flags, backend);
-        let mut gather = TlbGather::new();
-        let mapping = self
-            .areas
-            .map(area, &mut gather, &mut self.pt, false)
-            .map_err(Into::into);
-        // A fresh VA has no translation to invalidate. Only a failed backend
-        // map can populate this gather by rolling published PTEs back.
-        self.finish_tlb_mutation(gather, mapping)
-    }
-
     pub(crate) fn map_boot_linear(
         &mut self,
         start_vaddr: VirtAddr,
@@ -757,16 +681,16 @@ impl AddrSpace {
         flags: MappingFlags,
         max_leaf_size: Option<usize>,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            false,
             LinearMappingKind::Boot { max_leaf_size },
         )
     }
 
+    /// Adds a linear mapping without replacing existing areas.
     pub fn map_linear(
         &mut self,
         start_vaddr: VirtAddr,
@@ -774,13 +698,12 @@ impl AddrSpace {
         size: usize,
         flags: MappingFlags,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            false,
-            LinearMappingKind::Mutable,
+            LinearMappingKind::Insert,
         )
     }
 
@@ -873,8 +796,9 @@ impl AddrSpace {
 
     /// Add or replace a linear mapping.
     ///
-    /// This is intended for idempotent kernel MMIO mappings where multiple
-    /// device-tree resources may describe overlapping syscon windows.
+    /// Keeps existing translations live when the entire range already has
+    /// the requested linear backing and attributes. Other overlaps are
+    /// invalidated before replacement.
     pub fn map_linear_overwrite(
         &mut self,
         start_vaddr: VirtAddr,
@@ -882,14 +806,67 @@ impl AddrSpace {
         size: usize,
         flags: MappingFlags,
     ) -> MmResult {
-        self.map_linear_with_overlap(
+        self.map_linear_inner(
             start_vaddr,
             start_paddr,
             size,
             flags,
-            true,
-            LinearMappingKind::Mutable,
+            LinearMappingKind::Overwrite,
         )
+    }
+
+    fn map_linear_inner(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        flags: MappingFlags,
+        kind: LinearMappingKind,
+    ) -> MmResult {
+        self.retry_tlb_quarantine()?;
+        if !self.contains_range(start_vaddr, size) {
+            return Err(MmError::InvalidInput(
+                "mapping range is outside address space",
+            ));
+        }
+        if !start_vaddr.is_aligned_4k() || !start_paddr.is_aligned_4k() || !is_aligned_4k(size) {
+            return Err(MmError::InvalidInput("mapping range is not page aligned"));
+        }
+        // A new linear mapping is the one path that can alias frames an owner
+        // already switched to non-cacheable, including the overwrite fallback of
+        // the generic I/O mapper.
+        self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
+
+        let range = VirtAddrRange::from_start_size(start_vaddr, size);
+        if matches!(kind, LinearMappingKind::Overwrite) && self.areas.overlaps(range) {
+            // A boot console may still be writing through this mapping, even
+            // from a diagnostic inside the replacement path itself.
+            if self.covers_linear_mapping(range, start_paddr, flags)? {
+                return Ok(());
+            }
+            // Complete invalidation before installing a replacement into the
+            // same VA, so no CPU can use a stale translation after reuse.
+            self.unmap(start_vaddr, size)?;
+            self.retry_tlb_quarantine()?;
+        }
+
+        let backend = match kind {
+            LinearMappingKind::Insert | LinearMappingKind::Overwrite => {
+                Backend::new_linear(start_vaddr, start_paddr)
+            }
+            LinearMappingKind::Boot { max_leaf_size } => {
+                Backend::new_boot_linear(start_vaddr, start_paddr, max_leaf_size)
+            }
+        };
+        let area = MemoryArea::new(start_vaddr, size, flags, backend);
+        let mut gather = TlbGather::new();
+        let mapping = self
+            .areas
+            .map(area, &mut gather, &mut self.pt, false)
+            .map_err(Into::into);
+        // A fresh VA has no translation to invalidate. Only a failed backend
+        // map can populate this gather by rolling published PTEs back.
+        self.finish_tlb_mutation(gather, mapping)
     }
 
     /// Add a new allocation mapping.
@@ -1308,6 +1285,27 @@ impl AddrSpace {
             }
         }
         false
+    }
+}
+
+/// Physical interval one linear area maps.
+///
+/// Returns `None` for a backend that materializes its frames on demand, whose
+/// physical ranges are therefore not part of the area metadata.
+fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
+    let delta = linear_delta(area)?;
+    Some((
+        area.start().as_usize() as i128 - delta,
+        area.end().as_usize() as i128 - delta,
+    ))
+}
+
+fn linear_delta(area: &MemoryArea<Backend>) -> Option<i128> {
+    match area.backend() {
+        Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. } => {
+            Some(*pa_to_va_delta)
+        }
+        _ => None,
     }
 }
 
