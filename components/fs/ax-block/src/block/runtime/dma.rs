@@ -5,7 +5,7 @@ use dma_api::{
     CompletedDma, CpuDmaBuffer, DeviceDma, DmaAccessError, DmaConstraints, DmaDirection,
     PreparedDma,
 };
-use rdif_block::{BlkError, QueueLimits};
+use rdif_block::{BlkError, QueueLimits, TransferRuntimeCaps};
 
 /// Target per-part buffer size for scatter-gather DMA on SG-capable queues.
 const SG_PART_BYTES: usize = 16 * 1024;
@@ -14,6 +14,57 @@ struct SgPlan {
     part_len: usize,
     max_segments: NonZeroUsize,
     align: usize,
+}
+
+struct SgGeometry {
+    max_segments: NonZeroUsize,
+    unit: usize,
+    cap: usize,
+    aligned_cap: usize,
+}
+
+/// Computes the maximum single-request transfer size and segment count
+/// that [`prepare_read`] and [`prepare_write`] can satisfy under the
+/// intersection of `dma` and `limits`.
+pub(super) fn transfer_caps(
+    dma: &DeviceDma,
+    limits: QueueLimits,
+    max_bytes_limit: usize,
+) -> Result<TransferRuntimeCaps, BlkError> {
+    let constraints = narrow_queue_constraints(dma, limits)?;
+    let max_segments = effective_max_segments(limits, constraints);
+    if max_segments == 0 {
+        return Err(BlkError::InvalidRequest);
+    }
+    if let Some(geometry) = sg_geometry(dma.page_size(), limits, constraints) {
+        let max_transfer_bytes = geometry
+            .aligned_cap
+            .saturating_mul(geometry.max_segments.get())
+            .min(max_bytes_limit);
+        return Ok(TransferRuntimeCaps::new(
+            max_transfer_bytes,
+            geometry.max_segments.get(),
+        ));
+    }
+    Ok(TransferRuntimeCaps::new(
+        segment_cap(constraints).min(max_bytes_limit),
+        1,
+    ))
+}
+
+/// Computes the maximum single-segment transfer size that [`prepare_zero`]
+/// can satisfy under the intersection of `dma` and `limits`.
+#[cfg(feature = "write-zeroes")]
+pub(super) fn single_segment_transfer_bytes(
+    dma: &DeviceDma,
+    limits: QueueLimits,
+    max_bytes_limit: usize,
+) -> Result<usize, BlkError> {
+    let constraints = narrow_queue_constraints(dma, limits)?;
+    if effective_max_segments(limits, constraints) == 0 {
+        return Err(BlkError::InvalidRequest);
+    }
+    Ok(segment_cap(constraints).min(max_bytes_limit))
 }
 
 pub(super) fn prepare_read(
@@ -145,8 +196,13 @@ fn allocate_scatter_buffers(
             return Err(BlkError::InvalidRequest);
         }
         let len_nz = NonZeroUsize::new(len).ok_or(BlkError::InvalidRequest)?;
-        let buffer =
-            CpuDmaBuffer::new_zero(scoped, len_nz, align, direction).map_err(BlkError::from)?;
+        let buffer = CpuDmaBuffer::new_zero(
+            scoped,
+            len_nz,
+            align.max(single_alloc_align(scoped.info().constraints(), len)?),
+            direction,
+        )
+        .map_err(BlkError::from)?;
         buffers.push(buffer);
     }
     buffers.reverse();
@@ -159,72 +215,101 @@ fn select_sg_plan(
     constraints: DmaConstraints,
     len: usize,
 ) -> Option<SgPlan> {
+    let geometry = sg_geometry(page_size, limits, constraints)?;
+    // Keep the inline single-segment fast path only when the transfer fits
+    // within both the target part size and the device segment/boundary cap.
+    if len <= SG_PART_BYTES && len <= geometry.cap {
+        return None;
+    }
+    if len
+        > geometry
+            .aligned_cap
+            .saturating_mul(geometry.max_segments.get())
+    {
+        return None;
+    }
+
+    let mut part_len = SG_PART_BYTES.min(geometry.cap);
+    if part_len < geometry.unit {
+        part_len = geometry.unit;
+    } else {
+        part_len -= part_len % geometry.unit;
+    }
+    if len.div_ceil(part_len) > geometry.max_segments.get() {
+        part_len = len
+            .div_ceil(geometry.max_segments.get())
+            .next_multiple_of(geometry.unit);
+    }
+    if len <= part_len {
+        return None;
+    }
+    Some(SgPlan {
+        part_len,
+        max_segments: geometry.max_segments,
+        align: constraints.align.max(page_size),
+    })
+}
+
+/// Requires `limits.dma_length_alignment > 0` (enforced by [`narrow_queue_constraints`]).
+fn sg_geometry(
+    page_size: usize,
+    limits: QueueLimits,
+    constraints: DmaConstraints,
+) -> Option<SgGeometry> {
     if page_size == 0 || !page_size.is_power_of_two() {
         return None;
     }
-    let max_segments = match constraints.max_segments {
-        Some(limit) => limits.max_segments.min(limit.get()),
-        None => limits.max_segments,
-    };
+    let max_segments = effective_max_segments(limits, constraints);
     if max_segments < 2 {
         return None;
     }
-
     let unit = page_size
         .max(constraints.align)
         .max(limits.dma_length_alignment);
-    if unit == 0 || !unit.is_power_of_two() || !unit.is_multiple_of(limits.dma_length_alignment) {
+    if !unit.is_power_of_two() || !unit.is_multiple_of(limits.dma_length_alignment) {
         return None;
     }
-    let max_seg_bytes = constraints.max_segment_size.unwrap_or(usize::MAX);
-    let boundary_bytes = constraints.boundary.unwrap_or(usize::MAX);
-    let cap = max_seg_bytes.min(boundary_bytes);
+    let cap = segment_cap(constraints);
     if cap < unit {
         return None;
     }
-    // Keep the inline single-segment fast path only when the transfer fits
-    // within both the target part size and the device segment/boundary cap.
-    if len <= SG_PART_BYTES && len <= cap {
-        return None;
-    }
-
-    let mut part_len = SG_PART_BYTES.min(cap);
-    if part_len < unit {
-        part_len = unit;
-    } else {
-        part_len -= part_len % unit;
-    }
-    if part_len == 0 {
-        return None;
-    }
-    if len.div_ceil(part_len) > max_segments {
-        let min_part = len.div_ceil(max_segments);
-        let rounded = min_part.next_multiple_of(unit);
-        if rounded > cap {
-            return None;
-        }
-        part_len = rounded;
-    }
-    if len <= part_len || len.div_ceil(part_len) < 2 {
-        return None;
-    }
-
-    let remainder = len % part_len;
-    if remainder != 0 && !remainder.is_multiple_of(limits.dma_length_alignment) {
-        return None;
-    }
-    let max_segments = NonZeroUsize::new(max_segments)?;
-    Some(SgPlan {
-        part_len,
-        max_segments,
-        align: constraints.align.max(page_size),
+    Some(SgGeometry {
+        max_segments: NonZeroUsize::new(max_segments)?,
+        unit,
+        cap,
+        aligned_cap: cap - (cap % unit),
     })
+}
+
+fn effective_max_segments(limits: QueueLimits, constraints: DmaConstraints) -> usize {
+    match constraints.max_segments {
+        Some(limit) => limits.max_segments.min(limit.get()),
+        None => limits.max_segments,
+    }
+}
+
+fn segment_cap(constraints: DmaConstraints) -> usize {
+    constraints
+        .max_segment_size
+        .unwrap_or(usize::MAX)
+        .min(constraints.boundary.unwrap_or(usize::MAX))
 }
 
 fn validate_and_narrow(
     dma: &DeviceDma,
     limits: QueueLimits,
     len: usize,
+) -> Result<DmaConstraints, BlkError> {
+    let constraints = narrow_queue_constraints(dma, limits)?;
+    if len == 0 || !len.is_multiple_of(limits.dma_length_alignment) {
+        return Err(BlkError::InvalidRequest);
+    }
+    Ok(constraints)
+}
+
+fn narrow_queue_constraints(
+    dma: &DeviceDma,
+    limits: QueueLimits,
 ) -> Result<DmaConstraints, BlkError> {
     let capability = dma.info();
     if capability.domain() != limits.dma.domain()
@@ -233,10 +318,7 @@ fn validate_and_narrow(
         return Err(BlkError::Io);
     }
     let constraints = narrowed_constraints(capability.constraints(), limits.dma.constraints())?;
-    if limits.dma_length_alignment == 0
-        || len == 0
-        || !len.is_multiple_of(limits.dma_length_alignment)
-    {
+    if limits.dma_length_alignment == 0 {
         return Err(BlkError::InvalidRequest);
     }
     Ok(constraints)
@@ -253,13 +335,29 @@ fn allocate_single(
     len: usize,
     direction: DmaDirection,
 ) -> Result<CpuDmaBuffer, BlkError> {
+    if len > segment_cap(constraints) {
+        return Err(BlkError::InvalidRequest);
+    }
+    let align = single_alloc_align(constraints, len)?;
     CpuDmaBuffer::new_zero(
         &dma.with_constraints(constraints),
         NonZeroUsize::new(len).ok_or(BlkError::InvalidRequest)?,
-        constraints.align,
+        align,
         direction,
     )
     .map_err(BlkError::from)
+}
+
+/// Ensures a single segment cannot straddle a periodic boundary even when an
+/// allocator honors only `layout.align()`. Requires `len > 0`.
+fn single_alloc_align(constraints: DmaConstraints, len: usize) -> Result<usize, BlkError> {
+    let Some(boundary) = constraints.boundary else {
+        return Ok(constraints.align);
+    };
+    if len > boundary {
+        return Err(BlkError::InvalidRequest);
+    }
+    Ok(constraints.align.max(len.next_power_of_two()))
 }
 
 fn map_dma_access_error(error: DmaAccessError) -> BlkError {

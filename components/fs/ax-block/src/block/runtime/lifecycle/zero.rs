@@ -136,14 +136,15 @@ fn write_zeroes_dma(
     owner: Arc<AccessOwner>,
 ) -> BlockResult {
     let info = queue.info();
-    let planner = transfer_planner(info, MAX_ZERO_TRANSFER_BYTES).map_err(|error| {
-        block_io_error(
-            "create zero plan",
-            RequestOp::Write,
-            ranges[0].start_lba,
-            error,
-        )
-    })?;
+    let planner =
+        transfer_planner(queue.dma(), info, MAX_ZERO_TRANSFER_BYTES).map_err(|error| {
+            block_io_error(
+                "create zero plan",
+                RequestOp::Write,
+                ranges[0].start_lba,
+                error,
+            )
+        })?;
     let mut plans: Vec<TransferPlan> = Vec::new();
     plans
         .try_reserve_exact(ranges.len())

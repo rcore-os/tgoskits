@@ -1,16 +1,23 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::iter::Peekable;
 
+use dma_api::DeviceDma;
 use log::warn;
+#[cfg(feature = "write-zeroes")]
+use rdif_block::TransferRuntimeCaps;
 use rdif_block::{
     BlkError, CompletedRequest, OwnedRequest, OwnedRequestBatch, QueueInfo, RequestFlags,
-    RequestOp, TransferChunk, TransferPlan, TransferPlanner, TransferRuntimeCaps,
+    RequestOp, TransferChunk, TransferPlan, TransferPlanner,
 };
 
 #[cfg(feature = "cache")]
 use super::super::dma::prepare_write;
+#[cfg(feature = "write-zeroes")]
+use super::super::dma::single_segment_transfer_bytes;
 use super::{
-    super::dma::prepare_read, DeviceRef, block_io_error, device::SelectedQueue,
+    super::dma::{prepare_read, transfer_caps},
+    DeviceRef, block_io_error,
+    device::SelectedQueue,
     request_cannot_block,
 };
 use crate::{BlockError, BlockResult, access::AccessOwner};
@@ -41,7 +48,8 @@ pub(super) fn read_blocks(
     ensure_sleepable()?;
     let queue = device.inner.selected_queue().ok_or(BlockError::Io)?;
     let info = queue.info();
-    let mut plan = transfer_plan(info, block_id, buffer.len(), RequestOp::Read)?.peekable();
+    let mut plan =
+        transfer_plan(queue.dma(), info, block_id, buffer.len(), RequestOp::Read)?.peekable();
     let window_limit = submission_window_limit(info);
     let mut pending = VecDeque::with_capacity(SOFTWARE_PIPELINE_WINDOWS);
 
@@ -102,7 +110,8 @@ fn write_blocks_with_flags(
     ensure_sleepable()?;
     let queue = device.inner.selected_queue().ok_or(BlockError::Io)?;
     let info = queue.info();
-    let mut plan = transfer_plan(info, block_id, buffer.len(), RequestOp::Write)?.peekable();
+    let mut plan =
+        transfer_plan(queue.dma(), info, block_id, buffer.len(), RequestOp::Write)?.peekable();
     let window_limit = submission_window_limit(info);
     let mut pending = VecDeque::with_capacity(SOFTWARE_PIPELINE_WINDOWS);
     let mut first_error = None;
@@ -174,38 +183,17 @@ fn submit_write_window(
     })
 }
 
-fn transfer_plan(
+pub(super) fn transfer_plan(
+    dma: &DeviceDma,
     info: QueueInfo,
     block_id: u64,
     byte_len: usize,
     op: RequestOp,
 ) -> Result<TransferPlan, BlockError> {
-    let constraints = info.limits.dma.constraints();
-    let max_segments = match constraints.max_segments {
-        Some(limit) => info.limits.max_segments.min(limit.get()),
-        None => info.limits.max_segments,
-    };
-    if max_segments == 0 {
-        return Err(block_io_error(
-            "create transfer plan",
-            op,
-            block_id,
-            BlkError::InvalidRequest,
-        ));
-    }
-    let seg_cap = constraints
-        .max_segment_size
-        .unwrap_or(MAX_RUNTIME_TRANSFER_BYTES)
-        .min(constraints.boundary.unwrap_or(MAX_RUNTIME_TRANSFER_BYTES));
-    let max_transfer_bytes = seg_cap
-        .saturating_mul(max_segments)
-        .min(MAX_RUNTIME_TRANSFER_BYTES);
-    let planner = TransferPlanner::new(
-        info.device,
-        info.limits,
-        TransferRuntimeCaps::new(max_transfer_bytes, max_segments),
-    )
-    .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
+    let caps = transfer_caps(dma, info.limits, MAX_RUNTIME_TRANSFER_BYTES)
+        .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
+    let planner = TransferPlanner::new(info.device, info.limits, caps)
+        .map_err(|error| block_io_error("create transfer plan", op, block_id, error))?;
     planner
         .plan(block_id, byte_len)
         .map_err(|error| block_io_error("plan transfer", op, block_id, error))
@@ -214,19 +202,15 @@ fn transfer_plan(
 /// Restricts zero writes to a single DMA segment per request.
 #[cfg(feature = "write-zeroes")]
 pub(super) fn transfer_planner(
+    dma: &DeviceDma,
     info: QueueInfo,
     maximum_bytes: usize,
 ) -> Result<TransferPlanner, BlkError> {
-    let boundary_cap = info
-        .limits
-        .dma
-        .constraints()
-        .boundary
-        .unwrap_or(maximum_bytes);
+    let max_transfer_bytes = single_segment_transfer_bytes(dma, info.limits, maximum_bytes)?;
     TransferPlanner::new(
         info.device,
         info.limits,
-        TransferRuntimeCaps::new(maximum_bytes.min(boundary_cap), 1),
+        TransferRuntimeCaps::new(max_transfer_bytes, 1),
     )
 }
 
