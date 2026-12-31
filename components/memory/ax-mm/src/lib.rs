@@ -311,7 +311,13 @@ impl HandoffPageTable {
         let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
         {
             let mut kernel = kernel_aspace().lock_irqsave();
-            let (base, size) = (kernel.base(), kernel.size());
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
+            let width = PageTableRef::valid_bits();
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
             table
                 .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
                 .map_err(|error| match error {
