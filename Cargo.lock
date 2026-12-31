@@ -9118,6 +9118,7 @@ dependencies = [
  "sha2 0.10.9",
  "slab",
  "some-serial",
+ "someboot",
  "somehal",
  "static-keys",
  "strum 0.28.0",

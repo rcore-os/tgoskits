@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rustc-check-cfg=cfg(axtest)");
     println!("cargo:rustc-check-cfg=cfg(sa_restorer)");
+    println!("cargo:rustc-check-cfg=cfg(starry_kexec)");
 
     let arch =
         std::env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH must be set by Cargo");
@@ -15,6 +16,13 @@ fn main() {
 
     if std::env::var_os("CARGO_FEATURE_LINUX").is_none() {
         return;
+    }
+
+    if std::env::var_os("CARGO_FEATURE_KEXEC").is_some()
+        && std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|os| os == "none")
+        && matches!(arch.as_str(), "aarch64" | "riscv64")
+    {
+        println!("cargo:rustc-cfg=starry_kexec");
     }
 
     if std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|target_os| target_os == "linux") {

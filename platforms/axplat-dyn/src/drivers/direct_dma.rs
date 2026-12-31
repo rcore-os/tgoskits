@@ -409,7 +409,8 @@ fn provider(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeError> {
     reject_indirection(root, &path)?;
     reject_translation(root, &path, &["dma-ranges"])?;
     let fw_cfg = machine_fw_cfg(model, root, &path)?;
-    let (slot, index) = builtin_transport(model, info, &path)?;
+    let (slot, index) = builtin_transport(model, info.node, &path)?;
+    claim_unique_slot(info, slot, &path)?;
 
     // Runtime evidence, read only from the two addresses the tree just proved.
     corroborate_firmware(fw_cfg)?;
@@ -436,7 +437,7 @@ fn declares_compatible(node: NodeType<'_>, compatible: &str) -> bool {
 /// whose `status` is `"okay"`. Every other value — an alternate spelling, a
 /// failure state, or data that is not a string — is not `okay`, so such a node is
 /// never a candidate for a machine device.
-fn is_enabled(node: NodeType<'_>) -> bool {
+pub(super) fn is_enabled(node: NodeType<'_>) -> bool {
     match node
         .as_node()
         .get_property("status")
@@ -519,10 +520,9 @@ fn machine_fw_cfg(
 /// returns its slot base and index.
 fn builtin_transport(
     model: &MachineModel,
-    info: &FdtInfo<'_>,
+    node: NodeType<'_>,
     path: &str,
 ) -> Result<(u64, u64), OnProbeError> {
-    let node = info.node;
     if !is_enabled(node) {
         return Err(OnProbeError::other(format!(
             "[{path}] the transport node is not enabled (`status` is neither absent nor \
@@ -546,7 +546,6 @@ fn builtin_transport(
         )));
     }
     verify_canonical_name(node, parent, base, path)?;
-    claim_unique_slot(info, base, path)?;
     Ok((base, index))
 }
 
@@ -914,8 +913,52 @@ fn read_fw_cfg_signature(fw_cfg_base: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the identification registers of one built-in transport.
+/// Verifies the complete built-in slot set, including transports that have no
+/// matching driver. A zero DeviceID denotes an empty transport, not a failed
+/// probe. Never infer emptiness from an absent or malformed firmware node.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(super) fn empty_virtio_bus(fdt: &rdrive::Fdt) -> bool {
+    let Some(root) = fdt.all_nodes().next().map(root_of) else {
+        return false;
+    };
+    if !is_this_machine(&MACHINE, root) || machine_fw_cfg(&MACHINE, root, "/").is_err() {
+        return false;
+    }
+    let mut seen = 0u64;
+    for node in fdt
+        .all_nodes()
+        .filter(|node| declares_compatible(*node, VIRTIO_MMIO_COMPATIBLE))
+    {
+        let path = node.path();
+        let Ok((slot, index)) = builtin_transport(&MACHINE, node, &path) else {
+            return false;
+        };
+        let bit = 1u64 << index;
+        if seen & bit != 0
+            || BOUND_SLOTS[index as usize].get().is_some()
+            || !read_transport(&path, slot)
+                .is_ok_and(|transport| transport.device_id == VIRTIO_MMIO_DEVICE_ID_INVALID)
+        {
+            return false;
+        }
+        seen |= bit;
+    }
+    u64::from(seen.count_ones()) == MACHINE.transport_count
+}
+
 fn probe_transport(path: &str, slot: u64) -> Result<LiveTransport, OnProbeError> {
+    let live = read_transport(path, slot)?;
+    if live.device_id == VIRTIO_MMIO_DEVICE_ID_INVALID {
+        return Err(OnProbeError::other(format!(
+            "[{path}] the built-in transport at {slot:#x} reports no plugged VirtIO device, so it \
+             cannot be a DMA requester"
+        )));
+    }
+    Ok(live)
+}
+
+/// Reads only the read-only identification registers of one verified slot.
+fn read_transport(path: &str, slot: u64) -> Result<LiveTransport, OnProbeError> {
     let mmio = axklib::mmio::ioremap_raw(MmioAddr::from(slot), VIRTIO_MMIO_IDENTITY_BYTES)
         .map_err(|error| {
             OnProbeError::other(format!(
@@ -937,12 +980,6 @@ fn probe_transport(path: &str, slot: u64) -> Result<LiveTransport, OnProbeError>
         )));
     }
     let device_id = mmio.read::<u32>(VIRTIO_MMIO_DEVICE_ID);
-    if device_id == VIRTIO_MMIO_DEVICE_ID_INVALID {
-        return Err(OnProbeError::other(format!(
-            "[{path}] the built-in transport at {slot:#x} reports no plugged VirtIO device, so it \
-             cannot be a DMA requester"
-        )));
-    }
     let version = mmio.read::<u32>(VIRTIO_MMIO_VERSION);
     match version {
         VIRTIO_MMIO_VERSION_LEGACY | VIRTIO_MMIO_VERSION_MODERN => {
