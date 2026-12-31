@@ -13,11 +13,11 @@
 //!   half-committed stream; the hard-IRQ path takes it with one
 //!   `try_lock_irqsave()` attempt and reports [`IrqSendOutcome::Busy`] on
 //!   contention instead of spinning.
-//! - Notification always happens outside that lock. Producers ring the
-//!   consumer doorbell ([`IrqWaitCell`], hard-IRQ safe) when a commit reaches
-//!   the trigger level and when the producer direction closes. The consumer
-//!   notifies the producer wait queue (task context only) after freeing space
-//!   and when the consumer direction closes.
+//! - Publication and waiter selection use the same lock. Producers select
+//!   the exact receiver park on a trigger crossing or close, then wake it
+//!   outside the lock. The scheduler's task worker retries unavailable wakes
+//!   and reclaims IRQ-owned references. Consumers notify the task-only space
+//!   queue after freeing space or closing.
 //!
 //! Receive semantics: a receive that enters on a non-empty buffer reads
 //! immediately, even below the trigger level. Only an empty read enters the
@@ -29,43 +29,35 @@
 //! storage never grows afterwards; one send or receive copies at most two ring
 //! segments, so its critical section grows with the requested byte count; a
 //! full buffer accepts nothing and a contended hard-IRQ send accepts nothing.
-//! The hard-IRQ send path never allocates; a task-context wait lazily
-//! allocates its fixed wait registration on first use, then reuses it across
-//! rechecks by parking directly on the scheduler without building a task
-//! wait queue.
+//! The hard-IRQ send path never allocates. The consumer caches its FIFO
+//! registration across waits. Only a still-owned prior delivery requires a
+//! replacement; an idle receive parks until the caller's deadline.
 //!
 //! [`RawSpinLock`]: crate::sync::RawSpinLock
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-#[cfg(feature = "fault-injection")]
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use core::{cell::OnceCell, time::Duration};
+use core::time::Duration;
 
 #[cfg(feature = "fault-injection")]
-use crate::sync::spin::RawSpinLockIrqSaveGuard;
+mod probe;
+#[cfg(feature = "fault-injection")]
+pub use probe::{StreamBufferProbe, StreamStateHold};
+
 use crate::{
-    runtime::task_runtime,
+    runtime::{context::runtime_task_system, task_runtime},
     sync::{
-        WaitQueue,
-        irq::{IrqNotifyResult, IrqWaitCell, IrqWorkerWaiter},
-        spin::RawSpinLock,
+        RawSpinLock, WaitOrder, WaitQueue,
+        wait::{WaitRegistration, WaitSet},
+        wait_queue::commit_wait_park,
     },
     thread::{
-        TaskError, ThreadId,
-        current::{current_thread_handle, validate_blocking_context},
+        TaskError, WaitWakeDelivery,
+        current::{
+            CurrentParkStart, begin_current_park, current_thread_handle, validate_blocking_context,
+        },
     },
     time::MonotonicDeadline,
 };
-
-/// Upper bound on the sleep between two task-context state rechecks of a
-/// waiting receive.
-///
-/// A cross-CPU direct wake can fail transiently and the producer may publish
-/// no further interrupt, so a wake alone cannot be the only completion
-/// transport. Every receive park arms the earlier of the next recheck point
-/// and the caller's original deadline; the normal direct-wake path never
-/// waits for the recheck timer and the original deadline is never extended.
-const RECEIVE_RECHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Reasons a stream buffer can refuse construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -205,10 +197,7 @@ impl StreamBuffer {
             StreamProducer {
                 core: Arc::clone(&core),
             },
-            StreamConsumer {
-                core,
-                waiter: OnceCell::new(),
-            },
+            StreamConsumer { core, waiter: None },
         )
     }
 
@@ -248,17 +237,17 @@ impl StreamProducer {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let (accepted, crossed) = {
+        let (accepted, receiver) = {
             let mut state = self.core.state.lock_irqsave();
             if state.consumer_closed {
                 return Err(StreamSendError::Closed);
             }
-            state.commit_send(bytes)
+            self.core.commit_send(&mut state, bytes)
         };
         if accepted == 0 {
             return Err(StreamSendError::NoSpace);
         }
-        self.core.ring_data_doorbell_on_crossing(crossed);
+        self.core.deliver(receiver);
         Ok(accepted)
     }
 
@@ -280,7 +269,7 @@ impl StreamProducer {
     ///   byte and the consumer is still open;
     /// - [`StreamSendError::Closed`] when the consumer endpoint is closed and
     ///   no new byte can be accepted;
-    /// - [`StreamSendError::Task`] when the caller cannot block.
+    /// - [`StreamSendError::Task`] if blocking or timer registration fails.
     pub fn send_timeout(
         &mut self,
         bytes: &[u8],
@@ -301,28 +290,23 @@ impl StreamProducer {
                 if state.consumer_closed {
                     return Err(StreamSendError::Closed);
                 }
-                if state.free() >= needed {
-                    let (accepted, crossed) = state.commit_send(bytes);
-                    drop(state);
-                    self.core.ring_data_doorbell_on_crossing(crossed);
-                    return Ok(accepted);
-                }
-                if task_runtime::monotonic_now().reached(deadline) {
-                    // Deadline expiry still accepts the writable prefix; only
-                    // zero progress with an open consumer reports a timeout.
-                    let (accepted, crossed) = state.commit_send(bytes);
+                if state.free() >= needed || task_runtime::monotonic_now().reached(deadline) {
+                    // At expiry, accept the writable prefix even below `needed`.
+                    let (accepted, receiver) = self.core.commit_send(&mut state, bytes);
                     drop(state);
                     if accepted == 0 {
                         return Err(StreamSendError::Timeout);
                     }
-                    self.core.ring_data_doorbell_on_crossing(crossed);
+                    self.core.deliver(receiver);
                     return Ok(accepted);
                 }
             }
-            self.core.space_ready.wait_until_deadline(deadline, || {
-                let state = self.core.state.lock_irqsave();
-                state.consumer_closed || state.free() >= needed
-            });
+            self.core
+                .space_ready
+                .try_wait_until_deadline(deadline, || {
+                    let state = self.core.state.lock_irqsave();
+                    state.consumer_closed || state.free() >= needed
+                })?;
         }
     }
 
@@ -358,12 +342,12 @@ impl Drop for StreamProducer {
 ///
 /// All operations run in ordinary task context. Blocking receives bind to the
 /// first caller's scheduler task: later blocking receives from any other task
-/// fail with [`TaskError::InvalidConfiguration`], and a bound receive never
-/// migrates. Dropping the endpoint or explicitly closing it closes the
+/// fail with [`TaskError::InvalidConfiguration`]. The task itself may migrate.
+/// Dropping the endpoint or explicitly closing it closes the
 /// consumer direction exactly once, which rejects every later send.
 pub struct StreamConsumer {
     core: Arc<StreamCore>,
-    waiter: OnceCell<ConsumerWaiter>,
+    waiter: Option<Arc<WaitRegistration>>,
 }
 
 impl StreamConsumer {
@@ -450,18 +434,10 @@ impl StreamConsumer {
                 return Err(StreamRecvError::Timeout);
             }
         }
-        let waiter = self.waiter_for_current()?;
         loop {
             #[cfg(feature = "fault-injection")]
             self.core.probe.publish_window_gate();
-            // Park no later than the next bounded recheck point so a lost
-            // cross-CPU direct wake cannot hide committed bytes; the caller's
-            // deadline is never extended. The wait parks directly on the
-            // scheduler and allocates no waiter storage per recheck.
-            let park_deadline = self.core.receive_park_deadline(deadline);
-            waiter
-                .irq
-                .wait_until_deadline(&self.core.data_ready, park_deadline)?;
+            self.wait_for_data(deadline)?;
 
             let mut state = self.core.state.lock_irqsave();
             let available = state.available();
@@ -492,16 +468,49 @@ impl StreamConsumer {
     /// A blocked producer observes the close and cannot commit new bytes.
     pub fn close(self) {}
 
-    fn waiter_for_current(&self) -> Result<&ConsumerWaiter, TaskError> {
+    fn wait_for_data(&mut self, deadline: MonotonicDeadline) -> Result<(), TaskError> {
         let current = current_thread_handle()?;
-        let waiter = self.waiter.get_or_init(|| ConsumerWaiter {
-            owner: current.id(),
-            irq: IrqWorkerWaiter::new(current.wake_handle()),
-        });
-        if waiter.owner != current.id() {
+        if self
+            .waiter
+            .as_ref()
+            .is_some_and(|node| node.wake.thread_id() != current.id())
+        {
             return Err(TaskError::InvalidConfiguration);
         }
-        Ok(waiter)
+        // Never overwrite a generation still held by a producer or reaper.
+        // FIFO has no reverse weak binding; exclusive ownership permits reuse.
+        if self
+            .waiter
+            .as_mut()
+            .is_none_or(|node| Arc::get_mut(node).is_none())
+        {
+            self.waiter = Some(self.core.data_ready.prepare(current.into_wake_handle()));
+        }
+        let node = self.waiter.as_mut().expect("prepared stream waiter");
+        #[cfg(feature = "fault-injection")]
+        self.core.probe.observe_registration(node);
+
+        let CurrentParkStart::Prepared(park) = begin_current_park()? else {
+            return Ok(());
+        };
+        node.start(&park);
+        // The producer either selected this exact park or committed before
+        // publication, in which case the predicate cancels the prepared park.
+        let queued = node.publish(&self.core.state, |state| {
+            !state.producer_closed && state.available() < state.trigger_level
+        });
+        if !matches!(queued, Ok(true)) {
+            park.cancel()?;
+            return queued.map(|_| ());
+        }
+        #[cfg(feature = "fault-injection")]
+        self.core.probe.record_park();
+        let result = commit_wait_park(park, Some(deadline));
+        // Timer setup failure, timeout and unrelated wakes all withdraw the
+        // registration before a subsequent receive can reuse its storage.
+        let _state = self.core.state.lock_irqsave();
+        node.unlink();
+        result
     }
 }
 
@@ -516,23 +525,8 @@ impl Drop for StreamConsumer {
             "stream endpoints are destroyed in task context; hard-IRQ callbacks must only borrow \
              them"
         );
-        // Keep the wait registration alive until any in-flight hard-IRQ
-        // notifier has released its cell-owned reference, so the node's final
-        // free always happens in task context.
-        if let Some(waiter) = self.waiter.take() {
-            waiter.irq.retire_with_observer(|| {
-                #[cfg(feature = "fault-injection")]
-                self.core
-                    .probe
-                    .consumer_retire_waited
-                    .store(true, Ordering::Release);
-            });
-            #[cfg(feature = "fault-injection")]
-            self.core
-                .probe
-                .consumer_retire_finished
-                .store(true, Ordering::Release);
-        }
+        // A selected registration is owned by the producer or task worker;
+        // destruction never waits for another CPU to release a reference.
         self.core.close_consumer_direction();
     }
 }
@@ -569,12 +563,12 @@ impl StreamIrqProducer {
         if state.consumer_closed {
             return IrqSendOutcome::Closed;
         }
-        let (accepted, crossed) = state.commit_send(bytes);
+        let (accepted, receiver) = self.producer.core.commit_send(&mut state, bytes);
         drop(state);
         if accepted == 0 {
             return IrqSendOutcome::Full;
         }
-        self.producer.core.ring_data_doorbell_on_crossing(crossed);
+        self.producer.core.deliver(receiver);
         IrqSendOutcome::Sent(accepted)
     }
 
@@ -585,19 +579,14 @@ impl StreamIrqProducer {
     pub fn close(self) {}
 }
 
-struct ConsumerWaiter {
-    owner: ThreadId,
-    irq: IrqWorkerWaiter,
-}
-
 struct StreamCore {
     state: RawSpinLock<StreamState>,
-    /// Producer-to-consumer doorbell; consumed by the bound receiver.
-    data_ready: IrqWaitCell,
+    /// At most one registration, selected while holding `state`.
+    data_ready: WaitSet,
     /// Consumer-to-producer space notification; task context only.
     space_ready: WaitQueue,
     #[cfg(feature = "fault-injection")]
-    probe: StreamProbeState,
+    probe: probe::StreamProbeState,
 }
 
 impl StreamCore {
@@ -611,10 +600,10 @@ impl StreamCore {
                 producer_closed: false,
                 consumer_closed: false,
             }),
-            data_ready: IrqWaitCell::new(),
+            data_ready: WaitSet::new(WaitOrder::Fifo),
             space_ready: WaitQueue::new(),
             #[cfg(feature = "fault-injection")]
-            probe: StreamProbeState::default(),
+            probe: probe::StreamProbeState::default(),
         }
     }
 
@@ -622,72 +611,53 @@ impl StreamCore {
         self.state.lock_irqsave().capacity()
     }
 
-    /// Returns the park deadline for a waiting receive: the earlier of the
-    /// next bounded recheck point and the caller's original deadline.
-    fn receive_park_deadline(&self, deadline: MonotonicDeadline) -> MonotonicDeadline {
-        let recheck = task_runtime::monotonic_now().deadline_after(RECEIVE_RECHECK_INTERVAL);
-        if deadline < recheck {
-            return deadline;
-        }
-        #[cfg(feature = "fault-injection")]
-        if self.probe.recheck_fallback_disabled() {
-            return deadline;
-        }
-        recheck
+    fn commit_send(
+        &self,
+        state: &mut StreamState,
+        bytes: &[u8],
+    ) -> (usize, Option<Arc<WaitRegistration>>) {
+        let (accepted, crossed) = state.commit_send(bytes);
+        let receiver = if crossed {
+            self.data_ready.pop(None)
+        } else {
+            None
+        };
+        (accepted, receiver)
     }
 
     fn close_producer_direction(&self) {
-        let first_close = {
+        let receiver = {
             let mut state = self.state.lock_irqsave();
-            if state.producer_closed {
-                false
-            } else {
-                state.producer_closed = true;
-                true
-            }
+            state.producer_closed = true;
+            self.data_ready.pop(None)
         };
-        if first_close {
-            let _result = self.ring_data_doorbell();
-        }
+        self.deliver(receiver);
     }
 
     fn close_consumer_direction(&self) {
-        let first_close = {
-            let mut state = self.state.lock_irqsave();
-            if state.consumer_closed {
-                false
-            } else {
-                state.consumer_closed = true;
-                true
-            }
-        };
-        if first_close {
-            self.space_ready.notify_all();
-        }
+        self.state.lock_irqsave().consumer_closed = true;
+        self.space_ready.notify_all();
     }
 
-    fn ring_data_doorbell(&self) -> IrqNotifyResult {
-        self.data_ready.notify()
-    }
-
-    /// Rings the data doorbell when a commit reached the trigger level.
-    ///
-    /// Fault-injection builds may suppress exactly one such ring to model a
-    /// published write whose direct wake was lost, and record the notify
-    /// outcome so tests can observe the direct-wake path.
-    fn ring_data_doorbell_on_crossing(&self, crossed: bool) {
-        if !crossed {
-            return;
-        }
+    fn deliver(&self, receiver: Option<Arc<WaitRegistration>>) {
+        let Some(node) = receiver else { return };
+        let system = runtime_task_system().expect("registered waiter has a live scheduler");
+        let wake = || system.wake_park_generation(&node.wake.core, node.generation());
         #[cfg(feature = "fault-injection")]
-        if self.probe.consume_doorbell_suppression() {
-            return;
-        }
-        let result = self.ring_data_doorbell();
-        #[cfg(feature = "fault-injection")]
-        self.probe.record_data_doorbell(result);
+        let outcome = self.probe.deliver(wake);
         #[cfg(not(feature = "fault-injection"))]
-        let _ = result;
+        let outcome = wake();
+
+        // Selection is final: a failed direct wake must not depend on a
+        // second trigger crossing. The worker retries only this generation.
+        if outcome == WaitWakeDelivery::Unavailable {
+            system.retired_waiters.retry(node);
+        } else if task_runtime::in_hard_irq() {
+            system.retired_waiters.push(node);
+        } else {
+            return;
+        }
+        system.publish_resource_release_ready();
     }
 
     fn ring_space_doorbell(&self) {
@@ -751,171 +721,4 @@ impl StreamState {
         self.used -= taken;
         taken
     }
-}
-
-/// Fault-injection controls used by stream buffer regression tests.
-#[cfg(feature = "fault-injection")]
-#[derive(Debug, Default)]
-struct StreamProbeState {
-    publish_window_armed: AtomicBool,
-    publish_window_reached: AtomicBool,
-    publish_window_release: AtomicBool,
-    suppress_doorbell: AtomicBool,
-    doorbell_rings: AtomicUsize,
-    last_doorbell_result: AtomicI32,
-    recheck_fallback_disabled: AtomicBool,
-    consumer_retire_waited: AtomicBool,
-    consumer_retire_finished: AtomicBool,
-}
-
-#[cfg(feature = "fault-injection")]
-impl StreamProbeState {
-    /// One-shot gate between the receive's empty observation and its park
-    /// registration, outside the buffer lock. Armed by tests to hold a
-    /// consumer inside that window.
-    fn publish_window_gate(&self) {
-        if self.publish_window_armed.swap(false, Ordering::AcqRel) {
-            self.publish_window_reached.store(true, Ordering::Release);
-            while !self.publish_window_release.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-        }
-    }
-
-    fn consume_doorbell_suppression(&self) -> bool {
-        self.suppress_doorbell.swap(false, Ordering::AcqRel)
-    }
-
-    fn recheck_fallback_disabled(&self) -> bool {
-        self.recheck_fallback_disabled.load(Ordering::Acquire)
-    }
-
-    fn record_data_doorbell(&self, result: IrqNotifyResult) {
-        let encoded = match result {
-            IrqNotifyResult::Notified => 1,
-            IrqNotifyResult::Pending => 2,
-        };
-        // Publish the outcome before the count so a reader that observes the
-        // count also observes its result.
-        self.last_doorbell_result.store(encoded, Ordering::Release);
-        self.doorbell_rings.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-/// Test-only capability that can hold the buffer state lock from task context
-/// and stage producer/notification interleavings.
-#[cfg(feature = "fault-injection")]
-pub struct StreamBufferProbe {
-    core: Arc<StreamCore>,
-}
-
-#[cfg(feature = "fault-injection")]
-impl StreamBufferProbe {
-    /// Acquires and holds the buffer state lock exactly like a task-context
-    /// writer, so a concurrent hard-IRQ send observes `Busy`.
-    pub fn hold_state(&self) -> StreamStateHold<'_> {
-        StreamStateHold {
-            _guard: self.core.state.lock_irqsave(),
-        }
-    }
-
-    /// Arms the one-shot receive publish-window gate.
-    pub fn arm_publish_window_gate(&self) {
-        self.core
-            .probe
-            .publish_window_armed
-            .store(true, Ordering::Release);
-    }
-
-    /// Reports whether a receive reached the armed gate.
-    pub fn publish_window_reached(&self) -> bool {
-        self.core
-            .probe
-            .publish_window_reached
-            .load(Ordering::Acquire)
-    }
-
-    /// Releases the armed gate so the receive may continue.
-    pub fn release_publish_window_gate(&self) {
-        self.core
-            .probe
-            .publish_window_release
-            .store(true, Ordering::Release);
-    }
-
-    /// Makes the next producer commit that would ring the data doorbell skip
-    /// it once, modeling a published write whose direct wake was lost with no
-    /// further interrupt behind it.
-    pub fn suppress_next_data_doorbell(&self) {
-        self.core
-            .probe
-            .suppress_doorbell
-            .store(true, Ordering::Release);
-    }
-
-    /// Disables the bounded recheck fallback of waiting receives.
-    ///
-    /// A waiting receive then parks only until the caller's deadline, so the
-    /// direct-wake path can be isolated from the recheck fallback. Tests that
-    /// verify the fallback itself must leave it enabled.
-    pub fn disable_recheck_fallback(&self) {
-        self.core
-            .probe
-            .recheck_fallback_disabled
-            .store(true, Ordering::Release);
-    }
-
-    /// Reports how many data doorbells were rung for this stream.
-    pub fn data_doorbell_rings(&self) -> usize {
-        self.core.probe.doorbell_rings.load(Ordering::Acquire)
-    }
-
-    /// Arms the notifier-release gate of the data doorbell.
-    ///
-    /// See [`crate::sync::irq::IrqWaitCell::arm_notify_release_gate_for_test`].
-    pub fn arm_notify_release_gate(&self) {
-        self.core.data_ready.arm_notify_release_gate_for_test();
-    }
-
-    /// Reports whether a notifier reached the armed release gate.
-    pub fn notify_release_gate_reached(&self) -> bool {
-        self.core.data_ready.notify_release_gate_reached_for_test()
-    }
-
-    /// Releases the armed notifier-release gate.
-    pub fn release_notify_gate(&self) {
-        self.core.data_ready.release_notify_gate_for_test();
-    }
-
-    /// Reports whether a consumer teardown observed an outstanding notifier
-    /// reference inside its retire wait loop.
-    pub fn consumer_retire_waited(&self) -> bool {
-        self.core
-            .probe
-            .consumer_retire_waited
-            .load(Ordering::Acquire)
-    }
-
-    /// Reports whether a consumer teardown finished its registration retire.
-    pub fn consumer_retire_finished(&self) -> bool {
-        self.core
-            .probe
-            .consumer_retire_finished
-            .load(Ordering::Acquire)
-    }
-
-    /// Reports the outcome of the most recently rung data doorbell.
-    pub fn last_data_doorbell_result(&self) -> Option<IrqNotifyResult> {
-        match self.core.probe.last_doorbell_result.load(Ordering::Acquire) {
-            1 => Some(IrqNotifyResult::Notified),
-            2 => Some(IrqNotifyResult::Pending),
-            _ => None,
-        }
-    }
-}
-
-/// Guard holding the buffer state lock for one test-controlled stage.
-#[cfg(feature = "fault-injection")]
-pub struct StreamStateHold<'a> {
-    _guard: RawSpinLockIrqSaveGuard<'a, StreamState>,
 }

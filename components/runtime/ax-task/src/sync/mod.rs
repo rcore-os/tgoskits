@@ -16,9 +16,9 @@ pub(crate) mod mutex;
 mod rt_rwlock;
 mod rt_spin;
 mod rwsem;
- mod semaphore;
- mod stream_buffer;
- pub(crate) mod wait;
+mod semaphore;
+mod stream_buffer;
+pub(crate) mod wait;
 pub use semaphore::{Semaphore, SemaphoreError};
 pub use wait::WaitOrder;
 
@@ -36,13 +36,15 @@ pub use {
     self::lockdep::set_lockdep_trace_enabled,
 };
 
-pub use self::mutex::{Mutex, MutexGuard, PiWaitError};
-pub use self::stream_buffer::{
-    IrqSendOutcome, StreamBuffer, StreamBufferError, StreamConsumer, StreamIrqProducer,
-    StreamProducer, StreamRecvError, StreamSendError,
-};
 #[cfg(feature = "fault-injection")]
 pub use self::stream_buffer::{StreamBufferProbe, StreamStateHold};
+pub use self::{
+    mutex::{Mutex, MutexGuard, PiWaitError},
+    stream_buffer::{
+        IrqSendOutcome, StreamBuffer, StreamBufferError, StreamConsumer, StreamIrqProducer,
+        StreamProducer, StreamRecvError, StreamSendError,
+    },
+};
 #[cfg(not(feature = "lockdep"))]
 /// Lockdep subclass identifier retained when lockdep support is disabled.
 pub type LockSubclass = u32;

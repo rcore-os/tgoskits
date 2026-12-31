@@ -1,7 +1,9 @@
 //! Shared task-side waiter publication, indexing and cancellation.
 mod index;
 mod registration;
-pub(crate) use registration::{RetiredWaiters, WaitBinding};
+#[cfg(feature = "fault-injection")]
+pub(super) use registration::ReclaimProbe;
+pub(crate) use registration::{DrainOutcome, RetiredWaiters, WaitBinding};
 pub(super) use registration::{WaitRegistration, WaitSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

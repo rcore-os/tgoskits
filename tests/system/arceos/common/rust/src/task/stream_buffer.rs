@@ -21,7 +21,7 @@ use ax_std::os::arceos::{
     api::time::ax_monotonic_time,
     sync::{
         IrqSendOutcome, StreamBuffer, StreamBufferError, StreamRecvError, StreamSendError,
-        irq::IrqNotifyResult,
+        fail_next_park_timer_registration,
     },
     task::{
         sched::{CpuId, CpuSet, cpu_topology_len},
@@ -99,7 +99,7 @@ pub fn run() -> crate::TestResult {
     idle_wait_allocates_no_waiter_storage()?;
     rewait_after_timeout()?;
     blocking_entries_reject_hard_irq_context()?;
-    retire_outlives_in_flight_notifier()?;
+    deferred_irq_reclamation()?;
     in_flight_close_and_reclaim()?;
     Ok(())
 }
@@ -271,6 +271,13 @@ fn send_request_larger_than_capacity() -> crate::TestResult {
     );
     let worker = ax_std::os::arceos::thread::builder(String::from("stream-big-send"))
         .spawn(move || {
+            // The first timer registration fails after publishing the waiter.
+            // Retrying must block normally, with the original bytes intact.
+            fail_next_park_timer_registration();
+            assert_eq!(
+                producer.send_timeout(b"abcdefg", Duration::from_secs(3)),
+                Err(StreamSendError::Task(TaskError::TimerCapacity))
+            );
             let n = producer
                 .send_timeout(b"abcdefg", Duration::from_secs(3))
                 .expect("a free capacity must satisfy the request");
@@ -309,7 +316,7 @@ fn send_request_larger_than_capacity() -> crate::TestResult {
         consumer.try_recv(&mut out),
         Err(StreamRecvError::Closed)
     ));
-    println!("task_stream_buffer: oversized send OK");
+    println!("task_stream_buffer: timed send rollback and oversized retry OK");
     Ok(())
 }
 
@@ -531,10 +538,6 @@ fn hard_irq_two_phase_wake() -> crate::TestResult {
     let old_affinity = pin_current_to(0);
     let stream = StreamBuffer::new(8, 4).map_err(|_| "capacity 8 stream must construct")?;
     let probe = stream.probe();
-    // Isolate the direct-wake path from the bounded recheck fallback: the
-    // receiver parks only until its deadline, and the fallback is verified
-    // separately by the lost-doorbell recovery case with it enabled.
-    probe.disable_recheck_fallback();
     let (producer, consumer) = stream.into_endpoints();
     let mut irq_producer = producer.into_irq_producer();
     let callback = unsafe {
@@ -589,7 +592,7 @@ fn hard_irq_two_phase_wake() -> crate::TestResult {
     )?;
     assert_eq!(OUTCOME_0.load(Ordering::Acquire), 2);
     assert_eq!(
-        probe.data_doorbell_rings(),
+        probe.wake_attempts(),
         0,
         "a below-trigger hard-IRQ write must not ring the doorbell"
     );
@@ -608,14 +611,10 @@ fn hard_irq_two_phase_wake() -> crate::TestResult {
         "the crossing hard-IRQ write must run",
     )?;
     assert_eq!(OUTCOME_1.load(Ordering::Acquire), 2);
-    // The crossing write rings exactly one doorbell whose direct wake removed
-    // and woke the registered receiver; this isolates the direct-wake path
-    // from the bounded recheck fallback and from any close notification.
-    assert_eq!(probe.data_doorbell_rings(), 1);
-    assert_eq!(
-        probe.last_data_doorbell_result(),
-        Some(IrqNotifyResult::Notified)
-    );
+    // Disarm leaves the producer open: neither close nor a worker retry
+    // can substitute for this direct delivery.
+    assert_eq!(probe.wake_attempts(), 1);
+    assert_eq!(probe.direct_wakes(), 1);
     wait_until(
         || DONE.load(Ordering::Acquire),
         "the crossing hard-IRQ write must wake the receiver",
@@ -725,9 +724,10 @@ fn irq_busy_outcome() -> crate::TestResult {
     let holder = ax_std::os::arceos::thread::builder(String::from("stream-lock-holder"))
         .affinity(single_cpu(1))
         .spawn(move || {
+            let limit = ax_monotonic_time() + Duration::from_secs(5);
             let hold = probe.hold_state();
             HOLDING.store(true, Ordering::Release);
-            while !RELEASE.load(Ordering::Acquire) {
+            while !RELEASE.load(Ordering::Acquire) && ax_monotonic_time() < limit {
                 spin_loop();
             }
             drop(hold);
@@ -823,12 +823,17 @@ fn publish_registration_race() -> crate::TestResult {
         "the published bytes must complete the receive",
     )?;
     assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
+    assert_eq!(
+        probe.receive_parks(),
+        0,
+        "an already committed trigger crossing must cancel publication before blocking"
+    );
     println!("task_stream_buffer: publish/registration race OK");
     Ok(())
 }
 
-/// A published write whose doorbell is lost with no further interrupt must
-/// still surface at the bounded recheck point, not at the far deadline.
+/// A failed direct wake must be retried without another write, close or
+/// periodic receiver timer.
 fn lost_doorbell_recovery() -> crate::TestResult {
     static DONE: AtomicBool = AtomicBool::new(false);
     DONE.store(false, Ordering::Release);
@@ -842,7 +847,7 @@ fn lost_doorbell_recovery() -> crate::TestResult {
             let mut out = [0u8; 8];
             let n = consumer
                 .recv_timeout(&mut out, Duration::from_secs(3))
-                .expect("the bounded recheck must recover the published bytes");
+                .expect("the task worker must recover the published bytes");
             assert_eq!(n, 4);
             assert_eq!(&out[..4], b"abcd");
             DONE.store(true, Ordering::Release);
@@ -852,7 +857,7 @@ fn lost_doorbell_recovery() -> crate::TestResult {
         || worker.state() == ThreadState::Blocked,
         "receiver did not block on the empty stream",
     )?;
-    probe.suppress_next_data_doorbell();
+    probe.fail_next_data_wake();
     let started = Instant::now();
     assert_eq!(
         producer
@@ -864,18 +869,28 @@ fn lost_doorbell_recovery() -> crate::TestResult {
         || DONE.load(Ordering::Acquire),
         "the receiver must recover without a doorbell",
     )?;
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "a lost direct wake must recover at the recheck point, not the deadline"
+        elapsed < Duration::from_secs(1),
+        "recovery waited for the caller's deadline"
+    );
+    assert_eq!(probe.wake_attempts(), 1);
+    assert_eq!(probe.direct_wakes(), 0);
+    assert_eq!(
+        probe.receive_parks(),
+        1,
+        "the receiver must not poll for lost wakes"
     );
     assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
-    println!("task_stream_buffer: lost doorbell recovery OK");
+    println!(
+        "task_stream_buffer: lost doorbell recovery OK elapsed_us={}",
+        elapsed.as_micros()
+    );
     Ok(())
 }
 
-/// Empty idle waits keep rechecking for lost doorbells without rebuilding
-/// waiter storage: the number of heap allocations does not grow with the
-/// duration spent waiting.
+/// After warmup, an open idle stream must park once per deadline without
+/// allocating or adding periodic receiver wakes as the interval grows.
 fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
     const WARMUP: Duration = Duration::from_millis(30);
     const SHORT_WAIT: Duration = Duration::from_millis(80);
@@ -887,6 +902,7 @@ fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
 
     let old_affinity = pin_current_to(0);
     let stream = StreamBuffer::new(8, 4).map_err(|_| "capacity 8 stream must construct")?;
+    let probe = stream.probe();
     // Keep the producer endpoint alive on the test task so every empty wait
     // is an open, idle wait rather than a closed-stream completion.
     let (_producer, consumer) = stream.into_endpoints();
@@ -926,20 +942,28 @@ fn idle_wait_allocates_no_waiter_storage() -> crate::TestResult {
     assert_eq!(
         SHORT_ALLOCATIONS.load(Ordering::Acquire),
         0,
-        "idle rechecks must not allocate waiter storage"
+        "idle waits must not allocate waiter storage"
     );
     assert_eq!(
         LONG_ALLOCATIONS.load(Ordering::Acquire),
         0,
-        "longer idle waits must not add allocation per recheck"
+        "longer idle waits must not allocate waiter storage"
+    );
+    assert_eq!(
+        probe.receive_parks(),
+        3,
+        "warmup, short and long idle waits must each park only once"
     );
     set_current_thread_affinity(old_affinity).expect("test task affinity must be restored");
-    println!("task_stream_buffer: idle wait allocation-free OK");
+    println!(
+        "task_stream_buffer: idle wait allocation-free OK parks={}",
+        probe.receive_parks()
+    );
     Ok(())
 }
 
-/// A timed-out receive retires its registration: the next receive registers
-/// fresh, waits for and observes only new publications.
+/// Failed timer setup and timeout both withdraw the old park. A subsequent
+/// receive must observe the next trigger crossing on its own generation.
 fn rewait_after_timeout() -> crate::TestResult {
     static GO: AtomicBool = AtomicBool::new(false);
     GO.store(false, Ordering::Release);
@@ -973,10 +997,16 @@ fn rewait_after_timeout() -> crate::TestResult {
         })
         .map_err(|_| "failed to spawn the rewait sender")?;
     let mut out = [0u8; 8];
+    fail_next_park_timer_registration();
+    assert_eq!(
+        consumer.recv_timeout(&mut out, Duration::from_secs(2)),
+        Err(StreamRecvError::Task(TaskError::TimerCapacity))
+    );
     assert!(matches!(
         consumer.recv_timeout(&mut out, Duration::from_millis(150)),
         Err(StreamRecvError::Timeout)
     ));
+    let started = Instant::now();
     GO.store(true, Ordering::Release);
     assert_eq!(
         consumer
@@ -984,9 +1014,13 @@ fn rewait_after_timeout() -> crate::TestResult {
             .map_err(|_| "the rewaited receive must observe the new bytes")?,
         4
     );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the new park must not sleep until expiry"
+    );
     assert_eq!(&out[..4], b"abcd");
     assert_eq!(sender.join().map_err(|_| "sender must exit cleanly")?, 0);
-    println!("task_stream_buffer: rewait after timeout OK");
+    println!("task_stream_buffer: rewait after timer failure and timeout OK");
     Ok(())
 }
 
@@ -1038,104 +1072,64 @@ fn blocking_entries_reject_hard_irq_context() -> crate::TestResult {
     Ok(())
 }
 
-/// A consumer teardown must keep its wait registration alive while a hard-IRQ
-/// notifier still owns its cell-claimed reference: the retire blocks until the
-/// in-flight notifier releases, so the node's final free stays in task context.
-fn retire_outlives_in_flight_notifier() -> crate::TestResult {
-    static GO: AtomicBool = AtomicBool::new(false);
+/// The receiver can finish teardown while the worker holds the IRQ's
+/// reference. Only the worker may perform the final release in this ordering.
+fn deferred_irq_reclamation() -> crate::TestResult {
     static DONE: AtomicBool = AtomicBool::new(false);
-    GO.store(false, Ordering::Release);
     DONE.store(false, Ordering::Release);
-
     let old_affinity = pin_current_to(0);
     let stream = StreamBuffer::new(8, 4).map_err(|_| "capacity 8 stream must construct")?;
     let probe = stream.probe();
-    // The receiver must stay registered continuously, or a periodic recheck
-    // could detach its registration in the exact window the IRQ fires in and
-    // the notification would only set the sticky pending bit.
-    probe.disable_recheck_fallback();
-    // Freeze the notifier after its final release publication and before its
-    // own reference release: the hazard window the retire guard covers.
-    probe.arm_notify_release_gate();
-    let (producer, consumer) = stream.into_endpoints();
-    let owner = ax_std::os::arceos::thread::builder(String::from("stream-retire-owner"))
+    probe.hold_reclamation();
+    let (producer, mut consumer) = stream.into_endpoints();
+    let worker = ax_std::os::arceos::thread::builder(String::from("stream-reclaim-recv"))
         .affinity(single_cpu(1))
         .spawn(move || {
-            // Trigger the IRQ only after the receiver is registered: an early
-            // notification would only set the sticky pending bit and never
-            // reach the claim path the gate freezes.
-            while !GO.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-            let mut irq_producer = producer.into_irq_producer();
-            let callback = unsafe {
-                // SAFETY: one bounded `try_send`; the owned endpoint is
-                // reclaimed by the timer's task-context completion path.
-                HardKernelTimerCallback::new(Box::new(move |_| {
-                    let _outcome = irq_producer.try_send(b"abcd");
-                    HardKernelTimerAction::Complete
-                }))
-            };
-            register_hard_restartable_kernel_timer(
-                MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_millis(10)),
-                callback,
-            )
-            .expect("the retire-probe timer must register");
-        })
-        .map_err(|_| "failed to spawn the retire-probe timer owner")?;
-    // Pin the receiver off the timer-owner CPU: CPU 1 is frozen inside the
-    // notifier release gate while this task must run its teardown.
-    let worker = ax_std::os::arceos::thread::builder(String::from("stream-retire-recv"))
-        .affinity(single_cpu(2))
-        .spawn(move || {
-            let mut consumer = consumer;
             let mut out = [0u8; 8];
-            let n = consumer
-                .recv_timeout(&mut out, Duration::from_secs(3))
-                .expect("the crossing hard-IRQ write must complete the receive");
-            assert_eq!(n, 4);
+            assert_eq!(
+                consumer.recv_timeout(&mut out, Duration::from_secs(3)),
+                Ok(4)
+            );
             assert_eq!(&out[..4], b"abcd");
-            // The explicit teardown runs while the notifier is frozen.
             drop(consumer);
             DONE.store(true, Ordering::Release);
         })
-        .map_err(|_| "failed to spawn the retire-probe receiver")?;
+        .map_err(|_| "failed to spawn the reclamation receiver")?;
     wait_until(
         || worker.state() == ThreadState::Blocked,
         "receiver did not block on the empty stream",
     )?;
-    GO.store(true, Ordering::Release);
-    // Wait directly for the gate: reaching it proves the timer registered and
-    // the notification claimed the waiter, so gating on registration state
-    // would only add a dependency on the registering task's CPU.
-    wait_until(
-        || probe.notify_release_gate_reached(),
-        "the notifier must reach its release gate",
-    )?;
-    // The observation comes from inside the retire wait loop itself: a
-    // teardown without the wait cannot produce it. The notifier is frozen, so
-    // the wait loop cannot finish before the release below.
-    wait_until(
-        || probe.consumer_retire_waited(),
-        "the consumer teardown must await the outstanding notifier reference",
-    )?;
-    assert!(
-        !probe.consumer_retire_finished(),
-        "teardown must wait for the in-flight notifier's reference release"
+    let mut irq_producer = producer.into_irq_producer();
+    // SAFETY: the IRQ only commits a bounded write. The gate holds a
+    // transferred reference in task context, never the interrupt itself.
+    let callback = unsafe {
+        HardKernelTimerCallback::new(Box::new(move |_| {
+            let _outcome = irq_producer.try_send(b"abcd");
+            HardKernelTimerAction::Disarm
+        }))
+    };
+    let timer = register_hard_restartable_kernel_timer(
+        MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_millis(5)),
+        callback,
+    )
+    .map_err(|_| "failed to register the reclamation timer")?;
+    let completed = wait_until(
+        || probe.reclamation_pending() && DONE.load(Ordering::Acquire),
+        "consumer teardown blocked on the deferred IRQ reference",
     );
-    assert!(
-        !DONE.load(Ordering::Acquire),
-        "the consumer task must not finish its teardown early"
-    );
-    probe.release_notify_gate();
+    let early_release = probe.reclaimed_in_task();
+    probe.release_reclamation();
+    completed?;
+    assert!(!early_release, "the worker still owned the IRQ reference");
+    assert_eq!(probe.direct_wakes(), 1);
     wait_until(
-        || DONE.load(Ordering::Acquire) && probe.consumer_retire_finished(),
-        "teardown must finish once the notifier releases its reference",
+        || probe.reclaimed_in_task(),
+        "the last IRQ reference must be reclaimed in task context",
     )?;
     assert_eq!(worker.join().map_err(|_| "receiver must exit cleanly")?, 0);
-    owner.join().map_err(|_| "timer owner must exit cleanly")?;
+    cancel_kernel_timer(timer.into()).map_err(|_| "cancel must reclaim the IRQ producer")?;
     set_current_thread_affinity(old_affinity).expect("test task affinity must be restored");
-    println!("task_stream_buffer: retire outlives in-flight notifier OK");
+    println!("task_stream_buffer: nonblocking teardown and task-context IRQ reclamation OK");
     Ok(())
 }
 
@@ -1176,8 +1170,8 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
     let mut irq_producer = producer.into_irq_producer();
     let witness = ReclaimWitness;
     let callback = unsafe {
-        // SAFETY: one bounded `try_send`, one atomic store and a test stage
-        // gate bounded by the closing task. The owned endpoint and witness are
+        // SAFETY: the gate has an independent monotonic limit even if the
+        // cancelling CPU stalls. The owned endpoint and witness are
         // reclaimed by the timer's task-context completion path. The first
         // invocation only disarms, so the freezing stage cannot start before
         // the owner publishes the timer handle.
@@ -1186,8 +1180,9 @@ fn in_flight_close_and_reclaim() -> crate::TestResult {
             if !FIRST_DISARMED.swap(true, Ordering::AcqRel) {
                 return HardKernelTimerAction::Disarm;
             }
+            let limit = ax_monotonic_time() + Duration::from_secs(5);
             CALLBACK_ACTIVE.store(true, Ordering::Release);
-            while !RELEASE.load(Ordering::Acquire) {
+            while !RELEASE.load(Ordering::Acquire) && ax_monotonic_time() < limit {
                 spin_loop();
             }
             SEND_OUTCOME.store(

@@ -1,7 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
 use intrusive_collections::{
@@ -13,10 +13,11 @@ use super::{
     index::{CachedKey, Index},
 };
 use crate::{
-    runtime::lock::RawTicketLock,
+    runtime::{TaskSystem, lock::RawTicketLock},
     sync::RawSpinLock,
     thread::{
-        SchedulingUrgency, TaskError, ThreadWakeHandle, WaitWakeClaim, current::PreparedCurrentPark,
+        SchedulingUrgency, TaskError, ThreadWakeHandle, WaitWakeClaim, WaitWakeDelivery,
+        current::PreparedCurrentPark,
     },
 };
 
@@ -82,6 +83,9 @@ impl WaitSet {
             wake,
             generation: AtomicU64::new(0),
             reclaim: LinkedListAtomicLink::new(),
+            retry_delivery: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            reclaim_probe: None,
         })
     }
     pub(in crate::sync) fn pop(&self, broadcast: Option<u64>) -> Option<Arc<WaitRegistration>> {
@@ -106,6 +110,11 @@ pub(crate) struct WaitRegistration {
     pub(in crate::sync) claim: WaitWakeClaim,
     generation: AtomicU64,
     reclaim: LinkedListAtomicLink,
+    // Published through the retirement queue lock. Only the producer and
+    // the reaper access this flag, never the task reusing a registration.
+    retry_delivery: AtomicBool,
+    #[cfg(feature = "fault-injection")]
+    pub(in crate::sync) reclaim_probe: Option<Arc<ReclaimProbe>>,
 }
 
 impl WaitRegistration {
@@ -188,6 +197,33 @@ impl WaitRegistration {
     }
 }
 
+/// Hold a selected reference in the reaper without stalling the IRQ handler.
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Default)]
+pub(in crate::sync) struct ReclaimProbe {
+    pub(in crate::sync) hold: AtomicBool,
+    pub(in crate::sync) queued: AtomicBool,
+    pub(in crate::sync) dropped_in_task: AtomicBool,
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        if let Some(probe) = &self.reclaim_probe {
+            probe.dropped_in_task.store(
+                !crate::runtime::task_runtime::in_hard_irq(),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+}
+
+pub(crate) enum DrainOutcome {
+    Empty,
+    More,
+    Retry,
+}
+
 intrusive_adapter!(Retired = Arc<WaitRegistration>: WaitRegistration {reclaim: LinkedListAtomicLink});
 /// Detached producer references, drained by this scheduler's task worker.
 pub(crate) struct RetiredWaiters(RawSpinLock<Option<LinkedList<Retired>>>);
@@ -209,18 +245,47 @@ impl RetiredWaiters {
             .push_back(node);
     }
 
-    /// Returns true when a full batch warrants another pass. Destructors
-    /// run after releasing the IRQ-safe metadata guard.
-    pub(crate) fn drain(&self, limit: usize) -> bool {
+    /// Preserve the selected park generation, not just the thread identity.
+    /// The caller transfers the queue's reference even on a failed IRQ wake.
+    pub(in crate::sync) fn retry(&self, node: Arc<WaitRegistration>) {
+        node.retry_delivery.store(true, Relaxed);
+        self.push(node);
+    }
+
+    /// Run scheduler transactions and destructors outside the metadata lock.
+    /// A temporarily unreachable target moves to the back and gets a timed
+    /// retry, without polling empty streams or spinning in the producer.
+    pub(crate) fn drain(&self, system: &TaskSystem, limit: usize) -> DrainOutcome {
         for _ in 0..limit {
             let node = self
                 .0
                 .lock_irqsave()
                 .as_mut()
                 .and_then(LinkedList::pop_front);
-            let Some(node) = node else { return false };
+            let Some(node) = node else {
+                return DrainOutcome::Empty;
+            };
+            if node.retry_delivery.load(Relaxed) {
+                if system.wake_park_generation(&node.wake.core, node.generation())
+                    == WaitWakeDelivery::Unavailable
+                {
+                    self.push(node);
+                    return DrainOutcome::Retry;
+                }
+                node.retry_delivery.store(false, Relaxed);
+            }
+            #[cfg(feature = "fault-injection")]
+            if let Some(probe) = &node.reclaim_probe {
+                use core::sync::atomic::Ordering::{Acquire, Release};
+
+                probe.queued.store(true, Release);
+                if probe.hold.load(Acquire) {
+                    self.push(node);
+                    return DrainOutcome::Retry;
+                }
+            }
             drop(node);
         }
-        true
+        DrainOutcome::More
     }
 }
