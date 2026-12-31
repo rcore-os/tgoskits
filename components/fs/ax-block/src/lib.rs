@@ -1,5 +1,6 @@
 //! Portable physical block runtime, coherent cache, and volume layout.
 #![cfg_attr(not(any(test, feature = "host-test")), no_std)]
+#![cfg_attr(feature = "cache", feature(allocator_api))]
 extern crate alloc;
 #[cfg(test)]
 extern crate ax_runtime;
