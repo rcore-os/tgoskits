@@ -442,3 +442,66 @@ mod tests {
         }
     }
 }
+
+/// Payload-amplification knob (stress: bigger loads, same assertions).
+/// `HARNESS_STRESS_KIB` kibibytes of `x` padding are appended after each
+/// scenario's fixed payload; 0 keeps every script byte-identical to an
+/// unstressed run.
+pub fn stress_kib() -> usize {
+    stress_kib_from(&std::env::var("HARNESS_STRESS_KIB").unwrap_or_default())
+}
+
+/// Parse the knob's value: anything unparseable means 0 (no stress).
+pub fn stress_kib_from(value: &str) -> usize {
+    value.trim().parse().unwrap_or(0)
+}
+
+/// `base` followed by `kib` KiB of `x` padding.
+pub fn padded_payload(base: &str, kib: usize) -> String {
+    let mut out = String::with_capacity(base.len() + kib.saturating_mul(1024));
+    out.push_str(base);
+    for _ in 0..kib.saturating_mul(1024) {
+        out.push('x');
+    }
+    out
+}
+
+/// Detail-message view of a payload: full debug while small, a head plus a
+/// byte count once the stress knob makes it huge.
+pub fn describe_payload(payload: &str) -> String {
+    if payload.len() <= 64 {
+        return format!("{payload:?}");
+    }
+    let head: String = payload.chars().take(24).collect();
+    format!("{head:?}…(+{} more bytes)", payload.len() - head.len())
+}
+
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+
+    #[test]
+    fn stress_kib_parses_plain_numbers_and_ignores_garbage() {
+        assert_eq!(stress_kib_from("4"), 4);
+        assert_eq!(stress_kib_from(" 8 "), 8);
+        assert_eq!(stress_kib_from(""), 0);
+        assert_eq!(stress_kib_from("abc"), 0);
+    }
+
+    #[test]
+    fn padded_payload_extends_the_base_without_touching_it() {
+        assert_eq!(padded_payload("你好", 0), "你好");
+        let big = padded_payload("payload", 2);
+        assert!(big.starts_with("payload"));
+        assert_eq!(big.len(), "payload".len() + 2 * 1024);
+    }
+
+    #[test]
+    fn describe_payload_caps_the_detail_size() {
+        assert_eq!(describe_payload("你好\n"), "\"你好\\n\"");
+        let huge = padded_payload("payload", 4);
+        let described = describe_payload(&huge);
+        assert!(described.ends_with("more bytes)"), "{described}");
+        assert!(described.len() < 120, "{described}");
+    }
+}

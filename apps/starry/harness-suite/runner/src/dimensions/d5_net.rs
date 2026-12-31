@@ -14,7 +14,8 @@ use crate::{
     adapter::manifest::AgentManifest,
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
+        append_session_output, check_terminal_marker, check_tool_result, describe_payload,
+        failure_reply, json_input, padded_payload, stress_kib,
     },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
@@ -76,10 +77,7 @@ impl Dimension for D5Net {
         };
         let base_url = server.base_url();
         let health_command = format!("curl -fsS --noproxy '*' {base_url}/health");
-        let echo_command = format!(
-            "curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data \
-             '{ECHO_BODY}' {base_url}/echo"
-        );
+        let echo_command = build_echo_command(&base_url, stress_kib());
         // Park the live server so `run` can read its counters after the
         // session; a previous state (if any) is dropped and stops its server.
         *lock(&self.state) = Some(D5State { server, base_url });
@@ -206,10 +204,13 @@ impl Dimension for D5Net {
                         "expected last X-Harness header `{HARNESS_HEADER}`, got {other:?}"
                     )),
                 }
+                let expected = expected_body();
                 match stats.last_body.as_deref() {
-                    Some(value) if value == ECHO_BODY => {}
+                    Some(value) if value == expected => {}
                     other => problems.push(format!(
-                        "expected last echoed body `{ECHO_BODY}`, got {other:?}"
+                        "expected last echoed body {}, got {}",
+                        describe_payload(&expected),
+                        other.map(describe_payload).unwrap_or_else(|| "None".to_string())
                     )),
                 }
             }
@@ -220,10 +221,10 @@ impl Dimension for D5Net {
                 self.id(),
                 format!(
                     "loopback server at {base_url} recorded {} hits; last X-Harness header `{}`; \
-                     echoed body `{}`; agent printed `{D5_DONE}`",
+                     echoed body {}; agent printed `{D5_DONE}`",
                     hits.unwrap_or_default(),
                     HARNESS_HEADER,
-                    ECHO_BODY
+                    describe_payload(&expected_body())
                 ),
             )
         } else {
@@ -256,6 +257,31 @@ fn verify_echo_output(content: &str) -> Result<(), String> {
             content.trim()
         ))
     }
+}
+
+/// The echo round's shell command. Unstressed, the body rides inline exactly
+/// as always; under the `HARNESS_STRESS_KIB` knob it is generated into a file
+/// first so the body can exceed command-line limits. The assertions are the
+/// same either way (header, echoed body, hit count).
+fn build_echo_command(base_url: &str, kib: usize) -> String {
+    if kib == 0 {
+        return format!(
+            "curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data \
+             '{ECHO_BODY}' {base_url}/echo"
+        );
+    }
+    format!(
+        "printf '{ECHO_BODY}' > d5body && \
+         dd if=/dev/zero bs=1024 count={kib} 2>/dev/null | tr '\\0' x >> d5body && \
+         curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data-binary \
+         @d5body {base_url}/echo"
+    )
+}
+
+/// The body the echo route must return unchanged: the same padded payload the
+/// command posts (`base` + `kib` KiB of `x`).
+fn expected_body() -> String {
+    padded_payload(ECHO_BODY, stress_kib())
 }
 
 #[cfg(test)]
@@ -414,5 +440,17 @@ mod tests {
             }
             other => panic!("expected failure text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn echo_command_scales_the_body_through_a_file_under_load() {
+        let plain = build_echo_command("http://b", 0);
+        assert!(plain.contains("--data 'payload'"), "{plain}");
+        assert!(!plain.contains("d5body"), "{plain}");
+
+        let big = build_echo_command("http://b", 4);
+        assert!(big.contains("--data-binary @d5body"), "{big}");
+        assert!(big.contains("count=4"), "{big}");
+        assert!(big.contains("payload"), "{big}");
     }
 }
