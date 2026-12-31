@@ -79,14 +79,12 @@ impl Source {
         let Some(queue) = self.0.get().filter(|_| !events.is_empty()) else {
             return NotifyStats::default();
         };
-        let (boundary, populated) = {
-            let state = queue.lock();
-            (
-                state.sequence,
-                state.lists.each_ref().map(|list| list.head.is_some()),
-            )
-        };
-        let dispatch = |role: Role| {
+        let state = queue.lock();
+        let boundary = state.sequence;
+        let populated = state.lists.each_ref().map(|list| list.head.is_some());
+        // Only the first populated role collects under the snapshot lock.
+        let mut snapshot = Some(state);
+        let mut dispatch = |role: Role| {
             if !populated[role as usize] {
                 return 0;
             }
@@ -96,7 +94,12 @@ impl Source {
                 boundary,
                 bookmark: None,
             };
-            cursor.dispatch(events, sync, all)
+            let mut batch = [const { None }; BATCH];
+            {
+                let mut state = snapshot.take().unwrap_or_else(|| queue.lock());
+                cursor.collect(&mut state, events, &mut batch);
+            }
+            cursor.dispatch(batch, events, sync, all)
         };
         NotifyStats {
             shared: dispatch(Role::Shared),
@@ -169,11 +172,9 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn dispatch(&mut self, events: IoEvents, sync: bool, all: bool) -> usize {
+    fn dispatch(&mut self, mut batch: Batch, events: IoEvents, sync: bool, all: bool) -> usize {
         let mut delivered = 0;
         loop {
-            let mut batch = [const { None }; BATCH];
-            self.collect(events, &mut batch);
             for (index, entry) in batch.into_iter().flatten() {
                 if entry.deliver(self.queue, index, events, sync) {
                     delivered += 1;
@@ -185,14 +186,15 @@ impl Cursor<'_> {
             if self.bookmark.is_none() {
                 return delivered;
             }
+            batch = [const { None }; BATCH];
+            self.collect(&mut self.queue.lock(), events, &mut batch);
         }
     }
 
     // Bound lock time by scanned slots, not just by matching entries.
     // Pin the last slot so even cancellation of an entire batch cannot
     // invalidate the continuation or force a rescan from the head.
-    fn collect(&mut self, events: IoEvents, batch: &mut Batch) {
-        let mut queue = self.queue.lock();
+    fn collect(&mut self, queue: &mut Queue, events: IoEvents, batch: &mut Batch) {
         let mut next = match self.bookmark.take() {
             Some(index) => {
                 let next = queue.slots[index].next;

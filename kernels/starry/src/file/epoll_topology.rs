@@ -128,6 +128,12 @@ pub(super) fn detach_nested_link(
         .children
         .lock()
         .retain(|child| child.id != link.id);
+    detach_parent_link(link)
+}
+
+/// Remove only the reverse edge under the topology mutex. Keep the returned
+/// child alive until after unlocking, including during parent destruction.
+pub(super) fn detach_parent_link(link: &EpollTopologyLink) -> Option<Arc<EpollInner>> {
     let child = link.node.upgrade()?;
     child
         .topology

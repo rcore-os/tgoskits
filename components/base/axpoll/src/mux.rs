@@ -62,6 +62,7 @@ struct State {
     head: Option<usize>,
     tail: Option<usize>,
     count: usize,
+    claimed: usize,
 }
 
 struct Slot {
@@ -83,7 +84,7 @@ enum Phase {
     Vacant,
     Arming { pending: bool },
     Idle,
-    Queued,
+    Queued { wake_on_activate: bool },
     Claimed { again: bool },
     Disabled,
 }
@@ -172,16 +173,27 @@ impl ReadyQueue {
         };
         let pending = slot.updating.take().expect("serialized MOD");
         let ready = snapshot?;
-        state.unlink(id.index);
-        state.slots[id.index] = Slot::new(id.generation, mask, edge, oneshot);
+        slot.mask = mask;
+        slot.edge = edge;
+        slot.oneshot = oneshot;
+        if let Phase::Queued { wake_on_activate } = &mut slot.phase {
+            // Keep the FIFO position even if the new snapshot is stale.
+            // Only a producer skipped by the old mask can owe a wake.
+            *wake_on_activate = mask.intersects(pending);
+        } else {
+            slot.phase = Phase::Arming { pending: false };
+        }
         Ok(ready | pending)
     }
 
     /// Invalidates the endpoint before the caller releases the subscriptions.
     pub fn remove(&self, id: WatchId) {
         let mut state = self.state.lock();
-        if state.lookup(id).is_none() {
+        let Some(slot) = state.lookup(id) else {
             return;
+        };
+        if matches!(slot.phase, Phase::Claimed { .. }) {
+            state.claimed -= 1;
         }
         state.unlink(id.index);
         let free = state.free;
@@ -203,6 +215,13 @@ impl ReadyQueue {
     /// Returns whether no candidate is available to claim.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether a waiter must recheck under the owner's scan mutex.
+    /// A probe may restore the only candidate without a new notification.
+    pub fn has_candidates(&self) -> bool {
+        let state = self.state.lock();
+        state.count != 0 || state.claimed != 0
     }
 
     /// Begin a scan bounded by the current queue length. Each continuation
@@ -247,7 +266,7 @@ impl Waiter<'_> {
     /// The caller revalidates candidates; another task may already own them.
     pub async fn wait(&mut self) -> Result<(), ArmError> {
         poll_fn(|cx| {
-            if !self.queue.is_empty() {
+            if self.queue.has_candidates() {
                 return Poll::Ready(Ok(()));
             }
             if let Some((owner, lease)) = &self.armed {
@@ -267,10 +286,10 @@ impl Waiter<'_> {
                 .consumers
                 .subscribe(READABLE, Role::Consumer, target.clone())?;
             self.armed = Some((target, lease));
-            if self.queue.is_empty() {
-                Poll::Pending
-            } else {
+            if self.queue.has_candidates() {
                 Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
             }
         })
         .await
@@ -295,10 +314,13 @@ impl Notify for Endpoint {
         let Some(slot) = state.lookup(self.id) else {
             return Receipt::Stale;
         };
-        if let Some(pending) = &mut slot.updating {
+        let matches = slot.mask.intersects(events);
+        if let Some(pending) = &mut slot.updating
+            && (!matches || slot.phase == Phase::Disabled)
+        {
             *pending |= events;
         }
-        if !slot.mask.intersects(events) {
+        if !matches {
             return Receipt::Skipped;
         }
         match &mut slot.phase {
@@ -308,7 +330,7 @@ impl Notify for Endpoint {
                 return Receipt::Skipped;
             }
             Phase::Idle => state.enqueue(self.id.index, false),
-            Phase::Queued => {}
+            Phase::Queued { .. } => {}
             Phase::Claimed { again } => *again = true,
         }
         drop(state);
@@ -366,10 +388,8 @@ impl<'a> Delivery<'a> {
     fn finish(&mut self, copied: bool, advance: bool) -> Option<Delivery<'a>> {
         self.finished = true;
         let mut state = self.queue.state.lock();
-        let slot = state.lookup(self.id)?;
-        let Phase::Claimed { again } = slot.phase else {
-            return None;
-        };
+        let again = state.release_claim(self.id)?;
+        let slot = &mut state.slots[self.id.index];
         if copied && slot.oneshot {
             slot.phase = Phase::Disabled;
         } else if again || (copied && !slot.edge) {
@@ -391,9 +411,7 @@ impl Drop for Delivery<'_> {
             return;
         }
         let mut state = self.queue.state.lock();
-        if let Some(slot) = state.lookup(self.id)
-            && matches!(slot.phase, Phase::Claimed { .. })
-        {
+        if state.release_claim(self.id).is_some() {
             state.enqueue(self.id.index, true);
         }
     }
@@ -419,6 +437,9 @@ impl State {
         let Some(slot) = self.lookup(id) else {
             return false;
         };
+        if let Phase::Queued { wake_on_activate } = &mut slot.phase {
+            return core::mem::take(wake_on_activate);
+        }
         let Phase::Arming { pending } = slot.phase else {
             return false;
         };
@@ -434,6 +455,7 @@ impl State {
         let remaining = budget.checked_sub(1)?;
         let index = self.head?;
         self.unlink(index);
+        self.claimed += 1;
         let slot = &mut self.slots[index];
         slot.phase = Phase::Claimed { again: false };
         Some(Delivery {
@@ -445,6 +467,14 @@ impl State {
             remaining,
             finished: false,
         })
+    }
+
+    fn release_claim(&mut self, id: WatchId) -> Option<bool> {
+        let Phase::Claimed { again } = self.lookup(id)?.phase else {
+            return None;
+        };
+        self.claimed -= 1;
+        Some(again)
     }
 
     fn lookup(&mut self, id: WatchId) -> Option<&mut Slot> {
@@ -459,7 +489,9 @@ impl State {
             (self.tail, None)
         };
         let slot = &mut self.slots[index];
-        slot.phase = Phase::Queued;
+        slot.phase = Phase::Queued {
+            wake_on_activate: false,
+        };
         slot.prev = prev;
         slot.next = next;
         if let Some(i) = prev {
@@ -477,7 +509,7 @@ impl State {
 
     fn unlink(&mut self, index: usize) {
         let slot = &mut self.slots[index];
-        if slot.phase != Phase::Queued {
+        if !matches!(slot.phase, Phase::Queued { .. }) {
             return;
         }
         slot.phase = Phase::Idle;

@@ -21,7 +21,7 @@ use super::{
     FileLike,
     epoll_topology::{
         EpollTopology, EpollTopologyLink, commit_nested_link, detach_nested_link,
-        lock_epoll_topology, prepare_nested_link, reserve_nested_link,
+        detach_parent_link, lock_epoll_topology, prepare_nested_link, reserve_nested_link,
     },
 };
 use crate::{StarryError, StarryResult};
@@ -281,7 +281,7 @@ impl Epoll {
     }
 
     pub(crate) fn has_candidates(&self) -> bool {
-        !self.inner.ready.is_empty()
+        self.inner.ready.has_candidates()
     }
 
     // A thread exiting on a fatal signal cannot harvest its selected events.
@@ -504,9 +504,10 @@ impl Drop for EpollInner {
                 links.unlink(self.identity(), id);
             }
             if let Some(link) = &watch.nested {
+                // Our private children vector will be dropped in one pass.
                 let _child = {
                     let _graph = lock_epoll_topology();
-                    detach_nested_link(self, link)
+                    detach_parent_link(link)
                 };
             }
         }
@@ -827,6 +828,38 @@ mod tests {
     }
 
     #[test]
+    fn queued_mod_preserves_fifo_without_retriggering_parent_edge() {
+        let parent = Epoll::new();
+        let child = Arc::new(Epoll::new());
+        let child_file: Arc<dyn FileLike> = child.clone();
+        let (file, state) = target();
+        let (other, second) = target();
+        child
+            .add_file(1, &file, event(E::IN, 1), EpollFlags::empty())
+            .unwrap();
+        child
+            .add_file(2, &other, event(E::IN, 2), EpollFlags::empty())
+            .unwrap();
+        parent
+            .add_file(3, &child_file, event(E::IN, 3), EpollFlags::EDGE_TRIGGER)
+            .unwrap();
+        state.publish(E::IN);
+        second.publish(E::IN);
+        assert_eq!(take(&parent), (3, E::IN));
+        child
+            .modify_file(1, &file, event(E::IN | E::OUT, 4), EpollFlags::empty())
+            .unwrap();
+        empty(&parent);
+        assert_eq!(take(&child), (4, E::IN));
+        state.publish(E::OUT);
+        assert_eq!(take(&parent), (3, E::IN));
+        assert_eq!(take(&child), (2, E::IN));
+        assert_eq!(take(&child), (4, E::OUT));
+        drop(parent);
+        assert!(!child.inner.topology.has_parents());
+    }
+
+    #[test]
     fn copy_failure_restores_fifo_and_an_edge_during_copy_survives_commit() {
         let ep = Epoll::new();
         let (file, state) = target();
@@ -1001,8 +1034,20 @@ mod tests {
         state.publish(E::IN);
         // The wake has won, even though the selected future was not repolled.
         assert!(selected.withdraw());
+        // Pause a non-consuming probe before it restores the only candidate.
+        let probe = ep.inner.ready.claim().unwrap();
+        assert!(ep.has_candidates());
+        let mut arriving = ep.waiter();
+        for wait in [&mut next, &mut arriving] {
+            assert!(matches!(
+                pin!(wait.wait()).as_mut().poll(&mut cx),
+                core::task::Poll::Ready(Ok(()))
+            ));
+        }
+        drop(probe);
         assert!(!next.withdraw());
         assert_eq!(take(&ep), (7, E::IN));
+        assert!(!ep.has_candidates());
     }
 
     #[test]
@@ -1027,6 +1072,24 @@ mod tests {
             .unwrap();
         queue.activate(id, ready);
         assert_eq!(queue.claim().unwrap().id(), id);
+
+        // While queued, a new-mask-only notification must reach the parent
+        // at activation; an old-mask hit already reached it during the probe.
+        let hits = Arc::new(Hits::default());
+        let mut leases = axpoll::Subscriptions::default();
+        let mut query = Query::observe(E::IN, Role::Shared, true, hits.clone(), &mut leases);
+        queue.watch(&mut query);
+        query.finish().unwrap();
+        for expected in [1, 2] {
+            let ready = queue
+                .modify(id, E::IN, true, false, || {
+                    endpoint.notify(E::IN, false);
+                    Ok::<_, StarryError>(E::empty())
+                })
+                .unwrap();
+            queue.activate(id, ready);
+            assert_eq!(hits.0.load(Relaxed), expected);
+        }
     }
 
     fn target() -> (Arc<dyn FileLike>, Arc<State>) {
