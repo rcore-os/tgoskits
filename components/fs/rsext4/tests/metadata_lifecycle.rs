@@ -512,4 +512,25 @@ fn test_same_second_read_deduplicates_atime_unless_behind_mtime_or_ctime() {
         after_chmod_read.atime_ts(INODE_SIZE),
         Ext4Timestamp::new(1_700_000_100, 900)
     );
+
+    // 4. Same-second utimens where mtime > atime >= ctime: only the mtime guard triggers update.
+    clock.set((1_700_000_100, 100));
+    utimens(
+        &mut dev,
+        &mut fs,
+        "/same_sec",
+        Ext4TimeSpec::Set(Ext4Timestamp::new(1_700_000_100, 400)),
+        Ext4TimeSpec::Set(Ext4Timestamp::new(1_700_000_100, 950)),
+    )
+    .expect("utimens failed");
+    clock.set((1_700_000_100, 950));
+    let _ = read_file(&mut dev, &mut fs, "/same_sec", MAXIMUM_READ_BYTES).expect("read failed");
+    let after_utimens_read = get_file_inode(&mut fs, &mut dev, "/same_sec")
+        .expect("lookup failed")
+        .expect("missing file")
+        .1;
+    assert_eq!(
+        after_utimens_read.atime_ts(INODE_SIZE),
+        Ext4Timestamp::new(1_700_000_100, 950)
+    );
 }
