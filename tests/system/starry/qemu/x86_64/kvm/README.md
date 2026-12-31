@@ -26,7 +26,7 @@ cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
 
 ## 2. 真实 VMX 与 SVM 执行
 
-在允许嵌套 VMX 或嵌套 SVM 的 x86_64 Linux 主机上给开发容器传入 `--device /dev/kvm`。需要对该设备有读写权限。按宿主处理器手动运行对应的双核用例（[VMX](../kvm-vmx/qemu-x86_64.toml) 或 [SVM](../kvm-svm/qemu-x86_64.toml)），两者均不会进入默认测试批次。脚本返回 77 表示硬件条件不足，不能算通过。
+在允许嵌套 VMX 或嵌套 SVM（需同时具备 `npt` 与 `nrip_save`）的 x86_64 Linux 主机上给开发容器传入 `--device /dev/kvm`。需要对该设备有读写权限。按宿主处理器手动运行对应的双核用例（[VMX](../kvm-vmx/qemu-x86_64.toml) 或 [SVM](../kvm-svm/qemu-x86_64.toml)），两者均不会进入默认测试批次。脚本返回 77 表示硬件条件不足，不能算通过。
 
 ```sh
 bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh

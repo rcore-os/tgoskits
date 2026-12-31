@@ -35,7 +35,7 @@ const CPUID_EXT_MAX: u32 = 0x8000_0000;
 const CPUID_SVM_REV: u32 = 0x8000_000a;
 const SVM_FEAT_NP: u32 = 1 << 0;
 const SVM_FEAT_NRIPS: u32 = 1 << 3;
-const SVM_FEAT_DECODE_ASSISTS: u32 = 1 << 7;
+const SVM_REQUIRED_FEATURES: u32 = SVM_FEAT_NP | SVM_FEAT_NRIPS;
 const MSR_VM_CR: u32 = 0xc001_0114;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
@@ -71,33 +71,48 @@ const EVENTINJ_TYPE_SOFT: u32 = 4 << 8;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SvmCaps {
     max_guest_asid: u32,
-    nrips: bool,
-    decode_assists: bool,
 }
 
-/// Queries unlocked AMD SVM and Nested Paging capabilities on the calling CPU.
+/// Decodes raw AMD SVM capability leaves (`CPUID.8000_0000H`, `CPUID.8000_000AH`,
+/// and `MSR_VM_CR`).
+///
+/// Requires unlocked SVM (`VM_CR.SVMDIS == 0`), at least one non-zero guest
+/// ASID (ASID 0 is host-reserved per AMD64 APM Vol. 2 §15.16), hardware Nested
+/// Paging (`NP`), and Next-RIP Save (`NRIPS`, AMD64 APM Vol. 2 §15.10.2) so
+/// intercepted instructions advance `RIP` without guessing instruction lengths.
+const fn decode_svm_caps(
+    ext_max_eax: u32,
+    rev_ebx: u32,
+    rev_edx: u32,
+    vm_cr: u64,
+) -> Option<SvmCaps> {
+    if ext_max_eax < CPUID_SVM_REV
+        || rev_ebx < 2
+        || rev_edx & SVM_REQUIRED_FEATURES != SVM_REQUIRED_FEATURES
+        || vm_cr & VM_CR_SVMDIS != 0
+    {
+        return None;
+    }
+    Some(SvmCaps {
+        max_guest_asid: rev_ebx - 1,
+    })
+}
+
+/// Queries unlocked AMD SVM, Nested Paging, and `NRIPS` capabilities on the calling CPU.
 fn local_svm_caps() -> Option<SvmCaps> {
     let _pin = PreemptIrqSaveGuard::new();
     if Backend::detect() != Some(Backend::Svm) {
         return None;
     }
-    if __cpuid(CPUID_EXT_MAX).eax < CPUID_SVM_REV {
+    let ext_max_eax = __cpuid(CPUID_EXT_MAX).eax;
+    if ext_max_eax < CPUID_SVM_REV {
         return None;
     }
     let leaf = __cpuid(CPUID_SVM_REV);
-    // ASID 0 is reserved for the host (AMD64 APM Vol. 2 §15.16); at least one
-    // guest ASID and hardware Nested Paging are mandatory.
-    if leaf.ebx < 2 || leaf.edx & SVM_FEAT_NP == 0 {
-        return None;
-    }
     // SAFETY: CPL0 with preemption and local IRQs disabled after confirming
     // `CPUID.8000_0001H:ECX.SVM` is implemented on this processor.
-    let unlocked = unsafe { x86::msr::rdmsr(MSR_VM_CR) & VM_CR_SVMDIS == 0 };
-    unlocked.then_some(SvmCaps {
-        max_guest_asid: leaf.ebx - 1,
-        nrips: leaf.edx & SVM_FEAT_NRIPS != 0,
-        decode_assists: leaf.edx & SVM_FEAT_DECODE_ASSISTS != 0,
-    })
+    let vm_cr = unsafe { x86::msr::rdmsr(MSR_VM_CR) };
+    decode_svm_caps(ext_max_eax, leaf.ebx, leaf.edx, vm_cr)
 }
 
 pub(crate) fn available() -> bool {
@@ -321,15 +336,11 @@ impl Cpu {
             }));
         }
 
-        let insn_len = self
-            .cpu
-            .svm_controls()
-            .map_or(0, |svm| svm.image().control.insn_len.get());
         self.state.model.started = true;
         self.read_state_after_exit(exit.guest_rip)?;
         self.finish_event_delivery(attempted_irq)?;
 
-        let result = self.classify_exit(exit, caps, insn_len, pending);
+        let result = self.classify_exit(exit, pending);
         self.sync_stopped_blocking();
         result
     }
@@ -382,6 +393,9 @@ impl Cpu {
             .set(VmcbNestedControl::NP_ENABLE.bits());
         img.control.guest_asid.set(self.guest_asid);
         img.control.tsc_offset.set(self.state.model.tsc_offset);
+        // AMD64 APM Vol. 2 §15.10.2 leaves `next_rip` unmodified on `#VMEXIT`s
+        // that do not record a sequential target; zeroing it before `VMRUN`
+        // guarantees non-zero `exit.guest_next_rip` came from this exit.
         img.control.next_rip.set(0);
         img.control.insn_len.set(0);
 
@@ -517,143 +531,180 @@ impl Cpu {
         Ok(())
     }
 
-    fn advance_rip(&mut self, next_rip: u64) -> StarryResult {
-        let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
-        let img = svm.image_mut();
-        img.state.rip.set(next_rip);
-        img.control
-            .int_state
-            .set(img.control.int_state.get() & !SVM_INT_STATE_SHADOW);
-        self.state.complete_instruction(next_rip);
-        Ok(())
-    }
-
     fn sync_stopped_blocking(&mut self) {
         self.state.pending_gp = self.pending_exception.is_some();
     }
 
-    fn classify_exit(
-        &mut self,
-        exit: SvmExitInfo,
-        caps: SvmCaps,
-        insn_len: u8,
-        pending: Option<u8>,
-    ) -> StarryResult<Exit> {
-        let next_or = |fallback_len: u8| -> u64 {
-            resolve_next_rip(
-                caps,
-                exit.guest_rip,
-                exit.guest_next_rip,
-                insn_len,
-                fallback_len,
-            )
-        };
-
-        let code = match exit.exit_code {
-            Ok(code) => code,
-            Err(raw) => return Ok(Exit::Arch(X86Exit::Unknown(raw))),
-        };
-
-        Ok(match code {
-            SvmExitCode::Cpuid => {
-                let r = &mut self.state.regs;
-                let [a, b, c, d] = self.state.model.cpuid(r.rax as u32, r.rcx as u32);
-                r.rax = a.into();
-                r.rbx = b.into();
-                r.rcx = c.into();
-                r.rdx = d.into();
-                self.advance_rip(next_or(2))?;
-                Exit::Nothing
-            }
-            SvmExitCode::Msr => {
-                let write = exit.exit_info_1 != 0;
-                if self.state.model.emulate_msr(&mut self.state.regs, write) {
-                    self.advance_rip(next_or(2))?;
-                } else {
-                    self.pending_exception = Some(SvmException::general_protection());
-                }
-                Exit::Nothing
-            }
-            SvmExitCode::Hlt => {
-                self.advance_rip(next_or(1))?;
-                Exit::Halt
-            }
-            SvmExitCode::Invd | SvmExitCode::Wbinvd => {
-                self.advance_rip(next_or(2))?;
-                Exit::Nothing
-            }
-            SvmExitCode::Ioio => {
-                let info1 = exit.exit_info_1;
-                let is_in = info1 & 1 != 0;
-                let is_string = info1 & (1 << 2) != 0;
-                let is_repeat = info1 & (1 << 3) != 0;
-                let size = ((info1 >> 4) & 0x7) as usize;
-                if is_string || is_repeat || !matches!(size, 1 | 2 | 4) {
-                    return Err(Errno::EOPNOTSUPP.into());
-                }
-                let width = AccessWidth::try_from(size).map_err(|_| Errno::EOPNOTSUPP)?;
-                let port = Port::new(((info1 >> 16) & 0xffff) as u16);
-                let next_rip = if caps.nrips && exit.guest_next_rip != 0 {
-                    exit.guest_next_rip
-                } else {
-                    exit.exit_info_2
-                };
-                if is_in {
-                    Exit::PortIoRead {
-                        exit: IoReadExit { port, width },
-                        next_rip,
-                    }
-                } else {
-                    Exit::PortIoWrite {
-                        exit: IoWriteExit {
-                            port,
-                            width,
-                            data: self.state.regs.rax,
-                        },
-                        next_rip,
-                    }
-                }
-            }
-            SvmExitCode::Npf => {
-                let info1 = exit.exit_info_1;
-                if info1 & (1 << 3) != 0 {
-                    return Err(Errno::EIO.into());
-                }
-                let is_write = info1 & (1 << 1) != 0;
-                let is_exec = info1 & (1 << 4) != 0;
-                let mut access_flags = MappingFlags::empty();
-                access_flags.set(MappingFlags::WRITE, is_write);
-                access_flags.set(MappingFlags::EXECUTE, is_exec);
-                access_flags.set(MappingFlags::READ, !is_write && !is_exec);
-                Exit::NestedPageFault(NestedPageFaultExit {
-                    addr: GuestPhysAddr::from(exit.exit_info_2 as usize),
-                    access_flags,
-                })
-            }
-            SvmExitCode::Vintr if pending.is_none() => Exit::Arch(X86Exit::Window),
-            SvmExitCode::Vintr | SvmExitCode::Intr | SvmExitCode::Nmi | SvmExitCode::Smi => {
-                Exit::Interrupt
-            }
-            SvmExitCode::Shutdown => Exit::Shutdown,
-            other => Exit::Arch(X86Exit::Unknown(raw_exit_code(other))),
-        })
+    fn classify_exit(&mut self, exit: SvmExitInfo, pending: Option<u8>) -> StarryResult<Exit> {
+        if self.cpu.svm_controls().is_none() {
+            return Err(StarryError::BadState);
+        }
+        let (classified, advanced_rip) =
+            classify_exit_state(&mut self.state, &mut self.pending_exception, exit, pending)?;
+        if let Some(next_rip) = advanced_rip {
+            let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
+            let img = svm.image_mut();
+            img.state.rip.set(next_rip);
+            img.control
+                .int_state
+                .set(img.control.int_state.get() & !SVM_INT_STATE_SHADOW);
+        }
+        Ok(classified)
     }
 }
 
-const fn resolve_next_rip(
-    caps: SvmCaps,
-    guest_rip: u64,
-    guest_next_rip: u64,
-    insn_len: u8,
-    fallback_len: u8,
-) -> u64 {
-    if caps.nrips && guest_next_rip != 0 {
-        guest_next_rip
-    } else if caps.decode_assists && insn_len > 0 && insn_len <= 15 {
-        guest_rip.wrapping_add(insn_len as u64)
-    } else {
-        guest_rip.wrapping_add(fallback_len as u64)
+const fn is_16bit_code(state: &State) -> bool {
+    (state.sregs.cr0 & CR0_PE == 0)
+        || (state.regs.rflags & RFLAGS_VM != 0)
+        || state.sregs.cs.db == 0
+}
+
+/// Validates that `next_rip` is a non-zero sequential instruction boundary
+/// (`1..=15` architectural bytes ahead of `guest_rip`, accounting for 16-bit
+/// `IP` wraparound only in 16-bit code and 32-bit `EIP` wraparound in 32-bit
+/// protected mode).
+const fn valid_sequential_rip(guest_rip: u64, next_rip: u64, ip_16bit: bool) -> bool {
+    if next_rip == 0 {
+        return false;
     }
+    let delta64 = next_rip.wrapping_sub(guest_rip);
+    if delta64 >= 1 && delta64 <= 15 {
+        return true;
+    }
+    if ip_16bit {
+        guest_rip <= u16::MAX as u64 && next_rip <= u16::MAX as u64 && {
+            let delta16 = (next_rip as u16).wrapping_sub(guest_rip as u16);
+            delta16 >= 1 && delta16 <= 15
+        }
+    } else {
+        guest_rip <= u32::MAX as u64 && next_rip <= u32::MAX as u64 && {
+            let delta32 = (next_rip as u32).wrapping_sub(guest_rip as u32);
+            delta32 >= 1 && delta32 <= 15
+        }
+    }
+}
+
+fn trusted_next_rip(exit: &SvmExitInfo, ip_16bit: bool) -> StarryResult<u64> {
+    if !valid_sequential_rip(exit.guest_rip, exit.guest_next_rip, ip_16bit) {
+        return Err(Errno::EIO.into());
+    }
+    Ok(exit.guest_next_rip)
+}
+
+/// Classifies a stopped `#VMEXIT` and applies emulated instruction effects only
+/// after validating all prerequisites (including a trustworthy `next_rip`).
+///
+/// Kept independent of [`Vcpu`] so non-SVM CI targets exercise the exact
+/// production exit state machine and failure-atomicity guarantees.
+fn classify_exit_state(
+    state: &mut State,
+    pending_exception: &mut Option<SvmException>,
+    exit: SvmExitInfo,
+    pending: Option<u8>,
+) -> StarryResult<(Exit, Option<u64>)> {
+    let ip_16bit = is_16bit_code(state);
+    let code = match exit.exit_code {
+        Ok(code) => code,
+        Err(raw) => return Ok((Exit::Arch(X86Exit::Unknown(raw)), None)),
+    };
+
+    Ok(match code {
+        SvmExitCode::Cpuid => {
+            let next_rip = trusted_next_rip(&exit, ip_16bit)?;
+            let r = &mut state.regs;
+            let [a, b, c, d] = state.model.cpuid(r.rax as u32, r.rcx as u32);
+            r.rax = a.into();
+            r.rbx = b.into();
+            r.rcx = c.into();
+            r.rdx = d.into();
+            state.complete_instruction(next_rip);
+            (Exit::Nothing, Some(next_rip))
+        }
+        SvmExitCode::Msr => {
+            let next_rip = trusted_next_rip(&exit, ip_16bit)?;
+            let write = exit.exit_info_1 != 0;
+            if state.model.emulate_msr(&mut state.regs, write) {
+                state.complete_instruction(next_rip);
+                (Exit::Nothing, Some(next_rip))
+            } else {
+                *pending_exception = Some(SvmException::general_protection());
+                (Exit::Nothing, None)
+            }
+        }
+        SvmExitCode::Hlt => {
+            let next_rip = trusted_next_rip(&exit, ip_16bit)?;
+            state.complete_instruction(next_rip);
+            (Exit::Halt, Some(next_rip))
+        }
+        SvmExitCode::Invd | SvmExitCode::Wbinvd => {
+            let next_rip = trusted_next_rip(&exit, ip_16bit)?;
+            state.complete_instruction(next_rip);
+            (Exit::Nothing, Some(next_rip))
+        }
+        SvmExitCode::Ioio => {
+            let info1 = exit.exit_info_1;
+            let is_in = info1 & 1 != 0;
+            let is_string = info1 & (1 << 2) != 0;
+            let is_repeat = info1 & (1 << 3) != 0;
+            let size = ((info1 >> 4) & 0x7) as usize;
+            if is_string || is_repeat || !matches!(size, 1 | 2 | 4) {
+                return Err(Errno::EOPNOTSUPP.into());
+            }
+            let width = AccessWidth::try_from(size).map_err(|_| Errno::EOPNOTSUPP)?;
+            let port = Port::new(((info1 >> 16) & 0xffff) as u16);
+            // AMD64 APM Vol. 2 §15.10.3 saves the sequential `RIP` of an `IOIO`
+            // intercept in `EXITINFO2` (and in `next_rip` when `NRIPS` is active).
+            let next_rip = if exit.guest_next_rip != 0 {
+                exit.guest_next_rip
+            } else {
+                exit.exit_info_2
+            };
+            if !valid_sequential_rip(exit.guest_rip, next_rip, ip_16bit) {
+                return Err(Errno::EIO.into());
+            }
+            let io_exit = if is_in {
+                Exit::PortIoRead {
+                    exit: IoReadExit { port, width },
+                    next_rip,
+                }
+            } else {
+                Exit::PortIoWrite {
+                    exit: IoWriteExit {
+                        port,
+                        width,
+                        data: state.regs.rax,
+                    },
+                    next_rip,
+                }
+            };
+            (io_exit, None)
+        }
+        SvmExitCode::Npf => {
+            let info1 = exit.exit_info_1;
+            if info1 & (1 << 3) != 0 {
+                return Err(Errno::EIO.into());
+            }
+            let is_write = info1 & (1 << 1) != 0;
+            let is_exec = info1 & (1 << 4) != 0;
+            let mut access_flags = MappingFlags::empty();
+            access_flags.set(MappingFlags::WRITE, is_write);
+            access_flags.set(MappingFlags::EXECUTE, is_exec);
+            access_flags.set(MappingFlags::READ, !is_write && !is_exec);
+            (
+                Exit::NestedPageFault(NestedPageFaultExit {
+                    addr: GuestPhysAddr::from(exit.exit_info_2 as usize),
+                    access_flags,
+                }),
+                None,
+            )
+        }
+        SvmExitCode::Vintr if pending.is_none() => (Exit::Arch(X86Exit::Window), None),
+        SvmExitCode::Vintr | SvmExitCode::Intr | SvmExitCode::Nmi | SvmExitCode::Smi => {
+            (Exit::Interrupt, None)
+        }
+        SvmExitCode::Shutdown => (Exit::Shutdown, None),
+        other => (Exit::Arch(X86Exit::Unknown(raw_exit_code(other))), None),
+    })
 }
 
 const fn entry_failure_reason(exit: &SvmExitInfo) -> Option<u64> {
@@ -1183,27 +1234,7 @@ mod tests {
             (None, false)
         );
 
-        let nrips_caps = SvmCaps {
-            max_guest_asid: 8,
-            nrips: true,
-            decode_assists: true,
-        };
-        let decode_only_caps = SvmCaps {
-            nrips: false,
-            ..nrips_caps
-        };
-        let base_caps = SvmCaps {
-            decode_assists: false,
-            ..decode_only_caps
-        };
-        assert_eq!(resolve_next_rip(nrips_caps, 0x1000, 0x1003, 0, 2), 0x1003);
-        assert_eq!(resolve_next_rip(nrips_caps, 0x1000, 0, 3, 2), 0x1003);
-        assert_eq!(resolve_next_rip(nrips_caps, 0x1000, 0, 0, 2), 0x1002);
-        assert_eq!(
-            resolve_next_rip(decode_only_caps, 0x1000, 0x1009, 3, 2),
-            0x1003
-        );
-        assert_eq!(resolve_next_rip(base_caps, 0x1000, 0x1009, 3, 2), 0x1002);
+        verify_svm_admission_and_exit_atomicity();
 
         let mut decoded_count = 0usize;
         for raw in (0u64..=0x410).chain([u64::MAX - 1, u64::MAX]) {
@@ -1469,5 +1500,233 @@ mod tests {
         drop(pin);
         handle.release_user_ref().unwrap().reclaim().unwrap();
         assert_eq!(handle.state(), crate::MmState::Freed);
+    }
+
+    fn verify_svm_admission_and_exit_atomicity() {
+        // Admission requires unlocked SVM, `EBX >= 2`, `NP`, and `NRIPS`.
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV, 8, SVM_REQUIRED_FEATURES, 0),
+            Some(SvmCaps { max_guest_asid: 7 })
+        );
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV, 8, SVM_FEAT_NP, 0),
+            None,
+            "hosts without NRIPS (e.g. QEMU TCG -cpu max) must be rejected at admission"
+        );
+        assert_eq!(decode_svm_caps(CPUID_SVM_REV, 8, SVM_FEAT_NRIPS, 0), None);
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV - 1, 8, SVM_REQUIRED_FEATURES, 0),
+            None
+        );
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV, 1, SVM_REQUIRED_FEATURES, 0),
+            None
+        );
+        assert_eq!(
+            decode_svm_caps(CPUID_SVM_REV, 8, SVM_REQUIRED_FEATURES, VM_CR_SVMDIS),
+            None
+        );
+
+        let mut model = super::super::model::Model::reset();
+        model.cpuid.push(KvmCpuidEntry2 {
+            function: 0,
+            eax: 0x11,
+            ebx: 0x22,
+            ecx: 0x33,
+            edx: 0x44,
+            ..KvmCpuidEntry2::default()
+        });
+        let initial_pat = model.pat;
+        let valid_new_pat = 0x0007_0406_0604_0700u64;
+        let mut state = State {
+            model,
+            delivered: false,
+            interrupt_shadow: true,
+            pending_gp: false,
+            regs: Regs {
+                rip: 0x1000,
+                rax: 0,
+                rbx: 0xaaaa,
+                rcx: 0,
+                rdx: 0xbbbb,
+                rflags: RFLAGS_RESERVED_ONE | 0x200,
+                ..Regs::default()
+            },
+            sregs: state::reset(),
+        };
+        let mut pending_excp = None;
+
+        // Missing or bogus `guest_next_rip` on CPUID, MSR (read & write), HLT,
+        // and WBINVD must fail with `EIO` and zero partial writeback to `regs`,
+        // `model`, `interrupt_shadow`, or `pending_exception`.
+        for bad_next_rip in [0u64, 0x1000, 0x1010, 0x0fff] {
+            for (code, info1, rcx, rax, rdx) in [
+                (SvmExitCode::Cpuid, 0, 0, 0, 0),
+                (
+                    SvmExitCode::Msr,
+                    1,
+                    0x277,
+                    valid_new_pat & 0xffff_ffff,
+                    valid_new_pat >> 32,
+                ),
+                (SvmExitCode::Msr, 0, 0x277, 0x9999, 0x8888),
+                (SvmExitCode::Msr, 0, 0xdead, 0x9999, 0x8888),
+                (SvmExitCode::Hlt, 0, 0, 0, 0),
+                (SvmExitCode::Wbinvd, 0, 0, 0, 0),
+            ] {
+                state.regs.rcx = rcx;
+                state.regs.rax = rax;
+                state.regs.rdx = rdx;
+                let before_regs = state.regs;
+                let err = classify_exit_state(
+                    &mut state,
+                    &mut pending_excp,
+                    SvmExitInfo {
+                        exit_code: Ok(code),
+                        exit_info_1: info1,
+                        exit_info_2: 0,
+                        guest_rip: 0x1000,
+                        guest_next_rip: bad_next_rip,
+                    },
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(err.linux_errno(), Errno::EIO);
+                assert_eq!(state.regs.rip, before_regs.rip);
+                assert_eq!(state.regs.rax, before_regs.rax);
+                assert_eq!(state.regs.rbx, before_regs.rbx);
+                assert_eq!(state.regs.rcx, before_regs.rcx);
+                assert_eq!(state.regs.rdx, before_regs.rdx);
+                assert_eq!(state.model.pat, initial_pat);
+                assert!(state.interrupt_shadow);
+                assert_eq!(pending_excp, None);
+            }
+        }
+
+        // Prefixed 3-byte `66 0f a2` CPUID advances `RIP` to `0x1003`, writes
+        // leaf-0 registers, and lifts `interrupt_shadow`.
+        state.regs.rax = 0;
+        state.regs.rcx = 0;
+        let (exit, advanced) = classify_exit_state(
+            &mut state,
+            &mut pending_excp,
+            SvmExitInfo {
+                exit_code: Ok(SvmExitCode::Cpuid),
+                exit_info_1: 0,
+                exit_info_2: 0,
+                guest_rip: 0x1000,
+                guest_next_rip: 0x1003,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(matches!(exit, Exit::Nothing));
+        assert_eq!(advanced, Some(0x1003));
+        assert_eq!(state.regs.rip, 0x1003);
+        assert_eq!(
+            (
+                state.regs.rax,
+                state.regs.rbx,
+                state.regs.rcx,
+                state.regs.rdx
+            ),
+            (0x11, 0x22, 0x33, 0x44)
+        );
+        assert!(!state.interrupt_shadow);
+
+        // Unadvertised MSR with valid `guest_next_rip` queues `#GP(0)` at
+        // `guest_rip` without advancing `RIP` or clearing `interrupt_shadow`.
+        state.interrupt_shadow = true;
+        state.regs.rcx = 0xdead;
+        let (exit, advanced) = classify_exit_state(
+            &mut state,
+            &mut pending_excp,
+            SvmExitInfo {
+                exit_code: Ok(SvmExitCode::Msr),
+                exit_info_1: 0,
+                exit_info_2: 0,
+                guest_rip: 0x1003,
+                guest_next_rip: 0x1005,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(matches!(exit, Exit::Nothing));
+        assert_eq!(advanced, None);
+        assert_eq!(state.regs.rip, 0x1003);
+        assert!(state.interrupt_shadow);
+        assert_eq!(pending_excp, Some(SvmException::general_protection()));
+        pending_excp = None;
+
+        // `IOIO` preserves `EXITINFO2` when `guest_next_rip` is zero, and
+        // rejects missing `RIP` when both fields are zero.
+        let io_info1 = (0xe9u64 << 16) | (1 << 4); // 1-byte OUT to port 0xe9
+        state.regs.rax = 0x5a;
+        let (io_exit, advanced) = classify_exit_state(
+            &mut state,
+            &mut pending_excp,
+            SvmExitInfo {
+                exit_code: Ok(SvmExitCode::Ioio),
+                exit_info_1: io_info1,
+                exit_info_2: 0x1005,
+                guest_rip: 0x1003,
+                guest_next_rip: 0,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(advanced, None);
+        assert!(matches!(
+            io_exit,
+            Exit::PortIoWrite {
+                next_rip: 0x1005,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_exit_state(
+                &mut state,
+                &mut pending_excp,
+                SvmExitInfo {
+                    exit_code: Ok(SvmExitCode::Ioio),
+                    exit_info_1: io_info1,
+                    exit_info_2: 0,
+                    guest_rip: 0x1003,
+                    guest_next_rip: 0,
+                },
+                None,
+            ),
+            Err(e) if e.linux_errno() == Errno::EIO
+        ));
+
+        // 16-bit IP wraparound (`0xffff -> 0x0002`) is valid only in 16-bit code,
+        // and rejected without partial writeback in 32-bit protected mode (`CS.db = 1`).
+        assert!(valid_sequential_rip(0xffff, 0x0002, true));
+        assert!(!valid_sequential_rip(0xffff, 0x0002, false));
+        assert!(valid_sequential_rip(0xffff_ffff, 0x0000_0002, false));
+        state.sregs.cr0 |= CR0_PE;
+        state.sregs.cs.db = 1;
+        state.regs.rip = 0xffff;
+        state.regs.rax = 0;
+        state.regs.rbx = 0x7777;
+        state.interrupt_shadow = true;
+        assert!(matches!(
+            classify_exit_state(
+                &mut state,
+                &mut pending_excp,
+                SvmExitInfo {
+                    exit_code: Ok(SvmExitCode::Cpuid),
+                    exit_info_1: 0,
+                    exit_info_2: 0,
+                    guest_rip: 0xffff,
+                    guest_next_rip: 0x0002,
+                },
+                None,
+            ),
+            Err(e) if e.linux_errno() == Errno::EIO
+        ));
+        assert_eq!(state.regs.rip, 0xffff);
+        assert_eq!(state.regs.rbx, 0x7777);
+        assert!(state.interrupt_shadow);
     }
 }

@@ -12,6 +12,8 @@ if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
     exit 1
 fi
 grep -qw svm /proc/cpuinfo || skip "host SVM unavailable"
+grep -qw npt /proc/cpuinfo || skip "host SVM NPT unavailable"
+grep -qw nrip_save /proc/cpuinfo || skip "host SVM NRIPS unavailable"
 nested=/sys/module/kvm_amd/parameters/nested
 if [[ -r $nested ]] && grep -Eq '^(N|0)$' "$nested"; then
     skip "nested SVM disabled"

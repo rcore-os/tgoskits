@@ -28,7 +28,7 @@ flowchart TD
 
 - [A #3596](https://github.com/rcore-os/tgoskits/pull/3596) 提供唯一的 Linux 编号和布局。用类型和字段偏移访问共享页，去掉原来内核里的 abi.rs。A 不依赖 Starry。
 - [C #3627](https://github.com/rcore-os/tgoskits/pull/3627) 持有独占会话、每核租约、退出和卸载顺序。[D #3668](https://github.com/rcore-os/tgoskits/pull/3668) 处理地址空间、授权、固定 CPU 和撤销。沿用 D 的整表撤销，首版以回收可证明为先。
-- E 管文件、slot、运行页、用户参数、errno 和设备策略。`virt::x86::Machine` 在创建 VM 时通过 `detect_backend` 确定 `Engine::Vmx` 或 `Engine::Svm`，vCPU 只能由该 VM 创建。F 沿用同一份设备、`Pending` 待完成记录和测试，在 `virt/x86/npt.rs` 与 `virt/x86/svm.rs` 中补充四级 NPT、VMCB 12 位段属性、非零客户机 ASID、`PerCpu` 的 `EFER.SVME` 与 `VM_HSAVE_PA` 生命周期以及 `exit_int_info` 事件重注入。
+- E 管文件、slot、运行页、用户参数、errno 和设备策略。`virt::x86::Machine` 在创建 VM 时通过 `detect_backend` 确定 `Engine::Vmx` 或 `Engine::Svm`，vCPU 只能由该 VM 创建。F 沿用同一份设备、`Pending` 待完成记录和测试，在 `virt/x86/npt.rs` 与 `virt/x86/svm.rs` 中要求宿主同时提供嵌套分页（`NP`）与下一条指令地址保存（`NRIPS`），补充四级 NPT、VMCB 12 位段属性、非零客户机 ASID、`PerCpu` 的 `EFER.SVME` 与 `VM_HSAVE_PA` 生命周期以及 `exit_int_info` 事件重注入。
 
 ### 1.2 取舍与权限
 
