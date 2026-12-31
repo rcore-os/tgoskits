@@ -9,11 +9,20 @@ use clap::ValueEnum;
 use tempfile::tempdir;
 use tokio::process::Command;
 
-use super::{cases::BenchCase, sandbox::ReviewSandbox, scoring::ReviewFinding};
+use super::{
+    cases::BenchCase,
+    sandbox::ReviewSandbox,
+    scoring::ReviewFinding,
+    telemetry::{self, Telemetry},
+};
 use crate::support::process::{retry_text_file_busy, run_process};
 
 const CODEX_REVIEW_PROMPT: &str = "$review-single-pr offline-benchmark";
 const CLAUDE_REVIEW_PROMPT: &str = "/review-single-pr offline-benchmark";
+const STATIC_REVIEW: &str = "本次是离线基准，只做静态审查。即使直接修改 \
+                             apps/**，也禁止启动应用、构建或运行任何测试、执行项目脚本、启动 QEMU \
+                             或连接设备。在线审查的应用验证例外不适用。只读补丁、\
+                             仓库源码与随附参考资料，依据代码说明行为，不得声称已做运行验证。";
 const GRADE_PROMPT: &str =
     "You are grading one offline code-review case. Read only `known_findings.json` and \
      `candidate_findings.json` in the current directory. For every known finding, decide whether \
@@ -29,6 +38,8 @@ const GRADE_SCHEMA: &str = include_str!("assets/grade.schema.json");
 const CLAUDE_COMMON_ARGS: &[&str] = &[
     "-p",
     "--no-session-persistence",
+    "--output-format",
+    "json",
     "--strict-mcp-config",
     "--mcp-config",
     r#"{"mcpServers":{}}"#,
@@ -50,8 +61,9 @@ const CLAUDE_REVIEW_SETTINGS: &str = r#"{
     }
 }"#;
 const CLAUDE_GRADE_ARGS: &[&str] = &["--safe-mode"];
-const CLAUDE_REVIEW_TOOLS: &str = "Bash,Read,Glob,Grep";
+const CLAUDE_REVIEW_TOOLS: &str = "Bash,Read,Glob,Grep,Skill";
 const CLAUDE_REVIEW_ALLOWED_TOOLS: &[&str] = &[
+    "Skill",
     "Read",
     "Glob",
     "Grep",
@@ -84,6 +96,7 @@ impl AgentKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AgentOptions {
+    pub(super) profile: Option<String>,
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: String,
     pub(super) timeout_secs: u64,
@@ -137,7 +150,7 @@ impl AgentRunner {
         sandbox: &ReviewSandbox,
         artifact_path: &Path,
         options: &AgentOptions,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Telemetry> {
         match self.kind {
             AgentKind::Codex => {
                 self.review_with_codex(sandbox, artifact_path, options)
@@ -190,7 +203,7 @@ impl AgentRunner {
         sandbox: &ReviewSandbox,
         artifact_path: &Path,
         options: &AgentOptions,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Telemetry> {
         let temporary_output = sandbox.temporary_review_output();
         remove_if_exists(&temporary_output)?;
         let mut command = Command::new(&self.program);
@@ -203,12 +216,19 @@ impl AgentRunner {
             .arg(sandbox.review_schema())
             .arg("--output-last-message")
             .arg(&temporary_output)
-            .stdout(Stdio::inherit());
+            .arg("--json")
+            .stdout(Stdio::from(fs::File::create(
+                temporary_output.with_extension("jsonl"),
+            )?));
         apply_codex_options(&mut command, options);
-        command.arg(CODEX_REVIEW_PROMPT);
+        // Keep the invocation on a separate line so the skill receives exactly
+        // "offline-benchmark" even when replaying older project instructions.
+        command.arg(format!("{STATIC_REVIEW}\n\n{CODEX_REVIEW_PROMPT}"));
 
         run_process(&mut command, options.timeout_secs, "Codex reviewer").await?;
-        copy_nonempty_output(&temporary_output, artifact_path, "reviewer")
+        let usage = telemetry::codex(&temporary_output.with_extension("jsonl"))?;
+        copy_nonempty_output(&temporary_output, artifact_path, "reviewer")?;
+        Ok(usage)
     }
 
     async fn review_with_claude(
@@ -216,7 +236,7 @@ impl AgentRunner {
         sandbox: &ReviewSandbox,
         artifact_path: &Path,
         options: &AgentOptions,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Telemetry> {
         let temporary_output = sandbox.temporary_review_output();
         remove_if_exists(&temporary_output)?;
         let output = fs::File::create(&temporary_output)?;
@@ -225,6 +245,7 @@ impl AgentRunner {
         command
             .current_dir(sandbox.repo())
             .args(CLAUDE_COMMON_ARGS)
+            .args(["--append-system-prompt", STATIC_REVIEW])
             .args(["--setting-sources", CLAUDE_REVIEW_SETTING_SOURCES])
             .args(["--settings", CLAUDE_REVIEW_SETTINGS])
             .args(["--tools", CLAUDE_REVIEW_TOOLS])
@@ -236,7 +257,9 @@ impl AgentRunner {
         command.arg(CLAUDE_REVIEW_PROMPT);
 
         run_process(&mut command, options.timeout_secs, "Claude reviewer").await?;
-        copy_nonempty_output(&temporary_output, artifact_path, "reviewer")
+        let usage = telemetry::claude(&temporary_output)?;
+        copy_nonempty_output(&temporary_output, artifact_path, "reviewer")?;
+        Ok(usage)
     }
 
     async fn grade_with_codex(
@@ -248,6 +271,7 @@ impl AgentRunner {
     ) -> anyhow::Result<()> {
         let mut command = Command::new(&self.program);
         command
+            .current_dir(grader_dir)
             .args(["exec", "--skip-git-repo-check", "--ephemeral"])
             .args(["--sandbox", "read-only"])
             .args(["-c", "approval_policy=\"never\""])
@@ -258,7 +282,7 @@ impl AgentRunner {
             .arg(schema_path)
             .arg("--output-last-message")
             .arg(temporary_output)
-            .stdout(Stdio::inherit());
+            .stdout(Stdio::null());
         apply_codex_options(&mut command, options);
         command.arg(GRADE_PROMPT);
 
@@ -285,7 +309,9 @@ impl AgentRunner {
         apply_claude_options(&mut command, options);
         command.arg(GRADE_PROMPT);
 
-        run_process(&mut command, options.timeout_secs, "Claude grader").await
+        run_process(&mut command, options.timeout_secs, "Claude grader").await?;
+        telemetry::claude(temporary_output)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -295,14 +321,25 @@ impl AgentRunner {
 }
 
 fn apply_codex_options(command: &mut Command, options: &AgentOptions) {
+    super::inputs::hide_paths(command);
     if let Some(model) = &options.model {
         command.args(["--model", model]);
     }
-    let effort = toml::Value::String(options.reasoning_effort.clone()).to_string();
-    command.args(["-c", &format!("model_reasoning_effort={effort}")]);
+    if let Some(profile) = &options.profile {
+        command.args(["--profile", profile]);
+    }
+    command.args([
+        "--no-subagents",
+        "--web-search",
+        "disabled",
+        "-c",
+        "features.memories=false",
+    ]);
+    command.args(["--effort", &options.reasoning_effort]);
 }
 
 fn apply_claude_options(command: &mut Command, options: &AgentOptions) {
+    super::inputs::hide_paths(command);
     if let Some(model) = &options.model {
         command.args(["--model", model]);
     }

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use super::cases::BenchCase;
+use super::cases::{BenchCase, Severity};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +19,7 @@ pub(super) struct ReviewFinding {
     pub(super) body: String,
     pub(super) path: String,
     pub(super) line: usize,
-    pub(super) severity: String,
+    pub(super) severity: Severity,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -36,11 +36,13 @@ pub(super) struct FindingMatch {
     pub(super) reason: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CaseScore {
     pub(super) caught: usize,
     pub(super) expected: usize,
     pub(super) extra_findings: usize,
+    pub(super) blockers: usize,
+    pub(super) correctly_blocked: usize,
 }
 
 pub(super) fn score_review(
@@ -104,7 +106,24 @@ pub(super) fn score_review(
         .values()
         .flat_map(|finding_match| finding_match.finding_indices.iter().copied())
         .collect::<BTreeSet<_>>();
+    let blocking = |severity| matches!(severity, Severity::Critical | Severity::Major);
+    let mut blockers = 0;
+    let mut correctly_blocked = 0;
+    for expected in &case.expected {
+        if blocking(expected.severity) {
+            blockers += 1;
+            if matches[expected.id.as_str()]
+                .finding_indices
+                .iter()
+                .any(|&i| blocking(review.findings[i].severity))
+            {
+                correctly_blocked += 1;
+            }
+        }
+    }
     Ok(CaseScore {
+        blockers,
+        correctly_blocked,
         caught: matches
             .values()
             .filter(|finding_match| !finding_match.finding_indices.is_empty())
@@ -171,6 +190,36 @@ mod tests {
         assert!(score_review(&case, &review, &empty_reason).is_err());
     }
 
+    #[test]
+    fn distinguishes_missed_blockers_from_downgrades_and_extra_findings() {
+        let mut case = sample_case();
+        case.expected[1].severity = Severity::Minor;
+        let mut review = ReviewOutput {
+            summary: "summary".into(),
+            findings: vec![finding("first"), finding("second"), finding("extra")],
+        };
+        review.findings[0].severity = Severity::Minor;
+        let mut grade = GradeOutput {
+            matches: vec![finding_match("first", &[0]), finding_match("second", &[1])],
+        };
+        let score = score_review(&case, &review, &grade).unwrap();
+        assert_eq!(
+            (
+                score.caught,
+                score.blockers,
+                score.correctly_blocked,
+                score.extra_findings
+            ),
+            (2, 1, 0, 1)
+        );
+        grade.matches[0].finding_indices.push(2);
+        let score = score_review(&case, &review, &grade).unwrap();
+        assert_eq!((score.correctly_blocked, score.extra_findings), (1, 0));
+        grade.matches[0].finding_indices.clear();
+        let score = score_review(&case, &review, &grade).unwrap();
+        assert_eq!((score.caught, score.correctly_blocked), (1, 0));
+    }
+
     fn sample_case() -> BenchCase {
         BenchCase {
             id: "0001-sample".into(),
@@ -200,7 +249,7 @@ mod tests {
             body: "body".into(),
             path: "src/lib.rs".into(),
             line: 1,
-            severity: "major".into(),
+            severity: Severity::Major,
         }
     }
 

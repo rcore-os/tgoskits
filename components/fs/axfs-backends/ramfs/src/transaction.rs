@@ -1,15 +1,13 @@
 //! Native memory directory operations under the VFS domain writer.
 
-use alloc::sync::Arc;
-
 use axfs_ng_vfs::{
     CanonicalSlot, InstallEffect, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite,
     RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
 };
 
 use super::{
-    AtomicOrdering, CreateAttr, CreateSpec, DirEntry, FileName, Inode, InodeRef, MemoryFs,
-    MemoryNode, NodeContent, TMPFS_NESTED_DIR_ENTRIES_SUBCLASS, VfsError, VfsResult, release_inode,
+    AtomicOrdering, CreateAttr, CreateSpec, DirEntry, FileName, Inode, InodeRef, MemoryNode,
+    NodeContent, TMPFS_NESTED_DIR_ENTRIES_SUBCLASS, VfsError, VfsResult,
 };
 
 impl NamespaceDirMutOps for MemoryNode {
@@ -83,8 +81,10 @@ impl NamespaceDirMutOps for MemoryNode {
                 return Err(VfsError::OperationNotSupported);
             }
             let destination = target.directory().downcast::<Self>()?;
-            self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
+            let moved =
+                self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
             self.record_directory_change(Some(&destination));
+            self.advance_inode_ctime(moved);
             Ok(())
         };
         match rename() {
@@ -107,19 +107,18 @@ impl NamespaceDirMutOps for MemoryNode {
     }
 }
 
-// Only the operation's unlinked preparation is reclaimed, never its publication.
-struct PreparedInode {
-    fs: Arc<MemoryFs>,
-    inode: Arc<Inode>,
-}
-
-impl Drop for PreparedInode {
-    fn drop(&mut self) {
-        release_inode(&self.fs, &self.inode, 0);
-    }
-}
-
 impl MemoryNode {
+    /// Advances the `ctime` of the inode moved by a successful rename.
+    ///
+    /// Linux marks the renamed inode's status-change time on rename while
+    /// leaving its `mtime` untouched; the parent directories are handled by
+    /// [`Self::record_directory_change`].
+    fn advance_inode_ctime(&self, ino: u64) {
+        let inode = self.fs.get(ino);
+        let mut metadata = inode.metadata.lock_irqsave();
+        self.fs.record_inode_change(&mut metadata);
+    }
+
     fn record_directory_change(&self, destination: Option<&Self>) {
         let Some(now) = self.fs.current_file_time() else {
             return;
@@ -131,7 +130,7 @@ impl MemoryNode {
         };
         update(&self.inode);
         if let Some(other) = destination
-            && !Arc::ptr_eq(&self.inode, &other.inode)
+            && !self.inode.ptr_eq_arc(other.inode.as_arc())
         {
             update(&other.inode);
         }
@@ -145,19 +144,17 @@ impl MemoryNode {
     ) -> VfsResult<(DirEntry, InodeRef)> {
         let dir = self.inode.as_dir()?;
         let node_type = spec.node_type();
-        let prepared = PreparedInode {
-            fs: self.fs.clone(),
-            inode: Inode::new(
-                &self.fs,
-                Some(self.inode.ino),
-                spec,
-                attr,
-                TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-            )?,
-        };
-        let entry = self.new_entry(name, node_type, prepared.inode.clone())?;
+        let inode = Inode::create(
+            &self.fs,
+            Some(self.inode.ino),
+            spec,
+            attr,
+            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
+        )?;
+        let ino = inode.ino;
+        let entry = self.new_entry(name, node_type, inode)?;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let native = InodeRef::new(self.fs.clone(), prepared.inode.ino, node_type, cookie);
+        let native = InodeRef::new(self.fs.clone(), ino, node_type, cookie);
         Ok((entry, native))
     }
 }

@@ -108,8 +108,7 @@ impl NsProxy {
     }
 
     pub fn unshare_net(&mut self, owner: UserNamespaceRef) {
-        let new_inner = self.net_ns.lock_irqsave().clone_ns(owner);
-        self.net_ns = Arc::new(RawSpinLock::new(new_inner));
+        self.net_ns = Arc::new(RawSpinLock::new(NetNamespace::new(owner)));
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {

@@ -3,9 +3,63 @@ use memory_kind::{FREE, MMIO, RAM, RESERVED};
 
 use super::{
     HandoffError,
-    protocol::{MAX_REGIONS, MemoryRegion, memory_kind},
+    protocol::{MAX_REGIONS, MemoryRegion},
 };
 use crate::boot_resources::{PAGE_SIZE, PhysicalRange};
+
+/// Stable ownership codes used by both EFI and kexec boot maps.
+pub mod memory_kind {
+    #[cfg(not(target_os = "uefi"))]
+    use crate::mem::MemoryType;
+
+    /// Unused or free physical memory.
+    pub const FREE: u32 = 0;
+    /// General-purpose RAM.
+    pub const RAM: u32 = 1;
+    /// Range covered by the running kernel image.
+    pub const KIMAGE: u32 = 2;
+    /// Firmware-reserved or unavailable memory.
+    pub const RESERVED: u32 = 3;
+    /// Memory-mapped device registers.
+    pub const MMIO: u32 = 4;
+    /// Per-CPU runtime data.
+    pub const PER_CPU: u32 = 5;
+    /// Boot data that must stay pinned until handoff completes.
+    pub const BOOT_DATA: u32 = 6;
+    /// Boot memory that can be reclaimed after handoff.
+    pub const RECLAIMABLE: u32 = 7;
+
+    /// Encode ownership after the architecture has checked the mapping policy.
+    /// Archive pages stay pinned like ordinary boot data until a verified receipt.
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn encode(kind: MemoryType) -> u32 {
+        match kind {
+            MemoryType::Free => FREE,
+            MemoryType::Ram => RAM,
+            MemoryType::KImage => KIMAGE,
+            MemoryType::Reserved | MemoryType::FirmwareRuntime => RESERVED,
+            MemoryType::Mmio => MMIO,
+            MemoryType::PerCpuData => PER_CPU,
+            MemoryType::BootData | MemoryType::ReclaimableInitramfs => BOOT_DATA,
+            MemoryType::BootReclaimable => RECLAIMABLE,
+        }
+    }
+
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn decode(kind: u32) -> Option<MemoryType> {
+        Some(match kind {
+            FREE => MemoryType::Free,
+            RAM => MemoryType::Ram,
+            KIMAGE => MemoryType::KImage,
+            RESERVED => MemoryType::Reserved,
+            MMIO => MemoryType::Mmio,
+            PER_CPU => MemoryType::PerCpuData,
+            BOOT_DATA => MemoryType::BootData,
+            RECLAIMABLE => MemoryType::BootReclaimable,
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct BootMap<const N: usize = MAX_REGIONS> {
@@ -24,6 +78,12 @@ impl<const N: usize> BootMap<N> {
         }
     }
     pub fn from_regions(regions: &[MemoryRegion]) -> Result<Self, HandoffError> {
+        Self::from_iter(regions.iter().copied())
+    }
+
+    pub(crate) fn from_iter(
+        regions: impl IntoIterator<Item = MemoryRegion>,
+    ) -> Result<Self, HandoffError> {
         let mut map = Self::new();
         for region in regions {
             if region.range.len == 0
@@ -32,7 +92,7 @@ impl<const N: usize> BootMap<N> {
             {
                 return Err(HandoffError::InvalidProtocol);
             }
-            map.push(*region)?;
+            map.push(region)?;
         }
         map.regions[..map.len].sort_unstable_by_key(|r| r.range.start);
         // Physical zero is valid in a memory map, unlike an allocation.
@@ -80,6 +140,34 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
+        self.assign_if(range, kind, |_| true)
+    }
+
+    /// Transactionally reclassifies a fully covered range with explicit ownership.
+    pub(crate) fn assign_if(
+        &mut self,
+        range: PhysicalRange,
+        kind: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(), HandoffError> {
+        // Ordinary handoffs may only release BootData with a late receipt.
+        self.reclassify(range, kind, |source| {
+            owned(source) && (kind != FREE || source == memory_kind::BOOT_DATA)
+        })
+    }
+
+    /// Replay one acknowledged allocator transfer from the previous hot boot.
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn reclaim_kexec(&mut self, range: PhysicalRange) -> Result<(), HandoffError> {
+        self.reclassify(range, FREE, |source| source == memory_kind::RECLAIMABLE)
+    }
+
+    fn reclassify(
+        &mut self,
+        range: PhysicalRange,
+        kind: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(), HandoffError> {
         if !range.valid()
             || !range.start.is_multiple_of(PAGE_SIZE)
             || !range.len.is_multiple_of(PAGE_SIZE)
@@ -98,12 +186,7 @@ impl<const N: usize> BootMap<N> {
             }
             let lo = a.max(range.start);
             let hi = b.min(end);
-            // Only a late BootData receipt may directly publish Free pages.
-            // Pending stage memory instead passes through complete_takeover.
-            if lo != cursor
-                || matches!(region.kind, RESERVED | MMIO | RAM)
-                || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
-            {
+            if !owned(region.kind) || lo != cursor || matches!(region.kind, RESERVED | MMIO | RAM) {
                 return Err(HandoffError::InvalidProtocol);
             }
             cursor = hi;
@@ -128,15 +211,9 @@ impl<const N: usize> BootMap<N> {
         *self = next;
         Ok(())
     }
-    #[cfg(any(
-        test,
-        all(
-            feature = "efi-handoff",
-            efi,
-            target_arch = "loongarch64",
-            not(target_os = "uefi")
-        )
-    ))]
+
+    /// Only pages owned by the published archive may leave the pinned boot data.
+    #[cfg(any(test, not(target_os = "uefi")))]
     pub(crate) fn reclaim_initramfs(
         &mut self,
         archive: Option<PhysicalRange>,

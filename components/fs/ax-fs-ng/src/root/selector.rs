@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+use axfs_ng_vfs::{VfsError, VfsResult};
+
 use super::{DetectedPartition, PartitionTableKind, RootCandidate, RootSelector};
 
 pub(super) fn select_root_candidate(
@@ -16,6 +18,13 @@ pub(super) fn select_explicit_root(
     candidates: &[RootCandidate],
     selector: &RootSelector,
 ) -> Option<(usize, Option<usize>)> {
+    select_explicit_root_result(candidates, selector).ok()
+}
+
+pub(super) fn select_explicit_root_result(
+    candidates: &[RootCandidate],
+    selector: &RootSelector,
+) -> VfsResult<(usize, Option<usize>)> {
     let mut matches = candidates.iter().filter(|candidate| match selector {
         RootSelector::FsUuid(uuid) => candidate
             .filesystem_uuid
@@ -45,13 +54,13 @@ pub(super) fn select_explicit_root(
                     == *partition_index
         }
     });
-    let candidate = matches.next()?;
+    let candidate = matches.next().ok_or(VfsError::NoSuchDevice)?;
     if matches.next().is_some() {
         warn!("configured root selector matches multiple devices");
-        return None;
+        return Err(VfsError::InvalidInput);
     }
     info!("matched root {selector:?} on {}", candidate.description());
-    Some((
+    Ok((
         candidate.disk_index,
         candidate
             .partition

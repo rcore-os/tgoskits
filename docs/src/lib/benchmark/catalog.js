@@ -56,11 +56,36 @@ export const CASES = {
     description:
       'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
-    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']},
+    suite: {
+      kind: 'axvisor-board',
+      board: 'orangepi-5-plus',
+      cases: [
+        'board-orangepi-5-plus/ivshmem-benchmark',
+        'board-orangepi-5-plus/ivshmem-latency',
+      ],
+    },
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     // The report writes the two directions of the roundtrip as
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
     groups: {'linux-send': 'Linux 发送', 'linux-receive': 'Linux 接收'},
+  },
+  'ivshmem-latency': {
+    title: '客户机共享内存通信延迟',
+    origin: 'custom',
+    description:
+      'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返一次 48 字节探针消息的延迟。两侧打开连接后都关闭门铃通知，一次往返只读写共享内存，按最小值、平均值与分位数分别记录，单位 µs（统计行以微秒给出三位小数）。',
+    category: 'virtualization',
+    suite: {
+      kind: 'axvisor-board',
+      board: 'orangepi-5-plus',
+      cases: [
+        'board-orangepi-5-plus/ivshmem-benchmark',
+        'board-orangepi-5-plus/ivshmem-latency',
+      ],
+    },
+    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency',
+    // All six roundtrip series use us, including normalized legacy ns readings.
+    groups: {roundtrip: '往返'},
   },
   'vcpu-perf': {
     title: 'vCPU 整数运算吞吐',
@@ -70,13 +95,15 @@ export const CASES = {
     suite: {kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'},
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf',
   },
-  'task-switch': {
-    title: '进程上下文切换开销',
+  'task-switch-pmu': {
+    title: '进程上下文切换开销（真实 PMU）',
     origin: 'custom',
-    description: 'AxVisor 进程上下文切换的平均 CPU 周期，按采样组分别记录。',
+    description:
+      'AxVisor 正式 axvm task_switch 系统 ktest：在 OrangePi 5 Plus 的 CPU 0x400 上以 FIFO(80) 执行 30 轮、每轮 10000000 次切换，读取真实 PMU 周期并聚合展示每次切换的平均值；无物理 GPIO 和设备直通。原 GPIO 口径保留为 task-switch 手工诊断历史记录。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'task_switch'},
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch',
+    groups: {avg_cycles: '每次切换平均 CPU 周期'},
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
   },
@@ -87,7 +114,7 @@ export const CASES = {
       'ArceOS 单核环境下的组件调用延迟对比（ns）。ax-sched-rr、ax-timer-list、ax-memory-set、ax-io 和 ax-cpumask 各加载 31 轮（合计 155 次），分别统计 ELF 装载、初始化与首次功能验证、加载至就绪的耗时中位数（μs），不含磁盘读取和卸载。',
     category: 'cpu',
     suite: {kind: 'arceos-app-board', board: 'orangepi-5-plus'},
-    source: 'apps/arceos/component-bench',
+    source: 'tests/benchmarks/arceos/component-bench',
   },
   sysbench: {
     title: 'sysbench CPU',
@@ -216,8 +243,7 @@ export const CASES = {
 
 /**
  * Cases the manifest no longer produces, kept so the history already stored
- * for them keeps rendering with the metadata and the group titles it was
- * published with.
+ * for them keeps rendering with dedicated metadata, group titles and ids.
  *
  * An entry here is read-only history. It is not a catalog entry, so it takes
  * no part in the manifest reconciliation; it carries neither `suite` nor
@@ -230,6 +256,14 @@ export const CASES = {
  * definitions because their stored ids, groups and series never merge.
  */
 const HISTORICAL_CASES = {
+  'task-switch': {
+    title: '进程上下文切换开销（GPIO 手工诊断）',
+    origin: 'custom',
+    description:
+      '原 AxVisor 物理 GPIO 与设备直通口径下的进程切换平均 CPU 周期，按 30 轮采样组记录，保留作手工诊断历史记录。',
+    category: 'virtualization',
+    aggregate: true,
+  },
   'ivc-bench': {
     title: 'IVSHMEM 通道带宽',
     origin: 'custom',
@@ -365,6 +399,8 @@ export const COMPARISONS = [
       // The report lists the ten maxima (287, 283, 265, 246, 254, 243, 237,
       // 253, 247, 249), so the reference is drawn as mean, minimum and
       // maximum, like the rounds of AxVisor.
+      // This reference belongs only to the historical GPIO path; the PMU
+      // case uses a different group key and must not inherit it.
       'task-switch/avg_cycles': {
         value: 256,
         min: 237,
@@ -513,6 +549,7 @@ export function categoryTitle(category) {
  * stay with the id itself.
  */
 const SORT_ANCHORS = {
+  'task-switch': 'task-switch-pmu',
   'ivc-bench': 'ivshmem-roundtrip',
   'ivshmem-bench': 'ivshmem-roundtrip',
 };

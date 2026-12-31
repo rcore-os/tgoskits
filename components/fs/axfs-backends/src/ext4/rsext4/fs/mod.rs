@@ -293,24 +293,23 @@ impl Ext4Filesystem {
         dev: Box<dyn FsBlockDevice>,
         region: BlockRegion,
         readonly: bool,
+        replay_journal: bool,
         permissions: Option<ax_block::access::VolumePermissions>,
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        let identity = mmp_identity_for_region(dev.name(), region);
-        let disk = Ext4Disk::new(dev, region).map_err(into_vfs_err)?;
-        let services =
-            MountServices::new(Ext4Clock, Ext4Entropy, Ext4Observer).with_mmp(Ext4Delay, identity);
+        let (disk, services) = Self::prepare_mount_inputs(dev, region)?;
         let ext4 = if readonly {
-            rsext4::Ext4::mount(
-                disk,
-                services,
+            let options = if replay_journal {
                 rsext4::MountOptions {
                     readonly: true,
                     replay_journal: true,
                     block_validity: true,
-                },
-            )
+                }
+            } else {
+                rsext4::MountOptions::read_only_no_journal_replay()
+            };
+            rsext4::Ext4::mount(disk, services, options)
         } else {
             rsext4::Ext4::mount_with_readonly_fallback(disk, services)
         }
@@ -326,6 +325,44 @@ impl Ext4Filesystem {
                 .map_err(ax_fs_ng::block_error_to_vfs_error)?;
         }
         Self::from_mounted(ext4, permissions, domain, cache)
+    }
+
+    /// Mounts a clean volume strictly read-only without journal replay,
+    /// recovery, MMP ownership claims, background writeback, or device writes.
+    pub(crate) fn new_strict_read_only(
+        dev: Box<dyn FsBlockDevice>,
+        region: BlockRegion,
+        permissions: Option<ax_block::access::VolumePermissions>,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem> {
+        if let Some(permissions) = &permissions {
+            if permissions.original_access() != ax_block::VolumeAccess::ReadOnly {
+                return Err(VfsError::InvalidInput);
+            }
+            permissions
+                .restrict_read_only()
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
+        }
+        let (disk, services) = Self::prepare_mount_inputs(dev, region)?;
+        let ext4 = rsext4::Ext4::mount_strict_read_only(disk, services)
+            .inspect_err(|error| log::warn!("Strict read-only ext4 mount rejected: {error}"))
+            .map_err(into_vfs_err)?;
+        Self::from_mounted(ext4, permissions, domain, cache)
+    }
+
+    fn prepare_mount_inputs(
+        dev: Box<dyn FsBlockDevice>,
+        region: BlockRegion,
+    ) -> VfsResult<(
+        Ext4Disk,
+        MountServices<Ext4Clock, Ext4Entropy, Ext4Observer, Ext4Delay>,
+    )> {
+        let identity = mmp_identity_for_region(dev.name(), region);
+        let disk = Ext4Disk::new(dev, region).map_err(into_vfs_err)?;
+        let services =
+            MountServices::new(Ext4Clock, Ext4Entropy, Ext4Observer).with_mmp(Ext4Delay, identity);
+        Ok((disk, services))
     }
 
     /// Publishes an already recovered filesystem without opening another mount.
@@ -449,7 +486,11 @@ impl Ext4Filesystem {
                     .mark_inode_unlinked(self.id, InodeId::new(inode.as_u64()));
                 Ok(())
             }
-            ZeroLinkTransition::Reap(claim) => self.reap(claim),
+            ZeroLinkTransition::Reap(claim) => {
+                self.domain
+                    .notify_inode_retired(self.id, InodeId::new(claim.0.as_u64()));
+                self.reap(claim)
+            }
         }
     }
 

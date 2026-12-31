@@ -1,0 +1,12 @@
+target = "aarch64-unknown-none-softfloat"
+to_bin = true
+features = [
+  "arceos-direct",
+  "direct-el2",
+  "ax-driver/serial",
+  "ax-driver/rockchip-soc",
+  "ax-driver/rockchip-sdhci",
+  "ax-driver/rk3568-gmac",
+]
+log = "Info"
+max_cpu_num = 1

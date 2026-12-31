@@ -1,12 +1,16 @@
 #[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
 mod alignment;
+#[cfg(feature = "paging")]
 mod cache;
+#[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
+mod linear;
 
 #[cfg(target_arch = "x86_64")]
 mod ept;
 #[cfg(target_arch = "x86_64")]
 mod tlb;
 
+#[cfg(feature = "paging")]
 /// Checks descriptor permissions, allocator-backed mappings, and cache/TLB transitions.
 pub fn run() {
     use ax_cpu::{
@@ -97,12 +101,16 @@ pub fn run() {
     #[cfg(target_arch = "loongarch64")]
     check_boot_read_permission();
     #[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
-    alignment::run();
+    {
+        alignment::run();
+        linear::run();
+    }
     cache::run();
+    ax_mm::run_kernel_virtual_paging_tests();
     std::println!("CPU_PAGING_OK");
 }
 
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", feature = "paging"))]
 fn check_boot_read_permission() {
     use someboot::{
         PageTableEntry, PhysAddr,

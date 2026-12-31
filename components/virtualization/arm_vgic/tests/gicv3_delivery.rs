@@ -7,9 +7,10 @@ use std::{
 };
 
 use arm_vgic::{
-    CpuInterfaceState, GicAffinity, GicV3Backend, GicV3BackendError, GicV3Config, GicV3Controller,
-    GicV3HardwareCapabilities, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuWake, GicVcpuId, IntId,
-    InterruptState, PpiId, SgiId, SgiTarget, SpiId, TriggerMode, VgicError, VgicResult,
+    CpuInterfaceSnapshot, GicAffinity, GicV3Backend, GicV3BackendError, GicV3Config,
+    GicV3Controller, GicV3HardwareCapabilities, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuWake,
+    GicVcpuId, IntId, InterruptState, ListRegisterState, NativeStateDetail, PhysicalIrqId, PpiId,
+    SgiId, SgiTarget, SpiId, TriggerMode, VgicError, VgicResult,
 };
 use axvm_types::AccessWidth;
 
@@ -206,34 +207,39 @@ fn rerouting_a_pending_spi_removes_the_old_redistributor_delivery() {
 
 #[test]
 fn rerouting_a_loaded_level_spi_does_not_requeue_it_on_the_old_vcpu() {
-    let (controller, backend) = controller(2, 1);
-    let vcpu0 = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
-    let vcpu1 = attach(&controller, 1, GicAffinity::new(0, 0, 0, 1));
-    let spi = SpiId::new(32).unwrap();
+    // A route change is significant even when the LR is still Pending.
+    for completed in [false, true] {
+        let (controller, backend) = controller(2, 1);
+        let vcpu0 = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
+        let vcpu1 = attach(&controller, 1, GicAffinity::new(0, 0, 0, 1));
+        let spi = SpiId::new(32).unwrap();
 
-    enable_spi(&controller, spi);
-    controller
-        .configure_spi_input(spi, TriggerMode::Level)
-        .unwrap();
-    controller.set_spi_level(spi, true).unwrap();
-    vcpu0.load().unwrap();
-    controller
-        .write_distributor(
-            GICD_IROUTER + u64::from(spi.raw()) * 8,
-            AccessWidth::Qword,
-            1,
-        )
-        .unwrap();
-    backend.complete_all(0);
-    vcpu0.save().unwrap();
+        enable_spi(&controller, spi);
+        controller
+            .configure_spi_input(spi, TriggerMode::Level)
+            .unwrap();
+        controller.set_spi_level(spi, true).unwrap();
+        vcpu0.load().unwrap();
+        controller
+            .write_distributor(
+                GICD_IROUTER + u64::from(spi.raw()) * 8,
+                AccessWidth::Qword,
+                1,
+            )
+            .unwrap();
+        if completed {
+            backend.complete_all(0);
+        }
+        vcpu0.save().unwrap();
 
-    vcpu0.load().unwrap();
-    vcpu1.load().unwrap();
-    assert!(
-        backend.loaded_intids(0).is_empty(),
-        "completion after a route change must not restore the old vCPU delivery"
-    );
-    assert_eq!(backend.loaded_intids(1), vec![IntId::Spi(spi)]);
+        vcpu0.load().unwrap();
+        vcpu1.load().unwrap();
+        assert!(
+            backend.loaded_intids(0).is_empty(),
+            "a route change must not restore the old vCPU delivery"
+        );
+        assert_eq!(backend.loaded_intids(1), vec![IntId::Spi(spi)]);
+    }
 }
 
 #[test]
@@ -392,6 +398,82 @@ fn failed_backend_load_spills_lrs_and_preserves_interrupt_for_retry() {
     assert!(matches!(binding.load(), Err(VgicError::Backend { .. })));
     assert!(binding.check_retired().is_err());
     assert!(binding.load().is_err());
+}
+
+#[test]
+fn invalid_late_backing_does_not_publish_earlier_completions() {
+    let (controller, backend) = controller(1, 2);
+    let binding = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
+    for id in [32, 33] {
+        let spi = SpiId::new(id).unwrap();
+        enable_spi(&controller, spi);
+        controller
+            .configure_spi_input(spi, TriggerMode::Edge)
+            .unwrap();
+        controller.pulse_spi(spi).unwrap();
+    }
+    binding.load().unwrap();
+    let before = binding.cpu_interface_snapshot().unwrap();
+    {
+        let mut bank = backend.interfaces.lock().unwrap();
+        let observed = bank.get_mut(&binding.vcpu()).unwrap();
+        observed.set_vmcr(0);
+        let slots = observed.list_registers_mut();
+        slots[0] = None;
+        let old = slots[1].unwrap();
+        slots[1] = Some(ListRegisterState::new_physical(
+            old.intid(),
+            old.priority(),
+            old.state(),
+            PhysicalIrqId::new(100),
+        ));
+    }
+    assert!(matches!(
+        binding.save(),
+        Err(VgicError::NativeState {
+            detail: NativeStateDetail::BackingMismatch { .. },
+            ..
+        })
+    ));
+    assert!(backend.retired_interrupts().is_empty());
+    assert_eq!(binding.cpu_interface_snapshot().unwrap(), before);
+    assert!(binding.check_retired().is_err());
+    assert!(binding.load().is_err());
+}
+
+#[test]
+fn failed_save_resets_the_bank_without_publishing_partial_observations() {
+    let (controller, backend) = controller(1, 1);
+    let binding = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
+    binding.load().unwrap();
+    let before = binding.cpu_interface_snapshot().unwrap();
+    backend.fail_save.store(true, Ordering::Release);
+    assert!(matches!(binding.save(), Err(VgicError::Backend { .. })));
+    assert!(backend.interfaces.lock().unwrap().is_empty());
+    assert_eq!(binding.cpu_interface_snapshot().unwrap(), before);
+    binding.check_unloaded().unwrap();
+    assert!(binding.check_retired().is_err());
+    assert!(binding.load().is_err());
+}
+
+#[test]
+fn failed_retirement_prevents_reentry_after_harvesting_the_bank() {
+    let (controller, backend) = controller(1, 1);
+    let binding = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
+    let spi = SpiId::new(32).unwrap();
+    enable_spi(&controller, spi);
+    controller
+        .configure_spi_input(spi, TriggerMode::Edge)
+        .unwrap();
+    controller.pulse_spi(spi).unwrap();
+    binding.load().unwrap();
+    backend.complete_all(0);
+    backend.fail_retire.store(true, Ordering::Release);
+    assert!(matches!(binding.save(), Err(VgicError::Backend { .. })));
+    binding.check_unloaded().unwrap();
+    assert!(binding.check_retired().is_err());
+    assert!(binding.load().is_err());
+    assert!(backend.retired_interrupts().is_empty());
 }
 
 #[test]
@@ -1099,10 +1181,12 @@ impl GicV3VcpuWake for NoopWake {
 
 #[derive(Default)]
 struct TestBackend {
-    interfaces: Mutex<BTreeMap<GicVcpuId, CpuInterfaceState>>,
+    interfaces: Mutex<BTreeMap<GicVcpuId, CpuInterfaceSnapshot>>,
     retired: Mutex<Vec<(GicVcpuId, IntId)>>,
     fail_next_load: AtomicBool,
     fail_next_reset: AtomicBool,
+    fail_save: AtomicBool,
+    fail_retire: AtomicBool,
     save_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -1120,10 +1204,10 @@ impl TestBackend {
             .lock()
             .unwrap()
             .get(&GicVcpuId::new(raw_vcpu))
-            .map_or(0, CpuInterfaceState::hcr)
+            .map_or(0, CpuInterfaceSnapshot::hcr)
     }
 
-    fn loaded_state(&self, raw_vcpu: usize) -> CpuInterfaceState {
+    fn loaded_state(&self, raw_vcpu: usize) -> CpuInterfaceSnapshot {
         self.interfaces
             .lock()
             .unwrap()
@@ -1138,7 +1222,7 @@ impl TestBackend {
             .unwrap()
             .get(&GicVcpuId::new(raw_vcpu))
             .into_iter()
-            .flat_map(CpuInterfaceState::list_registers)
+            .flat_map(CpuInterfaceSnapshot::list_registers)
             .flatten()
             .map(|entry| entry.intid())
             .collect()
@@ -1150,7 +1234,7 @@ impl TestBackend {
             .unwrap()
             .get(&GicVcpuId::new(raw_vcpu))
             .into_iter()
-            .flat_map(CpuInterfaceState::list_registers)
+            .flat_map(CpuInterfaceSnapshot::list_registers)
             .flatten()
             .map(|entry| entry.priority().raw())
             .collect()
@@ -1162,7 +1246,7 @@ impl TestBackend {
             .unwrap()
             .get(&GicVcpuId::new(raw_vcpu))
             .into_iter()
-            .flat_map(CpuInterfaceState::list_registers)
+            .flat_map(CpuInterfaceSnapshot::list_registers)
             .flatten()
             .map(|entry| entry.state())
             .collect()
@@ -1227,10 +1311,10 @@ impl TestBackend {
 }
 
 impl GicV3Backend for TestBackend {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         self.interfaces.lock().unwrap().insert(vcpu, state.clone());
         if self.fail_next_load.swap(false, Ordering::AcqRel) {
@@ -1253,11 +1337,18 @@ impl GicV3Backend for TestBackend {
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
+        if self.fail_save.swap(false, Ordering::AcqRel) {
+            state.set_vmcr(0);
+            return Err(GicV3BackendError::new(
+                "save CPU interface",
+                "injected save failure",
+            ));
+        }
         if let Some(hook) = self.save_hook.lock().unwrap().take() {
             hook();
         }
@@ -1279,6 +1370,12 @@ impl GicV3Backend for TestBackend {
         vcpu: GicVcpuId,
         intid: IntId,
     ) -> Result<(), GicV3BackendError> {
+        if self.fail_retire.swap(false, Ordering::AcqRel) {
+            return Err(GicV3BackendError::new(
+                "retire interrupt",
+                "injected retirement failure",
+            ));
+        }
         self.retired.lock().unwrap().push((vcpu, intid));
         Ok(())
     }

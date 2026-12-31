@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context, bail};
@@ -14,6 +14,13 @@ use super::cases::BenchCase;
 const REVIEW_CONTRACT: &str = include_str!("assets/reviewer.md");
 const REVIEW_SCHEMA: &str = include_str!("assets/review.schema.json");
 const PROJECT_SKILLS_PATH: &str = ".agents/skills";
+// Historical patches can span the migration from scripts/ to tools/. Keep
+// answers and study reports out of both commits, including deleted files.
+const REVIEW_PATHS: &[&str] = &[
+    ".",
+    ":(exclude)scripts/agent-review-bench",
+    ":(exclude)tools/agent-review-bench",
+];
 
 pub(super) struct ReviewSandbox {
     _root: TempDir,
@@ -21,7 +28,11 @@ pub(super) struct ReviewSandbox {
 }
 
 impl ReviewSandbox {
-    pub(super) fn create(workspace_root: &Path, case: &BenchCase) -> anyhow::Result<Self> {
+    pub(super) fn create(
+        workspace_root: &Path,
+        skills_root: &Path,
+        case: &BenchCase,
+    ) -> anyhow::Result<Self> {
         let root = tempfile::Builder::new()
             .prefix("tgos-agent-review-")
             .tempdir()
@@ -29,16 +40,16 @@ impl ReviewSandbox {
         let repo = root.path().join("repo");
         fs::create_dir(&repo)?;
 
-        extract_snapshot(workspace_root, &case.base, root.path(), &repo)?;
-        overlay_current_review_context(workspace_root, &repo)?;
+        extract_snapshot(workspace_root, &case.base, &repo, REVIEW_PATHS)?;
+        overlay_current_review_context(skills_root, &repo)?;
         initialize_repo(&repo)?;
         commit_all(&repo, "benchmark base")?;
         git(&repo, ["branch", "bench-base"])?;
 
         clear_worktree(&repo)?;
-        extract_snapshot(workspace_root, &case.head, root.path(), &repo)?;
-        overlay_current_review_context(workspace_root, &repo)?;
-        commit_all(&repo, &case.title)?;
+        extract_snapshot(workspace_root, &case.head, &repo, REVIEW_PATHS)?;
+        overlay_current_review_context(skills_root, &repo)?;
+        commit_all(&repo, "benchmark change")?;
         ensure_review_diff(&repo)?;
         ensure_standalone_git_dir(&repo)?;
 
@@ -61,30 +72,31 @@ impl ReviewSandbox {
     }
 }
 
-fn extract_snapshot(
+pub(super) fn extract_snapshot(
     workspace_root: &Path,
     revision: &str,
-    scratch_root: &Path,
     destination: &Path,
+    paths: &[&str],
 ) -> anyhow::Result<()> {
-    let archive_path = scratch_root.join(format!("{revision}.tar"));
-    let status = Command::new("git")
+    // A full kernel tree is large. Stream the archive and drain its tar padding
+    // before checking the producer's exit status.
+    let mut child = Command::new("git")
         .current_dir(workspace_root)
-        .arg("archive")
-        .arg("--format=tar")
-        .arg(format!("--output={}", archive_path.display()))
-        .arg(revision)
-        .status()
+        .args(["archive", "--format=tar", revision, "--"])
+        .args(paths)
+        .stdout(Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to archive revision {revision}"))?;
+    let mut stdout = child.stdout.take().expect("piped git archive");
+    let unpack = tar::Archive::new(&mut stdout)
+        .unpack(destination)
+        .and_then(|()| std::io::copy(&mut stdout, &mut std::io::sink()));
+    drop(stdout);
+    let status = child.wait()?;
+    unpack.with_context(|| format!("failed to unpack revision {revision}"))?;
     if !status.success() {
         bail!("git archive exited with status {status} for revision {revision}");
     }
-
-    let archive_file = fs::File::open(&archive_path)?;
-    tar::Archive::new(archive_file)
-        .unpack(destination)
-        .with_context(|| format!("failed to unpack revision {revision}"))?;
-    fs::remove_file(archive_path)?;
     Ok(())
 }
 
@@ -101,6 +113,7 @@ fn overlay_current_review_context(workspace_root: &Path, repo: &Path) -> anyhow:
     replace_tree(&current_skills, &repo.join(".claude/skills"))?;
 
     let context_dir = repo.join(".agent-review-context");
+    remove_path(&context_dir)?;
     fs::create_dir_all(&context_dir)?;
     fs::write(context_dir.join("reviewer.md"), REVIEW_CONTRACT)?;
     fs::write(context_dir.join("review.schema.json"), REVIEW_SCHEMA)?;
@@ -308,8 +321,24 @@ mod tests {
             "pub fn value() -> u8 { 1 }\n",
         )
         .unwrap();
+        let old_bank = "scripts/agent-review-bench";
+        let new_bank = "tools/agent-review-bench";
+        let answers = workspace.path().join(old_bank).join("cases");
+        fs::create_dir_all(&answers).unwrap();
+        fs::write(answers.join("old.toml"), "secret answer").unwrap();
         commit_all(workspace.path(), "base").unwrap();
         let base = rev_parse(workspace.path(), "HEAD");
+        fs::create_dir_all(workspace.path().join("tools")).unwrap();
+        fs::rename(
+            workspace.path().join(old_bank),
+            workspace.path().join(new_bank),
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join(new_bank).join("results.md"),
+            "secret answer",
+        )
+        .unwrap();
         fs::write(
             workspace.path().join("src/lib.rs"),
             "pub fn value() -> u8 { 2 }\n",
@@ -321,7 +350,7 @@ mod tests {
         let case = BenchCase {
             id: "0001-sample".into(),
             pr: 1,
-            title: "sample change".into(),
+            title: "secret title".into(),
             remote: "https://github.com/example/repo.git".into(),
             base,
             head,
@@ -335,7 +364,33 @@ mod tests {
             }],
         };
 
-        let sandbox = ReviewSandbox::create(workspace.path(), &case).unwrap();
+        let sandbox = ReviewSandbox::create(workspace.path(), workspace.path(), &case).unwrap();
+        let log = Command::new("git")
+            .current_dir(sandbox.repo())
+            .args(["log", "--all", "--format=%B"])
+            .output()
+            .unwrap();
+        assert!(log.status.success());
+        assert!(!String::from_utf8(log.stdout).unwrap().contains(&case.title));
+        for revision in ["bench-base", "HEAD"] {
+            let bank = Command::new("git")
+                .current_dir(sandbox.repo())
+                .args([
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    revision,
+                    "--",
+                    old_bank,
+                    new_bank,
+                ])
+                .output()
+                .unwrap();
+            assert!(bank.status.success());
+            assert!(bank.stdout.is_empty(), "answer files in {revision}");
+        }
+        assert!(!sandbox.repo().join(old_bank).exists());
+        assert!(!sandbox.repo().join(new_bank).exists());
         assert!(sandbox.repo().join(".git").is_dir());
         assert!(!sandbox.repo().join(".git/objects/info/alternates").exists());
         assert_eq!(

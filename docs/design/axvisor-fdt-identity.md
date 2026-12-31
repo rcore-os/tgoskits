@@ -16,7 +16,7 @@ DTSpec v0.3 的 [phandle 定义](https://devicetree-specification.readthedocs.io
 
 `resolve_projected_passthrough()` 按同一份路径集合计算中断路由与映射。两项校验都成功后才更新虚拟机配置。RISC-V 的 `GuestFdtPolicy` 要求物理 IRQ 和 MMIO 都有宿主 DTB 依据。`PassthroughFirmware::interrupts()` 按设备路径从宿主树解析中断，`decode_external_source()` 根据控制器类型校验说明符。PLIC 只接受一个源号，APLIC 还要求第二个单元指定触发方式。控制器类型与说明符不符时，虚拟机创建失败。
 
-客户机的单单元说明符无法表达 APLIC 的触发方式。`validate_guest_plic_sources()` 要求客户机引用已启用的 PLIC，源号在 `1..=riscv,ndev` 内，且与宿主源号逐项一致。`PassthroughFirmware::mappings()` 还会核对两棵树中对应设备的寄存器和 PCI 窗口，拒绝不一致的物理映射。
+客户机的单单元说明符无法表达 APLIC 的触发方式。`validate_guest_plic_sources()` 要求客户机引用已启用的 PLIC，源号在 `1..=riscv,ndev` 内，且与宿主源号逐项一致。发布前通过 `guest_plic_controller()` 确认客户机只有一个启用的 PLIC，避免不同父节点上的同号来源被合并。`PassthroughFirmware::mappings()` 还会核对两棵树中对应设备的寄存器和 PCI 窗口，拒绝不一致的物理映射。
 
 物理匹配复用 `device::owns_device_resources()` 的资源判定。只有携带非空 `reg`、`ranges`、`interrupts` 或 `interrupts-extended` 的节点才进入该匹配，`/aliases` 等客户机独有描述节点不要求存在宿主同路径。`/cpus` 及其子节点描述客户机执行拓扑，由机器模型处理，不参与物理 IRQ 路径匹配。即使直通选择根节点，超额分配时合成的 CPU 节点也无需对应宿主节点。
 

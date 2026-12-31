@@ -163,7 +163,12 @@ pub struct VmxVcpu<H: X86HostOps, M: ControlMemory> {
 }
 
 impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
-    /// Create a new [`VmxVcpu`].
+    /// Creates a VMX vCPU with the supplied control memory and guest extended state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the hardware state cannot be initialized, or
+    /// [`X86VcpuError::NoMemory`] if the host cannot allocate the vLAPIC register page.
     pub fn new(
         vm_id: usize,
         vcpu_id: usize,
@@ -189,7 +194,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
             pending_events: VecDeque::with_capacity(8),
             injecting_event: None,
             reinjection_event: None,
-            vlapic: EmulatedLocalApic::<H>::new(config.runtime, vm_id, vcpu_id),
+            vlapic: EmulatedLocalApic::<H>::try_new(config.runtime, vm_id, vcpu_id)?,
             guest_memory_regions: Vec::new(),
         };
         info!(
@@ -270,10 +275,10 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
             ax_cpu::virtualization::Exit::Svm(_) => unreachable!("VMX policy CPU"),
         };
 
-        if !exit_info.entry_failure {
-            self.complete_event_injection(&exit_info)?;
+        if exit_info.entry_failure {
+            return Ok(Some(exit_info));
         }
-        // debug!("VM exit: {:#x?}", exit_info);
+        self.complete_event_injection(&exit_info)?;
 
         match self.builtin_vmexit_handler(&exit_info) {
             Some(result) => match result {
@@ -1393,7 +1398,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
                 let reg = ((modrm >> 3) & 0x7) | ((rex & 0x4) << 1);
                 let end = self.skip_modrm_memory_operand(rip, modrm, rex).ok()?;
                 let data = if reg == 4 {
-                    self.read_rsp()?
+                    self.read_rsp().ok()?
                 } else {
                     self.cpu.registers().get_reg_of_index(reg)
                 };
@@ -1586,15 +1591,13 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         ))
     }
 
-    fn read_rsp(&self) -> Option<u64> {
-        Some(
-            self.cpu
-                .vmx_controls()
-                .expect("VMX policy CPU")
-                .read(VmcsGuestNW::RSP)
-                .map_err(X86VcpuError::from)
-                .ok()? as u64,
-        )
+    fn read_rsp(&self) -> X86VcpuResult<u64> {
+        self.cpu
+            .vmx_controls()
+            .expect("VMX policy CPU")
+            .read(VmcsGuestNW::RSP)
+            .map(|rsp| rsp as u64)
+            .map_err(X86VcpuError::from)
     }
 
     fn write_rsp(&mut self, value: u64) -> X86VcpuResult {
@@ -1607,18 +1610,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
 
     fn write_byte_register(&mut self, byte_reg: X86ByteRegister, value: u8) -> X86VcpuResult {
         if byte_reg.gpr == 4 {
-            let old = self
-                .cpu
-                .vmx_controls()
-                .expect("VMX policy CPU")
-                .read(VmcsGuestNW::RSP)
-                .map_err(X86VcpuError::from)?;
-            self.cpu
-                .vmx_controls_mut()
-                .expect("VMX policy CPU")
-                .write(VmcsGuestNW::RSP, (old & !0xff) | usize::from(value))
-                .map_err(X86VcpuError::from)?;
-            return Ok(());
+            return self.set_gpr_rsp(X86AccessWidth::Byte, value.into());
         }
         let gpr = byte_reg.gpr;
         let old = self.cpu.registers().get_reg_of_index(gpr);
@@ -1630,20 +1622,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
 
     fn write_word_register(&mut self, reg: usize, value: u16) -> X86VcpuResult {
         if reg == 4 {
-            let old = self
-                .cpu
-                .vmx_controls()
-                .expect("VMX policy CPU")
-                .read(VmcsGuestNW::RSP)
-                .map_err(X86VcpuError::from)?;
-            let merged =
-                crate::arch::x86_64::policy::decode::x86_word_register_merge(old as u64, value);
-            self.cpu
-                .vmx_controls_mut()
-                .expect("VMX policy CPU")
-                .write(VmcsGuestNW::RSP, merged as usize)
-                .map_err(X86VcpuError::from)?;
-            return Ok(());
+            return self.set_gpr_rsp(X86AccessWidth::Word, value.into());
         }
         let old = self.cpu.registers().get_reg_of_index(reg as u8);
         let new = crate::arch::x86_64::policy::decode::x86_word_register_merge(old, value);
@@ -2283,11 +2262,8 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
     /// migration, and keep host IRQs disabled until this method returns.
     pub fn run(&mut self) -> X86VcpuResult<X86VmExit> {
         match self.inner_run()? {
-            Some(exit_info) => Ok(if exit_info.entry_failure {
-                X86VmExit::FailEntry {
-                    // Todo: get `hardware_entry_failure_reason` somehow.
-                    hardware_entry_failure_reason: 0,
-                }
+            Some(exit_info) => Ok(if let Some(reason) = X86EntryFailure::vmx(&exit_info) {
+                X86VmExit::FailEntry(reason)
             } else {
                 match exit_info
                     .exit_reason
@@ -2412,30 +2388,21 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
     }
 
     /// Sets one byte-encoded guest register while preserving adjacent bytes.
-    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) {
-        if let Err(err) = self.write_byte_register(reg, value) {
-            warn!("failed to write VMX byte register: {err:?}");
-        }
+    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) -> X86VcpuResult {
+        self.write_byte_register(reg, value)
     }
 
     /// Sets one 16-bit guest register while preserving adjacent bytes.
-    pub fn set_gpr_word(&mut self, reg: usize, value: u16) {
-        if let Err(err) = self.write_word_register(reg, value) {
-            warn!("failed to write VMX word register: {err:?}");
-        }
+    pub fn set_gpr_word(&mut self, reg: usize, value: u16) -> X86VcpuResult {
+        self.write_word_register(reg, value)
     }
 
     /// Sets the architectural RSP according to the destination-operand width.
-    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) {
-        let Some(old) = self.read_rsp() else {
-            warn!("failed to read VMX RSP for MMIO read");
-            return;
-        };
-        if let Err(err) = self.write_rsp(crate::arch::x86_64::policy::decode::x86_rsp_merge(
+    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) -> X86VcpuResult {
+        let old = self.read_rsp()?;
+        self.write_rsp(crate::arch::x86_64::policy::decode::x86_rsp_merge(
             old, width, value,
-        )) {
-            warn!("failed to write VMX RSP: {err:?}");
-        }
+        ))
     }
 
     pub fn inject_interrupt(&mut self, vector: usize) -> X86VcpuResult {

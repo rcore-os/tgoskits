@@ -72,11 +72,30 @@ pub use self::{
 };
 
 impl<H: host::X86VlapicHostOps> EmulatedLocalApic<H> {
-    /// Create a new `EmulatedLocalApic`.
+    /// Creates a local APIC with a register page owned by the vCPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host cannot allocate the register page. Use
+    /// [`Self::try_new`] to handle allocation failure.
     pub fn new(runtime: H::Runtime, vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
-        EmulatedLocalApic {
-            vlapic_regs: VirtualApicRegs::new(runtime, vm_id, vcpu_id),
-        }
+        Self::try_new(runtime, vm_id, vcpu_id).expect("allocate virtual-APIC page failed")
+    }
+
+    /// Creates a local APIC with a register page owned by the vCPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`X86VlapicError::NoMemory`] if the host cannot allocate the
+    /// register page.
+    pub fn try_new(
+        runtime: H::Runtime,
+        vm_id: X86VmId,
+        vcpu_id: X86VcpuId,
+    ) -> X86VlapicResult<Self> {
+        Ok(Self {
+            vlapic_regs: VirtualApicRegs::try_new(runtime, vm_id, vcpu_id)?,
+        })
     }
 }
 

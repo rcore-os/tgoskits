@@ -53,7 +53,7 @@ fn discover_host_maintenance_intid() -> BackendResult<u32> {
 fn set_enabled(interrupt: &MaintenanceInterrupt, enabled: bool) -> BackendResult {
     use ax_irq as irq;
 
-    irq::set_enable(interrupt.line, enabled).map_err(map_irq_error)
+    irq::set_local_irq_enabled(interrupt.line, enabled).map_err(map_irq_error)
 }
 
 fn map_irq_error(error: ax_irq::IrqError) -> BackendError {
@@ -68,6 +68,7 @@ fn map_irq_error(error: ax_irq::IrqError) -> BackendError {
         | IrqError::Timeout
         | IrqError::NotFound
         | IrqError::InIrqContext
-        | IrqError::Controller => BackendError::InvalidState,
+        | IrqError::Controller
+        | IrqError::Quarantined => BackendError::InvalidState,
     }
 }

@@ -31,6 +31,13 @@ v3.22) and run the very same carpet against it — useful for cross-major
 compatibility evidence: the same carpet is expected to stay green on both Node 22
 and Node 24. The default remains Node 24.
 
+To include Bash when running this app, set `NODE_LANG_WITH_BASH=1`. The
+[shared Node provisioning script](../node-provision-common/node-provision.sh)
+copies `/bin/bash` and its shared libraries into the rootfs overlay. The default
+(`0`) leaves Bash out. For offline builds with Bash enabled, the target
+architecture's APK cache must also contain `ncurses-terminfo-base`, `ncurses-libs`, `readline`,
+and `bash`.
+
 > **`icu-data-full` is required.** Alpine's `icu-libs` ships only a data-less stub
 > `libicudata`; the real 31.8 MB `icudt76l.dat` is in the separate
 > `icu-data-full` package. Without it `Intl.NumberFormat` / `Intl.DateTimeFormat`
@@ -42,7 +49,7 @@ and Node 24. The default remains Node 24.
 
 ```text
 apps/starry/node-lang/
-  prebuild.sh                  # install Node 24 + ICU data + stage carpets (overlay)
+  prebuild.sh                  # stage Node 24, ICU data, optional Bash, and carpets in the overlay
   build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/

@@ -27,10 +27,10 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, InodeLock,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry,
-    XattrOps, XattrSetMode,
+    FileRangeOperation, FileTime, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps,
+    InodeId, InodeIdentityReservation, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
+    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -158,6 +158,7 @@ pub enum MemoryKind {
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
+    id: FilesystemId,
     storage: StorageFactory,
     wall_time: Option<fn() -> Duration>,
     self_ref: Weak<Self>,
@@ -168,17 +169,107 @@ pub struct MemoryFs {
     inode_limit: Option<NonZeroU64>,
     used_inodes: AtomicU64,
     // Inodes may be released from atomic cleanup paths, so the slab and
-    // metadata locks must not sleep.
-    inodes: RawSpinLock<Slab<Arc<Inode>>>,
+    // metadata locks must not sleep. Retired slots stay reserved while
+    // domain lifecycle observers run outside locks or identity tokens remain.
+    inodes: RawSpinLock<Slab<InodeSlot>>,
     // root_dir() is used while mounting pseudofs during early startup, before
     // Starry has reached a sleepable task context.
     root: RawSpinLock<Option<WeakDirEntry>>,
     mount_lease: RawSpinLock<Weak<MemoryMountLease>>,
+    #[cfg(feature = "host-test")]
+    after_release_unlock_hook: RawSpinLock<Option<ReleaseUnlockHook>>,
 }
+
+#[cfg(feature = "host-test")]
+type ReleaseUnlockHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 #[derive(Debug)]
 struct MemoryMountLease {
     _filesystem: Arc<MemoryFs>,
+}
+
+struct InodeSlot {
+    inode: Option<Arc<Inode>>,
+    reservations: usize,
+    notifying: bool,
+}
+
+/// Owned non-slab reference to a live [`Inode`].
+///
+/// Every non-slab reference in `axfs-ramfs` must be held through `InodeHandle`
+/// so its final decrement runs inside [`MemoryFs::inodes`] before checking
+/// whether only the slab reference remains.
+struct InodeHandle {
+    fs: Arc<MemoryFs>,
+    inode: Option<Arc<Inode>>,
+}
+
+impl InodeHandle {
+    fn from_raw(fs: Arc<MemoryFs>, inode: Arc<Inode>) -> Self {
+        Self {
+            fs,
+            inode: Some(inode),
+        }
+    }
+
+    fn as_arc(&self) -> &Arc<Inode> {
+        self.inode.as_ref().expect("live inode handle")
+    }
+
+    fn ptr_eq_arc(&self, other: &Arc<Inode>) -> bool {
+        Arc::ptr_eq(self.as_arc(), other)
+    }
+}
+
+impl Clone for InodeHandle {
+    fn clone(&self) -> Self {
+        Self {
+            fs: self.fs.clone(),
+            inode: Some(self.as_arc().clone()),
+        }
+    }
+}
+
+impl core::ops::Deref for InodeHandle {
+    type Target = Inode;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_arc()
+    }
+}
+
+impl Drop for InodeHandle {
+    fn drop(&mut self) {
+        if let Some(inode) = self.inode.take() {
+            let ino = inode.ino;
+            release_inode(&self.fs, Some(inode), ino, 0);
+        }
+    }
+}
+
+struct RamInodeReservation {
+    fs: Weak<MemoryFs>,
+    slot: usize,
+}
+
+impl InodeIdentityReservation for RamInodeReservation {}
+
+impl Drop for RamInodeReservation {
+    fn drop(&mut self) {
+        let Some(fs) = self.fs.upgrade() else {
+            return;
+        };
+        let mut inodes = fs.inodes.lock_irqsave();
+        if let Some(slot) = inodes.get_mut(self.slot) {
+            slot.reservations = slot
+                .reservations
+                .checked_sub(1)
+                .expect("memory inode reservation underflow");
+            if slot.inode.is_none() && !slot.notifying && slot.reservations == 0 {
+                inodes.remove(self.slot);
+            }
+        }
+    }
 }
 
 impl core::fmt::Debug for MemoryFs {
@@ -229,39 +320,54 @@ impl MemoryFs {
             MemoryKind::Devtmpfs => ("devtmpfs", TMPFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
-        let handle = Arc::new_cyclic(|this| Self {
-            domain: domain.clone(),
-            self_ref: this.clone(),
-            storage,
-            wall_time,
-            name,
-            fs_type,
-            size_limit,
-            used_bytes: AtomicU64::new(0),
-            inode_limit,
-            used_inodes: AtomicU64::new(0),
-            inodes: RawSpinLock::new_initialized(Slab::new()),
-            root: RawSpinLock::new_initialized(None),
-            mount_lease: RawSpinLock::new_initialized(Weak::new()),
-        });
-        let root_ino = Inode::new(
-            &handle,
-            None,
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
-            0,
-        )
-        .expect("an empty filesystem has quota for its root inode");
-        let root = DirEntry::new_dir(
-            |this| DirNode::new(MemoryNode::new(handle.clone(), root_ino, Some(this))),
-            Reference::root(),
-        );
-        *handle.root.lock_irqsave() = Some(root.downgrade());
-        (Filesystem::new(domain, handle.clone()), handle)
+        let mut created = None;
+        let filesystem = Filesystem::try_new_with(domain, |id| {
+            let handle = Arc::new_cyclic(|this| Self {
+                domain: domain.clone(),
+                id,
+                self_ref: this.clone(),
+                storage,
+                wall_time,
+                name,
+                fs_type,
+                size_limit,
+                used_bytes: AtomicU64::new(0),
+                inode_limit,
+                used_inodes: AtomicU64::new(0),
+                inodes: RawSpinLock::new_initialized(Slab::new()),
+                root: RawSpinLock::new_initialized(None),
+                mount_lease: RawSpinLock::new_initialized(Weak::new()),
+                #[cfg(feature = "host-test")]
+                after_release_unlock_hook: RawSpinLock::new_initialized(None),
+            });
+            let root_ino = Inode::create(
+                &handle,
+                None,
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                0,
+            )
+            .expect("an empty filesystem has quota for its root inode");
+            let root = DirEntry::new_dir(
+                |this| DirNode::new(MemoryNode::new(handle.clone(), root_ino, Some(this))),
+                Reference::root(),
+            );
+            *handle.root.lock_irqsave() = Some(root.downgrade());
+            created = Some(handle.clone());
+            Ok(handle)
+        })
+        .expect("memory filesystem creation is infallible");
+        (filesystem, created.expect("memory filesystem handle"))
     }
 
-    fn get(&self, ino: u64) -> Arc<Inode> {
-        self.inodes.lock_irqsave()[ino as usize - 1].clone()
+    fn get(&self, ino: u64) -> InodeHandle {
+        let fs = self.self_ref.upgrade().expect("live memory filesystem");
+        let inode = self.inodes.lock_irqsave()[ino as usize - 1]
+            .inode
+            .as_ref()
+            .expect("live memory inode")
+            .clone();
+        InodeHandle::from_raw(fs, inode)
     }
 
     fn current_file_time(&self) -> Option<FileTime> {
@@ -311,6 +417,14 @@ impl MemoryFs {
         }
     }
 
+    #[cfg(feature = "host-test")]
+    #[doc(hidden)]
+    pub fn set_after_release_unlock_hook(&self, hook: Option<ReleaseUnlockHook>) {
+        let previous =
+            core::mem::replace(&mut *self.after_release_unlock_hook.lock_irqsave(), hook);
+        drop(previous);
+    }
+
     /// Creates an anonymous (unlinked) regular file inode within this tmpfs.
     ///
     /// The returned entry is not inserted into any directory, so it has no
@@ -322,7 +436,7 @@ impl MemoryFs {
         uid: u32,
         gid: u32,
     ) -> VfsResult<DirEntry> {
-        let inode = Inode::new(
+        let inode = Inode::create(
             self,
             None,
             CreateSpec::Regular,
@@ -415,18 +529,59 @@ impl FilesystemOps for MemoryFs {
     }
 }
 
-fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
-    let mut inodes = fs.inodes.lock_irqsave();
-    let mut metadata = inode.metadata.lock_irqsave();
-    if nlink != 0 && metadata.node_type != NodeType::Directory {
-        if metadata.nlink > 1 {
-            fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+fn release_inode(fs: &MemoryFs, owned: Option<Arc<Inode>>, ino: u64, nlink: u64) {
+    let had_owned = owned.is_some();
+    let retired = {
+        let mut inodes = fs.inodes.lock_irqsave();
+        let slot_idx = ino as usize - 1;
+        let slot = &mut inodes[slot_idx];
+        debug_assert!(slot.inode.is_some(), "live memory inode missing from slab");
+        // Decrement the caller's owned Arc inside the slab lock while the slot
+        // still retains its own Arc, so Inode::drop never runs under the lock
+        // and concurrent releasers serialize their strong-count observation.
+        drop(owned);
+        let live = slot.inode.as_ref().expect("live memory inode");
+        let should_retire = {
+            let mut metadata = live.metadata.lock_irqsave();
+            if nlink != 0 && metadata.node_type != NodeType::Directory {
+                if metadata.nlink > 1 {
+                    fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+                }
+                fs.record_inode_change(&mut metadata);
+            }
+            metadata.nlink -= nlink;
+            metadata.nlink == 0 && Arc::strong_count(live) == 1
+        };
+        if should_retire {
+            // Keep the slab slot reserved while notifying lifecycle observers
+            // outside locks (and while any identity reservations remain) so
+            // the inode number cannot be reused first.
+            slot.inode.take().map(|removed| {
+                slot.notifying = true;
+                (ino, removed)
+            })
+        } else {
+            None
         }
-        fs.record_inode_change(&mut metadata);
+    };
+    #[cfg(feature = "host-test")]
+    if had_owned && retired.is_none() {
+        let hook = fs.after_release_unlock_hook.lock_irqsave().clone();
+        if let Some(hook) = hook {
+            hook(ino);
+        }
     }
-    metadata.nlink -= nlink;
-    if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
-        inodes.remove(metadata.inode as usize - 1);
+    let _ = had_owned;
+    if let Some((ino, removed)) = retired {
+        drop(removed);
+        fs.domain.notify_inode_retired(fs.id, InodeId::new(ino));
+        let mut inodes = fs.inodes.lock_irqsave();
+        let slot_idx = ino as usize - 1;
+        let slot = &mut inodes[slot_idx];
+        slot.notifying = false;
+        if slot.inode.is_none() && slot.reservations == 0 {
+            inodes.remove(slot_idx);
+        }
     }
 }
 
@@ -488,13 +643,13 @@ struct Inode {
 }
 
 impl Inode {
-    pub fn new(
+    pub fn create(
         fs: &Arc<MemoryFs>,
         parent: Option<u64>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
         dir_entries_subclass: u32,
-    ) -> VfsResult<Arc<Inode>> {
+    ) -> VfsResult<InodeHandle> {
         fs.reserve_inode()?;
         let mut user_data = TypeMap::new();
         let content = match spec {
@@ -544,9 +699,14 @@ impl Inode {
             user_data: axfs_ng_vfs::RawSpinLock::new_initialized(user_data),
             xattrs: Mutex::new_initialized(BTreeMap::new()),
         });
-        entry.insert(result.clone());
+        entry.insert(InodeSlot {
+            inode: Some(result.clone()),
+            reservations: 0,
+            notifying: false,
+        });
         drop(inodes);
-        if let NodeContent::Dir(dir) = &result.content {
+        let handle = InodeHandle::from_raw(fs.clone(), result);
+        if let NodeContent::Dir(dir) = &handle.content {
             let mut entries = dir.entries.lock_irqsave_nested(dir_entries_subclass);
             entries.insert(
                 ".".into(),
@@ -557,7 +717,7 @@ impl Inode {
                 InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
             );
         }
-        Ok(result)
+        Ok(handle)
     }
 
     fn storage(&self) -> VfsResult<&dyn FileStorage> {
@@ -673,7 +833,7 @@ impl InodeRef {
         })
     }
 
-    fn get(&self) -> Arc<Inode> {
+    fn get(&self) -> InodeHandle {
         self.fs.get(self.ino)
     }
 
@@ -684,14 +844,14 @@ impl InodeRef {
 
 impl Drop for InodeRef {
     fn drop(&mut self) {
-        release_inode(&self.fs, &self.get(), 1);
+        release_inode(&self.fs, None, self.ino, 1);
     }
 }
 
 struct MemoryNode {
     self_ref: Weak<Self>,
     fs: Arc<MemoryFs>,
-    inode: Arc<Inode>,
+    inode: InodeHandle,
     this: Option<WeakDirEntry>,
 }
 
@@ -742,7 +902,7 @@ impl NativeMemoryFilePin {
 }
 
 impl MemoryNode {
-    pub fn new(fs: Arc<MemoryFs>, inode: Arc<Inode>, this: Option<WeakDirEntry>) -> Arc<Self> {
+    pub fn new(fs: Arc<MemoryFs>, inode: InodeHandle, this: Option<WeakDirEntry>) -> Arc<Self> {
         Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
             fs,
@@ -756,7 +916,12 @@ impl MemoryNode {
         Ok(FileNode::new(node))
     }
 
-    fn new_entry(&self, name: &str, node_type: NodeType, inode: Arc<Inode>) -> VfsResult<DirEntry> {
+    fn new_entry(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        inode: InodeHandle,
+    ) -> VfsResult<DirEntry> {
         let fs = self.fs.clone();
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -861,7 +1026,29 @@ impl NodeOps for MemoryNode {
     }
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
-        Some(self.inode.as_ref())
+        Some(&*self.inode)
+    }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        let slot_idx = self.inode.ino as usize - 1;
+        let mut inodes = self.fs.inodes.lock_irqsave();
+        let slot = inodes.get_mut(slot_idx)?;
+        if !slot
+            .inode
+            .as_ref()
+            .is_some_and(|live| self.inode.ptr_eq_arc(live))
+        {
+            return None;
+        }
+        slot.reservations = slot
+            .reservations
+            .checked_add(1)
+            .expect("memory inode reservation overflow");
+        drop(inodes);
+        Some(InodeIdentityToken::new(Arc::new(RamInodeReservation {
+            fs: Arc::downgrade(&self.fs),
+            slot: slot_idx,
+        })))
     }
 }
 
@@ -1023,12 +1210,7 @@ impl MemoryNode {
         Ok(())
     }
 
-    fn move_link(
-        &self,
-        src_name: &str,
-        dst_node: &Self,
-        dst_name: &str,
-    ) -> VfsResult<(u64, Option<u64>)> {
+    fn move_link(&self, src_name: &str, dst_node: &Self, dst_name: &str) -> VfsResult<u64> {
         if !Arc::ptr_eq(&self.fs, &dst_node.fs) {
             return Err(VfsError::CrossesDevices);
         }
@@ -1059,19 +1241,13 @@ impl MemoryNode {
             let mut entries = dst_dir.entries.lock_irqsave();
             entries.insert(dst_name.into(), src_entry)
         };
-        // Use the entries actually removed and replaced, not an earlier
-        // lookup. The raw directory locks no longer order publication.
-        let replaced = overwritten.as_ref().map(|entry| entry.ino);
-        if let Some(entry) = overwritten {
-            Self::clear_dir_entries(&entry.get());
-            drop(entry);
+        if let Some(entry) = overwritten.filter(|entry| entry.node_type == NodeType::Directory) {
+            // release_inode only updates ctime for non-directory links.
+            let inode = entry.get();
+            self.fs
+                .record_inode_change(&mut inode.metadata.lock_irqsave());
+            Self::clear_dir_entries(&inode);
         }
-        Ok((source, replaced))
-    }
-}
-
-impl Drop for MemoryNode {
-    fn drop(&mut self) {
-        release_inode(&self.fs, &self.inode, 0);
+        Ok(source)
     }
 }

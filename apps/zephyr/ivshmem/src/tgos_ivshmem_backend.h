@@ -60,6 +60,12 @@ int tgos_ivshmem_send_peer(
 int tgos_ivshmem_recv_peer(
 	uint16_t peer_id, void *data, size_t cap, int32_t timeout_ms);
 int tgos_ivshmem_close_peer_result(uint16_t peer_id);
+/*
+ * Selects the peer notification path of one session. Zero silences the peer
+ * doorbell and the endpoint event status registers so the session transfers
+ * records only through the shared rings.
+ */
+int tgos_ivshmem_set_notify_peer(uint16_t peer_id, int enabled);
 int tgos_ivshmem_recv_record(void *data, size_t cap, int32_t timeout_ms);
 int tgos_ivshmem_recv_record_peer(
 	uint16_t peer_id, void *data, size_t cap, int32_t timeout_ms);

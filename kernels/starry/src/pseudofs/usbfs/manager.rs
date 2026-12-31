@@ -1703,7 +1703,7 @@ fn run_host_initialization<C, D>(
 pub(super) enum UsbHostInitFailureStage {
     Reacquire,
     Lock,
-    FrameworkAction,
+    FrameworkAction(ax_irq::IrqError),
     ControllerInit,
     InitialProbe,
 }
@@ -1774,13 +1774,12 @@ pub(super) fn initialize_hosts(manager: &UsbFsManager) -> UsbHostInitReport {
         let failure_stage = Cell::new(None);
         let devices = run_host_initialization(
             &mut guard,
-            |_| {
-                let enabled = irq::enable_device_irq(device_id);
-                if !enabled {
-                    warn!("usbfs: failed to enable framework IRQ for bus {bus_num}");
-                    failure_stage.set(Some(UsbHostInitFailureStage::FrameworkAction));
+            |_| match irq::enable_device_irq(device_id) {
+                Ok(()) => true,
+                Err(error) => {
+                    failure_stage.set(Some(UsbHostInitFailureStage::FrameworkAction(error)));
+                    false
                 }
-                enabled
             },
             |guard| match crate::task::future::block_on(guard.host_mut().init()) {
                 Ok(()) => true,

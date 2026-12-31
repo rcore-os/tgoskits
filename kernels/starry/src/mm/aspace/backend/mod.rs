@@ -1368,6 +1368,17 @@ impl MappingOperation {
         }
     }
 
+    pub(super) fn can_defer_busy_cached_leaf(
+        &self,
+        vaddr: VirtAddr,
+        page_size: usize,
+        leaf_flags: MappingFlags,
+        page: &super::objects::PageObject,
+    ) -> bool {
+        matches!(&self.kind, MappingOperationKind::Cow(cow)
+            if cow.can_defer_busy_cached_leaf(vaddr, page_size, leaf_flags, page))
+    }
+
     pub(super) fn clone_map(
         &self,
         range: VirtAddrRange,

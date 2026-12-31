@@ -6,6 +6,9 @@
 #[macro_use]
 extern crate log;
 extern crate alloc;
+// Link the runtime's host synchronization provider into this test binary.
+#[cfg(all(test, not(target_os = "none")))]
+extern crate ax_runtime as _;
 #[cfg(test)]
 extern crate std;
 
@@ -14,6 +17,7 @@ pub use ax_plat::arch::paging::kernel_mmu as KernelMmu;
 
 mod aspace;
 mod backend;
+mod boot;
 pub mod cache;
 mod dma_memory;
 mod error;
@@ -34,6 +38,16 @@ use ax_sync::RawSpinLock;
 pub use self::aspace::RootEntryShare;
 #[cfg(target_arch = "aarch64")]
 pub use self::dma_memory::LoanablePages;
+/// Test-only entrypoint invoked by the ArceOS `paging` kernel test batch.
+///
+/// This item exists solely to let the cross-crate `arceos-cpu-tests` `paging`
+/// suite drive real kernel virtual allocation regressions. It is gated behind
+/// the opt-in `fault-injection` feature and hidden from docs, but enabling that
+/// feature on a normal or `--all-features` build does compile it. Do not rely
+/// on this symbol in production code; it is not part of the supported API.
+#[cfg(all(feature = "fault-injection", not(doc)))]
+#[doc(hidden)]
+pub use self::kernel_alloc::kernel_tests::run_kernel_virtual_paging_tests;
 pub use self::{
     aspace::AddrSpace,
     dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
@@ -49,7 +63,9 @@ pub use self::{
     },
     shared_buffer::{CpuSyncPhase, SharedBuffer},
 };
-use crate::paging::{MappingFlags, PageTableRef, PagingAllocator, PagingError};
+use crate::paging::{
+    MapConfig, MappingFlags, PageTable, PageTableRef, PagingAllocator, PagingError,
+};
 
 static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();
 
@@ -107,57 +123,22 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
     let kernel = ax_plat::mem::virtual_address_space()
         .map_err(|_| MmError::Unsupported)?
         .kernel();
-    let base = kernel.start;
-    let size = kernel.size();
-    // SAFETY: the architecture boot code installed this root before entering
-    // Rust. It stays mapped for the lifetime of the kernel address space, and
-    // initialization runs before concurrent page-table mutation begins.
-    let boot_page_table = unsafe {
-        PageTableRef::from_paddr(crate::KernelMmu::read_kernel_page_table(), PagingAllocator)
-    };
-    let mut aspace = AddrSpace::new_empty(base, size)?;
-    for r in ax_plat::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
-        // mapped range should contain the whole region if it is not aligned.
-        let start = r.paddr.align_down_4k();
-        let end = (r.paddr + r.size).align_up_4k();
-        let vaddr = phys_to_virt(start);
-        let size = end - start;
-
-        // Some platforms provide a physical direct map outside the
-        // page-table-backed kernel address space. Those ranges must not be
-        // inserted into this address space because their low VA bits can alias
-        // real page-table mappings such as vmap.
-        if aspace.contains_range(vaddr, size) {
-            aspace.map_boot_linear(
-                vaddr,
-                start,
-                size,
-                reg_flag_to_map_flag(r.flags),
-                boot_direct_map_max_leaf_size(r.flags),
-            )?;
+    AddrSpace::build_kernel(kernel, |space| {
+        let required = boot::map_runtime_memory(space)?;
+        // SAFETY: the primary CPU still runs on this root. The boot owner keeps
+        // the tree alive and immutable throughout the private table construction.
+        let source = unsafe {
+            PageTableRef::from_paddr(crate::KernelMmu::read_kernel_page_table(), PagingAllocator)
+        };
+        let table = space.page_table_mut();
+        boot::preserve_boot_mappings(table, &source, &required)?;
+        if ax_plat::mem::user_aspace_needs_kernel_mappings() {
+            // Process roots borrow stable kernel directories. Only their children
+            // can change once this address space is published.
+            table.preallocate_shared_root_entries(kernel.start, kernel.size())?;
         }
-    }
-    aspace
-        .page_table_mut()
-        .clone_missing_root_entries_from(&boot_page_table, base, size)
-        .map_err(|err| match err {
-            PagingError::NoMemory => MmError::NoMemory,
-            _ => MmError::BadState("failed to clone boot page-table entries"),
-        })?;
-    if ax_plat::mem::user_aspace_needs_kernel_mappings() {
-        // x86_64 and RISC-V process roots borrow the kernel half once. Keep
-        // every top-level directory stable so later vmap/ioremap mutations are
-        // made below shared directories, matching Linux's preallocated
-        // vmalloc-directory invariant without a second address-space registry.
-        aspace
-            .page_table_mut()
-            .preallocate_shared_root_entries(base, size)
-            .map_err(|err| match err {
-                PagingError::NoMemory => MmError::NoMemory,
-                _ => MmError::BadState("failed to preallocate shared kernel root entries"),
-            })?;
-    }
-    Ok(aspace)
+        boot::validate_kernel_mappings(table, &source, &required)
+    })
 }
 
 /// Returns the globally unique kernel address space.
@@ -173,7 +154,13 @@ pub(crate) fn kernel_aspace_initialized() -> bool {
     KERNEL_ASPACE.is_inited()
 }
 
-fn kernel_page_table_root() -> PhysAddr {
+/// Returns the physical root address of the permanent global kernel address space.
+///
+/// Unlike hardware register readers such as `ax_cpu::mmu::read_kernel_page_table()`,
+/// which return the calling CPU's active translation base (including any borrowed
+/// user MM on unified-root architectures like `x86_64` and `riscv64`), this always
+/// returns the permanent root owned by [`kernel_aspace`].
+pub fn kernel_page_table_root() -> PhysAddr {
     KERNEL_ASPACE.lock_irqsave().page_table_root()
 }
 
@@ -287,15 +274,7 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     let mut tb = kernel_aspace().lock_irqsave();
 
     let mapped = if tb.contains_range(virt_aligned, size_aligned) {
-        match tb.map_linear(virt_aligned, addr_aligned, size_aligned, flags) {
-            Err(MmError::AlreadyExists) => {
-                tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
-            }
-            Err(e) => {
-                return Err(e);
-            }
-            Ok(_) => {}
-        }
+        tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
         virt_aligned
     } else {
         // On platforms where `phys_to_virt()` is a hardware direct map outside
@@ -323,4 +302,143 @@ pub fn visit_active_table_frames<E>(
         return Err(MmError::BadState("active kernel page-table root differs"));
     }
     Ok(aspace.visit_table_frames(visit))
+}
+
+/// Private page-table frames for the last execution context of this kernel.
+/// Leaf storage is borrowed: only mappings kept alive by the caller may be used.
+pub struct HandoffPageTable(PageTable);
+
+impl HandoffPageTable {
+    /// Copies the kernel mappings without sharing intermediate frames.
+    ///
+    /// Workers draining devices can still change the live table after this
+    /// returns. On a unified root the trampoline also needs an identity
+    /// translation; split-root callers install their own low-half table
+    /// separately.
+    pub fn prepare(trampoline: PhysAddr) -> MmResult<Self> {
+        let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        {
+            let mut kernel = kernel_aspace().lock_irqsave();
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
+            let width = PageTableRef::valid_bits();
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
+            table
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot copy terminal kernel mappings"),
+                })?;
+        }
+        if ax_plat::mem::user_aspace_needs_kernel_mappings() {
+            let vaddr = VirtAddr::from_usize(trampoline.as_usize());
+            let rx = MappingFlags::READ | MappingFlags::EXECUTE;
+            let mapping_error = |error| match error {
+                PagingError::NoMemory => MmError::NoMemory,
+                _ => MmError::BadState("cannot map terminal trampoline"),
+            };
+            // A low identity-mapped kernel already maps the allocation as data.
+            // Split only the private copy; never make adjacent data executable.
+            loop {
+                match table.query(vaddr) {
+                    Ok((frame, ..)) if frame != trampoline => {
+                        return Err(MmError::BadState(
+                            "terminal trampoline aliases kernel mapping",
+                        ));
+                    }
+                    Ok((_, _, PAGE_SIZE_4K)) => {
+                        table.protect_page(vaddr, rx).map_err(mapping_error)?;
+                        break;
+                    }
+                    Ok(_) => {
+                        table.split_huge_page(vaddr).map_err(mapping_error)?;
+                    }
+                    Err(PagingError::NotMapped) => {
+                        table
+                            .map(&MapConfig {
+                                vaddr,
+                                paddr: trampoline,
+                                size: PAGE_SIZE_4K,
+                                pte: rx,
+                                allow_huge: false,
+                                flush: false,
+                            })
+                            .map_err(mapping_error)?;
+                        break;
+                    }
+                    Err(error) => return Err(mapping_error(error)),
+                }
+            }
+        }
+        Ok(Self(table))
+    }
+
+    /// Visits exactly the root and intermediate frames that `install` retains.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.0.visit_table_frames(visit)
+    }
+
+    /// Transfers ownership of the active table frames to the receiving kernel.
+    ///
+    /// # Safety
+    /// Only the last CPU may install this table, with IRQs and preemption off.
+    /// All mappings used until transfer (including the executing stack) must
+    /// remain valid from preparation through entry. Do not resume the runtime.
+    pub unsafe fn install(self) {
+        let root = self.0.root_paddr();
+        core::mem::forget(self);
+        // SAFETY: the caller guarantees live execution mappings and exclusive
+        // CPU access. The table cannot be freed by the outgoing kernel.
+        unsafe { KernelMmu::write_kernel_page_table(root) };
+        KernelMmu::flush_tlb(None);
+    }
+}
+
+/// Builds a dedicated low-half page table that maps one trampoline page at its
+/// physical address.
+///
+/// The kernel address space already owns unrelated vmap allocations in the
+/// low half, so mapping the trampoline into the kernel root can conflict. The
+/// returned root is installed into TTBR0 only at the terminal handoff. Its
+/// page-table frames stay allocated until the old image stops executing.
+#[cfg(target_arch = "aarch64")]
+pub struct KexecIdentityPage {
+    aspace: AddrSpace,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl KexecIdentityPage {
+    /// Returns the root installed into TTBR0 only at the terminal handoff.
+    pub fn root(&self) -> PhysAddr {
+        self.aspace.page_table_root()
+    }
+
+    /// Visits the page-table frames owned by this table so the receiver can
+    /// reclaim them after the old image stops executing.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPage> {
+    let page = paddr.align_down_4k();
+    let vaddr = VirtAddr::from_usize(page.as_usize());
+    let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
+    aspace.map_linear(
+        vaddr,
+        page,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::EXECUTE,
+    )?;
+    Ok(KexecIdentityPage { aspace })
 }

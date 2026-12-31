@@ -704,12 +704,7 @@ fn enable_exclusive_cpu_virtualization(cpu_id: usize) -> AxVmResult {
         // SAFETY: the caller owns this result storage until the synchronous
         // rendezvous ends. The IPI handler is its only writer.
         let result = unsafe { &mut *argument.cast::<Option<AxVmResult>>() };
-        let enabled =
-            crate::percpu::init_current_cpu().and_then(|()| crate::percpu::enable_current_cpu());
-        if enabled.is_ok() {
-            crate::percpu::mark_cpu_enabled(arceos_host().this_cpu_id());
-        }
-        *result = Some(enabled);
+        *result = Some(crate::percpu::enable_current_cpu());
     }
     let mut result = None;
     run_on_cpu_sync(
@@ -730,10 +725,7 @@ impl HostPlatform for ArceOsHost {
 
     fn enable_virtualization_on_current_cpu(&self) -> AxVmResult {
         crate::arch::current::prepare_host_virtualization()?;
-        crate::percpu::init_current_cpu()?;
-        crate::percpu::enable_current_cpu()?;
-        crate::percpu::mark_cpu_enabled(self.this_cpu_id());
-        Ok(())
+        crate::percpu::enable_current_cpu()
     }
 
     fn enable_virtualization_on_all_cpus(&self) -> AxVmResult {

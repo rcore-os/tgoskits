@@ -1,26 +1,37 @@
 # Linux 与 Starry 的 sysbench 板卡测量
 
-这个应用同时提供 QEMU 功能验证和板卡测量，在同一块 OrangePi-5-Plus 上运行相同的 sysbench、动态库和测量工具，保留完整输出。它覆盖逐核绑核吞吐、内存首次接触、线程扩展、线程同步和顺序写内存。结果用于观察差异，不能单独证明差异来自调频、调度或内存管理。
+这个条目同时提供 QEMU 功能验证和板卡测量。板卡测量在同一块 OrangePi-5-Plus 上先运行真实 Linux，再运行相同的 sysbench、动态库和测量工具到 StarryOS，并保留两端完整输出。它覆盖逐核绑核吞吐、内存首次接触、线程扩展、线程同步和顺序写内存。结果用于观察差异，不能单独证明差异来自调频、调度或内存管理。
 
-sysbench 仅手动执行，不接入 CI。`apps/.ignore` 将它排除在应用批量发现和 `app qemu --all` 之外；显式指定 `-t benchmark/sysbench` 仍可运行下面的 QEMU 与板卡命令。工具回归也按需手动执行。
+`sysbench` 通过统一性能入口运行。板卡使用 `--test sysbench-board`，QEMU 使用 `--test sysbench`。两种环境都需分别运行 `--os linux` 和 `--os starry` 才能对比。`apps/.ignore` 仍将它排除在普通应用批量发现和 `app qemu --all` 之外，工具回归与单端诊断保留原入口。
 
 ## 1. 运行流程
 
 `c/CMakeLists.txt` 经 `prepare_app_board_session_assets()` 复用板卡 C 资产流水线，生成一个 `share/sysbench.tar.gz` 会话文件。`c/prebuild.sh` 在隔离的 Alpine staging root 安装 sysbench；CMake 收集实际 ELF 依赖，拒绝引用宿主库。
 
-### 1.1 Starry 测量
+### 1.1 板卡配对测量
 
-`init.sh` 在临时目录下载并解包文件，记录 SHA256，然后执行 `harness/run.sh board`。下载仅作有界重试，工作负载失败直接输出失败标记。应用使用项目 OrangePi 默认构建配置，当前为八核并启用网卡；无需在共享根文件系统安装软件。
+从仓库根目录执行统一板卡入口：
 
 ```bash
-cargo xtask starry app board -t benchmark/sysbench -b OrangePi-5-Plus
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask benchmark --os linux --test sysbench-board --board-type OrangePi-5-Plus
+  cargo xtask benchmark --os starry --test sysbench-board --board-type OrangePi-5-Plus
+)
 ```
+
+两条命令通过临时文件传递板卡编号，在同一块板上保持相同参数和 CPU 掩码。Linux 端通过默认系统自动登录普通用户 shell，并核对 `uname` 与 `/proc/version`；不会自动提权，运行前必须具备基准工作目录的写权限，并使用本次重新上传的 `share/sysbench.tar.gz`，不得复用旧程序。会话脚本需要网络下载本轮资产并使用 `sha256sum`、`mktemp`；离线板不得以旧持久化程序进入统一配对。需要单端协议诊断时仍可运行 `cargo xtask starry app board -t benchmark/sysbench -b OrangePi-5-Plus`。
+
+`init.sh` 在临时目录下载并解包文件，记录 SHA256，然后执行 `harness/run.sh board`。下载仅作有界重试，工作负载失败直接输出失败标记。板卡配对使用 OrangePi-5-Plus 默认 preset，提供 8 核、网卡与存储；同目录 QEMU 仍保持 4 核，并使用 `build-aarch64-unknown-none-softfloat-qemu.toml`。两者是不同的对照入口，`qemu-aarch64-matrix.toml` 的 QEMU matrix 结果不能替代 `sysbench-board` 的实板结果。配对时 Linux 按解析出的 Starry 最终 CPU 预算匹配亲和性与线程数，实际预算和结果以本次运行日志中的 `expected`、`observed` 与 `ENV affinity` 为准，不把 8 核或任何固定 CPU 数量当作已验证或固定配置；无需在共享根文件系统安装软件。
 
 `board-orangepi-5-plus.toml` 只有一个检查步骤，全部负载完成后才接受 `SYSBENCH_DONE`。租约结束时会话文件失效；临时文件在脚本退出时删除。
 
-### 1.2 Linux 基线
+### 1.2 底层 Linux 上传诊断
 
-`--linux-stage` 构建并上传相同资产，然后进入板卡常规 Linux。使用命令输出中的当前会话 URL，在串口执行下面的命令；保留租约直至测量结束。
+普通 `starry app board --linux-stage` 行为保持不变，仅作为手工诊断步骤，不能把旧持久化程序用于统一配对。只有在排查资产上传、板端 Linux shell 或旧手动流程时，才使用它构建并上传相同资产并进入板卡常规 Linux；使用命令输出中的当前会话 URL，在串口执行下面的命令，并保留租约直至测量结束。
 
 ```bash
 cargo xtask starry app board -t benchmark/sysbench --linux-stage
@@ -42,17 +53,19 @@ cat "$work/linux.log"
 
 ## 2. 测量语义
 
-`harness/run.sh` 维护 Linux 和 Starry 共用的参数与工作负载次序。CPU 使用 `--cpu-max-prime=20000`、每项三秒；线程数按允许 CPU 数量选择 1、2、4、8。同步与内存项使用脚本中明确的固定参数。
+`harness/run.sh` 维护 Linux 和 StarryOS 共用的参数与工作负载次序。CPU 使用 `--cpu-max-prime=20000`、每项三秒，线程数按当前允许的 CPU 数量确定，不假定固定核数。同步与内存项使用脚本中明确的固定参数。
 
 ### 2.1 绑核与计时
 
 `probe_common.h` 的 `pin_cpu()` 校验数字和允许掩码，检查 `sched_setaffinity()` 返回值，并在测量前后核对 `sched_getcpu()`。`cpuprobe --list` 返回当前允许的 CPU，不假设核编号连续或编号代表特定微架构。
 
+普通 Linux 进程应按 Starry 最终 CPU 容量限制亲和性，并以配对日志中的 `expected`、`observed` 与 `ENV affinity` 核对，必要时使用 `taskset`；相同逻辑 CPU 编号不能作为两端硬件同构的保证。
+
 `cpuprobe.c` 通过 `CLOCK_MONOTONIC` 测量固定整数循环。`membw.c` 使用编译器屏障保留每次内存操作，报告三个样本的中位数；`firsttouch_s` 包括两个缓冲区的首次写入，`memcpy_GBps` 按复制的有效字节计算，不代表总线读写总流量。所有无效输入或系统调用失败均返回非零状态。
 
 ### 2.2 日志比较
 
-`harness/compare.py` 只接受完整的单次板卡日志，要求包哈希、参数、CPU 掩码和工作负载集合相同，并拒绝绑核不一致、缺失结果以及非有限数值。
+常规板卡配对与性能报告会在同一次 check 中并列展示 Linux 和 StarryOS 指标，不设置性能比例阈值。需要分析分开保存的原始日志时，`harness/compare.py` 只接受完整的单次板卡日志，要求包哈希、参数、CPU 掩码和工作负载集合相同，并拒绝绑核不一致、缺失结果以及非有限数值。
 
 ```bash
 python3 tests/benchmarks/starry/sysbench/harness/compare.py linux.log starry.log
@@ -62,16 +75,19 @@ python3 tests/benchmarks/starry/sysbench/harness/compare.py linux.log starry.log
 
 ## 3. 验证与历史
 
-QEMU 功能验证使用同目录中的 `qemu-aarch64.toml` 和 `qemu-aarch64-matrix.toml`，通过相同的 C 资产流水线注入工具包。工具回归通过真实进程检查无效输入、受限 CPU 掩码和比较拒绝路径；共享运行器由 axbuild 标准库测试覆盖。
+QEMU 统一入口只接受默认性能配置 `qemu-aarch64-matrix.toml`。同目录的 `qemu-aarch64.toml` 明确执行 `run.sh smoke`，不产生完整矩阵，不能作为统一性能配置；它只供原 `starry app qemu` 入口做短烟测诊断。两种配置都通过相同的 C 资产流水线注入工具包。工具回归通过真实进程检查无效输入、受限 CPU 掩码和比较拒绝路径；共享运行器由 axbuild 标准库测试覆盖。
 
 ### 3.1 QEMU 功能验证
 
-默认配置执行一次短 CPU 负载；矩阵配置执行 1、2、4 线程 CPU、线程同步、互斥锁和内存操作。QEMU 数据包含模拟器、宿主调度和虚拟设备开销，只作为功能验证。
+默认矩阵配置执行 1、2、4 线程 CPU、线程同步、互斥锁和内存操作；`qemu-aarch64.toml` 只执行短烟测，不产生完整矩阵，也不算正式基准。QEMU 数据包含模拟器、宿主调度和虚拟设备开销，只作为功能验证。
 
 ```bash
-cargo xtask starry app qemu -t benchmark/sysbench --arch aarch64
-cargo xtask starry app qemu -t benchmark/sysbench --arch aarch64 --qemu-config qemu-aarch64-matrix.toml
+cargo xtask benchmark --os linux --test sysbench
+cargo xtask benchmark --os starry --test sysbench
+cargo xtask starry app qemu -t benchmark/sysbench --arch aarch64 --qemu-config qemu-aarch64.toml
 ```
+
+前两条命令分别在 Linux 和 StarryOS 上执行默认矩阵。第三条命令仅运行短烟测，不能产生完整矩阵或正式指标。
 
 ### 3.2 工具回归
 

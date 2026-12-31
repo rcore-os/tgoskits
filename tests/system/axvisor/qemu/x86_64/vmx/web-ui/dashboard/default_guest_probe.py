@@ -19,13 +19,13 @@ sys.path.insert(0, str(shared_assets))
 import http_probe as probe
 
 
-def create_defaults(omit_id=False):
+def create_defaults(request, omit_id=False):
     status, defaults = probe.get("/api/vms/defaults", "creation defaults")
     probe.expect_status("creation defaults", status, 200)
     fields = defaults["fields"]
     if omit_id:
         fields.pop("id", None)
-    status, created = probe.request("POST", "/api/vms/create", json.dumps({"fields": fields}))
+    status, created = request("POST", "/api/vms/create", json.dumps({"fields": fields}))
     if status != 200:
         raise AssertionError("creating schema defaults returned %s: %r" % (status, created))
     vm_id = created.get("id")
@@ -35,13 +35,13 @@ def create_defaults(omit_id=False):
     return vm_id, fields
 
 
-def run_guest(vm_id):
+def run_guest(vm_id, request):
     route = "vm-%d" % vm_id
     guest = probe.expect_upgrade("/ws/" + route, 101)
     try:
         probe.receive_until(guest, ("browser console attached to VM %d" % vm_id).encode())
         deadline = time.monotonic() + probe.GUEST_BOOT_DEADLINE
-        status, body = probe.request("POST", "/api/vms/%d/start" % vm_id)
+        status, body = request("POST", "/api/vms/%d/start" % vm_id)
         probe.expect_status("start default guest", status, 200)
         probe.check("start completed", body["ok"], True)
         # A result absent from the command itself proves actual shell execution.
@@ -95,11 +95,11 @@ def run_guest(vm_id):
         guest.close()
 
 
-def remove_guest(vm_id):
-    status, _ = probe.request("POST", "/api/vms/%d/stop" % vm_id)
+def remove_guest(vm_id, request):
+    status, _, detail = request("POST", "/api/vms/%d/stop" % vm_id, with_detail=True)
     probe.expect_status("stop default guest", status, 200)
-    probe.check("stopped guest state", probe.vm_detail(vm_id, "stopped guest")["status"], "stopped")
-    status, _ = probe.request("DELETE", "/api/vms/%d" % vm_id)
+    probe.check("stopped guest state", detail["status"], "stopped")
+    status, _ = request("DELETE", "/api/vms/%d" % vm_id)
     probe.expect_status("delete default guest", status, 204)
     probe.poll_consoles_for("deleted guest lane", ["axvisor"], time.monotonic() + 10)
 
@@ -110,22 +110,27 @@ def main():
     status, guests = probe.get("/api/vms", "initial guest registry")
     probe.expect_status("initial guest registry", status, 200)
     probe.check("initial guest registry", guests, [])
-    vm_id, fields = create_defaults()
-    second_id, _ = create_defaults(omit_id=True)
-    if second_id == vm_id:
-        raise AssertionError("auto-assignment reused an occupied id")
-    status, _ = probe.request("DELETE", "/api/vms/%d" % second_id)
-    probe.expect_status("delete unused second guest", status, 204)
-    # A stale page or double click must not create a second owner of the same VM.
-    status, _ = probe.request("POST", "/api/vms/create", json.dumps({"fields": dict(fields, id=vm_id)}))
-    probe.expect_status("duplicate guest rejected", status, 409)
-    run_guest(vm_id)
-    remove_guest(vm_id)
-    # Reusing the released ID must produce a working guest and a new console lane.
-    recreated, _ = create_defaults()
-    probe.check("released id reused", recreated, vm_id)
-    run_guest(recreated)
-    remove_guest(recreated)
+    # One channel serves every lifecycle action below; it is subscribed before
+    # the first one and released even when an assertion fails.
+    with probe.actions() as request:
+        vm_id, fields = create_defaults(request)
+        second_id, _ = create_defaults(request, omit_id=True)
+        if second_id == vm_id:
+            raise AssertionError("auto-assignment reused an occupied id")
+        status, _ = request("DELETE", "/api/vms/%d" % second_id)
+        probe.expect_status("delete unused second guest", status, 204)
+        # A stale page or double click must not create a second owner of the same VM.
+        status, _ = request(
+            "POST", "/api/vms/create", json.dumps({"fields": dict(fields, id=vm_id)})
+        )
+        probe.expect_status("duplicate guest rejected", status, 409)
+        run_guest(vm_id, request)
+        remove_guest(vm_id, request)
+        # Reusing the released ID must produce a working guest and a new console lane.
+        recreated, _ = create_defaults(request)
+        probe.check("released id reused", recreated, vm_id)
+        run_guest(recreated, request)
+        remove_guest(recreated, request)
     print("AXVISOR_DEFAULT_GUEST_WEB_UI_PASSED", flush=True)
 
 

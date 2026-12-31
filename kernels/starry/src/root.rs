@@ -36,6 +36,8 @@ mod ebpf;
 mod error;
 mod file;
 mod ipc;
+#[cfg(starry_kexec)]
+mod kexec;
 mod kmod;
 pub mod kprobe;
 mod mm;
@@ -52,6 +54,8 @@ mod time;
 mod tracepoint;
 mod trap;
 mod uprobe;
+#[cfg(feature = "virt")]
+pub mod virt;
 
 #[cfg(all(test, axtest))]
 mod alloc_audit_axtest;

@@ -306,10 +306,7 @@ pub(crate) struct OwnedRamGrant {
 /// remaining bits ordinary guest RAM carries. Every other bit names a different
 /// kind of memory, so a grant refuses it by name instead of inferring write-back
 /// from the absence of a cache-inhibited marker.
-const OWNED_RAM_FLAGS: MappingFlags = MappingFlags::READ
-    .union(MappingFlags::WRITE)
-    .union(MappingFlags::EXECUTE)
-    .union(MappingFlags::USER);
+const OWNED_RAM_FLAGS: MappingFlags = axaddrspace::guest_ram_flags(true);
 
 impl OwnedRamGrant {
     /// Derives one grant from a lease that really owns its pages.

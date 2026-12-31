@@ -1,0 +1,10 @@
+{
+  "output": "c1qqfhwjfxrg1cr7cngz02f5a5bz1f7z-qemu-11.1.2",
+  "sha256": {
+    "bin/qemu-system-aarch64": "3a8dbac4a5f2d41ad6d9f412d2a34b22f6af1e635bab8b1268698aa0c1396b5d",
+    "bin/.qemu-system-aarch64-wrapped": "dc50928a774d4d37a4aafbe126f3bd01f026250feb0416b7566bf30a1c7ef7aa",
+    "bin/qemu-system-riscv64": "9597208ca7caa6a3d634d02cae92da0dbf06b41ad764b0e380727c33332c2998",
+    "bin/.qemu-system-riscv64-wrapped": "aeee96b2d3ec4e8d9614ff585d51050c199f3addc7f01869b770b06995a432e7",
+    "share/qemu/opensbi-riscv64-generic-fw_dynamic.bin": "894e2aef99590fc07ec6c60ab00282b8bc5d5d5bb2a1d0c6ada0c52df24274c0"
+  }
+}

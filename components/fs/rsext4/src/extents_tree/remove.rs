@@ -1,4 +1,11 @@
-use super::*;
+use core::ops::Range;
+
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
+use super::{parse::child_upper_bound, *};
+#[cfg(verus_only)]
+use crate::verification as spec;
 
 impl<'a> ExtentTree<'a> {
     /// Removes an allocated logical extent range from the tree.
@@ -14,508 +21,41 @@ impl<'a> ExtentTree<'a> {
         block_dev: &mut Jbd2Dev<B>,
     ) -> Ext4Result<()> {
         self.bind_geometry(&fs.superblock);
-        let del_start = deleted_ext.ee_block;
-        let del_len = deleted_ext.len();
-        if del_len == 0 {
+        let mut cursor = RemovalCursor {
+            logical: deleted_ext.ee_block,
+            remaining: deleted_ext.len(),
+        };
+        if cursor.remaining == 0 {
             return Ok(());
         }
 
-        // Phase 1: validate the full deletion span before mutating any extent node.
-        // Holes are skipped during validation; only allocated blocks count toward del_len.
-        {
-            #[derive(Clone, Copy)]
-            enum PreKind {
-                Have,
-                HoleSkip,
-                NoMore,
-            }
-
-            #[derive(Clone, Copy)]
-            struct PreRes {
-                kind: PreKind,
-                can_take: u32,
-                next_lbn: u32,
-            }
-
-            // A leaf either contributes a deletable segment or points the walker at the next hole boundary.
-            fn pre_leaf_step(entries: &[Ext4Extent], cur_lbn: u32) -> PreRes {
-                let mut best: Option<&Ext4Extent> = None;
-                for e in entries {
-                    let len = e.len();
-                    if len == 0 {
-                        continue;
-                    }
-                    let start = e.ee_block;
-                    let end = start.saturating_add(len);
-                    if start <= cur_lbn && cur_lbn < end {
-                        best = Some(e);
-                        break;
-                    }
-                    if cur_lbn < start {
-                        best = Some(e);
-                        break;
-                    }
-                }
-
-                let Some(e) = best else {
-                    return PreRes {
-                        kind: PreKind::NoMore,
-                        can_take: 0,
-                        next_lbn: cur_lbn,
-                    };
-                };
-
-                let len = e.len();
-                if len == 0 {
-                    return PreRes {
-                        kind: PreKind::NoMore,
-                        can_take: 0,
-                        next_lbn: cur_lbn,
-                    };
-                }
-                let e_start = e.ee_block;
-                let e_end = e_start.saturating_add(len);
-
-                if cur_lbn < e_start {
-                    return PreRes {
-                        kind: PreKind::HoleSkip,
-                        can_take: 0,
-                        next_lbn: e_start,
-                    };
-                }
-
-                let within_off = cur_lbn.saturating_sub(e_start);
-                let can_take = len.saturating_sub(within_off);
-                if can_take == 0 {
-                    return PreRes {
-                        kind: PreKind::HoleSkip,
-                        can_take: 0,
-                        next_lbn: e_end,
-                    };
-                }
-
-                PreRes {
-                    kind: PreKind::Have,
-                    can_take,
-                    next_lbn: cur_lbn,
-                }
-            }
-
-            // Recursively search the next child that could satisfy the requested logical block.
-            fn pre_step<'t, B: BlockIo>(
-                tree: &ExtentTree<'t>,
-                dev: &mut Jbd2Dev<B>,
-                node: &ExtentNode,
-                cur_lbn: u32,
-            ) -> Ext4Result<PreRes> {
-                match node {
-                    ExtentNode::Leaf { entries, .. } => Ok(pre_leaf_step(entries, cur_lbn)),
-                    ExtentNode::Index { header, entries } => {
-                        let mut search_lbn = cur_lbn;
-                        let mut idx_pos = {
-                            let pp = entries.partition_point(|idx| idx.ei_block <= search_lbn);
-                            if pp == 0 { 0 } else { pp - 1 }
-                        };
-
-                        while idx_pos < entries.len() {
-                            let child =
-                                tree.read_child_node(dev, &entries[idx_pos], header.eh_depth - 1)?;
-
-                            let r = pre_step(tree, dev, &child, search_lbn)?;
-                            match r.kind {
-                                PreKind::Have | PreKind::HoleSkip => return Ok(r),
-                                PreKind::NoMore => {
-                                    idx_pos += 1;
-                                    if idx_pos < entries.len() {
-                                        search_lbn = entries[idx_pos].ei_block;
-                                        continue;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        Ok(PreRes {
-                            kind: PreKind::NoMore,
-                            can_take: 0,
-                            next_lbn: cur_lbn,
-                        })
-                    }
-                }
-            }
-
-            let pre_root = self.load_root_from_inode()?;
-            self.validate_node(&pre_root, None, None, block_dev.total_blocks(), true)?;
-
-            let mut need = del_len;
-            let mut cur = del_start;
-            while need > 0 {
-                let r = pre_step(self, block_dev, &pre_root, cur)?;
-                match r.kind {
-                    PreKind::Have => {
-                        let take = core::cmp::min(need, r.can_take);
-                        need = need.saturating_sub(take);
-                        cur = cur.saturating_add(take);
-                    }
-                    PreKind::HoleSkip => {
-                        if r.next_lbn <= cur {
-                            return Err(Ext4Error::corrupted());
-                        }
-                        cur = r.next_lbn;
-                    }
-                    PreKind::NoMore => return Err(Ext4Error::invalid_input()),
-                }
-            }
-        }
-
-        // Phase 2: perform the actual deletion and rewrite touched nodes on unwind.
         let mut root = self.load_root_from_inode()?;
         self.validate_node(&root, None, None, block_dev.total_blocks(), true)?;
 
-        fn extent_start_phys(e: &Ext4Extent) -> u64 {
-            ((e.ee_start_hi as u64) << 32) | (e.ee_start_lo as u64)
-        }
-
-        fn build_extent_len(orig: &Ext4Extent, new_len: u32) -> Ext4Result<u16> {
-            orig.build_len_like(new_len).ok_or(Ext4Error::corrupted())
-        }
-
-        #[derive(Clone, Copy)]
-        enum StepKind {
-            Deleted,
-            HoleSkip,
-            NoMoreExtent,
-        }
-
-        #[derive(Clone, Copy)]
-        struct StepRes {
-            kind: StepKind,
-            deleted: u32,
-            next_lbn: u32,
-            empty: bool,
-            first_key: u32,
-        }
-
-        fn first_key_of_node(node: &ExtentNode) -> u32 {
-            match node {
-                ExtentNode::Leaf { entries, .. } => {
-                    entries.first().map(|e| e.ee_block).unwrap_or(0)
-                }
-                ExtentNode::Index { entries, .. } => {
-                    entries.first().map(|e| e.ei_block).unwrap_or(0)
-                }
+        // Check the whole span before releasing anything. Only the last cut
+        // can leave a suffix whose physical start needs a new encoding.
+        let mut check = cursor;
+        while check.remaining > 0 {
+            let extent = self
+                .find_at_or_after_in_node(block_dev, &root, check.logical, None)?
+                .ok_or_else(Ext4Error::invalid_input)?;
+            let cut = check.take_from(&extent);
+            if cut.end < extent.ee_block + extent.len() {
+                retained_suffix(&extent, cut.end)?;
             }
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn leaf_step<'t, B: BlockIo>(
-            tree: &mut ExtentTree<'t>,
-            fs: &mut Ext4FileSystem,
-            dev: &mut Jbd2Dev<B>,
-            header: &mut Ext4ExtentHeader,
-            entries: &mut Vec<Ext4Extent>,
-            cur_lbn: u32,
-            remaining: u32,
-            phy_block: Option<AbsoluteBN>,
-        ) -> Ext4Result<StepRes> {
-            if entries.is_empty() {
-                return Ok(StepRes {
-                    kind: StepKind::NoMoreExtent,
-                    deleted: 0,
-                    next_lbn: cur_lbn,
-                    empty: true,
-                    first_key: 0,
-                });
-            }
-
-            let mut best: Option<usize> = None;
-            for (i, e) in entries.iter().enumerate() {
-                let len = e.len();
-                if len == 0 {
-                    continue;
-                }
-                let start = e.ee_block;
-                let end = start.saturating_add(len);
-                if start <= cur_lbn && cur_lbn < end {
-                    best = Some(i);
-                    break;
-                }
-                if cur_lbn < start {
-                    best = Some(i);
-                    break;
-                }
-            }
-
-            let Some(i) = best else {
-                return Ok(StepRes {
-                    kind: StepKind::NoMoreExtent,
-                    deleted: 0,
-                    next_lbn: cur_lbn,
-                    empty: entries.is_empty(),
-                    first_key: entries.first().map(|e| e.ee_block).unwrap_or(0),
-                });
-            };
-
-            let e = entries[i];
-            let len = e.len();
-            if len == 0 {
-                return Ok(StepRes {
-                    kind: StepKind::NoMoreExtent,
-                    deleted: 0,
-                    next_lbn: cur_lbn,
-                    empty: entries.is_empty(),
-                    first_key: entries.first().map(|e| e.ee_block).unwrap_or(0),
-                });
-            }
-            let e_start = e.ee_block;
-            let e_end = e_start.saturating_add(len);
-
-            if cur_lbn < e_start {
-                return Ok(StepRes {
-                    kind: StepKind::HoleSkip,
-                    deleted: 0,
-                    next_lbn: e_start,
-                    empty: entries.is_empty(),
-                    first_key: entries.first().map(|e| e.ee_block).unwrap_or(0),
-                });
-            }
-
-            let seg_start = cur_lbn;
-            let within_off = seg_start.saturating_sub(e_start);
-            let can_take = len.saturating_sub(within_off);
-            if can_take == 0 {
-                return Ok(StepRes {
-                    kind: StepKind::HoleSkip,
-                    deleted: 0,
-                    next_lbn: e_end,
-                    empty: entries.is_empty(),
-                    first_key: entries.first().map(|e| e.ee_block).unwrap_or(0),
-                });
-            }
-            let cut_len = core::cmp::min(remaining, can_take);
-            let seg_end = seg_start.saturating_add(cut_len);
-
-            let physical_start = extent_start_phys(&e)
-                .checked_add(u64::from(within_off))
-                .ok_or_else(Ext4Error::overflow)?;
-            tree.can_sub_inode_sectors_for_blocks(fs, u64::from(cut_len))?;
-
-            // Rewrite the matching extent as delete, trim-left, trim-right, or split-in-two.
-            if seg_start == e_start && seg_end == e_end {
-                entries.remove(i);
-            } else if seg_start == e_start {
-                let delta = seg_end.saturating_sub(e_start);
-                let new_len = len.saturating_sub(delta);
-                let new_start_phys = extent_start_phys(&e) + delta as u64;
-                let mut new_e = e;
-                new_e.ee_block = seg_end;
-                new_e.ee_len = build_extent_len(&e, new_len)?;
-                new_e.ee_start_lo = (new_start_phys & 0xFFFF_FFFF) as u32;
-                new_e.ee_start_hi = (new_start_phys >> 32) as u16;
-                entries[i] = new_e;
-            } else if seg_end == e_end {
-                let new_len = seg_start.saturating_sub(e_start);
-                let mut new_e = e;
-                new_e.ee_len = build_extent_len(&e, new_len)?;
-                entries[i] = new_e;
-            } else {
-                let left_len = seg_start.saturating_sub(e_start);
-                let right_len = e_end.saturating_sub(seg_end);
-
-                let mut left_e = e;
-                left_e.ee_len = build_extent_len(&e, left_len)?;
-
-                let right_start_phys =
-                    extent_start_phys(&e) + seg_end.saturating_sub(e_start) as u64;
-                let mut right_e = e;
-                right_e.ee_block = seg_end;
-                right_e.ee_len = build_extent_len(&e, right_len)?;
-                right_e.ee_start_lo = (right_start_phys & 0xFFFF_FFFF) as u32;
-                right_e.ee_start_hi = (right_start_phys >> 32) as u16;
-
-                entries[i] = left_e;
-                entries.insert(i + 1, right_e);
-            }
-
-            entries.sort_unstable_by_key(|e| e.ee_block);
-            header.eh_entries = entries.len() as u16;
-
-            if let Some(block_id) = phy_block {
-                let disk_node = ExtentNode::Leaf {
-                    header: *header,
-                    entries: entries.clone(),
-                };
-                tree.write_node_to_block(dev, block_id, &disk_node)?;
-            }
-
-            // Never release a block while durable extent metadata still refers
-            // to it. A later bitmap failure may leak an unreachable block, but
-            // it cannot turn a referenced block into free space.
-            for offset in 0..u64::from(cut_len) {
-                let block = physical_start
-                    .checked_add(offset)
-                    .ok_or_else(Ext4Error::overflow)?;
-                fs.free_block(dev, AbsoluteBN::new(block))?;
-                tree.sub_inode_sectors_for_block(fs)?;
-            }
-
-            Ok(StepRes {
-                kind: StepKind::Deleted,
-                deleted: cut_len,
-                next_lbn: seg_end,
-                empty: entries.is_empty(),
-                first_key: entries.first().map(|e| e.ee_block).unwrap_or(0),
-            })
-        }
-
-        // Descend to the child covering the current logical block and repair parent keys while unwinding.
-        fn step_recursive<'t, B: BlockIo>(
-            tree: &mut ExtentTree<'t>,
-            fs: &mut Ext4FileSystem,
-            dev: &mut Jbd2Dev<B>,
-            node: &mut ExtentNode,
-            cur_lbn: u32,
-            remaining: u32,
-            phy_block: Option<AbsoluteBN>,
-        ) -> Ext4Result<StepRes> {
-            match node {
-                ExtentNode::Leaf { header, entries } => leaf_step(
-                    tree, fs, dev, header, entries, cur_lbn, remaining, phy_block,
-                ),
-                ExtentNode::Index { header, entries } => {
-                    let mut search_lbn = cur_lbn;
-                    let mut idx_pos = {
-                        let pp = entries.partition_point(|idx| idx.ei_block <= search_lbn);
-                        if pp == 0 { 0 } else { pp - 1 }
-                    };
-
-                    while idx_pos < entries.len() {
-                        let child_phy = AbsoluteBN::new(
-                            ((entries[idx_pos].ei_leaf_hi as u64) << 32)
-                                | (entries[idx_pos].ei_leaf_lo as u64),
-                        );
-                        let mut child_node =
-                            tree.read_child_node(dev, &entries[idx_pos], header.eh_depth - 1)?;
-
-                        let child_res = step_recursive(
-                            tree,
-                            fs,
-                            dev,
-                            &mut child_node,
-                            search_lbn,
-                            remaining,
-                            Some(child_phy),
-                        )?;
-
-                        match child_res.kind {
-                            StepKind::Deleted => {
-                                if child_res.empty {
-                                    tree.can_sub_inode_sectors_for_blocks(fs, 1)?;
-                                    entries.remove(idx_pos);
-                                    header.eh_entries = entries.len() as u16;
-                                    dev.forget_detached_metadata(child_phy)?;
-                                    fs.free_block(dev, child_phy)?;
-                                    tree.sub_inode_sectors_for_block(fs)?;
-                                } else {
-                                    entries[idx_pos].ei_block = child_res.first_key;
-                                }
-
-                                entries.sort_unstable_by_key(|e| e.ei_block);
-                                header.eh_entries = entries.len() as u16;
-
-                                // An external index node whose last child was just removed is
-                                // not written back: e2fsck cannot walk an index node with no
-                                // entries, and the parent removes and frees this block as soon
-                                // as it sees `empty`. The root has no block here; phase 3
-                                // turns an empty root into an empty leaf.
-                                if let Some(block_id) = phy_block
-                                    && !entries.is_empty()
-                                {
-                                    let disk_node = ExtentNode::Index {
-                                        header: *header,
-                                        entries: entries.clone(),
-                                    };
-                                    tree.write_node_to_block(dev, block_id, &disk_node)?;
-                                }
-
-                                return Ok(StepRes {
-                                    kind: StepKind::Deleted,
-                                    deleted: child_res.deleted,
-                                    next_lbn: child_res.next_lbn,
-                                    empty: entries.is_empty(),
-                                    first_key: entries.first().map(|e| e.ei_block).unwrap_or(0),
-                                });
-                            }
-                            StepKind::HoleSkip => {
-                                return Ok(StepRes {
-                                    kind: StepKind::HoleSkip,
-                                    deleted: 0,
-                                    next_lbn: child_res.next_lbn,
-                                    empty: false,
-                                    first_key: first_key_of_node(node),
-                                });
-                            }
-                            StepKind::NoMoreExtent => {
-                                idx_pos += 1;
-                                if idx_pos < entries.len() {
-                                    search_lbn = entries[idx_pos].ei_block;
-                                    continue;
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    Ok(StepRes {
-                        kind: StepKind::NoMoreExtent,
-                        deleted: 0,
-                        next_lbn: search_lbn,
-                        empty: false,
-                        first_key: first_key_of_node(node),
-                    })
-                }
+        // Check splits against the same inline capacity used at writeback.
+        root.header_mut().eh_max = self.inline_eh_max_for_node(&root);
+        while cursor.remaining > 0 {
+            if !self.remove_next(fs, block_dev, &mut root, &mut cursor, None, None)? {
+                return Err(Ext4Error::invalid_input());
             }
         }
 
-        let mut remaining = del_len;
-        let mut cur_lbn = del_start;
-        let mut changed = false;
-        // Consume the deletion span piece by piece because each step may trim only one extent fragment.
-        while remaining > 0 {
-            let res = step_recursive(self, fs, block_dev, &mut root, cur_lbn, remaining, None)?;
-            match res.kind {
-                StepKind::Deleted => {
-                    if res.deleted == 0 {
-                        return Err(Ext4Error::corrupted());
-                    }
-                    remaining = remaining.saturating_sub(res.deleted);
-                    cur_lbn = res.next_lbn;
-                    changed = true;
-                }
-                StepKind::HoleSkip => {
-                    if res.next_lbn <= cur_lbn {
-                        return Err(Ext4Error::corrupted());
-                    }
-                    cur_lbn = res.next_lbn;
-                }
-                StepKind::NoMoreExtent => {
-                    return Err(Ext4Error::invalid_input());
-                }
-            }
-        }
-
-        if !changed {
-            return Err(Ext4Error::invalid_input());
-        }
-
-        // Phase 3: store the updated root, collapsing one-child index roots back into the inode when legal.
-        let en_max = self.inline_eh_max_for_node(&root);
-        match &mut root {
-            ExtentNode::Leaf { header, entries } => {
-                header.eh_entries = entries.len() as u16;
-                header.eh_max = en_max;
-                self.store_root_to_inode(&root)
-            }
+        // Collapse a one-child root back into the inode when it fits.
+        match &root {
+            ExtentNode::Leaf { .. } => self.store_root_to_inode(&root),
             ExtentNode::Index { header, entries } => {
                 if entries.is_empty() {
                     let mut hdr = Ext4ExtentHeader::new();
@@ -535,21 +75,238 @@ impl<'a> ExtentTree<'a> {
                     let child_phy = AbsoluteBN::new(
                         ((entries[0].ei_leaf_hi as u64) << 32) | (entries[0].ei_leaf_lo as u64),
                     );
-                    let child_node =
-                        self.read_child_node(block_dev, &entries[0], header.eh_depth - 1)?;
+                    let child_node = self.read_child_node(
+                        block_dev,
+                        &entries[0],
+                        header.eh_depth - 1,
+                        child_upper_bound(entries, 0, None),
+                    )?;
 
                     if self.collapse_external_root_child(fs, block_dev, child_phy, child_node)? {
                         return Ok(());
                     }
                 }
 
-                header.eh_entries = entries.len() as u16;
-                header.eh_max = en_max;
                 self.store_root_to_inode(&root)
             }
         }
     }
+
+    /// Removes one allocated fragment, returning false if this subtree ends
+    /// before the cursor. Repair the affected parent keys on the way back up.
+    fn remove_next<B: BlockIo>(
+        &mut self,
+        fs: &mut Ext4FileSystem,
+        dev: &mut Jbd2Dev<B>,
+        node: &mut ExtentNode,
+        cursor: &mut RemovalCursor,
+        physical_node: Option<AbsoluteBN>,
+        upper: Option<u32>,
+    ) -> Ext4Result<bool> {
+        match node {
+            ExtentNode::Leaf { header, entries } => {
+                let pos = entries.partition_point(|e| e.ee_block + e.len() <= cursor.logical);
+                let Some(extent) = entries.get(pos) else {
+                    return Ok(false);
+                };
+                let cut = cursor.take_from(extent);
+                let count = cut.end - cut.start;
+                let first = AbsoluteBN::new(extent.start_block())
+                    .checked_add(cut.start - extent.ee_block)?;
+                self.can_sub_inode_sectors_for_blocks(fs, u64::from(count))?;
+                rewrite_leaf_entry(entries, pos, cut, usize::from(header.eh_max))?;
+                header.eh_entries = entries.len() as u16;
+
+                // Even an empty external leaf must stop referencing its data
+                // before those blocks are freed. Its parent detaches it next.
+                if let Some(block) = physical_node {
+                    self.write_node_to_block(dev, block, node)?;
+                }
+                for offset in 0..count {
+                    fs.free_block(dev, first.checked_add(offset)?)?;
+                    self.sub_inode_sectors_for_block(fs)?;
+                }
+                Ok(true)
+            }
+            ExtentNode::Index { header, entries } => {
+                let mut pos = entries
+                    .partition_point(|index| index.ei_block <= cursor.logical)
+                    .saturating_sub(1);
+                while let Some(index) = entries.get(pos) {
+                    let bound = child_upper_bound(entries, pos, upper);
+                    let mut child = self.read_child_node(dev, index, header.eh_depth - 1, bound)?;
+                    let block = AbsoluteBN::new(
+                        (u64::from(index.ei_leaf_hi) << 32) | u64::from(index.ei_leaf_lo),
+                    );
+                    if !self.remove_next(fs, dev, &mut child, cursor, Some(block), bound)? {
+                        pos += 1;
+                        continue;
+                    }
+
+                    let first_key = match &child {
+                        ExtentNode::Leaf { entries, .. } => entries.first().map(|e| e.ee_block),
+                        ExtentNode::Index { entries, .. } => entries.first().map(|e| e.ei_block),
+                    };
+                    if let Some(key) = first_key {
+                        entries[pos].ei_block = key;
+                    } else {
+                        self.can_sub_inode_sectors_for_blocks(fs, 1)?;
+                        entries.remove(pos);
+                        header.eh_entries = entries.len() as u16;
+                        dev.forget_detached_metadata(block)?;
+                        fs.free_block(dev, block)?;
+                        self.sub_inode_sectors_for_block(fs)?;
+                    }
+
+                    // An empty index cannot be serialized. Its parent removes
+                    // it, or the root is converted to an empty inline leaf.
+                    if let Some(block) = physical_node
+                        && !entries.is_empty()
+                    {
+                        self.write_node_to_block(dev, block, node)?;
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+    }
 }
+
+#[derive(Clone, Copy)]
+struct RemovalCursor {
+    logical: u32,
+    remaining: u32,
+}
+
+impl RemovalCursor {
+    /// The caller selected a validated extent covering or following `logical`.
+    /// Skip holes without counting them against the allocated block request.
+    fn take_from(&mut self, extent: &Ext4Extent) -> Range<u32> {
+        let start = self.logical.max(extent.ee_block);
+        let available = extent.len() - (start - extent.ee_block);
+        let count = self.remaining.min(available);
+        self.logical = start + count;
+        self.remaining -= count;
+        start..self.logical
+    }
+}
+
+/// Encode both retained pieces before changing the original leaf. Each piece
+/// stays inside the old logical range, so no other entries need reordering.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(ret =>
+        requires
+            pos < old(entries)@.len() <= capacity,
+            spec::leaf_entry_valid(old(entries)@[pos as int]),
+            old(entries)@[pos as int].ee_block <= cut.start < cut.end,
+            cut.end <= spec::extent_logical_end(old(entries)@[pos as int]),
+        ensures
+            #[verifier::proof_note("extent_removal_encoding")]
+            spec::removal_encoding_result(
+                old(entries)@, pos, cut.start, cut.end, capacity, final(entries)@, ret,
+            ),
+    )
+)]
+fn rewrite_leaf_entry(
+    entries: &mut Vec<Ext4Extent>,
+    pos: usize,
+    cut: Range<u32>,
+    capacity: usize,
+) -> Ext4Result<()> {
+    let original = &entries[pos];
+    #[cfg(verus_only)]
+    proof! {
+        assert(pos < entries.len());
+        spec::lemma_extent_len_bound(*original);
+        spec::lemma_extent_physical_start_bound(*original);
+    }
+    let left = if cut.start > original.ee_block {
+        let len = cut.start - original.ee_block;
+        let Some(piece) = original.with_range(original.ee_block, original.start_block(), len)
+        else {
+            return Err(Ext4Error::corrupted());
+        };
+        Some(piece)
+    } else {
+        None
+    };
+    let right = if cut.end < original.ee_block + original.len() {
+        Some(retained_suffix(original, cut.end)?)
+    } else {
+        None
+    };
+    match (left, right) {
+        (None, None) => {
+            entries.remove(pos);
+        }
+        (Some(piece), None) | (None, Some(piece)) => entries[pos] = piece,
+        (Some(left), Some(right)) => {
+            // Only a middle cut needs another on-disk slot. An inline root
+            // is serialized after the caller releases the removed blocks.
+            if entries.len() >= capacity {
+                return Err(Ext4Error::corrupted().with_operation("extent:node_capacity"));
+            }
+            entries[pos] = left;
+            entries.insert(pos + 1, right);
+        }
+    }
+    Ok(())
+}
+
+/// A cut inside a validated extent always leaves an encodable length. Only
+/// the first physical block of the retained suffix needs a new range check.
+#[cfg_attr(
+    feature = "verus",
+    verus_spec(ret =>
+        requires original.ee_block < start < spec::extent_logical_end(*original),
+        ensures
+            #[verifier::proof_note("extent_removal_encoding")]
+            spec::retained_suffix_result(*original, start, ret),
+    )
+)]
+fn retained_suffix(original: &Ext4Extent, start: u32) -> Ext4Result<Ext4Extent> {
+    #[cfg(verus_only)]
+    proof! {
+        spec::lemma_extent_len_bound(*original);
+        spec::lemma_extent_physical_start_bound(*original);
+    }
+    let offset = start - original.ee_block;
+    let physical = original.start_block() + u64::from(offset);
+    match original.with_range(start, physical, original.len() - offset) {
+        Some(suffix) => Ok(suffix),
+        None => Err(Ext4Error::corrupted().with_operation("extent:physical_overflow")),
+    }
+}
+
+#[cfg(verus_only)]
+verus! {
+
+/// The same cut end is checked with and without a retained left piece. No
+/// partial update may survive either a zero or a nonzero truncated low part.
+pub(crate) fn witness_removal_encoding() {
+    let original = Ext4Extent::new(4, Ext4Extent::MAX_PHYSICAL_START - 1, 0x8004);
+    let mut entries = Vec::new();
+    entries.push(original);
+    let trim = rewrite_leaf_entry(&mut entries, 0, 4..6, 2);
+    assert(trim is Err && entries@ == seq![original]);
+    let middle = rewrite_leaf_entry(&mut entries, 0, 5..7, 2);
+    assert(middle is Err && entries@ == seq![original]);
+    let fits = retained_suffix(&original, 5);
+    assert(fits is Ok);
+    assert(spec::extent_physical_start(fits->Ok_0) == Ext4Extent::MAX_PHYSICAL_START);
+
+    let mapped = Ext4Extent::new(4, 30, 4);
+    let mut full = Vec::new();
+    full.push(mapped);
+    let split = rewrite_leaf_entry(&mut full, 0, 5..6, 1);
+    assert(split is Err && full@ == seq![mapped]);
+    let edge = rewrite_leaf_entry(&mut full, 0, 4..6, 1);
+    assert(edge is Ok && full@.len() == 1);
+}
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
@@ -953,6 +710,76 @@ mod tests {
         assert_eq!(extents[0].ee_block, extent.ee_block);
         assert_eq!(extents[0].ee_len, extent.ee_len);
         assert_eq!(extents[0].start_block(), extent.start_block());
+    }
+
+    #[test]
+    fn removal_rejects_wrapped_suffix_starts_and_accepts_the_limit() {
+        let limit = 1u64 << 48;
+        let original = [
+            Ext4Extent::new(4, limit - 3, 0x8006),
+            Ext4Extent::new(12, 40, 1),
+        ];
+
+        // A 48-bit truncation would yield block 0 after the trim and 2 after the middle cut.
+        for cut in [4..7, 5..9] {
+            let mut entries = original.to_vec();
+            assert_eq!(
+                rewrite_leaf_entry(&mut entries, 0, cut, 3),
+                Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"))
+            );
+        }
+
+        let mut entries = original.to_vec();
+        rewrite_leaf_entry(&mut entries, 0, 5..6, 3).unwrap();
+        assert_eq!(
+            entries,
+            [
+                Ext4Extent::new(4, limit - 3, 0x8001),
+                Ext4Extent::new(6, limit - 1, 0x8004),
+                original[1],
+            ]
+        );
+    }
+
+    #[test]
+    fn full_inline_root_rejects_a_split_before_freeing_data_but_allows_a_trim() {
+        use crate::endian::DiskFormat;
+
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let mut inode = new_extent_inode();
+        let base = alloc_contiguous(&mut fs, &mut dev, 6);
+        for (logical, offset, len) in [(0, 0, 3), (4, 3, 1), (6, 4, 1), (8, 5, 1)] {
+            let extent = Ext4Extent::new(logical, base.checked_add(offset).unwrap().raw(), len);
+            insert_data_extent(&mut fs, &mut dev, &mut inode, extent);
+        }
+
+        let snapshot = |inode: &Ext4Inode| {
+            let mut bytes = [0; Ext4Inode::LARGE_INODE_SIZE as usize];
+            inode.to_disk_bytes(&mut bytes);
+            bytes
+        };
+        let before = snapshot(&inode);
+        let middle = base.checked_add(1).unwrap();
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        let result = ExtentTree::new(&mut inode, BLOCK_SIZE).remove_extent(
+            &mut fs,
+            Ext4Extent::new(1, 0, 1),
+            &mut dev,
+        );
+        assert_eq!(
+            result,
+            Err(Ext4Error::corrupted().with_operation("extent:node_capacity"))
+        );
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        assert_eq!(snapshot(&inode), before);
+
+        ExtentTree::new(&mut inode, BLOCK_SIZE)
+            .remove_extent(&mut fs, Ext4Extent::new(0, 0, 1), &mut dev)
+            .unwrap();
+        assert!(!bitmap_block_is_allocated(&mut fs, &mut dev, base));
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        let extents = collect_extents_from_inode(&mut inode, &mut dev);
+        assert_eq!(extents[0], Ext4Extent::new(1, middle.raw(), 2));
     }
 
     #[test]

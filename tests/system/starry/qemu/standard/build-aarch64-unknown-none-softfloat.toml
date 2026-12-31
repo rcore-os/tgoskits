@@ -1,5 +1,6 @@
 features = [
   "starry/fat",
+  "starry/boot-cpu-partition",
   "graphics",
   "rtc",
   "ax-driver/serial",
@@ -12,6 +13,7 @@ features = [
   "ax-driver/xhci-pci",
   "rga",
   "tls",
+  "kexec",
 ]
 max_cpu_num = 4
 log = "Warn"

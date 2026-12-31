@@ -6,3 +6,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Task-independent guest entry and backend ownership for AxVM"
+
+[dependencies]
+axvm-types.workspace = true

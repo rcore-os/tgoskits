@@ -168,6 +168,35 @@ pub(super) fn prepare_case(workspace_root: &Path, case: &BenchCase) -> anyhow::R
     Ok(())
 }
 
+/// Replay the squashed correction as a negative control. The expected anchors
+/// belong to the original patch and need not exist in its corrected version.
+pub(super) fn control_case(
+    root: &Path,
+    original: &BenchCase,
+    head: &str,
+) -> anyhow::Result<BenchCase> {
+    if !valid_sha(head) || head == original.head {
+        bail!("--control-head must be a different full 40-character commit SHA");
+    }
+    ensure_commit(root, original, head)?;
+    let parents = git_output(root, &["show", "-s", "--format=%P", head])?;
+    let base = parents.trim();
+    if !valid_sha(base) {
+        bail!("expected a single-parent correction commit");
+    }
+    let paths = git_lines(root, &["diff", "--name-only", base, head, "--"])?;
+    for expected in &original.expected {
+        if !paths.contains(&expected.path) {
+            bail!("control commit does not change {}", expected.path);
+        }
+    }
+    Ok(BenchCase {
+        base: base.into(),
+        head: head.into(),
+        ..original.clone()
+    })
+}
+
 fn validate_case_schema(case: &BenchCase) -> anyhow::Result<()> {
     if !valid_id(&case.id) {
         bail!("case id must contain only lowercase ASCII letters, digits, and hyphens");

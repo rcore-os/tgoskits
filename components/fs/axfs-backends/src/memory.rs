@@ -600,6 +600,25 @@ mod tests {
             assert_eq!(file.metadata().unwrap().nlink, 1);
             assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(300));
 
+            // Keep handles to both directories so the displaced inode remains observable.
+            let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+            let victim = root.create("target", CreateSpec::Directory, attr).unwrap();
+            let before = victim.metadata().unwrap();
+            TEST_CLOCK_SECS.store(350, Ordering::Release);
+            root.rename("alpha", &root, "beta").unwrap();
+            let renamed = file.metadata().unwrap();
+            assert_eq!(renamed.ctime, FileTime::from_secs(350));
+            assert_eq!(renamed.atime, after_raw.atime);
+            assert_eq!(renamed.mtime, after_raw.mtime);
+
+            root.rename("dir", &root, "target").unwrap();
+            for handle in [dir, victim] {
+                let after = handle.metadata().unwrap();
+                assert_eq!(after.ctime, FileTime::from_secs(350));
+                assert_eq!(after.mtime, before.mtime);
+                assert_eq!(after.atime, before.atime);
+            }
+
             let (fs, _) = MemoryFs::create(&VfsDomain::new(), MemoryKind::Ramfs, resident_file);
             let root = Mountpoint::new_root(&fs).root_location();
             let initial = root.metadata().unwrap();
@@ -612,6 +631,231 @@ mod tests {
             })
             .unwrap();
             assert_eq!(root.metadata().unwrap().ctime, FileTime::ZERO);
+        });
+    }
+
+    #[test]
+    fn ramfs_inode_identity_token_prevents_aba_without_delaying_retirement() {
+        use alloc::{sync::Arc, vec::Vec};
+        use core::num::NonZeroU64;
+
+        use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+        use ax_sync::Mutex;
+        use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver, Mountpoint, VfsDomain};
+
+        struct Observer {
+            retired: Mutex<Vec<(FilesystemId, InodeId)>>,
+        }
+
+        impl InodeLifecycleObserver for Observer {
+            fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+                self.retired.lock().push((filesystem, inode));
+            }
+        }
+
+        with_test_page_provider(true, |_| {
+            let domain = VfsDomain::new();
+            let observer = Arc::new(Observer {
+                retired: Mutex::new_initialized(Vec::new()),
+            });
+            let observer_dyn: Arc<dyn InodeLifecycleObserver> = observer.clone();
+            domain.register_inode_lifecycle_observer(Arc::downgrade(&observer_dyn));
+
+            let (fs, mem_fs) = MemoryFs::create(
+                &domain,
+                MemoryKind::Tmpfs {
+                    bytes: None,
+                    inodes: Some(NonZeroU64::new(3).unwrap()),
+                },
+                resident_file,
+            );
+            let mount = Mountpoint::new_root(&fs);
+            let root = mount.root_location();
+            let fs_id = mount.filesystem_id();
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+
+            let alpha = root.create("alpha", CreateSpec::Regular, attr).unwrap();
+            let old_ino = alpha.inode();
+            let fs_refs_before = Arc::strong_count(&mem_fs);
+            let token = alpha
+                .entry()
+                .retain_inode_identity()
+                .expect("ramfs should return an identity reservation token");
+            assert_eq!(
+                Arc::strong_count(&mem_fs),
+                fs_refs_before,
+                "identity token must not retain a strong MemoryFs reference"
+            );
+            let free_with_alpha = fs.stat().unwrap().free_file_count;
+
+            root.unlink("alpha", false).unwrap();
+            drop(alpha);
+
+            // Holding the token must NOT delay retirement notification or hold quota.
+            assert_eq!(
+                core::mem::take(&mut *observer.retired.lock()),
+                alloc::vec![(fs_id, InodeId::new(old_ino))]
+            );
+            assert_eq!(fs.stat().unwrap().free_file_count, free_with_alpha + 1);
+
+            // While the token is held, a new file must NOT reuse `old_ino`.
+            let beta = root.create("beta", CreateSpec::Regular, attr).unwrap();
+            assert_ne!(beta.inode(), old_ino);
+
+            // Dropping the token frees the reserved slab slot for reuse.
+            drop(token);
+            let gamma = root.create("gamma", CreateSpec::Regular, attr).unwrap();
+            assert_eq!(gamma.inode(), old_ino);
+
+            drop(beta);
+            drop(gamma);
+            drop(root);
+            drop(mount);
+            drop(mem_fs);
+            drop(fs);
+        });
+    }
+
+    #[test]
+    fn ramfs_concurrent_hardlink_last_drop_retires_once_and_reclaims_quota() {
+        use alloc::{sync::Arc, vec::Vec};
+        use core::{
+            num::NonZeroU64,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use std::sync::{Barrier, Condvar, Mutex as StdMutex};
+
+        use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+        use ax_sync::Mutex;
+        use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver, Mountpoint, VfsDomain};
+
+        struct Observer {
+            retired: Mutex<Vec<(FilesystemId, InodeId)>>,
+        }
+
+        impl InodeLifecycleObserver for Observer {
+            fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+                self.retired.lock().push((filesystem, inode));
+            }
+        }
+
+        with_test_page_provider(true, |_| {
+            let domain = VfsDomain::new();
+            let observer = Arc::new(Observer {
+                retired: Mutex::new_initialized(Vec::new()),
+            });
+            let observer_dyn: Arc<dyn InodeLifecycleObserver> = observer.clone();
+            domain.register_inode_lifecycle_observer(Arc::downgrade(&observer_dyn));
+
+            let (fs, mem_fs) = MemoryFs::create(
+                &domain,
+                MemoryKind::Tmpfs {
+                    bytes: None,
+                    inodes: Some(NonZeroU64::new(4).unwrap()),
+                },
+                resident_file,
+            );
+            let mount = Mountpoint::new_root(&fs);
+            let root = mount.root_location();
+            let fs_id = mount.filesystem_id();
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+
+            let free_empty = fs.stat().unwrap().free_file_count;
+
+            // Create two hard links and retain distinct live MemoryNodes for both.
+            let link_a = root.create("a", CreateSpec::Regular, attr).unwrap();
+            let link_b = root.link("b", &link_a).unwrap();
+            let old_ino = link_a.inode();
+            assert_eq!(link_b.inode(), old_ino);
+            assert!(!link_a.ptr_eq(&link_b));
+
+            let token = link_a
+                .entry()
+                .retain_inode_identity()
+                .expect("ramfs should return an identity reservation token");
+
+            // Unlink both names while both MemoryNodes stay alive (`nlink == 0`,
+            // slab + link_a + link_b hold 3 strong inode references).
+            root.unlink("a", false).unwrap();
+            root.unlink("b", false).unwrap();
+            assert!(observer.retired.lock().is_empty());
+
+            // Deterministically interleave the two concurrent drops:
+            // pause Thread A right after `release_inode` releases the slab lock
+            // until Thread B completes its own `drop(link_b)`.
+            let hook_armed = Arc::new(AtomicBool::new(true));
+            let thread_a_paused = Arc::new(Barrier::new(2));
+            let thread_b_done = Arc::new((StdMutex::new(false), Condvar::new()));
+
+            {
+                let hook_armed = hook_armed.clone();
+                let thread_a_paused = thread_a_paused.clone();
+                let thread_b_done = thread_b_done.clone();
+                mem_fs.set_after_release_unlock_hook(Some(Arc::new(move |ino| {
+                    if ino == old_ino && hook_armed.swap(false, Ordering::AcqRel) {
+                        thread_a_paused.wait();
+                        let (lock, cvar) = &*thread_b_done;
+                        let mut done = lock.lock().unwrap();
+                        while !*done {
+                            done = cvar.wait(done).unwrap();
+                        }
+                    }
+                })));
+            }
+
+            let handle_a = std::thread::spawn(move || {
+                drop(link_a);
+            });
+
+            // Wait until Thread A is paused right after unlocking `inodes`.
+            thread_a_paused.wait();
+
+            // Thread B drops the second alias while Thread A is still paused.
+            drop(link_b);
+            {
+                let (lock, cvar) = &*thread_b_done;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            handle_a.join().unwrap();
+            mem_fs.set_after_release_unlock_hook(None);
+
+            // Both aliases are closed: retirement must have fired exactly once
+            // and inode quota must be fully reclaimed.
+            assert_eq!(
+                core::mem::take(&mut *observer.retired.lock()),
+                alloc::vec![(fs_id, InodeId::new(old_ino))],
+                "concurrent last drop of hardlink aliases must retire inode exactly once"
+            );
+            assert_eq!(
+                fs.stat().unwrap().free_file_count,
+                free_empty,
+                "inode quota must be reclaimed after both aliases close"
+            );
+
+            // Holding the identity token prevents slab inode number reuse.
+            let fresh = root.create("c", CreateSpec::Regular, attr).unwrap();
+            assert_ne!(
+                fresh.inode(),
+                old_ino,
+                "inode number must not be reused while identity token is held"
+            );
+
+            // Releasing the token makes the retired slab slot reusable again.
+            drop(token);
+            let reused = root.create("d", CreateSpec::Regular, attr).unwrap();
+            assert_eq!(
+                reused.inode(),
+                old_ino,
+                "inode number should be reusable after identity token drops"
+            );
+
+            drop(fresh);
+            drop(reused);
+            drop(root);
+            drop(mount);
+            drop(mem_fs);
+            drop(fs);
         });
     }
 }

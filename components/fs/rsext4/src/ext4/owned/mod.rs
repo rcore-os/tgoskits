@@ -142,6 +142,18 @@ where
     {
         Ext4Session::mount_with_readonly_fallback(device, services)?.publish()
     }
+
+    /// Mounts a clean volume strictly read-only without journal replay,
+    /// recovery, MMP ownership claims, or device writes.
+    pub fn mount_strict_read_only<C>(
+        device: D,
+        services: MountServices<C, E, O, W>,
+    ) -> Ext4Result<Self>
+    where
+        C: Clock + Send + 'static,
+    {
+        Ext4Session::mount_strict_read_only(device, services)?.publish()
+    }
 }
 
 impl<D, E, O, W> Ext4<D, MountedServices<E, O, W>>

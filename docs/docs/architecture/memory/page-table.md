@@ -246,6 +246,12 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
 
 boot provider 的 deallocation no-op 意味着递归 Drop 不会把页面返回运行时 Buddy；这是 early arena 整体保留语义。Stage-2 runtime provider 则必须真正对称释放页表 frame。
 
+### 6.3 启动映射的复制与校验
+
+`ax_mm::boot::preserve_boot_mappings` 先按允许区间和根项边界切分。只有整个根项都允许继承且运行期根项为空时，才通过 `clone_missing_root_entries_from` 深复制目录。其他区间用 `copy_missing_leaves_from` 补齐缺页，保留运行期已有的物理地址与权限。`validate_kernel_mappings` 按两张表中较小的叶边界前进，同时核对原地址、新地址和需要的权限。校验失败不会切换到新根。
+
+`PageTable::copy_root_range` 在修改前检查严格地址位宽、根索引回绕和借用范围。拒绝越界时不修改目标，也无需刷新。若在分配中途失败，已经挂入目标的子树由目标表持有。返回前刷新已可见改变，并立即回收未挂接子树。宿主的 `copy-from` 组合同时验证借用根项重叠、分配失败和刷新次数。完整启动切换使用 ArceOS 的 `mem-stage1-transition`。
+
 ## 7. 消费与审计入口
 
 公共核心只提供机械算法，实际安全性还取决于所属上下文的页表项、provider、地址空间外层同步和架构寄存器初始化。修改公共 API 时必须逐条检查直接消费者。

@@ -12,16 +12,6 @@ use crate::{
     task::{Cred, PidIdentity, PidIdentityId, PidView, ProcessData, Tgid, TgidNumber, UserTaskRef},
 };
 
-const INTERFACE_FILES: [&str; 7] = [
-    "cgroup.procs",
-    "cgroup.controllers",
-    "cgroup.subtree_control",
-    "pids.max",
-    "pids.current",
-    "pids.peak",
-    "pids.events",
-];
-
 /// Retains the final cgroup and its path without pinning removable directories.
 #[derive(Clone)]
 pub(crate) struct MembershipSnapshot {
@@ -115,10 +105,6 @@ pub fn rename_task(
 /// Initialize the cgroup hierarchy and task ledger.
 pub fn init() {
     ax_cgroup::init();
-}
-
-pub fn is_interface_file_name(name: &str) -> bool {
-    INTERFACE_FILES.contains(&name)
 }
 
 pub fn controllers_text(node: &CgroupNode) -> String {

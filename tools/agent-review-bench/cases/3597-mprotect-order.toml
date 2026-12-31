@@ -1,0 +1,14 @@
+id = "3597-mprotect-order"
+pr = 3597
+title = "mprotect 增长标志"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "4f6bc8ab0cedea9c7a65c65b60fcaef8170b42f4"
+head = "368c6fbc32b04847b2d02fa6ccbea32a2e229283"
+source = "https://github.com/rcore-os/tgoskits/pull/3597#pullrequestreview-6504741710"
+
+[[expected]]
+id = "growdown-leading-gap"
+path = "os/StarryOS/kernel/src/syscall/mm/mmap.rs"
+line = 505
+severity = "major"
+description = "Linux 在起点有空洞且范围内存在普通 VMA 时，GROWSDOWN 先检查该 VMA 的增长属性返回 EINVAL。本补丁先判 gap_before 返回 ENOMEM，混同了 GROWSUP 的检查顺序。"

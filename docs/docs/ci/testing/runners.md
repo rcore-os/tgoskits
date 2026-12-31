@@ -55,8 +55,9 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `container-prepare.yml` | 构建受影响的镜像 | 主 CI 等待依赖镜像，手动发布由 `container-publish.yml` 调用 |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
-| `release-plz.yml / release-plz-release` | 发布符合条件的软件包及相关发布资产 | 独立于主 CI 和 release PR job |
-| `release-plz.yml / release-plz-pr` | 创建或更新软件包发布 PR | 与实际发布 job 没有 `needs` 依赖 |
+| `release-pr.yml / prepare` | 手动生成或更新版本 PR | 主仓 `dev` 手动触发 |
+| `release-plz.yml / preflight` | 检查发布依赖、顺序和整批打包 | 面向 `main` 的 PR 及 `main` 推送 |
+| `release-plz.yml / publish` | 发布软件包及标签 | 主仓 `main` 推送，依赖 `preflight` 成功 |
 
 这些准备和发布 job 不计入检查清单的 profile 数量。旧任务清理已经复用 `plan_ci`，没有单独的清理 runner；不要为同一职责重新添加 `ci-pr-cleanup.yml`。
 
@@ -70,7 +71,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 | Profile | 主 CI | Starry Apps | AxVisor Nightly | Benchmarks | 任务范围 |
 | --- | --- | --- | --- | --- | --- |
-| `qcs` | 12 | 0 | 1 | 7 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，ArceOS 运行时内存与 Starry QEMU 性能 |
+| `qcs` | 12 | 0 | 3 | 7 | Formatting/publish 预检，Workspace Clippy/std，ArceOS 四架构套件，AxVisor AArch64/RISC-V 场景，ArceOS 运行时内存与 Starry QEMU 性能 |
 | `ubuntu-base` | 6 | 5 | 0 | 0 | sync-lint、ArceOS AArch64 应用套件、Starry 四架构套件；应用 smoke/完整 Clippy |
 | `ubuntu-host` | 0 | 1 | 0 | 0 | Starry NixOS x86_64 Stage-2 |
 | `ubuntu-axvisor-lvz` | 2 | 0 | 0 | 0 | ArceOS/AxVisor LoongArch QEMU 套件 |
@@ -84,14 +85,14 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 `qcs` 承担较通用的构建与运行工作，但不是“所有测试的默认机器”。`arceos.toml`、`workspace.toml`、`axvisor.toml` 和 `benchmarks.toml` 使用它作为文件默认值，单项仍可以覆盖；全局默认其实是 `ubuntu-base`。
 
-ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的 AArch64 检查覆盖常规启动、客户机设备与 axtest，HTTP 检查连同 `ivshmem-mesh` 和 `ivshmem-mix` 运行，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
+ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的 AArch64 检查覆盖常规启动、客户机设备与 axtest，HTTP 检查连同 `ivshmem-smoke` 和 `ivshmem-mix` 运行，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式；99 台规模的 `ivshmem-mesh` 由 AxVisor Nightly 的独立 QCS 行运行。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
 
 Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU 套件后追加
 `starry` 的 `ktest`。AArch64 的 ktest 显式使用普通 QEMU build TOML，因此带有
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。Starry 的 Linux 配对在原有 check 内顺序执行，不新增 `qcs` 或 `board` 的 Linux runner 行。
 
 ### 2.3 KVM 任务
 

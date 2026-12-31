@@ -1,6 +1,8 @@
 # Orange Pi 5 Plus Linux 与 Zephyr ivshmem 往返基准
 
-本用例验证 AxVisor 下 Linux 客户机与 Zephyr 客户机通过 `ivshmem-pci` 往返传输数据。Linux 在 Zephyr 就绪后发起请求，Zephyr 暂存并原样回显，Linux 接收后完成全量校验。实现位于 [Linux 发起端](../../../../../apps/linux/ivshmem/benchmark/main.c) 与 [Zephyr 回显端](../../../../../apps/zephyr/ivshmem/samples/benchmark/src/main.c)。
+本用例验证 AxVisor 下 Linux 客户机与 Zephyr 客户机通过 `ivshmem-pci` 往返传输数据。Linux 在 Zephyr 就绪后发起请求，Zephyr 暂存并原样回显，Linux 接收后完成全量校验。实现位于 [Linux 发起端](./linux/main.c) 与 [Zephyr 回显端](./zephyr/src/main.c)。
+
+从源码构建归档时，tgosimages 的 `scripts/apps/ivshmem-board-artifacts.sh` 需要使用本目录下的 `linux/main.c` 和 `zephyr/`，并将 `roundtrip.h` 纳入源文件校验。公共驱动和协议仍由 `apps/` 提供。板上的部署路径不变。
 
 ## 1. 部署
 
@@ -67,15 +69,23 @@ orangepi ALL=(root) NOPASSWD: /usr/sbin/insmod /guest/ivshmem/benchmark/linux/iv
 
 ## 3. 运行验收
 
-板端准备完成后，从 TGOSKits 仓库根目录运行板测。测试先准备 Linux，再启动 Zephyr，最后返回 Linux 执行往返基准并检查两端结果。
+统一性能入口依次运行往返带宽和 [延迟基准](../ivshmem-latency/README.md)。请先部署两个用例的镜像和程序，再从 TGOSKits 仓库根目录执行以下命令。
 
-下面的命令选择当前用例和板服务中注册的 Orange Pi 5 Plus 板卡类型，板级 TOML 控制整体超时与失败正则。
+```sh
+cargo xtask benchmark --os axvisor --test ivshmem
+```
+
+统一入口固定沿用基准清单中的 Orange Pi 5 Plus 构建和板卡配置，不接受 `--board-config` 或 `--board-type` 覆盖；需要显式指定配置时使用下面的底层板测入口。这里的“两端”是 AxVisor 下的 Linux 与 Zephyr 客户机，不走 Starry 与宿主 Linux 的配对路径。实体板卡必须由板卡服务分配，持久根分区中的 Linux、模块、程序和 Zephyr 资产必须与本次归档一致。
+
+仅运行往返带宽用例时，可直接使用底层 AxVisor 板测入口；下面的命令选择当前用例和板服务中的 Orange Pi 5 Plus 板卡类型，板级 TOML 控制整体超时与失败正则：
 
 ```sh
 cargo xtask axvisor test board \
   --board orangepi-5-plus --test-case ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
+
+两个用例在性能清单中共用 `test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`，各自申请独立的板卡会话，可能分配到不同的 Orange Pi 5 Plus。
 
 任务等待 Linux 自动登录，检查 `uname -r` 为板级 TOML 记录的 release，确认模块和程序可用，通过 `sudo -n` 加载 `ivshmem.ko` 并等待 `/dev/tgos-ivshmem-*` 出现。随后测试启动 VM 2，再运行 `/guest/ivshmem/benchmark/linux/ivshmem-linux-bench`。
 
@@ -95,7 +105,7 @@ IVSHMEM Zephyr benchmark echo pass bytes=<字节数> chunks=<块数> mode=roundt
 
 当前实现的验收矩阵为 256 KiB、512 KiB、1 MiB 和 10 MiB 四档，每档 100 轮。该矩阵描述当前归档和板级 TOML 的实测配置，后续发布应以实际归档与 TOML 为准。
 
-Linux 启动时初始化随机源缓冲区，并在每轮结束后随机修改少量字节。发送回调读取 `len/4` 个源字节，把每个字节零扩展为 `uint32_t` 并写满载荷。接收计时扫描每 128 个 32 位字读取一次，并按模 2^32 求和。完整回传校验在计时扫描之后执行，覆盖每个载荷字节。负载形状和微秒计时窗口对齐参考 `testBandwidth`，当前实现见 [Linux 基准程序](../../../../../apps/linux/ivshmem/benchmark/main.c) 和 [公共参数](../../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h)。
+Linux 启动时初始化随机源缓冲区，并在每轮结束后随机修改少量字节。发送回调读取 `len/4` 个源字节，把每个字节零扩展为 `uint32_t` 并写满载荷。接收计时扫描每 128 个 32 位字读取一次，并按模 2^32 求和。完整回传校验在计时扫描之后执行，覆盖每个载荷字节。负载形状和微秒计时窗口对齐参考 `testBandwidth`，当前实现见 [Linux 基准程序](./linux/main.c) 和 [基准参数和统计](./roundtrip.h)、[共享帧协议](../../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h)。
 
 `sendBandwidth` 是 Linux 单次成功发布操作的平均速率，窗口包括共享写回和描述符提交。`receiveBandwidth` 是 Linux 单次成功读取操作的平均速率，窗口包括读取协议、接收扫描和归还共享槽。失败轮询、等待 Zephyr 回传、控制帧和完整校验时间不进入窗口。Zephyr 负责自动回显和计数核对，不进入 Linux 侧带宽窗口。
 

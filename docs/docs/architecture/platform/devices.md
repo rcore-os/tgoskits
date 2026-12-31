@@ -70,13 +70,13 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 ### IRQ domain 与设备绑定
 
-`platforms/common/somehal/src/irq.rs` 维护 `IRQ_DOMAINS: Mutex<Vec<IrqDomain>>`，每个 domain 归属于一个 `rdrive::Device<Intc>`。当驱动需要把硬件 IRQ 转成全局 `IrqId` 时：
+`platforms/common/somehal/src/irq/domain.rs` 按设备、父域、控制器类型和实例键区分中断域。例如两片 PLIC 都有来源 10，设备树的 `interrupt-parent` 决定设备接在哪一片。只有拿到控制器身份后才能解释来源号。
 
-1. 通过 `domain_by_kind_fast(IrqDomainKind::AArch64Gic)` 等拿到 domain id。
-2. `IrqId::new(domain_id, HwIrq(hwirq))` 构造全局 IRQ 标识。
-3. `ax_plat::irq::request_irq(irq, handler, ...)` 注册处理函数。
+1. `irq_setup_by_fdt` 按父设备取得 `Intc`，核实域的归属后翻译固件描述符。
+2. `Intc::configure` 在同一设备锁下检查域和线路，再执行硬件配置。它返回的结果决定设备能否使用该线路。
+3. 调用方用解析出的 `IrqId` 注册处理函数。MSI-X 设备保存提供者返回的逻辑中断，物理向量由提供者管理。
 
-`intc_by_domain(domain)` 反向解析出 driver 实例，用于 `set_controller_irq_enabled` 等控制操作。
+`with_intc_by_domain` 在访问设备前释放域表锁。硬中断入口只读取已经发布的控制器接口和路由索引，不能在现场重新枚举设备。
 
 ## 与 rdrive/rdif 的关系
 

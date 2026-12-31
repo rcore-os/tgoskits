@@ -9,5 +9,9 @@ keywords = ["arceos", "riscv", "riscv64", "plic", "interrupt-controller"]
 categories = ["embedded", "no-std", "hardware-support", "os"]
 license = "Apache-2.0"
 
+[features]
+# Preallocate per-instance gates for the shared runtime port.
+alloc = []
+
 [dependencies]
 tock-registers.workspace = true

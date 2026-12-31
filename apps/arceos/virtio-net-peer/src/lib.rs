@@ -14,6 +14,10 @@
 //! `accept`. Transient failures are reported as warnings, so
 //! `VMx_VIRTIO_NET_FAIL` stays reserved for setup errors that cannot be
 //! recovered from.
+//!
+//! The QEMU check opts into finite, console-gated rounds; the default demo
+//! retains its persistent sessions and four-second heartbeat cadence. In check
+//! mode, transport and protocol failures emit FAIL instead of reconnecting.
 
 #[cfg(not(feature = "arceos"))]
 use core::time::Duration;
@@ -113,6 +117,7 @@ const TEST_PORT: u16 = 5001;
 const IPV4_PREFIX_LEN: u8 = 24;
 const MAX_LINE_LEN: usize = 256;
 const STATUS_EVERY_HEARTBEATS: u64 = 10;
+const CHECK_MODE: bool = option_env!("AXVIRTIO_CHECK_ROUNDS").is_some();
 
 #[cfg(feature = "arceos")]
 pub fn run() {
@@ -126,6 +131,7 @@ pub fn run() {}
 
 #[cfg(feature = "arceos")]
 fn execute() -> std::io::Result<()> {
+    let rounds = check_rounds()?;
     let interface = ax_net::interface_by_name("eth0")
         .ok_or_else(|| std::io::Error::other("eth0 was not discovered"))?;
     let identity = Arc::new(PeerIdentity::for_mac(interface.mac.map(|mac| mac.0))?);
@@ -150,23 +156,36 @@ fn execute() -> std::io::Result<()> {
     let guest_cpus = thread::available_parallelism()
         .map_err(|error| std::io::Error::other(format!("guest CPU count: {error}")))?;
 
+    let server_only = option_env!("AXVIRTIO_SERVER_ONLY") == Some("1");
+    let roles = if server_only {
+        "server"
+    } else {
+        "server+client"
+    };
     println!(
-        "{vm_tag}_VIRTIO_NET_READY roles=server+client local={local_ip}/{IPV4_PREFIX_LEN} \
+        "{vm_tag}_VIRTIO_NET_READY roles={roles} local={local_ip}/{IPV4_PREFIX_LEN} \
          peer={peer_ip}:{TEST_PORT} period_ms={} cpus={guest_cpus} mac={:?}",
         heartbeat_period().as_millis(),
         interface.mac
     );
     println!("{vm_tag}_VIRTIO_NET_IFACES {}", interface_report());
+    // Bind before starting the client so LISTEN precedes all client markers,
+    // even when the two guest vCPUs schedule the roles in a different order.
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TEST_PORT))?;
+    println!("{vm_tag}_VIRTIO_NET_LISTEN addr=0.0.0.0:{TEST_PORT} local={local_ip_str}");
+    if server_only {
+        return run_server(listener, &identity);
+    }
 
     // The server owns a thread of its own so that both roles run at the same
     // time; the client keeps the main thread busy for the rest of the guest's
     // life, which also keeps the process alive.
     let server_identity = Arc::clone(&identity);
-    thread::Builder::new()
+    let server = thread::Builder::new()
         .name(String::from("virtio-net-server"))
         .spawn(move || {
             let vm_tag = &server_identity.tag;
-            if let Err(error) = run_server(&server_identity) {
+            if let Err(error) = run_server(listener, &server_identity) {
                 // The test runner stops at the FAIL marker; emit the cause
                 // first so the diagnostic survives an immediate stop.
                 println!("{vm_tag}_VIRTIO_NET_SERVER_ERROR role=server error={error}");
@@ -174,7 +193,12 @@ fn execute() -> std::io::Result<()> {
             }
         })
         .map_err(|error| std::io::Error::other(format!("spawn server thread: {error}")))?;
-    run_client(peer_ip, &identity)
+    // Keep the completed client's stream alive as well as the guest server:
+    // teardown belongs to the QEMU fixture, not a successful traffic phase.
+    let _client = run_client(peer_ip, &identity, rounds)?;
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))
 }
 
 /// Derives the peer address from the local address: `10.0.2.15` -> `10.0.2.16`.
@@ -190,11 +214,9 @@ fn peer_ip_of(local_ip: Ipv4Addr) -> std::io::Result<Ipv4Addr> {
 /// Accepts sessions forever and answers every heartbeat with an acknowledgement
 /// that repeats the client's sequence number.
 #[cfg(feature = "arceos")]
-fn run_server(identity: &PeerIdentity) -> std::io::Result<()> {
+fn run_server(listener: TcpListener, identity: &PeerIdentity) -> std::io::Result<()> {
     let vm_tag = &identity.tag;
     let local_ip_str = &identity.local_ip;
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TEST_PORT))?;
-    println!("{vm_tag}_VIRTIO_NET_LISTEN addr=0.0.0.0:{TEST_PORT} local={local_ip_str}");
     let mut sessions = 0u64;
     let mut pass_reported = false;
 
@@ -202,6 +224,9 @@ fn run_server(identity: &PeerIdentity) -> std::io::Result<()> {
         let (mut stream, peer) = match listener.accept() {
             Ok(accepted) => accepted,
             Err(error) => {
+                if CHECK_MODE {
+                    return Err(error);
+                }
                 println!("{vm_tag}_VIRTIO_NET_ACCEPT_RETRY error={error}");
                 thread::sleep(retry_delay());
                 continue;
@@ -217,15 +242,24 @@ fn run_server(identity: &PeerIdentity) -> std::io::Result<()> {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(error) => {
+                    if CHECK_MODE {
+                        return Err(error);
+                    }
                     reason = format!("recv: {error}");
                     break;
                 }
             };
+            if CHECK_MODE {
+                validate_heartbeat(&line, peer, identity, heartbeats + 1)?;
+            }
             let sequence = field(&line, "seq=").unwrap_or("?");
             heartbeats += 1;
             if let Err(error) =
                 stream.write_all(format!("ACK {vm_tag} seq={sequence}\n").as_bytes())
             {
+                if CHECK_MODE {
+                    return Err(error);
+                }
                 reason = format!("send ack: {error}");
                 break;
             }
@@ -261,7 +295,11 @@ fn run_server(identity: &PeerIdentity) -> std::io::Result<()> {
 /// Keeps reconnecting forever: one session, one heartbeat every four seconds,
 /// and a session restart as soon as anything about it fails.
 #[cfg(feature = "arceos")]
-fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()> {
+fn run_client(
+    peer_ip: Ipv4Addr,
+    identity: &PeerIdentity,
+    rounds: Option<u64>,
+) -> std::io::Result<TcpStream> {
     let vm_tag = &identity.tag;
     let local_ip_str = &identity.local_ip;
     let target = (peer_ip, TEST_PORT);
@@ -274,10 +312,16 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
     // finish its initialization and configure its network address before the
     // first TCP connect attempt; the chain then connects instead of poisoning
     // the ARP cache with failed resolutions.
-    thread::sleep(connect_start_delay());
+    if rounds.is_none() {
+        thread::sleep(connect_start_delay());
+    }
 
     loop {
-        let mut stream = connect_forever(target, &mut failed_sessions, identity);
+        let mut stream = if rounds.is_some() {
+            TcpStream::connect_timeout(&SocketAddr::from(target), connect_timeout())?
+        } else {
+            connect_forever(target, &mut failed_sessions, identity)
+        };
         sessions += 1;
         println!(
             "{vm_tag}_VIRTIO_NET_CONNECTED session={sessions} local={local_ip_str}/{} \
@@ -317,7 +361,15 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
                 }
             };
             let expected = sequence.to_string();
-            if field(&acknowledgement, "seq=") != Some(expected.as_str()) {
+            let ack_matches = if rounds.is_some() {
+                let peer_tag = peer_ip.octets()[3]
+                    .checked_sub(14)
+                    .ok_or_else(|| std::io::Error::other("invalid check peer identity"))?;
+                acknowledgement == format!("ACK VM{peer_tag} seq={sequence}")
+            } else {
+                field(&acknowledgement, "seq=") == Some(expected.as_str())
+            };
+            if !ack_matches {
                 reason = format!("unexpected ack \"{acknowledgement}\"");
                 break;
             }
@@ -345,9 +397,34 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
                     interface_report()
                 );
             }
-            thread::sleep(heartbeat_period());
+            if rounds == Some(sequence) {
+                println!(
+                    "{vm_tag}_VIRTIO_NET_DONE role=client heartbeats={sequence} \
+                     sessions={sessions}"
+                );
+                return Ok(stream);
+            }
+            if rounds.is_some() {
+                if sequence == 3 {
+                    // Only explicit input after console reattachment releases
+                    // the next rounds. Buffered PASS output cannot do so.
+                    println!("{vm_tag}_VIRTIO_NET_CONTINUE after=3");
+                    // Stdin::read_line uses a nonblocking raw reader in
+                    // ax-std; Read::read_exact uses the blocking stdin path.
+                    let mut command = [0u8; 9];
+                    std::io::stdin().read_exact(&mut command)?;
+                    if &command != b"continue\n" {
+                        return Err(std::io::Error::other("expected continue command"));
+                    }
+                }
+            } else {
+                thread::sleep(heartbeat_period());
+            }
         }
 
+        if rounds.is_some() {
+            return Err(std::io::Error::other(reason));
+        }
         failed_sessions += 1;
         let _ = stream.shutdown(Shutdown::Both);
         println!(
@@ -357,6 +434,53 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
         );
         thread::sleep(retry_delay());
     }
+}
+
+#[cfg(feature = "arceos")]
+fn check_rounds() -> std::io::Result<Option<u64>> {
+    match option_env!("AXVIRTIO_CHECK_ROUNDS") {
+        None => Ok(None),
+        Some("3") => Ok(Some(3)),
+        Some("10") => Ok(Some(STATUS_EVERY_HEARTBEATS)),
+        Some(_) => Err(std::io::Error::other("check rounds must be 3 or 10")),
+    }
+}
+
+/// Validates the existing heartbeat wire format against the TCP predecessor
+/// and the next sequence before acknowledging or counting it.
+#[cfg(feature = "arceos")]
+fn validate_heartbeat(
+    line: &str,
+    peer: SocketAddr,
+    identity: &PeerIdentity,
+    sequence: u64,
+) -> std::io::Result<()> {
+    let local: Ipv4Addr = identity
+        .local_ip
+        .parse()
+        .map_err(|_| std::io::Error::other("invalid local IPv4 address"))?;
+    let octets = local.octets();
+    let predecessor = octets[3]
+        .checked_sub(1)
+        .ok_or_else(|| std::io::Error::other("predecessor address underflows"))?;
+    let address = Ipv4Addr::new(octets[0], octets[1], octets[2], predecessor);
+    let tag = predecessor
+        .checked_sub(14)
+        .ok_or_else(|| std::io::Error::other("invalid predecessor identity"))?;
+    let prefix = format!("HB VM{tag} seq={sequence} local={address} peer={local} uptime=");
+    let valid = sequence <= STATUS_EVERY_HEARTBEATS
+        && line
+            .strip_prefix(&prefix)
+            .and_then(|uptime| uptime.strip_suffix('s'))
+            .is_some_and(|uptime| {
+                !uptime.is_empty() && uptime.bytes().all(|byte| byte.is_ascii_digit())
+            });
+    if peer.ip() != std::net::IpAddr::V4(address) || !valid {
+        return Err(std::io::Error::other(format!(
+            "unexpected heartbeat from {peer}: {line}"
+        )));
+    }
+    Ok(())
 }
 
 /// Connects to `target`, retrying forever: a peer that is not listening yet is
@@ -405,6 +529,9 @@ fn read_line(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
     loop {
         let length = stream.read(&mut byte)?;
         if length == 0 {
+            if !line.is_empty() && CHECK_MODE {
+                return Err(std::io::Error::other("unterminated peer line"));
+            }
             return Ok(if line.is_empty() { None } else { Some(line) });
         }
         match byte[0] {

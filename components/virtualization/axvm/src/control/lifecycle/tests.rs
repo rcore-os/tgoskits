@@ -1,7 +1,10 @@
 //! Real-kernel lifecycle regressions sharing the vCPU runtime QEMU boot.
 
 use std::{
-    sync::{Mutex, Weak, atomic::AtomicUsize},
+    sync::{
+        Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,8 @@ const ENTRY: usize = 0x4000_0000;
 const MAILBOX: usize = ENTRY + 0x1000;
 static FAIL_PREPARATION: AtomicBool = AtomicBool::new(false);
 static FAIL_START: AtomicBool = AtomicBool::new(false);
+static FAIL_CPU_RELEASE: AtomicBool = AtomicBool::new(false);
+static FAIL_IRQ_EXIT: AtomicBool = AtomicBool::new(false);
 static FAIL_BEFORE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FAILED_SIGNALS: Mutex<Option<Weak<RunSignals>>> = Mutex::new(None);
 const MANAGED_VM: usize = 105;
@@ -255,6 +260,26 @@ pub(super) fn after_start(owner: &Owner) -> AxVmResult {
         return Err(AxVmError::invalid_state(
             "test startup",
             "injected failure after vCPU startup",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn before_cpu_release(vm_id: usize) -> AxVmResult {
+    if vm_id == MIXED_VM && FAIL_CPU_RELEASE.swap(false, Ordering::AcqRel) {
+        return Err(AxVmError::host(
+            "release retired vCPU CPU",
+            "lease still busy",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn before_runtime_exit(vm_id: usize) -> AxVmResult {
+    if vm_id == MIXED_VM && FAIL_IRQ_EXIT.swap(false, Ordering::AcqRel) {
+        return Err(AxVmError::interrupt(
+            "test IRQ retirement",
+            "completion still in progress",
         ));
     }
     Ok(())
@@ -756,12 +781,13 @@ mod cases {
         assert_eq!(pending.stop_calls(), 0);
         assert_eq!(completed.stop_calls(), 0);
 
-        // A nonreturning guest reset halts execution and retains backing for
-        // both the unconfirmed managed owner and the unknown assignment.
+        // A nonreturning guest reset stops vCPUs before releasing IRQ
+        // resources. Fail that last step once. No DMA owner may be released.
+        FAIL_IRQ_EXIT.store(true, Ordering::Release);
         memory
             .write_bytes((MAILBOX + 8).into(), &1u32.to_le_bytes())
             .unwrap();
-        while vm.snapshot().state != VmStatus::Stopped {
+        while vm.snapshot().state != VmStatus::Failed {
             assert!(
                 Instant::now() < deadline,
                 "guest reset stranded a partial VM: {:?}",
@@ -769,24 +795,60 @@ mod cases {
             );
             crate::host::task::yield_now();
         }
-        let retained = vm.snapshot();
-        assert_eq!(retained.run, Some(run));
-        assert_eq!(
-            retained.last_stop_reason,
-            Some(crate::StopReason::GuestReset)
-        );
-        assert_retained(&before, &retained);
+        let failed = vm.snapshot();
+        assert_eq!(failed.cpu.running_vcpu_count, 0);
+        assert_eq!(failed.run, Some(run));
+        assert!(matches!(
+            failed.last_failure,
+            Some(AxVmError::Interrupt {
+                operation: "test IRQ retirement",
+                ..
+            })
+        ));
+        assert_eq!(pending.stop_calls(), 0);
+        assert_eq!(completed.stop_calls(), 0);
+        assert!(vm.start().unwrap().wait().is_err());
+
+        // IRQ exit now succeeds. An error at the next step must not
+        // prevent a retry just because the DMA disposition is still unknown.
+        FAIL_CPU_RELEASE.store(true, Ordering::Release);
+        let error = vm.stop(StopReason::Clean).unwrap().wait().unwrap_err();
+        assert!(matches!(
+            error,
+            AxVmError::Host {
+                operation: "release retired vCPU CPU",
+                ..
+            }
+        ));
+        let quiet = vm.snapshot();
+        assert_eq!(quiet.state, VmStatus::Failed);
+        assert_eq!(quiet.run, Some(run));
+        assert_eq!(quiet.cpu.running_vcpu_count, 0);
         assert_eq!(pending.stop_calls(), 1);
         assert_eq!(completed.stop_calls(), 1);
         assert!(completed.stopped());
         assert!(!pending.stopped());
 
-        // Management teardown retries the unconfirmed managed owner even while
-        // the unknown assignment keeps every release path closed.
-        assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+        // Management retries only the unfinished owner, preserving the
+        // original guest reset reason and every byte of unconfirmed backing.
+        let error = vm.stop(StopReason::Clean).unwrap().wait().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AxVmError::Device {
+                    operation: "stop host assignment",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
         let retrying = vm.snapshot();
         assert_eq!(retrying.state, VmStatus::Stopped);
         assert_eq!(retrying.run, Some(run));
+        assert_eq!(
+            retrying.last_stop_reason,
+            Some(crate::StopReason::GuestReset)
+        );
         assert_retained(&before, &retrying);
         assert_eq!(pending.stop_calls(), 2);
         assert_eq!(
@@ -798,7 +860,17 @@ mod cases {
         // After the managed owner confirms, the unknown assignment alone keeps
         // backing, root and run alive; no later generation or destroy commits.
         fixture.pending.set_ready(true);
-        assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+        let error = vm.stop(StopReason::Clean).unwrap().wait().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AxVmError::Unsupported {
+                    operation: "stop VM devices",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
         let blocked = vm.snapshot();
         assert_eq!(blocked.state, VmStatus::Stopped);
         assert_eq!(blocked.run, Some(run));

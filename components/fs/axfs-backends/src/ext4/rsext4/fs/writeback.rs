@@ -67,8 +67,14 @@ impl Ext4Filesystem {
 
     pub(super) fn unmount_after_drain(&self) -> VfsResult<()> {
         let _commit = self.writeback.gate.lock();
-        self.sync_with_commit_gate(CheckpointPolicy::Drain)
-            .map_err(into_vfs_err)?;
+        let no_replay_readonly = {
+            let options = self.lock().ext4.options();
+            options.readonly && !options.replay_journal
+        };
+        if !no_replay_readonly {
+            self.sync_with_commit_gate(CheckpointPolicy::Drain)
+                .map_err(into_vfs_err)?;
+        }
         if !self.writeback.enabled {
             return self.lock().unmount();
         }

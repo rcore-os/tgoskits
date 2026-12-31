@@ -528,10 +528,6 @@ impl DeviceInner {
         if !queue_mask.is_empty() && targets.is_empty() {
             return Err(BlkError::NotSupported);
         }
-        let cpu = hctxs
-            .iter()
-            .find(|hctx| queue_mask.contains(hctx.id()))
-            .map_or(0, |hctx| hctx.cpu());
         let irq = self
             .irq_sources
             .iter()
@@ -542,16 +538,14 @@ impl DeviceInner {
         let registration = register_block_irq(
             format!("{}/irq-{source_id}", self.name),
             irq,
-            cpu,
             BlockIrqAction::new(endpoint.into_handler(), targets)
                 .with_controller_target(controller_target),
         )
         .map_err(|_| BlkError::Io)?;
         info!(
-            "block device {} IRQ source {} ({irq:?}) fixed to CPU {} for queue mask {:#x}",
+            "block device {} IRQ source {} ({irq:?}) for queue mask {:#x}",
             self.name,
             source_id,
-            cpu,
             queue_mask.bits()
         );
         Ok(InstalledIrqRegistration {
@@ -594,10 +588,6 @@ impl DeviceInner {
             hctx.reserve_irq_targets(additional)?;
         }
         self.controller.reserve_irq_targets(additional)
-    }
-
-    pub(super) fn first_hctx_cpu(&self) -> Option<usize> {
-        self.hctxs.lock_irqsave().first().map(|hctx| hctx.cpu())
     }
 
     pub(super) fn wait_until_ready(&self, timeout: Duration) -> Result<(), BlkError> {

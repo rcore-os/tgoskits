@@ -22,6 +22,7 @@ targets = [
 ]
 
 [features]
+boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
 local-terminal = ["linux", "graphics", "input", "boot-splash", "ax-runtime/local-terminal"]
 boot-splash = ["linux", "ax-runtime/boot-splash-handoff"]
@@ -131,8 +132,11 @@ audio = ["linux", "ax-driver/audio", "dep:alsa-pcm-uapi", "dep:rdif-audio"]
 sg2002-audio = ["audio", "sg2002", "ax-driver/sg200x-audio"]
 rga = ["linux", "graphics", "ax-driver/rga", "dep:rockchip-rga", "dep:rdif-blit", "dep:rdif-image"]
 ivshmem = ["linux", "ax-driver/ivshmem-pci", "dep:axivshmem"]
+kvm = ["virt", "ax-cpu/virtualization", "dep:kvm-uapi", "dep:page-table-generic"]
+virt = ["linux", "dep:axaddrspace", "dep:axvm-execution", "dep:axvm-types"]
 k230-kpu = ["linux", "ax-cpu/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = ["linux"]
+kexec = ["linux", "dep:someboot"]
 sg2002 = [
     "linux",
     "usb",
@@ -149,7 +153,7 @@ sg2002-cvi-usb-camera = [
 ]
 uvc = ["linux", "usb", "dep:anyhow", "dep:ax-media", "dep:media-uvc"]
 host-test = ["linux", "ax-runtime/host-test"]
-axtest = ["linux", "smp", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
+axtest = ["linux", "smp", "kexec", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["linux", "ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 
 [lints.rust]
@@ -205,6 +209,9 @@ rdif-pinctrl = { workspace = true, optional = true }
 rdif-pwm = { workspace = true, optional = true }
 ax-io = { optional = true, workspace = true }
 axivshmem = { workspace = true, optional = true }
+axaddrspace = { workspace = true, optional = true }
+axvm-execution = { workspace = true, optional = true }
+axvm-types = { workspace = true, optional = true }
 axpoll = { optional = true, workspace = true }
 axpoll-set = { workspace = true, optional = true }
 bitflags = { workspace = true }
@@ -271,6 +278,9 @@ ax-tracepoint = { workspace = true, optional = true }
 kbpf-basic = { version = "0.6", optional = true }
 rbpf = { optional = true, version = "0.4", default-features = false }
 
+[target.'cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))'.dependencies]
+someboot = { workspace = true, optional = true, features = ["uspace"] }
+
 [dev-dependencies]
 axplat-arch = { workspace = true, features = ["uspace"] }
 axplat-dyn = { workspace = true, features = ["smp", "fp-simd", "uspace", "rtc"] }
@@ -305,6 +315,8 @@ sha2 = { optional = true, workspace = true, features = ["force-soft"] }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 num_enum = { optional = true, version = "0.7", default-features = false }
 x86 = { version = "0.52", optional = true }
+kvm-uapi = { workspace = true, optional = true }
+page-table-generic = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv = { workspace = true, optional = true }

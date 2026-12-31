@@ -24,8 +24,7 @@ use system::read_dt_root_property;
 #[cfg(feature = "usb")]
 use system::render_proc_bus_usb_devices;
 use system::{
-    render_cpuinfo, render_diskstats, render_meminfo, render_proc_net_arp, render_proc_net_dev,
-    render_proc_net_snmp, render_stat, render_vmstat,
+    ProcIomemFile, render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat,
 };
 use task::thread_directory;
 
@@ -324,6 +323,10 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         proc_file(fs.clone(), 0o444, || Ok(render_diskstats())),
     );
     root.add(
+        "iomem",
+        SpecialFsFile::new_regular_with_perm(fs.clone(), ProcIomemFile::new(), mode(0o444)),
+    );
+    root.add(
         "meminfo",
         proc_file(fs.clone(), 0o444, || Ok(render_meminfo())),
     );
@@ -392,23 +395,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("sys", sysctl::root(&fs));
 
-    root.add("net", {
-        let mut net = DirSchema::new();
-
-        net.add(
-            "arp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_arp())),
-        );
-        net.add(
-            "dev",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_dev())),
-        );
-        net.add(
-            "snmp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_snmp())),
-        );
-        SimpleDir::new_maker(fs.clone(), Arc::new(net))
-    });
+    root.add("net", proc_link(fs.clone(), || Ok("self/net")));
 
     #[cfg(feature = "usb")]
     root.add("bus", {

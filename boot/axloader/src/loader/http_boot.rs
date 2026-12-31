@@ -61,15 +61,15 @@ pub(super) fn run() -> Status {
                 continue;
             }
         };
-        let mut beacon = serial::SerialBeacon::new(serial_id);
-        let mut server = boot_server::BootServer::new(
+        let (mut beacon, serial_status) = serial::SerialBeacon::new(serial_id);
+        let mut controller = boot_server::new_controller(
             epoch,
             nic.mac_address,
             nic.current_mac_address,
             smbios::hardware_info(),
-            beacon.state.clone(),
+            serial_status,
         );
-        let mut announcer = match network::Announcer::new(nic, server.epoch()) {
+        let mut announcer = match network::Announcer::new(nic, controller.epoch()) {
             Ok(value) => Some(value),
             Err(error) => {
                 logln!("loader_broadcast_unavailable: {error:?}");
@@ -80,22 +80,23 @@ pub(super) fn run() -> Status {
             "loader_device_listening: controller={} mac={} port=2999 epoch={}",
             nic.controller_index(),
             nic.mac_address,
-            server.epoch()
+            controller.epoch()
         );
         let mut ticks = 200_u16;
         let mut broadcast_failures = 0;
         loop {
-            let mut progress = |event: direct::Progress<'_>| {
+            let mut progress = |serial: &mut httpboot_protocol::LoaderSerialStatus,
+                                event: direct::Progress<'_>| {
                 if let direct::Progress::Message(message) = event {
-                    beacon.report(message);
+                    beacon.report(serial, message);
                     return;
                 }
-                beacon.progress();
+                beacon.progress(serial);
                 ticks = ticks.saturating_add(1);
                 if ticks >= 200 {
                     ticks = 0;
                     if let Some(announcer) = announcer.as_mut() {
-                        match announcer.broadcast(&beacon.state.borrow()) {
+                        match announcer.broadcast(serial) {
                             Ok(()) => broadcast_failures = 0,
                             Err(error) => {
                                 if broadcast_failures < MAX_BOOTSTRAP_DIAGNOSTICS {
@@ -107,15 +108,15 @@ pub(super) fn run() -> Status {
                     }
                 }
             };
-            progress(direct::Progress::Tick);
-            match listener.poll(&mut ota, &mut server, &mut progress) {
+            progress(controller.serial_mut(), direct::Progress::Tick);
+            match listener.poll(&mut ota, &mut controller, &mut progress) {
                 direct::Action::None => boot::stall(Duration::from_millis(10)),
                 direct::Action::Reset => {
                     logln!("ota_staged_reboot");
                     drop(listener);
                     drop(announcer);
                     drop(beacon);
-                    drop(server);
+                    drop(controller);
                     uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
                 }
                 direct::Action::Boot(execution) => {
@@ -130,7 +131,7 @@ pub(super) fn run() -> Status {
                     logln!("handoff_stage: listener_closed");
                     drop(announcer);
                     drop(beacon);
-                    drop(server);
+                    drop(controller);
                     logln!("handoff_stage: resources_closed");
                     // SAFETY: ELF validation found the EFI entry in the live image;
                     // networking has been closed and the guard retains payloads.
