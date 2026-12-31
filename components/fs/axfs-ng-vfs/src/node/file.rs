@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 
 use super::NodeOps;
 use crate::{VfsError, VfsResult};
@@ -32,6 +32,47 @@ pub enum FileRangeOperation {
     CollapseRange,
     /// Insert a hole at the range start and shift following file data right.
     InsertRange,
+}
+
+/// Effects visible to a cache before a byte-range operation is submitted.
+/// The caller holds layout admission until it can publish or recover the edit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileRangePlan {
+    /// Length to publish only after a successful operation.
+    pub size: u64,
+    /// Bytes to retire, including any exposed EOF gap or relocated suffix.
+    pub affected: Range<u64>,
+}
+
+impl FileRangeOperation {
+    /// Plans ordinary byte-range semantics. A backend with stricter layout
+    /// rules can supply its own plan through [`RegularFileOps::plan_range`].
+    pub fn plan(self, size: u64, bytes: Range<u64>) -> VfsResult<FileRangePlan> {
+        let Range { start, end } = bytes;
+        if start >= end {
+            return Err(VfsError::InvalidInput);
+        }
+        let len = end - start;
+        let target = match self {
+            Self::CollapseRange if end < size => size - len,
+            Self::InsertRange if start < size => {
+                size.checked_add(len).ok_or(VfsError::FileTooLarge)?
+            }
+            Self::CollapseRange | Self::InsertRange => return Err(VfsError::InvalidInput),
+            Self::Allocate(PreallocationMode::ExtendSize)
+            | Self::ZeroRange(PreallocationMode::ExtendSize) => end.max(size),
+            _ => size,
+        };
+        let affected = match self {
+            Self::Allocate(_) => size..target,
+            Self::CollapseRange | Self::InsertRange => start..size,
+            Self::PunchHole | Self::ZeroRange(_) => start.min(size)..end.min(target),
+        };
+        Ok(FileRangePlan {
+            size: target,
+            affected,
+        })
+    }
 }
 
 /// Allocation state of one file-to-device extent mapping.
@@ -245,6 +286,19 @@ pub trait RegularFileOps: NodeOps {
 
     /// Sets the size of the file.
     fn set_len(&self, len: u64) -> VfsResult<()>;
+
+    /// Validates a range before any writeback, mapping revocation or
+    /// release of reservations. This must not block or change file state.
+    /// `size` is the visible EOF under layout admission. The backend must
+    /// also validate independently when executing the operation.
+    fn plan_range(
+        &self,
+        size: u64,
+        bytes: Range<u64>,
+        operation: FileRangeOperation,
+    ) -> VfsResult<FileRangePlan> {
+        operation.plan(size, bytes)
+    }
 
     /// Applies one storage or mapping operation to a byte range.
     fn operate_range(

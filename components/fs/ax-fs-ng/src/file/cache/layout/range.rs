@@ -143,7 +143,7 @@ impl RangeEdit {
         operation: FileRangeOperation,
     ) -> VfsResult<Self> {
         use FileRangeOperation::*;
-        use PreallocationMode::*;
+        use PreallocationMode::KeepSize;
         file.shared.ensure_writeback_owner_active()?;
         let old = file.shared.len();
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
@@ -151,25 +151,12 @@ impl RangeEdit {
         {
             return Err(VfsError::OperationNotSupported);
         }
-        let target = match operation {
-            CollapseRange if len != 0 && end < old => old - len,
-            InsertRange if len != 0 && offset < old => {
-                old.checked_add(len).ok_or(VfsError::FileTooLarge)?
-            }
-            CollapseRange | InsertRange => return Err(VfsError::InvalidInput),
-            Allocate(ExtendSize) | ZeroRange(ExtendSize) => end.max(old),
-            _ => old,
-        };
-        let affected = match operation {
-            Allocate(_) => old..target,
-            CollapseRange | InsertRange => offset..old,
-            _ => offset..end.min(target),
-        };
+        let plan = file.file.plan_range(old, offset..end, operation)?;
         Self::plan(
             file,
             old,
-            target,
-            affected,
+            plan.size,
+            plan.affected,
             matches!(operation, CollapseRange | InsertRange),
         )
     }
@@ -181,22 +168,18 @@ impl RangeEdit {
         let end = start
             .checked_add(len as u64)
             .ok_or(VfsError::FileTooLarge)?;
-        Self::plan(file, old, end.max(old), start..end, false)
+        // A mapped store past a partial EOF must not become visible if the
+        // direct write starts on a later page. Retire the sparse gap too.
+        Self::plan(file, old, end.max(old), start.min(old)..end, false)
     }
 
     fn plan(
         file: &CacheIo,
         old: u64,
         target: u64,
-        mut affected: Range<u64>,
+        affected: Range<u64>,
         shifts_tail: bool,
     ) -> VfsResult<Self> {
-        // A writable mapping can contain stores past a partial EOF. A
-        // sparse extension makes those bytes visible even when the actual
-        // write starts on a later page. Include the gap in both paths.
-        if target > old && !shifts_tail {
-            affected.start = affected.start.min(old);
-        }
         let epoch = (!affected.is_empty() || old != target)
             .then(|| file.shared.prepare_mapping_epoch())
             .transpose()?;

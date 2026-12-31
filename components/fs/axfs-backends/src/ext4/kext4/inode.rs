@@ -3,10 +3,11 @@
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::any::Any;
 
-use ::kext4::{Operation, Output};
+use ::kext4::{Operation, Output, RangeMode};
 use axfs_ng_vfs::{
-    FileNode, FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsFuture, VfsResult,
+    FileNode, FileRangeOperation, FileRangePlan, FileTime, FilesystemOps, InodeLock, Metadata,
+    MetadataUpdate, NodeFlags, NodeOps, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError,
+    VfsFuture, VfsResult,
 };
 
 use super::{Inode, wait};
@@ -26,7 +27,7 @@ impl NodeOps for Inode {
         self.identity.stat_sync()
     }
     fn writeback_policy(&self) -> VfsResult<axfs_ng_vfs::WritebackPolicy> {
-        Ok(self.policy)
+        Ok(super::writeback_policy(self.disk_flags))
     }
     fn len(&self) -> VfsResult<u64> {
         Ok(self.identity.stat_sync()?.size)
@@ -160,12 +161,30 @@ impl RegularFileOps for Inode {
             Ok(self.identity.stat().await?.size)
         })
     }
-    fn operate_range(
+    fn plan_range(
         &self,
-        offset: u64,
-        len: u64,
-        op: axfs_ng_vfs::FileRangeOperation,
-    ) -> VfsResult<()> {
+        size: u64,
+        bytes: core::ops::Range<u64>,
+        operation: FileRangeOperation,
+    ) -> VfsResult<FileRangePlan> {
+        let plan = range_mode(operation)
+            .plan(
+                self.fs().engine.core.geometry(),
+                size,
+                self.disk_flags,
+                bytes,
+            )
+            .map_err(|error| match error {
+                ::kext4::Error::Overflow => VfsError::FileTooLarge,
+                other => super::vfs_error(other),
+            })?;
+        Ok(FileRangePlan {
+            size: plan.size(),
+            affected: plan.affected(),
+        })
+    }
+
+    fn operate_range(&self, offset: u64, len: u64, op: FileRangeOperation) -> VfsResult<()> {
         wait(self.operate_range_async(offset, len, op))
     }
 
@@ -173,31 +192,17 @@ impl RegularFileOps for Inode {
         &self,
         offset: u64,
         len: u64,
-        op: axfs_ng_vfs::FileRangeOperation,
+        op: FileRangeOperation,
     ) -> VfsFuture<'_, ()> {
         Box::pin(async move {
-            use axfs_ng_vfs::{FileRangeOperation as RangeOp, PreallocationMode};
-            // A fallocate request must not inherit the unpublished tail of a
-            // cancelled write and subsequently lose it to asynchronous cleanup.
+            let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+            // No cancelled write may reclaim a new allocation as its own.
             let reservation = self.identity.reservations.queue_exclusive()?;
             reservation.drain_earlier().await;
-            let ino = self.number();
-            self.access_file(match op {
-                RangeOp::Allocate(mode) => Operation::Preallocate {
-                    ino,
-                    offset,
-                    len,
-                    keep_size: mode == PreallocationMode::KeepSize,
-                },
-                RangeOp::ZeroRange(mode) => Operation::ZeroRange {
-                    ino,
-                    offset,
-                    len,
-                    keep_size: mode == PreallocationMode::KeepSize,
-                },
-                RangeOp::PunchHole => Operation::PunchHole { ino, offset, len },
-                RangeOp::CollapseRange => Operation::CollapseRange { ino, offset, len },
-                RangeOp::InsertRange => Operation::InsertRange { ino, offset, len },
+            self.access_file(Operation::EditRange {
+                ino: self.number(),
+                bytes: offset..end,
+                mode: range_mode(op),
             })
             .await?;
             Ok(())
@@ -288,6 +293,22 @@ impl SymlinkOps for Inode {
             };
             String::from_utf8(bytes).map_err(|_| VfsError::InvalidData)
         })
+    }
+}
+
+fn range_mode(operation: FileRangeOperation) -> RangeMode {
+    use axfs_ng_vfs::PreallocationMode::KeepSize;
+
+    match operation {
+        FileRangeOperation::Allocate(mode) => RangeMode::Allocate {
+            keep_size: mode == KeepSize,
+        },
+        FileRangeOperation::ZeroRange(mode) => RangeMode::Zero {
+            keep_size: mode == KeepSize,
+        },
+        FileRangeOperation::PunchHole => RangeMode::PunchHole,
+        FileRangeOperation::CollapseRange => RangeMode::Collapse,
+        FileRangeOperation::InsertRange => RangeMode::Insert,
     }
 }
 

@@ -73,7 +73,7 @@ enum MountMode {
 // recovered root before a VFS identity or a timer can escape.
 struct ReadyVolume {
     engine: Arc<Engine>,
-    root_policy: WritebackPolicy,
+    root_flags: u32,
 }
 
 impl ReadyVolume {
@@ -90,7 +90,7 @@ impl ReadyVolume {
         }
         Ok(Self {
             engine,
-            root_policy: writeback_policy(root.flags),
+            root_flags: root.flags,
         })
     }
 
@@ -100,10 +100,7 @@ impl ReadyVolume {
         cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
-        let Self {
-            engine,
-            root_policy,
-        } = self;
+        let Self { engine, root_flags } = self;
         let readonly = engine.core.is_readonly();
         let timer = (!readonly && engine.core.superblock().features().has_journal())
             .then(|| runtime::JournalTimer::start(&engine))
@@ -119,7 +116,7 @@ impl ReadyVolume {
                 _timer: timer,
                 cached_writes: Default::default(),
                 this: weak.clone(),
-                root_policy,
+                root_flags,
                 root: Mutex::new_initialized(None),
                 identities: Mutex::new_initialized(BTreeMap::new()),
             });
@@ -129,7 +126,7 @@ impl ReadyVolume {
 }
 
 // The binding exposes no mutation of persistent inode flags. All aliases
-// can use this policy for the lifetime of the inode without a stat query.
+// use the same flags for range validation and writeback without a stat query.
 fn writeback_policy(flags: u32) -> WritebackPolicy {
     use ::kext4::disk::inode::{EXT4_DIRSYNC_FL, EXT4_SYNC_FL};
 
@@ -182,7 +179,7 @@ struct Ext4Filesystem {
     cached_writes: lifecycle::CachedWrites,
     readonly: bool,
     this: Weak<Self>,
-    root_policy: WritebackPolicy,
+    root_flags: u32,
     root: Mutex<Option<WeakDirEntry>>,
     identities: Mutex<BTreeMap<u32, Weak<Identity>>>,
 }
@@ -205,11 +202,11 @@ impl Ext4Filesystem {
         let reference = Reference::new(Some(parent), name.into());
         let identity = self.retain(metadata.ino);
         identity.size_hint.store(metadata.size, Ordering::Relaxed);
-        let policy = writeback_policy(metadata.flags);
+        let disk_flags = metadata.flags;
         let inode = |this| {
             Arc::new(Inode {
                 identity: identity.clone(),
-                policy,
+                disk_flags,
                 this,
             })
         };
@@ -218,7 +215,7 @@ impl Ext4Filesystem {
                 DirEntry::new_dir(|this| DirNode::new(inode(Some(this))), reference)
             }
             NodeType::RegularFile => {
-                DirEntry::new_file(FileNode::new(identity.regular_file(policy)), reference)
+                DirEntry::new_file(FileNode::new(identity.regular_file(disk_flags)), reference)
             }
             NodeType::Symlink => DirEntry::new_symlink(inode(None), reference),
             kind => DirEntry::new_special(
@@ -309,7 +306,7 @@ impl FilesystemOps for Ext4Filesystem {
             |this| {
                 DirNode::new(Arc::new(Inode {
                     identity,
-                    policy: self.root_policy,
+                    disk_flags: self.root_flags,
                     this: Some(this),
                 }))
             },
@@ -382,7 +379,7 @@ impl FilesystemOps for Ext4Filesystem {
 
 struct Inode {
     identity: Arc<Identity>,
-    policy: WritebackPolicy,
+    disk_flags: u32,
     this: Option<WeakDirEntry>,
 }
 
@@ -422,14 +419,14 @@ struct Identity {
 impl Identity {
     // All aliases must contribute to the backing FileNode reference count
     // used by the cache to distinguish last close from a detached live path.
-    fn regular_file(self: &Arc<Self>, policy: WritebackPolicy) -> Arc<Inode> {
+    fn regular_file(self: &Arc<Self>, disk_flags: u32) -> Arc<Inode> {
         let mut slot = self.file.lock();
         if let Some(file) = slot.upgrade() {
             return file;
         }
         let file = Arc::new(Inode {
             identity: self.clone(),
-            policy,
+            disk_flags,
             this: None,
         });
         *slot = Arc::downgrade(&file);

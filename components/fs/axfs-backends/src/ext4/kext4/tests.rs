@@ -162,6 +162,19 @@ async fn check_range_aliases(context: &FsContext) -> VfsResult<()> {
     file.preallocate_async(0, 3 * 4096, Mode::ExtendSize)
         .await?;
     assert_eq!(file.write_at_async(b"abcd", 4096).await?, 4);
+    // A malformed shift is an input error even when a mapped page would
+    // block a valid one. No flush or revocation should have started.
+    let ax_fs_ng::file::FileBackend::Cached(cache) = file.backend()? else {
+        return Err(VfsError::BadState);
+    };
+    let pin = cache.pin_cached_page(1)?;
+    assert_eq!(
+        direct
+            .operate_range_async(1, 4096, Range::CollapseRange)
+            .await,
+        Err(VfsError::InvalidInput)
+    );
+    drop(pin);
     let mut data = [0; 4];
     assert_eq!(direct.read_at_async(&mut data, 4096).await?, 4);
     assert_eq!(&data, b"abcd", "direct read missed a dirty alias");

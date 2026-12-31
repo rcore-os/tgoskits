@@ -161,11 +161,7 @@ impl Engine {
                 | Operation::SetXattr { .. }
                 | Operation::Write { .. }
                 | Operation::Append { .. }
-                | Operation::PunchHole { .. }
-                | Operation::ZeroRange { .. }
-                | Operation::CollapseRange { .. }
-                | Operation::InsertRange { .. }
-                | Operation::Preallocate { .. }
+                | Operation::EditRange { .. }
         ) {
             identity.writes.exclusive().await?
         } else {

@@ -4,8 +4,8 @@ use alloc::{string::String, sync::Arc};
 
 use axfs_ng_vfs::{
     FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
-    FileRangeOperation as VfsRangeOperation, NodeOps, PreallocationMode as VfsPreallocationMode,
-    RegularFileOps, SymlinkOps, VfsError, VfsResult,
+    FileRangeOperation as VfsRangeOperation, FileRangePlan, NodeOps,
+    PreallocationMode as VfsPreallocationMode, RegularFileOps, SymlinkOps, VfsError, VfsResult,
 };
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
@@ -80,6 +80,30 @@ impl RegularFileOps for Inode {
         self.mutate(|ext4| ext4.resize_inode(&mut resize))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
+    }
+
+    fn plan_range(
+        &self,
+        size: u64,
+        bytes: core::ops::Range<u64>,
+        operation: VfsRangeOperation,
+    ) -> VfsResult<FileRangePlan> {
+        // Writable rsext4 mounts exclude BIGALLOC. A shift must start and
+        // end on filesystem blocks, which can be smaller than cache pages.
+        let block = self.fs().block_size();
+        if matches!(
+            operation,
+            VfsRangeOperation::InsertRange | VfsRangeOperation::CollapseRange
+        ) && (!bytes.start.is_multiple_of(block) || !bytes.end.is_multiple_of(block))
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        let end = bytes.end;
+        let plan = operation.plan(size, bytes)?;
+        if plan.size.max(end).div_ceil(block) > u64::from(u32::MAX) {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(plan)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {
