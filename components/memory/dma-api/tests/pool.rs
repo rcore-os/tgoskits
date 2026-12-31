@@ -388,14 +388,23 @@ fn in_flight_drop_and_pool_quarantine_isolate_without_reuse_or_free() {
     assert_eq!(stats.available_slots, 1);
 
     // Explicit pool quarantine blocks new checkouts and precedes sync fast paths.
-    let live = pool.alloc().unwrap();
+    let mut local = pool.local();
+    let live = local.alloc().unwrap();
+    live.prepare_prefix_for_device(128).unwrap();
     pool.quarantine();
+    assert!(matches!(
+        live.mark_in_flight(),
+        Err(DmaAccessError::Quarantined)
+    ));
     assert!(matches!(
         live.prepare_prefix_for_device(0),
         Err(DmaAccessError::Quarantined)
     ));
     assert!(matches!(pool.alloc(), Err(DmaError::NoMemory)));
-    drop(live);
+    // Failed local recycling must not permanently pin unpublished memory.
+    drop(local.recycle(live).unwrap_err());
+    assert_eq!(pool.stats().quarantined_slots, 1);
+    drop(local);
     drop(pool);
 
     // Only the non-quarantined slot may be freed on pool drop.

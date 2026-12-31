@@ -117,8 +117,24 @@ impl PoolSlot {
         self.handoff.store(HANDOFF_CPU_OWNED, Ordering::Release);
     }
 
-    pub(super) fn set_in_flight(&self) {
-        self.handoff.store(HANDOFF_IN_FLIGHT, Ordering::Release);
+    /// Order admission against closure without taking the shared free-list lock.
+    /// The unique token owner has already checked that the slot is prepared.
+    fn publish_prepared(&self, closed: &AtomicBool) -> Result<(), DmaAccessError> {
+        // Pair with quarantine's close-then-scan. In the single SeqCst order,
+        // either this admission observes closure or the scan observes flight.
+        self.handoff.store(HANDOFF_IN_FLIGHT, Ordering::SeqCst);
+        if closed.load(Ordering::SeqCst) {
+            // No descriptor has been exposed. Never undo terminal isolation if
+            // the concurrent scan already claimed this slot.
+            let _ = self.handoff.compare_exchange(
+                HANDOFF_IN_FLIGHT,
+                HANDOFF_PREPARED,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+            return Err(DmaAccessError::Quarantined);
+        }
+        Ok(())
     }
 
     pub(super) fn mark_quarantined(&self) {
@@ -326,14 +342,24 @@ impl PoolShared {
         self.quarantined.load(Ordering::Acquire)
     }
 
+    pub(super) fn publish_prepared(&self, slot: &PoolSlot) -> Result<(), DmaAccessError> {
+        slot.publish_prepared(&self.quarantined)
+    }
+
     pub(super) fn quarantine(&self) {
-        self.quarantined.store(true, Ordering::Release);
+        self.quarantined.store(true, Ordering::SeqCst);
         for slot in &self.slots {
-            let state = slot.state.load(Ordering::Acquire);
-            if state == SLOT_CHECKED_OUT
-                && slot.handoff.load(Ordering::Acquire) == HANDOFF_IN_FLIGHT
+            if slot
+                .handoff
+                .compare_exchange(
+                    HANDOFF_IN_FLIGHT,
+                    HANDOFF_QUARANTINED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
             {
-                slot.mark_quarantined();
+                slot.state.store(SLOT_QUARANTINED, Ordering::Release);
             }
         }
     }
@@ -458,7 +484,8 @@ impl PoolShared {
     ) -> Result<(), DmaAccessError> {
         let slot = &self.slots[index];
         if slot.is_quarantined() || self.is_quarantined() {
-            slot.mark_quarantined();
+            // Refuse local reuse without pinning unpublished memory. Dropping
+            // the returned token still isolates any unretired DMA.
             return Err(DmaAccessError::Quarantined);
         }
         if slot.generation.load(Ordering::Acquire) != generation {
@@ -622,6 +649,22 @@ mod tests {
         assert_eq!(slot.try_checkout(), None);
         assert_eq!(slot.state.load(Ordering::Acquire), SLOT_RETIRED);
         assert_eq!(slot.generation.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn closure_between_preflight_and_publication_rejects_the_stale_admission() {
+        let slot = PoolSlot::uninit();
+        slot.set_prepared(128);
+        let closed = AtomicBool::new(false);
+        // The submitter saw Prepared and an open pool. Closure now scans
+        // past the still-unpublished slot before the submitter resumes.
+        assert_eq!(slot.handoff_state(), BufferHandoffState::Prepared);
+        closed.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            slot.publish_prepared(&closed),
+            Err(DmaAccessError::Quarantined)
+        ));
+        assert_eq!(slot.handoff_state(), BufferHandoffState::Prepared);
     }
 
     #[test]

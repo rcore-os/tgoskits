@@ -509,10 +509,7 @@ impl ContiguousBuffer {
             return Err(DmaAccessError::Quarantined);
         }
         match slot.handoff_state() {
-            BufferHandoffState::Prepared => {
-                slot.set_in_flight();
-                Ok(())
-            }
+            BufferHandoffState::Prepared => shared.publish_prepared(slot),
             BufferHandoffState::InFlight => Err(DmaAccessError::Busy),
             BufferHandoffState::Quarantined => Err(DmaAccessError::Quarantined),
             BufferHandoffState::CpuOwned => Err(DmaAccessError::InvalidArgument(
