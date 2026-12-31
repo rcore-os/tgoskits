@@ -72,6 +72,7 @@ impl From<DmaAccessError> for AdmitError {
 pub(super) fn mapping_error(error: DmaAccessError) -> BlitError {
     match error {
         DmaAccessError::Dma(DmaError::NoMemory) => BlitError::NoMemory,
+        DmaAccessError::Dma(DmaError::Unsupported(_)) => BlitError::Unsupported,
         DmaAccessError::IdExhausted => BlitError::IdExhausted,
         DmaAccessError::Closed | DmaAccessError::Quarantined => BlitError::Offline,
         _ => BlitError::Mapping,
@@ -493,8 +494,9 @@ mod tests {
     };
 
     use dma_api::{
-        CpuAccessModel, CpuMemoryType, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints,
-        DmaDeviceInfo, DmaMapHandle, DmaMemoryAccess, DmaOp, DmaSegment,
+        CpuAccessModel, CpuMemoryType, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding,
+        DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaMapHandle, DmaMemoryAccess,
+        DmaSegment, DmaStreaming,
     };
     use rdif_image::{ImageFormat, Modifier, PlaneLayout, Point, Size};
 
@@ -717,7 +719,7 @@ mod tests {
 
     struct TestOp;
 
-    impl DmaOp for TestOp {
+    unsafe impl DmaAllocation for TestOp {
         fn page_size(&self) -> usize {
             4096
         }
@@ -726,31 +728,35 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: `layout` is non-zero in tests; freed by `dealloc_contiguous`.
-            let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
+            let ptr =
+                NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             // SAFETY: `ptr` owns `layout` for the handle lifetime; mock backend uses
             // synthetic 32-bit direct address `0x1000_0000` without issuing DMA.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x1000_0000), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x1000_0000), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             // SAFETY: `handle` came from `alloc_contiguous` with matching `layout`.
             unsafe { alloc::alloc::dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestOp {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -761,8 +767,14 @@ mod tests {
             Err(DmaError::MappingFailed)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for TestOp {}
+
+    impl DmaCache for TestOp {}
 
     struct TestStorage {
         _bytes: alloc::vec::Vec<u8>,

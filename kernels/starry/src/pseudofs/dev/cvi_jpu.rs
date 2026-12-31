@@ -159,6 +159,7 @@ fn map_decode_error(error: &JpuDecodeError) -> StarryError {
     match error {
         JpuDecodeError::Layout(error) => map_layout_error(*error),
         JpuDecodeError::Dma(DmaError::NoMemory) => StarryError::NoMemory,
+        JpuDecodeError::Dma(DmaError::Unsupported(_)) => StarryError::OperationNotSupported,
         JpuDecodeError::Dma(_) => StarryError::Io,
         JpuDecodeError::Timeout => StarryError::TimedOut,
         JpuDecodeError::Poisoned

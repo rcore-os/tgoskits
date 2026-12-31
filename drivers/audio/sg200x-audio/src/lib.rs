@@ -13,6 +13,7 @@ use core::{
 };
 
 pub use dma_api::DeviceDma;
+use dma_api::DmaConstraints;
 pub use mmio_api::Mmio;
 use rdif_audio::{
     AudioDevice, Config, Control, ControlStep, DataGroup, Direction, DriverGeneric, Finish, Format,
@@ -179,9 +180,7 @@ impl<L: AudioLocks> Sg200xAudio<L> {
         io_fence();
         registers.channel.initialize()?;
         let frontend = frontend::Frontend::new(adc, dac, mclk, aiao, crg, reset, oscillator_hz);
-        let mut constraints = allocator.info().constraints();
-        constraints.addr_mask &= u64::from(u32::MAX);
-        let allocator = allocator.with_constraints(constraints);
+        let allocator = allocator.with_constraints(DmaConstraints::new(u64::from(u32::MAX)));
         Ok(Self {
             locks: core::marker::PhantomData,
             capture: Capture {

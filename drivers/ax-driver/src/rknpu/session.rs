@@ -1108,33 +1108,37 @@ mod tests {
     fn test_device() -> DeviceDma {
         use core::num::NonZeroU64;
 
-        use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaOp};
+        use dma_api::{
+            DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+            DmaDomainId, DmaStreaming,
+        };
         struct DummyOp;
-        impl DmaOp for DummyOp {
+        unsafe impl DmaAllocation for DummyOp {
             fn page_size(&self) -> usize {
                 4096
-            }
-            fn domain_id(&self) -> DmaDomainId {
-                DmaDomainId::Translated(NonZeroU64::new(1).unwrap())
             }
             unsafe fn alloc_contiguous(
                 &self,
                 _: DmaConstraints,
                 _: core::alloc::Layout,
-            ) -> Option<dma_api::DmaAllocHandle> {
-                None
+            ) -> Result<dma_api::DmaAllocHandle, DmaError> {
+                Err(DmaError::NoMemory)
             }
-            unsafe fn dealloc_contiguous(&self, _: dma_api::DmaAllocHandle) {}
+            unsafe fn dealloc_contiguous(&self, _: dma_api::DmaAllocHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
             unsafe fn alloc_coherent(
                 &self,
                 _: DmaConstraints,
                 _: core::alloc::Layout,
-            ) -> Option<dma_api::DmaAllocHandle> {
-                None
+            ) -> Result<dma_api::DmaAllocHandle, DmaError> {
+                Err(DmaError::NoMemory)
             }
             unsafe fn dealloc_coherent(&self, _: dma_api::DmaAllocHandle) -> Result<(), DmaError> {
                 Err(DmaError::CoherentReleaseFailed)
             }
+        }
+        unsafe impl DmaStreaming for DummyOp {
             unsafe fn map_streaming(
                 &self,
                 _: DmaConstraints,
@@ -1144,11 +1148,16 @@ mod tests {
             ) -> Result<dma_api::DmaMapHandle, DmaError> {
                 Err(DmaError::MappingFailed)
             }
-            unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {}
-            fn flush(&self, _: core::ptr::NonNull<u8>, _: usize) {}
-            fn invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
-            fn flush_invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+            unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
         }
+        impl DmaBinding for DummyOp {
+            fn domain_id(&self) -> DmaDomainId {
+                DmaDomainId::Translated(NonZeroU64::new(1).unwrap())
+            }
+        }
+        impl DmaCache for DummyOp {}
         let info = DmaDeviceInfo::new(
             DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
             DmaCoherency::Coherent,

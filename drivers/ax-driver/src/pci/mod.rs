@@ -28,7 +28,7 @@ use dma_api::DeviceDma;
 ))]
 use dma_api::DmaCoherency;
 #[cfg(feature = "arm-smmu-v3")]
-use dma_api::DmaOp;
+use dma_api::DmaBinding;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
