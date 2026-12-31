@@ -78,6 +78,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
     crate::mm::spawn_reclaimer_task();
+    crate::pseudofs::proc::spawn_loadavg_sampler();
     #[cfg(feature = "usb")]
     pseudofs::usbfs::start_event_pump();
 

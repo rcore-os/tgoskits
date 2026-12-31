@@ -1,9 +1,10 @@
 //! `/proc/loadavg` — 1/5/15-minute runnable-task load averages.
 //!
-//! A detached sampler thread reweights fixed-point averages every five
-//! seconds; the read path only renders the current snapshot. The values
-//! follow Linux semantics (an exponentially decayed runnable count), and
-//! the math stays integer-only because kernel context must not touch the
+//! A sampler thread spawned from boot (`boot::init`) reweights fixed-point
+//! exponentially-decayed averages every five seconds; the read path only
+//! renders the current snapshot, so a late first read still observes the
+//! history accumulated since boot, matching Linux's `avenrun` behaviour.
+//! The math stays integer-only because kernel context must not touch the
 //! floating-point unit.
 
 use core::{
@@ -17,12 +18,12 @@ use ax_std::thread;
 use ax_time::monotonic_time;
 
 use crate::sync::Mutex;
-use crate::task::tasks;
+use crate::task::{UserTaskRef, tasks};
 
 /// Seconds between samples, matching Linux's five-second load clock.
 const SAMPLE_SECS: u64 = 5;
-/// Per-sample weight for each window: `round((1 - exp(-5 / window)) * SCALE)`
-/// for the 60s, 300s and 900s windows, in Q12.
+/// Per-sample weight for each window: `round((1 - exp(-5 / T)) * 4096)`
+/// with T = 60s, 300s, 900s, giving `329`, `68`, `23` (Q12 fractions).
 const WEIGHT: [u64; 3] = [329, 68, 23];
 /// Q12 scale of [`WEIGHT`].
 const WEIGHT_SCALE: u64 = 1 << 12;
@@ -40,7 +41,7 @@ static STATE: LazyInit<Mutex<LoadAvg>> = LazyInit::new();
 struct LoadAvg {
     /// Monotonic seconds of the most recent sample.
     last: u64,
-    /// Q12 averages for the 1/5/15-minute windows.
+    /// Q24 averages for the 1/5/15-minute windows.
     loads: [u64; 3],
 }
 
@@ -66,9 +67,11 @@ fn split(value: u64) -> (u64, u64) {
     (value >> 24, ((value & frac_mask) * 100) >> 24)
 }
 
-fn runnable_count() -> u64 {
-    tasks()
-        .iter()
+/// Counts tasks that count toward the load average. Shared with the
+/// `/proc/loadavg` read path so the sampler and the printed `running`
+/// column can never drift apart.
+pub(super) fn count_runnable(all: &[UserTaskRef]) -> u64 {
+    all.iter()
         .filter(|task| {
             matches!(
                 task.state(),
@@ -87,30 +90,54 @@ fn state() -> &'static Mutex<LoadAvg> {
     })
 }
 
-/// Spawns the five-second sampler at most once; later calls are no-ops.
-fn ensure_sampler() {
+/// Spawns the five-second sampler once, from boot. A failed spawn clears
+/// the guard so a later call may retry instead of leaving the file
+/// permanently stuck at zero.
+pub(crate) fn spawn_sampler() {
     if SAMPLER_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _handle = thread::spawn(|| loop {
-        thread::sleep(Duration::from_secs(SAMPLE_SECS));
-        let now = monotonic_time().as_secs();
-        let n = runnable_count();
-        let mut guard = state().lock();
-        let elapsed = now.saturating_sub(guard.last);
-        guard.loads = step(guard.loads, n, elapsed);
-        guard.last = now;
-    });
-    // Dropping the handle detaches the sampler.
+    let _state = state();
+    let spawned = thread::Builder::new()
+        .spawn(|| loop {
+            thread::sleep(Duration::from_secs(SAMPLE_SECS));
+            let now = monotonic_time().as_secs();
+            let n = count_runnable(&tasks());
+            let mut guard = state().lock();
+            let elapsed = now.saturating_sub(guard.last);
+            guard.loads = step(guard.loads, n, elapsed);
+            guard.last = now;
+        })
+        .is_ok();
+    if !spawned {
+        SAMPLER_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Q24 snapshot of the three averages (zeros before the first sample).
+fn snapshot() -> [u64; 3] {
+    STATE
+        .get()
+        .map(|state| state.lock().loads)
+        .unwrap_or([0; 3])
+}
+
+/// Averages in Q16 (Linux `SI_LOAD_SHIFT`) for the `sysinfo(2)` syscall,
+/// which shares the `avenrun` state with `/proc/loadavg`.
+pub(super) fn loads_q16() -> [u64; 3] {
+    snapshot().map(|load| load >> 8)
 }
 
 /// Renders `/proc/loadavg` as `av1 av5 av15 running/total 1`.
 pub(super) fn render(running: u64, total: u64) -> alloc::string::String {
-    ensure_sampler();
-    let guard = state().lock();
-    let (a1, f1) = split(guard.loads[0]);
-    let (a5, f5) = split(guard.loads[1]);
-    let (a15, f15) = split(guard.loads[2]);
+    format_loads(&snapshot(), running, total)
+}
+
+/// Pure renderer: Q24 averages plus the task counts, in Linux layout.
+fn format_loads(loads: &[u64; 3], running: u64, total: u64) -> alloc::string::String {
+    let (a1, f1) = split(loads[0]);
+    let (a5, f5) = split(loads[1]);
+    let (a15, f15) = split(loads[2]);
     alloc::format!("{a1}.{f1:02} {a5}.{f5:02} {a15}.{f15:02} {running}/{total} 1\n")
 }
 
@@ -158,5 +185,21 @@ mod tests {
     fn split_reports_hundredths() {
         assert_eq!(split(LOAD_SCALE * 2 + LOAD_SCALE / 4), (2, 25));
         assert_eq!(split(0), (0, 0));
+    }
+
+    /// The renderer itself must emit the Linux layout from live averages;
+    /// a hardcoded `"0.00 0.00 0.00"` cannot satisfy this.
+    #[test]
+    fn format_loads_renders_linux_layout() {
+        let loads = [
+            LOAD_SCALE * 2 + LOAD_SCALE / 4,
+            LOAD_SCALE / 3,
+            LOAD_SCALE / 8,
+        ];
+        assert_eq!(
+            format_loads(&loads, 4, 9),
+            "2.25 0.33 0.12 4/9 1\n"
+        );
+        assert_eq!(format_loads(&[0; 3], 1, 1), "0.00 0.00 0.00 1/1 1\n");
     }
 }
