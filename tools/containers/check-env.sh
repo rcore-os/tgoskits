@@ -49,6 +49,7 @@ for arch in x86_64 aarch64 riscv64 loongarch64; do
         "$temporary/hello.rs" -o "$temporary/hello-rust"
     "qemu-$arch-static" "$temporary/hello-rust" | grep -Fx container-rust-ok
 done
+printf '%s\n' "$installed_targets" | grep -Fx riscv32imac-unknown-none-elf
 printf '%s\n' "$installed_targets" | grep -Fx x86_64-unknown-uefi
 command -v qemu-system-riscv32
 echo 'Container host prerequisites passed'
