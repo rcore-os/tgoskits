@@ -382,3 +382,134 @@ fn test_parent_directory_timestamps_follow_entry_changes() {
     );
     assert!(inode_version(&new_parent_after_move) > inode_version(&new_parent_before_move));
 }
+
+struct ControllableClockDevice {
+    data: Vec<u8>,
+    block_size: u32,
+    clock: std::rc::Rc<Cell<(i64, u32)>>,
+}
+
+impl ControllableClockDevice {
+    fn new(size: usize, clock: std::rc::Rc<Cell<(i64, u32)>>) -> Self {
+        Self {
+            data: vec![0; size],
+            block_size: BLOCK_SIZE as u32,
+            clock,
+        }
+    }
+}
+
+impl BlockIo for ControllableClockDevice {
+    fn read(&mut self, buffer: &mut [u8], sector: rsext4::SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.as_usize()? * self.block_size as usize;
+        let end = start + buffer.len();
+        if end > self.data.len() {
+            return Err(Ext4Error::block_out_of_range(
+                sector.to_u32()?,
+                (self.data.len() / self.block_size as usize) as u64,
+            ));
+        }
+        buffer.copy_from_slice(&self.data[start..end]);
+        Ok(())
+    }
+
+    fn write(&mut self, buffer: &[u8], sector: rsext4::SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.as_usize()? * self.block_size as usize;
+        let end = start + buffer.len();
+        if end > self.data.len() {
+            return Err(Ext4Error::block_out_of_range(
+                sector.to_u32()?,
+                (self.data.len() / self.block_size as usize) as u64,
+            ));
+        }
+        self.data[start..end].copy_from_slice(buffer);
+        Ok(())
+    }
+
+    fn geometry(&self) -> rsext4::DeviceGeometry {
+        rsext4::DeviceGeometry::new(
+            self.block_size,
+            (self.data.len() / self.block_size as usize) as u64,
+        )
+    }
+
+    fn capabilities(&self) -> rsext4::DeviceCapabilities {
+        rsext4::DeviceCapabilities {
+            read_only: false,
+            flush: true,
+            ..rsext4::DeviceCapabilities::default()
+        }
+    }
+
+    fn flush(&mut self) -> rsext4::Ext4Result<()> {
+        Ok(())
+    }
+}
+
+impl rsext4::Clock for ControllableClockDevice {
+    fn now(&self) -> Ext4Result<Ext4Timestamp> {
+        let (sec, nsec) = self.clock.get();
+        Ok(Ext4Timestamp::new(sec, nsec))
+    }
+}
+
+#[test]
+fn test_same_second_read_deduplicates_atime_unless_behind_mtime_or_ctime() {
+    let clock = std::rc::Rc::new(Cell::new((1_700_000_100, 100)));
+    let device = ControllableClockDevice::new(100 * 1024 * 1024, std::rc::Rc::clone(&clock));
+    let mut dev = Jbd2Dev::initial_jbd2dev(0, device, true);
+    mkfs(&mut dev).expect("mkfs failed");
+    let mut fs = Ext4FileSystem::mount(&mut dev).expect("mount failed");
+
+    mkfile(&mut dev, &mut fs, "/same_sec", Some(b"hello"), None).expect("mkfile failed");
+    let initial = get_file_inode(&mut fs, &mut dev, "/same_sec")
+        .expect("lookup failed")
+        .expect("missing file")
+        .1;
+    assert_eq!(
+        initial.atime_ts(INODE_SIZE),
+        Ext4Timestamp::new(1_700_000_100, 100)
+    );
+
+    // 1. Same-second read when atime >= mtime and atime >= ctime skips updating atime.
+    clock.set((1_700_000_100, 500));
+    let data = read_file(&mut dev, &mut fs, "/same_sec", MAXIMUM_READ_BYTES).expect("read failed");
+    assert_eq!(data, b"hello");
+    let after_same_sec_read = get_file_inode(&mut fs, &mut dev, "/same_sec")
+        .expect("lookup failed")
+        .expect("missing file")
+        .1;
+    assert_eq!(
+        after_same_sec_read.atime_ts(INODE_SIZE),
+        Ext4Timestamp::new(1_700_000_100, 100)
+    );
+
+    // 2. Same-second write advances mtime/ctime; subsequent read in the same second must advance atime.
+    clock.set((1_700_000_100, 600));
+    write_file(&mut dev, &mut fs, "/same_sec", 0, b"HELLO").expect("write failed");
+    clock.set((1_700_000_100, 700));
+    let data = read_file(&mut dev, &mut fs, "/same_sec", MAXIMUM_READ_BYTES).expect("read failed");
+    assert_eq!(data, b"HELLO");
+    let after_write_read = get_file_inode(&mut fs, &mut dev, "/same_sec")
+        .expect("lookup failed")
+        .expect("missing file")
+        .1;
+    assert_eq!(
+        after_write_read.atime_ts(INODE_SIZE),
+        Ext4Timestamp::new(1_700_000_100, 700)
+    );
+
+    // 3. Same-second chmod advances ctime only; subsequent read in the same second must advance atime.
+    clock.set((1_700_000_100, 800));
+    chmod(&mut dev, &mut fs, "/same_sec", 0o644).expect("chmod failed");
+    clock.set((1_700_000_100, 900));
+    let _ = read_file(&mut dev, &mut fs, "/same_sec", MAXIMUM_READ_BYTES).expect("read failed");
+    let after_chmod_read = get_file_inode(&mut fs, &mut dev, "/same_sec")
+        .expect("lookup failed")
+        .expect("missing file")
+        .1;
+    assert_eq!(
+        after_chmod_read.atime_ts(INODE_SIZE),
+        Ext4Timestamp::new(1_700_000_100, 900)
+    );
+}
