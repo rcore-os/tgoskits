@@ -216,11 +216,10 @@ fn run_decode(
     let dma = jpeg::dma().map_err(map_jpeg_err)?;
     // Declare `fd_mappings` before taking `engine` so any early return (including
     // `StopUnconfirmed`) releases the lock before dropping `DmaMapping` handles.
-    let mut fd_mappings: alloc::vec::Vec<(u32, DmaMapping, usize, DmaDirection)> =
-        alloc::vec::Vec::new();
-    fd_mappings
-        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
-        .map_err(|_| VfsError::NoMemory)?;
+    let mut fd_mappings = heapless::Vec::<
+        (u32, DmaMapping, usize, DmaDirection),
+        { registers::ADDR_REG_INDICES.len() },
+    >::new();
     let mut engine = engine.lock();
     if engine.is_none() {
         let capacity = core::num::NonZeroUsize::new(registers::ADDR_REG_INDICES.len())
@@ -261,7 +260,10 @@ fn run_decode(
             resolve_contiguous_dmabuf(c_int::try_from(fd).map_err(|_| VfsError::InvalidInput)?)
                 .ok_or(VfsError::InvalidInput)?;
         let mapping = file.jpeg_mapping(&running.dma).map_err(map_access_error)?;
-        fd_mappings.push((fd, mapping, file.size(), direction));
+        // At most one new mapping per address register, even before deduplication.
+        fd_mappings
+            .push((fd, mapping, file.size(), direction))
+            .expect("one slot reserved per JPEG address register");
     }
 
     let (result, readback) = submit_resolved_decode(
@@ -349,18 +351,16 @@ where
     if fd_mappings.is_empty() {
         return Err(VfsError::InvalidInput);
     }
-    let mut requests = alloc::vec::Vec::new();
-    requests
-        .try_reserve_exact(fd_mappings.len())
-        .map_err(|_| VfsError::NoMemory)?;
+    let mut requests = heapless::Vec::<_, { registers::ADDR_REG_INDICES.len() }>::new();
     for (_, mapping, _, direction) in fd_mappings {
-        requests.push((mapping, *direction));
+        requests
+            .push((mapping, *direction))
+            .map_err(|_| VfsError::InvalidInput)?;
     }
     let prepared = engine
         .pool
         .prepare_batch(&requests)
         .map_err(map_access_error)?;
-    drop(requests);
     command
         .resolve_addresses_strict(|fd| {
             let (index, (_, _, size, _)) = fd_mappings

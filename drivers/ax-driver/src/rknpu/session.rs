@@ -73,6 +73,7 @@ pub(super) struct Session {
     iommu: Option<Arc<RockchipIommuDomain>>,
     pool: DmaAccessPool,
     registrations: Vec<Registration>,
+    snapshot_storage: Vec<Arc<RegisteredBuffer>>,
     inflight: Option<InFlight>,
     stats: Arc<SessionStats>,
 }
@@ -133,6 +134,7 @@ impl Session {
             iommu,
             pool,
             registrations: Vec::new(),
+            snapshot_storage: Vec::new(),
             inflight: None,
             stats: Arc::try_new(SessionStats::default()).map_err(|_| DmaError::NoMemory)?,
         })
@@ -209,6 +211,11 @@ impl Session {
         });
         self.stats.register();
         Ok(view)
+    }
+
+    pub(super) fn lend_snapshot_storage(&mut self, empty: &mut Vec<Arc<RegisteredBuffer>>) {
+        debug_assert!(empty.is_empty());
+        mem::swap(&mut self.snapshot_storage, empty);
     }
 
     pub(super) unsafe fn submit(
@@ -296,6 +303,21 @@ impl Session {
             )));
         }
         Ok(*segment)
+    }
+
+    pub(super) fn recycle_snapshot(
+        session: &Mutex<Self>,
+        mut released: Vec<Arc<RegisteredBuffer>>,
+    ) {
+        // Last references can tear down mappings or re-enter the driver. Only
+        // recycle empty storage, and never wait for another submitter to finish.
+        released.clear();
+        if released.capacity() != 0
+            && let Some(mut state) = session.try_lock()
+            && state.snapshot_storage.capacity() < released.capacity()
+        {
+            mem::swap(&mut state.snapshot_storage, &mut released);
+        }
     }
 
     fn retire(&mut self, released: &mut Vec<Arc<RegisteredBuffer>>) -> Result<(), Error> {
@@ -472,6 +494,8 @@ fn poll_late_completion(
             if state.check_iommu().is_ok() && state.retire(&mut released).is_ok() {
                 info!("RK3588 NPU retired DMA batch after late completion");
             }
+            drop(state);
+            Session::recycle_snapshot(session, released);
             KernelTimerAction::Complete
         }
         Err(RknpuError::DeviceBusy) if !now.reached(deadline) => {

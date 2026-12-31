@@ -130,12 +130,17 @@ pub fn register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Er
 /// isolate producers either.
 pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
     let session = device_session()?;
+    // Declare before the guard so even unwinding drops the guard first.
     let mut snapshot = Vec::new();
     let mut state = session.try_lock().ok_or(Error::Busy)?;
     state.check_admission()?;
+    state.lend_snapshot_storage(&mut snapshot);
     // SAFETY: the caller authorizes raw access and accounts for unregistered
     // storage; the session retains all registered storage across publication.
-    unsafe { state.submit(&session, args, tasks, &mut snapshot) }
+    let result = unsafe { state.submit(&session, args, tasks, &mut snapshot) };
+    drop(state);
+    Session::recycle_snapshot(&session, snapshot);
+    result
 }
 
 /// Resolves the core mask for task descriptor validation before submission.
