@@ -22,7 +22,10 @@ struct vt_stat { unsigned short v_active, v_signal, v_state; };
 struct vt_mode { char mode, waitv; short relsig, acqsig, frsig; };
 
 #define CHECK(expr) do { if (!(expr)) { \
-    printf("VT_FAILED line=%d errno=%d\n", __LINE__, errno); \
+    int error = errno; \
+    printf("VT_ASSERT line=%d errno=%d: %s\n", __LINE__, error, #expr); \
+    fflush(stdout); \
+    printf("VT_FAILED line=%d errno=%d\n", __LINE__, error); \
     return 1; \
 } } while (0)
 #define VT(fd, op, arg) syscall(SYS_ioctl, fd, op, arg)
