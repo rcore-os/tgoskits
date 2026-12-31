@@ -381,9 +381,9 @@ impl ProcDirOps for NetDir {
             ThreadDirectoryKind::Process => thread.proc_data.identity(),
             ThreadDirectoryKind::Thread => thread.pid_identity(),
         };
-        let namespaces = thread.proc_data.namespace_snapshot();
-        let network = NetNamespaceView::new(namespaces.net_ns.clone());
-        access.defer_drop(namespaces);
+        let network = NetNamespaceView::new(thread.network_namespace());
+        // A failed lookup must not retire the last device under the VFS lock.
+        access.defer_drop(network.clone());
         let (identity, owner) = network.proc_metadata();
         let node = self.inodes.node(
             &pid,

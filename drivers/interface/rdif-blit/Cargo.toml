@@ -9,6 +9,7 @@ repository.workspace = true
 version = "0.1.0"
 
 [dependencies]
+ax-operation.workspace = true
 rdif-base.workspace = true
 rdif-image.workspace = true
 thiserror.workspace = true

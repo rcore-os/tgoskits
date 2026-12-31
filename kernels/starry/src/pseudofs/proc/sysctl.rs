@@ -308,7 +308,66 @@ const SYSCTL_MQUEUE: &[SysctlEntry] = &[
     )),
 ];
 
-const SYSCTL_NET: &[SysctlEntry] = &[sysctl_entry!("core", |fs| sysctl_dir(fs, SYSCTL_NET_CORE))];
+fn ping_group_range(fs: &Arc<SimpleFs>) -> Arc<SimpleFile> {
+    let network = crate::namespace::NetNamespaceView::current();
+    proc_file(
+        fs.clone(),
+        0o644,
+        RwFile::new(move |req| {
+            let task = current_user_task();
+            let cred = task.as_thread().cred();
+            match req {
+                SimpleFileOperation::Read => {
+                    let (low, high) = network.ping_groups();
+                    let (first, last) = {
+                        let ns = cred.user_namespace().lock_irqsave();
+                        (
+                            ns.project_kernel_gid(low).unwrap_or(65534),
+                            ns.project_kernel_gid(high).unwrap_or(65534),
+                        )
+                    };
+                    Ok(Some(format!("{first}\t{last}\n").into_bytes()))
+                }
+                SimpleFileOperation::Write(data) => {
+                    if !cred.has_cap_in(&network.owner(), linux_raw_sys::general::CAP_NET_ADMIN) {
+                        return Err(VfsError::OperationNotPermitted);
+                    }
+                    if data.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut words = core::str::from_utf8(data)
+                        .map_err(|_| VfsError::InvalidInput)?
+                        .split_ascii_whitespace();
+                    let mut gid = || {
+                        let value = words
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|&v| v != u32::MAX)
+                            .ok_or(VfsError::InvalidInput)?;
+                        cred.user_namespace()
+                            .lock_irqsave()
+                            .to_kernel_gid(value)
+                            .ok_or(VfsError::InvalidInput)
+                    };
+                    let first = gid()?;
+                    let last = gid()?;
+                    if words.next().is_some() {
+                        return Err(VfsError::InvalidInput);
+                    }
+                    network.set_ping_groups(first, last);
+                    Ok(None)
+                }
+            }
+        }),
+    )
+}
+
+const SYSCTL_NET: &[SysctlEntry] = &[
+    sysctl_entry!("core", |fs| sysctl_dir(fs, SYSCTL_NET_CORE)),
+    sysctl_entry!("ipv4", |fs| sysctl_dir(fs, SYSCTL_NET_IPV4)),
+];
+const SYSCTL_NET_IPV4: &[SysctlEntry] =
+    &[sysctl_entry!("ping_group_range", |fs| ping_group_range(fs))];
 const SYSCTL_NET_CORE: &[SysctlEntry] = &[sysctl_readonly!("somaxconn", "4096\n")];
 
 const SYSCTL_USER: &[SysctlEntry] = &[

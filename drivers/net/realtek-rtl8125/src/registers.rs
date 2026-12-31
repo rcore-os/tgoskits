@@ -56,10 +56,6 @@ pub fn irq_has_link_change(value: u32) -> bool {
     value & INTR::LINK_CHANGE::SET.value != 0
 }
 
-pub fn irq_has_rx_overflow(value: u32) -> bool {
-    value & (INTR::RX_OVERFLOW::SET.value | INTR::RX_FIFO_OVERFLOW::SET.value) != 0
-}
-
 register_structs! {
     Registers {
         (0x0000 => mac0: ReadWrite<u32>),
@@ -113,6 +109,7 @@ register_structs! {
 
 register_bitfields! {u8,
     CHIP_CMD [
+        STOP_REQ OFFSET(7) NUMBITS(1) [],
         RESET OFFSET(4) NUMBITS(1) [],
         RX_ENABLE OFFSET(3) NUMBITS(1) [],
         TX_ENABLE OFFSET(2) NUMBITS(1) []
@@ -252,8 +249,22 @@ impl Regs {
         self.regs().cfg9346.set(CONFIG_WRITE_ENABLE_LOCKED);
     }
 
+    pub fn close_rx(&self) {
+        let config = &self.regs().rx_config;
+        config.set(config.get() & !0x3f);
+    }
+
+    pub fn request_stop(&self) {
+        self.regs().chip_cmd.modify(CHIP_CMD::STOP_REQ::SET);
+    }
+
+    pub fn rtl8125b_fifo_empty(&self) -> bool {
+        // On MAC version 63 IntrMitigate also reports FIFO status.
+        self.regs().intr_mitigate.get() & 0x0103 == 0x0103
+    }
+
     pub fn request_reset(&self) {
-        self.regs().chip_cmd.modify(CHIP_CMD::RESET::SET);
+        self.regs().chip_cmd.write(CHIP_CMD::RESET::SET);
     }
 
     pub fn reset_pending(&self) -> bool {
@@ -455,7 +466,11 @@ impl Regs {
             | u64::from(self.regs().rx_desc_addr_low.get())
     }
 
-    pub fn poll_tx(&self) {
+    pub fn poll_tx(&self, index: usize) {
+        if index == 1 {
+            self.regs().tx_poll_8125.set(2);
+            return;
+        }
         self.regs()
             .tx_poll_8125
             .write(TX_POLL::NORMAL_PRIORITY::SET);
@@ -588,5 +603,69 @@ impl Regs {
                 .cast::<u32>()
                 .write_volatile(value);
         }
+    }
+}
+
+impl Regs {
+    pub fn configure_msix(&self) {
+        self.write8_at(0x34, self.read8_at(0x34) | 1);
+        self.mask_vectors(u32::MAX);
+        self.ack_vectors(u32::MAX);
+        self.commit();
+    }
+
+    pub fn mask_vectors(&self, mask: u32) {
+        self.write32_at(0xd00, mask);
+    }
+
+    pub fn ack_vectors(&self, mask: u32) {
+        self.write32_at(0xd04, mask);
+    }
+
+    pub fn arm_vectors(&self, mask: u32) {
+        self.write32_at(0xd0c, mask);
+    }
+
+    pub fn pending_vectors(&self, mask: u32) -> u32 {
+        // SAFETY: ISR V2 is aligned and within the mapped RTL8125B BAR.
+        unsafe { self.raw_base().add(0xd04).cast::<u32>().read_volatile() & mask }
+    }
+
+    pub fn configure_rss_pair(&self, tx: Option<u64>, rx: u64) {
+        self.regs().cplus_cmd.modify(CPLUS_CMD::RX_CHKSUM::SET);
+        if let Some(tx) = tx {
+            self.write32_at(0x2104, (tx >> 32) as u32);
+            self.write32_at(0x2100, tx as u32);
+        }
+        self.write32_at(0x4004, (rx >> 32) as u32);
+        self.write32_at(0x4000, rx as u32);
+        self.write16_at(0x4800, (self.read16_at(0x4800) & !0x1c) | 4);
+        self.regs().rx_config.set(self.read_rx_config() | (1 << 24));
+        // Standard Toeplitz test key, packed little-endian as required by
+        // the key registers. Use a stable mapping across link changes.
+        let key = [
+            0xda565a6d, 0xc20e5b25, 0x3d256741, 0xb08fa343, 0xcb2bcad0, 0xb4307bae, 0xa32dcb77,
+            0x0cf23080, 0x3bb7426a, 0xfa01acbe,
+        ];
+        for (index, word) in key.into_iter().enumerate() {
+            self.write32_at(0x4600 + index * 4, word);
+        }
+        for index in 0..32 {
+            self.write32_at(0x4700 + index * 4, 0x01000100);
+        }
+        // Two queues, 128 indirection entries, TCP/UDP and IPv4/IPv6.
+        self.write32_at(0x4500, (1 << 16) | (7 << 11) | (7 << 8) | 0x3f);
+    }
+}
+
+#[cfg(test)]
+impl Regs {
+    pub(super) fn simulate_fifo_status(&self, mcu: u8, intr_mitigate: u16) {
+        self.regs().mcu.set(mcu);
+        self.regs().intr_mitigate.set(intr_mitigate);
+    }
+
+    pub(super) fn simulate_reset_complete(&self) {
+        self.regs().chip_cmd.set(0);
     }
 }

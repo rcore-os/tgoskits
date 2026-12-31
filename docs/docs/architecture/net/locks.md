@@ -5,205 +5,52 @@ sidebar_label: "锁与并发"
 
 # 锁与并发
 
-`ax-net` 的并发设计不是“给完整网卡对象加一把大锁”，而是把执行权拆成三个互不
-重入的 owner：hard IRQ endpoint、fixed-CPU queue executor、唯一 protocol executor。
-跨 owner 只发布原子状态、generation 或 move-only token。
+审查锁顺序时，应分别跟踪设备服务、协议分片和套接字读者。一个请求可能先后触及三者。
 
-详细状态机见[队列级 NAPI 运行时](queue-napi-runtime.md)，设备数据路径见
-[多设备实现](devices.md)。
+## 1. 设备归属
 
-## 1. Execution owner
+`namespace::worker::register` 向每个工作线程移交一份 `OwnedSpace`。线程独占其中的 `Service`，直接调用路由器、设备端口和 DHCP 客户端。命名空间保存各线程的命令与报文入口，不保存可供其他线程借用的设备服务。
 
-| 执行域 | 独占对象 | 可以进入 | 禁止进入 |
-| --- | --- | --- | --- |
-| hard IRQ callback | move-only `NetHardIrqEndpoint` | bounded mask/ack/status snapshot，group atomic publish | DMA payload、allocation、sleep lock、smoltcp、任意 waker、transport spin |
-| `net-queue-cpuN` | 该 CPU 的 `NetPollGroup` queue/control endpoints | DMA reclaim/refill、TX submit/completion、budget、backpressure、rearm、Wi-Fi transaction | `Service`、`SocketSet`、其它 CPU 的 queue |
-| `net-protocol` | `Service`、smoltcp `Interface`、全局 `SocketSet`、Router、DHCP | socket protocol、route、ARP frame port、readiness wake | hardware queue/MMIO/SDIO |
-| socket caller | 自身 socket state 与 wait object | mutate socket 后 `request_poll()`，等待 readiness/generation | 直接执行 smoltcp poll、直接访问 queue/control endpoint |
+### 1.1 命令与报文
 
-硬性 CPU 不变量：
+物理设备按枚举顺序轮流分给各线程。回环和动态创建的 TUN、TAP 由线程 0 负责。地址变更等命令使用独立的回复通道，调用者不能持有执行命令需要的锁，也不能从同一工作线程回调中等待自己执行命令。
 
-```text
-IRQ callback CPU == queue processing CPU == group owner_cpu
-```
+抓包订阅通过命令登记到每个设备线程。线程独占自己的订阅列表，收包时直接调用仍有效的回调，不获取跨设备的列表锁，也不为每个报文复制一份监听者列表。关闭套接字后，线程在下一次分发或注册时清理失效的弱引用。回调只能暂存数据并通知读者，不能阻塞设备线程。
 
-只有 frame/DMA token pipeline 可以让 queue owner 与 protocol owner 位于不同 CPU；
-这不是 IRQ continuation。
+分片按路由结果把报文移交给目标线程。每个命名空间在每个线程上按需创建容量为 128 的出口队列。队列满时记录对应接口的丢包数。线程每轮分别处理最多 64 条命令与 64 个报文，仍有积压就继续调度。
 
-## 2. Protocol lock order
+`ProtocolPollRuntime::begin_cycle` 在检查入口队列前取走本轮通知。生产者先入队，再设置待处理标志。新请求如果晚于本轮取走通知，就会使下一次等待立即返回。没有工作时，线程睡到下一次发布或协议给出的绝对截止时刻。队列和 VSOCK 的中断执行者使用 `IrqWorkerWaiter` 登记等待并复查状态。
 
-唯一 protocol executor 进入共享状态时遵循：
+### 1.2 虚拟设备
 
-```text
-SERVICE (Mutex<Service>)
-  -> SOCKET_SET.inner (Mutex<SocketSet>)
-    -> TCP_BOUND_PORTS
-      -> LISTEN_TABLE bucket
-  -> NET_CONTROL.state / shared RouteTable
-```
+TUN 和 TAP 的收发分别使用容量为 500 的并发队列。用户写入时只传递报文和队列本次挂接的编号。工作线程独占文件列表和反向流表，串行处理挂接、分离、发送和清空队列。重新挂接会分配新编号，较早入队的报文无法给新队列建立反向流映射。查询通道数和链路状态使用工作线程发布的计数和状态。
 
-- `SERVICE` 保护 smoltcp `Interface`、DHCP client/server 和 Router 调度。
-- `SOCKET_SET.inner` 保护全局 smoltcp sockets。
-- `ListenTable` 条目只能沿 `SOCKET_SET` 向下获取。
-- `NetControl` 查询返回快照，不把 lock guard 暴露到 ABI 层。
-- queue executor 与 hard IRQ 永远不进入这条链。
+每个网络命名空间用 `tun_control` 串行化挂接、持久化、改名和删除。输入从用户空间复制完毕后再加锁，返回数据前释放锁。数据收发不经过这把锁。工作线程持有端点的强引用，`TunFile` 只保存弱引用和随打开文件存活的 `PollSet`。每次读报文只取一次端点强引用，跨越等待和分散读取。删除时原等待者收到错误，同名新设备不能接管旧读取。
 
-Unix domain socket 与 vsock 具有各自 transport/connection lock，但不能在持有其局部
-lock 时反向调用完整 IP protocol poll。
+Netlink 的端口表和订阅表只保存弱引用。绑定、修改订阅和关闭时先锁定所属命名空间的表，再访问套接字状态。关闭时核对端口仍指向原套接字，避免删除刚复用该端口的新登记。投递时先取出接收者引用，再释放表锁并逐一入队。一次单播尝试只查一次端口，登记等待和复查空间都针对同一个接收者。挂起前释放接收者，只保留事件监听器。接收者关闭后唤醒发送者，下一次尝试重新查找端口，允许它已由另一个套接字接管。
 
-## 3. Protocol generation
+VSOCK 的中断工作线程独占设备。套接字提交监听、连接、发送和断开请求。工作线程按连接发布可发送额度，`poll` 直接读取该值。发送时设备再次检查额度，防止并发写入超额。单个写请求最多持有 32 KiB 的数据副本。
 
-`ProtocolPollRuntime` 包含：
+设备、TUN 和 VSOCK 共用 `Commands<T>`。每项请求带有独立的回复通道。关闭入口后，丢弃尚未执行的请求会让等待线程收到错误。
 
-```text
-requested: AtomicU64
-completed: AtomicU64
-scheduled: AtomicBool
-executor_wake: WaitQueue
-completion: WaitQueue
-```
+VSOCK 将轮询中、待处理、已停止三个标志放在同一个原子状态字里。中断先登记待处理标志。工作线程只有在没有新增标志时才能从轮询转为空闲。两者竞争时，要么工作线程继续排空，要么中断负责唤醒。寄存器忙时，工作线程还会补做中断确认。停止时先封闭请求入口并屏蔽、同步和注销中断，随后由工作线程发出一次复位。只有读到设备状态为零，驱动才释放描述符和缓冲区。
 
-调用者 `fetch_add` requested 后只在 `scheduled false -> true` 时通知 executor。唯一
-worker 记录 target、poll until idle、Release publish completed。结束一轮时先清
-scheduled，再 Acquire 比较 requested/completed；若 request 在 completion 窗口并发，
-立即保留 scheduled 并继续。
+### 1.3 停止与回收
 
-`flush_egress()` 等同步路径等待自己的 generation，不能取得临时 protocol ownership。
-wrapping 比较使用半区间规则，旧 completion 不能满足未来 generation。
+工作线程只保存命名空间的弱引用。最后一个所有者释放时通知各线程，下一轮移除失效的 `OwnedSpace`。停机时先关闭注册入口，再清空待注册的设备。释放服务会关闭命令入口并丢弃未执行命令的回复端，让等待者能返回错误。
 
-## 4. Poll-group atomic state
+## 2. 协议与套接字
 
-state byte 的低位是：
+每个 `Engine` 有独立互斥锁。共享的路由表、UDP 端口索引和套接字读者分别维护自己的同步范围。
 
-```text
-IDLE / SCHEDULED / POLLING / DISABLED
-```
+### 2.1 报文顺序
 
-高位 `MISSED` 表示已经 scheduled/polling 时又有事件。关键转移：
+绑定与修改 UDP 对端按套接字状态、端口桶、分片的顺序取锁。`drive` 先取得分片再从入口队列拿走一批报文，避免发送线程直接回送的包超过尚未处理的输入。需要重新查表时，先标记正在转交本地报文，释放分片锁，完成转交后再清除标记。
 
-- publish：`IDLE -> SCHEDULED` 并 notify；`SCHEDULED|POLLING -> same|MISSED`；
-- claim：owner CPU CAS `SCHEDULED -> POLLING`；
-- more：CAS `POLLING|MISSED -> SCHEDULED`；
-- completion：CAS `POLLING -> IDLE`；观察 `MISSED` 时回 `SCHEDULED`；
-- disable：任意状态 Release store `DISABLED`。
+同分片 TCP 可在一次加锁中收发。跨分片的 UDP 先释放源分片，再查端口和锁定目标分片。套接字就绪通知在释放分片锁后发出，允许订阅者从回调中再次访问套接字。
 
-completion 不能无条件 store，否则会把 concurrent `DISABLED` 复活。当前
-`finish_more()` 与 `begin_rearm()` 都使用 CAS，并有穷举顺序测试。
+网络请求也会注册内核定时器。定时器代次只在所属 CPU 内递增。登记、重新设定、解除和到期处理都在同一次 CPU 固定期间更新本地时钟事件。写入硬件前可释放队列锁，写完才能允许线程迁移。注册失败时，回调携带的数据在恢复中断后析构。
 
-## 5. IRQ callback ownership
+### 2.2 用户复制
 
-driver `into_parts()` 把每个 hard endpoint move 给 registration closure。IRQ framework
-以 non-reentrant action 持有 endpoint，free lease 前必须 disable + synchronize，因此
-不存在 task 侧同时借用 handler 的路径。
-
-共享 destructive status 由 hard endpoint 唯一读取。它把 snapshot/pending bit 写入
-预分配原子状态，queue endpoint 不在 IRQ 中拿自身 task lock。virtio transport gate
-竞争返回 `ProbeDeferred`；hard IRQ 不等待被自己抢占的 task owner。
-
-callback 只调用 group-local `IrqNotify::notify_irq()`。physical `IrqId` 的全部 shared
-action 必须使用同一 fixed CPU，避免 callback 在 CPU A 发布、queue 在 CPU B 继续。
-
-## 6. Queue ownership 与 SPSC
-
-每个 `QueueGroupExecutor` 独占 `IRxQueue`、`ITxQueue`、`NetPollIrqControl` 和四个
-pending token slot。它不需要外部 queue mutex。
-
-queue/protocol 边界是四条单生产者单消费者 ring：
-
-```text
-queue -> protocol: RX-ready, TX-free
-protocol -> queue: RX-recycle, TX-ready
-```
-
-ring slot 使用 `UnsafeCell<MaybeUninit<T>>`；producer 写 slot 后 Release tail，consumer
-Acquire tail 后读取；consumer Release head 后 producer 才能复用。producer/consumer
-endpoint 通过 `PhantomData<Cell<()>>` 保持非 `Sync`，确保每侧只有一个 owner。
-
-`T: Send` 是跨 CPU 条件。`DmaBuffer` move-only，失败返回原 token，所以 ring full、
-driver retry、executor stop 都不会产生两个可变别名。
-
-## 7. Budget 与 blocked state
-
-owner 在 IRQ mask 状态按 TX completion、TX submit、RX recycle、RX reclaim 各 64 的
-预算推进，每 CPU round 256。预算用尽只把 group 重新置为 scheduled，不重开 IRQ。
-
-ring full 时 group 留在 `POLLING`，token 保存在 `pending_*`。protocol owner 释放空间
-后通过 `schedule_task()` 设置 `MISSED` 并精准通知 owner。没有 busy loop、设备 timer、
-全局 fanout 或依赖“下一个 IRQ 恰好到来”的隐式恢复。
-
-## 8. Rearm ordering
-
-正常 completion 顺序：
-
-```text
-drain queues
-  -> CAS POLLING -> IDLE
-  -> device/controller rearm_and_check()
-  -> pending ? mask + schedule : remain IDLE
-```
-
-若 IRQ 在 CAS 前到达，publish 设置 `MISSED`，completion 回到 `SCHEDULED`。若在 CAS
-后、rearm 中到达，hardware pending check 返回 `WorkPending`。若在 rearm status check
-之后到达，source 已 unmask，fixed-CPU callback 正常发布。
-
-SDHCI CARD_INT 的 task rearm 将 unmask 和 controller status readback 放在同一方法；
-读到 pending 时立刻重新 mask。AIC chip-side pending/FIFO 也在返回 idle 前复查。
-
-## 9. Wi-Fi quiesce transaction
-
-`WifiControlQueue` 使用短 IRQ-safe lock 保护容量 8 的 request deque；completion 使用
-独立 `WaitQueue`。调用者只入队 owned transaction。
-
-owner executor 在同一 task 中：
-
-1. `quiesce()` 所属 group；
-2. 执行 firmware/SDIO control；
-3. `rearm_and_check()`；
-4. publish completion。
-
-因此控制路径不会在任意 CPU 直接碰 SDIO/MMIO，也不会和 RX/TX queue owner 并发。
-runtime stop 先标记 queue stopped 并完成所有 pending request，再处理 IRQ/worker teardown。
-
-## 10. 初始化与 teardown
-
-初始化先完成所有不会外部可见的资源：parts 校验、DMA pool、SPSC、state、worker。
-worker affinity-ready 后才注册 disabled IRQ；initial refill/rearm 成功后 enable；Wi-Fi
-startup transaction 和 MAC refresh 成功后才发布 service。
-
-失败与 Drop 顺序：
-
-```text
-stop accepting Wi-Fi requests
-  -> disable/synchronize IRQ registrations
-  -> command executors to stop
-  -> join executors
-  -> drop queues/pools/control/device resources
-```
-
-`disable_and_synchronize()` 先保证没有 in-flight callback，executor stop 再 quiesce
-hardware。join 完成后才允许 endpoint/token drop。
-
-## 11. Atomic ordering
-
-- group state、generation publish/observe：Acquire/Release 或 AcqRel CAS；
-- `last_irq_cpu`/`last_poll_cpu` publish：Release，统计读取 Acquire；
-- 纯计数器：Relaxed，不承担其它状态同步；
-- SPSC slot：payload write/read 由 Release/Acquire head/tail 配对；
-- DMA CPU/device 可见性：由 buffer sync API 和 driver doorbell/completion ordering 保证，
-  不能用普通 Rust atomic 替代 cache maintenance。
-
-## 12. 禁止模式
-
-- network IRQ 使用 `IrqAffinity::Any`；
-- IRQ callback remote wake/IPI 到另一个 queue CPU；
-- hard IRQ allocation、DMA payload access、smoltcp poll、arbitrary waker 或 gate spin；
-- task 调用 raw hard handler、queue 重新读取并清除 shared IRQ status；
-- 完整 driver object 的 `Arc<Mutex<_>>` 同时被 IRQ/task/协议层访问；
-- per-device RX/TX background task、周期 device poll、wake-all fanout、AIC kicker；
-- socket caller 或同步 flush 成为第二 protocol owner；
-- queue/control endpoint 在未 quiesce 时跨 CPU 调用；
-- 无条件 completion store 复活 `DISABLED`；
-- submit error 丢弃 move-only DMA token。
-
-新增并发路径必须说明 owner、锁/CAS 顺序、IRQ mask 域、DMA publish/observe 和 stop
-行为，并提供确定性交错测试或目标硬件证据。
+`Inet::try_recv` 持有读者锁跨越预读、用户写入和消费，阻止另一个读者抢走队首。可能触发缺页的写入在分片锁外执行，具体提交条件见 [Socket 系统](./sockets.md)。

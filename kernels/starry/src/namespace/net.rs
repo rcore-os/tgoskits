@@ -1,10 +1,13 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
 
 use axfs_ng_vfs::WeakFilesystem;
 
 use super::{ROOT_USER_NS, UserNamespaceRef};
-use crate::sync::{Mutex, RawSpinLock};
+use crate::{
+    file::netlink::NetlinkTable,
+    sync::{Mutex, RawSpinLock},
+};
 
 static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -13,27 +16,41 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
     ax_lazyinit::LazyLock::new(|| Arc::new(RawSpinLock::new(NetNamespace::new_root())));
 
-/// Network namespace identity shared through `NsProxy`.
+pub(crate) type NetNamespaceRef = Arc<RawSpinLock<NetNamespace>>;
+
+/// Network namespace identity shared through task and socket references.
 ///
-/// Sockets, sysfs and proc network files retain a view of the selected namespace.
-/// Interface and routing control state remains owned by the global `ax_net`
-/// service and control objects.
+/// Sockets, sysfs and proc reports retain a view of the selected namespace.
+/// The runtime owns independent device, route and transport tables.
 pub struct NetNamespace {
+    runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
     pub ns_id: u64,
+    ping_groups: (u32, u32),
     user_namespace: UserNamespaceRef,
     proc_owner: (u32, u32),
     proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
+    tun_control: Arc<Mutex<()>>,
+    netlink: Arc<Mutex<NetlinkTable>>,
 }
 
 impl NetNamespace {
     pub fn new_root() -> Self {
-        Self::new(ROOT_USER_NS.clone())
+        Self::new(ROOT_USER_NS.clone(), None)
     }
 
-    pub(super) fn new(user_namespace: UserNamespaceRef) -> Self {
-        // Linux proc_net_ns_init fixes each ID when the network is created.
-        // A map installed later must not change even the first lookup.
+    pub(crate) fn create(user_namespace: UserNamespaceRef) -> NetNamespaceRef {
+        Arc::new(RawSpinLock::new(Self::new(
+            user_namespace,
+            Some(ax_net_runtime::NetworkNamespace::new()),
+        )))
+    }
+
+    fn new(
+        user_namespace: UserNamespaceRef,
+        runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
+    ) -> Self {
+        // proc_net_ns_init fixes each ID at creation, before a later uid/gid map.
         let proc_owner = {
             let user = user_namespace.lock_irqsave();
             (
@@ -42,11 +59,15 @@ impl NetNamespace {
             )
         };
         Self {
+            ping_groups: (1, 0),
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            runtime,
             user_namespace,
             proc_owner,
             proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
+            tun_control: Arc::new(Mutex::new(())),
+            netlink: Arc::new(Mutex::new(NetlinkTable::default())),
         }
     }
 
@@ -60,7 +81,7 @@ impl NetNamespace {
     }
 }
 
-/// A retained read-only interface view, independent of the reader's namespace.
+/// A retained network namespace, independent of the calling task's namespace.
 #[derive(Clone)]
 pub(crate) struct NetNamespaceView(Arc<RawSpinLock<NetNamespace>>);
 
@@ -71,18 +92,31 @@ impl NetNamespaceView {
 
     pub(crate) fn current() -> Self {
         let task = crate::task::current_user_task();
-        let namespaces = task.as_thread().proc_data.namespace_snapshot();
-        Self::new(namespaces.net_ns.clone())
+        Self::new(task.as_thread().network_namespace())
+    }
+
+    /// Linux reserves zero for an absent network cookie. Keep namespace
+    /// inode numbering independent from that ABI convention.
+    pub(crate) fn cookie(&self) -> u64 {
+        self.0.lock_irqsave().ns_id + 1
+    }
+
+    pub(crate) fn ping_groups(&self) -> (u32, u32) {
+        self.0.lock_irqsave().ping_groups
+    }
+
+    pub(crate) fn set_ping_groups(&self, first: u32, last: u32) {
+        self.0.lock_irqsave().ping_groups = if first <= last { (first, last) } else { (1, 0) };
+    }
+
+    pub(crate) fn into_ref(self) -> NetNamespaceRef {
+        self.0
     }
 
     /// Keep a task's old open reports distinct from a later network's inodes.
     pub(crate) fn proc_metadata(&self) -> (Arc<()>, (u32, u32)) {
         let network = self.0.lock_irqsave();
         (network.proc_identity.clone(), network.proc_owner)
-    }
-
-    pub(crate) fn same_namespace(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub(crate) fn is_root(&self) -> bool {
@@ -93,44 +127,42 @@ impl NetNamespaceView {
         self.0.lock_irqsave().user_namespace().clone()
     }
 
-    fn visible(&self, id: ax_net::InterfaceId) -> bool {
-        self.is_root() || id == ax_net::InterfaceId::LOOPBACK
+    /// TUN attach, detach and persistence are serialized within this namespace.
+    /// Callers must drop the guard before touching userspace.
+    pub(crate) fn tun_control(&self) -> Arc<Mutex<()>> {
+        self.0.lock_irqsave().tun_control.clone()
     }
 
-    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net::InterfaceInfo> + '_ {
-        ax_net::interfaces()
-            .into_iter()
-            .filter(|info| self.visible(info.id))
+    pub(crate) fn netlink(&self) -> Arc<Mutex<NetlinkTable>> {
+        self.0.lock_irqsave().netlink.clone()
     }
 
-    pub(crate) fn net_dev_stats(&self) -> Vec<ax_net::NetDevStats> {
-        let mut stats = ax_net::net_dev_stats();
-        stats.retain(|stat| self.visible(stat.interface_id));
-        stats
-    }
-
-    pub(crate) fn arp_entries(&self) -> Vec<ax_net::ArpEntry> {
-        // Non-root namespaces currently expose only loopback, which has no ARP.
-        if self.is_root() {
-            ax_net::arp_entries()
-        } else {
-            Vec::new()
+    pub(crate) fn runtime(&self) -> Arc<ax_net_runtime::NetworkNamespace> {
+        let runtime = self.0.lock_irqsave().runtime.clone();
+        // Thread construction also runs before hardware initialization.
+        // Resolve the boot namespace only on first network access.
+        #[cfg(feature = "net")]
+        return runtime.unwrap_or_else(ax_net_runtime::NetworkNamespace::root);
+        #[cfg(not(feature = "net"))]
+        {
+            static LOCAL: ax_lazyinit::LazyLock<Arc<ax_net_runtime::NetworkNamespace>> =
+                ax_lazyinit::LazyLock::new(ax_net_runtime::NetworkNamespace::new);
+            runtime.unwrap_or_else(|| LOCAL.clone())
         }
     }
 
-    pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {
-        self.visible(id)
-            .then(|| ax_net::interface_by_id(id))
-            .flatten()
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net_runtime::InterfaceInfo> {
+        self.runtime().interfaces().into_iter()
     }
 
-    pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net::InterfaceInfo> {
-        ax_net::interface_by_name(name).filter(|info| self.visible(info.id))
+    pub(crate) fn interface_by_id(
+        &self,
+        id: ax_net_runtime::InterfaceId,
+    ) -> Option<ax_net_runtime::InterfaceInfo> {
+        self.runtime().interface_by_id(id)
     }
 
-    pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net::RouteInfo> + '_ {
-        ax_net::default_routes()
-            .into_iter()
-            .filter(|route| self.visible(route.interface_id))
+    pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net_runtime::InterfaceInfo> {
+        self.runtime().interface_by_name(name)
     }
 }

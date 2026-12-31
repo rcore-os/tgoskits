@@ -87,11 +87,11 @@
   <text x="58" y="1032" class="small">ax-fs-ng::block::runtime</text>
   <text x="58" y="1062" class="small">hctx → volume → 文件系统</text>
   <text x="378" y="997" class="heading">网络</text>
-  <text x="378" y="1032" class="small">rd-net → ax-net 队列运行时</text>
+  <text x="378" y="1032" class="small">rd-net → ax-net-runtime</text>
   <text x="378" y="1062" class="small">帧端口 → 协议 → socket</text>
   <text x="698" y="997" class="heading">显示 / 输入 / vsock</text>
   <text x="698" y="1032" class="small">ax-graphics / ax-input</text>
-  <text x="698" y="1062" class="small">ax-net::vsock 独立传输</text>
+  <text x="698" y="1062" class="small">ax-net-runtime::vsock 独立传输</text>
   <text x="1018" y="997" class="heading">平台能力</text>
   <text x="1018" y="1032" class="small">HAL / SoC / 宿主虚拟化</text>
   <text x="1018" y="1062" class="small">中断 · 时钟 · 总线控制</text>

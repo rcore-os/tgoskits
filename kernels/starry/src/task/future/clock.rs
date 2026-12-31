@@ -137,9 +137,13 @@ pub(crate) struct WallClockWaiter {
 
 impl WallClockWaiter {
     pub(crate) fn new(task: &UserTaskRef) -> Self {
+        Self::with_waker(Waker::from(Arc::new(ClockChangeWake(task.wake_handle()))))
+    }
+
+    pub(crate) fn with_waker(waker: Waker) -> Self {
         let mut waiter = Self {
             listener: ClockChangeListener::new(),
-            waker: Waker::from(Arc::new(ClockChangeWake(task.wake_handle()))),
+            waker,
         };
         waiter.refresh();
         waiter

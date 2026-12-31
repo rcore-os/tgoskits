@@ -95,7 +95,7 @@ pub struct DeviceParts {
 
 ### 网络轮询组契约
 
-中断驱动网络设备必须拆成 `rdif_eth::NetDeviceParts`。每个 `NetPollGroupParts` 独占一个屏蔽与重新使能域、接收和发送队列、任务上下文中的 `NetPollIrqControl`，以及只能移动的 `NetHardIrqEndpoint`。运行时为每个物理中断亲和域选择一个 `owner_cpu`，并保证：
+中断驱动网络设备通过 `rdif_eth::NetDeviceParts` 交付。每个 `NetPollGroupParts` 移交一个 `NetQueueOwner` 和独立的 `NetHardIrqEndpoint`。队列执行者按顺序借用收、发和 `NetPollControl`。三者共享硬件状态时直接实现这三个接口，方向独立或不对称时使用 `NetQueues`。设备级中断门 `NetInterruptGate` 留在运行时，注册完成后才能启用。运行时按物理中断亲和域选择 `owner_cpu`，并遵守以下约束。
 
 ```text
 中断回调处理器 == 轮询组所有者处理器 == 队列处理处理器

@@ -79,7 +79,7 @@ axvm = [
   "dep:shlex",
 ]
 lockdep = ["axvm", "ax-std/lockdep"]
-net = ["axvm", "ax-std/net", "dep:ax-net"]
+net = ["axvm", "ax-std/net", "dep:ax-net-runtime"]
 rtc = ["axvm", "ax-std/rtc"]
 axtest = ["axvm", "dep:axtest"]
 # The host can opt into firmware framebuffer support without coupling the
@@ -148,7 +148,7 @@ ax-driver = { workspace = true, optional = true }
 ax-irq = { workspace = true, optional = true }
 ax-log = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
-ax-net = { workspace = true, optional = true }
+ax-net-runtime = { workspace = true, optional = true }
 ax-percpu = { workspace = true, optional = true }
 ax-plat.workspace = true
 ax-runtime = { workspace = true, optional = true, features = ["drivers", "fs"] }

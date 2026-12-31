@@ -1,16 +1,7 @@
 use rdif_vsock::{
-    DriverGeneric, Interface, VsockAddr, VsockConnId, VsockError, VsockEvent, VsockHardIrqEndpoint,
-    VsockHardIrqHandler, VsockHardIrqResult, VsockIrqEndpoints, VsockPollIrqControl,
-    VsockRearmResult, io,
+    DriverGeneric, Interface, VsockAddr, VsockConnId, VsockError, VsockEvent, VsockHardIrqResult,
+    VsockIrqEndpoints, VsockPollIrqControl, VsockRearmResult, io,
 };
-
-struct TestHardIrq;
-
-impl VsockHardIrqHandler for TestHardIrq {
-    fn handle_irq(&mut self) -> VsockHardIrqResult {
-        VsockHardIrqResult::Schedule
-    }
-}
 
 struct TestIrqControl;
 
@@ -35,10 +26,10 @@ struct TestVsock {
 impl TestVsock {
     fn new() -> Self {
         Self {
-            irq_endpoints: Some(VsockIrqEndpoints::new(
-                VsockHardIrqEndpoint::new(Box::new(TestHardIrq)),
-                Box::new(TestIrqControl),
-            )),
+            irq_endpoints: Some(VsockIrqEndpoints {
+                hard_irq: Box::new(|| VsockHardIrqResult::Schedule),
+                control: Box::new(TestIrqControl),
+            }),
         }
     }
 }
@@ -57,6 +48,8 @@ impl Interface for TestVsock {
     fn listen(&mut self, _port: u32) -> Result<(), VsockError> {
         Ok(())
     }
+
+    fn unlisten(&mut self, _port: u32) {}
 
     fn connect(&mut self, _id: VsockConnId) -> Result<(), VsockError> {
         Ok(())
@@ -112,8 +105,11 @@ fn public_interface_transfers_mandatory_irq_capabilities_once() {
         vsock.take_irq_endpoints(),
         Err(VsockError::NotAvailable)
     ));
-    let (mut hard_irq, mut control) = endpoints.into_parts();
-    assert_eq!(hard_irq.handle_irq(), VsockHardIrqResult::Schedule);
+    let VsockIrqEndpoints {
+        mut hard_irq,
+        mut control,
+    } = endpoints;
+    assert_eq!(hard_irq(), VsockHardIrqResult::Schedule);
     control.quiesce().unwrap();
     assert_eq!(control.rearm_and_check().unwrap(), VsockRearmResult::Idle);
     control.shutdown().unwrap();

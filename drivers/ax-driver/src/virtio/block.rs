@@ -14,6 +14,7 @@ use alloc::{boxed::Box, format, sync::Arc, vec};
 use core::{mem::ManuallyDrop, time::Duration};
 
 use ax_sync::RawSpinLock;
+use ax_virtio_queue::confirm_reset;
 use bitflags::bitflags;
 use dma_api::{ContiguousBox, DeviceDma, DmaDirection, InFlightDma};
 use mmio_api::MmioRaw;
@@ -43,8 +44,6 @@ const HEADER_LEN: usize = 16;
 const RESPONSE_LEN: usize = 1;
 /// An unwritten response must not be mistaken for a successful completion.
 const RESPONSE_UNWRITTEN: u8 = 3;
-/// Status reads spent waiting for the device to acknowledge the initial reset.
-const RESET_CONFIRM_READS: usize = 1024;
 /// Guest page size a legacy MMIO transport needs before status `DRIVER_OK`.
 ///
 /// The split queue places both areas on 4 KiB boundaries and programs the legacy
@@ -497,24 +496,6 @@ fn writable_bytes(op: RequestOp, data_len: usize) -> Result<u32, VirtIoError> {
         .checked_add(payload)
         .and_then(|total| u32::try_from(total).ok())
         .ok_or(VirtIoError::InvalidParam)
-}
-
-/// Confirms the device reports the reset status before initialization starts.
-///
-/// `Transport::begin_init` writes status zero and continues immediately, so it
-/// never reads back whether the device finished resetting. The probe performs one
-/// explicit reset and a bounded read-back first: the read count is fixed, so a
-/// device that never reports zero fails the probe instead of keeping the boot in
-/// an unbounded spin.
-fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
-    transport.set_status(DeviceStatus::empty());
-    for _ in 0..RESET_CONFIRM_READS {
-        if transport.get_status().is_empty() {
-            return Ok(());
-        }
-        core::hint::spin_loop();
-    }
-    Err(VirtIoError::NotReady)
 }
 
 /// Advances initialization on a device whose reset the probe already confirmed.

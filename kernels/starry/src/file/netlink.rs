@@ -4,37 +4,40 @@
 //! libudev / iproute2 / genl-ctrl-list interop:
 //!
 //! - `NETLINK_KOBJECT_UEVENT` (15): subscribe to kernel uevent broadcasts;
-//!   listener side only — kernel emitters call [`broadcast`].
+//!   and exchange explicitly addressed user datagrams.
 //! - `NETLINK_ROUTE` (0): rtnetlink socket; `bind` + `read`/`recv` work,
-//!   supports RTM_GETLINK / RTM_GETADDR plus IPv4 default-route dumps through
-//!   RTM_GETROUTE.
+//!   exposes link, address and IPv4/IPv6 route control in the creating namespace.
 //! - `NETLINK_GENERIC` (16): same shape as NETLINK_ROUTE — a queued byte
 //!   transport that genl userspace can drive.
 //!
 //! The kernel calls [`broadcast`] with a protocol id, a group bit, and a
 //! byte payload; every socket subscribed to that protocol + group
 //! gets the payload pushed into its receive queue and its pollers woken.
-//! Queue full → drop (matches Linux `sock_queue_rcv_skb_reason()`).
+//! Kernel events are best-effort. User unicast waits for receive space unless nonblocking.
+
+mod ipv6;
 
 use alloc::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     format,
     string::String,
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use core::{
     mem::size_of,
-    net::Ipv4Addr,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    net::{IpAddr, Ipv4Addr},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use ax_lazyinit::LazyLock;
-use ax_net::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
+use ax_net_runtime::{
+    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo,
+    options::{DEFAULT_SOCKET_BUFFER, UnixCredentials},
+};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
+use event_listener::Event;
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
@@ -47,7 +50,7 @@ use super::{InodeKey, allocate_socket_inode, link, net};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity},
-    namespace::NetNamespaceView,
+    namespace::{NetNamespaceView, ROOT_NET_NS},
     sync::Mutex,
     task::{
         current_user_task,
@@ -55,12 +58,13 @@ use crate::{
     },
 };
 
-/// Maximum number of queued receive messages per socket.  Matches
-/// libudev's default monitor buffer expectation (~32 messages × 4 KiB).
-const MAX_QUEUED: usize = 128;
+const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
+const NLM_F_ACK: u16 = 4;
+const NLM_F_CAPPED: u16 = 0x100;
 const NLM_F_ROOT: u16 = 0x100;
 const NLM_F_MATCH: u16 = 0x200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
@@ -86,15 +90,26 @@ const CTRL_MAX_ATTR: u32 = 11;
 
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
+const RTM_SETLINK: u16 = 19;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_F_CLONED: u32 = 0x200;
+const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
+const RTA_UID: u16 = 25;
+const RT_SCOPE_LINK: u8 = 253;
+const RT_TABLE_LOCAL: u8 = 255;
+const RTPROT_KERNEL: u8 = 2;
+const RTN_LOCAL: u8 = 2;
 const RTM_F_PREFIX: u32 = 0x800;
 
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
@@ -103,12 +118,14 @@ const IFLA_MTU: u16 = 4;
 const IFLA_QDISC: u16 = 6;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKINFO: u16 = 18;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const IFA_LABEL: u16 = 3;
 const IFA_BROADCAST: u16 = 4;
 
+const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
@@ -127,7 +144,7 @@ const RTPROT_BOOT: u8 = 3;
 const RTN_UNICAST: u8 = 1;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct NlMsgHdr {
     len: u32,
     ty: u16,
@@ -137,21 +154,12 @@ struct NlMsgHdr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GenlMsgHdr {
     cmd: u8,
     version: u8,
     reserved: u16,
 }
-
-/// Linux errno values used in `NLMSG_ERROR` payloads. Spelled out
-/// here so the genl controller doesn't depend on a target-specific
-/// errno table.
-#[allow(non_upper_case_globals)]
-const libc_ENOENT: i32 = 2;
-
-#[allow(non_upper_case_globals)]
-const libc_EOPNOTSUPP: i32 = 95;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -161,7 +169,7 @@ struct RtAttr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct IfInfoMsg {
     family: u8,
     pad: u8,
@@ -253,25 +261,75 @@ impl AddrFilter {
             && self.index.is_none_or(|index| addr.index == index)
             && self.label.as_ref().is_none_or(|label| addr.label == *label)
     }
-
-    fn has_selector(&self) -> bool {
-        self.index.is_some() || self.label.is_some()
-    }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct NetlinkState {
-    addr: Option<sockaddr_nl>,
+    port: Option<u32>,
     memberships: Option<u64>,
-    registered: bool,
+    send_buffer_size: usize,
     receive_buffer_size: usize,
+    queued_bytes: usize,
+    queue: VecDeque<NetlinkDatagram>,
     passcred: bool,
     pktinfo: bool,
+    cap_ack: bool,
     reuse_address: bool,
     broadcast: bool,
 }
 
+/// Domain of a Netlink port ID and multicast membership. The table lock
+/// precedes a socket state lock. Never enqueue or wake under the table lock.
+#[derive(Default)]
+pub(crate) struct NetlinkTable {
+    ports: BTreeMap<(u32, u32), Weak<NetlinkSocket>>,
+    listeners: BTreeMap<u64, Weak<NetlinkSocket>>,
+}
+
+impl NetlinkTable {
+    fn port_in_use(&self, protocol: u32, port: u32) -> bool {
+        self.ports
+            .get(&(protocol, port))
+            .is_some_and(|s| s.strong_count() != 0)
+    }
+
+    fn autobind(&self, protocol: u32) -> u32 {
+        let pid = Socket::current_unix_credentials().pid;
+        if pid != 0 && !self.port_in_use(protocol, pid) {
+            return pid;
+        }
+        // Like netlink_autobind, start at a random negative ID outside
+        // [-4096, -1] and walk down only on further collisions.
+        let mut port = loop {
+            let mut bytes = [0; 4];
+            crate::random::get_random_bytes(&mut bytes);
+            let id = i32::from_ne_bytes(bytes) | i32::MIN;
+            if id < -4096 {
+                break id;
+            }
+        };
+        while self.port_in_use(protocol, port as u32) {
+            port = port.checked_sub(1).unwrap_or(-4097);
+        }
+        port as u32
+    }
+
+    fn subscribe(&mut self, socket: &NetlinkSocket, groups: u64) {
+        if groups == 0 {
+            self.listeners.remove(&socket.inode);
+        } else {
+            self.listeners.insert(socket.inode, socket.owner.clone());
+        }
+    }
+
+    fn subscribers(&self) -> Vec<Arc<NetlinkSocket>> {
+        self.listeners.values().filter_map(Weak::upgrade).collect()
+    }
+}
+
 pub struct NetlinkSocket {
+    // Registration on the first write also runs through FileLike's &self.
+    owner: Weak<Self>,
     inode: u64,
     protocol: u32,
     network: NetNamespaceView,
@@ -279,7 +337,7 @@ pub struct NetlinkSocket {
     non_blocking: AtomicBool,
     poll_rx: PollSet,
     state: Mutex<NetlinkState>,
-    queue: Mutex<VecDeque<NetlinkDatagram>>,
+    space_available: Event,
 }
 
 #[derive(Clone)]
@@ -290,6 +348,34 @@ struct NetlinkDatagram {
     credentials: Option<UnixCredentials>,
 }
 
+impl NetlinkDatagram {
+    // Charge each recipient for its queue entry and payload, including
+    // multicast data shared with other recipients.
+    fn charge(&self) -> usize {
+        size_of::<Self>() + self.payload.len()
+    }
+}
+
+impl Drop for NetlinkSocket {
+    fn drop(&mut self) {
+        {
+            let table = self.network.netlink();
+            let mut table = table.lock();
+            table.listeners.remove(&self.inode);
+            if let Some(port) = self.state.lock().port {
+                let key = (self.protocol, port);
+                // The last strong reference can disappear before we take
+                // the lock. A fresh bind may already own the same port.
+                if table.ports.get(&key).is_some_and(|s| s.ptr_eq(&self.owner)) {
+                    table.ports.remove(&key);
+                }
+            }
+        }
+        // Unpublish the port before blocked senders repeat lookup.
+        self.space_available.notify(usize::MAX);
+    }
+}
+
 pub struct NetlinkRead {
     pub len: usize,
     pub truncated: bool,
@@ -297,94 +383,75 @@ pub struct NetlinkRead {
     pub credentials: Option<UnixCredentials>,
 }
 
-/// Global registry of bound or subscribed netlink sockets, used by [`broadcast`] to dispatch
-/// kernel-side messages. Holds weak refs so socket close drops naturally; dead
-/// entries are pruned on each broadcast.
-static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
-
 impl NetlinkSocket {
-    pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn network(&self) -> &NetNamespaceView {
+        &self.network
+    }
+
+    pub(crate) fn new(network: NetNamespaceView, protocol: u32, socket_type: u32) -> Arc<Self> {
+        Arc::new_cyclic(|owner| Self {
+            owner: owner.clone(),
             inode: allocate_socket_inode(),
             protocol,
-            network: NetNamespaceView::current(),
+            network,
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
-            state: Mutex::new(NetlinkState::default()),
-            queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED)),
+            state: Mutex::new(NetlinkState {
+                send_buffer_size: DEFAULT_SOCKET_BUFFER,
+                receive_buffer_size: DEFAULT_SOCKET_BUFFER,
+                ..Default::default()
+            }),
+            space_available: Event::new(),
         })
     }
 
-    pub fn bind(self: &Arc<Self>, addr: sockaddr_nl) -> StarryResult {
+    pub fn bind(&self, addr: sockaddr_nl) -> StarryResult {
         if addr.nl_family as u32 != AF_NETLINK {
             return Err(StarryError::InvalidInput);
         }
-        self.bind_address(addr, false)
+        self.bind_address(Some(addr)).map(|_| ())
     }
 
-    fn bind_address(self: &Arc<Self>, mut addr: sockaddr_nl, autobind: bool) -> StarryResult {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        let mut state = self.state.lock();
-        if let Some(bound) = state.addr {
-            return if autobind
-                || (addr.nl_pid != 0
-                    && bound.nl_pid == addr.nl_pid
-                    && state.memberships.unwrap_or_default() as u32 == addr.nl_groups)
-            {
-                Ok(())
-            } else {
-                Err(StarryError::InvalidInput)
-            };
-        }
+    /// An explicit bind may update groups on the same port. An automatic
+    /// bind from sendmsg never changes existing subscriptions.
+    fn bind_address(&self, address: Option<sockaddr_nl>) -> StarryResult<u32> {
+        if address.is_none()
+            && let Some(port) = self.state.lock().port
         {
-            sockets.retain(|weak| weak.strong_count() != 0);
-            let port_used = |port| {
-                sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-                    !Arc::ptr_eq(&socket, self)
-                        && socket.protocol == self.protocol
-                        && socket.network.same_namespace(&self.network)
-                        && socket
-                            .state
-                            .lock()
-                            .addr
-                            .is_some_and(|bound| bound.nl_pid == port)
-                })
-            };
-            if addr.nl_pid == 0 {
-                let preferred = Socket::current_unix_credentials().pid;
-                addr.nl_pid = if preferred != 0 && !port_used(preferred) {
-                    preferred
-                } else {
-                    loop {
-                        let port = NEXT_AUTOBIND_PORT.fetch_sub(1, Ordering::Relaxed);
-                        if port != 0 && !port_used(port) {
-                            break port;
-                        }
-                    }
-                };
-            } else if port_used(addr.nl_pid) {
-                return Err(Errno::EADDRINUSE.into());
-            }
+            return Ok(port);
         }
-        if !autobind && (state.memberships.is_some() || addr.nl_groups != 0) {
+        let table = self.network.netlink();
+        let mut table = table.lock();
+        let mut state = self.state.lock();
+        let requested = address.as_ref().map(|a| a.nl_pid);
+        let port = if let Some(port) = state.port {
+            if requested.is_some_and(|id| id != port) {
+                return Err(StarryError::InvalidInput);
+            }
+            port
+        } else {
+            let port = match requested {
+                None | Some(0) => table.autobind(self.protocol),
+                Some(id) if table.port_in_use(self.protocol, id) => {
+                    return Err(Errno::EADDRINUSE.into());
+                }
+                Some(id) => id,
+            };
+            table
+                .ports
+                .insert((self.protocol, port), self.owner.clone());
+            state.port = Some(port);
+            port
+        };
+        if let Some(addr) = address
+            && (state.memberships.is_some() || addr.nl_groups != 0)
+        {
             let groups = state.memberships.get_or_insert(0);
             *groups = (*groups & !(u32::MAX as u64)) | u64::from(addr.nl_groups);
+            table.subscribe(self, *groups);
         }
-        state.addr = Some(addr);
-        self.register(&mut sockets, &mut state);
-        Ok(())
-    }
-
-    fn register(self: &Arc<Self>, sockets: &mut Vec<Weak<Self>>, state: &mut NetlinkState) {
-        if !state.registered {
-            sockets.retain(|socket| socket.strong_count() != 0);
-            sockets.push(Arc::downgrade(self));
-            state.registered = true;
-        }
+        Ok(port)
     }
 
     fn group_count(&self) -> u32 {
@@ -394,20 +461,21 @@ impl NetlinkSocket {
         }
     }
 
-    pub fn set_membership(self: &Arc<Self>, group: u32, join: bool) -> StarryResult {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        let mut state = self.state.lock();
-        let groups = state.memberships.get_or_insert(0);
+    pub fn set_membership(&self, group: u32, join: bool) -> StarryResult {
         if !(1..=self.group_count()).contains(&group) {
             return Err(StarryError::InvalidInput);
         }
+        let table = self.network.netlink();
+        let mut table = table.lock();
+        let mut state = self.state.lock();
+        let groups = state.memberships.get_or_insert(0);
         let mask = 1_u64 << (group - 1);
         if join {
             *groups |= mask;
-            self.register(&mut sockets, &mut state);
         } else {
             *groups &= !mask;
         }
+        table.subscribe(self, *groups);
         Ok(())
     }
 
@@ -426,14 +494,27 @@ impl NetlinkSocket {
         sockaddr_nl {
             nl_family: AF_NETLINK as _,
             nl_pad: 0,
-            nl_pid: state.addr.map_or(0, |address| address.nl_pid),
+            nl_pid: state.port.unwrap_or_default(),
             nl_groups: state.memberships.unwrap_or_default() as u32,
         }
     }
 
-    pub fn set_receive_buffer_size(&self, size: usize) {
-        self.state.lock().receive_buffer_size = size;
+    pub fn send_buffer_size(&self) -> usize {
+        self.state.lock().send_buffer_size
     }
+
+    pub fn set_send_buffer_size(&self, bytes: usize) {
+        self.state.lock().send_buffer_size = bytes;
+    }
+
+    pub fn receive_buffer_size(&self) -> usize {
+        self.state.lock().receive_buffer_size
+    }
+
+    pub fn set_receive_buffer_size(&self, bytes: usize) {
+        self.state.lock().receive_buffer_size = bytes;
+    }
+
     pub fn passcred(&self) -> bool {
         self.state.lock().passcred
     }
@@ -445,6 +526,14 @@ impl NetlinkSocket {
     }
     pub fn set_pktinfo(&self, enabled: bool) {
         self.state.lock().pktinfo = enabled;
+    }
+    /// Whether errors echo only the request header (NETLINK_CAP_ACK).
+    pub fn cap_ack(&self) -> bool {
+        self.state.lock().cap_ack
+    }
+    /// Controls the length of the echoed request, independently of ACK delivery.
+    pub fn set_cap_ack(&self, enabled: bool) {
+        self.state.lock().cap_ack = enabled;
     }
     pub fn reuse_address(&self) -> bool {
         self.state.lock().reuse_address
@@ -471,196 +560,187 @@ impl NetlinkSocket {
 
     /// Enqueue a kernel-originated datagram and wake readers.
     pub fn deliver_datagram(&self, payload: Vec<u8>) {
-        self.enqueue(NetlinkDatagram {
-            payload: payload.into(),
-            groups: 0,
-            port: 0,
-            credentials: None,
-        });
+        self.deliver_response(payload, false);
     }
 
-    fn enqueue(&self, datagram: NetlinkDatagram) {
-        let mut queue = self.queue.lock();
-        if queue.len() < MAX_QUEUED {
-            queue.push_back(datagram);
-            drop(queue);
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
-        }
+    fn deliver_response(&self, payload: Vec<u8>, dump: bool) {
+        self.enqueue(
+            &NetlinkDatagram {
+                payload: payload.into(),
+                groups: 0,
+                port: 0,
+                credentials: None,
+            },
+            dump,
+        );
     }
 
-    fn local_pid(&self) -> u32 {
+    fn enqueue(&self, datagram: &NetlinkDatagram, dump: bool) -> bool {
         let mut state = self.state.lock();
-        match state.addr {
-            Some(addr) if addr.nl_pid != 0 => addr.nl_pid,
-            _ => {
-                let task = crate::task::current_user_task();
-                let thread = task.as_thread();
-                let pid = crate::task::current_pid_view()
-                    .visible_number(&thread.proc_data.identity())
-                    .expect("current process is visible in its active PID namespace")
-                    .get();
-                state.addr = Some(sockaddr_nl {
-                    nl_family: AF_NETLINK as _,
-                    nl_pad: 0,
-                    nl_pid: pid,
-                    nl_groups: 0,
-                });
-                pid
+        let charge = datagram.charge();
+        // netlink_attachskb allows an oversized first packet. A dump can
+        // cross the limit if its allocation starts below the watermark.
+        if state.queued_bytes >= state.receive_buffer_size
+            || (!dump
+                && state.queued_bytes != 0
+                && charge > state.receive_buffer_size - state.queued_bytes)
+        {
+            return false;
+        }
+        state.queue.push_back(datagram.clone());
+        state.queued_bytes += charge;
+        drop(state);
+        // SAFETY: the complete datagram and its charge are visible together.
+        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        true
+    }
+
+    fn read_request(&self, src: &mut IoSrc) -> StarryResult<Vec<u8>> {
+        let size = src.remaining();
+        if size == 0 {
+            return Err(Errno::ENODATA.into());
+        }
+        if size > self.send_buffer_size().saturating_sub(32) {
+            return Err(Errno::EMSGSIZE.into());
+        }
+        let mut request = Vec::new();
+        request
+            .try_reserve_exact(size)
+            .map_err(|_| Errno::ENOBUFS)?;
+        request.resize(size, 0);
+        let copied = src.read(&mut request)?;
+        request.truncate(copied);
+        Ok(request)
+    }
+
+    /// Walk the aligned messages of a single send. As in netlink_rcv_skb,
+    /// invalid framing ends the walk without undoing earlier messages.
+    fn process_messages(&self, mut bytes: &[u8], pid: u32) {
+        while bytes.len() >= size_of::<NlMsgHdr>() {
+            let header: NlMsgHdr = bytemuck::pod_read_unaligned(&bytes[..size_of::<NlMsgHdr>()]);
+            let len = header.len as usize;
+            let Some(payload) = bytes.get(size_of::<NlMsgHdr>()..len) else {
+                break;
+            };
+            let mut response = Vec::new();
+            let mut ack = header.flags & NLM_F_ACK != 0;
+            if header.flags & NLM_F_REQUEST != 0 && header.ty >= NLMSG_MIN_TYPE {
+                let result = match self.protocol {
+                    NETLINK_ROUTE => self.route_request(&header, payload, pid, &mut response),
+                    NETLINK_GENERIC => genl_request(&header, payload, pid, &mut response),
+                    _ => return,
+                };
+                match result {
+                    Err(err) => {
+                        self.acknowledge(
+                            &header,
+                            pid,
+                            &bytes[..len],
+                            -err.linux_errno().into_raw(),
+                        );
+                        ack = false;
+                    }
+                    Ok(()) if !response.is_empty() => {
+                        // A successful dump finishes with NLMSG_DONE. Dump
+                        // flags overlap CREATE/EXCL for mutation requests.
+                        if is_dump_request(header.flags) {
+                            ack = false;
+                        }
+                        self.deliver_response(response, is_dump_request(header.flags));
+                    }
+                    Ok(()) => {}
+                }
             }
+            if ack {
+                self.acknowledge(&header, pid, &bytes[..len], 0);
+            }
+            bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
         }
     }
 
-    /// Minimal NETLINK_GENERIC controller responder. Recognizes
-    /// `CTRL_CMD_GETFAMILY` on the controller family (`GENL_ID_CTRL`)
-    /// and either reports the controller itself (for a `nlctrl` name
-    /// query or a `NLM_F_DUMP`) or returns `NLMSG_ERROR(-ENOENT)`
-    /// for any other family name. Any request whose `nlmsg_type` is
-    /// not `GENL_ID_CTRL` — i.e. addressed to an unregistered family
-    /// — also returns `-ENOENT`. This matches what libnl-genl and
-    /// `genl-ctrl-list` need to enumerate the controller and report
-    /// "no other families" cleanly.
-    fn build_genl_response(&self, request: &[u8]) -> StarryResult<Vec<u8>> {
-        if request.len() < size_of::<NlMsgHdr>() + size_of::<GenlMsgHdr>() {
-            return Err(StarryError::InvalidInput);
-        }
-        let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-        let genl = unsafe {
+    /// Success always echoes just the header. An error includes the original
+    /// payload unless the sender requested NETLINK_CAP_ACK.
+    fn acknowledge(&self, header: &NlMsgHdr, pid: u32, request: &[u8], error: i32) {
+        let capped = error == 0 || self.cap_ack();
+        let echo = if capped {
+            &request[..size_of::<NlMsgHdr>()]
+        } else {
             request
-                .as_ptr()
-                .add(size_of::<NlMsgHdr>())
-                .cast::<GenlMsgHdr>()
-                .read_unaligned()
         };
-        let pid = self.local_pid();
-        let mut response = Vec::new();
-
-        // Unknown family (anything not the controller) → ENOENT.
-        if header.ty != GENL_ID_CTRL {
-            push_nlmsg_error(&mut response, request, pid, -libc_ENOENT);
-            return Ok(response);
-        }
-
-        if genl.cmd != CTRL_CMD_GETFAMILY {
-            // Other controller commands are unimplemented.
-            push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
-            return Ok(response);
-        }
-
-        // Parse attributes to see whether the caller asked for a
-        // specific family by name. NLM_F_DUMP omits the name and
-        // expects all families back — we only have the controller.
-        let attrs_start = size_of::<NlMsgHdr>() + size_of::<GenlMsgHdr>();
-        let want_name = parse_genl_family_name(&request[attrs_start..]);
-
-        let target_is_ctrl = match want_name.as_deref() {
-            None => true, // dump
-            Some(name) => name == "nlctrl",
-        };
-
-        if !target_is_ctrl {
-            push_nlmsg_error(&mut response, request, pid, -libc_ENOENT);
-            return Ok(response);
-        }
-        let is_dump = want_name.is_none();
-        push_ctrl_family(&mut response, header.seq, pid, is_dump);
-        if is_dump {
-            push_done_message(&mut response, header.seq, pid);
-        }
-        Ok(response)
+        let len = size_of::<i32>() + echo.len();
+        let mut message = Vec::with_capacity(size_of::<NlMsgHdr>() + len.next_multiple_of(4));
+        push_nl_header(
+            &mut message,
+            NLMSG_ERROR,
+            if capped { NLM_F_CAPPED } else { 0 },
+            header.seq,
+            pid,
+            len,
+        );
+        message.extend_from_slice(&error.to_ne_bytes());
+        message.extend_from_slice(echo);
+        message.resize(message.len().next_multiple_of(4), 0);
+        self.deliver_datagram(message);
     }
 
-    fn build_route_response(&self, request: &[u8]) -> Option<Vec<u8>> {
-        let pid = self.local_pid();
-        if request.len() < size_of::<NlMsgHdr>() {
-            return None;
-        }
-
-        // SAFETY: The fixed-width integer header is inside the checked slice;
-        // read_unaligned permits the request buffer's byte alignment.
-        let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-        let message_len = header.len as usize;
-        if message_len < size_of::<NlMsgHdr>() || message_len > request.len() {
-            return None;
-        }
-        let mut response = Vec::new();
+    fn route_request(
+        &self,
+        header: &NlMsgHdr,
+        payload: &[u8],
+        pid: u32,
+        response: &mut Vec<u8>,
+    ) -> StarryResult {
+        let dump = is_dump_request(header.flags);
+        let multi = if dump { NLM_F_MULTI } else { 0 };
         match header.ty {
             RTM_GETLINK => {
-                let filter = parse_link_filter(request);
-                let mut matched = false;
-                for link in link_infos(&self.network) {
-                    if !filter.matches(&link) {
-                        continue;
-                    }
-                    matched = true;
-                    push_link_message(&mut response, header.seq, pid, &link);
+                let filter = parse_link_filter(payload);
+                if !dump && !filter.has_selector() {
+                    return Err(StarryError::InvalidInput);
                 }
-                if !matched && !is_dump_request(header.flags) && filter.has_selector() {
-                    push_nlmsg_error_from_ax(
-                        &mut response,
-                        request,
-                        pid,
-                        StarryError::NoSuchDevice,
-                    );
-                    return Some(response);
+                for link in link_infos(&self.network) {
+                    if filter.matches(&link) {
+                        push_link_message(response, header.seq, pid, multi, &link);
+                    }
                 }
             }
             RTM_GETADDR => {
-                let filter = parse_addr_filter(&request[size_of::<NlMsgHdr>()..message_len]);
-                let mut matched = false;
+                let filter = parse_addr_filter(payload);
                 for addr in addr_infos(&self.network) {
-                    if !filter.matches(&addr) {
-                        continue;
+                    if filter.matches(&addr) {
+                        push_addr_message(response, header.seq, pid, multi, &addr);
                     }
-                    matched = true;
-                    push_addr_message(&mut response, header.seq, pid, &addr);
                 }
-                if !matched && !is_dump_request(header.flags) && filter.has_selector() {
-                    push_nlmsg_error_from_ax(
-                        &mut response,
-                        request,
-                        pid,
-                        StarryError::NoSuchDevice,
-                    );
-                    return Some(response);
+                if matches!(filter.family, AF_UNSPEC | AF_INET6) && filter.label.is_none() {
+                    ipv6::addresses(&self.network, header, payload, filter.index, pid, response)?;
                 }
             }
-            RTM_GETROUTE => {
-                if !is_dump_request(header.flags) {
-                    push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
-                    return Some(response);
-                }
-                let route = match parse_route_request(request, &header) {
-                    Ok(route) => route,
-                    Err(err) => {
-                        push_nlmsg_error_from_ax(&mut response, request, pid, err);
-                        return Some(response);
-                    }
-                };
-                if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
-                    for route in self.network.default_routes() {
-                        push_default_route_message(&mut response, header.seq, pid, &route);
-                    }
-                }
+            RTM_GETROUTE => get_routes(&self.network, header, payload, pid, response)?,
+            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK => {
+                return update_link(&self.network, header.ty, payload);
             }
+            RTM_NEWROUTE | RTM_DELROUTE => return update_route(&self.network, header.ty, payload),
             RTM_NEWADDR | RTM_DELADDR => {
-                let payload = &request[size_of::<NlMsgHdr>()..message_len];
-                let error = match update_address(&self.network, header.ty, payload) {
-                    Ok(()) => 0,
-                    // Linux reports EADDRNOTAVAIL when the requested address
-                    // is not assigned; ax-net uses NotFound for that internal
-                    // state so translate it explicitly for iproute2.
-                    Err(StarryError::NotFound) if header.ty == RTM_DELADDR => {
-                        -Errno::EADDRNOTAVAIL.into_raw()
-                    }
-                    Err(err) => -err.linux_errno().into_raw(),
-                };
-                push_nlmsg_error(&mut response, request, pid, error);
-                return Some(response);
+                return update_address(&self.network, header.ty, payload).map_err(
+                    |err| match err {
+                        StarryError::NotFound
+                        | StarryError::Net(ax_net_runtime::NetError::NotFound)
+                            if header.ty == RTM_DELADDR =>
+                        {
+                            Errno::EADDRNOTAVAIL.into()
+                        }
+                        other => other,
+                    },
+                );
             }
-            _ => {}
+            _ => return Err(StarryError::OperationNotSupported),
         }
-        push_done_message(&mut response, header.seq, pid);
-        Some(response)
+        if dump {
+            push_done_message(response, header.seq, pid);
+        } else if response.is_empty() {
+            return Err(StarryError::NoSuchDevice);
+        }
+        Ok(())
     }
 
     /// Drain at most one queued message into `dst`.  Returns `WouldBlock`
@@ -677,22 +757,29 @@ impl NetlinkSocket {
     /// copied length) so the caller can resize and retry.
     fn read_one(&self, dst: &mut IoDst, peek: bool, truncate: bool) -> StarryResult<NetlinkRead> {
         let msg = {
-            let mut queue = self.queue.lock();
+            let mut state = self.state.lock();
             if peek {
-                let Some(msg) = queue.front() else {
-                    return Err(StarryError::WouldBlock);
-                };
-                msg.clone()
+                state
+                    .queue
+                    .front()
+                    .cloned()
+                    .ok_or(StarryError::WouldBlock)?
             } else {
-                let Some(msg) = queue.pop_front() else {
-                    return Err(StarryError::WouldBlock);
-                };
-                msg
+                state.queue.pop_front().ok_or(StarryError::WouldBlock)?
             }
         };
-        // Cap at the message length; netlink datagrams are not coalesced.
+        // Keep the budget charged across a potentially faulting copy, just
+        // like skb_free_datagram after skb_copy_datagram_msg. A failed copy
+        // still consumes a dequeued record. PEEK never returns credit.
         let full = msg.payload.len();
-        let copied = dst.write(&msg.payload)?;
+        let copied = dst.write(&msg.payload);
+        if !peek {
+            self.state.lock().queued_bytes -= msg.charge();
+        }
+        // netlink_rcv_wake runs on receive, including PEEK. A changed
+        // SO_RCVBUF can let senders proceed even when no record was consumed.
+        self.space_available.notify(usize::MAX);
+        let copied = copied?;
         Ok(NetlinkRead {
             len: if truncate { full } else { copied },
             truncated: full > copied,
@@ -707,15 +794,7 @@ impl NetlinkSocket {
     }
 }
 
-/// Push `payload` onto every netlink socket that matches
-/// `protocol` and has any of the bits in `group_mask` set in its
-/// subscribed-groups bitmask.  Kernel-side broadcast entry point — call
-/// this from uevent emission / rtnetlink event generators.
-///
-/// Silently drops the payload for any socket whose queue is full (same
-/// as Linux: the kernel buffer is bounded and consumers that don't drain
-/// fast enough lose events, not the producer).
-#[allow(dead_code)]
+/// Publishes the platform's device events in the initial network namespace.
 pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
     let datagram = NetlinkDatagram {
         payload: Arc::from(payload),
@@ -723,17 +802,14 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         port: 0,
         credentials: None,
     };
-    let mut sockets = NETLINK_SOCKETS.lock();
-    sockets.retain(|weak| weak.strong_count() > 0);
-    for weak in sockets.iter() {
-        let Some(sock) = weak.upgrade() else { continue };
-        if sock.protocol != protocol
-            || (protocol == NETLINK_KOBJECT_UEVENT && !sock.network.is_root())
-        {
+    let table = NetNamespaceView::new(ROOT_NET_NS.clone()).netlink();
+    let recipients = table.lock().subscribers();
+    for sock in recipients {
+        if sock.protocol != protocol {
             continue;
         }
         let state = sock.state.lock();
-        if state.addr.is_none() {
+        if state.port.is_none() {
             continue;
         }
         let subscribed = state.memberships.unwrap_or_default();
@@ -741,19 +817,23 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         if group_mask != 0 && subscribed & u64::from(group_mask) == 0 {
             continue;
         }
-        sock.enqueue(datagram.clone());
+        sock.enqueue(&datagram, false);
     }
 }
 
 impl NetlinkSocket {
     /// Sends an explicitly addressed uevent datagram to peers in this socket's network namespace.
     pub fn send_to(
-        self: &Arc<Self>,
+        &self,
         src: &mut IoSrc,
         destination: sockaddr_nl,
+        dontwait: bool,
     ) -> StarryResult<usize> {
         if self.protocol != NETLINK_KOBJECT_UEVENT {
             return self.write(src);
+        }
+        if src.remaining() == 0 {
+            return Err(Errno::ENODATA.into());
         }
         let task = current_user_task();
         let thread = task.as_thread();
@@ -766,26 +846,9 @@ impl NetlinkSocket {
         {
             return Err(StarryError::OperationNotPermitted);
         }
-        let size = src.remaining();
-        if size == 0 {
-            return Err(Errno::ENODATA.into());
-        }
-        if size > 64 * 1024 {
-            return Err(Errno::EMSGSIZE.into());
-        }
-        self.bind_address(
-            sockaddr_nl {
-                nl_family: AF_NETLINK as _,
-                nl_pad: 0,
-                nl_pid: 0,
-                nl_groups: 0,
-            },
-            true,
-        )?;
-        let port = self.local_addr().nl_pid;
-        let mut payload = vec![0; size];
-        let copied = src.read(&mut payload)?;
-        payload.truncate(copied);
+        let port = self.bind_address(None)?;
+        let payload = self.read_request(src)?;
+        let copied = payload.len();
         let groups = if destination.nl_groups == 0 {
             0
         } else {
@@ -797,26 +860,65 @@ impl NetlinkSocket {
             port,
             credentials: Some(Socket::current_unix_credentials()),
         };
-        let sockets = NETLINK_SOCKETS.lock();
-        let mut found_unicast = false;
-        for socket in sockets.iter().filter_map(Weak::upgrade) {
-            if socket.protocol != self.protocol || !socket.network.same_namespace(&self.network) {
-                continue;
+        if groups != 0 {
+            let recipients = self.network.netlink().lock().subscribers();
+            for socket in recipients {
+                if socket.protocol != self.protocol {
+                    continue;
+                }
+                let address = socket.local_addr();
+                // do_one_broadcast excludes the unicast destination even
+                // when that port is zero (a subscribed but unbound socket).
+                if address.nl_pid != destination.nl_pid
+                    && address.nl_pid != port
+                    && address.nl_groups & groups != 0
+                {
+                    socket.enqueue(&datagram, false);
+                }
             }
-            let address = socket.local_addr();
-            let unicast = destination.nl_pid != 0 && address.nl_pid == destination.nl_pid;
-            let multicast = address.nl_pid != port
-                && address.nl_pid != destination.nl_pid
-                && address.nl_groups & groups != 0;
-            if unicast || multicast {
-                socket.enqueue(datagram.clone());
-            }
-            found_unicast |= unicast;
         }
-        if destination.nl_pid != 0 && !found_unicast {
-            return Err(Errno::ECONNREFUSED.into());
+        if destination.nl_pid != 0 {
+            let send = self.unicast(
+                destination.nl_pid,
+                &datagram,
+                dontwait || self.nonblocking(),
+            );
+            block_on_user(&task, send).into_result()??;
         }
         Ok(copied)
+    }
+
+    async fn unicast(
+        &self,
+        port: u32,
+        datagram: &NetlinkDatagram,
+        nonblocking: bool,
+    ) -> StarryResult<()> {
+        let table = self.network.netlink();
+        loop {
+            let receiver = table
+                .lock()
+                .ports
+                .get(&(self.protocol, port))
+                .and_then(Weak::upgrade)
+                .ok_or(Errno::ECONNREFUSED)?;
+            if receiver.enqueue(datagram, false) {
+                return Ok(());
+            }
+            if nonblocking {
+                return Err(StarryError::WouldBlock);
+            }
+
+            // As in netlink_attachskb, register and recheck on the same
+            // receiver. An owned listener survives close without keeping
+            // the socket alive. After wakeup the port may have a new owner.
+            let space = receiver.space_available.listen();
+            if receiver.enqueue(datagram, false) {
+                return Ok(());
+            }
+            drop(receiver);
+            space.await;
+        }
     }
 
     /// Flag-aware receive used by `recvmsg`/`recvfrom`. Honors MSG_PEEK (do not
@@ -877,20 +979,12 @@ impl FileLike for NetlinkSocket {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let size = src.remaining().min(64 * 1024);
-        let mut request = vec![0; size];
-        let total = src.read(&mut request)?;
-        request.truncate(total);
-
-        let response = match self.protocol {
-            NETLINK_ROUTE => self.build_route_response(&request),
-            NETLINK_GENERIC => Some(self.build_genl_response(&request)?),
-            _ => None,
-        };
-        if let Some(response) = response {
-            self.deliver_datagram(response);
+        let port = self.bind_address(None)?;
+        let request = self.read_request(src)?;
+        if matches!(self.protocol, NETLINK_ROUTE | NETLINK_GENERIC) {
+            self.process_messages(&request, port);
         }
-        Ok(total)
+        Ok(request.len())
     }
 
     fn stat(&self) -> StarryResult<crate::file::Kstat> {
@@ -927,7 +1021,7 @@ impl FileLike for NetlinkSocket {
 impl Pollable for NetlinkSocket {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, !self.queue.lock().is_empty());
+        events.set(IoEvents::IN, !self.state.lock().queue.is_empty());
         events.insert(IoEvents::OUT);
         events
     }
@@ -1003,7 +1097,7 @@ fn addr_infos(network: &NetNamespaceView) -> impl Iterator<Item = AddrInfo> + '_
     })
 }
 
-fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
+fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, flags: u16, link: &LinkInfo) {
     let mut body = Vec::new();
     push_struct(
         &mut body,
@@ -1026,10 +1120,10 @@ fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
     push_attr(&mut body, IFLA_TXQLEN, &link.qlen.to_ne_bytes());
     push_attr(&mut body, IFLA_OPERSTATE, &[link.operstate]);
 
-    push_nl_message(out, RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body);
+    push_nl_message(out, RTM_NEWLINK, flags, seq, pid, &body);
 }
 
-fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
+fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, flags: u16, addr: &AddrInfo) {
     let mut body = Vec::new();
     push_struct(
         &mut body,
@@ -1048,41 +1142,151 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
         push_attr(&mut body, IFA_BROADCAST, &broadcast);
     }
 
-    push_nl_message(out, RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body);
+    push_nl_message(out, RTM_NEWADDR, flags, seq, pid, &body);
 }
 
-fn push_default_route_message(out: &mut Vec<u8>, seq: u32, pid: u32, route: &ax_net::RouteInfo) {
-    let Some(gateway) = route.via else {
-        return;
-    };
-    let core::net::IpAddr::V4(gateway) = gateway.into() else {
-        return;
-    };
-    let core::net::IpAddr::V4(source) = route.source.into() else {
-        return;
-    };
+fn push_ip_attr(body: &mut Vec<u8>, ty: u16, address: IpAddr) {
+    match address {
+        IpAddr::V4(ip) => push_attr(body, ty, &ip.octets()),
+        IpAddr::V6(ip) => push_attr(body, ty, &ip.octets()),
+    }
+}
 
+fn push_route(out: &mut Vec<u8>, header: &NlMsgHdr, pid: u32, route: &RouteInfo, uid: Option<u32>) {
+    let dump = is_dump_request(header.flags);
+    let (family, destination) = match route.filter {
+        IpCidr::Ipv4(cidr) => (AF_INET, IpAddr::V4(cidr.address())),
+        IpCidr::Ipv6(ip, _) => (AF_INET6, IpAddr::V6(ip)),
+    };
+    let local = route.interface_id == InterfaceId::LOOPBACK;
+    let dst_len = route.filter.prefix_len();
+    let scope = if local {
+        RT_SCOPE_HOST
+    } else if dump && family == AF_INET && route.via.is_none() {
+        RT_SCOPE_LINK
+    } else {
+        RT_SCOPE_UNIVERSE
+    };
     let mut body = Vec::new();
     push_struct(
         &mut body,
         &RtMsg {
-            family: AF_INET,
-            dst_len: 0,
+            family,
+            dst_len,
             src_len: 0,
             tos: 0,
-            table: RT_TABLE_MAIN,
-            protocol: RTPROT_BOOT,
-            scope: RT_SCOPE_UNIVERSE,
-            ty: RTN_UNICAST,
-            flags: 0,
+            table: if local { RT_TABLE_LOCAL } else { RT_TABLE_MAIN },
+            protocol: if local {
+                RTPROT_KERNEL
+            } else if !dump && family == AF_INET {
+                0
+            } else {
+                RTPROT_BOOT
+            },
+            scope,
+            ty: if local { RTN_LOCAL } else { RTN_UNICAST },
+            flags: if !dump && family == AF_INET {
+                RTM_F_CLONED
+            } else {
+                0
+            },
         },
     );
-    push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+    if dst_len != 0 {
+        push_ip_attr(&mut body, RTA_DST, destination);
+    }
+    if let Some(gateway) = route.via {
+        push_ip_attr(&mut body, RTA_GATEWAY, gateway);
+    }
     push_attr(&mut body, RTA_OIF, &route.interface_id.get().to_ne_bytes());
-    push_attr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
-    push_attr(&mut body, RTA_PREFSRC, &source.octets());
+    if dump || family == AF_INET6 {
+        push_attr(&mut body, RTA_PRIORITY, &route.metric.to_ne_bytes());
+    }
+    if !route.source.is_unspecified() {
+        push_ip_attr(&mut body, RTA_PREFSRC, route.source);
+    }
+    if let Some(uid) = uid {
+        push_attr(&mut body, RTA_UID, &uid.to_ne_bytes());
+    }
+    push_nl_message(
+        out,
+        RTM_NEWROUTE,
+        if dump { NLM_F_MULTI } else { 0 },
+        header.seq,
+        pid,
+        &body,
+    );
+}
 
-    push_nl_message(out, RTM_NEWROUTE, NLM_F_MULTI, seq, pid, &body);
+fn get_routes(
+    network: &NetNamespaceView,
+    header: &NlMsgHdr,
+    payload: &[u8],
+    pid: u32,
+    out: &mut Vec<u8>,
+) -> StarryResult {
+    if is_dump_request(header.flags) {
+        // Legacy dumps may carry only rtgenmsg. Table and attribute filters
+        // require NETLINK_GET_STRICT_CHK, which is not exposed here.
+        let &family = payload.first().ok_or(StarryError::InvalidInput)?;
+        if let Ok((route, _)) = route_header(payload)
+            && route.flags & RTM_F_PREFIX != 0
+        {
+            return Ok(());
+        }
+        for route in network.runtime().routes() {
+            if matches!(
+                (family, route.filter),
+                (AF_UNSPEC, _) | (AF_INET, IpCidr::Ipv4(_)) | (AF_INET6, IpCidr::Ipv6(..))
+            ) {
+                push_route(out, header, pid, &route, None);
+            }
+        }
+        return Ok(());
+    }
+    let (route, attrs) = route_header(payload)?;
+    let host_len = match route.family {
+        AF_INET => 32,
+        AF_INET6 => 128,
+        _ => return Err(Errno::EAFNOSUPPORT.into()),
+    };
+    if route.dst_len != 0 && route.dst_len != host_len {
+        return Err(StarryError::InvalidInput);
+    }
+    if route.src_len != 0
+        || route.tos != 0
+        || route.table != 0
+        || route.protocol != 0
+        || route.scope != 0
+        || route.ty != 0
+        || route.flags & !RTM_F_LOOKUP_TABLE != 0
+    {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let mut dst = None;
+    let mut output = None;
+    let mut uid = None;
+    attributes(attrs, |ty, data| {
+        match ty {
+            RTA_DST => {
+                dst = Some(if route.family == AF_INET {
+                    IpAddr::from(value::<4>(data)?)
+                } else {
+                    IpAddr::from(value::<16>(data)?)
+                })
+            }
+            RTA_OIF => output = Some(InterfaceId::new(u32::from_ne_bytes(value(data)?))),
+            // The namespace has one routing table and no UID-specific rules.
+            RTA_UID => uid = Some(u32::from_ne_bytes(value(data)?)),
+            _ => return Err(StarryError::OperationNotSupported),
+        }
+        Ok(())
+    })?;
+    let route = network
+        .runtime()
+        .lookup_route(dst.ok_or(StarryError::InvalidInput)?, output)?;
+    push_route(out, header, pid, &route, uid);
+    Ok(())
 }
 
 fn push_ctrl_family(out: &mut Vec<u8>, seq: u32, pid: u32, multi: bool) {
@@ -1113,30 +1317,165 @@ fn push_ctrl_family(out: &mut Vec<u8>, seq: u32, pid: u32, multi: bool) {
     push_nl_message(out, GENL_ID_CTRL, flags, seq, pid, &payload);
 }
 
-/// Emit a `NLMSG_ERROR` whose payload echoes the entire original
-/// request — `i32 error` followed by the request bytes. Linux's
-/// `struct nlmsgerr { int error; struct nlmsghdr msg; }` is followed
-/// by the request payload, and libnl `nl_recvmsgs` walks the inner
-/// nlmsghdr's `nlmsg_len` to find the end of the error frame. Echoing
-/// only the header would leave the inner `nlmsg_len` pointing past
-/// the bytes actually written and trip libnl's parser.
-fn push_nlmsg_error(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, error: i32) {
-    let header = unsafe { request_bytes.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let req_len = (header.len as usize).min(request_bytes.len());
-    let mut payload = Vec::with_capacity(size_of::<i32>() + req_len);
-    payload.extend_from_slice(&error.to_ne_bytes());
-    payload.extend_from_slice(&request_bytes[..req_len]);
-    push_nl_message(out, NLMSG_ERROR, 0, header.seq, pid, &payload);
+/// Resolve the generic netlink controller or enumerate the published families.
+fn genl_request(
+    header: &NlMsgHdr,
+    payload: &[u8],
+    pid: u32,
+    response: &mut Vec<u8>,
+) -> StarryResult {
+    if header.ty != GENL_ID_CTRL {
+        return Err(Errno::ENOENT.into());
+    }
+    let (fixed, attrs) = payload
+        .split_at_checked(size_of::<GenlMsgHdr>())
+        .ok_or(StarryError::InvalidInput)?;
+    let genl: GenlMsgHdr = bytemuck::pod_read_unaligned(fixed);
+    if genl.cmd != CTRL_CMD_GETFAMILY {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let dump = is_dump_request(header.flags);
+    if !dump {
+        match parse_genl_family_name(attrs).as_deref() {
+            Some("nlctrl") => {}
+            Some(_) => return Err(Errno::ENOENT.into()),
+            None => return Err(StarryError::InvalidInput),
+        }
+    }
+    push_ctrl_family(response, header.seq, pid, dump);
+    if dump {
+        push_done_message(response, header.seq, pid);
+    }
+    Ok(())
 }
 
-fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, err: StarryError) {
-    push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
+fn update_link(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (header, attrs) = payload
+        .split_at_checked(size_of::<IfInfoMsg>())
+        .ok_or(StarryError::InvalidInput)?;
+    let link: IfInfoMsg = bytemuck::pod_read_unaligned(header);
+    let name = if ty == RTM_DELLINK {
+        let mut name = None;
+        attributes(attrs, |attr, data| {
+            match attr {
+                IFLA_IFNAME => {
+                    if data.is_empty() || data.strip_suffix(&[0]).unwrap_or(data).len() >= 16 {
+                        return Err(StarryError::InvalidInput);
+                    }
+                    let bytes = data.split(|b| *b == 0).next().unwrap_or_default();
+                    name = Some(String::from(
+                        core::str::from_utf8(bytes).map_err(|_| StarryError::InvalidInput)?,
+                    ));
+                }
+                IFLA_LINKINFO => {}
+                // Never interpret an unsupported namespace selector locally.
+                _ => return Err(StarryError::OperationNotSupported),
+            }
+            Ok(())
+        })?;
+        if link.index <= 0 && name.is_none() {
+            return Err(StarryError::InvalidInput);
+        }
+        name
+    } else {
+        parse_string_attr(attrs, IFLA_IFNAME)
+    };
+    let gate = network.tun_control();
+    let _control = gate.lock();
+    let info = if link.index > 0 {
+        network.interface_by_id(InterfaceId::new(link.index as u32))
+    } else {
+        name.as_deref()
+            .and_then(|name| network.interface_by_name(name))
+    }
+    .ok_or(StarryError::NoSuchDevice)?;
+    let runtime = network.runtime();
+    if ty == RTM_DELLINK {
+        let shared = runtime
+            .tun_shared_by_id(info.id)
+            .ok_or(StarryError::OperationNotSupported)?;
+        runtime.destroy_tun(&shared)?;
+        return Ok(());
+    }
+    let mtu = parse_ipv4_attr(attrs, IFLA_MTU).map(u32::from_ne_bytes);
+    if link.change & !1 != 0 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    if let Some(name) = name.filter(|name| *name != info.name) {
+        runtime.rename_tun(info.id, &name)?;
+    } else if mtu.is_none() && link.change == 0 && link.flags == 0 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    if let Some(mtu) = mtu {
+        runtime.set_interface_mtu(info.id, mtu as usize)?;
+    }
+    if link.change & 1 != 0 || link.flags != 0 {
+        runtime.set_interface_up(info.id, link.flags & 1 != 0)?;
+    }
+    Ok(())
+}
+
+fn route_header(payload: &[u8]) -> StarryResult<(RtMsg, &[u8])> {
+    let (header, attrs) = payload
+        .split_at_checked(size_of::<RtMsg>())
+        .ok_or(StarryError::InvalidInput)?;
+    // SAFETY: the checked header consists only of integer fields.
+    let route = unsafe { header.as_ptr().cast::<RtMsg>().read_unaligned() };
+    Ok((route, attrs))
+}
+
+fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (route, attrs) = route_header(payload)?;
+    if !matches!(route.family, AF_INET | AF_INET6) {
+        return Err(Errno::EAFNOSUPPORT.into());
+    }
+    if !matches!(route.table, 0 | RT_TABLE_MAIN)
+        || !matches!(route.ty, 0 | RTN_UNICAST)
+        || route.src_len != 0
+        || route.tos != 0
+    {
+        return Err(StarryError::OperationNotSupported);
+    }
+    if route.family == AF_INET6 {
+        return ipv6::update_route(network, ty, route, attrs);
+    }
+    let dst = match parse_ipv4_attr(attrs, RTA_DST) {
+        Some(bytes) => Ipv4Addr::from(bytes),
+        None if route.dst_len == 0 => Ipv4Addr::UNSPECIFIED,
+        None => return Err(StarryError::InvalidInput),
+    };
+    if route.dst_len > 32
+        || dst.to_bits() & u32::MAX.checked_shr(route.dst_len as u32).unwrap_or(0) != 0
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    let gateway = parse_ipv4_attr(attrs, RTA_GATEWAY).map(Ipv4Addr::from);
+    let id = parse_ipv4_attr(attrs, RTA_OIF)
+        .map(u32::from_ne_bytes)
+        .map(InterfaceId::new)
+        .ok_or(StarryError::NoSuchDevice)?;
+    let runtime = network.runtime();
+    if ty == RTM_NEWROUTE {
+        runtime.add_route(id, dst, route.dst_len, gateway)?;
+    } else {
+        runtime
+            .del_route(id, dst, route.dst_len, gateway)
+            .map_err(|err| match err {
+                ax_net_runtime::NetError::NotFound => StarryError::from(Errno::ESRCH),
+                err => err.into(),
+            })?;
+    }
+    Ok(())
 }
 
 fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
-    net::require_initial_network_control(network)?;
     let (addr, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
+    if addr.family == AF_INET6 {
+        return ipv6::update_address(network, ty, addr, attrs);
+    }
     if addr.family != AF_INET {
         return Err(StarryError::from(Errno::EAFNOSUPPORT));
     }
@@ -1144,16 +1483,14 @@ fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> Starry
     let local = parse_ipv4_attr(attrs, IFA_LOCAL)
         .or_else(|| parse_ipv4_attr(attrs, IFA_ADDRESS))
         .ok_or(StarryError::InvalidInput)?;
-    let update = if ty == RTM_NEWADDR {
-        ax_net::set_interface_ipv4
+    let id = InterfaceId::new(addr.index);
+    let runtime = network.runtime();
+    if ty == RTM_NEWADDR {
+        runtime.set_interface_ipv4(id, Ipv4Addr::from(local), addr.prefix_len)?;
     } else {
-        ax_net::remove_interface_ipv4
-    };
-    Ok(update(
-        InterfaceId::new(addr.index),
-        Ipv4Addr::from(local),
-        addr.prefix_len,
-    )?)
+        runtime.remove_interface_ipv4(id, Ipv4Addr::from(local), addr.prefix_len)?;
+    }
+    Ok(())
 }
 
 fn parse_ipv4_attr(mut buf: &[u8], ty: u16) -> Option<[u8; 4]> {
@@ -1187,7 +1524,10 @@ fn parse_address(payload: &[u8]) -> Option<(IfAddrMsg, &[u8])> {
 
 fn parse_addr_filter(payload: &[u8]) -> AddrFilter {
     let Some((info, attrs)) = parse_address(payload) else {
-        return AddrFilter::default();
+        return AddrFilter {
+            family: payload.first().copied().unwrap_or(AF_UNSPEC),
+            ..AddrFilter::default()
+        };
     };
     AddrFilter {
         family: info.family,
@@ -1196,44 +1536,31 @@ fn parse_addr_filter(payload: &[u8]) -> AddrFilter {
     }
 }
 
-struct RouteDumpRequest {
-    family: u8,
-    flags: u32,
+/// Check the entire attribute stream before mutating the namespace. A malformed
+/// optional gateway must never turn an indirect route into a direct one.
+fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> StarryResult) -> StarryResult {
+    while !bytes.is_empty() {
+        let [a, b, c, d, ..] = bytes else {
+            return Err(StarryError::InvalidInput);
+        };
+        let len = usize::from(u16::from_ne_bytes([*a, *b]));
+        let ty = u16::from_ne_bytes([*c, *d]);
+        let data = bytes.get(4..len).ok_or(StarryError::InvalidInput)?;
+        visit(ty, data)?;
+        bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    Ok(())
 }
 
-fn parse_route_request(request: &[u8], header: &NlMsgHdr) -> StarryResult<RouteDumpRequest> {
-    let message_len = header.len as usize;
-    let payload = request
-        .get(size_of::<NlMsgHdr>()..message_len)
-        .ok_or(StarryError::InvalidInput)?;
-    let &family = payload.first().ok_or(StarryError::InvalidInput)?;
-    // Legacy FIB dumps require only rtgenmsg's family byte. Linux reads
-    // flags only from a complete rtmsg; table and attributes are filters
-    // only with NETLINK_GET_STRICT_CHK, which is not exposed here.
-    let flags = match payload.get(core::mem::offset_of!(RtMsg, flags)..) {
-        Some([a, b, c, d, ..]) => u32::from_ne_bytes([*a, *b, *c, *d]),
-        _ => 0,
-    };
-    Ok(RouteDumpRequest { family, flags })
+fn value<const N: usize>(bytes: &[u8]) -> StarryResult<[u8; N]> {
+    bytes.try_into().map_err(|_| StarryError::InvalidInput)
 }
 
-fn parse_link_filter(request: &[u8]) -> LinkFilter {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
+fn parse_link_filter(payload: &[u8]) -> LinkFilter {
+    let Some((fixed, attrs)) = payload.split_at_checked(size_of::<IfInfoMsg>()) else {
         return LinkFilter::default();
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
-        return LinkFilter::default();
-    }
-    let info = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfInfoMsg>()
-            .read_unaligned()
     };
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()..msg_len];
+    let info: IfInfoMsg = bytemuck::pod_read_unaligned(fixed);
     LinkFilter {
         index: (info.index > 0).then_some(info.index),
         name: parse_string_attr(attrs, IFLA_IFNAME),
@@ -1362,4 +1689,90 @@ unsafe fn as_bytes<T>(value: &T) -> &[u8] {
 fn pad_to_align4(out: &mut Vec<u8>) {
     let aligned = (out.len() + 3) & !3;
     out.resize(aligned, 0);
+}
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use alloc::{sync::Arc, task::Wake};
+    use core::{
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+
+    use linux_raw_sys::{
+        net::{AF_NETLINK, SOCK_RAW},
+        netlink::{NETLINK_KOBJECT_UEVENT, sockaddr_nl},
+    };
+
+    use super::{NetlinkDatagram, NetlinkSocket};
+    use crate::{
+        namespace::{NetNamespace, NetNamespaceView},
+        sync::RawSpinLock,
+    };
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[axtest::axtest]
+    fn blocked_unicast_tracks_port_reuse_and_receive_wakeups() {
+        let network = NetNamespaceView::new(Arc::new(RawSpinLock::new(NetNamespace::new_root())));
+        let socket = || NetlinkSocket::new(network.clone(), NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let sender = socket();
+        let record = |value| NetlinkDatagram {
+            payload: Arc::from([value]),
+            port: 7,
+            groups: 0,
+            credentials: None,
+        };
+        let full_receiver = |value| {
+            let rx = socket();
+            rx.bind(sockaddr_nl {
+                nl_family: AF_NETLINK as _,
+                nl_pad: 0,
+                nl_pid: 42,
+                nl_groups: 0,
+            })
+            .unwrap();
+            rx.set_receive_buffer_size(1);
+            assert!(rx.enqueue(&record(value), false));
+            rx
+        };
+
+        let original = full_receiver(1);
+        let wake = Arc::new(WakeFlag::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let message = record(3);
+        let mut send = pin!(sender.unicast(42, &message, false));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        drop(original);
+        assert!(wake.0.swap(false, Ordering::AcqRel));
+
+        // Choose the precise ordering that user tasks cannot guarantee:
+        // replace the port and fill it before the sender runs again.
+        let replacement = full_receiver(2);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        replacement.set_receive_buffer_size(4096);
+        assert!(!wake.0.load(Ordering::Acquire));
+        let mut data = [0; 1];
+        replacement
+            .read_one(&mut &mut data[..], true, false)
+            .unwrap();
+        assert_eq!(data, [2]);
+        assert!(wake.0.load(Ordering::Acquire));
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        for expected in [2, 3] {
+            replacement
+                .read_one(&mut &mut data[..], false, false)
+                .unwrap();
+            assert_eq!(data, [expected]);
+        }
+    }
 }

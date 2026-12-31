@@ -11,8 +11,8 @@ pub use ax_cgroup::{CgroupNamespace, CgroupNode};
 pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub(crate) use mount::{may_change_mount, may_mount, unshare_mount_namespace};
-pub(crate) use net::NetNamespaceView;
 pub use net::{NetNamespace, ROOT_NET_NS};
+pub(crate) use net::{NetNamespaceRef, NetNamespaceView};
 pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
 pub(crate) use uts::version_banner;
@@ -21,7 +21,7 @@ pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 use crate::sync::RawSpinLock;
 pub(crate) use crate::task::{PidNamespace, PidNamespaceRef, ROOT_PID_NS};
 
-/// Aggregates all namespace types for a process.
+/// Aggregates process-wide namespaces. Network membership belongs to Thread.
 ///
 /// `ProcessData` holds a single `RawSpinLock<NsProxy>` field. Clone and unshare
 /// operations work through `NsProxy` methods so that syscall handlers do not
@@ -36,8 +36,6 @@ pub(crate) struct NsProxy {
     /// Linux keeps this choice until another `unshare(CLONE_NEWPID)` or
     /// `setns(CLONE_NEWPID)` replaces it. Forking a child never consumes it.
     pub(crate) pid_ns_for_children: PidNamespaceRef,
-    /// The network namespace (interfaces, routing, sockets).
-    pub(crate) net_ns: Arc<RawSpinLock<NetNamespace>>,
     /// The cgroup namespace (cgroup hierarchy view).
     pub(crate) cgroup_ns: Arc<RawSpinLock<CgroupNamespace>>,
 }
@@ -49,7 +47,6 @@ impl NsProxy {
             uts_ns: ROOT_UTS_NS.clone(),
             ipc_ns: ROOT_IPC_NS.clone(),
             pid_ns_for_children: ROOT_PID_NS.clone(),
-            net_ns: ROOT_NET_NS.clone(),
             cgroup_ns: ROOT_CGROUP_NS.clone(),
         }
     }
@@ -64,7 +61,6 @@ impl NsProxy {
             uts_ns: self.uts_ns.clone(),
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
-            net_ns: self.net_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
@@ -79,7 +75,6 @@ impl NsProxy {
             uts_ns: self.uts_ns.clone(),
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
-            net_ns: self.net_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
@@ -107,10 +102,6 @@ impl NsProxy {
         self.pid_ns_for_children = PidNamespace::new_child(active, owner);
     }
 
-    pub fn unshare_net(&mut self, owner: UserNamespaceRef) {
-        self.net_ns = Arc::new(RawSpinLock::new(NetNamespace::new(owner)));
-    }
-
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {
         self.cgroup_ns = new_cgroup_namespace(root);
     }
@@ -134,11 +125,6 @@ impl NsProxy {
     /// `pid_ns_for_children` selection. The caller must be single-threaded.
     pub fn set_ns_pid(&mut self, ns: PidNamespaceRef) {
         self.pid_ns_for_children = ns;
-    }
-
-    /// Replace the network namespace with an existing one (used by `setns(2)`).
-    pub fn set_ns_net(&mut self, ns: Arc<RawSpinLock<NetNamespace>>) {
-        self.net_ns = ns;
     }
 
     /// Replace the cgroup namespace with an existing one (used by `setns(2)`).

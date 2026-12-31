@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 
 use ax_fs_ng::vfs::{FsContext, OpenOptions, current_fs_context};
 use ax_lazyinit::OnceLock;
-use ax_net::{
+use ax_net_runtime::{
     NetError, NetResult,
     unix::{BindSlot, UnixNamespace},
 };
@@ -122,13 +122,16 @@ fn bind_user(
     fs.create_node(Path::new(path), CreateSpec::Socket, attr, credentials)
 }
 
-fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {
-    use ax_net::NetError;
+fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net_runtime::NetError {
+    use ax_net_runtime::NetError;
 
     match error {
         VfsError::AlreadyExists => NetError::AlreadyExists,
         VfsError::BadAddress => NetError::BadAddress,
-        VfsError::BadFileDescriptor => NetError::BadFileDescriptor,
+        VfsError::ArgumentListTooLong => NetError::InvalidInput,
+        VfsError::BadFileDescriptor | VfsError::BadFileDescriptorState => {
+            NetError::BadFileDescriptor
+        }
         VfsError::BadState => NetError::BadState,
         VfsError::CrossesDevices => NetError::CrossesDevices,
         // Unix socket path operations cannot expose the filesystem-only

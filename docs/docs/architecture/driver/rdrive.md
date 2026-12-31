@@ -74,7 +74,7 @@ sidebar_label: "设备管理"
 | --- | --- | --- |
 | 持续查询 provider | `get()`、`get_one()` 与守卫 | 对象仍由注册所有者持有 |
 | 取走领域对象 | `take_registered_device()` | 包装保留，内部 `Option` 清空 |
-| 取走控制器或网卡 | 块 take、`take_net_device()` | 交付对象及对应资源来源 |
+| 取走控制器或网卡 | 块 take、`take_net_devices()` | 交付对象及对应资源来源 |
 | 接管 USB 事件入口 | `take_event_handler()` | 主机对象保留，handler 不能重复取走 |
 
 同一张注册表允许上述不同模式，不强制所有消费者走网络的 `prepare_device()` 或 builder。

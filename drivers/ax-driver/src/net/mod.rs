@@ -1,4 +1,6 @@
 mod binding;
+#[cfg(any(feature = "realtek-rtl8125", feature = "virtio-net"))]
+pub(crate) mod interrupts;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;

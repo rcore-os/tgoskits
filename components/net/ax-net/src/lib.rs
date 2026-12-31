@@ -1,1231 +1,1446 @@
-//! Unified network stack for TGOSKits systems.
-//!
-//! ax-net provides the socket-facing API used by kernels and syscall layers,
-//! while delegating TCP/IP protocol mechanics to smoltcp. The crate exposes
-//! TCP, UDP, raw IPv4/IPv6 sockets, Unix domain sockets, optional vsock, DNS,
-//! DHCP helpers, readiness polling, and interface/control-plane queries.
-//!
-//! # Architecture
-//!
-//! The stack intentionally uses one smoltcp `Interface` and one global
-//! `SocketSet`. Multiple physical or virtual devices are aggregated below that
-//! protocol core by `router::Router`, which acts as a multi-device smoltcp
-//! `Device`. This keeps socket ownership, port tables, listen queues, and
-//! routing decisions centralized instead of duplicating socket state per NIC.
-//!
-//! # Execution Model
-//!
-//! A unique CPU-pinned protocol executor owns every smoltcp poll. Socket methods
-//! publish generations with `request_poll()` and then rely on poll/waker
-//! readiness; they never synchronously become a second protocol owner. Separate
-//! CPU-pinned queue executors own hard-IRQ continuation, DMA reclaim/refill, and
-//! bounded queue polling. Preallocated SPSC rings transfer move-only frame tokens
-//! between those two ownership domains.
-//!
-//! # Main Modules
-//!
-//! - `service`: owns the smoltcp interface and control plane.
-//! - `poll_runtime`: owns generation-based protocol scheduling.
-//! - `observe`: owns the narrow observation ports the events are reported on.
-//! - `queue_runtime`: owns IRQ affinity domains and queue executors.
-//! - `router`: aggregates protocol ports, route lookup, and loopback.
-//! - `socket`, `tcp`, `udp`, `raw`: POSIX-like IP socket surface.
-//! - `listen_table`, `orphan`, `wrapper`: side tables around smoltcp sockets.
-//! - `unix` and `vsock`: local transports outside the smoltcp IP path.
-
+//! Single-owner IP engine. The caller supplies monotonic milliseconds and
+//! delivers only locally addressed packets. Events are coalesced hints.
 #![no_std]
-
-#[macro_use]
-extern crate log;
 extern crate alloc;
-#[cfg(all(test, not(target_os = "none")))]
-extern crate ax_runtime as _;
-#[cfg(test)]
-extern crate std;
-
-mod addr;
-mod config;
-mod consts;
-mod device;
-mod dhcp_server;
-mod error;
-mod general;
-mod ip_tos;
-mod listen_table;
-mod observe;
-/// Socket option types and the [`Configurable`](options::Configurable) trait.
-pub mod options;
-mod orphan;
-mod poll_runtime;
-mod queue_runtime;
-#[cfg(feature = "irq-test")]
-#[doc(hidden)]
-pub use queue_runtime::irq_probe::QueueIrqProbe;
-/// Raw socket implementation.
-pub mod raw;
-mod readiness;
-mod router;
-mod rx_meta;
-mod service;
-mod socket;
-pub(crate) mod state;
-/// TCP socket implementation.
-pub mod tcp;
-/// UDP socket implementation.
-pub mod udp;
-/// Unix domain socket implementation.
-pub mod unix;
-/// Physical NIC layer-2 uplink bridge for hypervisor guest NICs.
-pub mod uplink;
-/// Vsock socket implementation.
-#[cfg(feature = "vsock")]
-pub mod vsock;
-mod wrapper;
 
 use alloc::{
-    borrow::ToOwned, boxed::Box, format, string::String, sync::Arc, task::Wake, vec, vec::Vec,
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    vec,
+    vec::Vec,
 };
-use core::{
-    net::{IpAddr, Ipv4Addr},
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use ax_lazyinit::{LazyLock, OnceLock};
-use ax_sync::Mutex;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
-pub use error::{NetError, NetResult};
-use rand_chacha::ChaCha20Rng;
-use rand_core::{RngCore, SeedableRng};
-pub use rd_net::{
-    NetPollGroupId, NetRxMode, WifiLinkPolicy, WifiOperation, WifiTransaction, Wpa2Pmk,
-};
-use smoltcp::{
-    socket::dns::{self, GetQueryResultError, StartQueryError},
-    wire::{DnsQueryType, EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr},
-};
+pub mod addr;
+#[cfg(feature = "dhcpv4")]
+pub mod dhcpv4;
+#[cfg(feature = "dns")]
+pub mod dns;
+#[cfg(feature = "ethernet")]
+pub mod ethernet;
+mod multicast;
+#[cfg(feature = "ethernet")]
+pub mod neighbor;
+pub mod route;
+#[cfg(feature = "ipv6")]
+mod slaac;
+#[cfg(feature = "ipv6")]
+pub use slaac::Slaac;
+#[cfg(feature = "smp")]
+mod backlog;
+#[cfg(feature = "smp")]
+pub use backlog::Backlog;
+mod icmp_error;
+mod request;
+#[cfg(feature = "metrics")]
+mod snmp;
+#[cfg(feature = "metrics")]
+pub use snmp::{SnmpStats, UdpFanout};
+#[cfg(feature = "tcp")]
+mod send;
+#[cfg(feature = "tcp")]
+mod tcp;
+mod wire;
+pub use icmp_error::{ExtendedError, quoted_flow};
+pub use request::*;
+#[cfg(feature = "tcp")]
+pub use tcp::TcpInfo;
+#[cfg(feature = "tcp")]
+use tcp::{State, Tcp};
+pub use wire::fragmented;
+use wire::{Frame, sum, word};
 
-#[cfg(all(feature = "vsock", axtest))]
-pub use self::device::VsockEventWorker;
-#[cfg(feature = "vsock")]
-pub use self::device::{VsockDevice, VsockDeviceInput, VsockDeviceList, VsockRuntimeError};
-use self::{
-    addr::mask_from_prefix,
-    device::{EthernetDevice, LoopbackDevice},
-    listen_table::ListenTable,
-    poll_runtime::{ProtocolPollBudget, ProtocolPollRuntime},
-    router::{RouteTable, Router, Rule, SharedRouteTable},
-    service::{NetControl, NetInterface, Service},
-    wrapper::SocketSetWrapper,
-};
-pub use self::{
-    config::{
-        DeviceBinding, InterfaceConfig, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind,
-        InterfaceMatcher, Ipv4InterfaceConfig, NetworkConfig, RouteInfo, StaticIpConfig,
-    },
-    device::{
-        ArpEntry, EthernetFramePort, EthernetFramePortList, NetDeviceError, NetDeviceResult,
-        TunShared,
-    },
-    observe::{
-        ProtoYieldObserver, ProtoYieldReason, ProtoYieldReport, install_proto_yield_observer,
-        publish_proto_yield_gate,
-    },
-    queue_runtime::{
-        NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput, NetworkQueueRuntime,
-        NetworkRuntimeBuilder, NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError,
-        PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
-        QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
-        QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
-        QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource,
-        RxPublishObserver, RxPublishReport, TxQueueDiscipline, TxSubmitObserver, TxSubmitReport,
-        install_queue_backpressure_observer, install_queue_poll_observer,
-        install_queue_rearm_observer, install_rx_publish_observer, install_tx_submit_observer,
-        publish_queue_backpressure_gate, publish_queue_poll_gate, publish_queue_rearm_gate,
-        publish_rx_publish_gate, publish_tx_submit_gate,
-    },
-    readiness::poll_socket_io,
-    router::NetDevStats,
-    socket::{
-        CMsgData, ConnectStatus, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions,
-        SendCredentials, SendFlags, SendOptions, Shutdown, Socket, SocketAddrEx, SocketCmsg,
-        SocketOps, SocketWaitPolicy,
-    },
-};
+pub type SocketId = u64;
+pub type R<T> = Result<T, Error>;
 
-static LISTEN_TABLE: LazyLock<ListenTable> = LazyLock::new(ListenTable::new);
-static SOCKET_SET: LazyLock<SocketSetWrapper> = LazyLock::new(SocketSetWrapper::new);
-
-static SERVICE: OnceLock<Mutex<Service>> = OnceLock::new();
-static NET_CONTROL: OnceLock<Arc<NetControl>> = OnceLock::new();
-static QUEUE_RUNTIME: OnceLock<Mutex<Option<NetworkQueueRuntime>>> = OnceLock::new();
-static WIFI_INTERFACES: OnceLock<Vec<WifiInterfaceControl>> = OnceLock::new();
-static WIFI_ENTROPY: OnceLock<Mutex<WifiEntropy>> = OnceLock::new();
-static PROTOCOL_POLL: ProtocolPollRuntime = ProtocolPollRuntime::new();
-static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
-static PROTOCOL_EXECUTOR: Mutex<Option<ax_task::thread::ThreadHandle>> = Mutex::new(None);
-static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
-type DeferredPollEntry = (Arc<PollSet>, IoEvents);
-static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
-static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
-    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
-struct WifiInterfaceControl {
-    ifname: alloc::string::String,
-    device_index: usize,
-    mac: EthernetAddress,
-    handle: queue_runtime::WifiRuntimeHandle,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Invalid,
+    MessageTooLong,
+    WouldBlock,
+    InUse,
+    NotConnected,
+    Refused,
+    Reset,
+    TimedOut,
+    NoBuffer,
+    Unsupported,
+    Closed,
 }
 
-struct WifiEntropy {
-    generator: ChaCha20Rng,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Kind {
+    Tcp,
+    Udp,
+    Raw(u8),
+    /// Echo datagram. The local port is the kernel-owned identifier.
+    Ping(u8),
 }
 
-impl WifiEntropy {
-    fn from_seed(seed: [u8; 32]) -> Self {
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub mtu: usize,
+    pub seed: u64,
+    pub sockets: usize,
+    pub queue: usize,
+    pub reassemblies: usize,
+    /// Maximum payload bytes held by incomplete IP datagrams.
+    pub fragment_bytes: usize,
+    /// Per-socket send/receive ceiling. This also limits the advertised scale.
+    pub socket_buffer_bytes: usize,
+    /// Maximum bytes retained in outgoing IP packets.
+    pub output_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
         Self {
-            generator: ChaCha20Rng::from_seed(seed),
+            mtu: 1500,
+            seed: 1,
+            sockets: 4096,
+            queue: 1024,
+            reassemblies: 32,
+            fragment_bytes: 2 * 1024 * 1024,
+            socket_buffer_bytes: 16 * 1024 * 1024,
+            output_bytes: 4 * 1024 * 1024,
         }
     }
-
-    fn next_connection_entropy(&mut self) -> [u8; 32] {
-        let mut entropy = [0; 32];
-        self.generator.fill_bytes(&mut entropy);
-        entropy
-    }
 }
 
-fn next_wifi_connection_entropy() -> NetResult<[u8; 32]> {
-    if WIFI_ENTROPY.get().is_none() {
-        let seed = ax_plat::boot::boot_entropy().ok_or(NetError::EntropyUnavailable)?;
-        WIFI_ENTROPY.call_once(|| Mutex::new_initialized(WifiEntropy::from_seed(seed)));
-    }
-    Ok(WIFI_ENTROPY
-        .get()
-        .expect("Wi-Fi entropy was initialized above")
-        .lock()
-        .next_connection_entropy())
+#[cfg(feature = "tcp")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Congestion {
+    Reno,
+    Cubic,
 }
 
-pub(crate) struct DeferPollWake {
-    pub(crate) poll: Arc<PollSet>,
-    pub(crate) ready: IoEvents,
+/// Additional endpoint policy for hosts with a sockets API. These values
+/// travel with a passive open, without requiring a waiter or an OS clock.
+#[cfg(feature = "socket")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketPolicy {
+    pub send_timeout: core::time::Duration,
+    pub receive_timeout: core::time::Duration,
+    pub bound_interface: Option<route::InterfaceId>,
+    pub broadcast: bool,
+    pub linger: bool,
+    pub linger_secs: u32,
+    pub ipv4_packet_info: bool,
+    pub ipv4_ttl: bool,
+    pub ipv4_tos: bool,
+    pub ipv6_packet_info: bool,
+    pub ipv6_hop_limit: bool,
+    pub ipv6_traffic_class: bool,
+    pub timestamp: bool,
 }
 
-impl Wake for DeferPollWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        // smoltcp invokes socket wakers from the protocol executor after
-        // updating readiness. The socket set may still be locked there, so
-        // defer the actual PollSet wake to the protocol executor outer loop.
-        defer_poll_wake(self.poll.clone(), self.ready);
-    }
+#[derive(Clone, Debug, Copy)]
+pub struct Options {
+    pub v6_only: bool,
+    pub reuse_addr: bool,
+    pub reuse_port: bool,
+    #[cfg(feature = "tcp")]
+    pub nodelay: bool,
+    pub ttl: u8,
+    pub tos: u8,
+    pub pmtudisc: u8,
+    pub recv_errors: bool,
+    pub recv_errors_v6: bool,
+    #[cfg(feature = "socket")]
+    pub socket: SocketPolicy,
+    pub recv_buf: usize,
+    pub send_buf: usize,
+    #[cfg(feature = "tcp")]
+    pub keepalive: bool,
+    #[cfg(feature = "tcp")]
+    pub keep_idle_ms: u64,
+    #[cfg(feature = "tcp")]
+    pub congestion: Congestion,
+    #[cfg(feature = "tcp")]
+    pub keep_interval_ms: u64,
+    #[cfg(feature = "tcp")]
+    pub keep_probes: u8,
+    #[cfg(feature = "tcp")]
+    pub user_timeout_ms: u32,
 }
 
-#[derive(Clone)]
-pub(crate) struct ReadinessVersion(Arc<AtomicU64>);
-
-impl ReadinessVersion {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(0)))
-    }
-
-    pub(crate) fn publish(&self) {
-        // The protocol state change happens before this release operation;
-        // polling observes both through `current` before reporting readiness.
-        self.0.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn current(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-pub(crate) struct SocketDeferPollWake {
-    poll: Arc<PollSet>,
-    ready: IoEvents,
-    readiness_version: ReadinessVersion,
-}
-
-impl SocketDeferPollWake {
-    pub(crate) fn new(
-        poll: Arc<PollSet>,
-        ready: IoEvents,
-        readiness_version: ReadinessVersion,
-    ) -> Self {
+impl Default for Options {
+    fn default() -> Self {
         Self {
-            poll,
-            ready,
-            readiness_version,
+            v6_only: !cfg!(feature = "ipv4"),
+            reuse_addr: false,
+            reuse_port: false,
+            #[cfg(feature = "tcp")]
+            nodelay: false,
+            ttl: 64,
+            tos: 0,
+            pmtudisc: 0,
+            recv_errors: false,
+            recv_errors_v6: false,
+            #[cfg(feature = "socket")]
+            socket: SocketPolicy::default(),
+            recv_buf: 262144,
+            send_buf: 262144,
+            #[cfg(feature = "tcp")]
+            keepalive: false,
+            #[cfg(feature = "tcp")]
+            keep_idle_ms: 7_200_000,
+            #[cfg(feature = "tcp")]
+            congestion: Congestion::Cubic,
+            #[cfg(feature = "tcp")]
+            keep_interval_ms: 75_000,
+            #[cfg(feature = "tcp")]
+            keep_probes: 9,
+            #[cfg(feature = "tcp")]
+            user_timeout_ms: 0,
         }
     }
 }
 
-impl Wake for SocketDeferPollWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.readiness_version.publish();
-        defer_poll_wake(self.poll.clone(), self.ready);
-    }
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    pub len: usize,
+    pub interface: u32,
+    pub ttl: u8,
+    pub tos: u8,
+    pub total: usize,
+    pub src: SocketAddr,
+    pub dst: SocketAddr,
 }
 
-pub(crate) const fn receive_starts_next_edge(consumed: usize, remaining: usize) -> bool {
-    consumed != 0 && remaining == 0
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ready {
+    pub readable: bool,
+    pub writable: bool,
+    pub connected: bool,
+    /// The local receive side was shut down or has seen the peer's FIN.
+    pub read_closed: bool,
+    /// Both directions have shut down, or the transport has terminated.
+    pub closed: bool,
+    pub error: Option<Error>,
+    pub error_queue: bool,
 }
 
-const DHCP_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn get_service() -> ax_sync::MutexGuard<'static, Service> {
-    SERVICE
-        .get()
-        .expect("Network service not initialized")
-        .lock()
+struct Socket {
+    kind: Kind,
+    v6: bool,
+    local: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    opts: Options,
+    error: Option<Error>,
+    errors: VecDeque<ExtendedError>,
+    read_closed: bool,
+    write_closed: bool,
+    #[cfg(feature = "tcp")]
+    detached: bool,
+    #[cfg(feature = "tcp")]
+    scheduled: Option<u64>,
+    packets: VecDeque<(Received, Vec<u8>)>,
+    bytes: usize,
+    #[cfg(feature = "tcp")]
+    tcp: Tcp,
 }
 
-pub(crate) fn get_control() -> &'static NetControl {
-    NET_CONTROL
-        .get()
-        .expect("Network service not initialized")
-        .as_ref()
-}
-
-fn map_driver_net_error(error: rd_net::NetError) -> NetError {
-    match error {
-        rd_net::NetError::DeviceNotPresent => NetError::NoSuchDevice,
-        rd_net::NetError::NotSupported | rd_net::NetError::IrqUnavailable => {
-            NetError::OperationNotSupported
+impl Socket {
+    fn can_reuse_addr(&self) -> bool {
+        #[cfg(feature = "tcp")]
+        if self.kind == Kind::Tcp && self.tcp.state != State::Listen {
+            return true;
         }
-        rd_net::NetError::Retry => NetError::ResourceBusy,
-        rd_net::NetError::NoMemory => NetError::NoMemory,
-        rd_net::NetError::LinkDown => NetError::NoSuchDeviceOrAddress,
-        rd_net::NetError::InvalidParts => NetError::InvalidData,
-        rd_net::NetError::Stopped | rd_net::NetError::DmaShutdownUnconfirmed => NetError::BadState,
-        rd_net::NetError::Other(_) => NetError::BackendIo,
-    }
-}
-
-/// Atomically reconfigures one wireless interface through its fixed-CPU queue
-/// owner, then commits the matching protocol-side IP/DHCP role.
-///
-/// The calling task only submits a bounded command and waits for completion. It
-/// never gains access to the wireless control endpoint or SDIO/MMIO state.
-pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetResult {
-    let interface = WIFI_INTERFACES
-        .get()
-        .and_then(|interfaces| {
-            interfaces
-                .iter()
-                .find(|interface| interface.ifname == ifname)
-        })
-        .ok_or(NetError::NoSuchDevice)?;
-
-    if transaction.needs_connect_entropy() {
-        transaction.provide_connect_entropy(next_wifi_connection_entropy()?);
-        log::info!("[wifi] {ifname}: secure connection entropy prepared");
+        self.kind == Kind::Udp
     }
 
-    log::info!("[wifi] {ifname}: submitting control transaction");
-    if let Err(error) = interface.handle.submit(transaction.clone()) {
-        log::error!("[wifi] {ifname}: control transaction failed: {error:?}");
-        return Err(map_driver_net_error(error));
-    }
-    log::info!("[wifi] {ifname}: control transaction complete");
-
-    let mut service = get_service();
-    match transaction.operation() {
-        WifiOperation::Connect { .. } => {
-            service.reconfigure_as_sta(interface.device_index, interface.mac);
-        }
-        WifiOperation::Disconnect => {
-            service.reconfigure_as_disconnected(interface.device_index);
-        }
-        WifiOperation::StartOpenAccessPoint { .. } => {
-            let policy = transaction.link_policy().ok_or(NetError::InvalidInput)?;
-            service.reconfigure_as_ap(
-                interface.device_index,
-                Ipv4Address::from(policy.ip),
-                policy.prefix_len,
-                policy.dhcp_server_client_ip.map(Ipv4Address::from),
-            );
+    fn new(kind: Kind, v6: bool) -> Self {
+        Self {
+            kind,
+            v6,
+            local: None,
+            peer: None,
+            opts: Options::default(),
+            error: None,
+            errors: VecDeque::new(),
+            read_closed: false,
+            write_closed: false,
+            #[cfg(feature = "tcp")]
+            detached: false,
+            #[cfg(feature = "tcp")]
+            scheduled: None,
+            packets: VecDeque::new(),
+            bytes: 0,
+            #[cfg(feature = "tcp")]
+            tcp: Tcp::default(),
         }
     }
-    drop(service);
-    request_poll();
-    Ok(())
-}
 
-#[cfg(test)]
-mod wifi_entropy_tests {
-    use alloc::boxed::Box;
-
-    use super::{NetError, WifiEntropy, default_interface_name, map_driver_net_error};
-
-    #[test]
-    fn one_seed_produces_unique_entropy_for_each_connection() {
-        let mut source = WifiEntropy::from_seed([0x5a; 32]);
-        let first = source.next_connection_entropy();
-        let second = source.next_connection_entropy();
-        assert_ne!(first, second);
-        assert_ne!(first, [0; 32]);
-        assert_ne!(second, [0; 32]);
-    }
-
-    #[test]
-    fn wifi_capability_preserves_the_driver_registered_interface_name() {
-        assert_eq!(default_interface_name(0, "wlan0", true), "wlan0");
-        assert_eq!(default_interface_name(0, "virtio-net", false), "eth0");
-    }
-
-    #[test]
-    fn driver_io_failures_do_not_become_bad_user_addresses() {
-        let driver_error = rd_net::NetError::Other(Box::new(ax_io::IoError::Io));
-        assert_eq!(map_driver_net_error(driver_error), NetError::BackendIo);
-    }
-
-    #[test]
-    fn missing_driver_device_maps_to_no_such_device() {
-        assert_eq!(
-            map_driver_net_error(rd_net::NetError::DeviceNotPresent),
-            NetError::NoSuchDevice
-        );
-    }
-}
-
-/// Initializes the network subsystem by NIC devices.
-///
-/// # Panics
-///
-/// Panics if called more than once, or if the configuration contains invalid values.
-pub fn init_network(
-    mut queue_runtime: NetworkQueueRuntime,
-    mut frame_ports: EthernetFramePortList,
-    config: NetworkConfig,
-) {
-    if SERVICE.get().is_some() {
-        panic!("init_network() called more than once");
-    }
-
-    info!("Initialize network subsystem...");
-
-    validate_config(&config);
-
-    let routes: SharedRouteTable =
-        Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
-    let mut router = Router::new(routes.clone());
-    let mut interfaces = Vec::new();
-    let mut dns = Vec::new();
-
-    let lo_ip = register_loopback(&mut router, &mut interfaces);
-
-    if frame_ports.is_empty() {
-        warn!("  No network device found!");
-    }
-
-    let mut used_configs = vec![false; config.interfaces.len()];
-    let mut dhcp_ifaces = Vec::new();
-    let mut eth_ips = Vec::new();
-    let mut wifi_dhcp_servers = Vec::new();
-    let mut wifi_interfaces = Vec::new();
-    let mut published_interfaces = Vec::with_capacity(frame_ports.len());
-
-    for (order, dev) in frame_ports.drain(..).enumerate() {
-        info!("  use NIC {}: {:?}", order, dev.device_name());
-        let wifi_capable = queue_runtime.wifi_handle(order).is_some();
-        let default_name = default_interface_name(order, dev.device_name(), wifi_capable);
-        let mac = EthernetAddress(dev.mac_address());
-        let cfg_idx = find_interface_config(
-            &config.interfaces,
-            &mut used_configs,
-            queue_runtime.discovery_order(order),
-            mac,
-            dev.device_name(),
-        );
-        let cfg = cfg_idx.map(|idx| &config.interfaces[idx]);
-        let name = cfg.map_or(default_name, |cfg| cfg.name.clone());
-        if interfaces.iter().any(|interface| interface.name == name) {
-            panic!("interface name conflict: {}", name);
-        }
-        let id = InterfaceId::new((order as u32) + 2);
-        published_interfaces.push(id);
-        let metric = cfg.map_or(100, |cfg| cfg.metric);
-        let wifi_policy = queue_runtime.initial_wifi_policy(order);
-        let static_ip = cfg.and_then(|cfg| cfg.static_ip.as_ref());
-        let ipv4 = static_ip
-            .map(|cfg| Ipv4Cidr::new(Ipv4Address::from(cfg.ip.octets()), cfg.prefix_len))
-            .or_else(|| {
-                (cfg.is_none())
-                    .then_some(wifi_policy)
-                    .flatten()
-                    .map(|policy| Ipv4Cidr::new(Ipv4Address::from(policy.ip), policy.prefix_len))
-            });
-        let gateway = static_ip.and_then(|cfg| {
-            (!cfg.gateway.is_unspecified()).then(|| Ipv4Address::from(cfg.gateway.octets()))
-        });
-        let dhcp_enabled = cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
-        let eth_dev = router.add_device(
-            id,
-            Box::new(EthernetDevice::new(id, name.clone(), dev, ipv4)),
-        );
-
-        if let Some(handle) = queue_runtime.wifi_handle(order) {
-            info!(
-                "  Wi-Fi control for {name} is owned by CPU {}",
-                handle.owner_cpu()
-            );
-            wifi_interfaces.push(WifiInterfaceControl {
-                ifname: name.clone(),
-                device_index: order,
-                mac,
-                handle,
-            });
-        }
-
-        info!("{name}:");
-        info!("  id:   {}", id.get());
-        info!("  mac:  {}", mac);
-        if let Some(ipv4) = ipv4 {
-            router.set_ipv4_config(
-                eth_dev,
-                id,
-                metric,
-                Some(ipv4),
-                gateway.map(IpAddress::Ipv4),
-            );
-            eth_ips.push(ipv4);
-            info!("  mode: static");
-            info!("  ip:   {}/{}", ipv4.address(), ipv4.prefix_len());
-            if let Some(gateway) = gateway {
-                info!("  gw:   {}", gateway);
+    // Keep wire tuples canonical for flow lookup. Only the socket-facing
+    // boundary converts IPv4 to IPv4-mapped IPv6.
+    fn present(&self, addr: SocketAddr) -> SocketAddr {
+        match addr {
+            SocketAddr::V4(a) if self.v6 => {
+                SocketAddr::new(a.ip().to_ipv6_mapped().into(), a.port())
             }
-        } else if dhcp_enabled {
-            dhcp_ifaces.push((id, eth_dev, name.clone(), mac, metric));
-            info!("  mode: dhcp");
-        } else {
-            info!("  mode: none");
+            _ => addr,
         }
-        if cfg.is_none()
-            && let Some(policy) = wifi_policy
-            && let Some(client_ip) = policy.dhcp_server_client_ip
+    }
+
+    fn accepts(&self, v6: bool) -> bool {
+        self.v6 == v6
+            || (self.v6
+                && !self.opts.v6_only
+                && cfg!(feature = "ipv4")
+                && !matches!(self.kind, Kind::Raw(_) | Kind::Ping(_)))
+    }
+
+    fn canonical(&self, addr: SocketAddr) -> R<SocketAddr> {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if !self.accepts(addr.is_ipv6()) {
+            return Err(Error::Invalid);
+        }
+        Ok(addr)
+    }
+
+    fn overlaps(&self, addr: SocketAddr, dual: bool) -> bool {
+        self.local.is_some_and(|a| {
+            let overlap = addr.is_ipv6() == a.is_ipv6()
+                || dual
+                || (a.ip() == Ipv6Addr::UNSPECIFIED && self.accepts(false));
+            overlap
+                && (a.ip() == addr.ip() || a.ip().is_unspecified() || addr.ip().is_unspecified())
+        })
+    }
+
+    fn matches(&self, dst: SocketAddr, src: SocketAddr) -> bool {
+        self.accepts(dst.is_ipv6())
+            && self.local.is_some_and(|l| {
+                l.port() == dst.port() && (l.ip().is_unspecified() || l.ip() == dst.ip())
+            })
+            && self.peer.is_none_or(|p| p == src)
+    }
+}
+
+/// Per-stack counters. No cross-core synchronization is required.
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Metrics {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub rejected: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub retransmits: u64,
+    pub tx_backpressure: u64,
+    pub gro_packets: u64,
+    pub gro_batches: u64,
+}
+
+pub struct Stack {
+    #[cfg(feature = "metrics")]
+    snmp: SnmpStats,
+    #[cfg(feature = "tcp")]
+    sequences: rand_chacha::ChaCha20Rng,
+    #[cfg(feature = "metrics")]
+    metrics: Metrics,
+    config: Config,
+    next: SocketId,
+    now: u64,
+    ip_id: u32,
+    loopback_mtu: usize,
+    paths: BTreeMap<(IpAddr, IpAddr), (usize, u64)>,
+    port: u16,
+    // Keep leaf nodes small even when only one socket exists. A new map
+    // otherwise allocates space for a full node of transport control blocks.
+    sockets: BTreeMap<SocketId, Box<Socket>>,
+    ports: BTreeMap<(Kind, u16), BTreeSet<SocketId>>,
+    legacy: BTreeMap<(u32, bool), u64>,
+    groups: BTreeMap<(u32, IpAddr), multicast::Group>,
+    raw: BTreeMap<u8, BTreeSet<SocketId>>,
+    #[cfg(feature = "tcp")]
+    flows: BTreeMap<(SocketAddr, SocketAddr), SocketId>,
+    #[cfg(feature = "tcp")]
+    listeners: BTreeMap<u16, BTreeSet<SocketId>>,
+    out: VecDeque<Vec<u8>>,
+    output_bytes: usize,
+    blocked_writers: BTreeSet<SocketId>,
+    events: BTreeSet<SocketId>,
+    fragments: BTreeMap<(u32, IpAddr, IpAddr, u8, u32), wire::Fragments>,
+    requests: request::Queue,
+    #[cfg(feature = "tcp")]
+    timers: BTreeSet<(u64, SocketId)>,
+    #[cfg(feature = "tcp")]
+    blocked_tcp: BTreeSet<SocketId>,
+    prefer_requests: bool,
+}
+
+impl Stack {
+    pub fn new(mut config: Config) -> Self {
+        config.mtu = config.mtu.clamp(128, 65535);
+        config.socket_buffer_bytes = config.socket_buffer_bytes.clamp(1, 1 << 30);
+        Self {
+            #[cfg(feature = "tcp")]
+            sequences: rand_core::SeedableRng::seed_from_u64(config.seed),
+            #[cfg(feature = "metrics")]
+            metrics: Metrics::default(),
+            #[cfg(feature = "metrics")]
+            snmp: SnmpStats::default(),
+            next: 0,
+            now: 0,
+            ip_id: config.seed as u32,
+            loopback_mtu: config.mtu,
+            paths: BTreeMap::new(),
+            port: 49152 + (config.seed as u16 & 16383),
+            config,
+            legacy: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            ports: BTreeMap::new(),
+            raw: BTreeMap::new(),
+            sockets: BTreeMap::new(),
+            #[cfg(feature = "tcp")]
+            flows: BTreeMap::new(),
+            #[cfg(feature = "tcp")]
+            listeners: BTreeMap::new(),
+            out: VecDeque::new(),
+            output_bytes: 0,
+            blocked_writers: BTreeSet::new(),
+            events: BTreeSet::new(),
+            fragments: BTreeMap::new(),
+            requests: Default::default(),
+            #[cfg(feature = "tcp")]
+            timers: BTreeSet::new(),
+            #[cfg(feature = "tcp")]
+            blocked_tcp: BTreeSet::new(),
+            prefer_requests: false,
+        }
+    }
+
+    /// Supply independent entropy for initial TCP sequence numbers before
+    /// opening connections. Deterministic simulations can keep the config seed.
+    #[cfg(feature = "tcp")]
+    pub fn seed_tcp(&mut self, entropy: [u8; 32]) {
+        self.sequences = rand_core::SeedableRng::from_seed(entropy);
+    }
+
+    fn get(&self, id: SocketId) -> R<&Socket> {
+        self.sockets.get(&id).map(Box::as_ref).ok_or(Error::Closed)
+    }
+
+    fn get_mut(&mut self, id: SocketId) -> R<&mut Socket> {
+        self.sockets
+            .get_mut(&id)
+            .map(Box::as_mut)
+            .ok_or(Error::Closed)
+    }
+
+    pub fn open(&mut self, kind: Kind, v6: bool) -> R<SocketId> {
+        let enabled = match kind {
+            Kind::Tcp => cfg!(feature = "tcp"),
+            Kind::Udp => cfg!(feature = "udp"),
+            Kind::Raw(_) => cfg!(feature = "raw"),
+            Kind::Ping(protocol) => cfg!(feature = "icmp") && protocol == if v6 { 58 } else { 1 },
+        };
+        if !enabled || (v6 && !cfg!(feature = "ipv6")) || (!v6 && !cfg!(feature = "ipv4")) {
+            return Err(Error::Unsupported);
+        }
+        if self.sockets.len() >= self.config.sockets {
+            return Err(Error::NoBuffer);
+        }
+        self.next = self.next.checked_add(1).ok_or(Error::NoBuffer)?;
+        let mut socket = Socket::new(kind, v6);
+        socket.opts.send_buf = socket.opts.send_buf.min(self.config.socket_buffer_bytes);
+        socket.opts.recv_buf = socket.opts.recv_buf.min(self.config.socket_buffer_bytes);
+        self.sockets.insert(self.next, Box::new(socket));
+        if let Kind::Raw(proto) = kind {
+            self.raw.entry(proto).or_default().insert(self.next);
+        }
+        Ok(self.next)
+    }
+
+    pub fn bind(&mut self, id: SocketId, mut addr: SocketAddr) -> R<SocketAddr> {
+        let s = self.get(id)?;
+        addr = s.canonical(addr)?;
+        if let Kind::Raw(protocol) = s.kind {
+            if s.peer.is_some() {
+                return Err(Error::Invalid);
+            }
+            // Raw sockets are indexed by IP protocol and never reserve a port.
+            addr.set_port(u16::from(protocol));
+            self.get_mut(id)?.local = Some(addr);
+            return Ok(addr);
+        }
+        if s.local.is_some() {
+            return Err(Error::Invalid);
+        }
+        let (opts, kind) = (s.opts, s.kind);
+        let dual = addr.ip() == Ipv6Addr::UNSPECIFIED && s.accepts(false);
+        let auto = addr.port() == 0;
+        for _ in 0..16384 {
+            if auto {
+                addr.set_port(self.port);
+                self.port = self.port.wrapping_add(1).max(49152);
+            }
+            if !self
+                .ports
+                .get(&(kind, addr.port()))
+                .into_iter()
+                .flatten()
+                .any(|other| {
+                    let o = &self.sockets[other];
+                    o.overlaps(addr, dual)
+                        && !(opts.reuse_port && o.opts.reuse_port)
+                        && !(opts.reuse_addr && o.opts.reuse_addr && o.can_reuse_addr())
+                })
+            {
+                self.get_mut(id)?.local = Some(addr);
+                self.ports
+                    .entry((kind, addr.port()))
+                    .or_default()
+                    .insert(id);
+                return Ok(self.get(id)?.present(addr));
+            }
+            if !auto {
+                break;
+            }
+        }
+        Err(Error::InUse)
+    }
+
+    fn source(&mut self, id: SocketId, src: IpAddr) -> R<SocketAddr> {
+        let s = self.get(id)?;
+        if !s.accepts(src.is_ipv6()) {
+            return Err(Error::Invalid);
+        }
+        match s.local {
+            Some(mut a) => {
+                if a.ip().is_unspecified() {
+                    a.set_ip(src)
+                }
+                if a.is_ipv6() != src.is_ipv6() {
+                    return Err(Error::Invalid);
+                }
+                Ok(a)
+            }
+            None => {
+                self.bind(id, SocketAddr::new(src, 0))?;
+                Ok(self.get(id)?.local.unwrap())
+            }
+        }
+    }
+
+    /// TCP retains accepted ranges, including their backing allocations,
+    /// until acknowledgement. Datagram output is copied into IP packets.
+    pub fn send_packet(
+        &mut self,
+        id: SocketId,
+        packet: &ax_net_buffer::Packet,
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+    ) -> R<usize> {
+        #[cfg(not(feature = "tcp"))]
+        self.get(id)?;
+        #[cfg(feature = "tcp")]
+        if self.get(id)?.kind == Kind::Tcp {
+            return self.send_tcp_packet(id, packet);
+        }
+        if self.get(id)?.kind == Kind::Udp {
+            return self.send_udp_packet(id, packet, &[], src, dst, None);
+        }
+        if packet.len() > 65535 {
+            return Err(Error::MessageTooLong);
+        }
+        if let Some(data) = packet.chunks().next().filter(|b| b.len() == packet.len()) {
+            return self.send(id, data, src, dst);
+        }
+        let mut data = Vec::with_capacity(packet.len());
+        for chunk in packet.chunks() {
+            data.extend(chunk)
+        }
+        self.send(id, &data, src, dst)
+    }
+
+    pub fn connect(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {
+        let s = self.get(id)?;
+        let peer = s.canonical(peer)?;
+        let src = src.to_canonical();
+        if src.is_ipv6() != peer.is_ipv6() {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            return self.connect_tcp(id, src, peer);
+        }
+        self.source(id, src)?;
+        self.get_mut(id)?.peer = Some(peer);
+        self.requests.notify(id);
+        self.events.insert(id);
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> R<()> {
+        let s = self.get_mut(id)?;
+        if read {
+            s.read_closed = true;
+            // Datagram shutdown changes readiness without discarding queued
+            // packets or excluding future arrivals from demultiplexing.
+            #[cfg(feature = "tcp")]
+            s.tcp.rx.clear();
+        }
+        if write {
+            s.write_closed = true
+        }
+        self.requests.notify(id);
+        self.events.insert(id);
+        #[cfg(feature = "tcp")]
         {
-            wifi_dhcp_servers.push((
-                order,
-                Ipv4Address::from(policy.ip),
-                Ipv4Address::from(client_ip),
-                mask_from_prefix(policy.prefix_len),
-            ));
+            self.pump(id);
+            self.schedule(id);
         }
-        if let Some(cfg) = cfg {
-            dns.extend(
-                cfg.dns_servers
-                    .iter()
-                    .copied()
-                    .map(|server| config::DnsServerEntry {
-                        server: Ipv4Address::from(server.octets()),
-                        interface_id: id,
-                        metric,
-                        source: config::DnsSource::Static,
-                    }),
-            );
-        }
-        interfaces.push(NetInterface {
-            tun: None,
-            id,
-            name,
-            kind: InterfaceKind::Ethernet,
-            mac: Some(mac),
-            ipv4,
-            gateway,
-            mtu: consts::STANDARD_MTU,
-            metric,
-            flags: InterfaceFlags::UP
-                | InterfaceFlags::RUNNING
-                | InterfaceFlags::BROADCAST
-                | InterfaceFlags::MULTICAST,
-        });
+        Ok(())
     }
 
-    ensure_all_interface_configs_used(&config, &used_configs);
-
-    add_default_dns_servers(&config, &mut dns);
-
-    for name in router.device_names() {
-        info!("Device: {}", name);
-    }
-    let control = Arc::new(NetControl::new(interfaces, routes, dns));
-    let mut service = Service::new(router, control.clone());
-    service.iface.update_ip_addrs(|ip_addrs| {
-        ip_addrs.push(lo_ip.into()).unwrap();
-        for ip in eth_ips {
-            ip_addrs.push(ip.into()).unwrap();
-        }
-    });
-    for (id, dev, name, mac, metric) in dhcp_ifaces {
-        service.enable_dhcp(id, dev, name, mac, metric);
-    }
-    for (dev, server_ip, client_ip, subnet_mask) in wifi_dhcp_servers {
-        service.enable_dhcp_server(dev, server_ip, client_ip, subnet_mask);
-    }
-    let dhcp_enabled = service.dhcp_enabled();
-    let protocol_owner_cpu = queue_runtime.protocol_owner_cpu();
-    queue_runtime.bind_published_interfaces(published_interfaces);
-    NET_CONTROL.call_once(|| control);
-    SERVICE.call_once(|| Mutex::new_initialized(service));
-    WIFI_INTERFACES.call_once(|| wifi_interfaces);
-    QUEUE_RUNTIME.call_once(|| Mutex::new_initialized(Some(queue_runtime)));
-    start_protocol_executor(protocol_owner_cpu);
-    if dhcp_enabled {
-        wait_for_dhcp_bootstrap();
-    }
-}
-
-fn validate_config(config: &NetworkConfig) {
-    for cfg in &config.interfaces {
-        if cfg.name == "lo" {
-            panic!("interface name 'lo' is reserved");
-        }
-        if cfg.dhcp && cfg.static_ip.is_some() {
-            panic!(
-                "interface {} has both DHCP and static IP configured",
-                cfg.name
-            );
-        }
-        if let Some(static_cfg) = &cfg.static_ip {
-            if static_cfg.ip.is_unspecified() {
-                panic!("Invalid static IP for {}: unspecified address", cfg.name);
-            }
-            if static_cfg.prefix_len > 32 {
-                panic!("Invalid static IP for {}: prefix length > 32", cfg.name);
-            }
-        }
-        for (i, dns) in cfg.dns_servers.iter().enumerate() {
-            if dns.is_unspecified() {
-                panic!(
-                    "Invalid DNS server for {} at index {}: unspecified address",
-                    cfg.name, i
-                );
-            }
-        }
-    }
-    for (i, dns) in config.default_dns_servers.iter().enumerate() {
-        if dns.is_unspecified() {
-            panic!("Invalid DNS server at index {}: unspecified address", i);
-        }
-    }
-}
-
-fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) -> Ipv4Cidr {
-    let lo_id = InterfaceId::LOOPBACK;
-    let lo_dev = router.add_device(lo_id, Box::new(LoopbackDevice::new()));
-
-    let lo_ip = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8);
-    router.add_rule(Rule::new(
-        lo_ip.into(),
-        None,
-        lo_dev,
-        lo_id,
-        lo_ip.address().into(),
-        0,
-    ));
-    interfaces.push(NetInterface {
-        tun: None,
-        id: lo_id,
-        name: "lo".to_owned(),
-        kind: InterfaceKind::Loopback,
-        mac: None,
-        ipv4: Some(lo_ip),
-        gateway: None,
-        mtu: consts::STANDARD_MTU,
-        metric: 0,
-        flags: InterfaceFlags::UP | InterfaceFlags::RUNNING | InterfaceFlags::LOOPBACK,
-    });
-    lo_ip
-}
-
-fn ensure_all_interface_configs_used(config: &NetworkConfig, used_configs: &[bool]) {
-    for (i, used) in used_configs.iter().enumerate() {
-        if !used {
-            panic!(
-                "interface config {} did not match any device",
-                config.interfaces[i].name
-            );
-        }
-    }
-}
-
-fn default_interface_name(order: usize, driver_name: &str, wifi_capable: bool) -> String {
-    if wifi_capable {
-        driver_name.into()
-    } else {
-        format!("eth{order}")
-    }
-}
-
-fn add_default_dns_servers(config: &NetworkConfig, dns: &mut Vec<config::DnsServerEntry>) {
-    dns.extend(
-        config
-            .default_dns_servers
-            .iter()
-            .copied()
-            .map(|server| config::DnsServerEntry {
-                server: Ipv4Address::from(server.octets()),
-                interface_id: InterfaceId::LOOPBACK,
-                metric: u32::MAX,
-                source: config::DnsSource::Fallback,
-            }),
-    );
-}
-
-fn find_interface_config(
-    configs: &[InterfaceConfig],
-    used: &mut [bool],
-    order: usize,
-    mac: EthernetAddress,
-    driver_name: &str,
-) -> Option<usize> {
-    let mut matched = None;
-    for (idx, cfg) in configs.iter().enumerate() {
-        if used[idx] {
-            continue;
-        }
-        let is_match = match &cfg.match_by {
-            InterfaceMatcher::ByOrder(expected) => *expected == order,
-            InterfaceMatcher::ByMac(expected) => *expected == mac,
-            InterfaceMatcher::ByDriverName(expected) => expected == driver_name,
+    fn remove(&mut self, id: SocketId) {
+        self.leave_all(id);
+        let Some(s) = self.sockets.remove(&id) else {
+            return;
         };
-        if is_match {
-            if matched.is_some() {
-                panic!("multiple interface configs match device {}", driver_name);
+        #[cfg(feature = "tcp")]
+        if let Some(old) = s.scheduled {
+            self.timers.remove(&(old, id));
+        }
+        if let Some(addr) = s.local {
+            let key = (s.kind, addr.port());
+            if let Some(ids) = self.ports.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.ports.remove(&key);
+                }
             }
-            matched = Some(idx);
+        }
+        if let Kind::Raw(proto) = s.kind
+            && let Some(ids) = self.raw.get_mut(&proto)
+        {
+            ids.remove(&id);
+        }
+        #[cfg(feature = "tcp")]
+        self.unlink_tcp(id, &s);
+        self.requests.notify(id);
+        self.events.remove(&id);
+        self.blocked_writers.remove(&id);
+        #[cfg(feature = "tcp")]
+        self.blocked_tcp.remove(&id);
+    }
+
+    pub fn close(&mut self, id: SocketId) {
+        #[cfg(feature = "tcp")]
+        if self.get(id).is_ok_and(|s| s.kind == Kind::Tcp) {
+            return self.close_tcp(id);
+        }
+        self.remove(id);
+    }
+
+    pub fn fail(&mut self, id: SocketId, error: Error) {
+        if let Some(s) = self.sockets.get_mut(&id) {
+            #[cfg(feature = "tcp")]
+            if s.kind == Kind::Tcp {
+                return self.fail_tcp(id, error);
+            }
+            s.error = Some(error);
+            self.requests.notify(id);
+            self.events.insert(id);
         }
     }
-    if let Some(idx) = matched {
-        used[idx] = true;
-    }
-    matched
-}
 
-/// Init vsock subsystem by vsock devices.
-#[cfg(feature = "vsock")]
-pub fn init_vsock(
-    vsock_devs: device::VsockDeviceList,
-    registrar: &dyn PinnedNetIrqRegistrar,
-    active_cpus: ax_task::sched::CpuSet,
-) -> Result<(), VsockRuntimeError> {
-    info!("Initialize vsock subsystem...");
-    if vsock_devs.is_empty() {
-        warn!("  No vsock device found!");
-        return Ok(());
+    pub fn addresses(&self, id: SocketId) -> R<(Option<SocketAddr>, Option<SocketAddr>)> {
+        let s = self.get(id)?;
+        Ok((s.local.map(|a| s.present(a)), s.peer.map(|a| s.present(a))))
     }
-    let owner_cpu = QUEUE_RUNTIME
-        .get()
-        .expect("vsock initialization requires the network queue runtime")
-        .lock()
-        .as_ref()
-        .ok_or(VsockRuntimeError::InvalidTopology)?
-        .protocol_owner_cpu();
-    if !active_cpus.contains(ax_task::sched::CpuId::new(owner_cpu as u32)) {
-        return Err(VsockRuntimeError::InvalidTopology);
-    }
-    device::init_vsock_device(vsock_devs, registrar, owner_cpu, active_cpus.topology_len())
-}
 
-fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
-    loop {
-        let more = get_service().poll(&mut SOCKET_SET.inner.lock(), &SOCKET_SET.udp_ingress);
-        if let Some(reason) = budget.consume(ax_time::monotonic_time_nanos()) {
-            // The protocol executor runs on the protocol owner CPU, and the
-            // executor thread is pinned there, so the current CPU is its owner.
-            observe::report_proto_yield(observe::ProtoYieldReport {
-                owner_cpu: ax_percpu::this_cpu_id(),
-                reason,
-                work_pending: more,
+    pub fn take_error(&mut self, id: SocketId) -> R<Option<Error>> {
+        Ok(self.get_mut(id)?.error.take())
+    }
+
+    pub fn options(&self, id: SocketId) -> R<&Options> {
+        Ok(&self.get(id)?.opts)
+    }
+
+    pub fn set_options(&mut self, id: SocketId, opts: Options) -> R<()> {
+        if opts.ttl == 0
+            || opts.recv_buf == 0
+            || opts.send_buf == 0
+            || opts.recv_buf > self.config.socket_buffer_bytes
+            || opts.send_buf > self.config.socket_buffer_bytes
+        {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
+        if opts.keep_idle_ms == 0 || opts.keep_interval_ms == 0 || opts.keep_probes == 0 {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
+        let now = self.now;
+        let s = self.get_mut(id)?;
+        if s.local.is_some() && s.opts.v6_only != opts.v6_only {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
+        if opts.keepalive != s.opts.keepalive || opts.keep_idle_ms != s.opts.keep_idle_ms {
+            s.tcp.keep = opts
+                .keepalive
+                .then(|| now.saturating_add(opts.keep_idle_ms));
+        }
+        #[cfg(feature = "tcp")]
+        s.tcp.timeout(opts.user_timeout_ms);
+        if (s.opts.recv_errors && !opts.recv_errors)
+            || (s.opts.recv_errors_v6 && !opts.recv_errors_v6)
+        {
+            s.errors.clear();
+            s.bytes = s.packets.iter().map(|(_, data)| data.len()).sum();
+        }
+        s.opts = opts;
+        #[cfg(feature = "tcp")]
+        self.schedule(id);
+        self.requests.notify(id);
+        self.events.insert(id);
+        Ok(())
+    }
+
+    pub fn readiness(&self, id: SocketId) -> R<Ready> {
+        let s = self.get(id)?;
+        let ready = Ready {
+            readable: s.read_closed || s.error.is_some() || !s.packets.is_empty(),
+            writable: s.error.is_some() || s.write_closed || self.out.len() < self.config.queue,
+            connected: s.peer.is_some(),
+            read_closed: s.read_closed,
+            closed: s.read_closed && s.write_closed,
+            error: s.error,
+            error_queue: !s.errors.is_empty(),
+        };
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            let dead = s.tcp.state == State::Dead;
+            let read_closed = s.read_closed || s.tcp.eof || dead;
+            return Ok(Ready {
+                readable: read_closed
+                    || s.error.is_some()
+                    || !s.tcp.rx.is_empty()
+                    || !s.tcp.accepted.is_empty(),
+                // A write after SHUT_WR returns immediately with an error.
+                // Conversely, a full send buffer is not a hangup.
+                writable: dead
+                    || s.error.is_some()
+                    || s.write_closed
+                    || (s.tcp.active() && s.tcp.tx.len() < s.opts.send_buf),
+                connected: ready.connected && s.tcp.active(),
+                read_closed,
+                closed: dead || (read_closed && s.write_closed),
+                error: s.error,
+                error_queue: !s.errors.is_empty(),
             });
-            // Device owners share this CPU with the protocol executor. Deliver
-            // readiness and release CPU ownership with all network locks dropped.
-            drain_deferred_poll_wakes();
-            yield_network_thread();
-            budget.reset(ax_time::monotonic_time_nanos());
         }
-        if !more || PROTOCOL_POLL.stopped() {
-            return;
+        Ok(ready)
+    }
+
+    pub fn send(
+        &mut self,
+        id: SocketId,
+        data: &[u8],
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+    ) -> R<usize> {
+        self.send_with_hop_limit(id, data, src, dst, None)
+    }
+
+    fn send_with_hop_limit(
+        &mut self,
+        id: SocketId,
+        data: &[u8],
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
+    ) -> R<usize> {
+        self.send_payload(id, (None, data), src, dst, hop_limit)
+    }
+
+    /// Emit a UDP datagram from shared pages followed by ordinary send bytes.
+    /// No intermediate contiguous payload is allocated.
+    pub fn send_udp_packet(
+        &mut self,
+        id: SocketId,
+        packet: &ax_net_buffer::Packet,
+        suffix: &[u8],
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
+    ) -> R<usize> {
+        if self.get(id)?.kind != Kind::Udp {
+            return Err(Error::Invalid);
         }
+        self.send_payload(id, (Some(packet), suffix), src, dst, hop_limit)
     }
-}
 
-/// Request network polling.
-///
-/// This is the lightweight entry used by socket and device paths.
-pub fn request_poll() {
-    let _ = PROTOCOL_POLL.request();
-}
-
-/// Waits for the unique protocol executor to dispatch all work published by
-/// this caller.
-///
-/// [`request_poll`] only wakes the protocol executor; the actual dispatch happens
-/// later. A socket that is closed in the same breath as its last send would
-/// otherwise be torn down before the executor runs, discarding the datagram still
-/// queued in its TX buffer. Draining egress here mirrors Linux, where a sent
-/// datagram already sits in the peer's receive buffer and `close()` cannot
-/// unsend it. Must not be called while holding `SOCKET_SET.inner`.
-pub(crate) fn flush_egress() {
-    let generation = PROTOCOL_POLL.request();
-    #[cfg(test)]
-    {
-        // Host unit tests install protocol state without starting an ArceOS
-        // scheduler.  Completing the generation exercises the wait contract
-        // without letting the caller execute smoltcp as a second owner.
-        PROTOCOL_POLL.complete(generation);
-    }
-    #[cfg(not(test))]
-    PROTOCOL_POLL.wait_for_completion(generation);
-}
-
-pub(crate) fn defer_poll_wake(poll: Arc<PollSet>, ready: IoEvents) {
-    DEFERRED_POLL_WAKES.lock().push((poll, ready));
-    if !DEFERRED_POLL_WAKE_PENDING.swap(true, Ordering::AcqRel) {
-        PROTOCOL_POLL.schedule();
-    }
-}
-
-fn drain_deferred_poll_wakes() {
-    loop {
-        let wakes = {
-            let mut wakes = DEFERRED_POLL_WAKES.lock();
-            if wakes.is_empty() {
-                DEFERRED_POLL_WAKE_PENDING.store(false, Ordering::Release);
-                return;
+    fn send_payload(
+        &mut self,
+        id: SocketId,
+        (prefix, data): (Option<&ax_net_buffer::Packet>, &[u8]),
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
+    ) -> R<usize> {
+        let len = data
+            .len()
+            .checked_add(prefix.map_or(0, ax_net_buffer::Packet::len))
+            .ok_or(Error::MessageTooLong)?;
+        let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
+        if s.detached {
+            return Err(Error::Closed);
+        }
+        if let Some(e) = s.error {
+            if s.kind == Kind::Udp {
+                s.error = None;
             }
-            core::mem::take(&mut *wakes)
-        };
-        for (poll, ready) in wakes {
-            // Readiness was published before the wake was deferred, and no
-            // service/socket/device locks are held while draining.
-            unsafe { poll.wake(ready) };
+            return Err(e);
         }
-    }
-}
-
-/// Returns ARP/neighbor entries collected from all devices.
-pub fn arp_entries() -> Vec<ArpEntry> {
-    get_service().arp_entries()
-}
-
-/// Returns per-interface RX/TX byte and packet counters for `/proc/net/dev`.
-pub fn net_dev_stats() -> Vec<NetDevStats> {
-    get_service().net_dev_stats()
-}
-
-/// Returns one snapshot per surviving poll group.
-///
-/// Each snapshot carries the group's immutable identity, the interface its
-/// device is published as, and the group's counters; the counters are read
-/// field by field, so they are independent samples rather than one instant.
-/// Identify a group by its identity rather than by position in the list.
-///
-/// The list is empty while the network runtime is not published (no network
-/// configuration, or initialization that has not finished), so an empty list
-/// means "nothing to report", not "no queues exist".
-pub fn net_queue_snapshots() -> Vec<NetQueueSnapshot> {
-    QUEUE_RUNTIME.get().map_or_else(Vec::new, |runtime| {
-        runtime
-            .lock()
-            .as_ref()
-            .map_or_else(Vec::new, NetworkQueueRuntime::queue_snapshots)
-    })
-}
-
-/// Returns a snapshot of all configured network interfaces.
-pub fn interfaces() -> Vec<InterfaceInfo> {
-    get_control().interfaces()
-}
-
-/// Looks up an interface snapshot by name.
-pub fn interface_by_name(name: &str) -> Option<InterfaceInfo> {
-    get_control().interface_by_name(name)
-}
-
-/// Looks up an interface snapshot by stable interface id.
-pub fn interface_by_id(id: InterfaceId) -> Option<InterfaceInfo> {
-    get_control().interface_by_id(id)
-}
-
-/// Applies a receive filtering mode to the interface `id`.
-///
-/// The request is routed to the published device's own control endpoint, so
-/// the capability and register window belong to that exact instance instead
-/// of a name- or address-based guess. A driver without the requested mode
-/// reports [`NetError::OperationNotSupported`], allowing a caller to try a
-/// different interface.
-pub fn set_interface_rx_mode(id: InterfaceId, mode: NetRxMode) -> NetResult {
-    let runtime = QUEUE_RUNTIME.get().ok_or(NetError::NoSuchDevice)?;
-    runtime
-        .lock()
-        .as_mut()
-        .ok_or(NetError::NoSuchDevice)?
-        .set_interface_rx_mode(id, mode)
-        .map_err(map_driver_net_error)
-}
-
-/// Returns the IPv4 configuration for an interface by name.
-pub fn ipv4_config(name: &str) -> Option<Ipv4InterfaceConfig> {
-    get_control().ipv4_config(name)
-}
-
-/// Assigns a static IPv4 address to an interface at runtime.
-pub fn set_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> NetResult {
-    {
-        let mut service = get_service();
-        service.configure_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)?;
-    }
-    request_poll();
-    Ok(())
-}
-
-/// Removes a configured IPv4 address from an interface at runtime.
-pub fn remove_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> NetResult {
-    {
-        let mut service = get_service();
-        service.remove_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)?;
-    }
-    request_poll();
-    Ok(())
-}
-
-/// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
-pub fn create_tun(name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
-    get_service().create_tun(name, kind)
-}
-
-/// Finds the queue of a registered TUN or TAP interface by its stable index.
-pub fn tun_shared_by_id(id: InterfaceId) -> Option<Arc<TunShared>> {
-    get_control().tun_by_id(id)
-}
-
-/// Returns the current registration of a held TUN or TAP queue.
-pub fn tun_interface(shared: &Arc<TunShared>) -> Option<InterfaceInfo> {
-    get_control().tun_interface(shared)
-}
-
-/// Renames a TUN or TAP interface without changing its index or queues.
-pub fn rename_tun(id: InterfaceId, name: &str) -> NetResult {
-    get_service().rename_tun(id, name)
-}
-
-/// Removes only the interface still owning this non-persistent queue.
-pub fn destroy_tun(shared: &Arc<TunShared>) {
-    let mut service = get_service();
-    if let Some(interface) = tun_interface(shared) {
-        service.remove_tun_interface(interface.id);
-        drop(service);
-        request_poll();
-    }
-}
-
-/// Brings a TUN or TAP interface up or down (`SIOCSIFFLAGS`).
-pub fn set_interface_up(interface_id: InterfaceId, up: bool) -> NetResult {
-    get_control().set_tun_up(interface_id, up)?.set_up(up);
-    request_poll();
-    Ok(())
-}
-
-/// Sets the MTU of a TUN or TAP interface (`SIOCSIFMTU`).
-pub fn set_interface_mtu(interface_id: InterfaceId, mtu: usize) -> NetResult {
-    get_control().set_tun_mtu(interface_id, mtu)?.set_mtu(mtu);
-    Ok(())
-}
-
-/// Adds an IPv4 route through an interface (`SIOCADDRT`).
-pub fn add_route(
-    interface_id: InterfaceId,
-    destination: Ipv4Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv4Addr>,
-) -> NetResult {
-    let destination = route_destination(destination, prefix_len)?;
-    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-    get_service().add_route(interface_id, destination, gateway)?;
-    request_poll();
-    Ok(())
-}
-
-/// Removes an IPv4 route from an interface (`SIOCDELRT`).
-pub fn del_route(
-    interface_id: InterfaceId,
-    destination: Ipv4Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv4Addr>,
-) -> NetResult {
-    let destination = route_destination(destination, prefix_len)?;
-    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-    get_service().del_route(interface_id, destination, gateway)?;
-    request_poll();
-    Ok(())
-}
-
-/// `rtentry_to_fib_config` rejects a destination with host bits set.
-fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cidr> {
-    if prefix_len > 32 {
-        return Err(NetError::InvalidInput);
-    }
-    let cidr = Ipv4Cidr::new(Ipv4Address::from(destination.octets()), prefix_len);
-    if cidr.network() != cidr {
-        return Err(NetError::InvalidInput);
-    }
-    Ok(cidr)
-}
-
-/// Returns public snapshots of configured IPv4 default routes.
-pub fn default_routes() -> Vec<RouteInfo> {
-    get_control().default_routes()
-}
-
-fn next_poll_delay() -> Option<Duration> {
-    let next = {
-        let mut service = get_service();
-        let sockets = SOCKET_SET.inner.lock();
-        service.next_poll_at(&sockets)
-    };
-    let next = next?;
-    let now_micros = ax_time::monotonic_time_nanos() / 1_000;
-    let next_micros = next.total_micros().max(0) as u64;
-    if next_micros <= now_micros {
-        Some(Duration::ZERO)
-    } else {
-        Some(Duration::from_micros(next_micros - now_micros))
-    }
-}
-
-fn start_protocol_executor(owner_cpu: usize) {
-    PROTOCOL_AFFINITY_STATUS.store(0, Ordering::Release);
-    let mut affinity = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
-    assert!(
-        affinity.insert(ax_task::sched::CpuId::new(owner_cpu as u32)),
-        "network protocol owner CPU {owner_cpu} is outside the runtime topology"
-    );
-    let worker = ax_task::thread::ThreadBuilder::new("net-protocol".to_owned())
-        .affinity(affinity)
-        .spawn(move || {
-            if ax_percpu::this_cpu_id() != owner_cpu {
-                PROTOCOL_AFFINITY_STATUS.store(2, Ordering::Release);
-                return;
+        if s.write_closed {
+            return Err(Error::Closed);
+        }
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            let result = self.write_tcp(id, data);
+            self.schedule(id);
+            return result;
+        }
+        let dst = s.canonical(dst.or(s.peer).ok_or(Error::NotConnected)?)?;
+        let src = src.to_canonical();
+        if dst.is_ipv6() != src.is_ipv6() {
+            return Err(Error::Invalid);
+        }
+        let (kind, mut opts) = (s.kind, s.opts);
+        if let Some(limit) = hop_limit {
+            opts.ttl = limit;
+        }
+        let max_payload = if src.is_ipv4() { 65515 } else { 65535 };
+        let transport = if kind == Kind::Udp { 8 } else { 0 };
+        if len > max_payload - transport {
+            return Err(Error::MessageTooLong);
+        }
+        if len > opts.send_buf {
+            #[cfg(feature = "metrics")]
+            if kind == Kind::Udp && dst.is_ipv4() {
+                self.snmp.udp_sndbuf_errors += 1;
             }
-            PROTOCOL_AFFINITY_STATUS.store(1, Ordering::Release);
-            PROTOCOL_POLL.schedule();
-            protocol_executor_main();
-        })
-        .unwrap_or_else(|error| panic!("failed to spawn network protocol executor: {error}"));
-    *PROTOCOL_EXECUTOR.lock() = Some(worker);
-    while PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire) == 0 {
-        yield_network_thread();
-    }
-    assert_eq!(
-        PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire),
-        1,
-        "failed to pin the unique network protocol executor to CPU {owner_cpu}"
-    );
-}
-
-fn protocol_executor_main() {
-    let mut budget = ProtocolPollBudget::new(ax_time::monotonic_time_nanos());
-    loop {
-        if let Some(delay) = next_poll_delay() {
-            let _ = PROTOCOL_POLL.wait_timeout(delay);
+            return Err(Error::NoBuffer);
+        }
+        let mut local = self.source(id, src)?;
+        // The embedding namespace validates packet-info source selection.
+        // Retain the bound port without changing the socket's local address.
+        if kind == Kind::Udp && src.is_ipv6() && !src.is_unspecified() {
+            local.set_ip(src);
+        }
+        let result = if let Kind::Raw(proto) = kind {
+            self.emit(local.ip(), dst.ip(), proto, opts, data)
+        } else if let Kind::Ping(proto) = kind {
+            if len < 8 || data[0] != if proto == 1 { 8 } else { 128 } || data[1] != 0 {
+                return Err(Error::Invalid);
+            }
+            let mut echo = data.to_vec();
+            echo[2..4].fill(0);
+            echo[4..6].copy_from_slice(&local.port().to_be_bytes());
+            let checksum = sum(local.ip(), dst.ip(), proto, &echo);
+            echo[2..4].copy_from_slice(&checksum.to_be_bytes());
+            self.emit(local.ip(), dst.ip(), proto, opts, &echo)
         } else {
-            PROTOCOL_POLL.wait();
+            let n = u16::try_from(8 + len).map_err(|_| Error::Invalid)?;
+            let mut b = Vec::with_capacity(n.into());
+            b.extend(local.port().to_be_bytes());
+            b.extend(dst.port().to_be_bytes());
+            b.extend(n.to_be_bytes());
+            b.extend([0, 0]);
+            if let Some(packet) = prefix {
+                for chunk in packet.chunks() {
+                    b.extend_from_slice(chunk);
+                }
+            }
+            b.extend_from_slice(data);
+            let check = sum(local.ip(), dst.ip(), 17, &b);
+            b[6..8].copy_from_slice(&if check == 0 { 65535 } else { check }.to_be_bytes());
+            self.emit(local.ip(), dst.ip(), 17, opts, &b)
+        };
+        #[cfg(feature = "metrics")]
+        if kind == Kind::Udp && dst.is_ipv4() {
+            match result {
+                Ok(()) => self.snmp.udp_out_datagrams += 1,
+                Err(Error::NoBuffer | Error::WouldBlock) => self.snmp.udp_sndbuf_errors += 1,
+                _ => {}
+            }
         }
-        drain_deferred_poll_wakes();
-        let completed = PROTOCOL_POLL.requested_generation();
-        poll_protocol_until_idle(&mut budget);
-        PROTOCOL_POLL.complete(completed);
-        drain_deferred_poll_wakes();
-        if PROTOCOL_POLL.stopped() {
-            return;
+        if result == Err(Error::WouldBlock) {
+            self.blocked_writers.insert(id);
+        } else if result == Err(Error::MessageTooLong)
+            && if dst.is_ipv6() {
+                opts.recv_errors_v6
+            } else {
+                opts.recv_errors
+            }
+        {
+            let mtu = self.path_mtu(local.ip(), dst.ip());
+            let s = self.sockets.get_mut(&id).unwrap();
+            if s.errors.len() < self.config.queue {
+                s.errors.push_back(ExtendedError {
+                    error: Error::MessageTooLong,
+                    origin: 1,
+                    kind: 0,
+                    code: 0,
+                    info: mtu as u32,
+                    offender: if dst.is_ipv6() {
+                        Ipv6Addr::UNSPECIFIED.into()
+                    } else {
+                        Ipv4Addr::UNSPECIFIED.into()
+                    },
+                    destination: dst,
+                    payload: Vec::new(),
+                });
+                self.requests.notify(id);
+                self.events.insert(id);
+            }
         }
-        if PROTOCOL_POLL.finish_cycle(|| DEFERRED_POLL_WAKE_PENDING.load(Ordering::Acquire)) {
-            continue;
+        result.map(|()| len)
+    }
+
+    pub fn available(&self, id: SocketId) -> R<usize> {
+        let s = self.get(id)?;
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            return Ok(s.tcp.rx.len());
         }
-    }
-}
-
-/// Permanently stops the protocol and device executors for a kernel handoff.
-///
-/// The application must first close sockets and stop all network users. This
-/// terminal operation cannot resume networking, including when it returns an
-/// error. IRQ synchronization, worker join and DMA failures remain observable.
-pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
-    if SHUTDOWN_STARTED.swap(true, Ordering::AcqRel) {
-        return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
-    }
-    // The protocol owner performs one final poll for pending sends/closes.
-    // Its stop state also bounds that drain under continuous external traffic.
-    PROTOCOL_POLL.stop();
-    let worker = PROTOCOL_EXECUTOR.lock().take();
-    if let Some(worker) = worker {
-        worker.join().map_err(NetworkRuntimeError::WorkerJoin)?;
-    }
-    let runtime = QUEUE_RUNTIME
-        .get()
-        .and_then(|runtime| runtime.lock().take());
-    if let Some(mut runtime) = runtime {
-        // Never join a worker while holding a mutex it could reach through
-        // diagnostics or an installed queue observer.
-        runtime.shutdown()?;
-    }
-    Ok(())
-}
-
-/// Returns the list of configured DNS servers.
-///
-/// Priority: DHCP-provided servers take precedence over statically configured servers.
-/// If DHCP hasn't provided servers, falls back to the servers from `NetworkConfig`.
-pub fn dns_servers() -> Vec<Ipv4Address> {
-    get_control().dns_servers()
-}
-
-const DNS_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Resolves an A record using the default DNS timeout.
-pub fn dns_query(name: &str) -> NetResult<Vec<IpAddr>> {
-    dns_query_timeout(name, DNS_DEFAULT_TIMEOUT)
-}
-
-/// Resolves an A record using the configured DNS servers and timeout.
-pub fn dns_query_timeout(name: &str, timeout: Duration) -> NetResult<Vec<IpAddr>> {
-    let servers = dns_servers();
-    if servers.is_empty() {
-        return Err(NetError::NotFound);
+        Ok(s.packets.front().map_or(0, |(meta, _)| meta.total))
     }
 
-    let servers = servers
-        .into_iter()
-        .filter(|server| {
-            get_control()
-                .select_route(&IpAddress::Ipv4(*server))
+    /// Peeking keeps data queued. A pending UDP error is consumed even with MSG_PEEK.
+    pub fn peek(&mut self, id: SocketId, out: &mut [u8]) -> R<Received> {
+        let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
+        if s.detached {
+            return Err(Error::Closed);
+        }
+        if s.kind == Kind::Udp
+            && let Some(e) = s.error.take()
+        {
+            return Err(e);
+        }
+        if let Some((meta, b)) = s.packets.front() {
+            let len = out.len().min(b.len());
+            out[..len].copy_from_slice(&b[..len]);
+            return Ok(Received {
+                len,
+                src: s.present(meta.src),
+                dst: s.present(meta.dst),
+                ..*meta
+            });
+        }
+        #[cfg(feature = "tcp")]
+        let empty = SocketAddr::new(
+            if s.v6 {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                Ipv4Addr::UNSPECIFIED.into()
+            },
+            0,
+        );
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            if s.tcp.rx.is_empty() {
+                if let Some(e) = s.error {
+                    return Err(e);
+                }
+                if s.tcp.state == State::Dead {
+                    return Err(Error::Closed);
+                }
+                if !s.read_closed && !s.tcp.eof {
+                    return Err(if s.peer.is_none() {
+                        Error::NotConnected
+                    } else {
+                        Error::WouldBlock
+                    });
+                }
+            }
+            let len = out.len().min(s.tcp.rx.len());
+            for (d, b) in out.iter_mut().zip(&s.tcp.rx) {
+                *d = *b
+            }
+            return Ok(Received {
+                len,
+                interface: s.tcp.interface,
+                ttl: s.tcp.ttl,
+                tos: s.tcp.tos,
+                total: s.tcp.rx.len(),
+                src: s.present(s.peer.unwrap_or(empty)),
+                dst: s.present(s.local.unwrap_or(empty)),
+            });
+        }
+        if let Some(error) = s.error {
+            return Err(error);
+        }
+        // A nonblocking datagram lookup only reports actual records.
+        // The blocking ABI resolves a closed, empty queue to EOF.
+        Err(Error::WouldBlock)
+    }
+
+    /// Consume a stream prefix or one complete datagram, even after a truncated read.
+    pub fn consume(&mut self, id: SocketId, len: usize) -> R<()> {
+        #[cfg(not(feature = "tcp"))]
+        let _ = len;
+        let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            if len > s.tcp.rx.len() {
+                return Err(Error::Invalid);
+            }
+            s.tcp.rx.drain(..len);
+            if s.tcp.ack_on_read(s.opts.recv_buf, len, s.read_closed) {
+                self.ack(id);
+                self.schedule(id)
+            }
+            return Ok(());
+        }
+        if let Some((meta, b)) = s.packets.pop_front() {
+            s.bytes -= b.len();
+            #[cfg(feature = "metrics")]
+            if s.kind == Kind::Udp && meta.dst.is_ipv4() {
+                self.snmp.udp_in_datagrams += 1;
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = meta;
+        } else {
+            return Err(Error::WouldBlock);
+        }
+        Ok(())
+    }
+
+    // Rendezvous hashing keeps one peer on a single reuse-port member.
+    // Adding/removing a member only moves the flows it wins.
+    fn affinity(&self, id: SocketId, local: SocketAddr, remote: SocketAddr) -> u64 {
+        let mut x = self.config.seed ^ id.wrapping_mul(0x9e3779b97f4a7c15);
+        for addr in [local, remote] {
+            let bits = match addr.ip() {
+                IpAddr::V4(v) => u128::from(v.to_bits()),
+                IpAddr::V6(v) => v.to_bits(),
+            };
+            for word in [bits as u64, (bits >> 64) as u64, u64::from(addr.port())] {
+                x = (x ^ word).wrapping_mul(0x9e3779b97f4a7c15);
+                x ^= x >> 32;
+            }
+        }
+        x
+    }
+
+    pub fn has_raw(&self, proto: u8) -> bool {
+        self.raw.get(&proto).is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Mirror an already reassembled packet to raw observers only.
+    pub fn ingress_raw(&mut self, interface: u32, packet: &[u8]) -> R<()> {
+        let f = wire::parse(packet)?;
+        self.notify_raw(interface, f);
+        Ok(())
+    }
+
+    fn notify_raw(&mut self, interface: u32, f: Frame<'_>) -> bool {
+        let mut raw = false;
+        for &id in self.raw.get(&f.proto).into_iter().flatten() {
+            let s = self.sockets.get_mut(&id).unwrap();
+            if s.kind == Kind::Raw(f.proto)
+                && s.v6 == f.src.is_ipv6()
+                && s.local
+                    .is_none_or(|a| a.ip().is_unspecified() || a.ip() == f.dst)
+                && s.peer.is_none_or(|a| a.ip() == f.src)
+            {
+                raw = true;
+                if s.enqueue(
+                    interface,
+                    f,
+                    SocketAddr::new(f.src, 0),
+                    SocketAddr::new(f.dst, 0),
+                    if s.v6 { f.body } else { f.packet },
+                )
                 .is_ok()
-        })
-        .map(IpAddress::Ipv4)
-        .collect::<Vec<_>>();
-    if servers.is_empty() {
-        return Err(NetError::NoSuchDeviceOrAddress);
-    }
-    let handle = SOCKET_SET.add(dns::Socket::new(&servers, vec![]));
-    DnsSocketGuard(handle).query_timeout(name, DnsQueryType::A, timeout)
-}
-
-struct DnsSocketGuard(smoltcp::iface::SocketHandle);
-
-impl DnsSocketGuard {
-    fn query_timeout(
-        &self,
-        name: &str,
-        query_type: DnsQueryType,
-        timeout: Duration,
-    ) -> NetResult<Vec<IpAddr>> {
-        let query_handle = {
-            let mut service = get_service();
-            let mut sockets = SOCKET_SET.inner.lock();
-            sockets.get_mut::<dns::Socket>(self.0).start_query(
-                service.iface.context(),
-                name,
-                query_type,
-            )
+                {
+                    self.requests.notify(id);
+                    self.events.insert(id);
+                }
+            }
         }
-        .map_err(|err| match err {
-            StartQueryError::NoFreeSlot => NetError::ResourceBusy,
-            StartQueryError::InvalidName => NetError::InvalidInput,
-            StartQueryError::NameTooLong => NetError::InvalidInput,
-        })?;
+        raw
+    }
 
-        let start_time = ax_time::monotonic_time_nanos();
-        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        let deadline = start_time.saturating_add(timeout_ns);
-
-        loop {
-            request_poll();
-            match SOCKET_SET.with_socket_mut::<dns::Socket, _, _>(self.0, |socket| {
-                socket
-                    .get_query_result(query_handle)
-                    .map_err(|err| match err {
-                        GetQueryResultError::Pending => NetError::WouldBlock,
-                        GetQueryResultError::Failed => NetError::ConnectionRefused,
-                    })
-            }) {
-                Ok(addrs) => {
-                    return Ok(addrs.into_iter().map(IpAddr::from).collect());
-                }
-                Err(NetError::WouldBlock) => {
-                    if ax_time::monotonic_time_nanos() >= deadline {
-                        return Err(NetError::TimedOut);
+    fn input_udp(
+        &mut self,
+        interface: u32,
+        f: Frame<'_>,
+        broadcast: bool,
+        raw: bool,
+        _account: bool,
+    ) -> R<bool> {
+        let b = f.body;
+        let Ok(h) = etherparse::UdpHeaderSlice::from_slice(b) else {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+            }
+            return Err(Error::Invalid);
+        };
+        let n = h.length() as usize;
+        if n < 8 || n > b.len() {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+            }
+            return Err(Error::Invalid);
+        }
+        if (h.checksum() == 0 && f.src.is_ipv6())
+            || (h.checksum() != 0 && sum(f.src, f.dst, 17, &b[..n]) != 0)
+        {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+                self.snmp.udp_in_csum_errors += 1;
+            }
+            return Err(Error::Invalid);
+        }
+        let src = SocketAddr::new(f.src, h.source_port());
+        let dst = SocketAddr::new(f.dst, h.destination_port());
+        let members = self.groups.get(&(interface, f.dst));
+        let all = f.dst.is_multicast() || broadcast;
+        let mut matched = false;
+        let mut best = None;
+        for &id in self
+            .ports
+            .get(&(Kind::Udp, dst.port()))
+            .into_iter()
+            .flatten()
+        {
+            let s = self.sockets.get_mut(&id).unwrap();
+            if s.kind != Kind::Udp || !s.matches(dst, src) {
+                continue;
+            }
+            if f.dst.is_multicast() && !members.is_some_and(|g| g.members.contains(&id)) {
+                continue;
+            }
+            if all {
+                matched = true;
+                match s.enqueue(interface, f, src, dst, &b[8..n]) {
+                    Ok(()) => {
+                        self.requests.notify(id);
+                        self.events.insert(id);
                     }
-                    yield_network_thread();
+                    Err(_error) =>
+                    {
+                        #[cfg(feature = "metrics")]
+                        if f.dst.is_ipv4() {
+                            self.snmp.udp_drop(_error);
+                        }
+                    }
                 }
-                Err(err) => return Err(err),
+            } else {
+                let rank = (
+                    s.peer.is_some(),
+                    !s.local.unwrap().ip().is_unspecified(),
+                    s.v6 == dst.is_ipv6(),
+                );
+                let score = if s.opts.reuse_port {
+                    self.affinity(id, dst, src)
+                } else {
+                    id
+                };
+                best = best.max(Some((rank, score, id)));
+            }
+        }
+        if let Some((_, _, id)) = best {
+            match self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
+                Ok(()) => {
+                    self.requests.notify(id);
+                    self.events.insert(id);
+                }
+                Err(_error) =>
+                {
+                    #[cfg(feature = "metrics")]
+                    if f.dst.is_ipv4() {
+                        self.snmp.udp_drop(_error);
+                    }
+                }
+            }
+        } else if !all {
+            #[cfg(feature = "metrics")]
+            if f.dst.is_ipv4() {
+                self.snmp.udp_no_ports += 1;
+            }
+            if cfg!(feature = "icmp") {
+                self.port_unreachable(f)?;
+            }
+            if !raw {
+                return Err(Error::Refused);
+            }
+        }
+
+        Ok(matched)
+    }
+
+    fn deliver(&mut self, interface: u32, f: Frame<'_>, broadcast: bool) -> R<()> {
+        let raw = self.notify_raw(interface, f);
+        #[cfg(feature = "metrics")]
+        if f.src.is_ipv4() {
+            let known = (f.proto == 1 && cfg!(feature = "icmp"))
+                || (f.proto == 2 && cfg!(feature = "multicast"))
+                || (f.proto == 6 && cfg!(feature = "tcp"))
+                || (f.proto == 17 && cfg!(feature = "udp"));
+            if known || raw {
+                self.snmp.ip_in_delivers += 1;
+            } else {
+                self.snmp.ip_in_unknown_protos += 1;
+            }
+        }
+        let broadcast = broadcast || f.dst == Ipv4Addr::BROADCAST;
+        if cfg!(feature = "multicast")
+            && (f.proto == 2 || (f.proto == 58 && matches!(f.body.first(), Some(130..=132))))
+        {
+            return self.group_input(interface, f);
+        }
+        let b = f.body;
+        match f.proto {
+            #[cfg(feature = "tcp")]
+            6 if !broadcast && !f.dst.is_multicast() => {
+                let result = self.input_tcp(interface, f);
+                #[cfg(feature = "metrics")]
+                {
+                    self.snmp.tcp_in_segs += 1;
+                    if result == Err(Error::Invalid) {
+                        self.snmp.tcp_in_errs += 1;
+                    }
+                }
+                if f.body.len() >= 4 {
+                    let local = SocketAddr::new(f.dst, word(&f.body[2..]));
+                    let remote = SocketAddr::new(f.src, word(f.body));
+                    if let Some(&id) = self.flows.get(&(local, remote)) {
+                        self.schedule(id)
+                    }
+                }
+                result
+            }
+            17 if cfg!(feature = "udp") => {
+                let _matched = self.input_udp(interface, f, broadcast, raw, true)?;
+                #[cfg(feature = "metrics")]
+                if (broadcast || f.dst.is_multicast()) && !_matched && f.dst.is_ipv4() {
+                    self.snmp.udp_ignored_multi += 1;
+                }
+                Ok(())
+            }
+            1 | 58 if cfg!(feature = "icmp") && (f.proto == 1) == f.src.is_ipv4() => {
+                let bad_sum = sum(f.src, f.dst, f.proto, b) != 0;
+                #[cfg(feature = "metrics")]
+                if f.proto == 1 {
+                    self.snmp.icmp_in_msgs += 1;
+                    if bad_sum || b.len() < 8 {
+                        self.snmp.icmp_in_errors += 1;
+                        self.snmp.icmp_in_csum_errors += u64::from(bad_sum);
+                    } else {
+                        *self.snmp.icmp_types.entry(u16::from(b[0])).or_default() += 1;
+                        if (b[0] > 18 && !matches!(b[0], 42 | 43))
+                            || ((broadcast || f.dst.is_multicast())
+                                && !matches!(b[0], 17 | 18 | 42))
+                        {
+                            self.snmp.icmp_in_errors += 1;
+                        }
+                    }
+                }
+                if b.len() < 8 || bad_sum {
+                    return Err(Error::Invalid);
+                }
+                if !broadcast {
+                    self.transport_error(f);
+                    if b[0] == if f.proto == 1 { 0 } else { 129 } && b[1] == 0 {
+                        let id = word(&b[4..]);
+                        let dst = SocketAddr::new(f.dst, id);
+                        let src = SocketAddr::new(f.src, 0);
+                        for &socket in self
+                            .ports
+                            .get(&(Kind::Ping(f.proto), id))
+                            .into_iter()
+                            .flatten()
+                        {
+                            let s = self.sockets.get_mut(&socket).unwrap();
+                            if s.peer.is_none_or(|a| a.ip() == f.src)
+                                && s.local
+                                    .is_some_and(|a| a.ip().is_unspecified() || a.ip() == f.dst)
+                                && s.enqueue(interface, f, src, dst, b).is_ok()
+                            {
+                                self.requests.notify(socket);
+                                self.events.insert(socket);
+                            }
+                        }
+                    }
+                }
+                if b[0] == if f.proto == 1 { 8 } else { 128 }
+                    && b[1] == 0
+                    && !f.dst.is_multicast()
+                    && !broadcast
+                {
+                    let mut reply = b.to_vec();
+                    reply[0] = if f.proto == 1 { 0 } else { 129 };
+                    reply[2..4].fill(0);
+                    let check = sum(f.dst, f.src, f.proto, &reply);
+                    reply[2..4].copy_from_slice(&check.to_be_bytes());
+                    self.emit(f.dst, f.src, f.proto, Options::default(), &reply)?;
+                }
+                Ok(())
+            }
+            59 if f.src.is_ipv6() => Ok(()), // No Next Header
+            _ if raw => Ok(()),
+            _ => {
+                if cfg!(feature = "icmp") && !broadcast && !f.dst.is_multicast() {
+                    self.unknown_protocol(f)?;
+                }
+                Err(Error::Unsupported)
             }
         }
     }
-}
 
-pub(crate) fn yield_network_thread() {
-    ax_task::thread::current::yield_current_cpu()
-        .unwrap_or_else(|error| panic!("network executor could not yield: {error}"));
-}
+    #[cfg(feature = "metrics")]
+    pub fn metrics(&self) -> Metrics {
+        self.metrics
+    }
 
-impl Drop for DnsSocketGuard {
-    fn drop(&mut self) {
-        SOCKET_SET.remove(self.0);
+    /// Inspect the next IP packet without transferring it or releasing
+    /// blocked writers. A caller can choose a bounded local delivery path
+    /// without taking ownership of a packet intended for a device.
+    pub fn front_packet(&self) -> Option<&[u8]> {
+        self.out.front().map(Vec::as_slice)
+    }
+
+    pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
+        let p = self.out.pop_front()?;
+        self.output_bytes -= p.len();
+        #[cfg(feature = "metrics")]
+        {
+            self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
+            self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(p.len() as u64);
+        }
+        for id in core::mem::take(&mut self.blocked_writers) {
+            self.requests.notify(id);
+            self.events.insert(id);
+        }
+        // Resume TCP under the advance budget, never recursively in the driver.
+        #[cfg(feature = "tcp")]
+        for id in core::mem::take(&mut self.blocked_tcp) {
+            self.resume_tcp(id);
+        }
+        Some(p)
+    }
+
+    pub fn pop_event(&mut self) -> Option<SocketId> {
+        self.events.pop_first()
+    }
+
+    #[cfg(feature = "tcp")]
+    fn schedule(&mut self, id: SocketId) {
+        let Some(s) = self.sockets.get_mut(&id) else {
+            return;
+        };
+        let deadline = s.tcp.deadline(self.blocked_tcp.contains(&id));
+        if s.scheduled == deadline {
+            return;
+        }
+        if let Some(old) = s.scheduled {
+            self.timers.remove(&(old, id));
+        }
+        if let Some(new) = deadline {
+            self.timers.insert((new, id));
+        }
+        s.scheduled = deadline;
+    }
+
+    /// Service at most budget requests and expired TCP timers. A request
+    /// waiting for capacity cannot starve retransmissions even at budget one.
+    pub fn advance(&mut self, now_ms: u64, budget: usize) -> usize {
+        self.now = self.now.max(now_ms.min(u64::MAX / 16));
+        self.expire_fragments();
+        self.prefer_requests = !self.prefer_requests;
+        let limit = budget / 2 + usize::from(self.prefer_requests && budget % 2 == 1);
+        let mut used = self.service_requests(limit);
+        used += self.group_tick(budget - used);
+        #[cfg(feature = "tcp")]
+        while used < budget {
+            let Some(&(deadline, id)) = self.timers.first() else {
+                break;
+            };
+            if deadline > self.now {
+                break;
+            }
+            self.timers.pop_first();
+            self.sockets.get_mut(&id).unwrap().scheduled = None;
+            self.tick(id);
+            self.schedule(id);
+            used += 1;
+        }
+        if used == 0 && budget > 0 {
+            return self.service_requests(budget);
+        }
+        used
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        let deadlines = self
+            .fragment_deadline()
+            .into_iter()
+            .chain(self.request_deadline())
+            .chain(self.group_deadline());
+        #[cfg(feature = "tcp")]
+        let deadlines = deadlines.chain(self.timers.first().map(|&(t, _)| t));
+        deadlines.min()
     }
 }
 
-fn wait_for_dhcp_bootstrap() {
-    if get_control().wait_for_dhcp_configuration(DHCP_BOOTSTRAP_TIMEOUT) {
-        return;
-    }
-    warn!("DHCP bootstrap timed out");
+enum EnqueueError {
+    Full,
+    Memory,
 }
 
-#[cfg(test)]
-pub(crate) fn ensure_loopback_service_for_test() {
-    SERVICE.call_once(|| {
-        let routes = Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
-        let mut router = Router::new(routes.clone());
-        let mut interfaces = Vec::new();
-        let lo_ip = register_loopback(&mut router, &mut interfaces);
-        let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
-        let mut service = Service::new(router, control.clone());
-        service.iface.update_ip_addrs(|ip_addrs| {
-            ip_addrs.push(lo_ip.into()).unwrap();
-        });
-        NET_CONTROL.call_once(|| control);
-        Mutex::new_initialized(service)
-    });
-}
+impl Socket {
+    fn reserve_datagram(&mut self, length: usize) -> Result<Vec<u8>, EnqueueError> {
+        self.packets
+            .try_reserve(1)
+            .map_err(|_| EnqueueError::Memory)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(length)
+            .map_err(|_| EnqueueError::Memory)?;
 
-#[cfg(test)]
-mod readiness_version_tests {
-    use super::{ReadinessVersion, receive_starts_next_edge};
-
-    #[test]
-    fn readiness_wake_publishes_a_new_generation() {
-        let version = ReadinessVersion::new();
-        let before = version.current();
-
-        version.publish();
-
-        assert_eq!(version.current(), before.wrapping_add(1));
+        Ok(payload)
     }
 
-    #[test]
-    fn only_a_drained_receive_starts_the_next_readiness_edge() {
-        assert!(!receive_starts_next_edge(0, 0));
-        assert!(!receive_starts_next_edge(1, 1));
-        assert!(receive_starts_next_edge(1, 0));
+    fn enqueue(
+        &mut self,
+        interface: u32,
+        f: Frame<'_>,
+        src: SocketAddr,
+        dst: SocketAddr,
+        b: &[u8],
+    ) -> Result<(), EnqueueError> {
+        if b.len() > self.opts.recv_buf.saturating_sub(self.bytes) || self.packets.len() >= 1024 {
+            return Err(EnqueueError::Full);
+        }
+        let mut payload = self.reserve_datagram(b.len())?;
+        payload.extend_from_slice(b);
+        self.bytes += b.len();
+        self.packets.push_back((
+            Received {
+                interface,
+                ttl: f.ttl(),
+                tos: f.tos(),
+                len: b.len(),
+                total: b.len(),
+                src,
+                dst,
+            },
+            payload,
+        ));
+        Ok(())
     }
 }

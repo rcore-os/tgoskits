@@ -18,7 +18,7 @@ mod hda;
 #[cfg(any(feature = "sg200x-audio", feature = "virtio-snd"))]
 mod locking;
 #[cfg(any(feature = "intel-hda", feature = "virtio-snd"))]
-mod pci;
+use crate::pci::probe as pci;
 #[cfg(feature = "sg200x-audio")]
 mod sg2002;
 #[cfg(feature = "virtio-snd")]

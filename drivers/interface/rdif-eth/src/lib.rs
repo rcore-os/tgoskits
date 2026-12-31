@@ -132,6 +132,21 @@ impl TxChecksumCapabilities {
     /// The queue calculates TCP and UDP checksums for IPv4 and IPv6 packets.
     pub const TCP_UDP: Self = Self(0b1111);
 
+    /// TCP segmentation and checksum generation for IPv4.
+    pub const TSO_IPV4: Self = Self(1 << 4);
+
+    /// TCP segmentation and checksum generation for IPv6.
+    pub const TSO_IPV6: Self = Self(1 << 5);
+
+    /// Returns whether this queue can segment TCP for this IP version.
+    pub const fn supports_tso(self, network: TxNetworkProtocol) -> bool {
+        let flag = match network {
+            TxNetworkProtocol::Ipv4 => Self::TSO_IPV4,
+            TxNetworkProtocol::Ipv6 => Self::TSO_IPV6,
+        };
+        self.0 & flag.0 != 0
+    }
+
     /// Combines independent checksum capabilities.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -367,6 +382,29 @@ impl NetPollGroupId {
     }
 }
 
+/// Independent receive and transmit queue counts. Zero is invalid for a
+/// complete Ethernet device, even when individual IRQ groups are one-way.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct NetQueueCounts {
+    /// Number of receive rings.
+    pub rx: u16,
+    /// Number of transmit rings.
+    pub tx: u16,
+}
+
+impl NetQueueCounts {
+    /// Negotiates each direction against a caller's budget and a device's
+    /// maximum. Drivers must also enforce any chip-specific combinations.
+    pub fn negotiate(self, maximum: Self) -> Result<Self, NetError> {
+        let rx = self.rx.min(maximum.rx);
+        let tx = self.tx.min(maximum.tx);
+        if rx == 0 || tx == 0 {
+            return Err(NetError::InvalidParts);
+        }
+        Ok(Self { rx, tx })
+    }
+}
+
 /// Stable identifier of one hardware queue within a device.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -495,20 +533,29 @@ pub enum NetRearmResult {
     },
 }
 
-/// Task-context interrupt control for exactly one poll group.
-pub trait NetPollIrqControl: Send + 'static {
+/// Task-context lifecycle and interrupt control for one poll group.
+///
+/// The pinned executor polls startup only after IRQ registration. During
+/// startup the IRQ wakes this state machine, never the data path. Shutdown
+/// must also work if startup has not finished or has failed.
+pub trait NetPollControl: Send + 'static {
+    /// Advances startup by one finite step. Normal traffic starts at `Ready`.
+    fn poll_start(&mut self, _now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError> {
+        Ok(NetOwnerStartupProgress::Ready)
+    }
+
     /// Masks the group's complete IRQ domain and prevents new device work from
     /// being published. This method runs on the group's owner CPU.
     fn quiesce(&mut self) -> Result<(), NetError>;
 
-    /// Stops the group's DMA engine and proves that descriptors and submitted
-    /// buffers can be released.
+    /// Advances shutdown, including cancellation of an incomplete startup.
     ///
-    /// This method runs on the group's owner CPU after its IRQ registrations
-    /// have been disabled and synchronized. Returning an error requires the
-    /// runtime to quarantine the complete poll group; a driver must never
-    /// report success while hardware can still reach queue memory.
-    fn shutdown(&mut self) -> Result<(), NetError>;
+    /// Return `Pending` while the device may still access a descriptor or
+    /// packet. The caller supplies monotonic nanoseconds. Device-specific
+    /// timing belongs to the driver, which must fail if it cannot prove stop.
+    /// `Ready` proves that the device no longer performs DMA. Hard IRQ
+    /// endpoints remain separate until IRQ synchronization.
+    fn poll_shutdown(&mut self, now_nanos: u64) -> Result<core::task::Poll<()>, NetError>;
 
     /// Rearms the group and atomically checks the source/queues for work that
     /// appeared in the enable window. This method runs on the owner CPU.
@@ -520,6 +567,9 @@ pub trait NetPollIrqControl: Send + 'static {
 pub enum NetOwnerStartupProgress {
     /// Startup completed; queues may now be refilled and published.
     Ready,
+    /// A command without a completion IRQ remains in flight. Yield to peers
+    /// before checking completion again, without resubmitting the command.
+    Pending,
     /// Startup needs a hardware interrupt before it can advance.
     WaitForInterrupt,
     /// Startup needs an interrupt, but must also be advanced at this absolute
@@ -533,25 +583,6 @@ pub enum NetOwnerStartupProgress {
         /// Absolute monotonic deadline in nanoseconds for the next owner poll.
         deadline_nanos: u64,
     },
-}
-
-/// Move-only task-context initialization executed by one poll-group owner.
-///
-/// The runtime invokes this endpoint after the owner worker is pinned and all
-/// IRQ callbacks are registered and enabled, but before initial queue refill
-/// and queue publication. Probe code may use it to defer firmware and
-/// device-control work that must share the queue's fixed CPU ownership. IRQs
-/// observed during this phase wake only the startup state machine; normal RX/TX
-/// queue polling remains disabled until startup reports [`Ready`](NetOwnerStartupProgress::Ready).
-pub trait NetOwnerStartup: Send + 'static {
-    /// Begins startup without blocking or polling hardware to completion.
-    fn start(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError>;
-
-    /// Advances startup for a hardware notification or elapsed deadline.
-    fn advance(&mut self, now_nanos: u64) -> Result<NetOwnerStartupProgress, NetError>;
-
-    /// Cancels startup and stops any in-flight device operation.
-    fn cancel(&mut self) -> Result<(), NetError>;
 }
 
 /// Result of one finite wireless-control step.
@@ -626,7 +657,8 @@ impl NetRxMode {
     }
 }
 
-/// Exclusive task-context control endpoint for a network device.
+/// Link policy owned by the protocol worker. A device must retain resources
+/// needed by its queue owners or hard IRQs independently of this endpoint.
 pub trait NetControlEndpoint: Send + 'static {
     /// Returns the current link-layer address.
     fn mac_address(&mut self) -> Result<[u8; 6], NetError>;
@@ -660,24 +692,68 @@ impl NetControlEndpoint for FixedNetControl {
     }
 }
 
-/// One RX/TX hardware queue pair moved to a poll group owner.
-pub struct NetQueuePairParts {
-    /// Transmit queue.
-    pub tx: Box<dyn ITxQueue>,
-    /// Receive queue.
-    pub rx: Box<dyn IRxQueue>,
+/// The single task-context owner of a poll group's queues and control state.
+///
+/// Each direction must retain its presence, identifier and geometry for the
+/// owner's lifetime. Borrows are sequential, so drivers with one combined
+/// hardware state can return `self` for every role without interior mutability.
+/// Only the separate hard IRQ endpoints run concurrently with these methods.
+pub trait NetQueueOwner: Send + 'static {
+    /// Borrows the transmit direction, if the group has one.
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue>;
+    /// Borrows the receive direction, if the group has one.
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue>;
+    /// Borrows the lifecycle and interrupt controls.
+    fn control(&mut self) -> &mut dyn NetPollControl;
+}
+
+// Combined hardware exposes sequential views of the same owner. No task
+// can retain a direction while borrowing the control plane or its peer.
+impl<T: ITxQueue + IRxQueue + NetPollControl> NetQueueOwner for T {
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue> {
+        Some(self)
+    }
+
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue> {
+        Some(self)
+    }
+
+    fn control(&mut self) -> &mut dyn NetPollControl {
+        self
+    }
+}
+
+/// A poll group built from independent direction and control objects.
+/// The whole set moves and is allocated as one owner.
+pub struct NetQueues<T, R, C> {
+    /// Optional transmit direction.
+    pub tx: Option<T>,
+    /// Optional receive direction.
+    pub rx: Option<R>,
+    /// Group lifecycle and interrupt controls.
+    pub control: C,
+}
+
+impl<T: ITxQueue, R: IRxQueue, C: NetPollControl> NetQueueOwner for NetQueues<T, R, C> {
+    fn tx(&mut self) -> Option<&mut dyn ITxQueue> {
+        self.tx.as_mut().map(|tx| tx as &mut dyn ITxQueue)
+    }
+
+    fn rx(&mut self) -> Option<&mut dyn IRxQueue> {
+        self.rx.as_mut().map(|rx| rx as &mut dyn IRxQueue)
+    }
+
+    fn control(&mut self) -> &mut dyn NetPollControl {
+        &mut self.control
+    }
 }
 
 /// All driver-owned parts sharing one IRQ mask/rearm domain.
 pub struct NetPollGroupParts {
     /// Stable group identifier.
     pub id: NetPollGroupId,
-    /// Hardware queues exclusively owned by the group executor.
-    pub queues: NetQueuePairParts,
-    /// Task-context mask/rearm endpoint.
-    pub irq_control: Box<dyn NetPollIrqControl>,
-    /// Optional one-shot device initialization owned by this group's CPU.
-    pub owner_startup: Option<Box<dyn NetOwnerStartup>>,
+    /// Exclusive task-context state. At least one direction must be present.
+    pub owner: Box<dyn NetQueueOwner>,
     /// One or more hard endpoints whose sources all map to this group.
     pub irq_endpoints: Vec<NetHardIrqEndpoint>,
 }
@@ -972,6 +1048,12 @@ pub enum TxNotify {
 pub struct TxSubmitOptions {
     /// None preserves transport checksum bytes supplied by the caller.
     pub checksum: Option<TxChecksumOffload>,
+    /// TCP payload bytes per segment. Requires a matching TCP checksum
+    /// request and a queue advertising segmentation for that IP version.
+    pub tso_mss: Option<u16>,
+    /// Stable flow hash for choosing one TX queue. A busy selected queue
+    /// must apply backpressure so packets of a flow cannot overtake it.
+    pub flow_hash: Option<u32>,
     /// Device-notification policy for this submission.
     pub notify: TxNotify,
 }
@@ -981,6 +1063,8 @@ impl TxSubmitOptions {
     pub const fn immediate(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,
+            tso_mss: None,
+            flow_hash: None,
             notify: TxNotify::Immediate,
         }
     }
@@ -990,6 +1074,8 @@ impl TxSubmitOptions {
     pub const fn deferred(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,
+            tso_mss: None,
+            flow_hash: None,
             notify: TxNotify::Deferred,
         }
     }
@@ -997,7 +1083,7 @@ impl TxSubmitOptions {
 
 /// Transmit queue interface.
 ///
-/// A driver moves one TX queue into each [`NetPollGroupParts`].
+/// A driver moves at most one TX queue into each [`NetPollGroupParts`].
 pub trait ITxQueue: Send + 'static {
     /// Queue identifier (unique within the device).
     fn id(&self) -> NetQueueId;
@@ -1028,7 +1114,7 @@ pub trait ITxQueue: Send + 'static {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> Result<(), SubmitError> {
-        if options.checksum.is_some() {
+        if options.checksum.is_some() || options.tso_mss.is_some() {
             Err(SubmitError::new(buffer, NetError::NotSupported))
         } else {
             self.submit(buffer)
@@ -1051,8 +1137,13 @@ pub trait ITxQueue: Send + 'static {
 
 /// Receive queue interface.
 ///
-/// A driver moves one RX queue into each [`NetPollGroupParts`].
+/// A driver moves at most one RX queue into each [`NetPollGroupParts`].
 pub trait IRxQueue: Send + 'static {
+    /// Whether this queue is configured to report hardware transport checksum status.
+    fn checksum_enabled(&self) -> bool {
+        false
+    }
+
     /// Queue identifier (unique within the device).
     fn id(&self) -> NetQueueId;
 
@@ -1075,6 +1166,37 @@ pub trait IRxQueue: Send + 'static {
     fn reclaim(&mut self) -> Option<RxCompletion>;
 }
 
+/// Transport checksum report supplied by hardware, independent of IP validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RxChecksum {
+    /// The descriptor did not identify a checked transport.
+    #[default]
+    Unknown,
+    /// Hardware reported no checksum failure for the identified transport.
+    Passed,
+    /// Hardware reported a transport checksum failure.
+    Failed,
+}
+
+/// Receive-side scaling result. Zero is a valid hash in either case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RxHash {
+    /// Hash over the network addresses.
+    Network(u32),
+    /// Hash including the transport ports.
+    Transport(u32),
+}
+
+/// Advisory device reports carried alongside a complete frame.
+/// These fields never authorize bypassing protocol validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RxMetadata {
+    /// Hardware transport checksum report.
+    pub checksum: RxChecksum,
+    /// Hardware RSS classification, if available.
+    pub hash: Option<RxHash>,
+}
+
 /// A completed receive buffer whose bytes are already owned by the CPU.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1083,6 +1205,8 @@ pub struct RxCompletion {
     pub buffer: DmaBuffer,
     /// Number of received bytes at the beginning of `buffer`.
     pub packet_len: usize,
+    /// Device reports for this packet only.
+    pub metadata: RxMetadata,
 }
 
 impl RxCompletion {
@@ -1090,13 +1214,21 @@ impl RxCompletion {
     /// reported length so the protocol owner can reject malformed frames.
     pub fn from_dma(buffer: DmaBuffer, packet_len: usize) -> Self {
         buffer.complete_for_cpu(packet_len.min(buffer.len()));
-        Self { buffer, packet_len }
+        Self {
+            buffer,
+            packet_len,
+            metadata: RxMetadata::default(),
+        }
     }
 
     /// The queue already owns CPU-visible data, including any edits it made.
     /// Invalidating this range again could discard dirty cache lines.
     pub fn from_cpu(buffer: DmaBuffer, packet_len: usize) -> Self {
-        Self { buffer, packet_len }
+        Self {
+            buffer,
+            packet_len,
+            metadata: RxMetadata::default(),
+        }
     }
 }
 

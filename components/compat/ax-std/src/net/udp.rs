@@ -19,7 +19,7 @@ impl UdpSocket {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> StdResult<UdpSocket> {
         super::each_addr(addr, |addr: StdResult<&SocketAddr>| {
             let addr = addr?;
-            let socket = api::ax_udp_socket();
+            let socket = api::ax_udp_socket(addr.ip().into());
             api::ax_udp_bind(&socket, *addr)?;
             Ok(UdpSocket(socket))
         })

@@ -13,3 +13,4 @@ test-support = []
 dma-api.workspace = true
 mbarrier.workspace = true
 virtio-drivers.workspace = true
+virtio-spec.workspace = true

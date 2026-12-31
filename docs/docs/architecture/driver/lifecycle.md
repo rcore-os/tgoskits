@@ -88,11 +88,11 @@ flowchart TD
 
 ### 4.2 网络停止实例
 
-`NetworkQueueRuntime::drop()` 先停止无线命令入口，逆序禁用并同步 IRQ registration，再停止并 join 执行器。固定 CPU owner 通过 `NetPollIrqControl::shutdown()` 确认设备不会继续访问描述符和 buffer。
+`NetworkQueueRuntime::shutdown` 关闭无线命令入口并排空待处理请求，等待所有队列执行者暂停，屏蔽设备级中断门，再停用、同步并释放中断注册。只有中断同步成功，执行者才取消在途无线请求，调用 `NetPollControl::poll_shutdown` 检查设备是否停止访问队列。
 
 ![网络对关闭与失败隔离的具体实现](images/driver-lifecycle.svg)
 
-`release_registrations()` 在同步失败时保留 lease，`release_executor_resources()` 隔离仍可能被访问的组和无线状态。`backing_can_be_released()` 要求 `irq_synchronized && dma_stopped`；隔离保留内存，不是成功卸载。
+`release_registrations()` 在同步失败时保留中断租约，`release_executor_resources()` 隔离仍可能被访问的队列和无线状态。驱动依据硬件规定的状态确认 DMA 停止。中断无法同步或 DMA 停止无法证明时，运行时向调用方返回失败，禁止继续移交内存。
 
 ### 4.3 串口与借用对象
 
@@ -126,6 +126,6 @@ FDT 子节点发布维护固件与注册关联，PCI endpoint 枚举维护地址
 
 ### 6.2 回归位置
 
-块生命周期测试位于 `components/fs/ax-block/src/block/runtime/lifecycle/tests/`，网络执行器及拓扑测试位于 `components/net/ax-net/src/queue_runtime/`，USB 端点和串口 gate 也有对应测试。测试源码说明被断言的条件，不代表当前硬件已经执行该场景。
+块生命周期测试位于 `components/fs/ax-block/src/block/runtime/lifecycle/tests/`，网络队列的运行时观测入口见[网络验收](../net/testing.md)，USB 端点和串口 gate 也有对应测试。测试源码说明被断言的条件，不代表当前硬件已经执行该场景。
 
 接管、启动失败、部分提交、取消、共享 IRQ 和无法确认停止都需要独立证据。文档与源码对应不替代具体目标的运行验证。

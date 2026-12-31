@@ -4,7 +4,7 @@ use ax_cgroup::CgroupError;
 use ax_io::IoError;
 use ax_memory_set::MappingError;
 use ax_mm::{MmError, cache::TlbShootdownError, paging::PagingError};
-use ax_net::NetError;
+use ax_net_runtime::NetError;
 use ax_runtime::{RuntimeError, serial::ConfigError, task::thread::TaskError};
 use axfs_ng_vfs::VfsError;
 use dma_api::DmaError;
@@ -212,7 +212,9 @@ impl StarryError {
             Self::Alloc(error) => alloc_errno(*error),
             Self::Cgroup(error) => cgroup_errno(*error),
             Self::IoDomain(error) => io_errno(*error),
+            Self::Net(NetError::AddrNotAvailable) => Errno::EADDRNOTAVAIL,
             Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
+            Self::Net(NetError::ProtocolError) => Errno::EPROTO,
             Self::Net(error) => io_errno((*error).into()),
             Self::Task(error) => task_errno(*error),
             Self::Runtime(error) => runtime_errno(error),
@@ -369,7 +371,9 @@ fn vfs_error_from_errno(errno: Errno) -> VfsError {
     match errno {
         Errno::EEXIST => VfsError::AlreadyExists,
         Errno::EFAULT => VfsError::BadAddress,
+        Errno::E2BIG => VfsError::ArgumentListTooLong,
         Errno::EBADF => VfsError::BadFileDescriptor,
+        Errno::EBADFD => VfsError::BadFileDescriptorState,
         Errno::EXDEV => VfsError::CrossesDevices,
         Errno::ENODATA => VfsError::DataMissing,
         Errno::ENOTEMPTY => VfsError::DirectoryNotEmpty,
@@ -536,7 +540,9 @@ fn vfs_errno(error: VfsError) -> Errno {
     match error {
         VfsError::AlreadyExists => Errno::EEXIST,
         VfsError::BadAddress | VfsError::BadState => Errno::EFAULT,
+        VfsError::ArgumentListTooLong => Errno::E2BIG,
         VfsError::BadFileDescriptor => Errno::EBADF,
+        VfsError::BadFileDescriptorState => Errno::EBADFD,
         VfsError::CrossesDevices => Errno::EXDEV,
         VfsError::DataMissing => Errno::ENODATA,
         VfsError::DirectoryNotEmpty => Errno::ENOTEMPTY,

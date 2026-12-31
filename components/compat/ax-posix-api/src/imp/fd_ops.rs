@@ -34,7 +34,24 @@ pub trait FileLike: Send + Sync {
     fn stat(&self) -> PosixResult<ctypes::stat>;
     fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync>;
     fn poll(&self) -> PosixResult<PollState>;
+    /// Computes poll(2) result flags from a single readiness snapshot.
+    #[cfg(feature = "poll")]
+    fn poll_revents(&self, requested: i16) -> PosixResult<i16> {
+        Ok(poll_revents(self.poll()?, requested))
+    }
     fn set_nonblocking(&self, nonblocking: bool) -> PosixResult;
+}
+
+#[cfg(feature = "poll")]
+pub(super) fn poll_revents(state: PollState, requested: i16) -> i16 {
+    let mut ready = 0;
+    if state.readable {
+        ready |= ctypes::POLLIN as i16;
+    }
+    if state.writable {
+        ready |= ctypes::POLLOUT as i16;
+    }
+    ready & requested
 }
 
 scope_local! {

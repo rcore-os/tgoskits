@@ -2,7 +2,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{net::Ipv4Addr, time::Duration};
 
 use ax_io::prelude::*;
-use ax_net::{
+use ax_net_runtime::{
     CMsgData, InterfaceId, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions, SendCredentials,
     SendFlags, SendOptions, SocketAddrEx, SocketCmsg, options::UnixCredentials,
 };
@@ -10,14 +10,15 @@ use ax_time::monotonic_time;
 use linux_raw_sys::{
     general::{timespec, timeval},
     net::{
-        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
-        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
-        cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
+        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS,
+        MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC,
+        SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET, cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t,
+        ucred,
     },
 };
 
 use super::{
-    addr::{SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name},
+    addr::{SocketAddrExt, socket_addr_ex_for_user_name},
     cmsg::parse_unix_credentials,
 };
 use crate::{
@@ -60,6 +61,14 @@ struct SendControl {
     messages: Vec<CMsgData>,
     credentials: Option<UnixCredentials>,
     ipv4_packet_info: Option<Ipv4SendPacketInfo>,
+    ipv6_packet_info: Option<ax_net_runtime::options::Ipv6PacketInfo>,
+    ipv6_hop_limit: Option<u8>,
+}
+
+impl SendControl {
+    fn has_ipv6_control(&self) -> bool {
+        self.ipv6_packet_info.is_some() || self.ipv6_hop_limit.is_some()
+    }
 }
 
 // Linux in_pktinfo has a native 32-bit interface index followed by two
@@ -122,6 +131,25 @@ fn parse_send_cmsgs(
             control.credentials = Some(parse_unix_credentials(current, &body)?);
         } else if hdr.cmsg_level as u32 == PROTO_IP && hdr.cmsg_type as u32 == IP_PKTINFO {
             control.ipv4_packet_info = Some(parse_ipv4_packet_info(&body)?);
+        } else if hdr.cmsg_level as u32 == IPPROTO_IPV6 as u32 {
+            match hdr.cmsg_type as u32 {
+                IPV6_PKTINFO => {
+                    control.ipv6_packet_info = Some(super::cmsg::ipv6_packet_info(&body)?)
+                }
+                IPV6_HOPLIMIT => {
+                    let value = i32::from_ne_bytes(
+                        body.as_slice()
+                            .try_into()
+                            .map_err(|_| StarryError::InvalidInput)?,
+                    );
+                    control.ipv6_hop_limit = match value {
+                        -1 => None,
+                        0..=255 => Some(value as u8),
+                        _ => return Err(StarryError::InvalidInput),
+                    };
+                }
+                _ => return Err(StarryError::InvalidInput),
+            }
         } else if let Some(message) = CMsg::parse(&hdr, &body)? {
             control.messages.push(Box::new(message) as CMsgData);
         }
@@ -141,55 +169,31 @@ fn send_impl(
     control: SendControl,
 ) -> StarryResult<isize> {
     if let Ok(packet) = PacketSocket::from_fd(fd) {
-        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+        if control.credentials.is_some()
+            || control.ipv4_packet_info.is_some()
+            || control.has_ipv6_control()
+        {
             return Err(StarryError::InvalidInput);
         }
-        return Ok(packet.send_packet(&mut src)? as isize);
+        let destination = if addr.is_null() {
+            None
+        } else {
+            Some(crate::file::SockAddrLl::read_from_user(
+                current, addr, addrlen,
+            )?)
+        };
+        return Ok(packet.send_packet(&mut src, destination)? as isize);
     }
 
     if let Ok(socket) = Socket::from_fd(fd) {
-        if control.credentials.is_some() && !socket.is_unix() {
-            return Err(StarryError::InvalidInput);
-        }
-        if control.ipv4_packet_info.is_some() && !socket.is_inet() {
-            return Err(StarryError::InvalidInput);
-        }
-        let addr = if addr.is_null() {
-            // addr == NULL: treat as no address regardless of addrlen.
-            // Linux sendto(..., NULL, nonzero) sends to connected peer or
-            // returns EDESTADDRREQ on unconnected socket, never EINVAL.
-            None
-        } else if addrlen == 0 {
-            return Err(StarryError::InvalidInput);
-        } else {
-            let mut addr =
-                SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
-            if socket.ip_domain() == linux_raw_sys::net::AF_INET6 {
-                addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
-            }
-            Some(addr)
-        };
-
-        let send_flags = SendFlags::from_bits_retain(flags);
-
-        debug!("sys_send <= fd: {fd}, flags: {flags:#x}, addr: {addr:?}");
-
-        let sent = socket.send_from_user(
-            &mut src,
-            Socket::with_current_sender_credentials(SendOptions {
-                to: addr,
-                flags: send_flags,
-                cmsg: control.messages,
-                sender_credentials: control.credentials.map(SendCredentials::Explicit),
-                ipv4_packet_info: control.ipv4_packet_info,
-            }),
-        )?;
-
-        return Ok(sent as isize);
+        return send_socket(current, &socket, src, flags, addr, addrlen, control);
     }
 
     if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+        if control.credentials.is_some()
+            || control.ipv4_packet_info.is_some()
+            || control.has_ipv6_control()
+        {
             return Err(StarryError::InvalidInput);
         }
         let sent = if addr.is_null() {
@@ -197,7 +201,7 @@ fn send_impl(
         } else {
             let destination =
                 super::addr::read_netlink_addr(current, UserConstPtr::from(addr), addrlen)?;
-            netlink.send_to(&mut src, destination)?
+            netlink.send_to(&mut src, destination, flags & MSG_DONTWAIT != 0)?
         };
         return Ok(sent as isize);
     }
@@ -273,8 +277,22 @@ impl RecvNameCapacity {
 }
 
 struct RecvOutcome {
+    output_flags: u32,
     received: isize,
     name_len: Option<socklen_t>,
+}
+
+impl RecvOutcome {
+    fn message_flags(&self, truncated: bool, control_truncated: bool) -> u32 {
+        let mut flags = self.output_flags;
+        if truncated {
+            flags |= MSG_TRUNC;
+        }
+        if control_truncated {
+            flags |= MSG_CTRUNC;
+        }
+        flags
+    }
 }
 
 /// A receive target resolved once per entry point.
@@ -326,7 +344,8 @@ fn recv_impl(
         RecvTarget::Packet(packet) => {
             // Recv flags are per-call: MSG_DONTWAIT must reach the packet
             // path even when the fd itself is blocking.
-            let (recv, from) = packet.recv_packet(&mut dst, flags & MSG_DONTWAIT != 0)?;
+            let (recv, from, truncated) = packet.recv_packet(&mut dst, flags)?;
+            *truncated_out = truncated;
             let name_len = if let Some(name) = name {
                 let mut len = name.capacity.read(current)?;
                 from.write_to_user(current, name.addr, &mut len)?;
@@ -338,12 +357,13 @@ fn recv_impl(
                 builder.finish();
             }
             return Ok(RecvOutcome {
+                output_flags: 0,
                 received: recv as isize,
                 name_len,
             });
         }
         RecvTarget::Netlink(netlink) => {
-            // Netlink is a FileLike, not an ax_net Socket, so the flag-aware
+            // Netlink is a FileLike, not an ax_net_runtime Socket, so the flag-aware
             // recv path below is unreachable for it. Honor the recv flags
             // here: MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq
             // peek-then-read to size their buffer), MSG_TRUNC (full datagram
@@ -425,6 +445,7 @@ fn recv_impl(
                 None => *control_truncated_out = pktinfo || credentials.is_some(),
             }
             return Ok(RecvOutcome {
+                output_flags: 0,
                 received: received.len as isize,
                 name_len,
             });
@@ -432,6 +453,14 @@ fn recv_impl(
         RecvTarget::Stream(socket) => socket,
     };
     let mut recv_flags = RecvFlags::empty();
+    if flags & MSG_ERRQUEUE != 0
+        && matches!(
+            socket.ip_domain(),
+            linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
+        )
+    {
+        recv_flags |= RecvFlags::ERRQUEUE | RecvFlags::DONTWAIT;
+    }
     if flags & MSG_PEEK != 0 {
         recv_flags |= RecvFlags::PEEK;
     }
@@ -519,6 +548,13 @@ fn recv_impl(
                                 Ok(1)
                             })?
                         }
+                        IpCmsg::ExtendedError(error) => builder.push_extended_error(error)?,
+                        IpCmsg::Ipv6PacketInfo(info) => builder.push_ipv6_packet_info(info)?,
+                        IpCmsg::Ipv6HopLimit(hops) => builder.push_bytes(
+                            IPPROTO_IPV6 as u32,
+                            IPV6_HOPLIMIT,
+                            &i32::from(hops).to_ne_bytes(),
+                        )?,
                         IpCmsg::Ipv6TrafficClass(tclass) => builder.push_sized(
                             IPPROTO_IPV6 as u32,
                             IPV6_TCLASS,
@@ -579,6 +615,11 @@ fn recv_impl(
 
     debug!("sys_recv => recv: {recv}");
     Ok(RecvOutcome {
+        output_flags: if recv_flags.contains(RecvFlags::ERRQUEUE) {
+            MSG_ERRQUEUE
+        } else {
+            0
+        },
         received: recv as isize,
         name_len,
     })
@@ -670,14 +711,7 @@ pub fn sys_recvmsg(
         header.msg_namelen = name_len as _;
     }
     // Linux: on success, set msg.msg_flags to indicate truncation etc.
-    let mut mf = 0;
-    if truncated {
-        mf |= MSG_TRUNC;
-    }
-    if control_truncated {
-        mf |= MSG_CTRUNC;
-    }
-    header.msg_flags = mf;
+    header.msg_flags = outcome.message_flags(truncated, control_truncated);
     write_recvmsg_outputs(current, msg, &header)?;
     Ok(outcome.received)
 }
@@ -844,8 +878,7 @@ pub fn sys_recvmmsg(
             if let Some(name_len) = outcome.name_len {
                 msg.msg_hdr.msg_namelen = name_len as _;
             }
-            msg.msg_hdr.msg_flags =
-                u32::from(truncated) * MSG_TRUNC + u32::from(control_truncated) * MSG_CTRUNC;
+            msg.msg_hdr.msg_flags = outcome.message_flags(truncated, control_truncated);
             let header_pointer = slot
                 .cast::<u8>()
                 .wrapping_add(core::mem::offset_of!(mmsghdr, msg_hdr))
@@ -893,4 +926,215 @@ pub fn sys_recvmmsg(
         )?;
     }
     Ok(received)
+}
+
+fn send_socket(
+    current: &UserTaskRef,
+    socket: &Socket,
+    mut src: impl Read + IoBuf,
+    flags: u32,
+    addr: *const sockaddr,
+    addrlen: socklen_t,
+    control: SendControl,
+) -> StarryResult<isize> {
+    if control.credentials.is_some() && !socket.is_unix() {
+        return Err(StarryError::InvalidInput);
+    }
+    if control.has_ipv6_control() && socket.ip_domain() != linux_raw_sys::net::AF_INET6 {
+        return Err(StarryError::InvalidInput);
+    }
+    if control.ipv4_packet_info.is_some() && !socket.is_inet() {
+        return Err(StarryError::InvalidInput);
+    }
+    let addr = if addr.is_null() {
+        // addr == NULL: treat as no address regardless of addrlen.
+        // Linux sendto(..., NULL, nonzero) sends to connected peer or
+        // returns EDESTADDRREQ on unconnected socket, never EINVAL.
+        None
+    } else if addrlen == 0 {
+        return Err(StarryError::InvalidInput);
+    } else {
+        let addr = SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
+        Some(addr)
+    };
+
+    let send_flags = SendFlags::from_bits_retain(flags);
+
+    let sent = socket.send_from_user(
+        &mut src,
+        Socket::with_current_sender_credentials(SendOptions {
+            to: addr,
+            flags: send_flags,
+            cmsg: control.messages,
+            sender_credentials: control.credentials.map(SendCredentials::Explicit),
+            ipv4_packet_info: control.ipv4_packet_info,
+            ipv6_packet_info: control.ipv6_packet_info,
+            ipv6_hop_limit: control.ipv6_hop_limit,
+        }),
+    )?;
+
+    Ok(sent as isize)
+}
+
+pub(crate) fn uring_send(
+    current: &UserTaskRef,
+    socket: &Socket,
+    sqe: &crate::file::io_uring::IoUringSqe,
+    message: bool,
+    vectors: Option<IoVectorBuf<'_>>,
+) -> StarryResult<isize> {
+    let flags = sqe.rw_flags | MSG_DONTWAIT;
+    if message {
+        // SAFETY: msghdr contains only integer fields and raw pointers.
+        let msg = unsafe { (sqe.addr as *const msghdr).vm_read_any(current)? };
+        let control = parse_send_cmsgs(current, msg.msg_control as usize, msg.msg_controllen)?;
+        send_socket(
+            current,
+            socket,
+            match vectors {
+                Some(vectors) => vectors,
+                None => IoVectorBuf::new(current, msg.msg_iov.cast(), msg.msg_iovlen)?,
+            }
+            .into_io(),
+            flags,
+            msg.msg_name.cast(),
+            decode_msg_namelen(msg.msg_namelen)?,
+            control,
+        )
+    } else {
+        send_socket(
+            current,
+            socket,
+            VmBytes::new(current, sqe.addr as *const u8, sqe.len as usize),
+            flags,
+            sqe.off as *const sockaddr,
+            sqe.splice_fd_in as u16 as u32,
+            SendControl::default(),
+        )
+    }
+}
+
+/// Return the CQE result and the socket receive result separately. The
+/// latter determines multishot termination before header accounting.
+pub(crate) fn uring_recv(
+    current: &UserTaskRef,
+    socket: &Arc<Socket>,
+    sqe: &crate::file::io_uring::IoUringSqe,
+    message: bool,
+    selected: Option<(u64, usize)>,
+    multi: bool,
+    vectors: Option<IoVectorBuf<'_>>,
+) -> StarryResult<(isize, isize)> {
+    let target = RecvTarget::Stream(socket.clone());
+    let flags = sqe.rw_flags | MSG_DONTWAIT;
+    if !message {
+        let (addr, len) = selected.unwrap_or((sqe.addr, sqe.len as usize));
+        let limit = if sqe.len == 0 {
+            len
+        } else {
+            len.min(sqe.len as usize)
+        };
+        let received = recv_impl(
+            current,
+            &target,
+            VmBytesMut::new(current, addr as *mut u8, limit),
+            flags,
+            None,
+            None,
+            &mut false,
+            &mut false,
+        )?
+        .received;
+        return Ok((received, received));
+    }
+
+    let pointer = sqe.addr as *mut msghdr;
+    // SAFETY: msghdr contains only integer fields and raw pointers.
+    let mut header = unsafe { pointer.vm_read_any(current)? };
+    let mut prefix = 0;
+    if multi {
+        let (addr, len) = selected.ok_or(StarryError::InvalidInput)?;
+        let name_len = decode_msg_namelen(header.msg_namelen)? as usize;
+        prefix = (16 + name_len)
+            .checked_add(header.msg_controllen)
+            .filter(|&n| n <= len)
+            .ok_or(StarryError::InvalidInput)?;
+        header.msg_name = if name_len == 0 {
+            core::ptr::null_mut()
+        } else {
+            (addr as *mut u8).wrapping_add(16).cast()
+        };
+        header.msg_control = (addr as *mut u8).wrapping_add(16 + name_len).cast();
+    }
+    let mut truncated = false;
+    let mut control_truncated = false;
+    let name = (!header.msg_name.is_null()).then_some(RecvName {
+        addr: header.msg_name.cast(),
+        capacity: RecvNameCapacity::Header(decode_msg_namelen(header.msg_namelen)?),
+    });
+    let control = (!header.msg_control.is_null()).then(|| {
+        CMsgBuilder::new(
+            current,
+            UserPtr::from(header.msg_control.cast::<cmsghdr>()),
+            &mut header.msg_controllen,
+        )
+    });
+    let outcome = if let Some((addr, len)) = selected {
+        let mut capacity = len - prefix;
+        if !multi {
+            if header.msg_iovlen > 1 {
+                return Err(StarryError::InvalidInput);
+            }
+            if header.msg_iovlen == 1 {
+                let iov = header.msg_iov.cast::<IoVec>().vm_read(current)?;
+                if iov.iov_len != 0 {
+                    capacity = capacity.min(
+                        iov.iov_len
+                            .try_into()
+                            .map_err(|_| StarryError::InvalidInput)?,
+                    );
+                }
+            }
+        }
+        recv_impl(
+            current,
+            &target,
+            VmBytesMut::new(current, (addr as *mut u8).wrapping_add(prefix), capacity),
+            flags,
+            name,
+            control,
+            &mut truncated,
+            &mut control_truncated,
+        )?
+    } else {
+        recv_impl(
+            current,
+            &target,
+            match vectors {
+                Some(vectors) => vectors,
+                None => IoVectorBuf::new(current, header.msg_iov.cast(), header.msg_iovlen)?,
+            }
+            .into_io(),
+            flags,
+            name,
+            control,
+            &mut truncated,
+            &mut control_truncated,
+        )?
+    };
+    header.msg_namelen = outcome.name_len.unwrap_or_default() as _;
+    header.msg_flags = outcome.message_flags(truncated, control_truncated);
+    if multi && let Some((addr, len)) = selected {
+        let output = [
+            header.msg_namelen as u32,
+            header.msg_controllen as u32,
+            outcome.received as u32,
+            header.msg_flags,
+        ];
+        (addr as *mut [u32; 4]).vm_write(current, output)?;
+        let written = prefix + (outcome.received as usize).min(len - prefix);
+        return Ok((written as isize, outcome.received));
+    }
+    write_recvmsg_outputs(current, pointer, &header)?;
+    Ok((outcome.received, outcome.received))
 }

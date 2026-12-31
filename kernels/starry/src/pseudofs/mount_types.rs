@@ -33,12 +33,7 @@ struct SysfsMount {
 impl SysfsMount {
     fn open() -> VfsResult<StarryMountContext> {
         let task = current_user_task();
-        let namespace = task
-            .as_thread()
-            .proc_data
-            .namespace_snapshot()
-            .net_ns
-            .clone();
+        let namespace = task.as_thread().network_namespace();
         let owner = namespace.lock_irqsave().user_namespace().clone();
         if !task
             .as_thread()

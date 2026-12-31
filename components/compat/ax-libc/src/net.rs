@@ -2,8 +2,8 @@ use core::ffi::{c_char, c_int, c_void};
 
 use ax_posix_api::{
     sys_accept, sys_bind, sys_connect, sys_freeaddrinfo, sys_getaddrinfo, sys_getpeername,
-    sys_getsockname, sys_listen, sys_recv, sys_recvfrom, sys_send, sys_sendto, sys_shutdown,
-    sys_socket,
+    sys_getsockname, sys_getsockopt, sys_listen, sys_recv, sys_recvfrom, sys_send, sys_sendto,
+    sys_setsockopt, sys_shutdown, sys_socket,
 };
 
 use crate::{ctypes, utils::e};
@@ -25,7 +25,8 @@ pub unsafe extern "C" fn bind(
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
 ) -> c_int {
-    e(sys_bind(socket_fd, socket_addr, addrlen))
+    // SAFETY: the C caller supplies a socket address of at least addrlen bytes.
+    e(unsafe { sys_bind(socket_fd, socket_addr, addrlen) })
 }
 
 /// Connects the socket to the address specified.
@@ -37,7 +38,8 @@ pub unsafe extern "C" fn connect(
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
 ) -> c_int {
-    e(sys_connect(socket_fd, socket_addr, addrlen))
+    // SAFETY: the C caller supplies a socket address of at least addrlen bytes.
+    e(unsafe { sys_connect(socket_fd, socket_addr, addrlen) })
 }
 
 /// Send a message on a socket to the address specified.
@@ -53,9 +55,11 @@ pub unsafe extern "C" fn sendto(
     addrlen: ctypes::socklen_t,
 ) -> ctypes::ssize_t {
     if socket_addr.is_null() && addrlen == 0 {
-        return e(sys_send(socket_fd, buf_ptr, len, flag) as _) as _;
+        // SAFETY: the caller supplies a readable payload of len bytes.
+        return e(unsafe { sys_send(socket_fd, buf_ptr, len, flag) } as _) as _;
     }
-    e(sys_sendto(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) as _) as _
+    // SAFETY: the caller supplies the readable payload and destination address.
+    e(unsafe { sys_sendto(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) } as _) as _
 }
 
 /// Send a message on a socket to the address connected.
@@ -68,7 +72,8 @@ pub unsafe extern "C" fn send(
     len: ctypes::size_t,
     flag: c_int, // currently not used
 ) -> ctypes::ssize_t {
-    e(sys_send(socket_fd, buf_ptr, len, flag) as _) as _
+    // SAFETY: the caller supplies a readable payload of len bytes.
+    e(unsafe { sys_send(socket_fd, buf_ptr, len, flag) } as _) as _
 }
 
 /// Receive a message on a socket and get its source address.
@@ -84,7 +89,8 @@ pub unsafe extern "C" fn recvfrom(
     addrlen: *mut ctypes::socklen_t,
 ) -> ctypes::ssize_t {
     if socket_addr.is_null() {
-        return e(sys_recv(socket_fd, buf_ptr, len, flag) as _) as _;
+        // SAFETY: the caller supplies a writable output buffer of len bytes.
+        return e(unsafe { sys_recv(socket_fd, buf_ptr, len, flag) } as _) as _;
     }
     unsafe { e(sys_recvfrom(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) as _) as _ }
 }
@@ -99,7 +105,8 @@ pub unsafe extern "C" fn recv(
     len: ctypes::size_t,
     flag: c_int, // currently not used
 ) -> ctypes::ssize_t {
-    e(sys_recv(socket_fd, buf_ptr, len, flag) as _) as _
+    // SAFETY: the caller supplies a writable output buffer of len bytes.
+    e(unsafe { sys_recv(socket_fd, buf_ptr, len, flag) } as _) as _
 }
 
 /// Listen for connections on a socket
@@ -178,4 +185,36 @@ pub unsafe extern "C" fn getpeername(
     addrlen: *mut ctypes::socklen_t,
 ) -> c_int {
     unsafe { e(sys_getpeername(sock_fd, addr, addrlen)) }
+}
+
+/// Reads a socket option.
+///
+/// # Safety
+/// The caller supplies writable option and length buffers as for getsockopt(2).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getsockopt(
+    fd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *mut c_void,
+    optlen: *mut ctypes::socklen_t,
+) -> c_int {
+    // SAFETY: the exported ABI forwards the caller's buffers unchanged.
+    unsafe { e(sys_getsockopt(fd, level, optname, optval, optlen)) }
+}
+
+/// Sets a socket option.
+///
+/// # Safety
+/// The caller supplies optlen readable bytes as for setsockopt(2).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setsockopt(
+    fd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: ctypes::socklen_t,
+) -> c_int {
+    // SAFETY: the exported ABI forwards the caller's buffer unchanged.
+    unsafe { e(sys_setsockopt(fd, level, optname, optval, optlen)) }
 }

@@ -85,7 +85,7 @@ DWC3 的 PHY 和 GRF、PCI 设备的 BAR 与 IRQ、SD/MMC 的时钟复位都属�
 | 控制器与请求队列 | `BlockController`、`HardwareQueue` | 控制状态、批量提交和 IRQ 完成分离 |
 | 异步命令与传输 | USB `Core`、`Finished`、`TWaiter` | 请求任务等待预登记完成对象 |
 | 借用及事件接口 | `RdifDisplayDevice`、`RdifInputDevice` | 领域方法与可选 IRQ 接入 |
-| 固定 CPU 队列域 | `NetworkRuntimeBuilder` | 网络 group、IRQ 和队列 owner 满足特定亲和合同 |
+| 固定 CPU 队列域 | `ax_net_runtime::init_network` | 网络 group、IRQ 和队列 owner 满足特定亲和合同 |
 | 连接传输 | `rdif-vsock::Interface` | 按 CID、连接 ID 和事件推进 |
 
 网络的 poll group 和块的 hctx 不是通用驱动对象。它们的队列预算、背压、重试和状态推进由[运行时与完成](runtime.md)说明。

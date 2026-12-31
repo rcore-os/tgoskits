@@ -47,7 +47,8 @@ linux = [
     "dep:ax-memory-addr",
     "dep:ax-memory-set",
     "ax-mm/copy",
-    "dep:ax-net",
+    "dep:ax-net-runtime",
+    "dep:smallvec",
     "dep:ax-std",
     "dep:ax-sync",
     "dep:ax-tracepoint",
@@ -152,8 +153,8 @@ sg2002-cvi-usb-camera = [
 ]
 uvc = ["linux", "usb", "dep:anyhow", "dep:ax-media", "dep:media-uvc"]
 host-test = ["linux", "ax-runtime/host-test"]
-axtest = ["linux", "smp", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
-axtest-coverage = ["linux", "ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
+axtest = ["linux", "smp", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest", "ax-net-runtime?/axtest"]
+axtest-coverage = ["linux", "ax-alloc/alloc-audit", "dep:axtest", "ax-net-runtime?/axtest", "axtest/coverage"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(feature, values("ax-std"))'] }
@@ -177,7 +178,8 @@ ax-lazyinit = { workspace = true, optional = true }
 ax-log = { workspace = true, optional = true }
 log = { workspace = true }
 ax-mm.workspace = true
-ax-net = { optional = true, workspace = true }
+ax-net-runtime = { optional = true, workspace = true }
+smallvec = { optional = true, workspace = true }
 ax-driver = { optional = true, workspace = true, features = ["pwm"] }
 axklib = { workspace = true, optional = true }
 ax-runtime = { workspace = true, features = ["uspace"] }

@@ -2,7 +2,7 @@
 use ax_fs_ng::VfsError;
 use ax_io::IoError;
 #[cfg(feature = "net")]
-use ax_net::NetError;
+use ax_net_runtime::NetError;
 use ax_runtime::{RuntimeError, task::thread::TaskError};
 
 /// Errors owned by the public ArceOS API facade.
@@ -105,7 +105,10 @@ fn vfs_error_to_io_error(error: VfsError) -> IoError {
     match error {
         VfsError::AlreadyExists => IoError::AlreadyExists,
         VfsError::BadAddress => IoError::BadAddress,
-        VfsError::BadFileDescriptor => IoError::BadFileDescriptor,
+        VfsError::ArgumentListTooLong => IoError::ArgumentListTooLong,
+        VfsError::BadFileDescriptor | VfsError::BadFileDescriptorState => {
+            IoError::BadFileDescriptor
+        }
         VfsError::BadState => IoError::BadState,
         VfsError::CrossesDevices => IoError::CrossesDevices,
         // These VFS categories have no exact `ax-io` representation. Keep

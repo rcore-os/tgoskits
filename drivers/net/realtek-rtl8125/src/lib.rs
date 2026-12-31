@@ -12,15 +12,15 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_sync::RawSpinLock;
-use descriptor::{RING_END, RxDesc, TxDesc};
+use descriptor::{RING_END, RxDesc, RxDescV3, RxRing, TxDesc};
 use dma_api::DeviceDma;
 use log::info;
 use mmio_api::{Mmio, MmioAddr, MmioOp};
 use queue::{QueueStart, QueueStartState, Rtl8125RxQueue, Rtl8125TxQueue};
 use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
-    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, NetRxMode,
+    NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollControl,
+    NetPollGroupId, NetPollGroupParts, NetQueueCounts, NetQueues, NetRearmResult, NetRxMode,
 };
 use registers::*;
 
@@ -30,9 +30,6 @@ mod queue;
 mod registers;
 
 const DRIVER_NAME: &str = "realtek-rtl8125";
-const QUEUE_ID0: NetQueueId = NetQueueId::new(0);
-const GROUP_ID0: NetPollGroupId = NetPollGroupId::new(0);
-const IRQ_SOURCE0: NetIrqSourceId = NetIrqSourceId::new(0);
 const QUEUE_SIZE: usize = 256;
 const RX_QUEUE_CONFIG_SIZE: usize = QUEUE_SIZE + 1;
 const RX_START_THRESHOLD: usize = QUEUE_SIZE;
@@ -43,14 +40,12 @@ const LINK_DOWN_DROP_LOG_INTERVAL: u64 = 64;
 const TX_SUBMIT_LOG_INTERVAL: u64 = 16;
 const TX_RECLAIM_LOG_INTERVAL: u64 = 64;
 const RX_RECLAIM_LOG_INTERVAL: u64 = 64;
-const RX_IDLE_LOG_INTERVAL: u64 = 262_144;
-const RX_OVERFLOW_REARM_IDLE_POLLS: u64 = 2048;
 const OCP_STD_PHY_BASE: u32 = 0xa400;
 
 /// Per-instance RX address-filter policy and the serialization guard for this
 /// device's `RX_CONFIG` read-modify-write sequences.
 ///
-/// The queue-start path, the RX-overflow rearm path, and the hypervisor control
+/// The queue-start path, the shutdown path, and the hypervisor control
 /// endpoint all update `RX_CONFIG::ACCEPT_*` on the same register window. One
 /// guard per instance keeps those read-modify-writes ordered, so a control
 /// request that lands between a queue read and its write cannot lose the
@@ -65,7 +60,7 @@ pub(crate) struct RxFilter {
     _mmio: Arc<Mmio>,
     /// Receive policy for this device instance.  The default accepts the
     /// device MAC plus multicast/broadcast traffic.
-    mode: RawSpinLock<NetRxMode>,
+    mode: RawSpinLock<Option<NetRxMode>>,
 }
 
 impl RxFilter {
@@ -73,12 +68,12 @@ impl RxFilter {
         Arc::new(Self {
             regs,
             _mmio: mmio,
-            mode: RawSpinLock::new(NetRxMode::normal()),
+            mode: RawSpinLock::new(Some(NetRxMode::normal())),
         })
     }
 
     /// Programs the accept bits from the stored policy. Callers must hold the
-    /// guard ([`Self::program_start`], [`Self::reprogram`], or
+    /// guard ([`Self::program_start`], [`Self::close`], or
     /// [`Self::set_rx_mode`]) so the sequence is serialized.
     fn program_accept(&self, mode: NetRxMode) {
         self.regs.set_multicast_filter_all();
@@ -99,15 +94,16 @@ impl RxFilter {
     /// lost between the two writes.
     pub(crate) fn program_start(&self) {
         let mode = self.mode.lock();
-        self.regs.write_default_rx_config_8125b();
-        self.program_accept(*mode);
+        if let Some(mode) = *mode {
+            self.regs.write_default_rx_config_8125b();
+            self.program_accept(mode);
+        }
     }
 
-    /// Reapplies the stored policy during an RX-overflow rearm, so the
-    /// per-instance decision survives every hardware restart.
-    pub(crate) fn reprogram(&self) {
-        let mode = self.mode.lock();
-        self.program_accept(*mode);
+    fn close(&self) {
+        let mut mode = self.mode.lock();
+        *mode = None;
+        self.regs.close_rx();
     }
 
     /// Records the policy and immediately applies it to hardware.
@@ -121,7 +117,10 @@ impl RxFilter {
             return Err(NetError::NotSupported);
         }
         let mut current = self.mode.lock();
-        *current = mode;
+        let Some(active) = current.as_mut() else {
+            return Err(NetError::InvalidParts);
+        };
+        *active = mode;
         self.program_accept(mode);
         self.regs.commit();
         Ok(())
@@ -190,6 +189,9 @@ pub enum Error {
         #[from]
         mmio_api::MapError,
     ),
+    /// The PCI BAR does not cover the MAC register window.
+    #[error("RTL8125 register aperture is too small")]
+    ShortBar,
     /// A DMA allocation or constraint request failed.
     #[error("DMA allocation failed")]
     Dma(
@@ -231,6 +233,8 @@ pub struct Rtl8125 {
     dma: DeviceDma,
     mac: [u8; 6],
     chip: ChipVersion,
+    rss: bool,
+    second_tx: bool,
     phy_ocp_base: u32,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
@@ -248,8 +252,7 @@ impl Rtl8125 {
     /// Maps, identifies, and initializes an RTL8125 controller.
     ///
     /// `bar_addr` and `bar_size` describe the MMIO aperture; at least the
-    /// complete RTL8125 register window is mapped regardless of smaller
-    /// caller-supplied sizes. Initialization masks interrupts, resets the
+    /// complete RTL8125 register window must be present. Initialization masks interrupts, resets the
     /// controller, loads a valid MAC address, programs receive/transmit
     /// defaults, configures the PHY, and caches the initial link state.
     ///
@@ -263,11 +266,11 @@ impl Rtl8125 {
         dma: DeviceDma,
         mmio_op: &'static dyn MmioOp,
     ) -> Result<Self> {
+        if bar_size < RTL8125_REGS_SIZE {
+            return Err(Error::ShortBar);
+        }
         mmio_api::init(mmio_op);
-        let mmio = Arc::new(mmio_api::ioremap(
-            bar_addr.into(),
-            bar_size.max(RTL8125_REGS_SIZE),
-        )?);
+        let mmio = Arc::new(mmio_api::ioremap(bar_addr.into(), RTL8125_REGS_SIZE)?);
         let regs = Regs::new(mmio.as_nonnull_ptr());
         let xid = rtl8125_xid(regs);
         let chip = chip_version(xid);
@@ -279,6 +282,8 @@ impl Rtl8125 {
             dma,
             mac: [0; 6],
             chip,
+            rss: false,
+            second_tx: false,
             phy_ocp_base: OCP_STD_PHY_BASE,
             queue_start: Arc::new(RawSpinLock::new(QueueStartState::default())),
             link_up: Arc::new(AtomicBool::new(false)),
@@ -299,6 +304,32 @@ impl Rtl8125 {
             dev.status(),
         );
         Ok(dev)
+    }
+
+    /// Enables two queue pairs after the platform has reserved MSI-X
+    /// vectors 0, 1, 16, 18 and 21 for this device.
+    pub fn enable_rss_pair(&mut self) -> core::result::Result<(), NetError> {
+        self.enable_rss(NetQueueCounts { rx: 2, tx: 2 }).map(|_| ())
+    }
+
+    /// Requests two-way RSS with an independent transmit budget. The
+    /// caller reserves MSI-X 0, 1, 16 and 21, plus 18 for the second TX.
+    /// Single-RX platforms use the default legacy interrupt configuration.
+    pub fn enable_rss(
+        &mut self,
+        requested: NetQueueCounts,
+    ) -> core::result::Result<NetQueueCounts, NetError> {
+        let counts = requested.negotiate(NetQueueCounts { rx: 2, tx: 2 })?;
+        if self.chip != ChipVersion::Rtl8125B || counts.rx != 2 {
+            return Err(NetError::NotSupported);
+        }
+        self.regs.disable_tx_rx();
+        self.mac_ocp_modify(0xe63e, 3 << 10, (counts.tx - 1) << 10)
+            .map_err(|_| NetError::InvalidParts)?;
+        self.regs.configure_msix();
+        self.rss = true;
+        self.second_tx = counts.tx == 2;
+        Ok(counts)
     }
 
     /// Resets and programs the controller into a running state.
@@ -399,72 +430,125 @@ impl NetDevice for Rtl8125 {
             _mmio,
             dma,
             mac,
-            chip: _,
+            chip,
+            rss,
+            second_tx,
             phy_ocp_base: _,
             queue_start,
             link_up,
             rx_filter,
         } = *self;
 
-        let mut tx_desc = dma
-            .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
-            .map_err(NetError::from)?;
-        tx_desc.set_cpu(
-            QUEUE_SIZE - 1,
-            TxDesc {
-                opts1: RING_END,
-                opts2: 0,
-                addr: 0,
-            },
-        );
+        let mut poll_groups = vec![];
+        for index in 0..if rss { 2 } else { 1 } {
+            let tx = if index == 0 || second_tx {
+                let mut tx_desc = dma
+                    .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
+                    .map_err(NetError::from)?;
+                tx_desc.set_cpu(
+                    QUEUE_SIZE - 1,
+                    TxDesc {
+                        opts1: RING_END,
+                        opts2: 0,
+                        addr: 0,
+                    },
+                );
 
-        {
-            // SAFETY: queue servicing excludes local re-entry and this raw
-            // lock serializes concurrent queue state across CPUs.
-            let mut start = unsafe { queue_start.lock_raw() };
-            start.tx_base = Some(tx_desc.dma_addr().as_u64());
+                Some(Rtl8125TxQueue {
+                    tso: chip == ChipVersion::Rtl8125B,
+                    dma: dma.clone(),
+                    _mmio: _mmio.clone(),
+                    index,
+                    regs,
+                    desc: tx_desc,
+                    dma_mask: dma.info().constraints().addr_mask,
+                    buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
+                    next_submit: 0,
+                    next_reclaim: 0,
+                    link_up: Arc::clone(&link_up),
+                    link_down_drops: 0,
+                    submitted: 0,
+                    reclaimed: 0,
+                    notification: queue::TxNotificationState::default(),
+                })
+            } else {
+                None
+            };
+
+            let rx_desc = if rss {
+                RxRing::Rss(dma.coherent_array_zero_with_align::<RxDescV3>(QUEUE_SIZE, DMA_ALIGN)?)
+            } else {
+                RxRing::Legacy(dma.coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, DMA_ALIGN)?)
+            };
+            {
+                // SAFETY: setup is exclusive until all queue parts are returned.
+                let mut start = unsafe { queue_start.lock_raw() };
+                start.bases[index] = (
+                    tx.as_ref().map(|q| q.desc.dma_addr().as_u64()),
+                    rx_desc.base(),
+                );
+                start.rss = rss;
+            }
+            let rx = Rtl8125RxQueue {
+                dma: dma.clone(),
+                index,
+                regs,
+                desc: rx_desc,
+                dma_mask: dma.info().constraints().addr_mask,
+                start: queue_start.clone(),
+                filter: Arc::clone(&rx_filter),
+                buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
+                next_submit: 0,
+                next_reclaim: 0,
+                submitted: 0,
+                reclaimed: 0,
+                rx_errors: 0,
+            };
+
+            let sources: &[u16] = match (rss, index) {
+                (false, _) => &[0],
+                (true, 0) => &[0, 16, 21],
+                (true, _) if second_tx => &[1, 18],
+                (true, _) => &[1],
+            };
+            let mask = if rss {
+                sources.iter().fold(0u32, |mask, &id| mask | (1 << id))
+            } else {
+                0
+            };
+            let irq_endpoints = sources
+                .iter()
+                .map(|&id| {
+                    NetHardIrqEndpoint::new(
+                        NetIrqSourceId::new(id),
+                        Box::new(Rtl8125IrqHandler {
+                            regs,
+                            link_up: link_up.clone(),
+                            mask,
+                            source: 1 << id,
+                            _mmio: _mmio.clone(),
+                        }),
+                    )
+                })
+                .collect();
+            poll_groups.push(NetPollGroupParts {
+                id: NetPollGroupId::new(index as u16),
+                owner: Box::new(NetQueues {
+                    tx,
+                    rx: Some(rx),
+                    control: Rtl8125IrqControl {
+                        regs,
+                        filter: rx_filter.clone(),
+                        chip,
+                        first_link_sample: index == 0,
+                        queue_start: queue_start.clone(),
+                        link_up: link_up.clone(),
+                        mask,
+                    },
+                }),
+                irq_endpoints,
+            });
         }
-
-        let tx = Rtl8125TxQueue {
-            regs,
-            desc: tx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            link_up: Arc::clone(&link_up),
-            link_down_drops: 0,
-            submitted: 0,
-            reclaimed: 0,
-            notification: queue::TxNotificationState::default(),
-        };
-
-        let rx_desc = dma
-            .coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, DMA_ALIGN)
-            .map_err(NetError::from)?;
-
-        {
-            // SAFETY: see the matching queue-start acquisition above.
-            let mut start = unsafe { queue_start.lock_raw() };
-            start.rx_base = Some(rx_desc.dma_addr().as_u64());
-        }
-
-        let rx = Rtl8125RxQueue {
-            regs,
-            desc: rx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
-            start: queue_start.clone(),
-            filter: Arc::clone(&rx_filter),
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            idle_polls: 0,
-            last_rx_rearm_idle: 0,
-            submitted: 0,
-            reclaimed: 0,
-            rx_errors: 0,
-        };
-
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DRIVER_NAME, mac),
             control: Box::new(Rtl8125NetControl {
@@ -472,24 +556,7 @@ impl NetDevice for Rtl8125 {
                 filter: rx_filter,
             }),
             wifi_control: None,
-            poll_groups: vec![NetPollGroupParts {
-                id: GROUP_ID0,
-                queues: NetQueuePairParts {
-                    tx: queue::boxed_tx(tx),
-                    rx: queue::boxed_rx(rx),
-                },
-                irq_control: Box::new(Rtl8125IrqControl {
-                    regs,
-                    _mmio,
-                    queue_start,
-                    link_up: Arc::clone(&link_up),
-                }),
-                owner_startup: None,
-                irq_endpoints: vec![NetHardIrqEndpoint::new(
-                    IRQ_SOURCE0,
-                    Box::new(Rtl8125IrqHandler { regs, link_up }),
-                )],
-            }],
+            poll_groups,
         })
     }
 }
@@ -515,56 +582,153 @@ impl NetControlEndpoint for Rtl8125NetControl {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Shutdown {
+    Gated(u64),
+    Drain(u64),
+    Drain8125B(u64),
+    Settling(u64),
+    Resetting(u64),
+    Unconfirmed,
+    Stopped,
+}
+
 struct Rtl8125IrqControl {
+    mask: u32,
     regs: Regs,
-    _mmio: Arc<Mmio>,
+    filter: Arc<RxFilter>,
+    chip: ChipVersion,
+    first_link_sample: bool,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
 }
 
-impl NetPollIrqControl for Rtl8125IrqControl {
+impl NetPollControl for Rtl8125IrqControl {
     fn quiesce(&mut self) -> core::result::Result<(), NetError> {
-        self.regs.write_interrupt_mask(0);
+        if self.mask != 0 {
+            self.regs.mask_vectors(self.mask);
+        } else {
+            self.regs.write_interrupt_mask(0);
+        }
         self.regs.commit();
         Ok(())
     }
 
-    fn shutdown(&mut self) -> core::result::Result<(), NetError> {
-        self.regs.write_interrupt_mask(0);
-        self.regs.disable_tx_rx();
-        self.regs.commit();
-        self.regs.request_reset();
-        for _ in 0..100_000 {
-            if !self.regs.reset_pending() {
-                return Ok(());
+    fn poll_shutdown(
+        &mut self,
+        now_nanos: u64,
+    ) -> core::result::Result<core::task::Poll<()>, NetError> {
+        use core::task::Poll;
+
+        use Shutdown::*;
+        const GATE_DELAY_NS: u64 = 2_000_000;
+        // Linux waits up to 42 x 100 us per FIFO condition, then still
+        // attempts reset. Only reset completion can release the rings.
+        const FIFO_TIMEOUT_NS: u64 = 4_200_000;
+        // r8169 rtl_hw_reset allows 100 x 100 us for CmdReset to clear.
+        const RESET_TIMEOUT_NS: u64 = 10_000_000;
+
+        // SAFETY: all owners have quiesced. Only task context advances the
+        // shared MAC state, releasing the guard between every hardware check.
+        // Both owners observe one terminal result even if startup stopped
+        // before the final RX refill. Never restart a timed-out reset.
+        let mut start = unsafe { self.queue_start.lock_raw() };
+        let regs = self.regs;
+        start.shutdown = Some(match start.shutdown {
+            None => {
+                // Flush the PCI bus-master disable before touching the MAC.
+                regs.commit();
+                if self.mask != 0 {
+                    regs.mask_vectors(u32::MAX);
+                    regs.ack_vectors(u32::MAX);
+                } else {
+                    regs.write_interrupt_mask(0);
+                    regs.write_interrupt_status(u32::MAX);
+                }
+                self.filter.close();
+                regs.enable_rxdv_gate();
+                regs.commit();
+                Gated(now_nanos.saturating_add(GATE_DELAY_NS))
             }
-            core::hint::spin_loop();
+            Some(Gated(until)) if now_nanos >= until => {
+                if self.chip == ChipVersion::Rtl8125B {
+                    regs.request_stop();
+                    regs.commit();
+                }
+                Drain(now_nanos.saturating_add(FIFO_TIMEOUT_NS))
+            }
+            Some(Drain(until)) if regs.rxtx_empty() || now_nanos >= until => {
+                if self.chip == ChipVersion::Rtl8125B {
+                    Drain8125B(now_nanos.saturating_add(FIFO_TIMEOUT_NS))
+                } else {
+                    Settling(now_nanos.saturating_add(GATE_DELAY_NS))
+                }
+            }
+            Some(Drain8125B(until)) if regs.rtl8125b_fifo_empty() || now_nanos >= until => {
+                Settling(now_nanos.saturating_add(GATE_DELAY_NS))
+            }
+            Some(Settling(until)) if now_nanos >= until => {
+                regs.request_reset();
+                regs.commit();
+                Resetting(now_nanos.saturating_add(RESET_TIMEOUT_NS))
+            }
+            Some(Resetting(_)) if !regs.reset_pending() => Stopped,
+            Some(Resetting(until)) if now_nanos >= until => Unconfirmed,
+            Some(Unconfirmed) => Unconfirmed,
+            Some(Stopped) => Stopped,
+            _ => return Ok(Poll::Pending),
+        });
+        match start.shutdown {
+            Some(Stopped) => Ok(Poll::Ready(())),
+            Some(Unconfirmed) => Err(NetError::DmaShutdownUnconfirmed),
+            _ => Ok(Poll::Pending),
         }
-        Err(NetError::DmaShutdownUnconfirmed)
     }
 
     fn rearm_and_check(
         &mut self,
         _now_nanos: u64,
     ) -> core::result::Result<NetRearmResult, NetError> {
-        let started = {
-            // SAFETY: the owner CPU is the only task-context mutator after
-            // publication; this read only checks initialization completion.
-            unsafe { self.queue_start.lock_raw() }.started
-        };
-        if !started {
-            return Err(NetError::InvalidParts);
+        // Startup clears pending IRQs after probe. Resample once while
+        // masked, and wake TX if a link event was lost in that window.
+        // Only the owner of the link vector may publish this sample.
+        if self.first_link_sample {
+            // SAFETY: the startup guard serializes the final RX refill.
+            if self.mask == 0 && !unsafe { self.queue_start.lock_raw() }.started {
+                return Err(NetError::InvalidParts);
+            }
+            self.first_link_sample = false;
+            let up = self.regs.link_up();
+            if self.link_up.swap(up, Ordering::AcqRel) != up {
+                return Ok(NetRearmResult::WorkPending(NetIrqSnapshot::TX));
+            }
         }
-
+        if self.mask != 0 {
+            // The first owner may arm before its peer has filled RX. The
+            // last refill starts DMA without modifying the V2 interrupt mask.
+            let before = self.regs.pending_vectors(self.mask);
+            self.regs.ack_vectors(before);
+            self.regs.arm_vectors(self.mask);
+            self.regs.commit();
+            let after = self.regs.pending_vectors(self.mask);
+            if before | after == 0 {
+                return Ok(NetRearmResult::Idle);
+            }
+            self.regs.mask_vectors(self.mask);
+            self.regs.ack_vectors(after);
+            self.regs.commit();
+            return Ok(NetRearmResult::WorkPending(vector_snapshot(
+                self.regs,
+                &self.link_up,
+                before | after,
+            )));
+        }
         let before_status = self.regs.read_interrupt_status();
         let before = rtl8125_irq_snapshot(before_status);
-        self.regs.write_interrupt_status(u32::MAX);
+        self.regs.write_interrupt_status(before_status);
         self.regs.write_interrupt_mask(DEFAULT_IRQ_MASK);
         self.regs.commit();
         let after_status = self.regs.read_interrupt_status();
-        if irq_has_link_change(before_status | after_status) {
-            self.link_up.store(self.regs.link_up(), Ordering::Release);
-        }
         let pending = before.union(rtl8125_irq_snapshot(after_status));
         if pending == NetIrqSnapshot::empty() {
             Ok(NetRearmResult::Idle)
@@ -572,33 +736,62 @@ impl NetPollIrqControl for Rtl8125IrqControl {
             self.regs.write_interrupt_mask(0);
             self.regs.write_interrupt_status(after_status);
             self.regs.commit();
+            if irq_has_link_change(before_status | after_status) {
+                self.link_up.store(self.regs.link_up(), Ordering::Release);
+            }
             Ok(NetRearmResult::WorkPending(pending))
         }
     }
 }
 
 struct Rtl8125IrqHandler {
+    _mmio: Arc<Mmio>,
+    mask: u32,
+    source: u32,
     regs: Regs,
     link_up: Arc<AtomicBool>,
 }
 
 impl NetHardIrqHandler for Rtl8125IrqHandler {
     fn handle_irq(&mut self) -> NetHardIrqResult {
+        if self.mask != 0 {
+            self.regs.mask_vectors(self.mask);
+            self.regs.ack_vectors(self.source);
+            self.regs.commit();
+            return NetHardIrqResult::Schedule(vector_snapshot(
+                self.regs,
+                &self.link_up,
+                self.source,
+            ));
+        }
         let status = self.regs.read_interrupt_status();
         let snapshot = rtl8125_irq_snapshot(status);
         if snapshot == NetIrqSnapshot::empty() {
             return NetHardIrqResult::Spurious;
         }
 
-        if irq_has_link_change(status) {
-            self.link_up.store(self.regs.link_up(), Ordering::Release);
-        }
-
         self.regs.write_interrupt_mask(0);
         self.regs.write_interrupt_status(status);
         self.regs.commit();
+        if irq_has_link_change(status) {
+            self.link_up.store(self.regs.link_up(), Ordering::Release);
+        }
         NetHardIrqResult::Schedule(snapshot)
     }
+}
+
+fn vector_snapshot(regs: Regs, link_up: &AtomicBool, bits: u32) -> NetIrqSnapshot {
+    let mut snapshot = NetIrqSnapshot::empty();
+    if bits & 3 != 0 {
+        snapshot = NetIrqSnapshot::RX;
+    }
+    if bits & (1 << 21) != 0 {
+        link_up.store(regs.link_up(), Ordering::Release);
+    }
+    if bits & ((1 << 16) | (1 << 18) | (1 << 21)) != 0 {
+        snapshot = snapshot.union(NetIrqSnapshot::TX);
+    }
+    snapshot
 }
 
 fn rtl8125_irq_snapshot(status: u32) -> NetIrqSnapshot {
@@ -614,7 +807,7 @@ fn rtl8125_irq_snapshot(status: u32) -> NetIrqSnapshot {
         snapshot = snapshot.union(NetIrqSnapshot::RX);
     }
     if irq_has_link_change(status) {
-        snapshot = snapshot.union(NetIrqSnapshot::ERROR);
+        snapshot = snapshot.union(NetIrqSnapshot::TX);
     }
     snapshot
 }
@@ -828,8 +1021,10 @@ mod tests {
             let index = self.claim().ok_or(MapError::NoMemory)?;
             let ptr = FAKE_WINDOWS[index].0.get().cast::<u8>();
             // SAFETY: the window was just claimed for this mapping, so no other
-            // mapping aliases it; it is page aligned, at least `size` bytes
-            // long, and starts zeroed.
+            // mapping aliases it, and it is at least `size` bytes long.
+            unsafe { ptr.write_bytes(0, size) };
+            // SAFETY: the claimed static window is page aligned and lives
+            // until the paired iounmap releases the claim.
             Ok(unsafe { MmioRaw::new(MmioAddr::from(0usize), NonNull::new_unchecked(ptr), size) })
         }
 
@@ -861,7 +1056,7 @@ mod tests {
     const ACCEPT_ALL_PHYS_BIT: u32 = RX_CONFIG::ACCEPT_ALL_PHYS::SET.value;
 
     #[test]
-    fn rx_filter_policy_is_per_instance_and_survives_start_and_rearm() {
+    fn rx_filter_and_link_follow_device_start_and_shutdown() {
         mmio_api::init(&FAKE_MMIO);
         let (regs_a, filter_a) = rx_filter();
         let (regs_b, filter_b) = rx_filter();
@@ -876,20 +1071,16 @@ mod tests {
 
         // Enabling guest-MAC acceptance on A sets exactly the ACCEPT_ALL_PHYS
         // bit and leaves every other `RX_CONFIG` bit as it was. B keeps its
-        // host-only filter even across its own start and rearm, which a
+        // host-only filter even across its own start, which a
         // process-wide flag would flip.
         filter_a.set_rx_mode(NetRxMode::all_unicast()).unwrap();
         let enabled_a = rx_config(regs_a);
         assert_eq!(enabled_a, host_only_a | ACCEPT_ALL_PHYS_BIT);
         filter_b.program_start();
         assert_eq!(rx_config(regs_b), host_only_b);
-        filter_b.reprogram();
-        assert_eq!(rx_config(regs_b), host_only_b);
 
-        // A keeps its guest-MAC mode across its own start and rearm.
+        // A keeps its guest-MAC mode across its own start.
         filter_a.program_start();
-        assert_eq!(rx_config(regs_a), enabled_a);
-        filter_a.reprogram();
         assert_eq!(rx_config(regs_a), enabled_a);
         assert_eq!(rx_config(regs_b), host_only_b);
 
@@ -902,5 +1093,93 @@ mod tests {
         // A start after disabling stays host-only.
         filter_a.program_start();
         assert_eq!(rx_config(regs_a), host_only_a);
+
+        let mut owner = Rtl8125IrqControl {
+            regs: regs_a,
+            filter: filter_a.clone(),
+            chip: ChipVersion::Rtl8125B,
+            mask: 1 | (1 << 16) | (1 << 21),
+            first_link_sample: true,
+            link_up: Arc::new(AtomicBool::new(true)),
+            queue_start: Arc::new(RawSpinLock::new(QueueStartState {
+                started: true,
+                rss: true,
+                ..Default::default()
+            })),
+        };
+        // Probe saw carrier, but the pending link-down IRQ was cleared.
+        assert_eq!(
+            owner.rearm_and_check(0).unwrap(),
+            NetRearmResult::WorkPending(NetIrqSnapshot::TX)
+        );
+        assert!(!owner.link_up.load(Ordering::Acquire));
+        assert_eq!(owner.rearm_and_check(0).unwrap(), NetRearmResult::Idle);
+
+        owner.quiesce().unwrap();
+        assert!(owner.poll_shutdown(0).unwrap().is_pending());
+        assert!(filter_a.set_rx_mode(NetRxMode::all_unicast()).is_err());
+        assert_eq!(rx_config(regs_a), host_only_a & !0x3f);
+        assert_eq!(rx_config(regs_b), host_only_b);
+
+        assert!(owner.poll_shutdown(1_999_999).unwrap().is_pending());
+        assert_eq!(regs_a.read_chip_cmd(), 0);
+        assert!(owner.poll_shutdown(2_000_000).unwrap().is_pending());
+        assert_eq!(regs_a.read_chip_cmd(), 0x80);
+        regs_a.simulate_fifo_status(0x30, 0);
+        assert!(owner.poll_shutdown(2_100_000).unwrap().is_pending());
+        assert!(owner.poll_shutdown(2_200_000).unwrap().is_pending());
+        regs_a.simulate_fifo_status(0x30, 0x0103);
+        assert!(owner.poll_shutdown(2_300_000).unwrap().is_pending());
+        assert!(owner.poll_shutdown(4_299_999).unwrap().is_pending());
+        assert!(!regs_a.reset_pending());
+        assert!(owner.poll_shutdown(4_300_000).unwrap().is_pending());
+        assert!(regs_a.reset_pending());
+        assert!(owner.poll_shutdown(4_400_000).unwrap().is_pending());
+        regs_a.simulate_reset_complete();
+        assert!(owner.poll_shutdown(4_500_000).unwrap().is_ready());
+
+        check_incomplete_start_shutdown(regs_b, filter_b);
+    }
+
+    fn check_incomplete_start_shutdown(regs: Regs, filter: Arc<RxFilter>) {
+        let start = Arc::new(RawSpinLock::new(QueueStartState {
+            rss: true,
+            rx_ready: 1,
+            ..Default::default()
+        }));
+        let link_up = Arc::new(AtomicBool::new(false));
+        let owner = |mask| Rtl8125IrqControl {
+            regs,
+            filter: filter.clone(),
+            chip: ChipVersion::Rtl8125B,
+            mask,
+            first_link_sample: false,
+            link_up: link_up.clone(),
+            queue_start: start.clone(),
+        };
+        let mut first = owner(1 | (1 << 16) | (1 << 21));
+        let mut second = owner((1 << 1) | (1 << 18));
+        first.quiesce().unwrap();
+        second.quiesce().unwrap();
+
+        // Neither FIFO reports empty. Each wait has a separate deadline
+        // shared by both owners, even when only one ring was filled.
+        assert!(second.poll_shutdown(0).unwrap().is_pending());
+        assert!(first.poll_shutdown(2_000_000).unwrap().is_pending());
+        assert!(second.poll_shutdown(6_200_000).unwrap().is_pending());
+        assert!(first.poll_shutdown(10_400_000).unwrap().is_pending());
+        assert!(second.poll_shutdown(12_400_000).unwrap().is_pending());
+        assert!(regs.reset_pending());
+        assert!(first.poll_shutdown(22_399_999).unwrap().is_pending());
+        assert!(matches!(
+            second.poll_shutdown(22_400_000),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
+        // A late hardware completion cannot undo quarantine for the peer.
+        regs.simulate_reset_complete();
+        assert!(matches!(
+            first.poll_shutdown(22_500_000),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
     }
 }

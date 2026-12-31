@@ -23,6 +23,7 @@ ready=0
 attempt=1
 while [ "$attempt" -le 30 ]; do
   if command -v curl >/dev/null 2>&1 && mkdir -p /tmp/network-smoke &&
+    curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:bin/net-hardware}' -o /tmp/network-smoke/net-hardware &&
     curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:bin/upload-source}' -o /tmp/network-smoke/upload-source &&
     curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:bin/curl-smoke.sh}' -o /tmp/network-smoke/curl-smoke.sh &&
     curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:bin/network-smoke.sh}' -o /tmp/network-smoke/network-smoke.sh &&

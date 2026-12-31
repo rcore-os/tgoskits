@@ -90,7 +90,7 @@ fn render_serial_irq() -> alloc::string::String {
 }
 
 /// Column order shared by the `net_queue` header and every record.
-const NET_QUEUE_COLUMNS: [&str; 16] = [
+const NET_QUEUE_COLUMNS: [&str; 24] = [
     "discovery_order",
     "group",
     "interface",
@@ -107,6 +107,14 @@ const NET_QUEUE_COLUMNS: [&str; 16] = [
     "last_poll_cpu",
     "irq_to_poll_remote_wake",
     "rx_drops",
+    "rx_rss",
+    "rx_checksum_passed",
+    "rx_checksum_failed",
+    "rx_checksum_unknown",
+    "tx_checksum",
+    "tx_tso",
+    "rx_packets",
+    "tx_submitted",
 ];
 
 /// Renders `/sys/kernel/debug/net_queue`: one header line and one line per poll
@@ -114,18 +122,20 @@ const NET_QUEUE_COLUMNS: [&str; 16] = [
 ///
 /// The first column is the device's discovery order, which is not the published
 /// interface order shown by the `interface` column.  A field that has no value
-/// yet (interface not bound, CPU never recorded) reads as `-`, and a body with
+/// yet (name unavailable, CPU never recorded) reads as `-`, and a body with
 /// nothing but the header means the runtime has not been published.  This is a
 /// diagnostic view, not a stable ABI.
 fn render_net_queue() -> alloc::string::String {
-    render_queue_snapshots(&ax_net::net_queue_snapshots(), |interface| {
-        ax_net::interface_by_id(interface).map(|info| info.name)
+    render_queue_snapshots(&ax_net_runtime::net_queue_snapshots(), |interface| {
+        ax_net_runtime::NetworkNamespace::root()
+            .interface_by_id(interface)
+            .map(|info| info.name)
     })
 }
 
 fn render_queue_snapshots(
-    snapshots: &[ax_net::NetQueueSnapshot],
-    resolve_interface: impl Fn(ax_net::InterfaceId) -> Option<alloc::string::String>,
+    snapshots: &[ax_net_runtime::NetQueueSnapshot],
+    resolve_interface: impl Fn(ax_net_runtime::InterfaceId) -> Option<alloc::string::String>,
 ) -> alloc::string::String {
     use core::fmt::Write;
 
@@ -139,9 +149,7 @@ fn render_queue_snapshots(
     for snapshot in snapshots {
         let identity = snapshot.identity;
         let stats = snapshot.stats;
-        let interface = snapshot
-            .interface
-            .and_then(&resolve_interface)
+        let interface = resolve_interface(snapshot.interface)
             .unwrap_or_else(|| alloc::string::String::from("-"));
         write!(
             output,
@@ -165,8 +173,21 @@ fn render_queue_snapshots(
         render_optional_cpu(&mut output, stats.last_poll_cpu);
         writeln!(
             output,
-            " {} {}",
-            stats.irq_to_poll_remote_wake, stats.rx_drops
+            " {} {} {} {} {} {} {} {} {} {}",
+            stats.irq_to_poll_remote_wake,
+            stats.rx_drops,
+            stats.rx_rss,
+            stats.rx_checksum_passed,
+            stats.rx_checksum_failed,
+            stats.rx_checksum_unknown,
+            stats.tx_checksum,
+            stats.tx_tso,
+            // Each published frame has exactly one checksum verdict.
+            stats
+                .rx_checksum_passed
+                .wrapping_add(stats.rx_checksum_failed)
+                .wrapping_add(stats.rx_checksum_unknown),
+            stats.tx_submitted,
         )
         .expect("write to String cannot fail");
     }
@@ -1361,7 +1382,9 @@ mod tests {
 mod net_queue_tests {
     use alloc::{string::String, vec::Vec};
 
-    use ax_net::{InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats};
+    use ax_net_runtime::{
+        InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats,
+    };
 
     use super::render_queue_snapshots;
 
@@ -1379,10 +1402,17 @@ mod net_queue_tests {
             last_poll_cpu: Some(10),
             irq_to_poll_remote_wake: 11,
             rx_drops: 12,
+            rx_rss: 13,
+            rx_checksum_passed: 14,
+            rx_checksum_failed: 15,
+            rx_checksum_unknown: 16,
+            tx_checksum: 17,
+            tx_tso: 18,
+            tx_submitted: 19,
         }
     }
 
-    fn snapshot(interface: Option<InterfaceId>, stats: NetQueueStats) -> NetQueueSnapshot {
+    fn snapshot(interface: InterfaceId, stats: NetQueueStats) -> NetQueueSnapshot {
         NetQueueSnapshot {
             identity: NetQueueIdentity {
                 discovery_order: 100,
@@ -1396,10 +1426,10 @@ mod net_queue_tests {
 
     #[test]
     fn net_queue_columns_match_the_header_and_every_counter_keeps_its_column() {
-        let rendered = render_queue_snapshots(
-            &[snapshot(Some(InterfaceId::new(2)), counters())],
-            |interface| (interface == InterfaceId::new(2)).then(|| String::from("eth0")),
-        );
+        let rendered =
+            render_queue_snapshots(&[snapshot(InterfaceId::new(2), counters())], |interface| {
+                (interface == InterfaceId::new(2)).then(|| String::from("eth0"))
+            });
 
         let mut lines = rendered.lines();
         let header = lines.next().expect("header line");
@@ -1427,6 +1457,14 @@ mod net_queue_tests {
                 "last_poll_cpu",
                 "irq_to_poll_remote_wake",
                 "rx_drops",
+                "rx_rss",
+                "rx_checksum_passed",
+                "rx_checksum_failed",
+                "rx_checksum_unknown",
+                "tx_checksum",
+                "tx_tso",
+                "rx_packets",
+                "tx_submitted",
             ]
         );
 
@@ -1438,7 +1476,7 @@ mod net_queue_tests {
             record.split_whitespace().collect::<Vec<_>>(),
             [
                 "100", "101", "eth0", "102", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
-                "11", "12",
+                "11", "12", "13", "14", "15", "16", "17", "18", "45", "19",
             ]
         );
     }
@@ -1448,11 +1486,11 @@ mod net_queue_tests {
         let mut stats = counters();
         stats.last_irq_cpu = None;
         stats.last_poll_cpu = None;
-        let rendered = render_queue_snapshots(&[snapshot(None, stats)], |_| None);
+        let rendered = render_queue_snapshots(&[snapshot(InterfaceId::new(2), stats)], |_| None);
 
         let record = rendered.lines().nth(1).expect("record line");
         let fields = record.split_whitespace().collect::<Vec<_>>();
-        assert_eq!(fields[2], "-", "unbound interface");
+        assert_eq!(fields[2], "-", "unavailable name");
         assert_eq!(fields[12], "-", "no IRQ CPU recorded");
         assert_eq!(fields[13], "-", "no poll CPU recorded");
     }

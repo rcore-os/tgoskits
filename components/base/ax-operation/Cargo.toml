@@ -1,0 +1,8 @@
+[package]
+name = "ax-operation"
+description = "Owned asynchronous requests and terminal completions"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true

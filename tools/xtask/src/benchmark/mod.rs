@@ -167,11 +167,8 @@ impl Overrides {
             );
             return Ok(());
         }
-        if !entry.spec.is_starry() {
-            ensure!(
-                self.is_empty(),
-                "benchmark overrides are only valid for StarryOS/Linux cases"
-            );
+        if !entry.spec.paired_with_linux() {
+            ensure!(self.is_empty(), "this benchmark does not accept overrides");
             return Ok(());
         }
         let (valid, message) = match entry.kind() {
@@ -289,6 +286,10 @@ fn resolve_plan(
     workspace_root: &Path,
 ) -> anyhow::Result<BenchmarkPlan> {
     let backend = match entry.spec {
+        BenchmarkSpec::QemuScript => BenchmarkBackend::Script {
+            program: "sh",
+            args: vec![format!("{}/run.sh", entry.case_path).into()],
+        },
         BenchmarkSpec::ArceosTask => BenchmarkBackend::Axbuild(vec![
             "arceos",
             "qemu",

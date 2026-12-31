@@ -408,7 +408,8 @@ fn emit_serial_beacon(id: &str) -> Result<(), &'static str> {
 
 #[cfg(feature = "arceos-efi")]
 fn select_interface() -> Result<Interface, &'static str> {
-    ax_net::interfaces()
+    ax_net_runtime::NetworkNamespace::root()
+        .interfaces()
         .into_iter()
         .find_map(|info| {
             let mac = mac_from_interface(&info)?;
@@ -421,11 +422,11 @@ fn select_interface() -> Result<Interface, &'static str> {
 #[cfg(feature = "arceos-direct")]
 fn select_interface() -> Result<Interface, &'static str> {
     for attempt in 0..INTERFACE_WAIT_ATTEMPTS {
-        for info in ax_net::interfaces() {
-            if info.kind != ax_net::InterfaceKind::Ethernet
-                || !info
-                    .flags
-                    .contains(ax_net::InterfaceFlags::UP | ax_net::InterfaceFlags::RUNNING)
+        for info in ax_net_runtime::NetworkNamespace::root().interfaces() {
+            if info.kind != ax_net_runtime::InterfaceKind::Ethernet
+                || !info.flags.contains(
+                    ax_net_runtime::InterfaceFlags::UP | ax_net_runtime::InterfaceFlags::RUNNING,
+                )
             {
                 continue;
             }
@@ -451,24 +452,17 @@ fn select_interface() -> Result<Interface, &'static str> {
     Err("no active Ethernet interface with an IPv4 address")
 }
 
-fn mac_from_interface(info: &ax_net::InterfaceInfo) -> Option<MacAddress> {
-    let mac = info.mac?;
-    let mut octets = [0_u8; 6];
-    octets.copy_from_slice(mac.as_bytes());
-    let address = MacAddress::new(octets);
+fn mac_from_interface(info: &ax_net_runtime::InterfaceInfo) -> Option<MacAddress> {
+    let address = MacAddress::new(*info.mac?.as_bytes());
     (!address.is_zero()).then_some(address)
 }
 
-fn ipv4_from_interface(info: &ax_net::InterfaceInfo) -> (Option<Ipv4Addr>, Ipv4Addr) {
+fn ipv4_from_interface(info: &ax_net_runtime::InterfaceInfo) -> (Option<Ipv4Addr>, Ipv4Addr) {
     let Some(cfg) = info.ipv4 else {
         return (None, Ipv4Addr::BROADCAST);
     };
-    let ip = Ipv4Addr::from(cfg.address.address().octets());
-    let broadcast = cfg
-        .address
-        .broadcast()
-        .map_or(Ipv4Addr::BROADCAST, |addr| Ipv4Addr::from(addr.octets()));
-    (Some(ip), broadcast)
+    let broadcast = cfg.address.broadcast().unwrap_or(Ipv4Addr::BROADCAST);
+    (Some(cfg.address.address()), broadcast)
 }
 
 fn announce_status(interface: &Interface, epoch: &str, serial: &LoaderSerialStatus) {

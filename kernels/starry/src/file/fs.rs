@@ -339,10 +339,6 @@ impl File {
             .map_or_else(|| self.inner.io_flags(), |device| device.driver.flags())
     }
 
-    fn is_blocking(&self) -> bool {
-        self.node_flags().contains(NodeFlags::BLOCKING)
-    }
-
     /// Reject explicit offsets before checking access direction or importing
     /// user buffers, as Linux does for nonseekable device descriptions.
     pub(crate) fn validate_positioned_io(&self) -> StarryResult {
@@ -375,20 +371,26 @@ impl File {
         mut cursor: Option<&mut FileCursor<'_>>,
     ) -> StarryResult<usize> {
         let inner = self.inner();
-        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
-        {
-            inner.access(FileFlags::WRITE)?;
-            Some(Self::stage_packet_record(src)?)
-        } else {
-            None
-        };
+        let flags = self.node_flags();
         let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
             Some(writer) => writer.write(src),
             None => inner.write(src),
         };
-        let result: StarryResult<usize> = if likely(self.is_blocking()) {
-            Ok(write(src)?)
-        } else {
+        let result: StarryResult<usize> = 'write: {
+            if likely(flags.contains(NodeFlags::BLOCKING)) {
+                break 'write Ok(write(src)?);
+            }
+            let packet_record = if flags.contains(NodeFlags::PACKET) {
+                inner.access(FileFlags::WRITE)?;
+                if let Some(device) = &self.device
+                    && let Some(result) = device.driver.write_packet(src)
+                {
+                    break 'write result;
+                }
+                Some(Self::stage_packet_record(src)?)
+            } else {
+                None
+            };
             let task = current_user_task();
             block_on_user(
                 &task,
@@ -411,7 +413,7 @@ impl File {
         result
     }
 
-    fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
+    pub(crate) fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
         let len = src.remaining();
         if len > ax_fs_ng::file::MAX_PACKET_RECORD {
             return Err(StarryError::InvalidInput);
@@ -446,9 +448,18 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
-        if likely(self.is_blocking()) {
+        let flags = self.node_flags();
+        if likely(flags.contains(NodeFlags::BLOCKING)) {
             Ok(inner.read(dst)?)
         } else {
+            if flags.contains(NodeFlags::PACKET)
+                && let Some(device) = &self.device
+            {
+                inner.access(FileFlags::READ)?;
+                if let Some(result) = device.driver.read_packet(dst, self.nonblocking()) {
+                    return result;
+                }
+            }
             let task = current_user_task();
             self.wait_device_readable(&task)?;
             block_on_user(

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(liburing-buf-ring-put C)
+add_executable(liburing-buf-ring-put src/buf-ring-put.c)
+target_include_directories(liburing-buf-ring-put PRIVATE include)
+install(TARGETS liburing-buf-ring-put RUNTIME DESTINATION usr/bin/starry-test-suit)

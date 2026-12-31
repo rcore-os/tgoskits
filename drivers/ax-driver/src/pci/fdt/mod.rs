@@ -20,17 +20,7 @@ use crate::{BindingIrq, binding_resolver::dma_coherency_from_fdt};
 /// The reader is compiled for the crate tests and for the PCI controllers that
 /// resolve a requester's DMA, so its rules are exercised by the tests that run in
 /// the plain `pci` profile.
-#[cfg(any(
-    test,
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(any(test, pci_device_dma))]
 pub(crate) mod endpoint;
 #[cfg(feature = "rk3588-pcie")]
 mod rk3588;
@@ -85,7 +75,7 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .map(|reg| reg.child_bus_address as u8)
         .max()
         .unwrap_or(0);
-    register_fdt_legacy_irq(&info, logical_bus_end);
+    register_fdt_legacy_irq(&info, 0, logical_bus_end);
 
     plat_dev.register_pcie(drv);
 
@@ -180,7 +170,7 @@ pub(super) fn set_pcie_mem_range(drv: &mut PcieController, range: &PciRange) {
     }
 }
 
-pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
+pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, bus_base: u8, logical_bus_end: u8) {
     let Some(interrupt) = info
         .interrupts()
         .into_iter()
@@ -216,8 +206,8 @@ pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
         .map(|translation| translation.id)
         .ok();
     super::register_native_legacy_irq_route(
-        0,
-        logical_bus_end,
+        bus_base,
+        bus_base.saturating_add(logical_bus_end),
         BindingIrq::fdt_interrupt_with_controller(parent, interrupt.specifier),
         irq.and_then(axklib::irq::legacy_irq_raw),
     );

@@ -5,585 +5,149 @@ sidebar_label: "测试与限制"
 
 # 测试与限制
 
-`ax-net` 测试分三层：`components/net/ax-net` crate 内单元测试覆盖协议栈内部数据结构和路由/绑定语义；Starry system 测试覆盖 Linux ABI 观测面；`apps/starry/qemu/dual-net` 覆盖双网口 DHCP、路由和并发数据面。
+按故障所在层选择验证入口。协议核测试能控制时间和报文顺序，系统测试才能观察文件描述符、命名空间和用户缓冲区的行为。
 
-本文记录现有测试资产与运行条件，不把测试名称、数量或固定输入作为新增测试模板。后续维护统一遵循 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)：复用或增强通用网络功能证明，参数回读与默认值检查并入实际选路、连接或收发行为，无独立价值时删除。此处资产记录不表示已有测试均完成清理。
+## 1. 验证范围
 
-## 1. 测试资产
+以下命令从仓库根目录执行。它们给出复现入口，不代表当前提交的执行结果。
 
-网络测试按纯数据结构、host-test、Starry system case 和双网卡集成场景分层，每层验证不同故障面。下表把测试位置与职责对应起来，选择验证命令时应优先使用能覆盖原始行为边界的最低层测试，再补充跨系统路径。
+### 1.1 协议核
 
-| 层级 | 位置 | 作用 |
+对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net` 的默认配置和仅启用 `ipv4,udp` 的精简配置。两者运行同一个单槽事件循环，检查挂起、取消、完成和队列满时的行为。默认配置还验证乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。共享监听队列的上限同时约束各分片的半连接和待接收子连接。请求超时、TCP 定时器和邻居过期使用调用者提供的时间。
+
+`components/net/ax-net/tests/packetdrill` 保留 Linux v7.4 的七份原始脚本。相邻的 `packetdrill.rs` 用虚拟时钟回放主动连接、阻塞连接、两种关闭顺序、连接中关闭、避免多余复位及乱序 FIN。回放器将系统调用映射到协议核，检查发出报文的顺序、序号、标志和选项。它只实现选定脚本的语法，未启动 Google Packetdrill，也不测量真实线程调度延迟。新增脚本时要验证语法和时间约束确实由回放器检查。
+
+裸机最小配置可用 `cargo check -p ax-net --target thumbv7em-none-eabi --no-default-features --features ipv4,udp` 检查。目标程序仍需提供分配器。编译通过不能证明峰值堆占用或真实中断时延。
+
+`stack.rs` 在 SYN 到达后和最终 ACK 到达后分别修改监听选项，用两个不同的值检查子连接继承的时机。原始套接字测试还会发送带扩展首部的 IPv6 包，核对未知协议错误指向的字段偏移。匹配的原始套接字接管未知协议时，协议核不再回复该错误。IPv4 交付完整 IP 包，IPv6 从上层协议首部开始交付。
+
+### 1.2 Starry 系统测试
+
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/linux-net`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下十一个程序各自的执行结果。
+
+| 程序 | 观察内容 |
+| --- | --- |
+| `linux-socket` | Linux v7.4 的协议族、套接字类型与协议号组合 |
+| `linux-connect-zero` | Linux v7.4 的零地址连接行为 |
+| `linux-reuseaddr-conflict` | Linux v7.4 的地址复用冲突判定 |
+| `linux-netns-cookie` | Linux v7.4 的网络空间标识非零且彼此不同 |
+| `linux-udp-splice` | Linux v7.4 新增的 UDP 分段校验测试，检查 IPv4、IPv6 与 IPv4 映射地址下的 54 种组合 |
+| `linux-bind-timewait` | Linux v7.4 本地地址进入 TIME_WAIT 后的再次绑定 |
+| `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
+| `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
+| `host-network` | 通过 clone、clone3 和 unshare 新建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、凭据与描述符传递、扩展错误、IPv6 控制消息，以及下表中的关闭、拼接和统计行为 |
+| `link-control` | TUN/TAP、双栈地址与路由增删、IPv6 重复地址探测、按目标查路、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
+| `uring-network` | 多次接收和接受连接、同一接受请求中两个子连接分别继承当时的 `IP_RECVTTL`、缓冲区选择与耗尽、固定文件取消、实时时钟与重复超时、完成队列溢出、尾数据与 EOF |
+
+仓库维护的三个程序各自包含多组断言。定位回归时，可从下表的源文件或函数查找触发条件。表中路径相对 `linux-net` 目录。
+
+| 程序与位置 | 关键判定 | 验证边界 |
 | --- | --- | --- |
-| crate 单元测试 | `components/net/ax-net/src` 内各 `#[cfg(test)]` 模块 | 验证 `RouteTable`、`NetControl`/`Service`、TCP/UDP 设备绑定、UDP bind 表、TCP listen 表和通用 socket option |
-| host 集成测试 | `components/net/ax-net/tests/std.rs` | 验证 public 配置/快照、option dispatch、credentials 和 route 数据类型；需要 `host-test` |
-| Starry system 测试 | `tests/system/starry/qemu/standard/system` | 验证 Linux socket syscall、ioctl、AF_PACKET、netlink、procfs 等 ABI |
-| dual-net 集成测试 | `apps/starry/qemu/dual-net` | 验证两张 virtio-net、双 DHCP、接口绑定下载和并发数据面 |
-| xtask 结构自检 | `tools/axbuild/src/rootfs/qemu/tests.rs` | 验证 rootfs 参数补全不重复注入绑定到 `net0` 的自定义网卡（`ensure_disk_boot_net_preserves_custom_network_device_bound_to_net0`） |
+| `host-network/src/main.c` 的 `stream`、`local_record_buffers` 和 `peer_reset` | 双栈握手前后读取快速确认模式，设置 0、1 和 2。Unix 数据报和有序分组检验单条发送边界、窥读期间的背压、读后恢复和错误只取一次 | 确认包的发送时机另用 `ax-net` 的虚拟时钟验证 |
+| `host-network/src/datagram.c` | 未连接 UDP 关闭的错误和就绪位、半关闭前后到达的数据报、空队列阻塞与非阻塞差异。子网络空间修改回环 MTU，核对极值、地址移除与恢复、父空间原值 | MTU 的收发断言使用 IPv4 |
+| `host-network/src/linger.c` | 选项长度、开关和秒数回读，零秒复位、已关闭写端时的 EOF、正值下阻塞和非阻塞连接的 EOF | 未测量等待超时，也未模拟进程退出时的最后释放 |
+| `host-network/src/main.c` 的 `stream` 和 `ipv6_control` | 双栈监听端在连接入队后修改选项，分别用 `accept`、`accept4` 检查两个子连接的独立状态。IPv6 原始套接字在绑定前后和 UDP 端点同时收包，核对 `FIONREAD`、窥读、截断和协议号 | 握手中的选项变更由协议核测试控制时序 |
+| `host-network/src/splice.c` | 空管道非阻塞错误、UDP 跨页追加与剩余长度，改写管道后 TCP 和 UDP 对端仍收到旧数据 | 字节内容不能证明页引用身份。后者由 `pipe.rs` 中的 `splice_shares_only_the_accepted_prefix_and_keeps_it_immutable` 检查 |
+| `host-network/src/snmp.c` | 对比两片重组前后计数，关闭 UDP 端口后核对 ICMP 和 `NoPorts` 的增量 | 正常收包时 `MemErrors` 不变。分配失败由 `ax-net/src/snmp.rs` 中的测试构造 |
+| `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |
+| `tun_shared_open`、`tun_delete_lifecycle` 和 `tun_waiting_reader` | 父子共用一个打开文件，只有一次挂接成功，另一次返回 `EEXIST`。删除接口时唤醒已阻塞的 `readv`，检查旧文件错误、重新挂接与同名设备身份 | 管道保证双方准备完毕，不保证两次系统调用在内核中重叠。阻塞读取通过 `/proc/<pid>/stat` 确认等待状态 |
+| `link-control/src/protocols.c` 的 `ports`、`automatic_ports`、`memberships` 和 `events` | 端口占用与复用、首次发送碰撞、高位组保留、零端口排除、组播与单播目标重合时只交付一次 | 组播载荷使用设备事件 |
+| `link-control/src/route.c` 的 `netlink_buffers` 与 `blocked_unicast` | 超长发送、空队列第一条、窥读和截断。父进程确认发送者睡眠后分别消费报文、扩容并窥读、关闭接收端。检查发送结果和报文顺序 | `blocked_unicast_tracks_port_reuse_and_receive_wakeups` 另在内核中精确控制旧端口关闭、重绑、填满与发送者再次运行的先后顺序 |
+| `link-control/src/route.c` 的 `acknowledgements` | 一次发送三条对齐的消息，检查跳过非请求、成功确认和错误回显，再切换 `NETLINK_CAP_ACK` 检查原始长度和实际返回字节数 | 只检查路由套接字，不覆盖扩展诊断属性 |
+| `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
+| `empty_recvmsg` 和 `overflow_shot` | 分别检查零长度数据报与流 EOF 的缓冲区编号、消息头长度和结束标志。完成队列已满时，成功的接收或接受连接仍需交付一次结果，且清除 `MORE` | 检查积压结果的可见顺序，未注入溢出记录分配失败 |
+| `uring-network/src/main.c` 的 `fixed_cancel`、`clock_timeouts` 和 `waitall_rights` | 关闭原描述符后按固定槽取消、空槽错误、绝对实时时钟、三次重复超时的标志、控制消息短读 | 不修改系统墙钟，未验证运行中校时 |
 
-资产表说明每层测试使用不同运行环境和观察面，不能用单元测试替代 ABI 或双网卡验证。单元测试首先固定纯状态结构的确定语义，为更高层失败提供可快速排除的基础。
+`timeouts` 按 [Linux 7.4 的超时移除和更新逻辑](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/io_uring/timeout.c#L526-L602) 区分两个标志。`IORING_TIMEOUT_UPDATE` 选择更新操作，`IORING_LINK_TIMEOUT_UPDATE` 指定关联超时。只传后者时仍从普通超时中查找待移除项。测试还检查更新时指定新时钟会返回 `EINVAL`。完成队列溢出时，读就绪可能先于完成项进入共享环。此时用例要求溢出标志已经设置，再使用 `IORING_ENTER_GETEVENTS` 交付积压的完成项。
 
-## 2. 单元测试
+`wait_network_cq` 提交接收请求后，由子进程确认等待者进入睡眠，再经对端发送。程序直接调用目标架构提供的 `poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait` 和 `epoll_pwait2`，同时检查完成项和收到的数据。Linux 可能中断等待以处理 io_uring 的延后工作。用例遇到 `EINTR` 时按原有的 5 秒截止时间重新等待，超时、错误事件或载荷不符均判失败。`link-control` 在存在 `SYS_readlink` 时直接检查 `/proc/net` 的链接内容。缺少对应系统调用宏的架构不会执行该分支。
 
-`ax-net` 单元测试围绕无需设备或 QEMU 即可确定验证的状态结构组织，包括路由排序、DHCP 提交、端口仲裁和通用选项。各小节给出测试所在模块和必须保持的行为契约，便于在最低层快速定位回归。
+这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 
-### 2.1 运行方式
+## 2. 上游来源与适配范围
 
-`ax-net` 单元测试通过 `host-test` feature 编译可在宿主机执行的路由、绑定、控制面、poll-group 状态机与 generation 逻辑，不启动 QEMU 或真实 NIC。该命令适合快速验证纯 Rust 状态转换，但不能替代 Starry ABI 或 queue executor/真实 IRQ 的端到端覆盖。
+七个上游程序取自 [Linux v7.4 的网络自测目录](https://github.com/torvalds/linux/tree/87b69755cfd30f028f8f8822a7f1ea88036f7d88/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c`、`so_netns_cookie.c`、`bind_timewait.c`、`bind_wildcard.c` 和 `udp_splice_checksum.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.4 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。两项绑定测试直接使用上游 `kselftest_harness.h` 和 `kselftest.h`。检查 TAP 输出时，核对计划数、实际执行数和跳过数。
 
-```bash
-cargo test -p ax-net --features host-test
-```
+[liburing 2.15 的 buf-ring-put.c](https://github.com/axboe/liburing/blob/d41bf9220ec39277ff235379e9089d9e0fd6c2a5/test/buf-ring-put.c) 保留原始测试主体。交叉工具链没有 liburing，测试目录里的两个头文件将所需的四个接口映射到真实系统调用。此程序只检查注销与映射的生命周期。其余三个程序由仓库维护，覆盖需要联合验证的主机、链路和异步 I/O 行为。单独构建时，预构建脚本会为缺少 `linux/errqueue.h`、`linux/unistd.h` 或 `linux/capability.h` 的 Alpine 环境安装 Linux UAPI 头。
 
-`ax-net` 在 std 白名单中，完整仓库入口是 `cargo xtask test`；该入口会为 `ax-net` 自动选择 `host-test` profile。上面的命令用于单独迭代这个 crate。单元/集成测试主要覆盖不依赖真实 QEMU 设备的内部逻辑。部分测试会使用 `lib.rs` 中的 `test_support` 构造一个 split-route 测试网络：
+`linux-udp-splice` 直接包含上游的 `tools/testing/selftests/kselftest.h`，检查管道拼接、奇偶长度的载荷和跨页输入。每种地址族都检查连接和未连接的 UDP 套接字。前缀即使为空也通过 `MSG_MORE` 保留目的地址，随后用 `SPLICE_F_MORE` 追加数据，最后一次零长度发送产生一份完整数据报。验收时核对 TAP 汇总中的通过数及跳过数。
 
-```text
-LOCAL_IF = InterfaceId(2), LOCAL_ADDR = 192.0.2.10
-PEER_IF  = InterfaceId(3), PEER_ADDR  = 198.51.100.20
-```
+要单独诊断一个程序，可以运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/uring-network`，将最后一段替换为表中程序名即可。系统调用的常见错误路径还由现有 `ltp-syscalls` 批次验证。Linux 网络自测中需要 veth、转发、BPF 或特定网卡的脚本具有额外前提，不能把这一小组程序的结果推广到整个上游套件。
 
-`network_test_guard()` 用全局 mutex 串行化会初始化全局网络状态的测试，避免 `SERVICE`、`NET_CONTROL`、`SOCKET_SET` 这类全局单例在并发 host test 中互相污染。
+### 2.1 旧测试的覆盖去向
 
-### 2.2 路由表
+基线为 `1d225ed3aa` 中的 `standard/system/network`。下表按原目录列出需要保留的行为。新套件使用独立网络空间和真实虚拟对端，避免依赖宿主网关或全局地址。
 
-路由表测试位于 `router.rs`，直接构造 `Rule` 与 `RouteTable` 验证最长前缀、metric、源地址和设备绑定过滤。它们是多网卡选路的最低层契约，失败时应先修正规则实现，而不是调整上层集成测试预期。
-
-| 测试 | 覆盖点 |
+| 原目录 | 当前入口和验证边界 |
 | --- | --- |
-| `route_lookup_uses_longest_prefix` | 最长前缀优先，`10.0.1.0/24` 优先于默认路由 |
-| `route_lookup_uses_metric_for_same_prefix` | 同前缀按 metric 小者优先 |
-| `route_lookup_keeps_stable_order_for_equal_metric` | 同前缀、同 metric 时保持插入顺序 |
-| `route_lookup_skips_unusable_interface` | `select_route_if()` 可通过闭包跳过不可用接口 |
-| `default_routes_only_reports_zero_prefix_ipv4_rules` | `default_routes()` 只导出 IPv4 `0.0.0.0/0` 规则 |
-| `no_route_does_not_count_interface_tx_dropped` | IP 层无路由不错误归入某个网卡 `tx_dropped` |
-| `stats_reflects_current_counters_after_counting` | `NetDevStats` 快照反映累计原子计数 |
+| `socket-creation` | `linux-socket` 检查协议族、类型与错误优先级 |
+| `shutdown-unconnected`、`riscv64-regression-test-unix-stream-eof` | `host-network` 检查未连接关闭、错误参数和本地流的尾数据与 EOF。特定架构仍需在该架构启动验证 |
+| `udp`、`udp-connected-peer-filter`、`ip-mtu-discover-udp-flush` | `host-network` 检查来源过滤、空数据报、MTU 策略和发完即关，`linux-udp-splice` 另查拼接与校验 |
+| `test-unix-scm-credentials`、`test-unix-scm-rights` | `host-network` 和 `link-control` 检查本地凭据及跨网络空间传递套接字 |
+| `tun-tap-abi` | `link-control` 检查模板命名、共享描述符挂接、持久化重连、删除、多队列切换、通道查询、MTU、三层收发和 TAP 二层帧。进入新用户命名空间后，操作原网络空间的未挂接文件返回 `EPERM` |
+| `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、批量请求对齐、成功和失败的确认长度、`NETLINK_CAP_ACK`、设备和地址变更 |
+| `bugfix-recvmmsg-netlink-packet` | `link-control` 检查坏向量、跨页复制、批次次序、非阻塞及首条等待 |
+| `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作、网络空间归属和跨 unshare 的 proc 文件引用 |
+| `c-regression-test-icmp-ping-socket`、`packet-arping`、`proc-net-arp` | `link-control` 检查 Ping 数据报、ARP 对端地址、报文及邻居表的出现与清理 |
+| `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
+| `net-events` | `host-network/src/tracing.c` 核对六项事件的编号、格式、启停和收发记录。用例需要独占跟踪缓冲区，恢复开关并清理记录。重新启用中断和背压事件只在实际出现时检查其字段 |
 
-这些测试对应多网口 route decision 的核心排序规则：最长前缀、metric、稳定顺序和接口可用性过滤。有界队列与 RX 背压的对应回归不在 `router.rs`，而是位于 `queue_runtime/tests.rs` 的
-`spsc_ring_is_bounded_and_preserves_move_order` 和
-`detached_rx_releases_ring_backpressure_before_recycling_dma`。
+### 2.2 其他系统的调用方
 
-### 2.3 DHCP 地址状态
+```bash
+cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case net-http
+cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case net-unix-path
+cargo xtask axvisor test qemu --arch aarch64 -c qemu/aarch64/virtio-net-peer-vcpus
+```
 
-DHCP 地址状态测试位于 `service.rs`，验证 lease 提交或清理时 smoltcp 地址、接口快照、路由和 DNS 来源保持同步。测试应覆盖 ACK、NAK、更新与删除等确定状态转换，防止控制面出现部分更新。
+`net-http` 同时运行宿主 HTTP、UDP 回显与 IPv6 回环。回环连接核对 `std` 和 `ax-std` 的两端地址、短地址输出、TCP 写端关闭后的反向收发以及 UDP 查看后再接收。外部回显仍要核对来源和数据内容。Unix 地址路径和虚拟机之间的网卡测试分别使用自己的入口。
 
-| 测试 | 覆盖点 |
+## 3. 回环延迟
+
+用四核 x86_64 QEMU 测量 8 字节请求往返。测试只保留一个在途请求，TCP 两端都启用 `TCP_NODELAY`，UDP 保留数据报边界。每个协议在同一连接或套接字上运行三轮，每轮预热 200 次，逐次检查序号后统计 2,000 次测量的 P50 与 P99。输出的单位是纳秒。
+
+```bash
+cargo xtask benchmark --os starry --test loopback-latency
+cargo xtask benchmark --os linux --test loopback-latency
+```
+
+Linux 对照默认使用镜像清单的内核。对照固定版本时，在 `--os linux` 命令后加 `--linux-kernel /path/to/bzImage`，并核对串口的 `LINUX_KERNEL_RELEASE`。内核需要内置 NVMe、ext4 和串口控制台支持。选择的运行内核与第 2 节中固定的上游用例版本分别记录。
+
+对照两个版本时要固定客户机配置、宿主可运行的 CPU 集合和编译参数，交替启动同一个程序。报告每轮结果并记录宿主负载。QEMU 的调度抖动会影响尾延迟，性能数据不作为主持续集成的通过门槛。
+
+## 4. VirtIO 多队列
+
+`tests/benchmarks/starry/qemu/virtio-net-mq/run.sh` 在临时 Linux 网络空间中创建四队列 TAP。客户机使用四个 CPU，关闭 vhost，32 个 UDP 套接字分别发送 200 个带流编号和序号的数据报。宿主检查每条流的次序并回送原文，客户机逐字节比较。随后客户机在 IPv4 和 IPv6 连接上各发送 1 MiB 递增序号，再分别关闭写端。宿主对每条连接核对全部字节和 EOF 才回传确认。脚本退出后由内核回收该空间中的 TAP 和地址。
+
+先准备 x86_64 的 Alpine 本地镜像集并设置 [TGOS_PREBUILT_ASSETS_DIR](../../ci/publishing/containers.md)。隔离空间无法访问外网，宿主需要已有的 Cargo 缓存、QEMU、`ip`、`unshare`、可用的 `/dev/net/tun` 和 `x86_64-linux-musl-gcc`。可以通过 `NET_MQ_CC` 指定编译器。运行脚本时保留完整输出。
+
+```bash
+cargo xtask benchmark --os starry --test virtio-net-mq
+```
+
+三轮都要求四个组在 UDP 阶段分别增加接收、提交、中断和发送校验和卸载计数，最后一次中断与轮询的 CPU 匹配各自的归属。IPv4 和 IPv6 的 TCP 阶段各自至少要有一个组的 `tx_tso` 增加。全程跨核唤醒、接收丢包和校验失败计数均不得增加。
+
+每轮都要核对驱动报告的路由模式、中断源数量和队列实际运行的 CPU，并看到 `NET_MQ_VERIFIED`。
+
+| QEMU 向量数 | 驱动模式 | 中断源数 | 队列归属 |
+| --- | --- | --- | --- |
+| 10 | 独立 MSI-X | 4 | 每对队列各占一个 CPU |
+| 2 | 共享 MSI-X | 1 | 四组共用一个中断亲和域 |
+| 0 | INTx | 1 | 四组共用一个中断亲和域 |
+
+这个测试检查队列归属与数据完整性。物理网卡的 RSS 和 TSO 还需要分别检查实板计数及对端收到的报文。
+
+## 5. 实际设备
+
+`cargo xtask starry test board --board orangepi-5-plus --test-case native-network-smoke` 运行双向传输与路由控制检查。测试脚本在调试文件可读时输出传输前后的 `/sys/kernel/debug/net_queue`。按设备和组对齐记录，比较差值。`net-hardware` 在板上执行只读的 `SIOCETHTOOL` 查询，检查两块网卡的收发校验和、TSO、通道布局和接收环数，再核对每组的归属。通过 `ax-driver/rtl8125-single-tx` 可单独验证两个接收队列共用一个发送队列的配置。
+
+| 观察项 | 能证明什么 |
 | --- | --- |
-| `dhcp_configured_is_true_once_any_interface_has_address` | 多 DHCP 接口中只要任一接口已获得地址，bootstrap 状态即可视为完成 |
-| `interface_address_table_handles_loopback_and_two_ethernet_addresses` | smoltcp `Interface` address list 能同时保存 loopback、eth0、eth1 IPv4 |
+| 两个接收组的 `rx_rss` 都增加 | 两组都收到带硬件哈希的帧 |
+| `owner_cpu` 分布在不同核且各自匹配 `last_irq_cpu` 和 `last_poll_cpu` | 最近一次中断与轮询落在各自的目标核 |
+| `rx_checksum_passed` 和 `rx_checksum_failed` | 描述符报告的校验状态，未知状态另计 |
+| `tx_checksum` 和 `tx_tso` | 驱动接受的卸载请求数量，线上分段仍需接收端确认 |
 
-这组测试防止网络初始化重新退化为“只看第一个网卡”或“接口地址表只能容纳单 Ethernet 地址”的模型。
+默认共享启动只使用一核。单独验证跨核分布时，把 `tests/system/starry/board/orangepi-5-plus/build-aarch64-unknown-none-softfloat.toml` 复制到同级的 `native-network-smoke/` 子目录，设置 `max_cpu_num = 8` 和 `log = "Info"`。避免覆盖已有的本地配置。只跑这项板测，并核对启动日志的 `network queue assignment` 和调试文件中的实际 CPU 编号。跑完移除本次创建的副本，恢复共享启动。
 
-### 2.4 TCP 设备绑定
-
-TCP 设备绑定测试位于 `tcp.rs`，检查具体本地地址、`SO_BINDTODEVICE` 和路由结果如何约束 connect、listen 与 readiness。测试重点是拒绝不匹配接口，而不是仅确认正常主接口可以连接。
-
-| 测试 | 覆盖点 |
-| --- | --- |
-| `tcp_info_reports_default_socket_metrics` | `TCP_INFO` 在 closed socket 上返回稳定默认字段 |
-| `connect_preserves_bound_interface` | TCP bind 到具体本地地址后，connect 不会被 peer route 改写绑定接口 |
-| `connect_uses_peer_route_when_unbound` | wildcard bind 的 TCP connect 根据目的地址 route decision 选择接口 |
-| `connect_rejects_unroutable_bound_device` | 显式绑定到不可达接口后，connect 返回错误并保留原绑定 |
-
-这组测试覆盖 `SO_BINDTODEVICE` 和本地地址推导出的 `DeviceBinding` 对 TCP connect 的影响。
-
-### 2.5 UDP 设备绑定
-
-UDP 设备绑定测试位于 `udp.rs`，验证 connected 与 unconnected datagram 在显式接口约束下选择本地地址和出口。用例还需要区分 bind endpoint、peer endpoint 与每次 sendto 目标，避免把 TCP 的连接语义错误套用到 UDP。
-
-| 测试 | 覆盖点 |
-| --- | --- |
-| `connect_preserves_bound_interface` | UDP bind 到具体本地地址后，connect 不会改写绑定接口 |
-| `connect_uses_peer_route_when_unbound` | wildcard bind 的 UDP connect 根据目的地址 route decision 选择接口 |
-| `connect_rejects_unroutable_bound_device` | 显式绑定到不可达接口后，connect 返回错误并保留原绑定 |
-
-UDP 的测试与 TCP 对齐，重点是 datagram socket 的 connected peer 不应破坏本地地址绑定语义。
-
-### 2.6 UDP 绑定表
-
-UDP 绑定 side table 测试位于 `wrapper.rs`，覆盖 wildcard 与具体地址冲突、设备约束以及 `SO_REUSEPORT` 组规则。`SO_REUSEADDR` 只保存选项而不会跳过 side table，相关负向用例应保持这一实现边界。
-
-| 测试 | 覆盖点 |
-| --- | --- |
-| `udp_bind_rules_allow_distinct_specific_addresses` | 相同端口可绑定到不同具体本地地址；相同地址冲突；wildcard 与具体地址冲突 |
-| `udp_bind_rejects_specific_after_wildcard` | 已存在 wildcard bind 时拒绝后续具体地址 bind |
-| `udp_reuseport_group_shares_a_port_while_plain_binders_conflict` | 只有双方 `SO_REUSEPORT` 且 endpoint 完全相同才允许共同绑定 |
-
-这些测试补齐 smoltcp UDP socket 之外的 Linux 风格 wildcard/specific bind 仲裁。
-
-### 2.7 TCP 监听表
-
-TCP 监听表测试位于 `listen_table.rs`，验证 wildcard/具体地址 listener 的查找、SYN child 预创建和 accept queue 生命周期。它们保证单协议核心上的 passive open 语义不会因设备数量增加而复制 listener 或遗漏端口冲突。
-
-| 测试 | 覆盖点 |
-| --- | --- |
-| `allows_same_port_on_distinct_specific_addresses` | 同端口可以在不同具体地址上 listen |
-| `wildcard_listener_conflicts_with_specific_addresses` | wildcard listener 与任一具体地址 listener 冲突 |
-| `reuseport_group_shares_a_listen_endpoint` | reuseport listener 可共享完全相同 endpoint |
-| `plain_listener_rejects_reuseport_join` | 普通 listener 与 reuseport group 不能混合加入 |
-
-这组测试覆盖 per-address listen 的冲突规则，是 wildcard listen、`0.0.0.0:port` 和多本地地址共存语义的基础。
-
-### 2.8 通用选项
-
-通用选项测试位于 `general.rs`，检查 nonblocking、timeout、reuse、设备绑定和 socket identity 的原子读写及默认值。只回显但不影响后端行为的选项也必须被明确识别，不能通过测试一个 setter/getter 就声称完整支持。
-
-| 测试 | 覆盖点 |
-| --- | --- |
-| `device_binding_round_trips_none_and_some_interface` | `DeviceBinding` 在 `GeneralOptions` 中可以从 none 到指定接口再回到 none |
-| `reuse_address_and_reuse_port_are_independent_flags` | 两个 reuse option 独立保存 |
-| `socket_priority_matches_unprivileged_linux_range` | `SO_PRIORITY` 只接受 `0..=6` |
-| `ip_tos_storage_masks_user_controlled_ecn_bits` | `IP_TOS` 清除用户可控 ECN 位 |
-
-queue runtime 与统计还有专门覆盖：protocol generation 测试验证同步 flush 不取得第二 ownership；状态机穷举验证 `MISSED`、rearm window 与 `DISABLED` 不可复活；source affinity 测试验证 shared IRQ 同 CPU、独立 source 可分布；源码契约测试确认 queue executor 没有 periodic timeout。Ethernet 的 padding、ARP deferred frame、malformed frame 和 pending buffer 测试继续验证 `/proc/net/dev` 的 L2 长度/error/drop 口径。`components/net/ax-net/tests/std.rs` 的 6 个 public API 集成测试仅在 `host-test` feature 下构建。
-
-`DeviceBinding` 使用 atomic raw ifindex 保存。独立回读只能说明存储结果；后续应通过绑定后实际选路、连接或收发结果验证能力，按通用功能规则处置已有回读测试。
-
-### DMA 与批次提交回归
-
-`queue_runtime/tests.rs` 覆盖 RX token 消费前不归还、回收 ring 满时保留所有权、
-直接填充 TX DMA buffer，以及提交选项跨 FIFO 重试的保留。检查 frame 内容时也核对
-buffer 地址，避免一次额外复制仍通过相同内容断言。`rd-net` 测试检查 replacement
-分配和 `SubmitError` 返回原 token；RTL8125 测试检查 checksum descriptor 编码及约束。
-`rdif-eth` 的能力组合测试与这两 crate 的完整 host tests 已加入 `tools/ci/std_crates.csv`。
-
-`rx_allocation_failure_recovers_without_disabling_tx` 让该设备的 DMA allocator 暂时失败，
-检查丢包重投、RX/TX 恢复、drop 计数、replacement 数量上限及上限后的 token 复用。
-loopback 和 Ethernet 的 raw UDP 回归同时覆盖零值与指定 checksum，Ethernet 还覆盖
-短帧 padding 和无需 padding 的长度；原传输层字节与提交选项必须保持不变。`stack_tcp_and_udp_emit_complete_software_checksums`
-通过实际 smoltcp Interface 发送 TCP SYN 和 UDP，验证普通 socket 仍输出有效 checksum。
-
-Router fanout 回归在广播和 IPv6 组播路径同时模拟成功、连续 `Again`、先恢复的出口及
-永久错误，检查原包保留、成功出口不重发、无进展时不空转，以及下一包重新遍历出口。
-Ethernet 发送回归检查 IPv4/IPv6 组播 MAC、有限广播和子网广播，并验证这些路径在
-回压后重试时不进入 ARP、不改写 IP payload 或请求 checksum 卸载。
-
-板端验证还需要确认每轮退出前的 `flush()` 真正推动已发布发送、replacement refill
-不会饿死 RX，以及接收端数据正确；显式驱动 checksum 请求需单独验证。Orange Pi 5 Plus 的 HTTP 流式吞吐矩阵
-使用 `tests/benchmarks/starry/network-throughput/network-bench.sh`，通过 ostool-server 的
-HTTP 网络测试端口 3000 运行单流、双向和多流矩阵；每日任务显式选择
-`--board-config board-orangepi-5-plus.toml`。记录构建提交、FIT 与脚本 SHA-256、链路速率、
-每轮上传及下载的终态、字节数和吞吐量。吞吐数据单独记录，
-不能替代 token 生命周期与 IRQ 状态机断言。
-
-## 3. Starry 系统测试
-
-Starry 系统测试在 QEMU 中运行真实用户态程序和 syscall 路径，覆盖单元测试无法观察的 ABI 编解码、fd 生命周期和 proc/netlink 输出。测试分组位于 `tests/system/starry/qemu/standard/system`，应通过 xtask 入口运行以保持镜像、参数和成功正则一致。
-
-2026-09-14 的 LTP 迁移允许部分覆盖，并在
-`tools/ci/ltp-syscalls/migration.csv` 记录未承接的行为。
-原 `bugfix-bug-proc-comm-tcp-partial-send` 已由 `prctl05` 部分替代，仅承接线程名与
-proc comm 内容一致性；其填满 socket、排空部分接收窗口后检查非阻塞 TCP 短发送的
-断言随原程序清理，不再由该项提供。
-
-### 3.1 运行方式
-
-完整 QEMU system 组会构建 Starry、启动 QEMU 并按 case 配置执行用户态测试，适合验证网络改动的主要 ABI 回归。定向调试时可以缩小 case，但最终仍应回到相同 xtask 流程，避免原生命令遗漏 feature 或运行参数。
-
-```bash
-cargo xtask starry test qemu --arch riscv64 -c qemu-smp1/system
-```
-
-常用跨架构回归：
-
-```bash
-cargo xtask starry test qemu --arch riscv64
-cargo xtask starry test qemu --arch loongarch64
-```
-
-system 测试使用 Starry guest 内的 Linux 用户态程序验证 syscall/ABI 层。网络相关用例主要覆盖以下几类。
-
-### 3.2 Socket 数据面
-
-Socket 数据面用例从 Starry 用户态调用真实 syscall，覆盖连接、收发、poll 和选项语义，再由 `ax-net` 与 smoltcp 完成协议推进。表中的测试位置用于定位失败属于 syscall 翻译、socket backend 还是底层数据路径。
-
-| 测试 | 位置 | 覆盖点 |
-| --- | --- | --- |
-| LTP `socket01`、`socketpair02` | `tests/system/starry/qemu/standard/system/ltp` | 套接字创建、类型错误和 Unix socketpair 参数 |
-| LTP `recvmsg02` | `tests/system/starry/qemu/standard/system/ltp` | IPv6 UDP 的 `recvmsg(MSG_PEEK)` 返回非负值 |
-| LTP `epoll_wait01` | `tests/system/starry/qemu/standard/system/ltp` | pipe LT 读写就绪、fd 与事件位；不承接原 TCP send 后对端 EPOLLET 通知 |
-| `test-tcp-napi-runtime` | `tests/system/starry/qemu/standard/system/test-tcp-napi-runtime` | blocking/nonblocking connect+accept、send/recv、poll/epoll、peer close、socket wait 的 signal/EINTR |
-| `ip-mtu-discover-udp-flush` | `tests/system/starry/qemu/standard/system/network` | `IP_MTU_DISCOVER` 读回和 UDP send 后立即 close 的交付 |
-| `c-regression-test-icmp-ping-socket` | `tests/system/starry/qemu/standard/system/network` | IPv4 ICMP ping datagram socket |
-
-原 `syscall-test-socket-dataplane` 和 `syscall-test-so-reuseport` 已退出，未被 LTP 接管的断言见 `tools/ci/ltp-syscalls/migration.csv`。
-
-Socket 数据面表覆盖真实 syscall 到 smoltcp 的主路径，但不检查管理接口是否读取同一控制面。下一节通过 ioctl、netlink 与 procfs 补充这些只读和运行期更新视图。
-
-### 3.3 Linux 管理 ABI
-
-Linux 管理 ABI 用例验证 ioctl、rtnetlink 和 procfs 是否观察到同一份 `NetControl` 与设备统计快照。这里不仅检查结构体编码，还要确认运行期地址更新会实际改变路由和后续发包行为。
-
-| 测试 | 位置 | 覆盖点 |
-| --- | --- | --- |
-| `netlink-getlink` | `tests/system/starry/qemu/standard/system/network` | `RTM_GETLINK`、`SIOCGIFTXQLEN`、link 属性 |
-| `netlink-getaddr` | `tests/system/starry/qemu/standard/system/network` | `RTM_GETADDR`、loopback address、link/address dump |
-| `c-regression-test-netlink-rtnetlink` | `tests/system/starry/qemu/standard/system/network` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
-| `proc-net-arp` | `tests/system/starry/qemu/standard/system/network` | `/proc/net/arp` 格式和真实 device 字段 |
-| `tun-tap-abi` | `tests/system/starry/qemu/standard/system/network` | `/dev/net/tun` 的 ioctl、设备生命周期与数据边界；通过 `-c qemu/system/tun-tap-abi` 选择 |
-| `syscall-test-procstats` | `tests/system/starry/qemu/standard/system/fs` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
-
-管理 ABI 表要求多个接口共享 `InterfaceId` 和状态来源，能够捕获结构编码正确但数据源分裂的问题。AF_PACKET 使用二层地址与 frame 语义，因此需要在相同身份基础上另行验证。
-
-LTP `ioctl03` 接管的是未附接 TUN 设备的 `TUNGETFEATURES` 检查。设备装配、未附接读写、
-其余 ioctl 和数据面边界仍由 `tun-tap-abi` 验证；应用侧 `tun-echo` 只验证自身的三层收发场景，
-不替代这组系统 ABI 断言。
-
-原 `syscall-test-netlink-recvmsg` 已部分迁移到 LTP `recvmsg02`，仅检查 IPv6 UDP 的
-`MSG_PEEK` 调用返回非负值。它不保留原 netlink 的消息消费、截断及错误边界；上游
-内容不匹配分支也会报告通过，因此该项不能作为消息内容正确的证明。
-
-### 3.4 AF_PACKET
-
-AF_PACKET 测试关注接口选择、二层地址和 frame 收发，与普通 `SocketOps` 的 IP 数据路径不同。用例需要同时核对 `sockaddr_ll`、ifindex 转换和 Starry packet socket 的 namespace 可见性，避免只验证模拟返回值。
-
-| 测试 | 位置 | 覆盖点 |
-| --- | --- | --- |
-| `packet-arping` | `tests/system/starry/qemu/standard/system/network` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
-
-Unix 辅助数据回归包括 `test-unix-scm-rights`，位于
-`tests/system/starry/qemu/standard/system/`。原 `socket-timestamp` 已退出，时间戳投递和读取断言未被 LTP 接管。原 `test-unix-msg-peek` 和
-`test-unix-cmsg-byte-marks` 迁移到 LTP `recvmsg02`。该用例验证 IPv6 UDP 的
-`MSG_PEEK` 调用返回非负值。原来的 Unix 消息内容、流字节偏移和辅助数据断言随原程序退出。
-原 `bugfix-unix-passcred` 已部分迁移到 LTP `getsockopt02`，只承接 `SO_PEERCRED` 的
-对端 PID 检查；其 `SO_PASSCRED`/`SCM_CREDENTIALS` 自动投递、PID namespace 映射等
-断言未被该用例保留。
-
-原 `syscall-test-seqpacket` 已部分迁移到 LTP `socketpair02`，仅检查 STREAM socketpair
-的 `CLOEXEC`/`NONBLOCK` 标志置位；原 SEQPACKET 的记录边界、截断、PEEK、EOF 和
-`SCM_RIGHTS` 等断言不再由该程序提供。
-
-这些 system 测试验证的是 Starry Linux ABI 层是否正确使用 `ax_net::interfaces()`、`InterfaceId`、`arp_entries()` 和 socket facade。它们不替代 `ax-net` crate 单元测试；两者覆盖层级不同。
-
-### 3.5 E1000 SMP4 queue runtime
-
-`qemu-e1000/system` 是独立的 x86_64 分组，使用 `ax-driver/intel-net`、四个 vCPU 和一块 QEMU E1000，避免默认 virtio-net 掩盖 E1000 的 IRQ、mask/rearm 与 queue-0 poll group 路径。
-
-```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu-e1000/system
-```
-
-guest 用例 `test-e1000-napi-runtime` 等待 DHCP，然后 fork 两个进程并发从 QEMU user-network gateway 下载 payload。每个进程必须读取并逐字节校验完整的 4 MiB body；成功标记为 `E1000_NAPI_TEST_PASSED`。这能捕获只完成 DHCP、短包可用但 burst 期间 IRQ 未正确 rearm，或者两个 socket 并发时 queue/protocol generation 停止推进的问题。
-
-rootfs 参数补全按 `-device` 的 `netdev=net0` 连接关系识别已有网卡，而不是维护 virtio/E1000 型号白名单。`ensure_disk_boot_net_preserves_custom_network_device_bound_to_net0` 固定该契约，防止测试配置被额外注入同名默认 NIC 后在 QEMU 启动前失败。
-
-### 3.6 队列诊断出口
-
-`qemu/system/net-queue` 读取 `/sys/kernel/debug/net_queue`：每条记录必须解析出 16 个
-字段，接口名必须同时出现在 `/proc/net/dev`，owner CPU 必须落在在线 CPU 集合内；测试
-镜像的四种 QEMU 配置都挂了网卡，因此找不到非 loopback 接口或找不到任何 group 记录
-都判失败。该用例证明记录格式完整，并在真实内核里走通从 group 建立到 debugfs 输出的
-装配链路。
-
-它不校验身份取值（单网卡下发现序与发布序同为 0，取值不可区分），也不区分多设备下的
-接口归属；身份配对、接口映射与计数口径由 `ax-net` 的 crate 单元测试在构造的运行时上
-验证，渲染列序由 `starry` 的 `net_queue_tests` 验证。builder 写入身份与
-`init_network` 产出发布序这两处取值目前没有自动证据，只有真实的多设备运行时才能暴露
-错位。
-
-```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/system/net-queue
-```
-
-四种 QEMU 配置的 virtio-net 环境都报告 `groups=1 interfaces=1`，成功标记为
-`NET_QUEUE_PASSED`。
-
-### 3.7 网络事件出口
-
-`qemu/system/net-events` 读取 `/sys/kernel/debug/tracing/events/net/` 下的六个事件目录：每个事件的
-`id` 必须可读、`format` 必须声明文档化字段；启用后向 QEMU 用户态网络网关发送数据报驱动真实队列轮询与协议
-推进（loopback 流量不经过物理队列，不能用），流量驱动的四个事件（`queue_poll_round`、`tx_submit`、
-`rx_publish`、`proto_yield`）必须在 `trace` 缓冲里出现自洽记录（结果码在取值范围内、工作量不超过预算、
-owner CPU 落在在线集合内、帧长与待办标志取值合法）。四个事件由不同边界产生，因此等待条件是「全部出现或
-有界超时」，而不是只看最早出现的 `queue_poll_round`；关闭、清空缓冲并对同样流量等待同样长的时间后，六个
-事件都不得再出现新记录。
-`queue_rearm` 的非空闲结局与 `queue_backpressure` 需要设备真的竞态或真的忙，QEMU 下不保证触发，
-这两个事件在本用例中只验证可发现、`format` 与关闭后无记录；它们的语义由 `ax-net` 单元测试覆盖
-（rearm 的四种结局、背压的 TX 提交重试、TX 提交链路不可用、RX 补投重试，以及永久拒绝不产生记录）。
-事件的触发与字段契约见[网络事件](events.md)。
-
-```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/system/net-events
-```
-
-四种 QEMU 配置都在真实流量下读到 `queue_poll_round` 记录并通过，成功标记为 `NET_EVENTS_PASSED`；
-每轮读到的记录数取决于该轮触发了几次队列轮询（观察到 2 至 12 条）。`proto_yield` 的记录数取决于协议
-执行器的预算判定：轻载下每个唤醒周期至多一条。
-
-附着链路的 eBPF 冒烟是独立 app `apps/starry/ebpf/net_queue_poll`：它按 `PERF_TYPE_TRACEPOINT` 附着该
-事件并读回记录，只证明 `load → attach → enable → read` 连通，不定义事件语义。
-
-## 4. 双网卡集成测试
-
-`apps/starry/qemu/dual-net` 是双网卡集成测试，用于验证多设备初始化、双 DHCP、route table、接口绑定、并发收发和较大 APK 下载校验。它是 Starry app 级 QEMU 场景，不属于 `tests/system/starry` system 分组。
-
-### 4.1 运行方式
-
-双网卡 case 由 Starry xtask 读取 `qemu-smp1/system` 配置并注入两块网卡及测试脚本。运行前可以先列出 case 确认选择器命中，再执行定向命令；这样可以区分配置发现失败和 guest 内网络断言失败。
-
-```bash
-cargo xtask starry app list --kind qemu | rg "qemu/dual-net"
-```
-
-运行 riscv64：
-
-```bash
-cargo xtask starry app qemu -t qemu/dual-net --arch riscv64
-```
-
-运行 aarch64：
-
-```bash
-cargo xtask starry app qemu -t qemu/dual-net --arch aarch64
-```
-
-运行 x86_64：
-
-```bash
-cargo xtask starry app qemu -t qemu/dual-net --arch x86_64
-```
-
-运行 loongarch64：
-
-```bash
-cargo xtask starry app qemu -t qemu/dual-net --arch loongarch64
-```
-
-QEMU 配置：
-
-| 架构 | 配置文件 |
-| --- | --- |
-| aarch64 | `apps/starry/qemu/dual-net/qemu-aarch64.toml` |
-| loongarch64 | `apps/starry/qemu/dual-net/qemu-loongarch64.toml` |
-| riscv64 | `apps/starry/qemu/dual-net/qemu-riscv64.toml` |
-| x86_64 | `apps/starry/qemu/dual-net/qemu-x86_64.toml` |
-
-case 表确认选择器、架构和分组位置，实际网络含义仍由 QEMU 设备参数与 guest 地址共同决定。拓扑章节把这些运行参数展开为两条可区分的数据路径，便于核对测试是否真正使用双网卡。
-
-### 4.2 拓扑
-
-双网卡场景为 guest 提供两个独立 Ethernet 设备和可区分的远端网络，用来验证 metric、源地址和 `SO_BINDTODEVICE` 是否真正影响 `Router::dispatch()`。拓扑中的地址角色必须与 QEMU 参数和 guest 检查脚本保持一致，否则测试可能退化为同一路径上的重复连通性检查。
-
-```text
-guest eth0
-  -> virtio-net-pci net0
-  -> QEMU user net 10.0.2.0/24
-  -> DHCP address 10.0.2.15
-  -> host gateway 10.0.2.2
-
-guest eth1
-  -> virtio-net-pci net1
-  -> QEMU user net 10.0.3.0/24
-  -> DHCP address 10.0.3.15
-  -> host gateway 10.0.3.2
-
-host HTTP server
-  -> 127.0.0.1:18382 on host
-  -> exposed through each QEMU user net gateway
-  -> payload size 1 MiB, byte value 68
-
-Alpine APK repositories
-  -> accessed from guest through QEMU user networking
-  -> apk fetch -R downloads package files and dependencies
-  -> apk verify + sha256sum -c validates downloaded files
-```
-
-`qemu-*.toml` 会启动 host HTTP server：
-
-```toml
-[host_http_server]
-bind = "127.0.0.1"
-port = 18382
-body_size = 1048576
-body_byte = 68
-```
-
-guest 启动后自动执行：
-
-```text
-/usr/bin/dual-net-tests.sh
-```
-
-脚本来自 `apps/starry/qemu/dual-net/c/dual-net-tests.sh`。`prebuild.sh` 会安装 `curl`，`CMakeLists.txt` 会把 `curl` 和 `dual-net-tests.sh` 安装进 guest rootfs。`apk` 和 `sha256sum` 来自 Alpine rootfs 的基础工具集。
-
-### 4.3 Guest 检查项
-
-`dual-net-tests.sh` 在 guest 内从接口、路由、绑定和并行收发四个角度验证双网卡行为，并把每个断言的失败输出保留给宿主测试框架。检查项必须依赖两个不同接口和远端地址，才能证明 Router 的多设备路径而非单接口连通性。
-
-- `ifconfig eth0` 或 `ip addr show eth0` 能看到 `10.0.2.15`。
-- `ifconfig eth1` 或 `ip addr show eth1` 能看到 `10.0.3.15`。
-- `curl --interface eth0 http://10.0.2.2:18382/payload.bin?...` 能下载至少 1 MiB。
-- `curl --interface eth1 http://10.0.3.2:18382/payload.bin?...` 能下载至少 1 MiB。
-- 串行下载完成后，再并发从 eth0/eth1 下载。
-- `apk update` 能从 guest 访问 Alpine APK repository。
-- `apk fetch -R -o /tmp/dual-net-apk-fetch python3` 能下载 `python3` 及依赖包。
-- `apk update` 和 `apk fetch` 默认最多重试 3 次，避免外部 mirror 或 QEMU user networking 的短暂抖动导致误报。
-- 下载到本地的 `.apk` 总大小必须不少于 8 MiB。
-- 每个 `.apk` 必须通过 `apk verify`。
-- 生成下载文件的 sha256 清单后，必须通过 `sha256sum -c` 回读校验。
-
-成功输出包含：
-
-```text
-DUAL_NET_ETH0_ADDR_OK
-DUAL_NET_ETH1_ADDR_OK
-DUAL_NET_FETCH_ETH0_SINGLE_MS=... BYTES=1048576
-DUAL_NET_FETCH_ETH1_SINGLE_MS=... BYTES=1048576
-DUAL_NET_FETCH_ETH0_PARALLEL_MS=... BYTES=1048576
-DUAL_NET_FETCH_ETH1_PARALLEL_MS=... BYTES=1048576
-DUAL_NET_APK_FETCH_MS=... BYTES=... PACKAGES=... PACKAGE=python3
-DUAL_NET_TEST_PASSED
-```
-
-失败输出以以下格式开始：
-
-```text
-DUAL_NET_TEST_FAILED: ...
-```
-
-guest 检查代码在同一 case 中验证接口、路由、绑定和并行请求，失败会保留对应命令输出。覆盖范围总结这些断言跨越的实现层，并指出它们不等同于压力或板卡测试。
-
-### 4.4 覆盖范围
-
-`dual-net` 覆盖从 runtime 设备注册、控制面 route metric 到 socket 设备绑定和并行数据面的完整链路。它不替代协议压力或物理板卡测试，但能够捕获接口列表正确而实际 TX 仍固定走单设备的集成错误。
-
-- runtime 能收集两张 virtio-net 设备。
-- `NetworkConfig` 默认 DHCP 策略能应用到未显式配置的 Ethernet 接口。
-- `eth0` 和 `eth1` 能通过独立 DHCP 获取不同网段地址。
-- route table 同时存在 `10.0.2.0/24` 和 `10.0.3.0/24` connected route。
-- `curl --interface` 通过 Linux ABI 映射到接口绑定，限制 route lookup。
-- 串行和并发下载验证独立 poll group、SPSC frame/token pipeline 与唯一 protocol executor 可以持续推进。
-- `apk fetch -R` 下载较大的包集合并写入磁盘，验证较长 TCP 流、DNS、默认路由和文件写入路径的组合稳定性。
-- `apk verify` 验证 APK 内置签名/完整性元数据，`sha256sum -c` 验证落盘文件再次读取后的内容一致性。
-
-覆盖列表说明双网卡 case 同时验证控制面与真实 TX 路径，任一环节缺失都会降低测试价值；case 的双网卡与并行传输构件目前没有等价静态断言，修改配置时需要人工核对拓扑与 guest 检查项。
-
-### 4.5 rootfs 网卡结构自检
-
-`tools/axbuild/src/rootfs/qemu/tests.rs` 中的 `ensure_disk_boot_net_preserves_custom_network_device_bound_to_net0` 固定 rootfs 参数补全与自定义网卡的交互契约：
-
-- QEMU 配置已包含绑定到 `net0` 的自定义网卡（如 E1000）时，补全逻辑只替换 rootfs 驱动器，不重复注入同名默认 NIC。
-- 补全按 `-device` 的 `netdev=net0` 连接关系识别已有网卡，而不是维护 virtio/E1000 型号白名单。
-
-该测试保证 `dual-net`、`qemu-e1000` 这类自定义网卡 case 在 rootfs 补全后、QEMU 启动前仍保持原网络拓扑；`dual-net` 自身的双接口与并行下载构件依赖人工评审保持。
-
-## 5. 常见失败定位
-
-失败定位应从测试输出中的首个具体断言出发，再映射到配置、控制面、socket 或设备层，不应只根据最终汇总标记修改正则。以下小节把常见症状与代码锚点和检查命令对应起来，便于保留可重复的根因证据。
-
-### 5.1 双网卡测试失败
-
-`DUAL_NET_TEST_FAILED` 是集成脚本汇总标记，必须结合此前输出的接口、路由和具体连接断言定位根因。下表按可观察现象给出优先检查点，避免通过放宽成功正则掩盖配置或选路错误。
-
-| 现象 | 优先检查 |
-| --- | --- |
-| `eth1 did not get 10.0.3.15` | 第二个 virtio-net 是否被 runtime 收集；默认 DHCP 是否应用到未显式配置接口；DHCP packet ingress `InterfaceId` 是否分发正确 |
-| eth0 成功、eth1 curl 失败 | `SO_BINDTODEVICE` / `curl --interface` 是否映射到 eth1；route table 是否有 `10.0.3.0/24` connected route |
-| 串行成功、并发失败 | 目标 group 是否被正确 schedule；SPSC 是否 backpressure；protocol generation 是否持续完成 |
-| 下载字节数小于 1 MiB | TCP receive/send readiness、host HTTP server 暴露、QEMU user net 或 curl 超时 |
-| `apk fetch too small` | APK package 依赖集合是否变化；`APK_STRESS_MIN_BYTES` 是否需要随 Alpine 版本调整 |
-| `apk verify failed` 或 `sha256sum -c` 失败 | 长连接下载、TCP 重组、文件写入或读回路径存在数据损坏 |
-| `apk update` 失败 | guest 默认路由、DNS、外网连通性、Alpine mirror 可达性 |
-| 出现 `DUAL_NET_RETRY` 后最终通过 | 外部 APK 下载路径发生过短暂 I/O error，但最终文件完整性校验通过 |
-| QEMU timeout | 是否缺少 `curl`、`ip`、`ifconfig`；shell init command 是否执行到 `DUAL_NET_TEST_PASSED` |
-
-故障表将汇总标记拆回接口、路由、绑定和远端服务等具体观察点。若 Starry 分组框架只报告最终失败模式，下一节说明如何从更早的 test binary 输出恢复原始断言。
-
-### 5.2 分组测试失败
-
-`cargo xtask starry test qemu` 的汇总输出可能只显示匹配到失败模式。定位时应查更早的 test binary 输出：
-
-```bash
-rg -n "STARRY_GROUPED_TEST_FAILED|FAIL:|panic|assert|test-socket|netlink-get(link|addr)" target -g "*.log"
-```
-
-排查顺序：
-
-1. 找到第一个打印 `FAIL:` 的 test binary。
-2. 确认是否是网络 testcase，还是其它系统测试间接受网络超时影响。
-3. 对照该 testcase 的源码，确认失败发生在 syscall 返回值、超时、内容不匹配还是权限语义。
-4. 如果 riscv64 和 loongarch64 都失败，优先怀疑协议栈/ABI 逻辑；如果只在单架构失败，再检查原子、调度和定时器。
-
-分组失败排查列表要求回到具体 test binary 输出和 case 配置，而不是修改汇总正则。路由缺失是其中最常见的网络状态错误，需要从接口、地址与共享规则逐层定位。
-
-### 5.3 路由缺失
-
-`no route to destination` 表明 socket 预选路或 Router dispatch 没有找到满足目标、源地址与设备绑定的规则。排查时应同时查看接口 IPv4 快照和 default/connected route，确认 DHCP 或静态提交已经更新同一 `SharedRouteTable`。
-
-- DHCP 未完成，接口没有 IPv4。
-- default route 没有提交。
-- 接口 flags 不包含 `UP`。
-- socket 被 `SO_BINDTODEVICE` 限制到不匹配接口。
-- smoltcp 选择的源地址和 route table 中的接口源地址不一致。
-
-建议打印：
-
-```rust
-info!("interfaces: {:?}", ax_net::interfaces());
-info!("routes: {:?}", ax_net::default_routes());
-info!("dns: {:?}", ax_net::dns_servers());
-```
-
-路由缺失示例强调测试应断言结构化 route decision，而不是解析源码或仅匹配日志。地址冲突需要转向 TCP/UDP side table 和 reuse 条件，属于另一类状态仲裁问题。
-
-### 5.4 地址冲突
-
-`address already in use` 来自 TCP/UDP 端口仲裁或重复接口配置，需要区分 wildcard、具体地址、设备绑定和 reuse 组合。排查应先核对 side table 中参与者的完整 bind key，再判断是否是测试清理遗漏或实现错误。
-
-- 是否已有 wildcard bind 占用同一端口。
-- 是否已有具体地址 bind 与新 bind 冲突。
-- TCP listen 是否被 `ListenTable` 的 wildcard/specific 规则拒绝。
-- 共同绑定是否由所有参与者都设置 `SO_REUSEPORT`，且 address/port 完全相同；`SO_REUSEADDR` 不会跳过 side table。
-- 绑定具体本地地址时，该地址是否属于当前接口 registry。
-
-地址冲突排查列表区分真实端口占用、reuse 规则和测试清理问题，修复应落在最低层可复现契约。接口视图不一致则属于数据源或 ABI 过滤问题，需要使用 `InterfaceId` 交叉核对多个接口。
-
-### 5.5 接口视图不一致
-
-AF_PACKET、ioctl、netlink 与 procfs 视图不一致通常意味着某个 ABI 路径绕过了 `ax-net` 快照或使用了不同 namespace 过滤。应以 `InterfaceId` 为共同身份逐项比对名称、地址、flags 和统计，而不是依赖列表顺序。
-
-- `SIOCGIFINDEX` 是否来自 `InterfaceId::to_linux_ifindex()`。
-- `RTM_GETLINK` 是否遍历同一份 `ax_net::interfaces()`。
-- `sockaddr_ll.sll_ifindex` 是否能通过 `InterfaceId::from_linux_ifindex()` 反查接口。
-- namespace 可见性过滤是否导致接口在某条路径可见、另一条路径不可见。
-
-接口视图排查列表要求 ioctl、netlink、procfs 和 AF_PACKET 共享同一接口身份与控制面快照。当前限制章节说明即使这些一致性测试通过，仍有哪些协议、硬件和并行场景未被覆盖。
-
-## 6. 当前限制
-
-测试限制说明哪些结论尚不能从当前自动化覆盖中推出，并把协议功能缺口与测试基础设施缺口分开。维护时优先复用或增强已有完整功能验证，仅在缺少独立行为证明时新增；QEMU 或物理板卡用于补充真实运行时证据，不逐参数、内部转换或配置实例拆测。
-
-### 6.1 测试覆盖限制
-
-当前测试组合对 route/bind 数据结构和 Starry 常用路径覆盖较强，但对长期运行、真实硬件中断和高并发压力覆盖有限。以下限制意味着单元测试通过只能证明局部状态机契约，不能推出所有设备和时序组合均已验证。
-
-- crate 单元测试主要覆盖纯 Rust 数据结构和 route/bind 语义，不启动真实 smoltcp 端到端 TCP 会话。
-- `dual-net` 使用 QEMU user networking，不覆盖 tap/bridge、真实 NIC IRQ/DMA、RSS 或多队列网卡。
-- `dual-net` 验证双 DHCP 和接口绑定下载，但不验证 link down/up、热插拔和运行期 route 删除。
-- Starry system 测试覆盖 Linux ABI 观测面，不直接检查 `Router` 内部队列长度或每包分配情况。
-- vsock、DHCP server 和真实板卡 IRQ/DMA 路径仍需要更多专门测试资产；Unix cmsg 已有 system 回归，但 crate 内部单元覆盖仍较少。
-
-覆盖限制列表表明物理 IRQ、长期 lease 和压力场景仍需要板卡或专门测试，不能从 QEMU system 结果推断。协议功能限制进一步界定当前主路径本身尚未承诺的 IPv6 与组播能力。
-
-### 6.2 协议功能限制
-
-协议功能限制来自当前物理 Ethernet 主路径、smoltcp 配置和外围兼容层的共同边界。测试计划应围绕已声明支持的 IPv4、ARP、TCP/UDP/raw 与控制协议编写，不能把编译可用但尚未接入设备路径的能力当作稳定契约。
-
-- IPv6 route、NDP、MLD 和完整 IPv6 socket 语义未作为主路径完善。
-- IGMP/按接口 multicast membership 不完整。
-- DHCP lease renew/rebind、租约过期回收和地址冲突检测仍需继续补齐。
-- DNS 不包含 split DNS、search domain 和完整 `/etc/resolv.conf` 语义。
-- `SO_REUSEPORT` 已支持共同 bind/listen，但 TCP incoming 只选择第一个匹配 listener，没有 Linux reuseport hash/load balancing；完整 Linux TCP option 集合和高级拥塞控制仍不在当前范围。
-
-协议限制列表用于防止为未支持能力编写只检查字符串的伪测试，也提示新增功能需要相应最低层行为覆盖。架构限制则解释现有测试中的性能和并行结果受单协议核心约束。
-
-### 6.3 架构限制
-
-架构限制决定压力测试结果应如何解释：独立 IRQ domain 的 queue/DMA 可以并行，但协议核心和全局 `SocketSet` 仍由单个推进者串行访问。以下约束提示性能回归定位应区分 queue budget、SPSC backpressure、拷贝与 protocol poll，而不是简单归因于某个 driver。
-
-- 协议核心仍是单 smoltcp `Interface + SocketSet`，TCP/UDP 状态机本身不多核并行。
-- 多设备 dataplane 已使用 queue-level NAPI 状态机；当前生产 backend 仍只发布 queue-0 group，未启用 RSS 或真实硬件多队列。
-- DMA RX 已覆盖 token 保留到 smoltcp 消费后的回收，TX 可直接组帧；非 DMA 端口、FIFO 积压以及 socket/user buffer 仍有复制。
-- 不提供用户态端到端 zero-copy；现有 DMA token 测试不能替代真实硬件的 cache maintenance 和 descriptor ordering 验证。
-- Starry network namespace 当前主要是可见性过滤，不是完整 per-namespace network stack。
-
-这些限制使当前测试更适合作为功能与边界回归，而不是完整性能或硬件兼容认证。扩展覆盖时应保持失败可定位、命令可复现，并让新增用例真正编译和运行目标实现。
+Wi-Fi 验收使用 `cargo xtask starry test board --board aka-00-sg2002 --test-case wifi-network-smoke`，由运行环境注入所需凭据。缺少凭据时记录跳过。

@@ -1,6 +1,6 @@
 use core::net::{Ipv6Addr, SocketAddr};
 
-use ax_net::{SocketAddrEx, SocketOps};
+use ax_net_runtime::{SocketAddrEx, SocketOps};
 use linux_raw_sys::net::{AF_INET6, sockaddr, socklen_t};
 
 use super::addr::{SocketAddrExt, socket_addr_ex_for_user_name};

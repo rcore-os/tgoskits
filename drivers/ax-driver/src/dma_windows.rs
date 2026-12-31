@@ -118,23 +118,13 @@ use alloc::{format, vec::Vec};
 use core::num::NonZeroU64;
 
 use dma_api::{DirectWindow, DirectWindows, DmaAddr, DmaPhysAddr};
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 use fdt_edit::PciSpace;
 use rdrive::probe::{
     OnProbeError,
     fdt::{NodeId, NodeType, Phandle},
 };
-#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
+#[cfg(any(test, virtio_mmio_dma))]
 use rdrive::register::FdtInfo;
 
 use crate::binding_resolver::next_dma_parent;
@@ -155,45 +145,15 @@ const MAX_SUPPORTED_CELLS: u32 = 2;
 ///
 /// The declared `#address-cells` of such a node never changes this width, so the
 /// same count is used for every tagged entry.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_ADDRESS_CELLS: u32 = 3;
 
 /// Size cells a PCI bus always uses, as `of_bus_pci_count_cells` reports.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_SIZE_CELLS: u32 = 2;
 
 /// Tag bits that carry the PCI space class (`ss` of `npt000ss`).
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_SPACE_CLASS_MASK: u32 = 0x0300_0000;
 
 /// Tag bits that state a firmware relocation or aliasing of the entry.
@@ -201,46 +161,16 @@ const PCI_SPACE_CLASS_MASK: u32 = 0x0300_0000;
 /// `of_bus_pci_get_flags` never reads them, and no source this resolver relies on
 /// pins their meaning, so a declaration that sets one is refused instead of being
 /// read as a fixed mapping.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_UNINTERPRETED_MASK: u32 = 0xa000_0000;
 
 /// Tag bits the PCI bus binding reserves, which a declaration must leave zero.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_RESERVED_MASK: u32 = 0x1c00_0000;
 
 /// Tag bits that select a bus, device, function and register instead of naming an
 /// address inside the bus.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 const PCI_SELECTOR_MASK: u32 = 0x00ff_ffff;
 
 /// One `(child, parent, length)` entry of a bus `dma-ranges` property.
@@ -271,17 +201,7 @@ impl DmaRange {
 }
 
 /// One PCI bus address a tagged `dma-ranges` entry declares.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 struct PciTaggedAddress {
     /// Space class the tag declares, which fixes the width of the address.
     space: PciSpace,
@@ -289,17 +209,7 @@ struct PciTaggedAddress {
     address: u64,
 }
 
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 impl PciTaggedAddress {
     /// Decodes the tagged child address of one PCI `dma-ranges` entry.
     ///
@@ -395,17 +305,7 @@ struct WindowFragment {
 /// the requester, because that is the only place where a `dma-ranges` entry
 /// describes the requester's own DMA addresses instead of a bridge's view of a
 /// downstream bus.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 struct TaggedBus<'a> {
     /// The bus itself, carried for diagnostics.
     node: NodeType<'a>,
@@ -449,7 +349,7 @@ impl<'a> TranslationStep<'a> {
 /// not read as proof of an identity-mapped bus. A tagged PCI bus is refused,
 /// because its child addresses are not plain cells; the PCI requester path reads
 /// that shape through [`endpoint_dma_windows`] instead.
-#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
+#[cfg(any(test, virtio_mmio_dma))]
 pub(crate) fn dma_windows_from_fdt(
     info: &FdtInfo<'_>,
 ) -> Result<Option<DirectWindows>, OnProbeError> {
@@ -468,17 +368,7 @@ pub(crate) fn dma_windows_from_fdt(
 /// window set is only ever returned for the firmware view of the same requester and
 /// the same root; the module documentation lists the shape it requires and the tag
 /// bits it refuses.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 pub(crate) fn endpoint_dma_windows<'a>(
     requester: NodeType<'a>,
     root: NodeId,
@@ -514,7 +404,7 @@ fn windows_from_steps(
 /// tagged PCI bus is never an identity link: a window it declares cannot be read
 /// as plain cells, and a hop that declares none proves nothing about how its
 /// clients reach the CPU.
-#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
+#[cfg(any(test, virtio_mmio_dma))]
 fn declared_translation_steps<'a>(
     requester: NodeType<'a>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
@@ -588,17 +478,7 @@ fn declared_translation_steps<'a>(
 /// it, and every width on the chain is declared. A tagged bus that declares no
 /// window still contributes nothing, so a chain without a declared window reports
 /// `None` just like the numeric entry.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 fn tagged_root_steps<'a>(
     requester: NodeType<'a>,
     root: NodeId,
@@ -715,17 +595,7 @@ fn tagged_root_steps<'a>(
 /// absent property. The two readings differ, so a tagged chain that leaves a width
 /// implicit is refused instead of being resolved under the weaker rule. The tagged
 /// bus itself is exempt, because `of_bus_pci_count_cells` fixes its widths.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 fn require_declared_chain_widths<'a>(
     steps: &[TranslationStep<'a>],
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
@@ -754,17 +624,7 @@ fn require_declared_chain_widths<'a>(
 }
 
 /// Requires one cell-width property to be declared instead of defaulted.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 fn require_declared_width(node: NodeType<'_>, property: &str) -> Result<(), OnProbeError> {
     if node.as_node().get_property(property).is_none() {
         return Err(OnProbeError::other(format!(
@@ -856,17 +716,7 @@ fn parse_translation_layer<'a>(
 /// `of_bus_pci_count_cells` forces the widths of such a bus, so the declared
 /// widths are only checked against them, and every child address is read through
 /// [`PciTaggedAddress`] instead of being treated as plain cells.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 fn parse_pci_translation_layer<'a>(
     node: NodeType<'a>,
     dma_parent: Option<NodeType<'a>>,
@@ -983,17 +833,7 @@ fn validated_layer<'a>(
 /// A declaration that disagrees is refused instead of ignored: reading the
 /// property with the declared width would misread every entry. An absent
 /// declaration is accepted, because the bus type already fixes the width.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_device_dma))]
 fn require_pci_cell_width(
     path: &str,
     node: NodeType<'_>,

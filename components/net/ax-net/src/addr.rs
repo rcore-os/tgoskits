@@ -1,101 +1,121 @@
-//! Shared address and ephemeral-port helpers.
+//! Network prefixes and hardware addresses shared by routing and device adapters.
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
-use ax_sync::RawSpinLock;
-use smoltcp::wire::{IpAddress, Ipv4Address};
-
-use crate::{NetError, NetResult};
-
-const EPHEMERAL_PORT_START: u16 = 0xc000;
-const EPHEMERAL_PORT_END: u16 = 0xffff;
-
-/// Next ephemeral port candidate handed out by `allocate_ephemeral_port`.
-static EPHEMERAL_PORT_CURSOR: RawSpinLock<u16> = RawSpinLock::new(EPHEMERAL_PORT_START);
-
-/// Returns whether two wildcard/specific local addresses conflict on one port.
-pub(crate) fn listen_addrs_conflict(a: Option<IpAddress>, b: Option<IpAddress>) -> bool {
-    a.is_none() || b.is_none() || a == b
+/// A six-octet IEEE 802 link address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EthernetAddress(pub [u8; 6]);
+impl EthernetAddress {
+    /// Octets in wire order.
+    pub const fn as_bytes(&self) -> &[u8; 6] {
+        &self.0
+    }
 }
-
-/// Allocates an ephemeral port accepted by `check_available`.
-pub(crate) fn allocate_ephemeral_port(check_available: impl Fn(u16) -> bool) -> NetResult<u16> {
-    for _ in 0..=EPHEMERAL_PORT_END - EPHEMERAL_PORT_START {
-        // Advance the cursor under the lock, but run the availability check
-        // outside it: callbacks may take sleeping locks such as `udp_binds`.
-        let port = {
-            let mut curr = EPHEMERAL_PORT_CURSOR.lock();
-            let port = *curr;
-            *curr = if port == EPHEMERAL_PORT_END {
-                EPHEMERAL_PORT_START
-            } else {
-                port + 1
-            };
-            port
-        };
-        if check_available(port) {
-            return Ok(port);
+impl fmt::Display for EthernetAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
+impl From<[u8; 6]> for EthernetAddress {
+    fn from(mac: [u8; 6]) -> Self {
+        Self(mac)
+    }
+}
+/// Interface address with a validated IPv4 prefix length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Cidr(Ipv4Addr, u8);
+impl Ipv4Cidr {
+    /// Constructs a known IPv4 prefix.
+    ///
+    /// # Panics
+    /// Panics for lengths above 32. Use [`IpCidr::new`] for external input.
+    pub const fn new(ip: Ipv4Addr, bits: u8) -> Self {
+        assert!(bits <= 32);
+        Self(ip, bits)
+    }
+    /// Configured host address.
+    pub fn address(self) -> Ipv4Addr {
+        self.0
+    }
+    /// Prefix length in bits.
+    pub fn prefix_len(self) -> u8 {
+        self.1
+    }
+    /// Subnet mask.
+    pub fn netmask(self) -> Ipv4Addr {
+        mask_from_prefix(self.1)
+    }
+    /// Network with host bits cleared.
+    pub fn network(self) -> Self {
+        Self(self.0 & self.netmask(), self.1)
+    }
+    /// Whether the prefix contains the host.
+    pub fn contains_addr(self, ip: &Ipv4Addr) -> bool {
+        (*ip & self.netmask()) == self.network().0
+    }
+    /// Directed broadcast, if the subnet has one.
+    pub fn broadcast(self) -> Option<Ipv4Addr> {
+        (self.1 < 31).then(|| self.0 | !self.netmask())
+    }
+}
+/// A route destination prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    /// IPv4 prefix.
+    Ipv4(Ipv4Cidr),
+    /// IPv6 prefix.
+    Ipv6(Ipv6Addr, u8),
+}
+impl From<Ipv4Cidr> for IpCidr {
+    fn from(ip: Ipv4Cidr) -> Self {
+        Self::Ipv4(ip)
+    }
+}
+impl IpCidr {
+    /// Validates an externally supplied prefix length for the address family.
+    pub const fn new(ip: IpAddr, bits: u8) -> Option<Self> {
+        match ip {
+            IpAddr::V4(v) if bits <= 32 => Some(Self::Ipv4(Ipv4Cidr::new(v, bits))),
+            IpAddr::V6(v) if bits <= 128 => Some(Self::Ipv6(v, bits)),
+            _ => None,
         }
     }
-    Err(NetError::AddrInUse)
-}
 
-/// Builds an IPv4 netmask from a CIDR prefix length.
-pub(crate) fn mask_from_prefix(prefix_len: u8) -> Ipv4Address {
-    let bits: u32 = if prefix_len == 0 {
+    /// Number of bits participating in a route lookup.
+    pub fn prefix_len(self) -> u8 {
+        match self {
+            Self::Ipv4(v) => v.prefix_len(),
+            Self::Ipv6(_, n) => n,
+        }
+    }
+    /// Prefix match in the given family.
+    pub fn contains_addr(self, ip: &IpAddr) -> bool {
+        match (self, ip) {
+            (Self::Ipv4(c), IpAddr::V4(v)) => c.contains_addr(v),
+            (Self::Ipv6(a, n), IpAddr::V6(v)) => {
+                (a.to_bits() ^ v.to_bits()).leading_zeros() >= u32::from(n)
+            }
+            _ => false,
+        }
+    }
+}
+/// IPv4 network mask for a validated prefix length.
+///
+/// # Panics
+/// Panics when the prefix length exceeds 32.
+pub const fn mask_from_prefix(prefix: u8) -> Ipv4Addr {
+    assert!(prefix <= 32);
+    Ipv4Addr::from_bits(if prefix == 0 {
         0
     } else {
-        u32::MAX << (32 - prefix_len.min(32) as u32)
-    };
-    Ipv4Address::from_bits(bits)
+        u32::MAX << (32 - prefix)
+    })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Serializes tests that drive the process-wide ephemeral port cursor, so
-    /// one test cannot observe another test's in-flight allocation.
-    static CURSOR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_cursor() -> std::sync::MutexGuard<'static, ()> {
-        CURSOR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    #[test]
-    fn wildcard_addresses_conflict_with_specific_listeners() {
-        let localhost = IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1));
-        let peer = IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 2));
-
-        assert!(listen_addrs_conflict(None, None));
-        assert!(listen_addrs_conflict(None, Some(localhost)));
-        assert!(listen_addrs_conflict(Some(localhost), Some(localhost)));
-        assert!(!listen_addrs_conflict(Some(localhost), Some(peer)));
-    }
-
-    #[test]
-    fn netmask_and_ephemeral_port_boundaries_hold() {
-        let _cursor = lock_cursor();
-        assert_eq!(mask_from_prefix(0), Ipv4Address::new(0, 0, 0, 0));
-        assert_eq!(mask_from_prefix(8), Ipv4Address::new(255, 0, 0, 0));
-        assert_eq!(mask_from_prefix(24), Ipv4Address::new(255, 255, 255, 0));
-        assert_eq!(mask_from_prefix(33), Ipv4Address::new(255, 255, 255, 255));
-
-        assert!(allocate_ephemeral_port(|port| port >= 0xc000).unwrap() >= 0xc000);
-        assert_eq!(allocate_ephemeral_port(|_| false), Err(NetError::AddrInUse));
-    }
-
-    #[test]
-    fn ephemeral_port_check_runs_without_allocator_lock() {
-        let _cursor = lock_cursor();
-        let port = allocate_ephemeral_port(|port| {
-            assert!(
-                EPHEMERAL_PORT_CURSOR.try_lock().is_some(),
-                "the allocator cursor must be released before the availability check"
-            );
-            port >= EPHEMERAL_PORT_START
-        })
-        .unwrap();
-        assert!((EPHEMERAL_PORT_START..=EPHEMERAL_PORT_END).contains(&port));
+impl fmt::Display for Ipv4Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.0, self.1)
     }
 }

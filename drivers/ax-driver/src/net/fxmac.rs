@@ -5,7 +5,6 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use ax_sync::RawSpinLock;
 use dma_api::DeviceDma;
 use fxmac_rs::{
     FXMAC_MMIO_REQUIRED_SIZE, FXmac, FXmacIrqStatus, FXmacLwipPortTx, FXmacRecvHandler,
@@ -15,12 +14,12 @@ use mmio_api::Mmio;
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
-    NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetPollIrqControl, NetQueueId,
-    NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion, SubmitError,
+    NetIrqSourceId, NetPollControl, NetPollGroupId, NetPollGroupParts, NetQueueId, NetRearmResult,
+    QueueConfig, RxCompletion, SubmitError,
 };
 use rdrive::{DriverGeneric, probe::fdt::ResourcePrepareConfig};
 
-use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
+use crate::{binding_info_from_fdt, net::register_net};
 
 /// Stable name used for FXMAC registrations and diagnostics.
 pub const DEVICE_NAME: &str = "fxmac";
@@ -119,18 +118,28 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     ));
     let dev = FxmacNet::new(dma.clone(), mmio, hardware)
         .map_err(|err| rdrive::probe::OnProbeError::Other(alloc::format!("{err}").into()))?;
-    probe
-        .into_platform_device()
-        .register_net_with_info(DRIVER_NAME, dev, dma, info)?;
+    register_net(
+        probe.into_platform_device(),
+        DRIVER_NAME,
+        dev,
+        dma,
+        info,
+        None,
+    )?;
     log::info!("registered FXmac FDT network device");
     Ok(())
 }
 
-struct FxmacNet {
-    hw: Arc<RawSpinLock<FxmacHw>>,
-    tx_state: Arc<RawSpinLock<FxmacTxState>>,
-    rx_state: Arc<RawSpinLock<FxmacRxState>>,
+struct FxmacOwner {
+    hw: FxmacHw,
+    tx_done: VecDeque<DmaBuffer>,
+    rx_buffers: VecDeque<DmaBuffer>,
+    rx_packets: VecDeque<Vec<u8>>,
     irq_state: Arc<FxmacIrqState>,
+}
+
+struct FxmacNet {
+    owner: FxmacOwner,
     irq_endpoint: FxmacIrqEndpoint,
     hwaddr: [u8; 6],
 }
@@ -144,15 +153,13 @@ impl FxmacNet {
         let (device, irq_endpoint) = xmac_init(dma, mmio, hardware)?;
         let hwaddr = device.mac_address();
         Ok(Self {
-            hw: Arc::new(RawSpinLock::new_initialized(FxmacHw { device })),
-            tx_state: Arc::new(RawSpinLock::new_initialized(FxmacTxState {
+            owner: FxmacOwner {
+                hw: FxmacHw { device },
                 tx_done: VecDeque::with_capacity(QUEUE_SIZE),
-            })),
-            rx_state: Arc::new(RawSpinLock::new_initialized(FxmacRxState {
                 rx_buffers: VecDeque::with_capacity(QUEUE_SIZE),
                 rx_packets: VecDeque::with_capacity(QUEUE_SIZE),
-            })),
-            irq_state: Arc::new(FxmacIrqState::new()),
+                irq_state: Arc::new(FxmacIrqState::new()),
+            },
             irq_endpoint,
             hwaddr,
         })
@@ -168,13 +175,11 @@ impl DriverGeneric for FxmacNet {
 impl NetDevice for FxmacNet {
     fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
         let Self {
-            hw,
-            tx_state,
-            rx_state,
-            irq_state,
+            owner,
             irq_endpoint,
             hwaddr,
         } = *self;
+        let irq_state = Arc::clone(&owner.irq_state);
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DRIVER_NAME, hwaddr),
@@ -182,23 +187,7 @@ impl NetDevice for FxmacNet {
             wifi_control: None,
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
-                queues: NetQueuePairParts {
-                    tx: Box::new(FxmacTxQueue {
-                        hw: Arc::clone(&hw),
-                        tx_state,
-                        irq_state: Arc::clone(&irq_state),
-                    }),
-                    rx: Box::new(FxmacRxQueue {
-                        hw: Arc::clone(&hw),
-                        rx_state,
-                        irq_state: Arc::clone(&irq_state),
-                    }),
-                },
-                irq_control: Box::new(FxmacIrqControl {
-                    hw: Arc::clone(&hw),
-                    irq_state: Arc::clone(&irq_state),
-                }),
-                owner_startup: None,
+                owner: Box::new(owner),
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     IRQ_SOURCE,
                     Box::new(FxmacIrqHandler {
@@ -215,16 +204,9 @@ struct FxmacHw {
     device: FXmac,
 }
 
+// SAFETY: The device and DMA state move together to one poll task.
+// Only the separate IRQ endpoint and atomic status are used by the ISR.
 unsafe impl Send for FxmacHw {}
-
-struct FxmacTxState {
-    tx_done: VecDeque<DmaBuffer>,
-}
-
-struct FxmacRxState {
-    rx_buffers: VecDeque<DmaBuffer>,
-    rx_packets: VecDeque<Vec<u8>>,
-}
 
 struct FxmacIrqState {
     pending_status: AtomicU32,
@@ -263,7 +245,7 @@ impl FxmacIrqState {
         if status.rx_ready() {
             snapshot = snapshot.union(NetIrqSnapshot::RX);
         }
-        if snapshot == NetIrqSnapshot::empty() {
+        if !status.is_empty() && snapshot == NetIrqSnapshot::empty() {
             NetIrqSnapshot::ERROR
         } else {
             snapshot
@@ -296,50 +278,36 @@ impl NetHardIrqHandler for FxmacIrqHandler {
     }
 }
 
-struct FxmacIrqControl {
-    hw: Arc<RawSpinLock<FxmacHw>>,
-    irq_state: Arc<FxmacIrqState>,
-}
-
-impl NetPollIrqControl for FxmacIrqControl {
+impl NetPollControl for FxmacOwner {
     fn quiesce(&mut self) -> Result<(), NetError> {
-        // SAFETY: lifecycle calls are serialized on the group owner CPU.
-        unsafe { self.hw.lock_raw() }.device.disable_irq();
+        self.hw.device.disable_irq();
         Ok(())
     }
 
-    fn shutdown(&mut self) -> Result<(), NetError> {
+    fn poll_shutdown(&mut self, _now_nanos: u64) -> Result<core::task::Poll<()>, NetError> {
         // The current FXMAC core exposes no DMA-idle completion proof. Keep
         // every descriptor and buffer quarantined after masking the source.
-        unsafe { self.hw.lock_raw() }.device.disable_irq();
+        self.hw.device.disable_irq();
         Err(NetError::DmaShutdownUnconfirmed)
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
-        // SAFETY: queue polling and rearm share one non-reentrant owner.
-        let mut hw = unsafe { self.hw.lock_raw() };
-        let mut pending = self.irq_state.drain_pending_irq(&mut hw);
-        hw.device.enable_irq();
-        let status = hw.device.handle_irq();
+        let mut pending = self.irq_state.drain_pending_irq(&mut self.hw);
+        self.hw.device.enable_irq();
+        let status = self.hw.device.handle_irq();
         pending = pending
             .union(self.irq_state.publish(status))
             .union(self.irq_state.pending_snapshot());
         if pending == NetIrqSnapshot::empty() {
             Ok(NetRearmResult::Idle)
         } else {
-            hw.device.disable_irq();
+            self.hw.device.disable_irq();
             Ok(NetRearmResult::WorkPending(pending))
         }
     }
 }
 
-struct FxmacTxQueue {
-    hw: Arc<RawSpinLock<FxmacHw>>,
-    tx_state: Arc<RawSpinLock<FxmacTxState>>,
-    irq_state: Arc<FxmacIrqState>,
-}
-
-impl ITxQueue for FxmacTxQueue {
+impl ITxQueue for FxmacOwner {
     fn id(&self) -> NetQueueId {
         QUEUE_ID
     }
@@ -350,39 +318,23 @@ impl ITxQueue for FxmacTxQueue {
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
         let packet = buffer.read_with_cpu(buffer.len(), |packet| packet.to_vec());
-        // SAFETY: TX submission is serialized against local device re-entry.
-        let mut hw = unsafe { self.hw.lock_raw() };
-        let _ = self.irq_state.drain_pending_irq(&mut hw);
-        let ret = FXmacLwipPortTx(&mut hw.device, vec![packet]);
-        let _ = self.irq_state.drain_pending_irq(&mut hw);
+        let _ = self.irq_state.drain_pending_irq(&mut self.hw);
+        let ret = FXmacLwipPortTx(&mut self.hw.device, vec![packet]);
+        let _ = self.irq_state.drain_pending_irq(&mut self.hw);
         if ret < 0 {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        drop(hw);
-        // SAFETY: the queue path excludes local re-entry while publishing completion.
-        unsafe { self.tx_state.lock_raw() }
-            .tx_done
-            .push_back(buffer);
+        self.tx_done.push_back(buffer);
         Ok(())
     }
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {
-        // SAFETY: completion processing is serialized by the queue owner.
-        let mut hw = unsafe { self.hw.lock_raw() };
-        let _ = self.irq_state.drain_pending_irq(&mut hw);
-        drop(hw);
-        // SAFETY: the queue consumer excludes local re-entry.
-        unsafe { self.tx_state.lock_raw() }.tx_done.pop_front()
+        let _ = self.irq_state.drain_pending_irq(&mut self.hw);
+        self.tx_done.pop_front()
     }
 }
 
-struct FxmacRxQueue {
-    hw: Arc<RawSpinLock<FxmacHw>>,
-    rx_state: Arc<RawSpinLock<FxmacRxState>>,
-    irq_state: Arc<FxmacIrqState>,
-}
-
-impl IRxQueue for FxmacRxQueue {
+impl IRxQueue for FxmacOwner {
     fn id(&self) -> NetQueueId {
         QUEUE_ID
     }
@@ -392,33 +344,25 @@ impl IRxQueue for FxmacRxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        // SAFETY: RX buffer installation is serialized by the queue owner.
-        unsafe { self.rx_state.lock_raw() }
-            .rx_buffers
-            .push_back(buffer);
+        self.rx_buffers.push_back(buffer);
         Ok(())
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {
-        // SAFETY: RX dequeue runs in the queue owner's non-reentrant context.
-        let mut rx_state = unsafe { self.rx_state.lock_raw() };
-        if rx_state.rx_buffers.is_empty() {
+        if self.rx_buffers.is_empty() {
             return None;
         }
 
-        // SAFETY: RX polling excludes local device re-entry.
-        let mut hw = unsafe { self.hw.lock_raw() };
-        let pending = self.irq_state.drain_pending_irq(&mut hw);
-        if (pending.contains(NetIrqSnapshot::RX) || rx_state.rx_packets.is_empty())
-            && let Some(packets) = FXmacRecvHandler(&mut hw.device)
+        let pending = self.irq_state.drain_pending_irq(&mut self.hw);
+        if (pending.contains(NetIrqSnapshot::RX) || self.rx_packets.is_empty())
+            && let Some(packets) = FXmacRecvHandler(&mut self.hw.device)
         {
-            rx_state.rx_packets.extend(packets);
+            self.rx_packets.extend(packets);
         }
-        let _ = self.irq_state.drain_pending_irq(&mut hw);
-        drop(hw);
+        let _ = self.irq_state.drain_pending_irq(&mut self.hw);
 
-        let packet = rx_state.rx_packets.pop_front()?;
-        let mut buffer = rx_state.rx_buffers.pop_front()?;
+        let packet = self.rx_packets.pop_front()?;
+        let mut buffer = self.rx_buffers.pop_front()?;
         let len = cmp::min(packet.len(), buffer.capacity());
         buffer.write_with_cpu(|target| target[..len].copy_from_slice(&packet[..len]));
         Some(RxCompletion::from_cpu(buffer, len))
@@ -444,6 +388,7 @@ mod tests {
         let snapshot = state.publish(FXmacIrqStatus::from_raw(0));
 
         assert_eq!(snapshot, NetIrqSnapshot::empty());
+        assert_eq!(state.pending_snapshot(), NetIrqSnapshot::empty());
         assert!(state.take_pending_status().is_empty());
     }
 
@@ -472,6 +417,7 @@ mod tests {
         let snapshot = state.publish(status);
 
         assert_eq!(snapshot, NetIrqSnapshot::ERROR);
+        assert_eq!(state.pending_snapshot(), NetIrqSnapshot::ERROR);
         assert_eq!(state.take_pending_status(), status);
     }
 

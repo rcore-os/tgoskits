@@ -7,6 +7,11 @@
 #include <sys/uio.h>
 
 typedef unsigned socklen_t;
+
+struct linger {
+    int l_onoff;
+    int l_linger;
+};
 typedef unsigned short sa_family_t;
 
 struct msghdr {
@@ -115,7 +120,13 @@ int getpeername(int sockfd, struct sockaddr *restrict addr, socklen_t *restrict 
 #define SO_PREFER_BUSY_POLL        69
 #define SO_BUSY_POLL_BUDGET        70
 
+#define MSG_OOB      0x01
+#define MSG_PEEK     0x02
+#define MSG_TRUNC    0x20
+#define MSG_DONTWAIT 0x40
+#define MSG_ERRQUEUE 0x2000
 #define MSG_NOSIGNAL 0x4000
+#define MSG_MORE     0x8000
 
 #define SHUT_RD   0
 #define SHUT_WR   1

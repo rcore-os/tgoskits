@@ -38,12 +38,12 @@ pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
 virtio = ["virtio-core"]
 virtio-blk = ["block", "virtio", "dep:bitflags", "dep:ax-virtio-queue"]
-virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy", "dep:ax-virtio-queue"]
+virtio-net = ["net", "virtio", "pci", "dep:ax-percpu", "dep:ax-sync", "dep:ax-virtio-queue", "dep:ax-virtio-net", "dep:ax-virtio-pci"]
 virtio-gpu = ["virtio-gpu-cursor"]
 virtio-gpu-cursor = ["virtio-gpu-base"]
 virtio-gpu-base = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
-virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
+virtio-socket = ["vsock", "virtio", "pci", "dep:ax-virtio-queue", "dep:ax-virtio-vsock"]
 
 ls2k1000-gmac = ["net", "dep:ax-sync"]
 rk3568-gmac = ["net", "rockchip-soc", "dep:dwmac", "dep:rdif-clk"]
@@ -54,6 +54,8 @@ nvme = ["block", "pci", "dep:nvme-driver"]
 fxmac = ["net", "dep:fxmac_rs"]
 intel-net = ["net", "pci", "dep:eth-intel"]
 realtek-rtl8125 = ["net", "pci", "dep:realtek-rtl8125"]
+# Keep both RSS rings but reserve just one TX queue on constrained boards.
+rtl8125-single-tx = ["realtek-rtl8125"]
 motorcomm-yt6801 = ["net", "pci", "dep:motorcomm-yt6801"]
 aic8800-wifi = [
     "net",
@@ -201,7 +203,11 @@ fxmac_rs = { workspace = true, optional = true }
 heapless.workspace = true
 irq-framework.workspace = true
 log.workspace = true
+ax-percpu = { workspace = true, optional = true }
 ax-virtio-queue = { workspace = true, optional = true }
+ax-virtio-net = { workspace = true, optional = true }
+ax-virtio-vsock = { workspace = true, optional = true }
+ax-virtio-pci = { workspace = true, optional = true }
 mmio-api.workspace = true
 nvme-driver = { workspace = true, optional = true }
 pcie = { workspace = true, optional = true }

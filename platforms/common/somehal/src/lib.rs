@@ -108,6 +108,10 @@ use crate::common::PlatOp;
 /// Architecture-specific platform implementation.
 pub mod arch;
 
+#[cfg(any(target_arch = "aarch64", test))]
+#[path = "arch/aarch64/gic/lpi_domain.rs"]
+mod lpi_domain;
+
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/mod.rs"]
 /// Architecture-specific platform implementation.

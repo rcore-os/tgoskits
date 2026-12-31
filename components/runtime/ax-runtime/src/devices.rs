@@ -1,8 +1,7 @@
 #[cfg(any(
     not(any(test, feature = "host-test")),
     feature = "display",
-    feature = "input",
-    feature = "vsock"
+    feature = "input"
 ))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,8 +13,7 @@ use ax_plat::boot::FirmwareScanout;
 #[cfg(any(
     not(any(test, feature = "host-test")),
     feature = "display",
-    feature = "input",
-    feature = "vsock"
+    feature = "input"
 ))]
 static UNSUPPORTED_BINDING: AtomicBool = AtomicBool::new(false);
 
@@ -151,16 +149,13 @@ pub(crate) fn init_net() {
     let devices = collect_net_devices();
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("network initialization requires an online scheduler CPU");
-    let (runtime, ports) =
-        ax_net::NetworkRuntimeBuilder::new(devices, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
-            .build()
-            .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
-    ax_net::init_network(runtime, ports, config);
+    ax_net_runtime::init_network(devices, &crate::irq::NET_IRQ_REGISTRAR, active_cpus, config)
+        .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
 }
 
 #[cfg(all(feature = "net", feature = "fs"))]
 fn register_unix_namespace() {
-    ax_net::unix::register_unix_namespace(crate::unix_ns::AxFsUnixNamespace);
+    ax_net_runtime::unix::register_unix_namespace(crate::unix_ns::AxFsUnixNamespace);
 }
 
 #[cfg(all(feature = "net", not(feature = "fs")))]
@@ -169,18 +164,17 @@ fn register_unix_namespace() {
 }
 
 #[cfg(feature = "net")]
-fn parse_network_config() -> ax_net::NetworkConfig {
-    ax_net::NetworkConfig::default()
+fn parse_network_config() -> ax_net_runtime::NetworkConfig {
+    ax_net_runtime::NetworkConfig::default()
 }
 
 #[cfg(feature = "net")]
-fn collect_net_devices() -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
+fn collect_net_devices() -> alloc::vec::Vec<ax_net_runtime::NetworkDeviceInput> {
     let mut devices = alloc::vec::Vec::new();
-    for device in rdrive::get_list::<ax_driver::net::PlatformNetDevice>() {
-        let taken = ax_driver::net::take_net_device(device)
-            .unwrap_or_else(|error| panic!("failed to take network device: {error}"));
+    for device in ax_driver::net::take_net_devices() {
+        let taken = device.unwrap_or_else(|error| panic!("failed to take network device: {error}"));
         let name = alloc::string::String::from(taken.name);
-        let prepared = rd_net::prepare_device(taken.prepared_device, taken.dma)
+        let prepared = rd_net::prepare_device(taken.device, taken.dma)
             .unwrap_or_else(|error| panic!("failed to prepare network device {name}: {error}"));
         let mut irq_sources = alloc::vec::Vec::with_capacity(taken.irq_sources.len());
         for source in taken.irq_sources {
@@ -193,16 +187,17 @@ fn collect_net_devices() -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
             let irq = crate::irq::resolve_binding_irq(source.irq).unwrap_or_else(|error| {
                 panic!("failed to resolve network device {name} IRQ source {source_id}: {error:?}")
             });
-            irq_sources.push(ax_net::ResolvedNetIrqSource {
+            irq_sources.push(ax_net_runtime::ResolvedNetIrqSource {
                 source_id: rd_net::NetIrqSourceId::new(source_id),
                 irq,
             });
         }
-        devices.push(ax_net::NetworkDeviceInput {
+        devices.push(ax_net_runtime::NetworkDeviceInput {
             name,
             device: prepared,
+            interrupt_gate: taken.interrupt_gate,
             irq_sources,
-            tx_queue_discipline: ax_net::TxQueueDiscipline::Fifo {
+            tx_queue_discipline: ax_net_runtime::TxQueueDiscipline::Fifo {
                 max_frames: core::num::NonZeroUsize::new(64).unwrap(),
             },
         });
@@ -215,30 +210,27 @@ pub(crate) fn init_vsock() {
     if !rdrive::is_initialized() {
         panic!("vsock initialization requires the platform device registry");
     }
-    let devices = ax_driver::vsock::take_vsock_devices()
-        .unwrap_or_else(|err| panic!("failed to open vsock devices: {err:?}"));
-    if !devices.is_empty() {
-        UNSUPPORTED_BINDING.store(true, Ordering::Release);
-    }
-    let mut inputs = alloc::vec::Vec::with_capacity(devices.len());
-    for device in devices {
-        let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {
-            panic!(
-                "failed to resolve vsock device {} IRQ binding: {error:?}",
-                device.name
-            )
-        });
-        inputs.push(ax_net::VsockDeviceInput {
-            name: device.name,
-            device: device.device,
-            irq,
-            endpoints: device.endpoints,
-        });
-    }
+    let Some(device) = ax_driver::vsock::take_vsock_device()
+        .unwrap_or_else(|err| panic!("failed to open vsock device: {err:?}"))
+    else {
+        return;
+    };
+    let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {
+        panic!(
+            "failed to resolve vsock device {} IRQ binding: {error:?}",
+            device.device.name()
+        )
+    });
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("vsock initialization requires an online scheduler CPU");
-    ax_net::init_vsock(inputs, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
-        .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
+    ax_net_runtime::init_vsock(
+        device.device,
+        irq,
+        device.endpoints,
+        &crate::irq::NET_IRQ_REGISTRAR,
+        active_cpus,
+    )
+    .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
 }
 
 #[cfg(feature = "display")]

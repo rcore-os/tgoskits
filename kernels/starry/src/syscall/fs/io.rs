@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_int};
 use ax_fs_ng::vfs::{FileFlags, OpenOptions};
 use ax_io::{IoBuf, Read, Seek, SeekFrom};
 use axfs_ng_vfs::{
-    DirectoryCursor, FileRangeOperation, NodePermission, NodeType, PreallocationMode,
+    DirectoryCursor, FileRangeOperation, NodeFlags, NodePermission, NodeType, PreallocationMode,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
@@ -19,7 +19,7 @@ use super::memfd::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, FileLike, MountTableFile, Pipe, get_file_like,
+        Directory, File, FileLike, MountTableFile, Pipe, Socket, get_file_like,
         memfd::{F_SEAL_ANY_WRITE, F_SEAL_GROW, Memfd},
     },
     ipc::mqueue::MqDescriptor,
@@ -180,9 +180,23 @@ pub fn sys_writev(
         // Let available capacity bound user-memory access, including fault-in.
         return pipe.write(&mut source.into_io()).map(|n| n as _);
     }
+    write_stream_iov(&file_like, source)
+}
+
+fn write_stream_iov(file: &Arc<dyn FileLike>, source: IoVectorBuf<'_>) -> StarryResult<isize> {
+    // Packet streams own record assembly and bind the operation to the
+    // open queue before copying the first payload byte.
+    if let Some(stream) = file.downcast_ref::<File>()
+        && stream
+            .inner()
+            .io_flags()
+            .contains(NodeFlags::STREAM | NodeFlags::PACKET)
+    {
+        return stream.write(&mut source.into_io()).map(|n| n as _);
+    }
     // Other backends still require a stable payload before publishing state.
     let data = copy_user_iov_read_buf(source)?;
-    file_like.write(&mut data.as_slice()).map(|n| n as _)
+    file.write(&mut data.as_slice()).map(|n| n as _)
 }
 
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
@@ -676,8 +690,7 @@ pub(crate) fn sys_pwritev2(
         })?;
         file_like.validate_vectored_io(source.byte_len())?;
         memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
-        let data = copy_user_iov_read_buf(source)?;
-        file_like.write(&mut data.as_slice()).map(|n| n as _)
+        write_stream_iov(&file_like, source)
     } else {
         let file_like = get_file_like(fd)?;
         let file = positioned_write_file(&file_like, io_offset)?;
@@ -1175,6 +1188,24 @@ pub fn sys_splice(
             return Err(StarryError::InvalidInput);
         }
         _ => {}
+    }
+
+    // A socket has no offset. Its zero-length write is a real operation
+    // (including the final flush of a corked UDP message), never a probe.
+    if let (Some(pipe), Some(output)) = (&in_pipe, &out_file)
+        && let Some(socket) = output.downcast_ref::<Socket>()
+    {
+        if !off_out.is_null() {
+            return Err(StarryError::from(Errno::ESPIPE));
+        }
+        return socket
+            .splice_from_pipe(
+                pipe,
+                len,
+                flags & SPLICE_F_NONBLOCK != 0,
+                flags & SPLICE_F_MORE != 0,
+            )
+            .map(|count| count as isize);
     }
 
     // 7. 读取 off_in。到这里时，如果 off_in 非空，fd_in 一定不是 pipe

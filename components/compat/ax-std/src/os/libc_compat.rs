@@ -2595,23 +2595,6 @@ mod net {
 
     const LINUX_SOCKET_FLAG_MASK: c_int = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
 
-    fn linux_domain_to_ax(domain: c_int) -> Result<c_int, Errno> {
-        match domain {
-            libc::AF_UNSPEC => Ok(ax_ctypes::AF_UNSPEC as c_int),
-            libc::AF_INET => Ok(ax_ctypes::AF_INET as c_int),
-            libc::AF_INET6 => Ok(ax_ctypes::AF_INET6 as c_int),
-            _ => Err(Errno::EAFNOSUPPORT),
-        }
-    }
-
-    fn linux_socktype_to_ax(ty: c_int) -> Result<c_int, Errno> {
-        match ty & !LINUX_SOCKET_FLAG_MASK {
-            libc::SOCK_STREAM => Ok(ax_ctypes::SOCK_STREAM as c_int),
-            libc::SOCK_DGRAM => Ok(ax_ctypes::SOCK_DGRAM as c_int),
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
     fn apply_socket_flags(fd: c_int, flags: c_int) -> c_int {
         if flags & libc::SOCK_NONBLOCK != 0 {
             let ret = ax_posix_api::sys_fcntl(
@@ -2627,75 +2610,53 @@ mod net {
         fd
     }
 
-    unsafe fn linux_sockaddr_to_ax(
-        addr: *const libc::sockaddr,
-        len: libc::socklen_t,
-    ) -> Result<(ax_ctypes::sockaddr, ax_ctypes::socklen_t), Errno> {
-        if addr.is_null() {
-            return Err(Errno::EFAULT);
+    // Forward caller storage directly. POSIX performs unaligned, length-bounded
+    // accesses, so a short result buffer never needs a temporary sockaddr.
+    const _: () = {
+        use core::mem::{align_of, offset_of};
+        macro_rules! check_layout {
+            ($ty:ident $(, $field:ident)*) => {
+                assert!(size_of::<libc::$ty>() == size_of::<ax_ctypes::$ty>());
+                assert!(align_of::<libc::$ty>() == align_of::<ax_ctypes::$ty>());
+                $(assert!(offset_of!(libc::$ty, $field) == offset_of!(ax_ctypes::$ty, $field));)*
+            };
         }
-        if (len as usize) < size_of::<libc::sa_family_t>() {
-            return Err(Errno::EINVAL);
-        }
-
-        match unsafe { (*addr).sa_family as c_int } {
-            libc::AF_INET => {
-                if (len as usize) < size_of::<libc::sockaddr_in>() {
-                    return Err(Errno::EINVAL);
-                }
-                let src = unsafe { *(addr.cast::<libc::sockaddr_in>()) };
-                let ax_addr = ax_ctypes::sockaddr_in {
-                    sin_family: ax_ctypes::AF_INET as ax_ctypes::sa_family_t,
-                    sin_port: src.sin_port,
-                    sin_addr: ax_ctypes::in_addr {
-                        s_addr: src.sin_addr.s_addr,
-                    },
-                    sin_zero: [0; 8],
-                };
-                Ok((
-                    unsafe { *(&ax_addr as *const _ as *const ax_ctypes::sockaddr) },
-                    size_of::<ax_ctypes::sockaddr>() as ax_ctypes::socklen_t,
-                ))
-            }
-            _ => Err(Errno::EAFNOSUPPORT),
-        }
-    }
-
-    unsafe fn write_linux_sockaddr(
-        src: &ax_ctypes::sockaddr,
-        addr: *mut libc::sockaddr,
-        addrlen: *mut libc::socklen_t,
-    ) -> Result<(), Errno> {
-        if addr.is_null() || addrlen.is_null() {
-            return Err(Errno::EFAULT);
-        }
-        if unsafe { *addrlen as usize } < size_of::<libc::sockaddr_in>() {
-            return Err(Errno::EINVAL);
-        }
-
-        let src = unsafe { *(src as *const _ as *const ax_ctypes::sockaddr_in) };
-        if src.sin_family != ax_ctypes::AF_INET as ax_ctypes::sa_family_t {
-            return Err(Errno::EAFNOSUPPORT);
-        }
-
-        let dst = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: src.sin_port,
-            sin_addr: libc::in_addr {
-                s_addr: src.sin_addr.s_addr,
-            },
-            sin_zero: [0; 8],
-        };
-        unsafe {
-            ptr::copy_nonoverlapping(
-                &dst as *const _ as *const u8,
-                addr.cast::<u8>(),
-                size_of::<libc::sockaddr_in>(),
-            );
-            *addrlen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        }
-        Ok(())
-    }
+        check_layout!(socklen_t);
+        check_layout!(
+            addrinfo,
+            ai_flags,
+            ai_family,
+            ai_socktype,
+            ai_protocol,
+            ai_addrlen,
+            ai_addr,
+            ai_canonname,
+            ai_next
+        );
+        assert!(libc::AI_NUMERICHOST == ax_ctypes::AI_NUMERICHOST as c_int);
+        assert!(libc::AI_PASSIVE == ax_ctypes::AI_PASSIVE as c_int);
+        assert!(libc::AF_UNSPEC == ax_ctypes::AF_UNSPEC as c_int);
+        assert!(libc::SOCK_DGRAM == ax_ctypes::SOCK_DGRAM as c_int);
+        assert!(libc::SOCK_STREAM == ax_ctypes::SOCK_STREAM as c_int);
+        check_layout!(sockaddr, sa_family);
+        check_layout!(sockaddr_in, sin_family, sin_port, sin_addr, sin_zero);
+        check_layout!(
+            sockaddr_in6,
+            sin6_family,
+            sin6_port,
+            sin6_flowinfo,
+            sin6_addr,
+            sin6_scope_id
+        );
+        check_layout!(timeval, tv_sec, tv_usec);
+        assert!(libc::AF_INET == ax_ctypes::AF_INET as c_int);
+        assert!(libc::AF_INET6 == ax_ctypes::AF_INET6 as c_int);
+        assert!(libc::IPPROTO_TCP == ax_ctypes::IPPROTO_TCP as c_int);
+        assert!(libc::IPPROTO_UDP == ax_ctypes::IPPROTO_UDP as c_int);
+        assert!(libc::IPPROTO_IPV6 == ax_ctypes::IPPROTO_IPV6 as c_int);
+        assert!(libc::IPV6_V6ONLY == ax_ctypes::IPV6_V6ONLY as c_int);
+        assert!(libc::TCP_NODELAY == ax_ctypes::TCP_NODELAY as c_int);
+    };
 
     fn linux_sockopt_to_ax(level: c_int, optname: c_int) -> Result<(c_int, c_int), Errno> {
         if level == libc::SOL_SOCKET {
@@ -2722,14 +2683,14 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
-        let domain = match linux_domain_to_ax(domain) {
-            Ok(domain) => domain,
-            Err(err) => return fail(err),
-        };
-        let socktype = match linux_socktype_to_ax(ty) {
-            Ok(socktype) => socktype,
-            Err(err) => return fail(err),
-        };
+        // Preserve Linux error precedence for an invalid family and type.
+        if !matches!(domain, libc::AF_UNSPEC | libc::AF_INET | libc::AF_INET6) {
+            return fail(Errno::EAFNOSUPPORT);
+        }
+        let socktype = ty & !LINUX_SOCKET_FLAG_MASK;
+        if !matches!(socktype, libc::SOCK_STREAM | libc::SOCK_DGRAM) {
+            return fail(Errno::EINVAL);
+        }
         let fd = ok_or_errno(ax_posix_api::sys_socket(domain, socktype, protocol));
         if fd < 0 {
             fd
@@ -2747,11 +2708,8 @@ mod net {
         addr: *const libc::sockaddr,
         len: libc::socklen_t,
     ) -> c_int {
-        let (addr, len) = match unsafe { linux_sockaddr_to_ax(addr, len) } {
-            Ok(addr) => addr,
-            Err(err) => return fail(err),
-        };
-        ok_or_errno(ax_posix_api::sys_bind(fd, &addr, len))
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_bind(fd, addr.cast(), len) })
     }
 
     /// # Safety
@@ -2763,11 +2721,8 @@ mod net {
         addr: *const libc::sockaddr,
         len: libc::socklen_t,
     ) -> c_int {
-        let (addr, len) = match unsafe { linux_sockaddr_to_ax(addr, len) } {
-            Ok(addr) => addr,
-            Err(err) => return fail(err),
-        };
-        ok_or_errno(ax_posix_api::sys_connect(fd, &addr, len))
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_connect(fd, addr.cast(), len) })
     }
 
     /// # Safety
@@ -2787,18 +2742,8 @@ mod net {
         addr: *mut libc::sockaddr,
         len: *mut libc::socklen_t,
     ) -> c_int {
-        let mut ax_addr = ax_ctypes::sockaddr::default();
-        let mut ax_len = size_of::<ax_ctypes::sockaddr>() as ax_ctypes::socklen_t;
-        let new_fd =
-            ok_or_errno(unsafe { ax_posix_api::sys_accept(fd, &mut ax_addr, &mut ax_len) });
-        if new_fd >= 0
-            && !addr.is_null()
-            && let Err(err) = unsafe { write_linux_sockaddr(&ax_addr, addr, len) }
-        {
-            let _ = ax_posix_api::sys_close(new_fd);
-            return fail(err);
-        }
-        new_fd
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_accept(fd, addr.cast(), len) })
     }
 
     /// # Safety
@@ -2832,7 +2777,8 @@ mod net {
         len: SizeT,
         flags: c_int,
     ) -> SSizeT {
-        ok_or_errno_isize(ax_posix_api::sys_send(fd, buf, len, flags) as isize) as SSizeT
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno_isize(unsafe { ax_posix_api::sys_send(fd, buf, len, flags) })
     }
 
     /// # Safety
@@ -2847,15 +2793,10 @@ mod net {
         addr: *const libc::sockaddr,
         addrlen: libc::socklen_t,
     ) -> SSizeT {
-        if addr.is_null() && addrlen == 0 {
-            return unsafe { send(fd, buf, len, flags) };
-        }
-        let (addr, addrlen) = match unsafe { linux_sockaddr_to_ax(addr, addrlen) } {
-            Ok(addr) => addr,
-            Err(err) => return fail(err) as SSizeT,
-        };
-        ok_or_errno_isize(ax_posix_api::sys_sendto(fd, buf, len, flags, &addr, addrlen) as isize)
-            as SSizeT
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno_isize(unsafe {
+            ax_posix_api::sys_sendto(fd, buf, len, flags, addr.cast(), addrlen)
+        })
     }
 
     /// # Safety
@@ -2863,7 +2804,8 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: SizeT, flags: c_int) -> SSizeT {
-        ok_or_errno_isize(ax_posix_api::sys_recv(fd, buf, len, flags) as isize) as SSizeT
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno_isize(unsafe { ax_posix_api::sys_recv(fd, buf, len, flags) })
     }
 
     /// # Safety
@@ -2878,20 +2820,10 @@ mod net {
         addr: *mut libc::sockaddr,
         addrlen: *mut libc::socklen_t,
     ) -> SSizeT {
-        if addr.is_null() {
-            return unsafe { recv(fd, buf, len, flags) };
-        }
-        let mut ax_addr = ax_ctypes::sockaddr::default();
-        let mut ax_len = size_of::<ax_ctypes::sockaddr>() as ax_ctypes::socklen_t;
-        let ret = ok_or_errno_isize(unsafe {
-            ax_posix_api::sys_recvfrom(fd, buf, len, flags, &mut ax_addr, &mut ax_len)
-        } as isize) as SSizeT;
-        if ret >= 0
-            && let Err(err) = unsafe { write_linux_sockaddr(&ax_addr, addr, addrlen) }
-        {
-            return fail(err) as SSizeT;
-        }
-        ret
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno_isize(unsafe {
+            ax_posix_api::sys_recvfrom(fd, buf, len, flags, addr.cast(), addrlen)
+        })
     }
 
     /// # Safety
@@ -2911,17 +2843,8 @@ mod net {
         addr: *mut libc::sockaddr,
         len: *mut libc::socklen_t,
     ) -> c_int {
-        let mut ax_addr = ax_ctypes::sockaddr::default();
-        let mut ax_len = size_of::<ax_ctypes::sockaddr>() as ax_ctypes::socklen_t;
-        let ret =
-            ok_or_errno(unsafe { ax_posix_api::sys_getsockname(fd, &mut ax_addr, &mut ax_len) });
-        if ret < 0 {
-            return ret;
-        }
-        match unsafe { write_linux_sockaddr(&ax_addr, addr, len) } {
-            Ok(()) => 0,
-            Err(err) => fail(err),
-        }
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_getsockname(fd, addr.cast(), len) })
     }
 
     /// # Safety
@@ -2933,17 +2856,8 @@ mod net {
         addr: *mut libc::sockaddr,
         len: *mut libc::socklen_t,
     ) -> c_int {
-        let mut ax_addr = ax_ctypes::sockaddr::default();
-        let mut ax_len = size_of::<ax_ctypes::sockaddr>() as ax_ctypes::socklen_t;
-        let ret =
-            ok_or_errno(unsafe { ax_posix_api::sys_getpeername(fd, &mut ax_addr, &mut ax_len) });
-        if ret < 0 {
-            return ret;
-        }
-        match unsafe { write_linux_sockaddr(&ax_addr, addr, len) } {
-            Ok(()) => 0,
-            Err(err) => fail(err),
-        }
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_getpeername(fd, addr.cast(), len) })
     }
 
     /// # Safety
@@ -2969,67 +2883,18 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn getsockopt(
-        _fd: c_int,
+        fd: c_int,
         level: c_int,
         optname: c_int,
         optval: *mut c_void,
         optlen: *mut libc::socklen_t,
     ) -> c_int {
-        if optval.is_null() || optlen.is_null() {
-            return fail(Errno::EFAULT);
-        }
-        if level == libc::SOL_SOCKET {
-            match optname {
-                libc::SO_ERROR => {
-                    let value: c_int = 0;
-                    unsafe { write_sockopt(optval, optlen, &value) }
-                }
-                libc::SO_RCVTIMEO | libc::SO_SNDTIMEO => {
-                    let value = libc::timeval {
-                        tv_sec: 0,
-                        tv_usec: 0,
-                    };
-                    unsafe { write_sockopt(optval, optlen, &value) }
-                }
-                libc::SO_LINGER => {
-                    let value = libc::linger {
-                        l_onoff: 0,
-                        l_linger: 0,
-                    };
-                    unsafe { write_sockopt(optval, optlen, &value) }
-                }
-                libc::SO_REUSEADDR | libc::SO_KEEPALIVE => {
-                    let value: c_int = 0;
-                    unsafe { write_sockopt(optval, optlen, &value) }
-                }
-                libc::SO_SNDBUF | libc::SO_RCVBUF => {
-                    let value: c_int = 64 * 1024;
-                    unsafe { write_sockopt(optval, optlen, &value) }
-                }
-                _ => fail(Errno::ENOPROTOOPT),
-            }
-        } else if level == libc::IPPROTO_TCP && optname == libc::TCP_NODELAY {
-            let value: c_int = 0;
-            unsafe { write_sockopt(optval, optlen, &value) }
-        } else {
-            fail(Errno::ENOPROTOOPT)
-        }
-    }
-
-    unsafe fn write_sockopt<T: Copy>(
-        optval: *mut c_void,
-        optlen: *mut libc::socklen_t,
-        value: &T,
-    ) -> c_int {
-        let len = size_of::<T>();
-        if unsafe { *optlen as usize } < len {
-            return fail(Errno::EINVAL);
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(value as *const T as *const u8, optval.cast::<u8>(), len);
-            *optlen = len as libc::socklen_t;
-        }
-        0
+        let (level, optname) = match linux_sockopt_to_ax(level, optname) {
+            Ok(option) => option,
+            Err(err) => return fail(err),
+        };
+        // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
+        ok_or_errno(unsafe { ax_posix_api::sys_getsockopt(fd, level, optname, optval, optlen) })
     }
 
     /// # Safety
@@ -3041,7 +2906,8 @@ mod net {
             if argp.is_null() {
                 return fail(Errno::EFAULT);
             }
-            let nonblocking = unsafe { *(argp as *const c_int) } != 0;
+            // SAFETY: FIONBIO supplies a readable C integer, possibly unaligned.
+            let nonblocking = unsafe { argp.cast::<c_int>().read_unaligned() } != 0;
             let flags = if nonblocking {
                 libc::O_NONBLOCK as usize
             } else {
@@ -3063,6 +2929,7 @@ mod net {
         hints: *const libc::addrinfo,
         res: *mut *mut libc::addrinfo,
     ) -> c_int {
+        // SAFETY: the checked addrinfo layouts match and the libc caller supplies the strings and result slot.
         let ret = unsafe { ax_posix_api::sys_getaddrinfo(node, service, hints.cast(), res.cast()) };
         if ret < 0 {
             libc::EAI_FAIL
@@ -3078,6 +2945,7 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn freeaddrinfo(res: *mut libc::addrinfo) {
+        // SAFETY: getaddrinfo forwards the original list head unchanged.
         unsafe { ax_posix_api::sys_freeaddrinfo(res.cast()) };
     }
 

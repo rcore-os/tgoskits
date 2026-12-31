@@ -1,4 +1,4 @@
-use core::array;
+use alloc::boxed::Box;
 
 use dma_api::{CoherentArray, DeviceDma};
 use rdif_eth::{
@@ -12,7 +12,7 @@ use crate::{
 
 pub(crate) struct Ring {
     words: CoherentArray<u32>,
-    buffers: [Option<DmaBuffer>; RING_SIZE],
+    buffers: Box<[Option<DmaBuffer>]>,
     next_submit: usize,
     next_reclaim: usize,
     dma_mask: u64,
@@ -31,7 +31,7 @@ impl Ring {
         }
         Ok(Self {
             words,
-            buffers: array::from_fn(|_| None),
+            buffers: core::iter::repeat_with(|| None).take(RING_SIZE).collect(),
             next_submit: 0,
             next_reclaim: 0,
             dma_mask: dma.info().constraints().addr_mask,

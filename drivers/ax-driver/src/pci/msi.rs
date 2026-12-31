@@ -63,9 +63,27 @@ impl PciIrqLease {
         info: PciInfo,
         vector_count: u16,
     ) -> Result<Self, OnProbeError> {
+        Self::allocate_with_bar(endpoint, info, vector_count, Endpoint::bar_mmio)
+    }
+
+    /// A driver with live MMIO mappings must use the BARs it sized before
+    /// enabling memory decoding. Re-probing BARs here could move its registers.
+    pub(crate) fn allocate_with_bar(
+        endpoint: &mut Endpoint,
+        info: PciInfo,
+        vector_count: u16,
+        resolve: impl FnOnce(&Endpoint, u8) -> Option<core::ops::Range<usize>>,
+    ) -> Result<Self, OnProbeError> {
         let target = msi_target_for_endpoint(info)?;
-        let table_info = endpoint.msix_table_info().map_err(msix_probe_error)?;
-        let table_range = endpoint.msix_table_range().map_err(msix_probe_error)?;
+        let capability = endpoint
+            .msix_capability()
+            .ok_or_else(|| msix_probe_error(MsixError::MissingCapability))?;
+        let table_info = pcie::MsixTableInfo::from_capability(&capability);
+        let bar = (table_info.bar < 6)
+            .then(|| resolve(endpoint, table_info.bar))
+            .flatten()
+            .ok_or_else(|| msix_probe_error(MsixError::InvalidTableBar))?;
+        let table_range = table_info.table_range(bar).map_err(msix_probe_error)?;
 
         if vector_count == 0 || vector_count > table_info.entries {
             return Err(OnProbeError::other(format!(
@@ -254,9 +272,13 @@ impl PciIrqLease {
     /// IDs in [`Self::binding_info`]. Unknown or invalid source IDs and provider
     /// or table failures are logged and ignored.
     pub fn enable_source(&self, source_id: usize) {
+        self.try_enable_source(source_id);
+    }
+
+    pub(crate) fn try_enable_source(&self, source_id: usize) -> bool {
         let Ok(source_id) = u16::try_from(source_id) else {
             warn!("MSI-X source id {source_id} is outside the vector index range");
-            return;
+            return false;
         };
         let Some((position, vector)) = self
             .vectors()
@@ -265,34 +287,34 @@ impl PciIrqLease {
             .find(|(_, vector)| vector.index.0 == source_id)
         else {
             warn!("MSI-X source id {source_id} is not owned by this allocation");
-            return;
+            return false;
         };
         let Ok(provider) = rdrive::get::<Msi>(self.provider) else {
             warn!("failed to find MSI provider while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(mut provider) = provider.lock() else {
             warn!("failed to lock MSI provider while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(message) = provider.compose_message(vector) else {
             warn!("failed to compose MSI-X message while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(message) = self.translate_message(position, message) else {
             warn!("failed to translate MSI-X message while enabling vector {source_id}");
-            return;
+            return false;
         };
         if let Err(err) = self.table.program_masked(vector.index.0, message) {
             warn!(
                 "failed to program MSI-X table entry {:?}: {err}",
                 vector.index
             );
-            return;
+            return false;
         }
         if let Err(err) = provider.set_vector_enabled(vector, true) {
             warn!("failed to enable MSI vector {:?}: {err:?}", vector.index);
-            return;
+            return false;
         }
         if let Err(err) = self.table.unmask(vector.index.0) {
             let _ = provider.set_vector_enabled(vector, false);
@@ -300,7 +322,9 @@ impl PciIrqLease {
                 "failed to unmask MSI-X table entry {:?}: {err}",
                 vector.index
             );
+            return false;
         }
+        true
     }
 
     /// Masks every allocated MSI-X table entry and disables its provider vector.
@@ -311,7 +335,7 @@ impl PciIrqLease {
         let _ = self.disable_checked();
     }
 
-    fn disable_checked(&self) -> bool {
+    pub(crate) fn disable_checked(&self) -> bool {
         let mut disabled = true;
         if let Some(allocation) = &self.allocation {
             for vector in allocation.vectors() {

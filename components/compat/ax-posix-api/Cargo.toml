@@ -29,9 +29,9 @@ host-test = [
 smp = ["ax-runtime/smp"]
 alloc = ["dep:ax-alloc"]
 lockdep = ["ax-runtime/lockdep"]
-fd = ["alloc", "dep:scope-local"]
+fd = ["alloc", "dep:flatten_objects", "dep:scope-local"]
 fs = ["dep:ax-fs-ng", "fd"]
-net = ["dep:ax-net", "fd"]
+net = ["dep:ax-net-runtime", "fd"]
 pipe = ["fd"]
 select = ["fd"]
 poll = ["fd"]
@@ -47,7 +47,7 @@ ax-alloc = { workspace = true, optional = true }
 ax-api.workspace = true
 ax-fs-ng = { workspace = true, optional = true }
 ax-log.workspace = true
-ax-net = { workspace = true, optional = true }
+ax-net-runtime = { workspace = true, optional = true }
 ax-runtime = { workspace = true, features = ["drivers"] }
 ax-task.workspace = true
 
@@ -55,7 +55,7 @@ ax-task.workspace = true
 ax-io.workspace = true
 ax-lazyinit.workspace = true
 axpoll.workspace = true
-flatten_objects.workspace = true
+flatten_objects = { workspace = true, optional = true }
 scope-local = { workspace = true, optional = true }
 syscalls.workspace = true
 thiserror.workspace = true

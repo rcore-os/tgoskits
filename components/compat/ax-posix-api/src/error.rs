@@ -2,7 +2,7 @@
 use ax_fs_ng::VfsError;
 use ax_io::IoError;
 #[cfg(feature = "net")]
-use ax_net::NetError;
+use ax_net_runtime::NetError;
 use syscalls::Errno;
 
 /// Errors owned by the ArceOS POSIX compatibility layer.
@@ -51,6 +51,12 @@ impl PosixError {
             Self::Errno(errno) => errno,
             #[cfg(feature = "fs")]
             Self::Vfs(error) => vfs_error_to_errno(error),
+            #[cfg(feature = "net")]
+            Self::Net(NetError::AddrNotAvailable) => Errno::EADDRNOTAVAIL,
+            #[cfg(feature = "net")]
+            Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
+            #[cfg(feature = "net")]
+            Self::Net(NetError::ProtocolError) => Errno::EPROTO,
             #[cfg(feature = "net")]
             Self::Net(error) => io_error_to_errno(error.into()),
             Self::Io(error) => io_error_to_errno(error),
@@ -122,7 +128,9 @@ fn vfs_error_to_errno(error: VfsError) -> Errno {
     match error {
         VfsError::AlreadyExists => Errno::EEXIST,
         VfsError::BadAddress | VfsError::BadState => Errno::EFAULT,
+        VfsError::ArgumentListTooLong => Errno::E2BIG,
         VfsError::BadFileDescriptor => Errno::EBADF,
+        VfsError::BadFileDescriptorState => Errno::EBADFD,
         VfsError::CrossesDevices => Errno::EXDEV,
         VfsError::DataMissing => Errno::ENODATA,
         VfsError::DirectoryNotEmpty => Errno::ENOTEMPTY,

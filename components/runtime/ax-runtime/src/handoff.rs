@@ -68,7 +68,7 @@ unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
         reset_with_error(format_args!("block: {error}"));
     }
     #[cfg(feature = "net")]
-    if let Err(error) = ax_net::shutdown_network() {
+    if let Err(error) = ax_net_runtime::shutdown_network() {
         reset_with_error(format_args!("network: {error}"));
     }
     let console = crate::serial::active_console();

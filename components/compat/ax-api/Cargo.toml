@@ -18,7 +18,7 @@ ipi = ["ax-runtime/ipi"]
 alloc = ["dep:ax-alloc"]
 paging = ["ax-runtime/paging"]
 fs = ["dep:ax-fs-ng"]
-net = ["dep:ax-net", "ax-runtime/net"]
+net = ["dep:ax-net-runtime", "ax-runtime/net"]
 display = ["dep:ax-graphics"]
 
 
@@ -35,7 +35,6 @@ ax-fs-ng = { workspace = true, optional = true }
 ax-io.workspace = true
 ax-lazyinit.workspace = true
 ax-log.workspace = true
-ax-net = { workspace = true, optional = true }
-axpoll.workspace = true
+ax-net-runtime = { workspace = true, optional = true }
 ax-runtime = { workspace = true, features = ["drivers"] }
 thiserror.workspace = true

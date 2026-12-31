@@ -4,8 +4,6 @@ use ax_time::monotonic_time;
 
 use crate::{PosixError, ctypes, imp::fd_ops::get_file_like};
 
-const POLLIN_EVENT: i16 = ctypes::POLLIN as i16;
-const POLLOUT_EVENT: i16 = ctypes::POLLOUT as i16;
 const POLLERR_EVENT: i16 = ctypes::POLLERR as i16;
 const POLLNVAL_EVENT: i16 = ctypes::POLLNVAL as i16;
 
@@ -45,7 +43,7 @@ pub fn sys_poll(fds: *mut ctypes::pollfd, nfds: ctypes::nfds_t, timeout: c_int) 
 
         loop {
             #[cfg(feature = "net")]
-            ax_net::request_poll();
+            ax_net_runtime::request_poll();
 
             let mut ready_count: usize = 0;
 
@@ -55,30 +53,12 @@ pub fn sys_poll(fds: *mut ctypes::pollfd, nfds: ctypes::nfds_t, timeout: c_int) 
                     continue;
                 }
 
-                match get_file_like(pfd.fd) {
-                    Ok(file) => match file.poll() {
-                        Ok(state) => {
-                            let mut revents = 0;
-                            if state.readable && (pfd.events & POLLIN_EVENT) != 0 {
-                                revents |= POLLIN_EVENT;
-                            }
-                            if state.writable && (pfd.events & POLLOUT_EVENT) != 0 {
-                                revents |= POLLOUT_EVENT;
-                            }
-                            if revents != 0 {
-                                pfd.revents = revents;
-                                ready_count += 1;
-                            }
-                        }
-                        Err(_) => {
-                            pfd.revents = POLLERR_EVENT;
-                            ready_count += 1;
-                        }
-                    },
-                    Err(_) => {
-                        pfd.revents = POLLNVAL_EVENT;
-                        ready_count += 1;
-                    }
+                pfd.revents = match get_file_like(pfd.fd) {
+                    Ok(file) => file.poll_revents(pfd.events).unwrap_or(POLLERR_EVENT),
+                    Err(_) => POLLNVAL_EVENT,
+                };
+                if pfd.revents != 0 {
+                    ready_count += 1;
                 }
             }
 

@@ -564,6 +564,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
 
     info!("{} exit with code: {}", curr.id_name(), exit_code);
     emit_sched_process_exit(thr.tid(), exit_code);
+    thr.ring_work.cancel(&curr);
 
     // Free any per-task perf HW counters attached to this thread before the fd
     // table is torn down, so the PMU slots are released even if a perf fd

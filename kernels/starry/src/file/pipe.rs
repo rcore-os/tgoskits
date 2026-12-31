@@ -1,6 +1,5 @@
-use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, sync::Arc};
+use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, sync::Arc, vec::Vec};
 use core::{
-    mem,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Waker,
 };
@@ -17,10 +16,6 @@ use axpoll::{IoEvents, PollRegistration, PollSource, Pollable, RegistrationMode}
 use linux_raw_sys::{
     general::{O_RDONLY, O_RDWR, O_WRONLY, PIPEFS_MAGIC, S_IFIFO},
     ioctl::FIONREAD,
-};
-use ringbuf::{
-    HeapRb,
-    traits::{Consumer, Observer, Producer},
 };
 
 use super::{File, FileLike, InodeKey, Kstat, StatfsIdentity};
@@ -561,7 +556,10 @@ struct Shared {
 struct PipeReadiness(u64);
 
 struct PipeState {
-    buffer: HeapRb<u8>,
+    capacity: usize,
+    bytes: usize,
+    // Reuse unshared pages without allocating on the steady-state path.
+    free: Vec<Arc<[u8]>>,
     buffers: VecDeque<PipeBuffer>,
     readers: usize,
     writers: usize,
@@ -570,14 +568,20 @@ struct PipeState {
 }
 
 struct PipeBuffer {
+    page: Arc<[u8]>,
     offset: usize,
     length: usize,
 }
 
 impl PipeBuffer {
-    fn new(length: usize) -> Self {
-        debug_assert!((1..=PIPE_BUF).contains(&length));
-        Self { offset: 0, length }
+    fn allocate() -> StarryResult<Arc<[u8]>> {
+        let page = Arc::<[u8; PIPE_BUF]>::try_new_zeroed().map_err(|_| StarryError::NoMemory)?;
+        // SAFETY: the entire allocation is zeroed, a valid byte array.
+        Ok(unsafe { page.assume_init() })
+    }
+
+    fn data(&self) -> &[u8] {
+        &self.page[self.offset..self.offset + self.length]
     }
 
     fn can_merge(&self, bytes: usize) -> bool {
@@ -692,9 +696,16 @@ impl PipeReadiness {
 
 impl PipeState {
     fn try_empty() -> Result<Self, alloc::collections::TryReserveError> {
+        let slots = RING_BUFFER_INIT_SIZE / PIPE_BUF;
+        let mut buffers = VecDeque::new();
+        buffers.try_reserve_exact(slots)?;
+        let mut free = Vec::new();
+        free.try_reserve_exact(slots)?;
         Ok(Self {
-            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE)?,
-            buffers: VecDeque::new(),
+            capacity: RING_BUFFER_INIT_SIZE,
+            bytes: 0,
+            free,
+            buffers,
             readers: 0,
             writers: 0,
             reader_generation: 0,
@@ -716,7 +727,9 @@ impl PipeState {
     #[cfg(all(test, axtest))]
     fn new(capacity: usize) -> Self {
         Self {
-            buffer: HeapRb::new(capacity),
+            capacity,
+            bytes: 0,
+            free: Vec::with_capacity(capacity / PIPE_BUF),
             buffers: VecDeque::new(),
             readers: 1,
             writers: 1,
@@ -726,7 +739,7 @@ impl PipeState {
     }
 
     fn has_free_buffer(&self) -> bool {
-        self.buffers.len() < self.buffer.capacity().get() / PIPE_BUF
+        self.buffers.len() < self.capacity / PIPE_BUF
     }
 
     fn can_merge(&self, bytes: usize) -> bool {
@@ -737,7 +750,7 @@ impl PipeState {
 
     fn readiness(&self) -> PipeReadiness {
         let mut readiness = 0;
-        if !self.buffer.is_empty() {
+        if !self.buffers.is_empty() {
             readiness |= PipeReadiness::DATA_AVAILABLE;
         }
         if self.has_free_buffer() {
@@ -752,48 +765,45 @@ impl PipeState {
         PipeReadiness(readiness)
     }
 
-    fn copy_from(&mut self, src: &mut IoSrc, limit: usize) -> StarryResult<usize> {
-        // Publish this chunk only after both reads succeed. A source fault may
-        // consume input bytes, but must not expose a partial chunk to readers.
-        let (left, right) = self.buffer.vacant_slices_mut();
-        let left_limit = left.len().min(limit);
-        // `left` covers vacant ring storage and the following `read` initializes
-        // exactly the returned prefix before the write index is advanced.
-        let left = unsafe { left.assume_init_mut() };
-        let mut copied = src.read(&mut left[..left_limit])?;
-        if copied == left_limit && copied < limit {
-            let right_limit = right.len().min(limit - copied);
-            // The same vacant-storage contract applies to the wrapped slice.
-            let right = unsafe { right.assume_init_mut() };
-            copied += src.read(&mut right[..right_limit])?;
-        }
-        // Both reads initialized the first `copied` bytes across the two vacant
-        // slices, and neither slice aliases occupied ring contents.
-        unsafe { self.buffer.advance_write_index(copied) };
-        Ok(copied)
-    }
-
     fn merge_from(&mut self, src: &mut IoSrc, bytes: usize) -> StarryResult<usize> {
         debug_assert!(self.can_merge(bytes));
-        let copied = self.copy_from(src, bytes)?;
-        self.buffers
-            .back_mut()
-            .expect("merge requires an existing pipe buffer")
-            .length += copied;
+        let tail = self.buffers.back_mut().expect("merge requires a tail");
+        let end = tail.offset + tail.length;
+        // A partially spliced page can still be in a TCP retransmit queue
+        // or UDP cork. Preserve the original immutable range in that case.
+        if Arc::get_mut(&mut tail.page).is_none() {
+            let mut page = PipeBuffer::allocate()?;
+            Arc::get_mut(&mut page).unwrap()[tail.offset..end].copy_from_slice(tail.data());
+            tail.page = page;
+        }
+        let page = Arc::get_mut(&mut tail.page).unwrap();
+        let copied = src.read(&mut page[end..end + bytes])?;
+        tail.length += copied;
+        self.bytes += copied;
         Ok(copied)
     }
 
     fn append_from(&mut self, src: &mut IoSrc) -> StarryResult<usize> {
         debug_assert!(self.has_free_buffer());
         let limit = src.remaining().min(PIPE_BUF);
-        let copied = self.copy_from(src, limit)?;
+        let mut page = match self.free.pop() {
+            Some(page) => page,
+            None => PipeBuffer::allocate()?,
+        };
+        let copied = src.read(&mut Arc::get_mut(&mut page).unwrap()[..limit])?;
         if copied > 0 {
-            self.buffers.push_back(PipeBuffer::new(copied));
+            self.buffers.push_back(PipeBuffer {
+                page,
+                offset: 0,
+                length: copied,
+            });
+            self.bytes += copied;
         }
         Ok(copied)
     }
 
     fn consume(&mut self, mut bytes: usize) {
+        self.bytes -= bytes;
         while bytes > 0 {
             let front = self
                 .buffers
@@ -803,7 +813,10 @@ impl PipeState {
             front.consume(consumed);
             bytes -= consumed;
             if front.length == 0 {
-                self.buffers.pop_front();
+                let mut page = self.buffers.pop_front().unwrap().page;
+                if Arc::get_mut(&mut page).is_some() {
+                    self.free.push(page);
+                }
             }
         }
     }
@@ -958,27 +971,31 @@ impl Pipe {
     }
 
     pub fn capacity(&self) -> usize {
-        self.shared.state.lock().buffer.capacity().get()
+        self.shared.state.lock().capacity
     }
 
     pub fn resize(&self, new_size: usize) -> StarryResult<()> {
         let new_size = rounded_pipe_size(new_size)?;
 
         let expanded = self.shared.update_state(|state| -> StarryResult<bool> {
-            let old_size = state.buffer.capacity().get();
+            let old_size = state.capacity;
             if new_size == old_size {
                 return Ok(false);
             }
             if new_size / PIPE_BUF < state.buffers.len() {
                 return Err(StarryError::ResourceBusy);
             }
-            let old_buffer = mem::replace(
-                &mut state.buffer,
-                HeapRb::try_new(new_size).map_err(|_| StarryError::NoMemory)?,
-            );
-            let (left, right) = old_buffer.as_slices();
-            let copied = state.buffer.push_slice(left) + state.buffer.push_slice(right);
-            debug_assert_eq!(copied, left.len() + right.len());
+            let slots = new_size / PIPE_BUF;
+            state
+                .buffers
+                .try_reserve_exact(slots - state.buffers.len())
+                .map_err(|_| StarryError::NoMemory)?;
+            state.free.truncate(slots - state.buffers.len());
+            state
+                .free
+                .try_reserve_exact(slots - state.free.len())
+                .map_err(|_| StarryError::NoMemory)?;
+            state.capacity = new_size;
             Ok(new_size > old_size)
         })?;
 
@@ -1059,14 +1076,14 @@ impl Pipe {
                 .shared
                 .update_state(|state| -> StarryResult<WriteStep> {
                     if refresh_was_empty_after_wait {
-                        was_empty = state.buffer.is_empty();
+                        was_empty = state.buffers.is_empty();
                         refresh_was_empty_after_wait = false;
                     }
                     if state.readers == 0 {
                         return Ok(WriteStep::Closed);
                     }
                     if sample_initial_was_empty {
-                        was_empty = state.buffer.is_empty();
+                        was_empty = state.buffers.is_empty();
                         sample_initial_was_empty = false;
                     }
 
@@ -1244,7 +1261,7 @@ fn pipe_linux_io_semantics_hold_for_test() -> bool {
 
         matches!(initial_write, Ok(written) if written == initial.len())
             && !atomic_can_commit
-            && state.buffer.occupied_len() == initial.len()
+            && state.bytes == initial.len()
             && !state.poll_events(false).contains(IoEvents::OUT)
     };
 
@@ -1270,7 +1287,6 @@ fn pipe_linux_io_semantics_hold_for_test() -> bool {
         let mut initial_src: &[u8] = &initial;
         let first_write = state.append_from(&mut initial_src as &mut dyn super::ReadBuf);
         let second_write = state.append_from(&mut initial_src as &mut dyn super::ReadBuf);
-        unsafe { state.buffer.advance_read_index(1000) };
         state.consume(1000);
         let shrink_is_busy = 1 < state.buffers.len();
         let atomic_can_commit = state.can_merge(4000) || state.has_free_buffer();
@@ -1328,6 +1344,138 @@ fn raise_pipe() {
     .expect("Failed to send SIGPIPE");
 }
 
+impl Pipe {
+    /// Offer the readable prefix under the sleepable pipe mutex. The sink
+    /// must not re-enter the pipe. Advance only by bytes actually accepted,
+    /// and propagate sink errors without waiting for more pipe input.
+    pub(crate) fn splice_with(
+        &self,
+        len: usize,
+        nonblock: bool,
+        mut accept: impl FnMut(&ax_net_runtime::SendPacket, bool) -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        self.read_with(nonblock, |buffers| {
+            let mut total = 0;
+            let mut slots = buffers.iter().peekable();
+            while total < len && slots.peek().is_some() {
+                let mut packet = ax_net_runtime::SendPacket::default();
+                for slot in slots.by_ref().take(16) {
+                    let count = slot.length.min(len - total - packet.len());
+                    if packet
+                        .append(slot.page.clone(), slot.offset..slot.offset + count)
+                        .is_none()
+                    {
+                        return if total > 0 {
+                            Ok(total)
+                        } else {
+                            Err(StarryError::NoMemory)
+                        };
+                    }
+                    if total + packet.len() == len {
+                        break;
+                    }
+                }
+                let more = total + packet.len() < len && slots.peek().is_some();
+                match accept(&packet, more) {
+                    Ok(n) if n <= packet.len() => {
+                        total += n;
+                        if n < packet.len() {
+                            break;
+                        }
+                    }
+                    _ if total > 0 => break,
+                    Ok(_) => return Err(StarryError::InvalidInput),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(total)
+        })
+    }
+
+    fn read_with(
+        &self,
+        nonblock: bool,
+        mut accept: impl FnMut(&VecDeque<PipeBuffer>) -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        if !self.is_read() {
+            return Err(StarryError::BadFileDescriptor);
+        }
+        #[cfg(feature = "qperf-metrics")]
+        PIPE_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+
+        let mut operation = |selected_for_handoff: bool| {
+            let (read, waiting, wake_writers, wake_next_reader) =
+                self.shared
+                    .update_state(|state| -> StarryResult<(usize, bool, bool, bool)> {
+                        let was_full = !state.has_free_buffer();
+                        if state.buffers.is_empty() {
+                            return Ok((0, state.writers != 0, false, false));
+                        }
+                        let count = accept(&state.buffers)?;
+                        if count > state.bytes {
+                            return Err(StarryError::InvalidInput);
+                        }
+                        state.consume(count);
+                        Ok((
+                            count,
+                            false,
+                            count > 0 && was_full && state.has_free_buffer(),
+                            count > 0 && selected_for_handoff && !state.buffers.is_empty(),
+                        ))
+                    })?;
+            if read > 0 {
+                #[cfg(feature = "qperf-metrics")]
+                PIPE_READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
+                if wake_writers {
+                    // Pipe capacity was freed before waking writers.
+                    wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
+                }
+                if wake_next_reader {
+                    // A selected reader transfers remaining data to the next
+                    // exclusive waiter.
+                    wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+                }
+                Ok(Some(read))
+            } else if !waiting {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let mut selected_for_handoff = false;
+        let mut wait_recorded = false;
+        let mut task = None;
+        loop {
+            match operation(selected_for_handoff) {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) if nonblock || self.nonblocking() => return Err(StarryError::WouldBlock),
+                Ok(None) => {}
+                Err(error) => {
+                    if selected_for_handoff {
+                        wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+                    }
+                    return Err(error);
+                }
+            }
+            if !wait_recorded {
+                #[cfg(feature = "qperf-metrics")]
+                PIPE_READ_WAITS.fetch_add(1, Ordering::Relaxed);
+                wait_recorded = true;
+            }
+
+            let task = task.get_or_insert_with(current_user_task);
+            if task.take_interrupt() {
+                return Err(StarryError::Interrupted);
+            }
+            selected_for_handoff = self
+                .shared
+                .wait_rx
+                .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
+        }
+    }
+}
+
 impl FileLike for Pipe {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         match self.named_file() {
@@ -1345,79 +1493,28 @@ impl FileLike for Pipe {
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        if !self.is_read() {
-            return Err(StarryError::BadFileDescriptor);
-        }
         if dst.is_full() {
-            return Ok(0);
-        }
-        #[cfg(feature = "qperf-metrics")]
-        PIPE_READ_CALLS.fetch_add(1, Ordering::Relaxed);
-
-        let mut operation = |selected_for_handoff: bool| {
-            let (read, writers, wake_writers, wake_next_reader) =
-                self.shared
-                    .update_state(|state| -> StarryResult<(usize, usize, bool, bool)> {
-                        let was_full = !state.has_free_buffer();
-                        let (left, right) = state.buffer.as_slices();
-                        let mut count = dst.write(left)?;
-                        if count >= left.len() {
-                            count += dst.write(right)?;
-                        }
-                        unsafe { state.buffer.advance_read_index(count) };
-                        state.consume(count);
-                        Ok((
-                            count,
-                            state.writers,
-                            count > 0 && was_full && state.has_free_buffer(),
-                            count > 0 && selected_for_handoff && !state.buffer.is_empty(),
-                        ))
-                    })?;
-            if read > 0 {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
-                if wake_writers {
-                    // Pipe capacity was freed before waking writers.
-                    wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
-                }
-                if wake_next_reader {
-                    // A selected reader transfers remaining data to the next
-                    // exclusive waiter.
-                    wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
-                }
-                Ok(read)
-            } else if writers == 0 {
+            return if self.is_read() {
                 Ok(0)
             } else {
-                Err(StarryError::WouldBlock)
-            }
-        };
-
-        let mut selected_for_handoff = false;
-        let mut wait_recorded = false;
-        let mut task = None;
-        loop {
-            match operation(selected_for_handoff) {
-                Ok(result) => return Ok(result),
-                Err(error) if error.is_would_block() && self.nonblocking() => return Err(error),
-                Err(error) if error.is_would_block() => {}
-                Err(error) => return Err(error),
-            }
-            if !wait_recorded {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_READ_WAITS.fetch_add(1, Ordering::Relaxed);
-                wait_recorded = true;
-            }
-
-            let task = task.get_or_insert_with(current_user_task);
-            if task.take_interrupt() {
-                return Err(StarryError::Interrupted);
-            }
-            selected_for_handoff = self
-                .shared
-                .wait_rx
-                .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
+                Err(StarryError::BadFileDescriptor)
+            };
         }
+        self.read_with(false, |buffers| {
+            let mut count = 0;
+            for slot in buffers {
+                let written = match dst.write(slot.data()) {
+                    Ok(n) => n,
+                    Err(_) if count > 0 => break,
+                    Err(err) => return Err(err.into()),
+                };
+                count += written;
+                if written < slot.length || dst.is_full() {
+                    break;
+                }
+            }
+            Ok(count)
+        })
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
@@ -1494,10 +1591,7 @@ impl FileLike for Pipe {
     ) -> crate::StarryResult<usize> {
         match cmd {
             FIONREAD => {
-                (arg as *mut u32).vm_write(
-                    current,
-                    self.shared.state.lock().buffer.occupied_len() as u32,
-                )?;
+                (arg as *mut u32).vm_write(current, self.shared.state.lock().bytes as u32)?;
                 Ok(0)
             }
             _ => Err(StarryError::NotATty),
@@ -1624,7 +1718,6 @@ mod tests {
     use linux_raw_sys::general::{
         O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
     };
-    use ringbuf::traits::Consumer;
 
     use super::{
         FileLike, IoEvents, PIPE_BUF, Pipe, PipeState, PipeWaitSet, PipeWaitTarget, StarryError,
@@ -1753,7 +1846,6 @@ mod tests {
         );
 
         const CONSUMED: usize = 2096;
-        unsafe { state.buffer.advance_read_index(CONSUMED) };
         state.consume(CONSUMED);
 
         assert!(
@@ -2080,6 +2172,29 @@ mod tests {
     }
 
     #[axtest::axtest]
+    fn splice_shares_only_the_accepted_prefix_and_keeps_it_immutable() {
+        let (reader, writer) = Pipe::new();
+        assert_eq!(write_bytes(&writer, b"abcdef").unwrap(), 6);
+        let ptr = reader.shared.state.lock().buffers[0].data().as_ptr();
+        let mut retained = None;
+        let n = reader
+            .splice_with(6, true, |packet, more| {
+                assert!(!more);
+                assert_eq!(packet.chunks().next().unwrap().as_ptr(), ptr);
+                retained = packet.slice(0..3);
+                Ok(3)
+            })
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(write_bytes(&writer, b"XYZ").unwrap(), 3);
+        let mut tail = [0u8; 6];
+        assert_eq!(read_bytes(&reader, &mut tail).unwrap(), 6);
+        assert_eq!(&tail, b"defXYZ");
+        assert_eq!(write_bytes(&writer, b"123").unwrap(), 3);
+        assert_eq!(retained.unwrap().chunks().next().unwrap(), b"abc");
+    }
+
+    #[axtest::axtest]
     fn anonymous_pipe_reopen_read_without_writers_drains_and_reports_hup() {
         let (read_end, write_end) = Pipe::new();
         let path = read_end.anonymous_path();
@@ -2359,7 +2474,8 @@ mod tests {
 #[cfg(all(test, not(axtest)))]
 #[test]
 fn anonymous_pipe_reports_enfile_on_ring_allocation_failure() {
-    let layout = core::alloc::Layout::array::<u8>(RING_BUFFER_INIT_SIZE).unwrap();
+    let layout =
+        core::alloc::Layout::array::<PipeBuffer>(RING_BUFFER_INIT_SIZE / PIPE_BUF).unwrap();
     let (result, rejected, balance) =
         crate::host_alloc::with_allocation_failure(layout, || Pipe::new_owned((0, 0)));
     assert!(rejected, "the initial ring allocation must actually fail");

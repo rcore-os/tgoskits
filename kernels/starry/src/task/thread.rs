@@ -358,6 +358,8 @@ pub struct Thread {
     accounting: ThreadAccounting,
     lifecycle: ThreadLifecycle,
     work: ThreadWork,
+    network: RawSpinLock<crate::namespace::NetNamespaceRef>,
+    pub(crate) ring_work: crate::file::io_uring::RingWork,
     wait: ThreadWaitState,
     signals: ThreadSignals,
     security: ThreadSecurity,
@@ -370,6 +372,16 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn network_namespace(&self) -> crate::namespace::NetNamespaceRef {
+        self.network.lock_irqsave().clone()
+    }
+
+    pub(crate) fn set_network_namespace(&self, namespace: crate::namespace::NetNamespaceRef) {
+        // The last reference can release devices. Retire it outside the IRQ lock.
+        let old = core::mem::replace(&mut *self.network.lock_irqsave(), namespace);
+        drop(old);
+    }
+
     /// Prepares this unpublished child's MM-release completion.
     pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
         let poll = super::allocation::try_arc(PollSet::new())?;
@@ -466,6 +478,8 @@ impl Thread {
             accounting,
             lifecycle: ThreadLifecycle::new()?,
             work: ThreadWork::new(),
+            network: RawSpinLock::new(crate::namespace::ROOT_NET_NS.clone()),
+            ring_work: crate::file::io_uring::RingWork::new(),
             wait: ThreadWaitState::new(),
             security: ThreadSecurity::new(parent_cred)?,
             scheduling: Mutex::new(ThreadSchedulingState::default()),

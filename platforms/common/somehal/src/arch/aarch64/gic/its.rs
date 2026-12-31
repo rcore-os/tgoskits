@@ -7,6 +7,7 @@ use alloc::{
 use core::{alloc::Layout, ptr::NonNull};
 
 use arm_gic_driver::v3::{Affinity, GITS_TRANSLATER_OFFSET, Its, ItsCommand, ItsTableType};
+use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 use irq_framework::{HwIrq, IrqError, IrqId};
 use rdif_msi::{
     Interface, Msi, MsiAllocation, MsiDeviceId, MsiEventId, MsiMessage, MsiProviderId, MsiRequest,
@@ -15,13 +16,27 @@ use rdif_msi::{
 use rdrive::{DeviceId, module_driver, probe::OnProbeError, register::ProbeFdt};
 use someboot::DCacheOp;
 
+pub(super) use crate::lpi_domain::LPI_INTID_BASE;
 use crate::{
     common::ioremap,
     irq::route::{DynamicRoutes, RouteOwner},
+    lpi_domain::{LPI_ID_BITS, LPI_LIMIT, LpiDomain},
 };
 
-pub(super) const LPI_INTID_BASE: u32 = 8192;
-const LPI_ID_BITS: u8 = 16;
+struct LpiTables {
+    property: AlignedMemory,
+    _pending: AlignedMemory,
+}
+
+// The redistributors retain references to these shared tables across ITS probes.
+static GIC_LPIS: RawSpinLock<LpiDomain<LpiTables>> = RawSpinLock::new(LpiDomain::new());
+
+fn gic_lpis() -> RawSpinLockUnpinnedGuard<'static, LpiDomain<LpiTables>> {
+    // SAFETY: initialization and MSI management serialize access; IRQ delivery
+    // uses the route table without acquiring this lock.
+    unsafe { GIC_LPIS.lock_raw() }
+}
+
 const LPI_COUNT: usize = 1 << LPI_ID_BITS;
 const LPI_PROPERTY_BYTES: usize = LPI_COUNT;
 const LPI_PENDING_BYTES_PER_RD: usize = LPI_COUNT / 8;
@@ -177,9 +192,7 @@ struct GicItsProvider {
     its: Its,
     _mmio: mmio_api::MmioRaw,
     command_queue: CommandQueue,
-    property_table: AlignedMemory,
-    _pending_tables: AlignedMemory,
-    next_lpi: u32,
+
     devices: BTreeMap<u32, ItsDevice>,
     lpis: BTreeMap<u32, LpiRoute>,
     collection_targets: Vec<u64>,
@@ -212,39 +225,48 @@ impl GicItsProvider {
                 .map_err(|err| {
                     OnProbeError::other(format!("failed to allocate PCI MSI-X IRQ domain: {err:?}"))
                 })?;
-        let property_table = AlignedMemory::new(LPI_PROPERTY_BYTES, 4096)
-            .ok_or_else(|| OnProbeError::other("failed to allocate LPI property table"))?;
-        property_table.fill(LPI_DEFAULT_PRIORITY);
-        property_table.clean();
-
         let use_physical_collection_target = its.uses_physical_collection_target();
-        // PENDBASER encodes bits [51:16]. Align every redistributor's slot,
-        // not only the allocation, so smaller tables cannot alias each other.
-        let pending_stride = align_up(LPI_PENDING_BYTES_PER_RD, LPI_PENDING_ALIGNMENT);
-        let rd_count = with_gic(|gic| Ok(gic.redistributor_count().max(1)))?;
-        let pending_bytes = pending_stride
-            .checked_mul(rd_count)
-            .ok_or_else(|| OnProbeError::other("LPI pending table size overflow"))?;
-        let pending_tables = AlignedMemory::new(pending_bytes, LPI_PENDING_ALIGNMENT)
-            .ok_or_else(|| OnProbeError::other("failed to allocate LPI pending tables"))?;
-        pending_tables.clean();
-
         let collection_targets = with_gic(|gic| {
             if !gic.supports_lpis() {
                 return Err(OnProbeError::Unsupported(
                     "GICv3 distributor does not support LPIs",
                 ));
             }
-            gic.init_lpi_tables(
-                property_table.phys(),
-                LPI_ID_BITS,
-                pending_tables.phys(),
-                pending_stride,
-            )
-            .map_err(|err| {
-                OnProbeError::other(format!("failed to initialize GICR LPI tables: {err}"))
-            })?;
+            gic_lpis().initialize(|| {
+                let property_table = AlignedMemory::new(LPI_PROPERTY_BYTES, 4096)
+                    .ok_or_else(|| OnProbeError::other("failed to allocate LPI property table"))?;
+                property_table.fill(LPI_DEFAULT_PRIORITY);
+                property_table.clean();
 
+                // PENDBASER encodes bits [51:16]. Align every redistributor's slot,
+                // not only the allocation, so smaller tables cannot alias each other.
+                let pending_stride = align_up(LPI_PENDING_BYTES_PER_RD, LPI_PENDING_ALIGNMENT);
+                let rd_count = gic.redistributor_count().max(1);
+                let pending_bytes = pending_stride
+                    .checked_mul(rd_count)
+                    .ok_or_else(|| OnProbeError::other("LPI pending table size overflow"))?;
+                let pending_tables = AlignedMemory::new(pending_bytes, LPI_PENDING_ALIGNMENT)
+                    .ok_or_else(|| OnProbeError::other("failed to allocate LPI pending tables"))?;
+                pending_tables.clean();
+
+                let tables = LpiTables {
+                    property: property_table,
+                    _pending: pending_tables,
+                };
+                if let Err(err) = gic.init_lpi_tables(
+                    tables.property.phys(),
+                    LPI_ID_BITS,
+                    tables._pending.phys(),
+                    pending_stride,
+                ) {
+                    // Some redistributors can already reference this memory.
+                    core::mem::forget(tables);
+                    return Err(OnProbeError::other(format!(
+                        "failed to initialize GICR LPI tables: {err}"
+                    )));
+                }
+                Ok(tables)
+            })?;
             let cpu_count = someboot::smp::cpu_count().max(1);
             let mut targets = Vec::with_capacity(cpu_count);
             for cpu_id in 0..cpu_count {
@@ -272,8 +294,11 @@ impl GicItsProvider {
         })?;
 
         its.disable();
-        let command_queue = CommandQueue::new(COMMAND_QUEUE_ENTRIES)
+        let mut command_queue = CommandQueue::new(COMMAND_QUEUE_ENTRIES)
             .ok_or_else(|| OnProbeError::other("failed to allocate ITS command queue"))?;
+        // Publishing CBASER gives the ITS a persistent reference. No failure
+        // path below proves that the controller has stopped using the queue.
+        command_queue.mem.retain_for_hardware();
         its.init_command_queue(command_queue.phys(), command_queue.bytes());
 
         program_baser_table(&its, ItsTableType::Device, MAX_DEVICE_ID_BITS)?;
@@ -285,9 +310,7 @@ impl GicItsProvider {
             its,
             _mmio: mmio,
             command_queue,
-            property_table,
-            _pending_tables: pending_tables,
-            next_lpi: LPI_INTID_BASE,
+
             devices: BTreeMap::new(),
             lpis: BTreeMap::new(),
             collection_targets,
@@ -322,8 +345,11 @@ impl GicItsProvider {
         }
         let event_capacity = required_events.max(MIN_DEVICE_EVENTS).next_power_of_two();
         let itt_bytes = self.itt_entry_size * event_capacity as usize;
-        let itt = AlignedMemory::new(itt_bytes, 256).ok_or(IrqError::NoMemory)?;
+        let mut itt = AlignedMemory::new(itt_bytes, 256).ok_or(IrqError::NoMemory)?;
         itt.clean();
+        // MAPD can be consumed even if completion or its subsequent SYNC
+        // times out. Preserve the table unless retirement is proven.
+        itt.retain_for_hardware();
         self.send_command(ItsCommand::mapd(device.0, itt.phys(), event_capacity, true))?;
         self.send_command(ItsCommand::sync(self.default_collection_target()?))?;
         self.devices.insert(
@@ -403,18 +429,16 @@ impl GicItsProvider {
         let offset = intid
             .checked_sub(LPI_INTID_BASE)
             .ok_or(IrqError::InvalidIrq)? as usize;
-        if offset >= LPI_PROPERTY_BYTES {
+        if intid >= LPI_LIMIT {
             return Err(IrqError::InvalidIrq);
         }
+        let state = gic_lpis();
+        let table = &state.tables().ok_or(IrqError::InvalidIrq)?.property;
         let value = LPI_DEFAULT_PRIORITY | u8::from(enabled);
-        unsafe {
-            self.property_table
-                .ptr()
-                .as_ptr()
-                .add(offset)
-                .write_volatile(value)
-        };
-        self.property_table.clean_range(offset, 1);
+        // SAFETY: the shared GIC lock protects the checked property byte
+        // until its update has been cleaned to the point of coherency.
+        unsafe { table.ptr().as_ptr().add(offset).write_volatile(value) };
+        table.clean_range(offset, 1);
         Ok(())
     }
 }
@@ -481,15 +505,9 @@ impl Interface for GicItsProvider {
         let required_events = next_event
             .checked_add(u32::from(count))
             .ok_or(IrqError::NoMemory)?;
-        if self
-            .next_lpi
-            .checked_add(u32::from(count))
-            .is_none_or(|end| end > LPI_COUNT as u32)
-        {
-            return Err(IrqError::NoMemory);
-        }
         self.ensure_device(device, required_events)?;
 
+        let first = gic_lpis().reserve(count).ok_or(IrqError::NoMemory)?;
         let mut vectors = Vec::with_capacity(usize::from(count));
         let result = (|| {
             for index in 0..count {
@@ -499,8 +517,7 @@ impl Interface for GicItsProvider {
                     .ok_or(IrqError::InvalidIrq)?;
                 let event = MsiEventId(state.next_event);
                 state.next_event += 1;
-                let lpi = self.next_lpi;
-                self.next_lpi = self.next_lpi.checked_add(1).ok_or(IrqError::NoMemory)?;
+                let lpi = first + u32::from(index);
                 self.set_property_enabled(lpi, false)?;
                 self.send_command(ItsCommand::mapti(
                     device.0,
@@ -667,6 +684,7 @@ struct AlignedMemory {
     ptr: NonNull<u8>,
     len: usize,
     layout: Layout,
+    retained_for_hardware: bool,
 }
 
 unsafe impl Send for AlignedMemory {}
@@ -676,7 +694,18 @@ impl AlignedMemory {
         let len = len.max(1);
         let layout = Layout::from_size_align(len, align).ok()?;
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(Self { ptr, len, layout })
+        Some(Self {
+            ptr,
+            len,
+            layout,
+            retained_for_hardware: false,
+        })
+    }
+
+    /// Retain storage when hardware may still reference it after an error.
+    /// ITS teardown currently has no proven quiescence and retirement path.
+    fn retain_for_hardware(&mut self) {
+        self.retained_for_hardware = true;
     }
 
     fn ptr(&self) -> NonNull<u8> {
@@ -714,7 +743,9 @@ impl AlignedMemory {
 
 impl Drop for AlignedMemory {
     fn drop(&mut self) {
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        if !self.retained_for_hardware {
+            unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        }
     }
 }
 

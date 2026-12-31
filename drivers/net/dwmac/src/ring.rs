@@ -194,7 +194,7 @@ impl ITxQueue for TxQueue {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> Result<(), SubmitError> {
-        if options.checksum.is_some() {
+        if options.checksum.is_some() || options.tso_mss.is_some() {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
         self.submit_inner(buffer, options.notify)

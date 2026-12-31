@@ -277,24 +277,30 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
         }
         self.enable_bus_master()?;
         let status = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
-        self.set_status(status);
-        let offered = Feature::from_bits_truncate(self.read_device_features());
+        self.transport.set_status(status);
+        let offered = Feature::from_bits_truncate(self.transport.read_device_features());
         if !offered.contains(Feature::VERSION_1) {
             return Err(Error::Unsupported);
         }
         // The split rings always use device barriers, even if ORDER_PLATFORM is absent.
         let accepted = offered & (Feature::VERSION_1 | Feature::ORDER_PLATFORM);
-        self.write_driver_features(accepted.bits());
-        self.set_status(status | DeviceStatus::FEATURES_OK);
-        if !self.get_status().contains(DeviceStatus::FEATURES_OK) {
+        self.transport.write_driver_features(accepted.bits());
+        self.transport
+            .set_status(status | DeviceStatus::FEATURES_OK);
+        if !self
+            .transport
+            .get_status()
+            .contains(DeviceStatus::FEATURES_OK)
+        {
             return Err(Error::Unsupported);
         }
         for _ in 0..16 {
-            let generation = self.read_config_generation();
+            let generation = self.transport.read_config_generation();
             let count = self
+                .transport
                 .read_config_space::<[u8; 4]>(4)
                 .map_err(|_| Error::Device)?;
-            if generation == self.read_config_generation() {
+            if generation == self.transport.read_config_generation() {
                 return Ok(u32::from_le_bytes(count));
             }
         }
@@ -303,10 +309,10 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
 
     fn setup_queue(&mut self, index: QueueIndex, addresses: Addresses) -> Result<(), Error> {
         let index = index.number();
-        if self.max_queue_size(index) < SIZE as u32 || self.queue_used(index) {
+        if self.transport.max_queue_size(index) < SIZE as u32 || self.transport.queue_used(index) {
             return Err(Error::Unsupported);
         }
-        self.queue_set(
+        self.transport.queue_set(
             index,
             SIZE as u32,
             addresses.desc,
@@ -317,22 +323,22 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
     }
 
     fn driver_ok(&mut self) {
-        self.finish_init();
+        self.transport.finish_init();
     }
     fn status(&self) -> DeviceStatus {
-        self.get_status()
+        self.transport.get_status()
     }
     fn notify(&mut self, index: QueueIndex) {
-        Transport::notify(self, index.number());
+        Transport::notify(&mut self.transport, index.number());
     }
     fn set_irq_mask(&mut self, masked: bool) -> Result<(), Error> {
         self.set_intx_mask(masked)
     }
 
     fn reset(&mut self) -> bool {
-        self.set_status(DeviceStatus::empty());
+        self.transport.set_status(DeviceStatus::empty());
         for _ in 0..RESET_POLLS {
-            if self.get_status().is_empty() {
+            if self.transport.get_status().is_empty() {
                 return true;
             }
             spin_loop();

@@ -162,6 +162,7 @@ pub struct PcieController {
     chip: Arc<ChipRaw>,
     /// Optional BAR allocator configured with 32-bit and 64-bit MMIO windows.
     pub bar_allocator: Option<SimpleBarAllocator>,
+    requester_bus_base: u8,
     dma_coherent: bool,
     iommu_map: Option<PciIommuMap>,
 }
@@ -173,9 +174,21 @@ impl PcieController {
         Self {
             chip: Arc::new(ChipRaw::new(chip)),
             bar_allocator: None,
+            requester_bus_base: 0,
             dma_coherent: false,
             iommu_map: None,
         }
+    }
+
+    /// Records the bus number corresponding to local bus zero. Set this only
+    /// for hosts which translate local configuration accesses to global buses.
+    pub fn set_requester_bus_base(&mut self, bus: u8) {
+        self.requester_bus_base = bus;
+    }
+
+    /// Offset applied to local bus numbers for firmware and requester routing.
+    pub fn requester_bus_base(&self) -> u8 {
+        self.requester_bus_base
     }
 
     /// Sets whether DMA performed by this controller is cache-coherent.

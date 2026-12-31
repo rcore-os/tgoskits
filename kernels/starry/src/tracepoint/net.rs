@@ -5,7 +5,7 @@
 //! layouts and the published gates that let the runtime skip reports while no
 //! consumer is attached.
 
-use ax_net::{
+use ax_net_runtime::observe::{self,
     ProtoYieldReport, QueueBackpressureReport, QueuePollReport, QueueRearmReport, RxPublishReport,
     TxSubmitReport,
 };
@@ -278,19 +278,16 @@ fn on_proto_yield(report: ProtoYieldReport) {
 /// before this call are not reported.  Each gate starts from its tracepoint's
 /// own state, which is "no callbacks" until a consumer attaches.
 pub(super) fn install() {
-    ax_net::install_queue_poll_observer(on_queue_poll);
-    super::gate::register(&__queue_poll_round, ax_net::publish_queue_poll_gate);
-    ax_net::install_queue_rearm_observer(on_queue_rearm);
-    super::gate::register(&__queue_rearm, ax_net::publish_queue_rearm_gate);
-    ax_net::install_queue_backpressure_observer(on_queue_backpressure);
-    super::gate::register(
-        &__queue_backpressure,
-        ax_net::publish_queue_backpressure_gate,
-    );
-    ax_net::install_tx_submit_observer(on_tx_submit);
-    super::gate::register(&__tx_submit, ax_net::publish_tx_submit_gate);
-    ax_net::install_rx_publish_observer(on_rx_publish);
-    super::gate::register(&__rx_publish, ax_net::publish_rx_publish_gate);
-    ax_net::install_proto_yield_observer(on_proto_yield);
-    super::gate::register(&__proto_yield, ax_net::publish_proto_yield_gate);
+    observe::QUEUE_POLL.install(on_queue_poll);
+    super::gate::register(&__queue_poll_round, |enabled| observe::QUEUE_POLL.set_enabled(enabled));
+    observe::QUEUE_REARM.install(on_queue_rearm);
+    super::gate::register(&__queue_rearm, |enabled| observe::QUEUE_REARM.set_enabled(enabled));
+    observe::QUEUE_BACKPRESSURE.install(on_queue_backpressure);
+    super::gate::register(&__queue_backpressure, |enabled| observe::QUEUE_BACKPRESSURE.set_enabled(enabled));
+    observe::TX_SUBMIT.install(on_tx_submit);
+    super::gate::register(&__tx_submit, |enabled| observe::TX_SUBMIT.set_enabled(enabled));
+    observe::RX_PUBLISH.install(on_rx_publish);
+    super::gate::register(&__rx_publish, |enabled| observe::RX_PUBLISH.set_enabled(enabled));
+    observe::PROTO_YIELD.install(on_proto_yield);
+    super::gate::register(&__proto_yield, |enabled| observe::PROTO_YIELD.set_enabled(enabled));
 }

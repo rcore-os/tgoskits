@@ -83,7 +83,7 @@ ACPI PCI INTx 同样保留 `AcpiGsiRoute` 中的触发方式和极性。将 rout
 | 静态多源设备 | `BindingInfo::with_irq_sources()` 显式保存局部 ID 映射 |
 | 不使用中断的设备 | `BindingInfo::empty()` |
 
-静态来源和 legacy 入口不放宽网络的固定亲和要求。一个 `Optional` 来源能注册进设备 registry，并不保证 `NetworkRuntimeBuilder` 会接受缺失 endpoint 映射的物理网卡。
+静态中断源和旧式传输同样遵守固定 CPU 约束。注册表允许登记 `Optional` 中断源。网卡启动前，`NetworkQueueRuntime::start` 仍会逐一核对硬件端点和系统中断号的映射。
 
 
 ### 2.4 解析与注册时序
@@ -137,7 +137,7 @@ xHCI `drivers/usb/usb-host/src/backend/kmod/xhci/host.rs` 的 `EventHandler` 使
 
 `NetHardIrqHandler::handle_irq()` 执行有界 mask、ack 和快照，返回 `Spurious`、`Schedule(snapshot)` 或 `ProbeDeferred`。当前 builder 对 Schedule 使用 group 级调度，不按 RX/TX 位进入不同协议路径；ProbeDeferred 交给 owner 后续检查。
 
-callback 不排空网络 DMA 队列、不复制包、不执行 smoltcp，也不查全局注册表。`RuntimeNetIrqRegistrar` 将 `Unhandled/Handled/Wake` 转换为 HAL `IrqReturn`，队列预算和 rearm 位于[运行时与完成](runtime.md)。
+callback 不排空网络 DMA 队列、不复制包、不执行传输层协议，也不查全局注册表。`RuntimeNetIrqRegistrar` 将 `Unhandled/Handled/Wake` 转换为 HAL `IrqReturn`，队列预算和 rearm 位于[运行时与完成](runtime.md)。
 
 ## 4. 注册与共享
 

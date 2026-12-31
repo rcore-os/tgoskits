@@ -221,6 +221,7 @@ fn do_epoll_wait(
             task,
             timeout,
             poll_io(epoll.as_ref(), IoEvents::IN, false, || {
+                current.as_thread().ring_work.run(current);
                 let count = epoll.wait_events_with(maxevents, |index, event| {
                     write_epoll_event(current, events, index, &event)?;
                     Ok(())

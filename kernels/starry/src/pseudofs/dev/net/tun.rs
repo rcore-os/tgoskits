@@ -3,23 +3,28 @@
 //! `TUNSETIFF` binds a file to a TUN or TAP interface, creating the interface
 //! when the name is unused. The interface outlives its last file only with
 //! `IFF_PERSIST`. Reads and writes move one frame per call through the
-//! interface's [`TunShared`] queues.
+//! interface's [`ax_net_runtime::TunShared`] queues.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
-use ax_net::{InterfaceKind, TunShared};
+use ax_net_runtime::{InterfaceKind, TunEndpoint};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll_set::PollSet;
 use bytemuck::{Pod, Zeroable};
 use linux_raw_sys::general::{CAP_NET_ADMIN, O_EXCL};
 
 use crate::{
-    StarryError,
+    Errno, StarryError, StarryResult,
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
+    file::{File, IoDst, IoSrc},
     mm::UserPtr,
     namespace::NetNamespaceView,
-    sync::{Mutex, RawSpinLock},
-    task::UserTaskRef,
+    sync::RawSpinLock,
+    task::{
+        UserTaskRef, current_user_task,
+        future::{block_on_user, poll_io},
+    },
 };
 
 const IFF_TUN: u16 = 0x0001;
@@ -27,6 +32,8 @@ const IFF_TAP: u16 = 0x0002;
 const IFF_NAPI: u16 = 0x0010;
 const IFF_NAPI_FRAGS: u16 = 0x0020;
 const IFF_MULTI_QUEUE: u16 = 0x0100;
+const IFF_ATTACH_QUEUE: u16 = 0x0200;
+const IFF_DETACH_QUEUE: u16 = 0x0400;
 const IFF_PERSIST: u16 = 0x0800;
 const IFF_NO_PI: u16 = 0x1000;
 /// Shares its bit with `IFF_NO_PI`; `TUNGETIFF` sets it while no socket filter
@@ -36,13 +43,13 @@ const IFF_ONE_QUEUE: u16 = 0x2000;
 const IFF_VNET_HDR: u16 = 0x4000;
 const IFF_TUN_EXCL: u16 = 0x8000;
 /// `TUN_FEATURES` this driver implements; `IFF_ONE_QUEUE` is a no-op in Linux.
-const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE;
+const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE | IFF_MULTI_QUEUE;
 const TUN_NODE_FLAGS: NodeFlags = NodeFlags::NON_CACHEABLE
     .union(NodeFlags::STREAM)
     .union(NodeFlags::PACKET);
 /// `TUN_FEATURES` Linux offers that are not implemented. Refusing them keeps a
-/// caller from assuming virtio headers or several queues.
-const UNSUPPORTED_FEATURES: u16 = IFF_VNET_HDR | IFF_MULTI_QUEUE | IFF_NAPI | IFF_NAPI_FRAGS;
+/// caller from assuming virtio headers or NAPI.
+const UNSUPPORTED_FEATURES: u16 = IFF_VNET_HDR | IFF_NAPI | IFF_NAPI_FRAGS;
 
 const TUN_PKT_STRIP: u16 = 0x0001;
 const TUN_PI_LEN: usize = 4;
@@ -57,6 +64,7 @@ const IFNAMSIZ: usize = 16;
 const TUNSETIFF: u32 = 0x4004_54ca;
 const TUNSETPERSIST: u32 = 0x4004_54cb;
 const TUNGETFEATURES: u32 = 0x8004_54cf;
+const TUNSETQUEUE: u32 = 0x4004_54d9;
 const TUNGETIFF: u32 = 0x8004_54d2;
 
 /// `struct ifreq` on the supported 64-bit targets: the name, then a 24-byte
@@ -68,20 +76,10 @@ struct Ifreq {
     data: [u8; 24],
 }
 
-/// Serializes attach, detach and persistence changes, as `rtnl_lock` does.
-static TUN_CONTROL: Mutex<()> = Mutex::new(());
-
-#[derive(Clone)]
-struct Attachment {
-    shared: Arc<TunShared>,
-    kind: InterfaceKind,
-    /// `TUN_FEATURES` bits the attaching `TUNSETIFF` asked for.
-    features: u16,
-}
-
 pub(super) struct TunFile {
     network: NetNamespaceView,
-    attachment: RawSpinLock<Option<Attachment>>,
+    endpoint: RawSpinLock<Weak<TunEndpoint>>,
+    readers: Arc<PollSet>,
 }
 
 /// The inode names a clone device; attachments belong to its open descriptions.
@@ -116,86 +114,115 @@ impl TunFile {
     pub(super) fn new() -> Self {
         Self {
             network: NetNamespaceView::current(),
-            attachment: RawSpinLock::new(None),
+            endpoint: RawSpinLock::new(Weak::new()),
+            readers: Arc::new(PollSet::new()),
         }
     }
 
-    fn attached(&self) -> VfsResult<Attachment> {
-        // Linux answers EBADFD, which the VFS error set cannot express.
-        self.attachment
-            .lock_irqsave()
-            .clone()
-            .ok_or(VfsError::BadFileDescriptor)
+    fn attached(&self) -> VfsResult<Arc<TunEndpoint>> {
+        let endpoint = self.endpoint.lock_irqsave().upgrade();
+        endpoint
+            .filter(|queue| !queue.is_closed())
+            .ok_or(VfsError::BadFileDescriptorState)
     }
 
     fn set_iff(&self, current: &UserTaskRef, arg: usize) -> VfsResult<usize> {
         let mut ifr = UserPtr::<Ifreq>::from(arg).read(current)?;
-        let _control = TUN_CONTROL.lock();
-        if self.attachment.lock_irqsave().is_some() {
+        let gate = self.network.tun_control();
+        let control = gate.lock();
+        if self.attached().is_ok() {
             return Err(VfsError::AlreadyExists);
         }
-        if !self.network.is_root() {
-            return Err(VfsError::OperationNotSupported);
-        }
-        let attachment = attach(current, &self.network, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
-        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let endpoint = attach(
+            current,
+            &self.network,
+            ifreq_name(&ifr)?,
+            ifreq_flags(&ifr),
+            self.readers.clone(),
+        )?;
+        let interface = self
+            .network
+            .runtime()
+            .tun_interface(endpoint.shared())
+            .ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
-        *self.attachment.lock_irqsave() = Some(attachment);
+        *self.endpoint.lock_irqsave() = Arc::downgrade(&endpoint);
+        drop(control);
         // As in Linux, a fault while copying the name back keeps the attachment.
         UserPtr::<Ifreq>::from(arg).write(current, ifr)?;
         Ok(0)
     }
 
-    fn get_iff(current: &UserTaskRef, arg: usize, attachment: &Attachment) -> VfsResult<usize> {
+    fn get_iff(&self, endpoint: &TunEndpoint) -> VfsResult<Ifreq> {
         let mut ifr = Ifreq::zeroed();
-        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let interface = self
+            .network
+            .runtime()
+            .tun_interface(endpoint.shared())
+            .ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
-        let kind = match attachment.kind {
+        let kind = match endpoint.kind() {
             InterfaceKind::Tap => IFF_TAP,
             _ => IFF_TUN,
         };
-        let persist = if attachment.shared.is_persistent() {
+        let persist = if endpoint.shared().is_persistent() {
             IFF_PERSIST
         } else {
             0
         };
-        let flags = kind | attachment.features | persist | IFF_NOFILTER;
+        let disabled = if endpoint.is_enabled() {
+            0
+        } else {
+            IFF_DETACH_QUEUE
+        };
+        let flags = kind | endpoint.features() | persist | IFF_NOFILTER | disabled;
         ifr.data[..2].copy_from_slice(&flags.to_ne_bytes());
-        UserPtr::<Ifreq>::from(arg).write(current, ifr)?;
-        Ok(0)
+        Ok(ifr)
     }
 }
 
-/// `tun_set_iff` for a single-queue device.
+/// Bind one file description to an independently selectable queue.
 fn attach(
     current: &UserTaskRef,
     network: &NetNamespaceView,
     name: &str,
     flags: u16,
-) -> VfsResult<Attachment> {
+    readers: Arc<PollSet>,
+) -> VfsResult<Arc<TunEndpoint>> {
     let existing = if name.is_empty() {
         None
     } else {
         network.interface_by_name(name)
     };
-    let (shared, kind) = match existing {
+    let multi = flags & IFF_MULTI_QUEUE != 0;
+    let shared = match existing {
         Some(interface) => {
             if flags & IFF_TUN_EXCL != 0 {
                 return Err(VfsError::ResourceBusy);
             }
-            let kind = match interface.kind {
-                InterfaceKind::Tun if flags & IFF_TUN != 0 => InterfaceKind::Tun,
-                InterfaceKind::Tap if flags & IFF_TAP != 0 => InterfaceKind::Tap,
+            match interface.kind {
+                InterfaceKind::Tun if flags & IFF_TUN != 0 => {}
+                InterfaceKind::Tap if flags & IFF_TAP != 0 => {}
                 _ => return Err(VfsError::InvalidInput),
             };
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = ax_net::tun_shared_by_id(interface.id).ok_or(VfsError::InvalidInput)?;
-            if !shared.try_attach() {
-                return Err(VfsError::ResourceBusy);
+            let shared = network
+                .runtime()
+                .tun_shared_by_id(interface.id)
+                .ok_or(VfsError::InvalidInput)?;
+            if !shared.supports_mode(multi) {
+                return Err(VfsError::InvalidInput);
             }
-            (shared, kind)
+            if !current
+                .as_thread()
+                .cred()
+                .has_cap_in(&network.owner(), CAP_NET_ADMIN)
+            {
+                return Err(VfsError::OperationNotPermitted);
+            }
+            shared
         }
         None => {
             if !current
@@ -215,18 +242,19 @@ fn attach(
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = ax_net::create_tun(name, kind).map_err(StarryError::from)?;
-            if !shared.try_attach() {
-                unreachable!("a new TUN interface has a free queue");
-            }
-            (shared, kind)
+            network
+                .runtime()
+                .create_tun(name, kind)
+                .map_err(StarryError::from)?
         }
     };
-    Ok(Attachment {
-        shared,
-        kind,
-        features: flags & TUN_FEATURES,
-    })
+    shared
+        .open_queue(multi, flags & TUN_FEATURES, readers)
+        .ok_or(if multi {
+            VfsError::ArgumentListTooLong
+        } else {
+            VfsError::ResourceBusy
+        })
 }
 
 /// The name `__tun_chr_ioctl` sees after terminating it at `IFNAMSIZ - 1`.
@@ -261,52 +289,95 @@ fn frame_protocol(kind: InterfaceKind, frame: &[u8]) -> u16 {
     }
 }
 
-impl DeviceDriver for TunFile {
-    fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        let attachment = self.attached()?;
-        let frame = attachment.shared.pop_tx().ok_or(VfsError::WouldBlock)?;
-        if attachment.features & IFF_NO_PI != 0 {
-            let len = frame.len().min(buf.len());
-            buf[..len].copy_from_slice(&frame[..len]);
-            return Ok(len);
+impl TunFile {
+    fn read_frame(&self, dst: &mut IoDst<'_>, nonblocking: bool) -> StarryResult<usize> {
+        // Like tun_chr_read_iter, pin one queue across all retries. TUNSETIFF
+        // can rebind the file before a reader runs after tun_detach_all.
+        let endpoint = self.attached()?;
+        let capacity = dst.remaining_mut();
+        if capacity == 0 {
+            return Ok(0);
         }
-        // `tun_put_user` rejects a short buffer after the frame left the queue.
-        let Some((pi, payload)) = buf.split_first_chunk_mut::<TUN_PI_LEN>() else {
-            return Err(VfsError::InvalidInput);
-        };
-        let flags = if payload.len() < frame.len() {
-            TUN_PKT_STRIP
+        let frame = if nonblocking {
+            endpoint.pop_tx().ok_or(StarryError::WouldBlock)?
         } else {
-            0
+            block_on_user(
+                &current_user_task(),
+                poll_io(self, IoEvents::IN, false, || {
+                    if let Some(frame) = endpoint.pop_tx() {
+                        return Ok(frame);
+                    }
+                    if endpoint.is_closed() {
+                        return Err(Errno::EFAULT.into());
+                    }
+                    Err(StarryError::WouldBlock)
+                }),
+            )
+            .into_result()??
         };
-        pi[..2].copy_from_slice(&flags.to_ne_bytes());
-        pi[2..].copy_from_slice(&frame_protocol(attachment.kind, &frame).to_be_bytes());
-        let len = frame.len().min(payload.len());
-        payload[..len].copy_from_slice(&frame[..len]);
-        Ok(TUN_PI_LEN + len)
+        // tun_put_user checks the packet header space after dequeue.
+        if endpoint.features() & IFF_NO_PI == 0 {
+            let payload = capacity
+                .checked_sub(TUN_PI_LEN)
+                .ok_or(StarryError::InvalidInput)?;
+            let flags = if payload < frame.len() {
+                TUN_PKT_STRIP
+            } else {
+                0
+            };
+            let mut pi = [0; TUN_PI_LEN];
+            pi[..2].copy_from_slice(&flags.to_ne_bytes());
+            pi[2..].copy_from_slice(&frame_protocol(endpoint.kind(), &frame).to_be_bytes());
+            dst.write_all(&pi)?;
+        }
+        let len = frame.len().min(dst.remaining_mut());
+        dst.write_all(&frame[..len])?;
+        Ok(capacity - dst.remaining_mut())
     }
 
-    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        let attachment = self.attached()?;
-        let no_pi = attachment.features & IFF_NO_PI != 0;
-        let frame = if no_pi {
-            buf
-        } else {
-            buf.get(TUN_PI_LEN..).ok_or(VfsError::InvalidInput)?
-        };
-        let valid = match attachment.kind {
-            InterfaceKind::Tap => frame.len() >= ETH_HLEN,
-            // Without `tun_pi` the IP version nibble names the protocol.
-            _ => !no_pi || matches!(frame.first().map(|byte| byte >> 4), Some(4 | 6)),
-        };
-        if !valid {
-            return Err(VfsError::InvalidInput);
+    fn write_frame(&self, src: &mut IoSrc<'_>) -> StarryResult<usize> {
+        // tun_chr_write_iter acquires the binding before tun_get_user reads
+        // any data. A concurrent rebind cannot redirect this write.
+        let endpoint = self.attached()?;
+        let total = src.remaining();
+        let no_pi = endpoint.features() & IFF_NO_PI != 0;
+        if !no_pi {
+            if !(TUN_PI_LEN..=ax_fs_ng::file::MAX_PACKET_RECORD).contains(&total) {
+                return Err(StarryError::InvalidInput);
+            }
+            src.read_exact(&mut [0; TUN_PI_LEN])?;
         }
-        if !attachment.shared.is_up() {
-            return Err(VfsError::Io);
+        let tap = endpoint.kind() == InterfaceKind::Tap;
+        if tap && src.remaining() < ETH_HLEN {
+            return Err(StarryError::InvalidInput);
         }
-        attachment.shared.push_rx(frame);
-        Ok(buf.len())
+        let frame = File::stage_packet_record(src)?;
+        if !tap && no_pi && !matches!(frame.first().map(|byte| byte >> 4), Some(4 | 6)) {
+            return Err(StarryError::InvalidInput);
+        }
+        if endpoint.is_closed() || !endpoint.shared().is_up() {
+            return Err(Errno::EIO.into());
+        }
+        endpoint.push_rx(frame.into_boxed_slice());
+        Ok(total)
+    }
+}
+
+impl DeviceDriver for TunFile {
+    fn read_packet(&self, dst: &mut IoDst<'_>, nonblocking: bool) -> Option<StarryResult<usize>> {
+        Some(self.read_frame(dst, nonblocking))
+    }
+
+    fn read_at(&self, mut buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        self.read_frame(&mut buf, true).map_err(Into::into)
+    }
+
+    fn write_packet(&self, src: &mut IoSrc<'_>) -> Option<StarryResult<usize>> {
+        Some(self.write_frame(src))
+    }
+
+    fn write_at(&self, mut buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        self.write_frame(&mut buf).map_err(Into::into)
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -317,13 +388,32 @@ impl DeviceDriver for TunFile {
                 Ok(0)
             }
             TUNSETIFF => self.set_iff(current, arg),
+            TUNSETQUEUE => {
+                let ifr = UserPtr::<Ifreq>::from(arg).read(current)?;
+                let flags = ifreq_flags(&ifr);
+                let gate = self.network.tun_control();
+                let _control = gate.lock();
+                let endpoint = self.attached().map_err(|_| VfsError::InvalidInput)?;
+                if flags & (IFF_ATTACH_QUEUE | IFF_DETACH_QUEUE) == 0
+                    || !endpoint.set_queue_enabled(flags & IFF_ATTACH_QUEUE != 0)
+                {
+                    return Err(VfsError::InvalidInput);
+                }
+                Ok(0)
+            }
             _ => {
-                let attachment = self.attached()?;
+                let gate = self.network.tun_control();
+                let control = gate.lock();
+                let endpoint = self.attached()?;
                 match cmd {
-                    TUNGETIFF => Self::get_iff(current, arg, &attachment),
+                    TUNGETIFF => {
+                        let ifr = self.get_iff(&endpoint)?;
+                        drop(control);
+                        UserPtr::<Ifreq>::from(arg).write(current, ifr)?;
+                        Ok(0)
+                    }
                     TUNSETPERSIST => {
-                        let _control = TUN_CONTROL.lock();
-                        attachment.shared.set_persist(arg != 0);
+                        endpoint.shared().set_persist(arg != 0);
                         Ok(0)
                     }
                     _ => Err(VfsError::InvalidInput),
@@ -341,45 +431,38 @@ impl DeviceDriver for TunFile {
     }
 
     fn close(&self, _exclusive: bool) {
-        let _control = TUN_CONTROL.lock();
-        let Some(attachment) = self.attachment.lock_irqsave().take() else {
+        let gate = self.network.tun_control();
+        let _control = gate.lock();
+        let Ok(endpoint) = self.attached() else {
             return;
         };
-        let shared = attachment.shared;
-        shared.detach();
-        if !shared.is_persistent() {
-            shared.mark_dying();
-            ax_net::destroy_tun(&shared);
+        *self.endpoint.lock_irqsave() = Weak::new();
+        let shared = endpoint.shared();
+        if endpoint.close_queue() {
+            let _ = self.network.runtime().destroy_tun(shared);
         }
     }
 }
 
 impl Pollable for TunFile {
     fn poll(&self) -> IoEvents {
-        let Ok(attachment) = self.attached() else {
+        let Ok(endpoint) = self.attached() else {
             return IoEvents::ERR;
         };
         let mut events = IoEvents::empty();
-        events.set(IoEvents::IN | IoEvents::RDNORM, attachment.shared.has_tx());
-        events.set(IoEvents::OUT | IoEvents::WRNORM, attachment.shared.is_up());
+        events.set(IoEvents::IN | IoEvents::RDNORM, endpoint.has_tx());
+        events.set(IoEvents::OUT | IoEvents::WRNORM, endpoint.shared().is_up());
         events
     }
 
     unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        let Ok(attachment) = self.attached() else {
-            return;
-        };
-        let wanted = events & (IoEvents::IN | IoEvents::OUT);
-        if wanted.is_empty() {
-            return;
-        }
-        // One poll set for both directions, like the socket wait queue Linux
-        // tun_chr_poll() parks every poller on.
-        let readers = attachment.shared.readers();
-        unsafe { sink.register_shared(readers, wanted) };
-        if attachment.shared.has_tx() {
-            // SAFETY: the queued frame is published and no lock is held.
-            unsafe { readers.wake(IoEvents::IN) };
+        // Keep registrations on the open file across deletion and rebind.
+        // SAFETY: the file pins this wait set for the registration lifetime.
+        unsafe { sink.register_shared(&*self.readers, events | IoEvents::ERR) };
+        let ready = self.poll() & (events | IoEvents::ERR);
+        if !ready.is_empty() {
+            // SAFETY: readiness was sampled after registration without locks.
+            unsafe { self.readers.wake(ready) };
         }
     }
 }

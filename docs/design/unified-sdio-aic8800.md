@@ -120,9 +120,9 @@ signal-enable 字段始终通过单次 32-bit MMIO 访问；不能拆成两次
 
 固定硬件拓扑采用板级绑定、owner 延后确认的启动方式。板级 feature 和设备树
 选择 AIC 平台适配，`AicRdifDevice` 持有准备好的 host；平台登记的 `wlan0` 是
-候选设备，不代表网络接口已经可用。`AicOwnerStartup` 复用 group owner，调用
-`sdmmc-protocol` 完成卡识别，再初始化 AIC 固件与数据面。`NetworkRuntimeBuilder`
-只管理 `NetOwnerStartup` 的进度、等待和资源生命周期，不解释 SDIO 命令或卡身份。
+候选设备。`AicPollControl::poll_start` 让同一个 `AicOwner` 通过
+`sdmmc-protocol` 完成卡识别，再初始化 AIC 固件与数据面。队列执行者只负责
+驱动启动状态机、等待和资源回收，卡身份和 SDIO 命令由驱动解释。
 
 初始化与数据面沿用同一 owner 的硬件访问约束，不为卡识别另建总线线程或请求
 转发层。静态绑定决定尝试哪个驱动，运行时身份检查确认该假设是否成立；两者
@@ -131,22 +131,19 @@ signal-enable 字段始终通过单次 32-bit MMIO 访问；不能拆成两次
 
 1. ax-driver 映射 MMIO、执行 SDIO1 SoC 设置并注册 portable device；reset
    settle 以绝对 deadline 交给 owner，不在驱动中 sleep。
-2. ax-net 固定 owner CPU，注册并启用硬 IRQ；poll group 仍保持 disabled，
-   IRQ 只能唤醒启动状态机，不能开放网络队列。
-3. owner 完成 IO-only 卡初始化、Function 生命周期、固件和 FDRV；每步只
-   返回 Ready、WaitForInterrupt、RetryAt 或类型化错误。AIC 的 CMD5 返回
-   `NoIoFunctions` 时转换为 `NetError::DeviceNotPresent`，表示当前卡不属于该网络
-   驱动，不把其他协议错误或固件故障一起降级。
-4. `DeviceNotPresent` 分支先在 owner CPU 执行 `cancel()`；确认取消成功后，
-   `NetworkRuntimeBuilder` 才 disable+synchronize 对应 IRQ registration，并从
-   protocol port 中剔除该 poll group。该设备没有剩余 group 时不发布网络接口，
-   其他网络设备继续初始化。取消失败仍返回错误，不发布 absent 状态；IRQ 同步
-   失败时拒绝发布，并隔离无法证明安全的资源。
-5. 成功后才 refill RX、rearm 并 publish 队列，再执行可选启动 transaction。
-   Wi-Fi 控制同样使用 `start/advance/cancel`。
-6. 其他 owner startup 错误先由 owner 尝试 `cancel()`，随后 builder
-   disable+synchronize IRQ 并停止 executor。只有确认 IRQ 已同步且 host DMA
-   已停止才能释放队列，无法证明时隔离整个 ownership domain。
+2. `ax-net-runtime` 固定执行者所在的 CPU，注册硬中断后再启用中断门。
+   启动期间中断只能唤醒启动状态机，数据队列尚未开放。
+3. 执行者推进 IO-only 卡初始化、功能启用、固件加载与 FDRV。控制端按进度
+   返回就绪、等待中断、定时继续或错误。仅 CMD5 的 `NoIoFunctions` 会被
+   转换为 `NetError::DeviceNotPresent`。
+4. 收到 `DeviceNotPresent` 后，执行者调用 `poll_shutdown` 确认设备停止，
+   再标记该组缺席。运行时同步并释放仅属于缺席组的中断注册，从协议端口中
+   移除对应组。若设备没有剩余组，则跳过该接口，其他设备继续初始化。
+5. 启动成功后补充接收缓冲区，重新使能中断并复查队列。无线启动事务与
+   后续控制请求共用 `start/advance/cancel` 接口。
+6. 其他启动错误走统一关机流程。执行者暂停，中断门关闭，中断回调同步完成后
+   再停机。中断同步失败或无法确认主机 DMA 停止时，运行时隔离仍可能被
+   硬件访问的资源，向上层报告失败。
 
 `DeviceNotPresent` 补齐候选设备不适用时的终止路径，不把固件、DMA 或超时错误
 一起忽略。撤销发生在网络接口发布前，不负责将同一控制器重新绑定到块驱动，也

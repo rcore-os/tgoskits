@@ -291,6 +291,14 @@ impl CloneArgs {
         {
             return Err(StarryError::OperationNotPermitted);
         }
+        let child_network = if flags.contains(CloneFlags::NEWNET) {
+            if !child_cred.has_local_cap(linux_raw_sys::general::CAP_SYS_ADMIN) {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            crate::namespace::NetNamespace::create(child_cred.user_namespace().clone())
+        } else {
+            curr_thread.network_namespace()
+        };
         let scheduling = curr_thread.scheduling_state();
         let child_timer_slack_ns = scheduling.timer_slack_ns();
         let (child_policy, child_reset_on_fork) =
@@ -384,9 +392,6 @@ impl CloneArgs {
             }
             if flags.contains(CloneFlags::NEWIPC) {
                 nsproxy.unshare_ipc();
-            }
-            if flags.contains(CloneFlags::NEWNET) {
-                nsproxy.unshare_net(child_cred.user_namespace().clone());
             }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());
@@ -505,6 +510,7 @@ impl CloneArgs {
             scope,
         )?
         .with_inherited_timer_slack(child_timer_slack_ns);
+        thr.set_network_namespace(child_network);
         thr.set_nice(child_nice);
         thr.inherit_io_priority(curr_thread, flags.contains(CloneFlags::IO))?;
         if flags.contains(CloneFlags::CHILD_CLEARTID) {

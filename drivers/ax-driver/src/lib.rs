@@ -70,7 +70,7 @@ mod cv181x;
     feature = "intel-net",
     feature = "nvme",
     feature = "realtek-rtl8125",
-    feature = "virtio-blk",
+    virtio_mmio_dma,
     feature = "xhci-pci",
 ))]
 mod dma_windows;

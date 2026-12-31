@@ -6,7 +6,7 @@ use rdrive::probe::{
     pci::{FnOnProbe, ProbePci},
 };
 
-use crate::{PciIrqRequirement, net::ProbePciNet};
+use crate::{PciIrqRequirement, binding_info_from_pci, net::register_net};
 
 const DRIVER_NAME: &str = "eth-intel-e1000";
 
@@ -30,6 +30,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         return Err(OnProbeError::other("E1000 BAR0 MMIO region missing"));
     };
 
+    let binding = binding_info_from_pci(probe.info(), PciIrqRequirement::Required)?;
     let dma = crate::pci::device_dma(&probe, u64::MAX)?;
 
     probe.endpoint_mut().update_command(|mut cmd| {
@@ -37,10 +38,22 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         cmd
     });
 
-    let dev = E1000::new(bar.start as u64, bar.count(), dma, axklib::mmio::op())
-        .map_err(|err| OnProbeError::other(alloc::format!("failed to create e1000: {err:?}")))?;
+    let dev = E1000::new(
+        bar.start as u64,
+        bar.count(),
+        dma.clone(),
+        axklib::mmio::op(),
+    )
+    .map_err(|err| OnProbeError::other(alloc::format!("failed to create e1000: {err:?}")))?;
 
-    probe.register_net(DRIVER_NAME, dev, PciIrqRequirement::Required)?;
+    register_net(
+        probe.into_platform_device(),
+        DRIVER_NAME,
+        dev,
+        dma,
+        binding,
+        None,
+    )?;
     debug!("intel e1000 PCI device registered successfully at {address}");
     Ok(())
 }

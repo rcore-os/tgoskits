@@ -1,0 +1,8 @@
+[package]
+name = "ax-net-buffer"
+description = "Segmented network packets and Internet checksum"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true

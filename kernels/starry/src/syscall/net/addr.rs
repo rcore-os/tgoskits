@@ -1,5 +1,4 @@
-//! Wrapper for [`sockaddr`]. Using trait to convert between [`SocketAddr`] and
-//! [`sockaddr`] types.
+//! Starry socket address conversion at the user memory boundary.
 
 use alloc::vec::Vec;
 use core::{
@@ -8,8 +7,8 @@ use core::{
 };
 
 #[cfg(feature = "net")]
-use ax_net::vsock::VsockAddr;
-use ax_net::{SocketAddrEx, unix::UnixSocketAddr};
+use ax_net_runtime::vsock::VsockAddr;
+use ax_net_runtime::{SocketAddrEx, unix::UnixSocketAddr};
 #[cfg(feature = "net")]
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::{net::*, netlink::sockaddr_nl};
@@ -18,39 +17,6 @@ use crate::{
     Errno, StarryError, StarryResult,
     mm::{UserConstPtr, UserPtr},
 };
-
-pub fn normalize_socket_addr_ex_for_ip_stack(
-    addr: SocketAddrEx,
-    is_bind: bool,
-) -> StarryResult<SocketAddrEx> {
-    match addr {
-        SocketAddrEx::Ip(SocketAddr::V4(_)) => Ok(addr),
-        SocketAddrEx::Ip(SocketAddr::V6(v6)) => {
-            let ip = *v6.ip();
-            let v4 = if let Some(v4) = ip.to_ipv4_mapped() {
-                v4
-            } else if ip.is_unspecified() {
-                if !is_bind {
-                    return Err(StarryError::from(Errno::EINVAL));
-                }
-                Ipv4Addr::UNSPECIFIED
-            } else if ip == Ipv6Addr::LOCALHOST {
-                Ipv4Addr::LOCALHOST
-            } else if is_bind {
-                return Err(StarryError::from(Errno::EADDRNOTAVAIL));
-            } else {
-                return Err(StarryError::from(Errno::ENETUNREACH));
-            };
-            Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(
-                v4,
-                v6.port(),
-            ))))
-        }
-        SocketAddrEx::Unix(_) => Ok(addr),
-        #[cfg(feature = "net")]
-        SocketAddrEx::Vsock(_) => Ok(addr),
-    }
-}
 
 pub fn socket_addr_ex_for_user_name(domain: u32, addr: SocketAddrEx) -> SocketAddrEx {
     if domain != AF_INET6 {
@@ -68,8 +34,7 @@ pub fn socket_addr_v4_to_mapped_v6(v4: &SocketAddrV4) -> SocketAddrV6 {
     SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0)
 }
 
-/// Trait to extend [`SocketAddr`] and its variants with methods for reading
-/// from and writing to user space.
+/// Converts between a runtime address and the Linux socket address ABI.
 pub trait SocketAddrExt: Sized {
     /// This method attempts to interpret the data pointed to by `addr` with the
     /// given `addrlen` as a valid socket address of the implementing type.
@@ -87,10 +52,6 @@ pub trait SocketAddrExt: Sized {
         addr: UserPtr<sockaddr>,
         addrlen: &mut socklen_t,
     ) -> crate::StarryResult<()>;
-
-    /// Gets the address family of the socket address.
-    #[allow(dead_code)]
-    fn family(&self) -> u16;
 }
 
 fn read_family(
@@ -148,198 +109,6 @@ pub fn write_netlink_addr(
     fill_addr(current, addr, addrlen, unsafe { cast_to_slice(addr_nl) })
 }
 
-impl SocketAddrExt for SocketAddr {
-    fn read_from_user(
-        current: &crate::task::UserTaskRef,
-        addr: UserConstPtr<sockaddr>,
-        addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
-        match read_family(current, addr, addrlen)? as u32 {
-            AF_INET => SocketAddrV4::read_from_user(current, addr, addrlen).map(Self::V4),
-            AF_INET6 => SocketAddrV6::read_from_user(current, addr, addrlen).map(Self::V6),
-            _ => Err(crate::StarryError::from(crate::Errno::EAFNOSUPPORT)),
-        }
-    }
-
-    fn write_to_user(
-        &self,
-        current: &crate::task::UserTaskRef,
-        addr: UserPtr<sockaddr>,
-        addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
-        match self {
-            SocketAddr::V4(v4) => v4.write_to_user(current, addr, addrlen),
-            SocketAddr::V6(v6) => v6.write_to_user(current, addr, addrlen),
-        }
-    }
-
-    fn family(&self) -> u16 {
-        match self {
-            SocketAddr::V4(v4) => v4.family(),
-            SocketAddr::V6(v6) => v6.family(),
-        }
-    }
-}
-
-impl SocketAddrExt for SocketAddrV4 {
-    fn read_from_user(
-        current: &crate::task::UserTaskRef,
-        addr: UserConstPtr<sockaddr>,
-        addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
-        if addrlen < size_of::<sockaddr_in>() as socklen_t {
-            return Err(StarryError::InvalidInput);
-        }
-        // SAFETY: sockaddr_in contains only integer and byte-array fields.
-        // Family and address semantics are validated after the copy.
-        let addr_in = unsafe { addr.cast::<sockaddr_in>().read_abi(current)? };
-        if addr_in.sin_family as u32 != AF_INET {
-            return Err(StarryError::from(Errno::EAFNOSUPPORT));
-        }
-
-        Ok(SocketAddrV4::new(
-            Ipv4Addr::from_bits(u32::from_be(addr_in.sin_addr.s_addr)),
-            u16::from_be(addr_in.sin_port),
-        ))
-    }
-
-    fn write_to_user(
-        &self,
-        current: &crate::task::UserTaskRef,
-        addr: UserPtr<sockaddr>,
-        addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
-        let sockin_addr = sockaddr_in {
-            sin_family: AF_INET as _,
-            sin_port: self.port().to_be(),
-            sin_addr: in_addr {
-                s_addr: u32::from_ne_bytes(self.ip().octets()),
-            },
-            __pad: [0_u8; 8],
-        };
-        fill_addr(current, addr, addrlen, unsafe {
-            cast_to_slice(&sockin_addr)
-        })
-    }
-
-    fn family(&self) -> u16 {
-        AF_INET as u16
-    }
-}
-
-impl SocketAddrExt for SocketAddrV6 {
-    fn read_from_user(
-        current: &crate::task::UserTaskRef,
-        addr: UserConstPtr<sockaddr>,
-        addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
-        if addrlen < size_of::<sockaddr_in6>() as socklen_t {
-            return Err(StarryError::InvalidInput);
-        }
-        // SAFETY: sockaddr_in6 contains only integer and byte-array fields.
-        // Family and address semantics are validated after the copy.
-        let addr_in6 = unsafe { addr.cast::<sockaddr_in6>().read_abi(current)? };
-        if addr_in6.sin6_family as u32 != AF_INET6 {
-            return Err(StarryError::from(Errno::EAFNOSUPPORT));
-        }
-
-        Ok(SocketAddrV6::new(
-            Ipv6Addr::from(unsafe { addr_in6.sin6_addr.in6_u.u6_addr8 }),
-            u16::from_be(addr_in6.sin6_port),
-            u32::from_be(addr_in6.sin6_flowinfo),
-            addr_in6.sin6_scope_id,
-        ))
-    }
-
-    fn write_to_user(
-        &self,
-        current: &crate::task::UserTaskRef,
-        addr: UserPtr<sockaddr>,
-        addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
-        let sockin_addr = sockaddr_in6 {
-            sin6_family: AF_INET6 as _,
-            sin6_port: self.port().to_be(),
-            sin6_flowinfo: self.flowinfo().to_be(),
-            sin6_addr: in6_addr {
-                in6_u: linux_raw_sys::net::in6_addr__bindgen_ty_1 {
-                    u6_addr8: self.ip().octets(),
-                },
-            },
-            sin6_scope_id: self.scope_id(),
-        };
-        fill_addr(current, addr, addrlen, unsafe {
-            cast_to_slice(&sockin_addr)
-        })
-    }
-
-    fn family(&self) -> u16 {
-        AF_INET6 as u16
-    }
-}
-
-impl SocketAddrExt for UnixSocketAddr {
-    fn read_from_user(
-        current: &crate::task::UserTaskRef,
-        addr: UserConstPtr<sockaddr>,
-        addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
-        if read_family(current, addr, addrlen)? as u32 != AF_UNIX {
-            return Err(crate::StarryError::from(crate::Errno::EAFNOSUPPORT));
-        }
-        let offset = size_of::<__kernel_sa_family_t>();
-        let ptr = UserConstPtr::<u8>::from(addr.address().as_usize() + offset);
-        let data = ptr.read_slice(current, addrlen as usize - offset)?;
-        Ok(if data.is_empty() {
-            Self::Unnamed
-        } else if data[0] == 0 {
-            Self::Abstract(data[1..].into())
-        } else {
-            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            Self::Path(
-                str::from_utf8(&data[..end])
-                    .map_err(|_| StarryError::InvalidInput)?
-                    .into(),
-            )
-        })
-    }
-
-    fn write_to_user(
-        &self,
-        current: &crate::task::UserTaskRef,
-        addr: UserPtr<sockaddr>,
-        addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
-        let data_len = match self {
-            UnixSocketAddr::Unnamed => 0,
-            UnixSocketAddr::Abstract(name) => name.len() + 1,
-            UnixSocketAddr::Path(path) => 1 + path.len(),
-        };
-        let mut buf = Vec::with_capacity(size_of::<__kernel_sa_family_t>() + data_len);
-        // sun_family is sa_family_t (2 bytes). `AF_UNIX` from linux_raw_sys is a
-        // u32; writing it raw would emit a 4-byte family, over-reporting addrlen
-        // by 2 and shifting sun_path against the 2-byte offset the read path uses.
-        buf.extend_from_slice(&(AF_UNIX as __kernel_sa_family_t).to_ne_bytes());
-        match self {
-            UnixSocketAddr::Unnamed => {}
-            UnixSocketAddr::Abstract(name) => {
-                buf.push(0);
-                buf.extend_from_slice(name);
-            }
-            UnixSocketAddr::Path(path) => {
-                buf.extend_from_slice(path.as_bytes());
-                buf.push(0);
-            }
-        }
-
-        fill_addr(current, addr, addrlen, &buf)
-    }
-
-    fn family(&self) -> u16 {
-        AF_UNIX as u16
-    }
-}
-
 // This type should be provided by linux_raw_sys but it's missing.
 // See https://github.com/sunfishcode/linux-raw-sys/issues/169
 #[cfg(feature = "net")]
@@ -354,62 +123,80 @@ pub struct sockaddr_vm {
     pub svm_zero: [u8; 4],
 }
 
-#[cfg(feature = "net")]
-impl SocketAddrExt for VsockAddr {
-    fn read_from_user(
-        current: &crate::task::UserTaskRef,
-        addr: UserConstPtr<sockaddr>,
-        addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
-        if addrlen != size_of::<sockaddr_vm>() as socklen_t {
-            return Err(StarryError::InvalidInput);
-        }
-
-        let addr_vsock = addr.cast::<sockaddr_vm>().read(current)?;
-        if addr_vsock.svm_family as u32 != AF_VSOCK {
-            return Err(StarryError::from(Errno::EAFNOSUPPORT));
-        }
-        Ok(VsockAddr {
-            cid: addr_vsock.svm_cid as _,
-            port: addr_vsock.svm_port,
-        })
-    }
-
-    fn write_to_user(
-        &self,
-        current: &crate::task::UserTaskRef,
-        addr: UserPtr<sockaddr>,
-        addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
-        let sockvm_addr = sockaddr_vm {
-            svm_family: AF_VSOCK as _,
-            svm_reserved1: 0,
-            svm_port: self.port,
-            svm_cid: self.cid as _,
-            svm_zero: [0_u8; 4],
-        };
-        fill_addr(current, addr, addrlen, unsafe {
-            cast_to_slice(&sockvm_addr)
-        })
-    }
-
-    fn family(&self) -> u16 {
-        AF_VSOCK as u16
-    }
-}
-
 impl SocketAddrExt for SocketAddrEx {
     fn read_from_user(
         current: &crate::task::UserTaskRef,
         addr: UserConstPtr<sockaddr>,
         addrlen: socklen_t,
-    ) -> crate::StarryResult<Self> {
+    ) -> StarryResult<Self> {
         match read_family(current, addr, addrlen)? as u32 {
-            AF_INET | AF_INET6 => SocketAddr::read_from_user(current, addr, addrlen).map(Self::Ip),
-            AF_UNIX => UnixSocketAddr::read_from_user(current, addr, addrlen).map(Self::Unix),
+            AF_INET => {
+                if addrlen < size_of::<sockaddr_in>() as socklen_t {
+                    return Err(StarryError::InvalidInput);
+                }
+                // SAFETY: sockaddr_in contains only integer and byte-array fields.
+                // Family and address semantics are validated after the copy.
+                let addr_in = unsafe { addr.cast::<sockaddr_in>().read_abi(current)? };
+                if addr_in.sin_family as u32 != AF_INET {
+                    return Err(StarryError::from(Errno::EAFNOSUPPORT));
+                }
+
+                Ok(Self::Ip(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from_bits(u32::from_be(addr_in.sin_addr.s_addr)),
+                    u16::from_be(addr_in.sin_port),
+                ))))
+            }
+            AF_INET6 => {
+                if addrlen < size_of::<sockaddr_in6>() as socklen_t {
+                    return Err(StarryError::InvalidInput);
+                }
+                // SAFETY: sockaddr_in6 contains only integer and byte-array fields.
+                // Family and address semantics are validated after the copy.
+                let addr_in6 = unsafe { addr.cast::<sockaddr_in6>().read_abi(current)? };
+                if addr_in6.sin6_family as u32 != AF_INET6 {
+                    return Err(StarryError::from(Errno::EAFNOSUPPORT));
+                }
+
+                Ok(Self::Ip(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(unsafe { addr_in6.sin6_addr.in6_u.u6_addr8 }),
+                    u16::from_be(addr_in6.sin6_port),
+                    u32::from_be(addr_in6.sin6_flowinfo),
+                    addr_in6.sin6_scope_id,
+                ))))
+            }
+            AF_UNIX => {
+                let offset = size_of::<__kernel_sa_family_t>();
+                let ptr = UserConstPtr::<u8>::from(addr.address().as_usize() + offset);
+                let data = ptr.read_slice(current, addrlen as usize - offset)?;
+                Ok(Self::Unix(if data.is_empty() {
+                    UnixSocketAddr::Unnamed
+                } else if data[0] == 0 {
+                    UnixSocketAddr::Abstract(data[1..].into())
+                } else {
+                    let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                    UnixSocketAddr::Path(
+                        str::from_utf8(&data[..end])
+                            .map_err(|_| StarryError::InvalidInput)?
+                            .into(),
+                    )
+                }))
+            }
             #[cfg(feature = "net")]
-            AF_VSOCK => VsockAddr::read_from_user(current, addr, addrlen).map(Self::Vsock),
-            _ => Err(crate::StarryError::from(crate::Errno::EAFNOSUPPORT)),
+            AF_VSOCK => {
+                if addrlen != size_of::<sockaddr_vm>() as socklen_t {
+                    return Err(StarryError::InvalidInput);
+                }
+
+                let addr_vsock = addr.cast::<sockaddr_vm>().read(current)?;
+                if addr_vsock.svm_family as u32 != AF_VSOCK {
+                    return Err(StarryError::from(Errno::EAFNOSUPPORT));
+                }
+                Ok(Self::Vsock(VsockAddr {
+                    cid: addr_vsock.svm_cid as _,
+                    port: addr_vsock.svm_port,
+                }))
+            }
+            _ => Err(Errno::EAFNOSUPPORT.into()),
         }
     }
 
@@ -418,21 +205,75 @@ impl SocketAddrExt for SocketAddrEx {
         current: &crate::task::UserTaskRef,
         addr: UserPtr<sockaddr>,
         addrlen: &mut socklen_t,
-    ) -> crate::StarryResult<()> {
+    ) -> StarryResult<()> {
         match self {
-            SocketAddrEx::Ip(ip_addr) => ip_addr.write_to_user(current, addr, addrlen),
-            SocketAddrEx::Unix(unix_addr) => unix_addr.write_to_user(current, addr, addrlen),
-            #[cfg(feature = "net")]
-            SocketAddrEx::Vsock(vsock_addr) => vsock_addr.write_to_user(current, addr, addrlen),
-        }
-    }
+            Self::Ip(SocketAddr::V4(value)) => {
+                let sockin_addr = sockaddr_in {
+                    sin_family: AF_INET as _,
+                    sin_port: value.port().to_be(),
+                    sin_addr: in_addr {
+                        s_addr: u32::from_ne_bytes(value.ip().octets()),
+                    },
+                    __pad: [0_u8; 8],
+                };
+                fill_addr(current, addr, addrlen, unsafe {
+                    cast_to_slice(&sockin_addr)
+                })
+            }
+            Self::Ip(SocketAddr::V6(value)) => {
+                let sockin_addr = sockaddr_in6 {
+                    sin6_family: AF_INET6 as _,
+                    sin6_port: value.port().to_be(),
+                    sin6_flowinfo: value.flowinfo().to_be(),
+                    sin6_addr: in6_addr {
+                        in6_u: linux_raw_sys::net::in6_addr__bindgen_ty_1 {
+                            u6_addr8: value.ip().octets(),
+                        },
+                    },
+                    sin6_scope_id: value.scope_id(),
+                };
+                fill_addr(current, addr, addrlen, unsafe {
+                    cast_to_slice(&sockin_addr)
+                })
+            }
+            Self::Unix(value) => {
+                let data_len = match value {
+                    UnixSocketAddr::Unnamed => 0,
+                    UnixSocketAddr::Abstract(name) => name.len() + 1,
+                    UnixSocketAddr::Path(path) => 1 + path.len(),
+                };
+                let mut buf = Vec::with_capacity(size_of::<__kernel_sa_family_t>() + data_len);
+                // sun_family is sa_family_t (2 bytes). `AF_UNIX` from linux_raw_sys is a
+                // u32; writing it raw would emit a 4-byte family, over-reporting addrlen
+                // by 2 and shifting sun_path against the 2-byte offset the read path uses.
+                buf.extend_from_slice(&(AF_UNIX as __kernel_sa_family_t).to_ne_bytes());
+                match value {
+                    UnixSocketAddr::Unnamed => {}
+                    UnixSocketAddr::Abstract(name) => {
+                        buf.push(0);
+                        buf.extend_from_slice(name);
+                    }
+                    UnixSocketAddr::Path(path) => {
+                        buf.extend_from_slice(path.as_bytes());
+                        buf.push(0);
+                    }
+                }
 
-    fn family(&self) -> u16 {
-        match self {
-            SocketAddrEx::Ip(ip) => ip.family(),
-            SocketAddrEx::Unix(unix) => unix.family(),
+                fill_addr(current, addr, addrlen, &buf)
+            }
             #[cfg(feature = "net")]
-            SocketAddrEx::Vsock(vsock) => vsock.family(),
+            Self::Vsock(value) => {
+                let sockvm_addr = sockaddr_vm {
+                    svm_family: AF_VSOCK as _,
+                    svm_reserved1: 0,
+                    svm_port: value.port,
+                    svm_cid: value.cid as _,
+                    svm_zero: [0_u8; 4],
+                };
+                fill_addr(current, addr, addrlen, unsafe {
+                    cast_to_slice(&sockvm_addr)
+                })
+            }
         }
     }
 }

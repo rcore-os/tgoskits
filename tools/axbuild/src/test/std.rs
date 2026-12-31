@@ -28,6 +28,20 @@ struct PackageFeatureProfile {
     features: &'static [&'static str],
 }
 
+// Keep the owned-request event loop usable with the small MCU feature set.
+const AX_NET_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
+    PackageFeatureProfile {
+        name: "default",
+        no_default_features: false,
+        features: &[],
+    },
+    PackageFeatureProfile {
+        name: "ipv4+udp",
+        no_default_features: true,
+        features: &["ipv4", "udp"],
+    },
+];
+
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
         name: "host-test+display+rtc+serial+starfive-jh7110-dwmmc",
@@ -64,9 +78,9 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     // Exercises the VirtIO network consumer and its protocol
     // tests.
     PackageFeatureProfile {
-        name: "host-test+virtio-net",
+        name: "host-test+virtio-net+virtio-socket",
         no_default_features: false,
-        features: &["host-test", "virtio-net"],
+        features: &["host-test", "virtio-net", "virtio-socket"],
     },
 ];
 
@@ -510,7 +524,6 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
-        | "ax-net"
         | "dma-api"
         | "buddy-slab-allocator"
         | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
@@ -526,6 +539,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
             features: &["host-test", "ipi"],
         }]),
         "ax-plat" | "ax-time" => Some(HOST_TEST_FEATURE_PROFILES),
+        "ax-net" => Some(AX_NET_FEATURE_PROFILES),
         "ax-driver" => Some(AX_DRIVER_FEATURE_PROFILES),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
         "crab-usb" => Some(CRAB_USB_FEATURE_PROFILES),

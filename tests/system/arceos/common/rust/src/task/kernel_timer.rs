@@ -11,7 +11,7 @@ use ax_std::os::arceos::{
         MonotonicDeadline,
         hard_timer::{
             HardKernelTimerAction, HardKernelTimerCallback, arm_hard_kernel_timer,
-            register_hard_restartable_kernel_timer,
+            disarm_hard_kernel_timer, register_hard_restartable_kernel_timer,
         },
         timer::{
             KernelTimerAction, KernelTimerCancelOutcome, cancel_kernel_timer,
@@ -140,6 +140,15 @@ pub fn run() -> crate::TestResult {
     thread::sleep(Duration::from_millis(40));
     assert!(!CANCELLED_CALLBACK_RAN.load(Ordering::Acquire));
 
+    // Remove the active head before rearming the same registration. Keeping
+    // either the old queue entry or its comparator must not delay the new one.
+    arm_hard_kernel_timer(
+        stable_hard_timer,
+        MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_secs(60)),
+    )
+    .map_err(|_| "failed to arm a future hard kernel timer")?;
+    disarm_hard_kernel_timer(stable_hard_timer)
+        .map_err(|_| "failed to disarm an active hard kernel timer")?;
     arm_hard_kernel_timer(
         stable_hard_timer,
         MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_millis(10)),

@@ -17,7 +17,7 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use crate::{BindingInfo, binding_irq_from_named_fdt_interrupt, net::PlatformDeviceNet};
+use crate::{BindingInfo, binding_irq_from_named_fdt_interrupt, net::register_net};
 
 const DRIVER_NAME: &str = "rk3568-gmac";
 const RK3568_GMAC0_BASE: u64 = 0xfe2a_0000;
@@ -316,9 +316,14 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     }
 
     let dma = device.dma();
-    probe
-        .into_platform_device()
-        .register_net_with_info(DRIVER_NAME, device, dma, binding)
+    register_net(
+        probe.into_platform_device(),
+        DRIVER_NAME,
+        device,
+        dma,
+        binding,
+        None,
+    )
 }
 
 fn map_grf(info: &FdtInfo<'_>) -> Result<Mmio, OnProbeError> {

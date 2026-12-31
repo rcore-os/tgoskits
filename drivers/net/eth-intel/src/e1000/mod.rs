@@ -8,8 +8,8 @@ use mmio_api::{Mmio, MmioAddr, MmioOp};
 use rdif_eth::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
-    NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetPollIrqControl, NetQueueId,
-    NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion, SubmitError,
+    NetIrqSourceId, NetPollControl, NetPollGroupId, NetPollGroupParts, NetQueueId, NetQueues,
+    NetRearmResult, QueueConfig, RxCompletion, SubmitError,
 };
 
 use crate::err::{Error, Result};
@@ -121,7 +121,7 @@ impl NetDevice for E1000 {
             regs,
             desc: tx_desc,
             dma_mask: dma.info().constraints().addr_mask,
-            buffers: core::array::from_fn(|_| None),
+            buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
             next_submit: 0,
             next_reclaim: 0,
         };
@@ -145,7 +145,7 @@ impl NetDevice for E1000 {
             regs,
             desc: rx_desc,
             dma_mask: dma.info().constraints().addr_mask,
-            buffers: core::array::from_fn(|_| None),
+            buffers: core::iter::repeat_with(|| None).take(QUEUE_SIZE).collect(),
             next_submit: 0,
             next_reclaim: 0,
         };
@@ -156,12 +156,11 @@ impl NetDevice for E1000 {
             wifi_control: None,
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID0,
-                queues: NetQueuePairParts {
-                    tx: Box::new(tx),
-                    rx: Box::new(rx),
-                },
-                irq_control: Box::new(E1000IrqControl { regs, _mmio }),
-                owner_startup: None,
+                owner: Box::new(NetQueues {
+                    tx: Some(tx),
+                    rx: Some(rx),
+                    control: E1000IrqControl { regs, _mmio },
+                }),
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     IRQ_SOURCE0,
                     Box::new(E1000IrqHandler { regs }),
@@ -176,17 +175,20 @@ struct E1000IrqControl {
     _mmio: Mmio,
 }
 
-impl NetPollIrqControl for E1000IrqControl {
+impl NetPollControl for E1000IrqControl {
     fn quiesce(&mut self) -> core::result::Result<(), NetError> {
         self.regs.disable_all_irq();
         Ok(())
     }
 
-    fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+    fn poll_shutdown(
+        &mut self,
+        _now_nanos: u64,
+    ) -> core::result::Result<core::task::Poll<()>, NetError> {
         self.regs.disable_all_irq();
         self.regs
             .reset()
-            .then_some(())
+            .then_some(core::task::Poll::Ready(()))
             .ok_or(NetError::DmaShutdownUnconfirmed)
     }
 
@@ -237,7 +239,7 @@ struct E1000TxQueue {
     regs: Regs,
     desc: CoherentArray<TxDesc>,
     dma_mask: u64,
-    buffers: [Option<DmaBuffer>; QUEUE_SIZE],
+    buffers: Box<[Option<DmaBuffer>]>,
     next_submit: usize,
     next_reclaim: usize,
 }
@@ -297,7 +299,7 @@ struct E1000RxQueue {
     regs: Regs,
     desc: CoherentArray<RxDesc>,
     dma_mask: u64,
-    buffers: [Option<DmaBuffer>; QUEUE_SIZE],
+    buffers: Box<[Option<DmaBuffer>]>,
     next_submit: usize,
     next_reclaim: usize,
 }

@@ -329,10 +329,10 @@ pub trait TaskRuntime {
     ///
     /// The runtime owns the physical clockevent. It must ignore generations
     /// older than the most recently accepted update and merge the accepted
-    /// scheduler deadline with non-scheduler sources before programming hardware. This
-    /// hook is callable from ordinary task context, so the runtime must hold
-    /// local IRQ exclusion across both state publication and hardware
-    /// programming instead of relying on an implicit caller-side guard.
+    /// scheduler deadline with non-scheduler sources before programming hardware.
+    /// Generation numbers are local to the owner CPU. The caller must stay
+    /// pinned from computing the update until this call returns. The runtime
+    /// holds local IRQ exclusion across state publication and programming.
     ///
     /// This is an infallible ownership boundary, like Linux's hrtimer-to-
     /// clockevent rearm path. A runtime must absorb an expired hardware
