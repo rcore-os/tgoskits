@@ -23,8 +23,9 @@ use crate::task::{UserTaskRef, tasks};
 /// Seconds between samples, matching Linux's five-second load clock.
 const SAMPLE_SECS: u64 = 5;
 /// Per-sample weight for each window: `round((1 - exp(-5 / T)) * 4096)`
-/// with T = 60s, 300s, 900s, giving `329`, `68`, `23` (Q12 fractions).
-const WEIGHT: [u64; 3] = [329, 68, 23];
+/// with T = 60s, 300s, 900s, giving `64.00 * 0.079956 = 327.5 -> 328`,
+/// `67.7 -> 68`, `22.7 -> 23` (Q12 fractions).
+const WEIGHT: [u64; 3] = [328, 68, 23];
 /// Q12 scale of [`WEIGHT`].
 const WEIGHT_SCALE: u64 = 1 << 12;
 /// Loads are stored in Q24 so the Q12 weights cannot truncate a decaying
@@ -61,15 +62,25 @@ fn step(loads: [u64; 3], n: u64, elapsed: u64) -> [u64; 3] {
     out
 }
 
-/// Splits a Q24 average into the integer and hundredths parts Linux prints.
+/// Splits a Q24 average into the integer and hundredths parts Linux prints,
+/// rounding to nearest hundredth like Linux's `FIXED_1 / 200` adjustment.
 fn split(value: u64) -> (u64, u64) {
     let frac_mask = LOAD_SCALE - 1;
-    (value >> 24, ((value & frac_mask) * 100) >> 24)
+    let mut int = value >> 24;
+    let mut frac = ((value & frac_mask) * 100 + (LOAD_SCALE >> 1)) >> 24;
+    if frac >= 100 {
+        int += 1;
+        frac -= 100;
+    }
+    (int, frac)
 }
 
 /// Counts tasks that count toward the load average. Shared with the
 /// `/proc/loadavg` read path so the sampler and the printed `running`
-/// column can never drift apart.
+/// column can never drift apart. Note: Linux counts
+/// `nr_running + nr_uninterruptible` including kernel threads; this
+/// keeps the existing user-task `New | Running | Waking` scope of the
+/// `running` column.
 pub(super) fn count_runnable(all: &[UserTaskRef]) -> u64 {
     all.iter()
         .filter(|task| {
@@ -91,14 +102,14 @@ fn state() -> &'static Mutex<LoadAvg> {
 }
 
 /// Spawns the five-second sampler once, from boot. A failed spawn clears
-/// the guard so a later call may retry instead of leaving the file
-/// permanently stuck at zero.
+/// the guard and stays harmless instead of panicking the boot path.
 pub(crate) fn spawn_sampler() {
     if SAMPLER_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     let _state = state();
     let spawned = thread::Builder::new()
+        .name("loadavg-sampler".into())
         .spawn(|| loop {
             thread::sleep(Duration::from_secs(SAMPLE_SECS));
             let now = monotonic_time().as_secs();
@@ -185,6 +196,8 @@ mod tests {
     fn split_reports_hundredths() {
         assert_eq!(split(LOAD_SCALE * 2 + LOAD_SCALE / 4), (2, 25));
         assert_eq!(split(0), (0, 0));
+        // 舍入进位：0.9999… 显示为 1.00 而不是 0.100
+        assert_eq!(split(LOAD_SCALE - 1), (1, 0));
     }
 
     /// The renderer itself must emit the Linux layout from live averages;
@@ -198,7 +211,7 @@ mod tests {
         ];
         assert_eq!(
             format_loads(&loads, 4, 9),
-            "2.25 0.33 0.12 4/9 1\n"
+            "2.25 0.33 0.13 4/9 1\n"
         );
         assert_eq!(format_loads(&[0; 3], 1, 1), "0.00 0.00 0.00 1/1 1\n");
     }

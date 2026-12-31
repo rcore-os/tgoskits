@@ -77,10 +77,10 @@ int main(void)
     CHECK(burn1 > 0.05, msg);
 
     for (int i = 0; i < spawned; i++) {
-        kill(kids[i], SIGKILL);
-        waitpid(kids[i], NULL, 0);
+        CHECK_CLEANUP(kill(kids[i], SIGKILL) == 0, "kill 烧机子进程");
+        errno = 0;
+        CHECK_CLEANUP(waitpid(kids[i], NULL, 0) == kids[i], "waitpid 回收烧机子进程");
     }
 
-    /*7 = 解析 + 计数2 + 恒1 + fork + 负载期解析 + av1增长 */
-    TEST_DONE(7);
+    TEST_DONE();
 }
