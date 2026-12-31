@@ -11,6 +11,10 @@ use crate::{DmaConstraints, DmaDirection, DmaError, DmaMapHandle};
 /// every transfer. The borrow ends on unmap **even on error**. If invalidation
 /// can fail, map backend-owned bounce pages rather than borrowed pages.
 /// Retain any still reachable storage and IOVA on failure.
+/// The same trusted backend must compose a real `DmaCache` capability whose
+/// lifetime covers every live handle. For non-coherent write-back memory,
+/// cache maintenance must not be faked or substituted with a fence, and any
+/// required bounce copy must be guaranteed by the implementation.
 pub unsafe trait DmaStreaming {
     /// Maps an existing caller-owned buffer for streaming DMA.
     ///

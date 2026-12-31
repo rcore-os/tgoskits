@@ -1075,7 +1075,9 @@ fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
     assert!(matches!(reason, DmaAccessError::WrongOwner));
     assert_eq!(pool.records().len(), 1);
     assert_eq!(replacement.records().len(), 1);
-    drop(replacement_batch);
+    {
+        let _lost = replacement_batch;
+    }
     assert!(matches!(
         pool.begin_access(&mapping, DmaDirection::FromDevice),
         Err(DmaAccessError::Busy)

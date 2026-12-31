@@ -555,7 +555,9 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     // the only batch slot or prevent the next real submission.
     let before = pool.stats();
     let ((), allocs, bytes) = measure_allocs(|| {
-        drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
+        {
+            let _empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
+        }
         drop(pool.prepare_batch(&[]).unwrap());
     });
     assert_eq!((allocs, bytes), (0, 0));
@@ -591,7 +593,9 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     // SAFETY: Empty batches have no hardware DMA, even with a real batch live.
     unsafe { pool.retire_batch_after_stop(empty) }.unwrap();
     assert_eq!(pool.stats(), before);
-    drop(lost);
+    {
+        let _lost = lost;
+    }
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);
     let id = pool.records().next().unwrap().id().clone();

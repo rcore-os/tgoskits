@@ -11,6 +11,10 @@ use crate::{DmaAllocHandle, DmaConstraints, DmaError};
 /// A partial installation must be unwound and invalidated before reuse. On
 /// unconfirmed invalidation retain the pages and IOVA in quarantine, including
 /// after a release error: the handle is consumed and must not be retried.
+/// The same trusted backend must compose a real `DmaCache` capability whose
+/// lifetime covers every live handle. For non-coherent write-back memory,
+/// cache maintenance must not be faked or substituted with a fence, and any
+/// required bounce copy must be guaranteed by the implementation.
 pub unsafe trait DmaAllocation {
     /// Allocation granularity in bytes.
     fn page_size(&self) -> usize;

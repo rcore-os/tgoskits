@@ -57,7 +57,9 @@ fn batch_generation_exhaustion_retires_batch_slot_without_wrapping() {
 
     pool.batches[0].next_generation = u64::MAX;
     let before = pool.stats();
-    drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
+    {
+        let _empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
+    }
     assert_eq!(pool.batches[0].next_generation, u64::MAX);
     assert_eq!(pool.stats(), before);
 
@@ -125,10 +127,11 @@ fn batch_partial_individual_retire_rejects_whole_batch_retire() {
     let (reason, batch) = error.into_parts();
     assert!(matches!(reason, DmaAccessError::UnknownLease));
     // Retrying the intact token must still reject without releasing the survivor.
-    // SAFETY: Test fixture submits no hardware DMA.
-    let error = unsafe { pool.retire_batch_after_stop(batch) }.unwrap_err();
-    assert!(matches!(error.error(), DmaAccessError::UnknownLease));
-    drop(error);
+    {
+        // SAFETY: Test fixture submits no hardware DMA.
+        let error = unsafe { pool.retire_batch_after_stop(batch) }.unwrap_err();
+        assert!(matches!(error.error(), DmaAccessError::UnknownLease));
+    }
     assert_eq!(pool.stats().rejected_stale_or_unknown, 2);
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);

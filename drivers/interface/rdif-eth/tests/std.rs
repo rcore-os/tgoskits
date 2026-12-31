@@ -722,7 +722,10 @@ fn prepare_and_mark_in_flight_rolls_back_and_retains_errors() {
         buf.handoff_state(),
         dma_api::BufferHandoffState::Quarantined
     );
-    buf.quarantine();
+    let remote_returns_before = pool.stats().remote_returns;
     drop(buf);
-    assert_eq!(pool.stats().leaked_in_flight_drops, 0);
+    let stats = pool.stats();
+    assert_eq!(stats.leaked_in_flight_drops, 0);
+    assert_eq!(stats.remote_returns, remote_returns_before + 1);
+    assert!(matches!(pool.alloc(), Err(dma_api::DmaError::NoMemory)));
 }
