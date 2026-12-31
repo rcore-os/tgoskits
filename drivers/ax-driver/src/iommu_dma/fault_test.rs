@@ -835,6 +835,33 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
         return Err("a refused coherent allocation programmed a translation");
     }
 
+    // Stage 1 cannot express write-only RAM. A rejected streaming request
+    // must not reach the page-table installer, even to discover this error.
+    let mut byte = 0u8;
+    // SAFETY: the byte stays exclusively borrowed until the mapping is
+    // rejected or explicitly retired. The fixture issues no device accesses.
+    let result = unsafe {
+        dma.map_streaming(
+            DmaConstraints::new(u64::MAX),
+            NonNull::from(&mut byte),
+            NonZeroUsize::MIN,
+            DmaDirection::FromDevice,
+        )
+    };
+    match result {
+        Err(DmaError::MappingFailed) => {}
+        Err(_) => return Err("unexpected error for write-only streaming DMA"),
+        Ok(handle) => {
+            // SAFETY: the fixture never submitted this mapping to a device.
+            unsafe { dma.try_unmap_streaming(handle) }
+                .map_err(|_| "unexpected streaming mapping could not be retired")?;
+            return Err("write-only streaming DMA was accepted by a Stage 1 domain");
+        }
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0 {
+        return Err("unsupported streaming permissions reached the page-table installer");
+    }
+
     // The controller this tree binds accepts exactly that request, so the refusal
     // above is a capability decision rather than a blanket refusal.
     if !arm_smmu_v3::Smmu::supports_permissions(COHERENT_PERMISSIONS) {
@@ -1000,6 +1027,9 @@ impl IommuDomain for FailingDomain {
         permissions: MapPermissions,
     ) -> Result<(), IommuError> {
         let call = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.supports_permissions(permissions) {
+            return Err(IommuError::UnsupportedHardware);
+        }
         let _ = self.first_permissions.compare_exchange(
             u8::MAX,
             permissions.bits(),
@@ -1021,7 +1051,8 @@ impl IommuDomain for FailingDomain {
     }
 
     fn supports_permissions(&self, permissions: MapPermissions) -> bool {
-        permissions.is_valid() && (!permissions.requests_normal_nc() || self.supports_normal_nc)
+        arm_smmu_v3::Smmu::supports_permissions(permissions)
+            && (!permissions.requests_normal_nc() || self.supports_normal_nc)
     }
 
     fn unmap_and_sync(&self, _iova: u64, len: usize) -> Result<(), IommuError> {

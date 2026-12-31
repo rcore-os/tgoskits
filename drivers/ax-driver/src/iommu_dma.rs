@@ -809,12 +809,13 @@ impl DmaOp for IommuDma {
         // borrowed source may be released even when an IOTLB invalidation fails on
         // unmap, so it never becomes the physical backing of a translation.
         self.require_cache_maintenance()?;
+        // Reject unsupported access before taking bounce pages or an IOVA.
+        // In particular, never widen a write-only request to read-write.
+        let permissions = direction_permissions(direction);
+        if !self.domain.supports_permissions(permissions) {
+            return Err(DmaError::MappingFailed);
+        }
         let allocated = write_back_pages(extent)?;
-        let permissions = match direction {
-            DmaDirection::ToDevice => MapPermissions::READ,
-            DmaDirection::FromDevice => MapPermissions::WRITE,
-            DmaDirection::Bidirectional => MapPermissions::READ | MapPermissions::WRITE,
-        };
         let outer = self.map_backing(allocated, constraints, RecordKind::Streaming, permissions)?;
         // SAFETY: `addr` remains caller-owned for the mapping lifetime by the
         // DmaOp contract. `outer` describes the separately owned bounce pages the
@@ -1161,11 +1162,7 @@ fn shared_permissions(
     if memory_type == CpuMemoryType::WriteBack && backend.coherency == DmaCoherency::NonCoherent {
         backend.require_cache_maintenance()?;
     }
-    let mut permissions = match direction {
-        DmaDirection::ToDevice => MapPermissions::READ,
-        DmaDirection::FromDevice => MapPermissions::WRITE,
-        DmaDirection::Bidirectional => MapPermissions::READ | MapPermissions::WRITE,
-    };
+    let mut permissions = direction_permissions(direction);
     if memory_type == CpuMemoryType::NonCacheable && !backend.domain.preserves_ram_attributes() {
         permissions = permissions.with(MapPermissions::NORMAL_NC);
     }
@@ -1173,6 +1170,15 @@ fn shared_permissions(
         return Err(DmaAccessError::Unsupported("shared IOMMU permissions"));
     }
     Ok(permissions)
+}
+
+/// Minimum device access bits, independent of the backing's memory type.
+fn direction_permissions(direction: DmaDirection) -> MapPermissions {
+    match direction {
+        DmaDirection::ToDevice => MapPermissions::READ,
+        DmaDirection::FromDevice => MapPermissions::WRITE,
+        DmaDirection::Bidirectional => MapPermissions::READ | MapPermissions::WRITE,
+    }
 }
 
 /// Owns the release of a persistent shared IOVA mapping.
