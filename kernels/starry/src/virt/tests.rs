@@ -176,6 +176,73 @@ fn fixture() -> (MmHandle, [UserRegion; 2]) {
     )
 }
 
+#[axtest::axtest]
+fn one_guest_region_crosses_two_user_mappings() {
+    let user = VirtAddr::from_usize(0x7260_0000);
+    let rights = UserFlags::USER | UserFlags::READ | UserFlags::WRITE;
+    let mut space = AddrSpace::new_empty(user, 2 * PAGE).unwrap();
+    for (start, label) in [(user, "[first]"), (user + PAGE, "[second]")] {
+        space
+            .map(
+                start,
+                PAGE,
+                rights,
+                true,
+                MappingOperation::new_alloc(start, PAGE, label),
+            )
+            .unwrap();
+    }
+    assert!(
+        !space
+            .find_area_snapshot(user)
+            .unwrap()
+            .contains(user + PAGE)
+    );
+
+    let handle = MmHandle::from_arc(Arc::new(Mutex::new(space))).unwrap();
+    let pin = handle.pin().unwrap();
+    let vm = HostVm::<Table>::new(&pin, enabled_cpus(), 2 * PAGE).unwrap();
+    let region = UserRegion {
+        guest: GuestPhysAddr::from(0),
+        user,
+        len: 2 * PAGE,
+        writable: true,
+    };
+    // Reusing the first mapping past its end would reject the second page.
+    vm.replace_memory(&pin, &[region]).unwrap();
+    assert!(vm.memory.lock().root().is_ok());
+
+    pin.lock()
+        .protect(user + PAGE, PAGE, rights - UserFlags::WRITE)
+        .unwrap();
+    assert!(vm.memory.lock().root().is_err());
+    assert!(
+        matches!(vm.replace_memory(&pin, &[region]), Err(e) if e.linux_errno() == Errno::EFAULT)
+    );
+    // A range precheck can reject the request before authorization.
+    // Check the boundary under the final MM guard independently.
+    let check_denied = |write| {
+        let mm = pin.lock_secondary().unwrap();
+        let mut resolve = mm.secondary_page_resolver(write);
+        assert!(resolve(user).is_ok());
+        assert!(matches!(resolve(user + PAGE), Err(e) if e.linux_errno() == Errno::EFAULT));
+    };
+    check_denied(true);
+    let read = UserRegion {
+        writable: false,
+        ..region
+    };
+    vm.replace_memory(&pin, &[read]).unwrap();
+    assert!(vm.memory.lock().root().is_ok());
+
+    pin.lock().unmap(user + PAGE, PAGE).unwrap();
+    assert!(vm.memory.lock().root().is_err());
+    check_denied(false);
+    drop(vm);
+    drop(pin);
+    handle.release_user_ref().unwrap().reclaim().unwrap();
+}
+
 fn enabled_cpus() -> Arc<CpuSet> {
     let cpus = Arc::new(CpuSet::new());
     for cpu in 0..ax_percpu::cpu_num() {
