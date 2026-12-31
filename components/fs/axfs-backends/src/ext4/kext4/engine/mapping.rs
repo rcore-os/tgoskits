@@ -261,7 +261,7 @@ impl Identity {
     // behind writeback. A pending claim (including rollback) also fences
     // the sample even if a reader has populated the mapping slot.
     pub(in super::super) fn can_dirty(&self, start: u64, end: u64) -> VfsResult<bool> {
-        if self.fs.readonly {
+        if self.fs.engine.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let engine = &self.fs.engine;
@@ -277,7 +277,7 @@ impl Identity {
     }
 
     pub(in super::super) async fn has_backing(&self, start: u64, end: u64) -> VfsResult<bool> {
-        if self.fs.readonly {
+        if self.fs.engine.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let engine = &self.fs.engine;

@@ -44,6 +44,8 @@ pub(super) use writeback::Writeback;
 
 pub(super) struct Engine {
     pub(super) core: Filesystem,
+    // Distinct from the immutable format capability. Publication is one-way.
+    readonly: AtomicBool,
     pub(super) volume: Arc<Volume>,
     versions: Versions,
     journal: Journal,
@@ -75,6 +77,7 @@ struct Namespace {
 impl Engine {
     pub(super) fn new(core: Filesystem, volume: Arc<Volume>) -> VfsResult<Arc<Self>> {
         Ok(Arc::new(Self {
+            readonly: AtomicBool::new(core.is_readonly()),
             core,
             volume,
             lifecycle: Lifecycle::new(),
@@ -86,6 +89,26 @@ impl Engine {
             cleanup: Worker::start("ext4-cleanup")?,
             publisher: Worker::start("ext4-commit")?,
         }))
+    }
+
+    pub(super) fn is_readonly(&self) -> bool {
+        self.readonly.load(Ordering::Acquire)
+    }
+
+    pub(super) fn promote(&self, permissions: &ax_block::VolumePermissions) -> VfsResult<()> {
+        if self.core.is_readonly() {
+            return Err(axfs_ng_vfs::VfsError::PermissionDenied);
+        }
+        // Restoration checks overlapping owners and pending I/O atomically.
+        // No fallible work may follow the restoration of device access.
+        permissions
+            .restore_read_write()
+            .map_err(|error| match error {
+                ax_block::BlockError::Unsupported => axfs_ng_vfs::VfsError::PermissionDenied,
+                error => ax_fs_ng::block_error_to_vfs_error(error),
+            })?;
+        self.readonly.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub(super) async fn execute(self: &Arc<Self>, op: Option<Operation>) -> VfsResult<Output> {
@@ -187,6 +210,9 @@ impl Engine {
         namespace: Option<Namespace>,
         file: Option<(Arc<Identity>, Admission)>,
     ) -> VfsResult<Output> {
+        if self.is_readonly() && matches!(op, Some(Operation::Sync)) {
+            return Ok(Output::Done);
+        }
         if let Some(query) = op.as_ref().filter(|op| op.is_query()) {
             return self.query(query).await.map(|(out, _)| out);
         }
@@ -380,6 +406,9 @@ impl Engine {
         };
         if request.is_query() {
             return Ok(request);
+        }
+        if self.is_readonly() {
+            return Err(Error::ReadOnly);
         }
         let now = ax_block::os::time::wall_time();
         let request = request

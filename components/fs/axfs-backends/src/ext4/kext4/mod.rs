@@ -105,19 +105,35 @@ impl ReadyVolume {
         cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
-        let Self { engine, root_flags } = self;
-        let readonly = engine.core.is_readonly();
-        let timer = (!readonly && engine.core.superblock().features().has_journal())
-            .then(|| runtime::JournalTimer::start(&engine))
-            .transpose()?;
+        let Self {
+            mut engine,
+            root_flags,
+        } = self;
+        // Only an originally writable native volume may be promoted. Validate
+        // its disk format before sharing the immutable core. Both the block
+        // owner and the operation gate remain read-only until remount.
+        if engine.is_readonly()
+            && permissions
+                .as_ref()
+                .is_some_and(|p| p.original_access() == ax_block::VolumeAccess::ReadWrite)
+        {
+            let owner = Arc::get_mut(&mut engine).ok_or(VfsError::BadState)?;
+            match owner.core.prepare_writable_remount() {
+                Ok(()) | Err(Error::Unsupported) => {}
+                Err(error) => return Err(vfs_error(error)),
+            }
+        }
+        let timer = (!engine.core.is_readonly()
+            && engine.core.superblock().features().has_journal())
+        .then(|| runtime::JournalTimer::start(&engine))
+        .transpose()?;
         Filesystem::try_new_with(domain, |id| {
             let fs = Arc::new_cyclic(|weak| Ext4Filesystem {
                 id,
                 domain: domain.clone(),
                 engine,
                 cache,
-                readonly,
-                _permissions: permissions,
+                permissions,
                 _timer: timer,
                 cached_writes: Default::default(),
                 this: weak.clone(),
@@ -205,10 +221,9 @@ struct Ext4Filesystem {
     domain: Arc<VfsDomain>,
     engine: Arc<Engine>,
     cache: Arc<dyn CacheHost>,
-    _permissions: Option<VolumePermissions>,
+    permissions: Option<VolumePermissions>,
     _timer: Option<runtime::JournalTimer>,
     cached_writes: lifecycle::CachedWrites,
-    readonly: bool,
     this: Weak<Self>,
     root_flags: u32,
     mounts: Mutex<Weak<lifecycle::MountLease>>,
@@ -283,7 +298,7 @@ impl Ext4Filesystem {
 
 impl axfs_ng_vfs::CachedWriteAdmission for Ext4Filesystem {
     fn acquire(&self) -> VfsResult<()> {
-        if self.readonly {
+        if self.engine.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.engine.volume.check_lease()?;
@@ -327,9 +342,24 @@ impl FilesystemOps for Ext4Filesystem {
         "ext4"
     }
     fn is_readonly(&self) -> bool {
-        self.readonly
+        self.engine.is_readonly()
             || self.engine.volume.check_lease().is_err()
             || self.engine.aborted.load(Ordering::Acquire)
+    }
+
+    fn remount_read_write(&self) -> VfsResult<()> {
+        let _admission = self.engine.admit()?;
+        if self.engine.aborted.load(Ordering::Acquire) {
+            return Err(VfsError::Io);
+        }
+        if !self.engine.is_readonly() {
+            return Ok(());
+        }
+        let permissions = self
+            .permissions
+            .as_ref()
+            .ok_or(VfsError::PermissionDenied)?;
+        self.engine.promote(permissions)
     }
 
     fn root_dir(&self) -> DirEntry {

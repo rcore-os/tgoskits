@@ -84,7 +84,7 @@ async fn prepare(
     mode: ReserveMode,
     target: GrowthTarget,
 ) -> VfsResult<CachedWriteBacking> {
-    if identity.fs.readonly {
+    if identity.fs.engine.is_readonly() {
         return Err(VfsError::ReadOnlyFilesystem);
     }
     let admission = identity.reservations.exclusive().await?;

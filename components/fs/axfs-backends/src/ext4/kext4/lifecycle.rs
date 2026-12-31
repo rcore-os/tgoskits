@@ -54,7 +54,7 @@ impl Drop for MountLease {
         }
         // A full shutdown closes admission permanently. A detached filesystem
         // may be mounted again, so drain earlier work without closing it.
-        if !fs.readonly
+        if !fs.engine.is_readonly()
             && let Err(error) = wait(fs.run_async(::kext4::Operation::Sync))
             && error != VfsError::BadState
         {

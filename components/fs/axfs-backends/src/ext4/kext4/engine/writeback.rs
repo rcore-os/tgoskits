@@ -93,7 +93,7 @@ impl Writeback {
     async fn plan(&self, offset: u64, len: usize) -> VfsResult<WritebackPlan> {
         let engine = &self.file.fs.engine;
         engine.check_live()?;
-        if self.file.fs.readonly {
+        if self.file.fs.engine.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let bs = engine.core.block_size();
