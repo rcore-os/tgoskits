@@ -48,6 +48,39 @@ fn conflicting_bare_modes_fail_to_compile() {
 }
 
 #[test]
+fn missing_mode_fails_to_compile() {
+    let output = check(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "missing bare mode compiled successfully:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("require axbuild to pass"),
+        "missing mode diagnostic:\n{stderr}"
+    );
+}
+
+#[test]
+fn smp_modes_fail_to_compile() {
+    for cfg in [
+        r#"ax_atomic_mode="bare_m_smp""#,
+        r#"ax_atomic_mode="bare_s_smp""#,
+    ] {
+        let output = check(&[cfg]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{cfg} compiled successfully:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("multi-hart"),
+            "missing multi-hart diagnostic for {cfg}:\n{stderr}"
+        );
+    }
+}
+
+#[test]
 fn single_bare_modes_compile_individually() {
     for cfg in [
         r#"ax_atomic_mode="bare_m_single""#,
