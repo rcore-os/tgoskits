@@ -1068,7 +1068,7 @@ mod dma_coherency_fdt_tests {
     #[cfg(any(feature = "virtio-blk", feature = "virtio-net"))]
     fn capture_virtio_binding(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let binding = super::bind_virtio_mmio_dma(probe.info(), super::VirtioAddressing::Platform)
-            .map(|dma| (dma.info().coherency(), dma.info().constraints().addr_mask))
+            .map(|dma| (dma.info().coherency(), dma.info().constraints().max_dma_addr))
             .map_err(|error| format!("{error}"));
         CAPTURED_BINDINGS
             .lock()
