@@ -189,9 +189,9 @@ fn dedup_epoch_overflow_resets_buckets_without_stale_match() {
             .into_iter(),
         )
         .unwrap();
+    let batch = prepared.publish().unwrap();
     assert_eq!(pool.scratch.dedup_epoch, 1);
     assert!(pool.scratch.unique_mappings.is_empty());
-    let batch = prepared.publish().unwrap();
     // SAFETY: Test fixture submits no hardware DMA.
     unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
     assert_invariants(&pool);

@@ -425,9 +425,9 @@ impl PreparedDma {
 
     /// Recovers the sole CPU-owned backing buffer without concatenation.
     ///
-    /// Returns `Err(self)` when multiple backing buffers are retained so
+    /// Returns the original parts when multiple buffers are retained so
     /// ownership is never dropped or flattened.
-    pub fn try_into_cpu_buffer(self) -> Result<CpuDmaBuffer, Self> {
+    pub fn try_into_cpu_buffer(self) -> Result<CpuDmaBuffer, Vec<CpuDmaBuffer>> {
         match self.inner {
             PreparedBacking::Single { buffer, .. } => Ok(buffer),
             PreparedBacking::Scatter(scatter) if scatter.parts.len() == 1 => Ok(scatter
@@ -435,7 +435,7 @@ impl PreparedDma {
                 .into_vec()
                 .pop()
                 .expect("single scatter part remains present")),
-            inner => Err(Self { inner }),
+            PreparedBacking::Scatter(scatter) => Err(scatter.parts.into_vec()),
         }
     }
 
@@ -679,16 +679,16 @@ impl CompletedDma {
 
     /// Recovers the sole CPU-owned backing buffer without concatenation.
     ///
-    /// Returns `Err(self)` when multiple backing buffers are retained so
+    /// Returns the original parts when multiple buffers are retained so
     /// ownership is never dropped or flattened.
-    pub fn try_into_cpu_buffer(self) -> Result<CpuDmaBuffer, Self> {
+    pub fn try_into_cpu_buffer(self) -> Result<CpuDmaBuffer, Vec<CpuDmaBuffer>> {
         match self.inner {
             CompletedBacking::Single { buffer, .. } => Ok(buffer),
             CompletedBacking::Scatter { parts, .. } if parts.len() == 1 => Ok(parts
                 .into_vec()
                 .pop()
                 .expect("single completed scatter part remains present")),
-            inner => Err(Self { inner }),
+            CompletedBacking::Scatter { parts, .. } => Err(parts.into_vec()),
         }
     }
 

@@ -286,6 +286,17 @@ pub struct ContiguousBuffer {
 // and is `!Sync`, so moving it to another thread transfers sole access.
 unsafe impl Send for ContiguousBuffer {}
 
+impl core::fmt::Debug for ContiguousBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ContiguousBuffer")
+            .field("pool_id", &self.pool_id())
+            .field("slot", &self.slot)
+            .field("generation", &self.generation)
+            .field("state", &self.handoff_state())
+            .finish()
+    }
+}
+
 impl ContiguousBuffer {
     fn from_slot(shared: Arc<PoolShared>, slot: usize, generation: u64) -> Self {
         Self {

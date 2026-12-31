@@ -303,7 +303,7 @@ fn scatter_coalesces_adjacent_and_splits_by_max_segment_and_boundary() {
         merged.try_into_cpu_buffer(),
         "multi-part backing cannot collapse into one CpuDmaBuffer",
     );
-    let parts = merged.into_cpu_buffers();
+    let parts = merged;
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].as_slice_cpu()[0], 0x66);
     assert_eq!(parts[1].as_slice_cpu()[0], 0x77);

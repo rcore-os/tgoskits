@@ -370,27 +370,33 @@ mod tests {
     #[test]
     fn rx_descriptor_decode_strips_fcs_and_rejects_bad_frames() {
         let good = RDES3_FD | RDES3_LD | 64;
-        assert_eq!(decode_rx_packet_len(good, RX_BUFFER_SIZE), Some(60));
-        assert_eq!(decode_rx_packet_len(good | RDES3_OWN, RX_BUFFER_SIZE), None);
+        assert_eq!(decode_rx_completion_lens(good, RX_BUFFER_SIZE), (64, 60));
         assert_eq!(
-            decode_rx_packet_len(good | RDES3_ERROR_SUMMARY, RX_BUFFER_SIZE),
-            None
+            decode_rx_completion_lens(good | RDES3_OWN, RX_BUFFER_SIZE),
+            (RX_BUFFER_SIZE, 0)
         );
         assert_eq!(
-            decode_rx_packet_len(RDES3_CONTEXT_DESCRIPTOR | 64, RX_BUFFER_SIZE),
-            None
-        );
-        assert_eq!(decode_rx_packet_len(RDES3_FD | 64, RX_BUFFER_SIZE), None);
-        assert_eq!(
-            decode_rx_packet_len(RDES3_FD | RDES3_LD | 3, RX_BUFFER_SIZE),
-            None
+            decode_rx_completion_lens(good | RDES3_ERROR_SUMMARY, RX_BUFFER_SIZE),
+            (RX_BUFFER_SIZE, 0)
         );
         assert_eq!(
-            decode_rx_packet_len(
+            decode_rx_completion_lens(RDES3_CONTEXT_DESCRIPTOR | 64, RX_BUFFER_SIZE),
+            (RX_BUFFER_SIZE, 0)
+        );
+        assert_eq!(
+            decode_rx_completion_lens(RDES3_FD | 64, RX_BUFFER_SIZE),
+            (RX_BUFFER_SIZE, 0)
+        );
+        assert_eq!(
+            decode_rx_completion_lens(RDES3_FD | RDES3_LD | 3, RX_BUFFER_SIZE),
+            (RX_BUFFER_SIZE, 0)
+        );
+        assert_eq!(
+            decode_rx_completion_lens(
                 RDES3_FD | RDES3_LD | (RX_BUFFER_SIZE as u32 + 1),
                 RX_BUFFER_SIZE
             ),
-            None
+            (RX_BUFFER_SIZE, 0)
         );
     }
 

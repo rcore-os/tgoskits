@@ -246,7 +246,7 @@ impl PoolShared {
                 max_capacity
             }
         };
-        let mut shared = Self::allocate_shell(dev, config, growth, max_capacity)?;
+        let shared = Self::allocate_shell(dev, config, growth, max_capacity)?;
         for index in 0..initial_cap {
             let backing = allocate_backing(&shared.dev, &shared.config)?;
             // SAFETY: `shared` has not been wrapped in `Arc` yet; this loop has
@@ -362,7 +362,7 @@ impl PoolShared {
                 }
                 continue;
             }
-            self.backpressure_events.fetch_add(1, Ordering::Relaxed);
+            self.record_backpressure();
             return Err(DmaError::NoMemory);
         }
     }

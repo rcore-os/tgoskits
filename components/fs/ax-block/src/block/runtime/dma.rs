@@ -85,7 +85,7 @@ fn prepare_scatter_read(
         buffers,
         plan.max_segments,
     )
-    .map_err(|error| map_dma_access_error(error.error()))
+    .map_err(|error| map_dma_access_error(error.into_parts().0))
 }
 
 #[cfg(any(feature = "cache", axtest))]
@@ -115,7 +115,7 @@ fn prepare_scatter_write(
         offset += len;
     }
     PreparedDma::prepare_scatter(&scoped, DmaDirection::ToDevice, buffers, plan.max_segments)
-        .map_err(|error| map_dma_access_error(error.error()))
+        .map_err(|error| map_dma_access_error(error.into_parts().0))
 }
 
 /// Allocates part buffers from tail to head and reverses the vector before
@@ -262,9 +262,9 @@ fn allocate_single(
     .map_err(BlkError::from)
 }
 
-fn map_dma_access_error(error: &DmaAccessError) -> BlkError {
+fn map_dma_access_error(error: DmaAccessError) -> BlkError {
     match error {
-        DmaAccessError::Dma(error) => BlkError::from(*error),
+        DmaAccessError::Dma(error) => BlkError::from(error),
         DmaAccessError::CoherencyMismatch
         | DmaAccessError::LengthOverflow
         | DmaAccessError::TooManySegments { .. }
