@@ -1,9 +1,6 @@
 //! Process job-control state and parent-report delivery.
 
-use alloc::sync::Arc;
-
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_std::os::arceos::task::sync::WaitQueue;
 
 use super::{ProcessData, TidNumber};
 use crate::{signal::Signo, sync::RawSpinLock};
@@ -30,14 +27,14 @@ struct JobControl {
 
 pub(super) struct ProcessJobControl {
     state: RawSpinLock<JobControl>,
-    continue_event: Arc<PollSet>,
+    continue_event: WaitQueue,
 }
 
 impl ProcessJobControl {
     pub(super) fn new() -> Self {
         Self {
             state: RawSpinLock::new(JobControl::default()),
-            continue_event: Arc::default(),
+            continue_event: WaitQueue::new(),
         }
     }
 }
@@ -82,7 +79,7 @@ impl ProcessData {
             state.status = Some(JobStatus::Continued);
             drop(state);
             // Continue state is visible before parked threads are woken.
-            unsafe { self.job_control.continue_event.wake(IoEvents::IN) };
+            self.job_control.continue_event.notify_all();
         }
         was_stopped
     }
@@ -94,7 +91,7 @@ impl ProcessData {
         drop(state);
         if was_stopped {
             // Kill observes cleared stop state before the wake.
-            unsafe { self.job_control.continue_event.wake(IoEvents::IN) };
+            self.job_control.continue_event.notify_all();
         }
     }
 
@@ -103,11 +100,11 @@ impl ProcessData {
     /// This does not change the job-control state. Only continue or kill may
     /// release the stop.
     pub fn wake_job_stop_waiter(&self) {
-        unsafe { self.job_control.continue_event.wake(IoEvents::IN) };
+        self.job_control.continue_event.notify_all();
     }
 
-    pub fn cont_event(&self) -> Arc<PollSet> {
-        self.job_control.continue_event.clone()
+    pub fn cont_event(&self) -> &WaitQueue {
+        &self.job_control.continue_event
     }
 
     pub fn peek_job_status_if(

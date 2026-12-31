@@ -7,8 +7,7 @@ use core::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-use axpoll::{IoEvents, PollSource};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 
 use crate::compat::drm::runtime::{
     events::{EventSink, EventSource, Notification},
@@ -19,22 +18,22 @@ use crate::compat::drm::runtime::{
 #[repr(C)]
 struct DeferredPoll {
     work: UnsafeCell<WorkItem>,
-    registrations: PollSet,
+    registrations: Source,
     terminal: AtomicU8,
     readable: AtomicUsize,
 }
 
 // SAFETY: The executor serializes the intrusive link and pins the containing
-// allocation through one Arc per successful enqueue. PollSet synchronizes
+// allocation through one Arc per successful enqueue. Source synchronizes
 // registrations and the pending counters are atomic.
 unsafe impl Sync for DeferredPoll {}
 // SAFETY: No field is task-local. The queue link is accessed only by the pool.
 unsafe impl Send for DeferredPoll {}
 
-pub(super) fn subscribe(events: &EventSource) -> &dyn PollSource {
+pub(super) fn subscribe(events: &EventSource) -> &Source {
     events.subscribe(|| {
         Arc::new(DeferredPoll {
-            registrations: PollSet::new(),
+            registrations: Source::new(),
             terminal: AtomicU8::new(0),
             readable: AtomicUsize::new(0),
             work: UnsafeCell::new(WorkItem::new(deliver)),
@@ -43,7 +42,7 @@ pub(super) fn subscribe(events: &EventSource) -> &dyn PollSource {
 }
 
 impl EventSink for DeferredPoll {
-    fn source(&self) -> &dyn PollSource {
+    fn source(&self) -> &Source {
         &self.registrations
     }
 
@@ -76,19 +75,17 @@ unsafe fn deliver(work: *mut WorkItem) {
     let owner = unsafe { Arc::from_raw(work.cast::<DeferredPoll>()) };
     let mask = owner.terminal.swap(0, Ordering::Acquire);
     let readable = owner.readable.swap(0, Ordering::Acquire);
-    // SAFETY: Readiness was published before enqueue. The worker holds no
-    // producer lock, and only permanent transitions wake all exclusive waiters.
-    unsafe {
-        if mask & Notification::Unplugged as u8 != 0 {
-            owner.registrations.wake_all(IoEvents::ERR | IoEvents::HUP);
-        }
-        if mask & Notification::Signaled as u8 != 0 {
-            owner.registrations.wake_all(IoEvents::IN);
-        }
-        for _ in 0..readable {
-            if owner.registrations.wake(IoEvents::IN | IoEvents::RDNORM) == 0 {
-                break;
-            }
+    if mask & Notification::Unplugged as u8 != 0 {
+        owner
+            .registrations
+            .notify_all(IoEvents::ERR | IoEvents::HUP);
+    }
+    if mask & Notification::Signaled as u8 != 0 {
+        owner.registrations.notify_all(IoEvents::IN);
+    }
+    for _ in 0..readable {
+        if owner.registrations.notify(IoEvents::IN | IoEvents::RDNORM) == 0 {
+            break;
         }
     }
 }

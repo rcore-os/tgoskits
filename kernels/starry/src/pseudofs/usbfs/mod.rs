@@ -21,8 +21,7 @@ use core::{
 };
 
 use ax_std::os::arceos::task::{executor::LocalExecutor, thread::current::current_thread_handle};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use crab_usb::usb_if::endpoint::{
     IsoPacketResult, TransferCompletion, TransferRequest, TransferStatus,
 };
@@ -248,6 +247,7 @@ fn open_usbfs_file(
         return Err(StarryError::NoSuchDevice);
     }
     Ok(Arc::new(UsbDeviceFile {
+        epoll_links: crate::file::EpollLinks::new(),
         base: KernelFile::open_device(file, open_flags)?,
         manager,
         bus_num: ops.bus_num,
@@ -259,7 +259,7 @@ fn open_usbfs_file(
         claimed_interfaces: RawSpinLock::new(Default::default()),
         submitted_urbs: Arc::new(Mutex::new(VecDeque::new())),
         pending_urbs: Arc::new(RawSpinLock::new(VecDeque::new())),
-        poll_urbs: Arc::new(PollSet::new()),
+        poll_urbs: Arc::new(Source::new()),
         urb_worker: Arc::new(UrbWorker::new()),
     }))
 }
@@ -267,6 +267,7 @@ fn open_usbfs_file(
 static USBFS_URB_LOG_BUDGET: AtomicUsize = AtomicUsize::new(96);
 
 struct UsbDeviceFile {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     manager: Arc<UsbFsManager>,
     bus_num: u8,
@@ -278,7 +279,7 @@ struct UsbDeviceFile {
     claimed_interfaces: RawSpinLock<alloc::collections::BTreeMap<u8, u8>>,
     submitted_urbs: Arc<Mutex<VecDeque<SubmittedUrb>>>,
     pending_urbs: Arc<RawSpinLock<VecDeque<CompletedUrb>>>,
-    poll_urbs: Arc<PollSet>,
+    poll_urbs: Arc<Source>,
     urb_worker: Arc<UrbWorker>,
 }
 
@@ -1339,7 +1340,7 @@ impl UsbDeviceFile {
         } else {
             crate::task::future::block_on_user(
                 current,
-                crate::task::future::poll_exclusive(
+                crate::task::future::try_poll_shared(
                     || {
                         self.collect_submitted_urbs(None);
                         self.pending_urbs
@@ -1347,12 +1348,10 @@ impl UsbDeviceFile {
                             .pop_front()
                             .map_or(Poll::Pending, Poll::Ready)
                     },
-                    |registrar| unsafe {
-                        registrar.register_exclusive(&self.poll_urbs, IoEvents::IN | IoEvents::OUT)
-                    },
+                    |q| q.watch(&self.poll_urbs, IoEvents::IN | IoEvents::OUT),
                 ),
             )
-            .into_result()?
+            .into_result()??
         };
         let user_urb_ptr = completed.user_urb_ptr;
         self.write_completed_urb(current, completed)?;
@@ -1393,6 +1392,10 @@ impl UsbDeviceFile {
 }
 
 impl FileLike for UsbDeviceFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }
@@ -1539,41 +1542,14 @@ impl FileLike for UsbDeviceFile {
     }
 }
 
-impl Pollable for UsbDeviceFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for UsbDeviceFile {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&self.poll_urbs, IoEvents::IN | IoEvents::OUT);
         self.collect_submitted_urbs(None);
         if self.pending_urbs.lock_irqsave().is_empty() {
             IoEvents::empty()
         } else {
             IoEvents::IN | IoEvents::OUT
-        }
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        let interests = events & (IoEvents::IN | IoEvents::OUT);
-        if interests.is_empty() {
-            return;
-        }
-        unsafe { sink.register_shared(&self.poll_urbs, interests) };
-        self.collect_submitted_urbs(None);
-        if !self.pending_urbs.lock_irqsave().is_empty() {
-            unsafe { self.poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        let interests = events & (IoEvents::IN | IoEvents::OUT);
-        if interests.is_empty() {
-            return;
-        }
-        unsafe { sink.register_exclusive(&self.poll_urbs, interests) };
-        self.collect_submitted_urbs(None);
-        if !self.pending_urbs.lock_irqsave().is_empty() {
-            unsafe { self.poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
         }
     }
 }
@@ -1624,14 +1600,14 @@ impl Drop for UsbDeviceFile {
 
 fn complete_urb(
     pending_urbs: &Arc<RawSpinLock<VecDeque<CompletedUrb>>>,
-    poll_urbs: &Arc<PollSet>,
+    poll_urbs: &Arc<Source>,
     completed: CompletedUrb,
 ) {
     {
         pending_urbs.lock_irqsave().push_back(completed);
     }
     // Completed URB is queued before waking poll/reap waiters.
-    unsafe { poll_urbs.wake(IoEvents::IN | IoEvents::OUT) };
+    poll_urbs.notify(IoEvents::IN | IoEvents::OUT);
 }
 
 fn completed_urb_from_result(
@@ -2230,6 +2206,7 @@ mod reap_tests {
         .unwrap();
         let (snapshot, generation) = manager.device_snapshot_with_generation(1, 1).unwrap();
         Arc::new(UsbDeviceFile {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             manager,
             bus_num: 1,
@@ -2241,7 +2218,7 @@ mod reap_tests {
             claimed_interfaces: RawSpinLock::new(Default::default()),
             submitted_urbs: Arc::new(Mutex::new(VecDeque::new())),
             pending_urbs: Arc::new(RawSpinLock::new(VecDeque::new())),
-            poll_urbs: Arc::new(PollSet::new()),
+            poll_urbs: Arc::new(Source::new()),
             urb_worker: Arc::new(UrbWorker::new()),
         })
     }

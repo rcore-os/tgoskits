@@ -10,8 +10,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ax_sync::RawSpinLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use smoltcp::{storage::PacketBuffer, time::Instant, wire::IpAddress};
 
 use crate::{
@@ -82,7 +81,7 @@ pub struct TunShared {
     rx: TunQueue,
     /// Frames the stack routed to the interface, drained by `read(2)`.
     tx: TunQueue,
-    readers: Arc<PollSet>,
+    readers: Arc<Source>,
     attach: RawSpinLock<AttachState>,
     /// Device-level `IFF_PERSIST`, shared by every file that attaches.
     persist: AtomicBool,
@@ -100,7 +99,7 @@ impl TunShared {
             name,
             rx: TunQueue::new(),
             tx: TunQueue::new(),
-            readers: Arc::new(PollSet::new()),
+            readers: Arc::new(Source::new()),
             attach: RawSpinLock::new_initialized(AttachState::Free),
             persist: AtomicBool::new(false),
             up: AtomicBool::new(false),
@@ -213,7 +212,7 @@ impl TunShared {
     }
 
     /// Readers blocked on routed frames.
-    pub fn readers(&self) -> &PollSet {
+    pub fn readers(&self) -> &Source {
         &self.readers
     }
 

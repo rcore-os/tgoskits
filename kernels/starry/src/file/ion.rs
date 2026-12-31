@@ -6,7 +6,7 @@ use alloc::{borrow::Cow, sync::Arc};
 
 use ax_memory_addr::{PhysAddrRange, VirtAddr};
 use ax_plat::mem::virt_to_phys;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use sg2002_tpu::ion::IonBuffer;
 
 use super::{FileLike, Kstat, StatfsIdentity};
@@ -17,6 +17,7 @@ use crate::{StarryError, StarryResult, mm::SharedMapping, pseudofs::dev::ION_DEV
 /// 持有底层 [`IonBuffer`] 的强引用，保证只要 fd（以及由 fd 衍生的 mmap）还存活，
 /// 物理页就不会被归还给 DMA / page allocator。
 pub struct IonBufferFile {
+    epoll_links: crate::file::EpollLinks,
     /// 底层缓冲区
     buffer: Arc<IonBuffer>,
 }
@@ -24,7 +25,10 @@ pub struct IonBufferFile {
 impl IonBufferFile {
     /// 创建新的 Ion Buffer 文件
     pub fn new(buffer: Arc<IonBuffer>) -> Self {
-        Self { buffer }
+        Self {
+            epoll_links: crate::file::EpollLinks::new(),
+            buffer,
+        }
     }
 
     /// 获取底层缓冲区的强引用
@@ -33,21 +37,17 @@ impl IonBufferFile {
     }
 }
 
-impl Pollable for IonBufferFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for IonBufferFile {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-        // Ion buffer 总是就绪
     }
 }
 
 impl FileLike for IonBufferFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::DMA_BUF_MAGIC,

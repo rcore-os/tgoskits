@@ -193,10 +193,12 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 let slot = reserve_fd(0).unwrap();
                 let fd = slot.fd();
                 slot.install(raw);
+                let file = get_file_like(fd).unwrap();
                 let epoll = Epoll::new();
                 epoll
-                    .add(
+                    .add_file(
                         fd,
+                        &file,
                         EpollEvent {
                             events: IoEvents::empty(),
                             user_data: 7,
@@ -205,10 +207,10 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                     )
                     .unwrap();
                 published.store(dev as usize, Ordering::Release);
-                let events = crate::task::future::block_on(crate::task::future::poll_shared(
+                let events = crate::task::future::block_on(crate::task::future::try_poll_shared(
                     || {
                         let mut mask = 0;
-                        match epoll.poll_events_with(1, |_, event| {
+                        match epoll.wait_events_with(1, |_, event| {
                             mask = event.events;
                             Ok(())
                         }) {
@@ -217,10 +219,14 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                             Err(error) => panic!("DRM epoll query failed: {error:?}"),
                         }
                     },
-                    |sink| epoll.register_shared(sink, IoEvents::IN),
-                ));
+                    |q| {
+                        epoll.poll_ready(q);
+                    },
+                ))
+                .expect("failed to arm DRM epoll observer");
                 observed.store(events, Ordering::Release);
-                epoll.delete(fd).unwrap();
+                epoll.delete_file(fd, &file).unwrap();
+                drop(file);
                 close_file_like(fd).unwrap();
                 drm_dev_unregister(dev);
                 drm_dev_put(dev);

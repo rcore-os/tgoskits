@@ -1,4 +1,4 @@
-use axfs_ng_vfs::{VfsError, VfsResult};
+use axfs_ng_vfs::VfsResult;
 
 use super::IdentityTraceBuffer;
 use crate::{
@@ -22,11 +22,6 @@ impl TracePipeFile {
     pub const fn new() -> Self {
         Self(Mutex::new(super::TextDrain::new()))
     }
-
-    fn readable(&self) -> bool {
-        let trace_raw_pipe = super::TRACE_STATE.raw_pipe.lock();
-        !trace_raw_pipe.is_empty()
-    }
 }
 
 impl DirectRwFsFileOps for TracePipeFile {
@@ -47,15 +42,29 @@ impl DirectRwFsFileOps for TracePipeFile {
 
             // wait for new data
             let task = current_user_task();
-            let _result = block_on_user(
+            block_on_user(
                 &task,
-                crate::task::wait_on_pollset(&super::TRACE_STATE.pipe_event, || {
-                    self.readable().then_some(true)
-                }),
+                crate::task::future::try_poll_shared(
+                    || {
+                        if self.readable() {
+                            core::task::Poll::Ready(())
+                        } else {
+                            core::task::Poll::Pending
+                        }
+                    },
+                    |q| q.watch(&super::TRACE_STATE.pipe_event, axpoll::IoEvents::IN),
+                ),
             )
             .into_result()
-            .map_err(|error| VfsError::from(crate::StarryError::from(error)))?;
+            .map_err(crate::StarryError::from)??;
         };
         Ok(read_len)
+    }
+}
+
+impl TracePipeFile {
+    fn readable(&self) -> bool {
+        let trace_raw_pipe = super::TRACE_STATE.raw_pipe.lock();
+        !trace_raw_pipe.is_empty()
     }
 }

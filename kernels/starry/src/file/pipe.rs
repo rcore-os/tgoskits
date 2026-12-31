@@ -1,19 +1,16 @@
-use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, sync::Arc};
+use alloc::{borrow::Cow, collections::VecDeque, format, sync::Arc};
 use core::{
+    cell::Cell,
     mem,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::Waker,
 };
 
 use ax_memory_addr::PAGE_SIZE_4K;
-use ax_std::os::arceos::task::{
-    executor::wake_waker_sync,
-    sync::{
-        WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
-        wait_until_registered,
-    },
+use ax_std::os::arceos::task::sync::{
+    WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
+    wait_until_registered,
 };
-use axpoll::{IoEvents, PollRegistration, PollSource, Pollable, RegistrationMode};
+use axpoll::{IoEvents, Notify, Query, Readiness, Receipt, Role, Source, Subscription};
 use linux_raw_sys::{
     general::{O_RDONLY, O_RDWR, O_WRONLY, PIPEFS_MAGIC, S_IFIFO},
     ioctl::FIONREAD,
@@ -29,7 +26,7 @@ use crate::{
     file::{IoDst, IoSrc},
     mm::VmMutPtr,
     signal::{SignalInfo, Signo},
-    sync::Mutex,
+    sync::{Mutex, RawSpinLock},
     task::{current_user_task, send_signal_to_process},
 };
 
@@ -139,406 +136,6 @@ pub(crate) fn qperf_metrics_snapshot() -> PipeQperfMetricsSnapshot {
     }
 }
 
-fn wake_pipe_waiter_sync(waiters: &PipeWaitSet, ready: IoEvents) {
-    waiters.wake(ready, true);
-}
-
-fn wake_pipe_waiter(waiters: &PipeWaitSet, ready: IoEvents) {
-    waiters.wake(ready, false);
-}
-
-fn wake_pipe_waiters_all(waiters: &PipeWaitSet, ready: IoEvents) {
-    waiters.wake_all(ready);
-}
-
-struct PipeWaitSet {
-    // Linux wait_queue_head::lock becomes an rtmutex-backed spinlock under
-    // PREEMPT_RT. Pipe wait-set callers are task-only, and callbacks run after
-    // this guard is released, so use the same schedulable PI lock semantics.
-    state: Arc<Mutex<PipeWaitState>>,
-}
-
-struct PipeWaitState {
-    waiters: VecDeque<PipeWaiter>,
-    next_id: u64,
-    notification_generation: u64,
-    closed: bool,
-}
-
-struct PipeWaiter {
-    id: u64,
-    target: PipeWaitTarget,
-}
-
-enum PipeWaitTarget {
-    Direct(WaitQueueWakeToken),
-    Poll {
-        waker: Waker,
-        interests: IoEvents,
-        mode: RegistrationMode,
-        notified: Arc<AtomicBool>,
-    },
-}
-
-struct PipeWaitRegistration {
-    state: Arc<Mutex<PipeWaitState>>,
-    id: u64,
-    notified: Option<Arc<AtomicBool>>,
-}
-
-struct PipeWakeSelection {
-    shared: VecDeque<PipeWaiter>,
-    exclusive: Option<PipeWaiter>,
-}
-
-impl PipeWaitSet {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(PipeWaitState {
-                waiters: VecDeque::new(),
-                next_id: 0,
-                notification_generation: 0,
-                closed: false,
-            })),
-        }
-    }
-
-    fn wait_until(&self, condition: impl Fn() -> bool) -> bool {
-        let _selected = wait_until_registered(
-            condition,
-            || self.state.lock(),
-            |state, token| {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_WAIT_REGISTRATIONS.fetch_add(1, Ordering::Relaxed);
-                if state.closed {
-                    #[cfg(feature = "qperf-metrics")]
-                    PIPE_WAIT_REGISTRATION_RACES.fetch_add(1, Ordering::Relaxed);
-                    WaitQueueRegistration::Retry(None)
-                } else {
-                    let registration =
-                        self.register_target_locked(state, PipeWaitTarget::Direct(token));
-                    WaitQueueRegistration::Armed(Some(registration))
-                }
-            },
-        );
-        // Linux sets wake_next_reader/writer after every return from
-        // wait_event_interruptible_exclusive(). This includes a condition that
-        // becomes true after the caller observed WouldBlock but before the
-        // waiter consumes a wake quota.
-        true
-    }
-
-    fn register_target(&self, target: PipeWaitTarget) -> Option<PipeWaitRegistration> {
-        let mut state = self.state.lock();
-        if state.closed {
-            return None;
-        }
-        Some(self.register_target_locked(&mut state, target))
-    }
-
-    fn register_target_locked(
-        &self,
-        state: &mut PipeWaitState,
-        target: PipeWaitTarget,
-    ) -> PipeWaitRegistration {
-        let id = state.next_id;
-        state.next_id = state
-            .next_id
-            .checked_add(1)
-            .expect("pipe waiter registration ID space exhausted");
-        let notified = target.notified();
-        let waiter = PipeWaiter { id, target };
-        if waiter.target.mode() == RegistrationMode::Shared {
-            // Linux add_wait_queue() inserts non-exclusive poll entries at the
-            // head. Direct and EPOLLEXCLUSIVE waiters stay FIFO at the tail.
-            state.waiters.push_front(waiter);
-        } else {
-            state.waiters.push_back(waiter);
-        }
-        PipeWaitRegistration {
-            state: Arc::clone(&self.state),
-            id,
-            notified,
-        }
-    }
-
-    fn wake(&self, ready: IoEvents, sync: bool) {
-        #[cfg(feature = "qperf-metrics")]
-        PIPE_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
-        let (boundary, selected) = {
-            let mut state = self.state.lock();
-            state.notification_generation = state
-                .notification_generation
-                .checked_add(1)
-                .expect("pipe notification generation exhausted");
-            let boundary = state.next_id;
-            let mut selected = PipeWakeSelection {
-                shared: VecDeque::new(),
-                exclusive: None,
-            };
-            let mut index = 0;
-            while index < state.waiters.len() {
-                let waiter = &state.waiters[index];
-                if waiter.id >= boundary || !waiter.target.matches(ready) {
-                    index += 1;
-                    continue;
-                }
-                let mode = waiter.target.mode();
-                if mode == RegistrationMode::Exclusive && selected.exclusive.is_some() {
-                    index += 1;
-                    continue;
-                }
-                let waiter = state
-                    .waiters
-                    .remove(index)
-                    .expect("located pipe waiter must remain present under its lock");
-                waiter.target.mark_selected();
-                match mode {
-                    RegistrationMode::Shared => selected.shared.push_back(waiter),
-                    RegistrationMode::Exclusive => selected.exclusive = Some(waiter),
-                }
-            }
-            (boundary, selected)
-        };
-        #[cfg(feature = "qperf-metrics")]
-        PIPE_WAKE_SHARED_MATCHES.fetch_add(selected.shared.len() as u64, Ordering::Relaxed);
-
-        // Readiness was published before selection. Invoke callbacks after
-        // dropping the waitqueue lock so re-entrant poll paths cannot deadlock.
-        for waiter in selected.shared {
-            waiter.target.wake_poll(sync);
-        }
-
-        let mut selected_exclusive = selected.exclusive;
-        let mut after_id = None;
-        loop {
-            let waiter = selected_exclusive
-                .take()
-                .or_else(|| self.take_next_exclusive(ready, boundary, after_id));
-            let Some(waiter) = waiter else {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_WAKE_NO_EXCLUSIVE_MATCH.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            after_id = Some(waiter.id);
-            match &waiter.target {
-                PipeWaitTarget::Direct(token) => {
-                    #[cfg(feature = "qperf-metrics")]
-                    PIPE_WAKE_DIRECT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-                    let outcome = if sync {
-                        token.notify_sync()
-                    } else {
-                        token.notify()
-                    };
-                    match outcome {
-                        WaitQueueWakeOutcome::Delivered => {
-                            #[cfg(feature = "qperf-metrics")]
-                            PIPE_WAKE_DIRECT_DELIVERED.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                        WaitQueueWakeOutcome::Retry => {
-                            #[cfg(feature = "qperf-metrics")]
-                            PIPE_WAKE_DIRECT_RETRY.fetch_add(1, Ordering::Relaxed);
-                            self.reinsert_if_active(waiter);
-                        }
-                        WaitQueueWakeOutcome::Stale => {
-                            #[cfg(feature = "qperf-metrics")]
-                            PIPE_WAKE_DIRECT_STALE.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                PipeWaitTarget::Poll { waker, .. } => {
-                    #[cfg(feature = "qperf-metrics")]
-                    PIPE_WAKE_POLL_DELIVERED.fetch_add(1, Ordering::Relaxed);
-                    if sync {
-                        wake_waker_sync(waker.clone());
-                    } else {
-                        waker.wake_by_ref();
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    fn take_next_exclusive(
-        &self,
-        ready: IoEvents,
-        boundary: u64,
-        after_id: Option<u64>,
-    ) -> Option<PipeWaiter> {
-        let mut state = self.state.lock();
-        let index = state.waiters.iter().position(|waiter| {
-            waiter.id < boundary
-                && after_id.is_none_or(|after_id| waiter.id > after_id)
-                && waiter.target.mode() == RegistrationMode::Exclusive
-                && waiter.target.matches(ready)
-        })?;
-        let waiter = state
-            .waiters
-            .remove(index)
-            .expect("located pipe waiter must remain present under its lock");
-        waiter.target.mark_selected();
-        Some(waiter)
-    }
-
-    fn reinsert_if_active(&self, waiter: PipeWaiter) {
-        let mut state = self.state.lock();
-        if state.closed || !waiter.target.is_active() {
-            return;
-        }
-        let index = state
-            .waiters
-            .iter()
-            .position(|queued| {
-                queued.target.mode() == RegistrationMode::Exclusive && queued.id > waiter.id
-            })
-            .unwrap_or(state.waiters.len());
-        state.waiters.insert(index, waiter);
-    }
-
-    fn wake_all(&self, ready: IoEvents) {
-        let waiters = {
-            let mut state = self.state.lock();
-            state.notification_generation = state
-                .notification_generation
-                .checked_add(1)
-                .expect("pipe notification generation exhausted");
-            let boundary = state.next_id;
-            let mut selected = VecDeque::new();
-            let mut retained = VecDeque::new();
-            while let Some(waiter) = state.waiters.pop_front() {
-                if waiter.id < boundary && waiter.target.matches(ready) {
-                    waiter.target.mark_selected();
-                    selected.push_back(waiter);
-                } else {
-                    retained.push_back(waiter);
-                }
-            }
-            state.waiters = retained;
-            selected
-        };
-        for waiter in waiters {
-            match waiter.target {
-                PipeWaitTarget::Direct(token) => {
-                    let _ = token.notify();
-                }
-                PipeWaitTarget::Poll { waker, .. } => waker.wake(),
-            }
-        }
-    }
-}
-
-impl PipeWaitTarget {
-    fn mode(&self) -> RegistrationMode {
-        match self {
-            Self::Direct(_) => RegistrationMode::Exclusive,
-            Self::Poll { mode, .. } => *mode,
-        }
-    }
-
-    fn matches(&self, ready: IoEvents) -> bool {
-        match self {
-            Self::Direct(_) => true,
-            Self::Poll { interests, .. } => interests.intersects(ready),
-        }
-    }
-
-    fn notified(&self) -> Option<Arc<AtomicBool>> {
-        match self {
-            Self::Direct(_) => None,
-            Self::Poll { notified, .. } => Some(Arc::clone(notified)),
-        }
-    }
-
-    fn wake_poll(self, sync: bool) {
-        let Self::Poll { waker, .. } = self else {
-            unreachable!("shared pipe waiters are always poll registrations");
-        };
-        if sync {
-            wake_waker_sync(waker);
-        } else {
-            waker.wake();
-        }
-    }
-
-    fn mark_selected(&self) {
-        if let Self::Poll { notified, .. } = self {
-            notified.store(true, Ordering::Release);
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        match self {
-            Self::Direct(token) => token.is_active(),
-            Self::Poll { .. } => false,
-        }
-    }
-}
-
-impl PollRegistration for PipeWaitRegistration {
-    fn was_notified(&self) -> bool {
-        self.notified
-            .as_ref()
-            .is_some_and(|notified| notified.load(Ordering::Acquire))
-    }
-}
-
-impl Drop for PipeWaitRegistration {
-    fn drop(&mut self) {
-        let mut state = self.state.lock();
-        if let Some(index) = state.waiters.iter().position(|waiter| waiter.id == self.id) {
-            state.waiters.remove(index);
-        }
-    }
-}
-
-impl PollSource for PipeWaitSet {
-    unsafe fn register(
-        &self,
-        waker: &Waker,
-        interests: IoEvents,
-        mode: RegistrationMode,
-    ) -> Option<Box<dyn PollRegistration>> {
-        let notified = Arc::new(AtomicBool::new(false));
-        self.register_target(PipeWaitTarget::Poll {
-            waker: waker.clone(),
-            interests,
-            mode,
-            notified,
-        })
-        .map(|registration| Box::new(registration) as Box<dyn PollRegistration>)
-    }
-}
-
-impl Drop for PipeWaitSet {
-    fn drop(&mut self) {
-        let waiters = {
-            let mut state = self.state.lock();
-            state.closed = true;
-            state.notification_generation = state
-                .notification_generation
-                .checked_add(1)
-                .expect("pipe notification generation exhausted");
-            let waiters = core::mem::take(&mut state.waiters);
-            for waiter in &waiters {
-                waiter.target.mark_selected();
-            }
-            waiters
-        };
-        for waiter in waiters {
-            match waiter.target {
-                PipeWaitTarget::Direct(token) => {
-                    let _ = token.notify();
-                }
-                PipeWaitTarget::Poll { waker, .. } => {
-                    waker.wake();
-                }
-            }
-        }
-    }
-}
-
 struct AnonymousPipeInode {
     ino: u64,
     uid: u32,
@@ -551,9 +148,11 @@ struct Shared {
     state: Mutex<PipeState>,
     // One coherent Linux-style READ_ONCE view of data, capacity, and peers.
     readiness: AtomicU64,
-    wait_rx: PipeWaitSet,
-    wait_tx: PipeWaitSet,
-    poll_usage: AtomicBool,
+    #[cfg(all(test, axtest))]
+    reader_armed: AtomicBool,
+    wait_rx: Source,
+    wait_tx: Source,
+    pseudo_edgetrigger: AtomicBool,
     open_wait: WaitQueue,
 }
 
@@ -597,22 +196,6 @@ impl PipeBuffer {
     }
 }
 
-enum PipeWriteWakePhase {
-    BeforeWait,
-    Final,
-}
-
-fn pipe_write_reader_wake_due(
-    was_empty: bool,
-    poll_usage: bool,
-    phase: PipeWriteWakePhase,
-) -> bool {
-    match phase {
-        PipeWriteWakePhase::BeforeWait => was_empty,
-        PipeWriteWakePhase::Final => was_empty || poll_usage,
-    }
-}
-
 impl Shared {
     fn new(state: PipeState, anonymous_inode: Option<AnonymousPipeInode>) -> Self {
         let readiness = state.readiness();
@@ -620,17 +203,16 @@ impl Shared {
             anonymous_inode,
             state: Mutex::new(state),
             readiness: AtomicU64::new(readiness.0),
-            wait_rx: PipeWaitSet::new(),
-            wait_tx: PipeWaitSet::new(),
-            poll_usage: AtomicBool::new(false),
+            #[cfg(all(test, axtest))]
+            reader_armed: AtomicBool::new(false),
+            wait_rx: Source::new(),
+            wait_tx: Source::new(),
+            pseudo_edgetrigger: AtomicBool::new(false),
             open_wait: WaitQueue::new(),
         }
     }
 
     fn readiness(&self) -> PipeReadiness {
-        // State transitions publish before advancing the wait-set generation.
-        // The generation recheck closes the predicate-to-registration window;
-        // this Acquire makes the winning publication visible to the predicate.
         PipeReadiness(self.readiness.load(Ordering::Acquire))
     }
 
@@ -647,7 +229,7 @@ impl Shared {
         let result = update(&mut state);
         // Every PipeState mutation goes through this boundary. Publish while
         // still holding the state lock, before the caller can notify either
-        // wait set, so poll and blocking predicates observe one coherent mask.
+        // source, so poll and blocking predicates observe one coherent mask.
         self.readiness.store(state.readiness().0, Ordering::Release);
         result
     }
@@ -832,6 +414,7 @@ impl PipeAccess {
 }
 
 pub struct Pipe {
+    epoll_links: crate::file::EpollLinks,
     access: PipeAccess,
     shared: Arc<Shared>,
     non_blocking: AtomicBool,
@@ -899,10 +482,20 @@ impl Drop for Pipe {
         });
         // Both endpoint counts are published together before any notification.
         if wake_writers {
-            wake_pipe_waiters_all(&self.shared.wait_tx, IoEvents::ERR | IoEvents::OUT);
+            notify_pipe(
+                &self.shared.wait_tx,
+                IoEvents::ERR | WRITE_EVENTS,
+                false,
+                true,
+            );
         }
         if wake_readers {
-            wake_pipe_waiters_all(&self.shared.wait_rx, IoEvents::HUP | IoEvents::IN);
+            notify_pipe(
+                &self.shared.wait_rx,
+                IoEvents::HUP | READ_EVENTS,
+                false,
+                true,
+            );
         }
     }
 }
@@ -926,6 +519,7 @@ impl Pipe {
         };
         let shared = Arc::new(Shared::new(state, Some(inode)));
         let read_end = Pipe {
+            epoll_links: crate::file::EpollLinks::new(),
             access: PipeAccess::Read,
             shared: shared.clone(),
             non_blocking: AtomicBool::new(false),
@@ -934,6 +528,7 @@ impl Pipe {
             initial_writer_generation: None,
         };
         let write_end = Pipe {
+            epoll_links: crate::file::EpollLinks::new(),
             access: PipeAccess::Write,
             shared,
             non_blocking: AtomicBool::new(false),
@@ -984,40 +579,30 @@ impl Pipe {
 
         if expanded {
             // Newly freed capacity is visible before waking writers.
-            wake_pipe_waiter(&self.shared.wait_tx, IoEvents::OUT);
+            notify_pipe(&self.shared.wait_tx, WRITE_EVENTS, false, false);
         }
         Ok(())
     }
 
     fn wake_readers_before_write_wait(&self, was_empty: bool) {
-        let wake_readers = pipe_write_reader_wake_due(
-            was_empty,
-            self.shared.poll_usage.load(Ordering::Acquire),
-            PipeWriteWakePhase::BeforeWait,
-        );
-        if wake_readers {
+        if was_empty {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_READER_WAKES_BEFORE_WAIT.fetch_add(1, Ordering::Relaxed);
-            wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+            notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
         }
     }
 
     fn finish_write_wakes(&self, was_empty: bool, wake_next_writer: bool) {
         let readiness = self.shared.readiness();
-        let wake_readers = pipe_write_reader_wake_due(
-            was_empty,
-            self.shared.poll_usage.load(Ordering::Acquire),
-            PipeWriteWakePhase::Final,
-        );
-        if wake_readers {
+        if was_empty || self.shared.pseudo_edgetrigger.load(Ordering::Acquire) {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_READER_WAKES_FINAL.fetch_add(1, Ordering::Relaxed);
-            wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+            notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
         }
         if wake_next_writer && readiness.contains(PipeReadiness::SPACE_AVAILABLE) {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_WRITER_WAKES_FINAL.fetch_add(1, Ordering::Relaxed);
-            wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
+            notify_pipe(&self.shared.wait_tx, WRITE_EVENTS, true, false);
         }
     }
 
@@ -1146,9 +731,20 @@ impl Pipe {
                 };
             }
             self.wake_readers_before_write_wait(was_empty);
-            self.shared
-                .wait_tx
-                .wait_until(|| self.shared.readiness().write_wait_ready() || task.interrupted());
+            if let Err(error) = wait_for_pipe(
+                &self.shared.wait_tx,
+                WRITE_EVENTS,
+                #[cfg(all(test, axtest))]
+                None,
+                || self.shared.readiness().write_wait_ready() || task.interrupted(),
+            ) {
+                self.finish_write_wakes(was_empty, wake_next_writer);
+                return if total_written > 0 {
+                    Ok(total_written)
+                } else {
+                    Err(error)
+                };
+            }
             refresh_was_empty_after_wait = true;
             wake_next_writer = true;
         }
@@ -1159,6 +755,7 @@ impl Pipe {
         assert!(self.is_read());
         self.shared.update_state(|state| state.readers += 1);
         Pipe {
+            epoll_links: crate::file::EpollLinks::new(),
             access: PipeAccess::Read,
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
@@ -1173,6 +770,7 @@ impl Pipe {
         assert!(self.is_write());
         self.shared.update_state(|state| state.writers += 1);
         Pipe {
+            epoll_links: crate::file::EpollLinks::new(),
             access: PipeAccess::Write,
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
@@ -1209,7 +807,8 @@ fn peer_close_with_multiple_readers_is_visible_for_test() -> bool {
 
     drop(write_end);
 
-    read_end.poll().contains(IoEvents::HUP) && second_reader.poll().contains(IoEvents::HUP)
+    read_end.readiness().contains(IoEvents::HUP)
+        && second_reader.readiness().contains(IoEvents::HUP)
 }
 
 #[cfg(all(test, axtest))]
@@ -1288,17 +887,17 @@ fn pipe_linux_io_semantics_hold_for_test() -> bool {
         let input = [b'p'; PIPE_BUF];
         let mut src: &[u8] = &input;
         let write = write_end.write_without_sigpipe_for_test(&mut src as &mut dyn super::ReadBuf);
-        let data_is_ready = read_end.poll().contains(IoEvents::IN);
-        let full_pipe_is_not_writable = !write_end.poll().contains(IoEvents::OUT);
+        let data_is_ready = read_end.readiness().contains(IoEvents::IN);
+        let full_pipe_is_not_writable = !write_end.readiness().contains(IoEvents::OUT);
         let expanded = write_end.resize(2 * PIPE_BUF).is_ok();
-        let expanded_pipe_is_writable = write_end.poll().contains(IoEvents::OUT);
+        let expanded_pipe_is_writable = write_end.readiness().contains(IoEvents::OUT);
 
         let mut output = [0; PIPE_BUF];
         let mut dst: &mut [u8] = &mut output;
         let read = read_end.read(&mut dst as &mut dyn super::WriteBuf);
-        let drained_pipe_is_not_readable = !read_end.poll().contains(IoEvents::IN);
+        let drained_pipe_is_not_readable = !read_end.readiness().contains(IoEvents::IN);
         drop(read_end);
-        let closed_reader_is_visible = write_end.poll().contains(IoEvents::ERR);
+        let closed_reader_is_visible = write_end.readiness().contains(IoEvents::ERR);
 
         resized_to_one_slot
             && matches!(write, Ok(PIPE_BUF))
@@ -1329,6 +928,10 @@ fn raise_pipe() {
 }
 
 impl FileLike for Pipe {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         match self.named_file() {
             Some(file) => file.statfs_identity(),
@@ -1378,12 +981,12 @@ impl FileLike for Pipe {
                 PIPE_READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
                 if wake_writers {
                     // Pipe capacity was freed before waking writers.
-                    wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
+                    notify_pipe(&self.shared.wait_tx, WRITE_EVENTS, true, false);
                 }
                 if wake_next_reader {
                     // A selected reader transfers remaining data to the next
                     // exclusive waiter.
-                    wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+                    notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
                 }
                 Ok(read)
             } else if writers == 0 {
@@ -1401,7 +1004,17 @@ impl FileLike for Pipe {
                 Ok(result) => return Ok(result),
                 Err(error) if error.is_would_block() && self.nonblocking() => return Err(error),
                 Err(error) if error.is_would_block() => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if selected_for_handoff
+                        && self
+                            .shared
+                            .readiness()
+                            .contains(PipeReadiness::DATA_AVAILABLE)
+                    {
+                        notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
+                    }
+                    return Err(error);
+                }
             }
             if !wait_recorded {
                 #[cfg(feature = "qperf-metrics")]
@@ -1413,10 +1026,14 @@ impl FileLike for Pipe {
             if task.take_interrupt() {
                 return Err(StarryError::Interrupted);
             }
-            selected_for_handoff = self
-                .shared
-                .wait_rx
-                .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
+            wait_for_pipe(
+                &self.shared.wait_rx,
+                READ_EVENTS,
+                #[cfg(all(test, axtest))]
+                Some(&self.shared.reader_armed),
+                || self.shared.readiness().read_wait_ready() || task.interrupted(),
+            )?;
+            selected_for_handoff = true;
         }
     }
 
@@ -1505,8 +1122,22 @@ impl FileLike for Pipe {
     }
 }
 
-impl Pollable for Pipe {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Pipe {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        if self.is_read() {
+            // Linux pipe_poll sets this sticky hint only for the read end,
+            // including a MOD that first requests ET without registering.
+            if q.edge_triggered() && !self.shared.pseudo_edgetrigger.load(Ordering::Relaxed) {
+                self.shared
+                    .pseudo_edgetrigger
+                    .store(true, Ordering::Release);
+            }
+            q.watch(&self.shared.wait_rx, READ_EVENTS | IoEvents::HUP);
+        }
+        if self.is_write() {
+            q.watch(&self.shared.wait_tx, WRITE_EVENTS | IoEvents::ERR);
+        }
+
         // Linux reports POLLOUT when the pipe has a free PIPE_BUF-sized slot,
         // independently of whether the reader has already closed.
         let (readiness, suppress_hup) = if let Some(generation) = self.initial_writer_generation {
@@ -1529,51 +1160,145 @@ impl Pollable for Pipe {
         }
         events
     }
+}
 
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        self.register_poll_source(events, |poll, interests| unsafe {
-            sink.register_shared(poll, interests)
-        });
-    }
+const READ_EVENTS: IoEvents = IoEvents::IN.union(IoEvents::RDNORM);
+const WRITE_EVENTS: IoEvents = IoEvents::OUT.union(IoEvents::WRNORM);
 
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        self.register_poll_source(events, |poll, interests| unsafe {
-            sink.register_exclusive(poll, interests)
-        });
+fn notify_pipe(source: &Source, events: IoEvents, sync: bool, all: bool) {
+    let stats = source.notify_stats(events, sync, all);
+    #[cfg(not(feature = "qperf-metrics"))]
+    let _ = stats;
+    #[cfg(feature = "qperf-metrics")]
+    {
+        PIPE_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
+        PIPE_WAKE_SHARED_MATCHES.fetch_add(stats.shared as u64, Ordering::Relaxed);
+        PIPE_WAKE_POLL_DELIVERED.fetch_add(stats.exclusive_observers as u64, Ordering::Relaxed);
+        PIPE_WAKE_DIRECT_DELIVERED.fetch_add(stats.consumers as u64, Ordering::Relaxed);
+        // The old exclusive queue covered both competing roles. Neither
+        // shared fan-out nor a failed token delivery counts as a match.
+        if stats.exclusive_observers == 0 && stats.consumers == 0 {
+            PIPE_WAKE_NO_EXCLUSIVE_MATCH.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
-impl Pipe {
-    fn register_poll_source(
-        &self,
-        events: IoEvents,
-        mut register: impl FnMut(&dyn PollSource, IoEvents),
-    ) {
-        self.shared.poll_usage.store(true, Ordering::Release);
-        if self.is_read() {
-            let mut interests = events & IoEvents::HUP;
-            if events.intersects(IoEvents::IN | IoEvents::RDNORM) {
-                interests |= IoEvents::IN | IoEvents::HUP;
+/// Each park attempt owns a fresh endpoint. Late callbacks can only reach
+/// that generation's token, never a subsequent attempt by the same task.
+fn wait_for_pipe(
+    source: &Source,
+    events: IoEvents,
+    #[cfg(all(test, axtest))] registration: Option<&AtomicBool>,
+    ready: impl Fn() -> bool,
+) -> StarryResult<()> {
+    if ready() {
+        return Ok(());
+    }
+    let failed = Cell::new(false);
+    wait_until_registered(
+        || failed.get() || ready(),
+        || {
+            // Subscribe while still Running. After Parking, only bind the
+            // exact token under a short lock and move the lease to ax-task.
+            let attempt = PipeConsumer::subscribe(source, events);
+            failed.set(attempt.is_none());
+            attempt
+        },
+        |attempt, token| {
+            let (consumer, lease) = attempt.take().expect("successful pipe subscription");
+            let armed = {
+                let mut slot = consumer.slot.lock_irqsave();
+                if matches!(*slot, ConsumerSlot::Pending) {
+                    *slot = ConsumerSlot::Armed(token);
+                    true
+                } else {
+                    false
+                }
+            };
+            if armed {
+                #[cfg(all(test, axtest))]
+                if let Some(registration) = registration {
+                    registration.store(true, Ordering::Release);
+                }
+                WaitQueueRegistration::Armed((consumer, lease))
+            } else {
+                #[cfg(feature = "qperf-metrics")]
+                PIPE_WAIT_REGISTRATION_RACES.fetch_add(1, Ordering::Relaxed);
+                WaitQueueRegistration::Retry((consumer, lease))
             }
-            if !interests.is_empty() {
-                register(&self.shared.wait_rx, interests);
-            }
-        }
-        if self.is_write() {
-            let mut interests = events & IoEvents::ERR;
-            if events.intersects(IoEvents::OUT | IoEvents::WRNORM) {
-                interests |= IoEvents::OUT | IoEvents::ERR;
-            }
-            if !interests.is_empty() {
-                register(&self.shared.wait_tx, interests);
+        },
+    );
+    if failed.get() && !ready() {
+        return Err(StarryError::NoMemory);
+    }
+    Ok(())
+}
+
+struct PipeConsumer {
+    slot: RawSpinLock<ConsumerSlot>,
+}
+
+enum ConsumerSlot {
+    Pending,
+    Crossed,
+    Armed(WaitQueueWakeToken),
+}
+
+impl PipeConsumer {
+    fn subscribe(source: &Source, events: IoEvents) -> Option<(Arc<Self>, Subscription)> {
+        let consumer = Arc::try_new(Self {
+            slot: RawSpinLock::new(ConsumerSlot::Pending),
+        })
+        .ok()?;
+        let lease = source
+            .subscribe(events, Role::Consumer, consumer.clone())
+            .ok()?;
+        #[cfg(feature = "qperf-metrics")]
+        PIPE_WAIT_REGISTRATIONS.fetch_add(1, Ordering::Relaxed);
+        Some((consumer, lease))
+    }
+}
+
+impl Notify for PipeConsumer {
+    fn notify(&self, _: IoEvents, sync: bool) -> Receipt {
+        let token = {
+            let mut slot = self.slot.lock_irqsave();
+            let ConsumerSlot::Armed(token) = &*slot else {
+                // The predicate will be rechecked. Do not spend the quota
+                // before the scheduler has published an exact park token.
+                *slot = ConsumerSlot::Crossed;
+                return Receipt::Stale;
+            };
+            token.clone()
+        };
+        // Neither the source nor the endpoint lock spans scheduler calls.
+        // Retry a transient owner change once before yielding. Keep the same
+        // generation so cancellation can return this quota to the source.
+        let mut retried = false;
+        loop {
+            #[cfg(feature = "qperf-metrics")]
+            PIPE_WAKE_DIRECT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            let result = if sync {
+                token.notify_sync()
+            } else {
+                token.notify()
+            };
+            match result {
+                WaitQueueWakeOutcome::Delivered => return Receipt::Delivered,
+                WaitQueueWakeOutcome::Retry => {
+                    #[cfg(feature = "qperf-metrics")]
+                    PIPE_WAKE_DIRECT_RETRY.fetch_add(1, Ordering::Relaxed);
+                    if retried {
+                        ax_std::os::arceos::task::thread::current::yield_current_cpu()
+                            .expect("pipe notifications require schedulable task context");
+                    }
+                    retried = true;
+                }
+                WaitQueueWakeOutcome::Stale => {
+                    #[cfg(feature = "qperf-metrics")]
+                    PIPE_WAKE_DIRECT_STALE.fetch_add(1, Ordering::Relaxed);
+                    return Receipt::Stale;
+                }
             }
         }
     }
@@ -1606,122 +1331,192 @@ fn pipe_resize_rounding_and_state_rules_hold_for_test() -> bool {
 }
 
 #[cfg(all(test, axtest))]
-mod tests {
-    use alloc::{string::ToString, sync::Arc, task::Wake};
+pub(super) mod tests {
+    use alloc::sync::Arc;
     use core::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        task::Waker,
+        future::poll_fn,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
     };
 
-    use ax_std::os::arceos::{
-        task as scheduler,
-        task::{
-            sched::SchedulePolicy,
-            thread::{SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadHandle, ThreadId},
-        },
-    };
-    use axpoll::{ExclusiveConsumer, PollRegistrar, PollSource, Pollable, RegistrationMode};
+    use ax_std::os::arceos::task::thread::ThreadState;
+    use axpoll::Readiness;
     use linux_raw_sys::general::{
         O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
     };
     use ringbuf::traits::Consumer;
 
-    use super::{
-        FileLike, IoEvents, PIPE_BUF, Pipe, PipeState, PipeWaitSet, PipeWaitTarget, StarryError,
-        wake_pipe_waiter_sync,
+    use super::{FileLike, IoEvents, PIPE_BUF, Pipe, PipeState, StarryError};
+    use crate::{
+        file::epoll::{Epoll, EpollEvent, EpollFlags},
+        task::{
+            PidReservation, UserTaskRef, UserThreadOptions, current_user_task,
+            future::block_on_user, new_test_user_thread, prepare_user_thread, yield_now,
+        },
     };
 
-    static DIRECT_READY: AtomicBool = AtomicBool::new(false);
-    static DIRECT_WAIT_ARMED: AtomicBool = AtomicBool::new(false);
-    static DIRECT_BLOCKED: AtomicBool = AtomicBool::new(false);
-    static DIRECT_WOKEN: AtomicBool = AtomicBool::new(false);
-
-    unsafe extern "Rust" fn ignore_switch_in(
-        _data: usize,
-        _thread: ThreadId,
-        _policy: SchedulePolicy,
-        _charged_runtime_ns: u64,
-    ) {
+    #[axtest::axtest]
+    fn only_read_end_et_enables_per_write_wakes_including_mod() {
+        let (read, write) = Pipe::new();
+        let read = Arc::new(read);
+        let input: Arc<dyn FileLike> = read.clone();
+        let output: Arc<dyn FileLike> = Arc::new(write);
+        let epoll = Epoll::new();
+        let event = |events| EpollEvent {
+            events,
+            user_data: 1,
+        };
+        epoll
+            .add_file(1, &output, event(IoEvents::OUT), EpollFlags::EDGE_TRIGGER)
+            .unwrap();
+        epoll
+            .add_file(2, &input, event(IoEvents::IN), EpollFlags::empty())
+            .unwrap();
+        assert!(!read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
+        epoll
+            .modify_file(2, &input, event(IoEvents::IN), EpollFlags::EDGE_TRIGGER)
+            .unwrap();
+        assert!(read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
+        epoll.delete_file(2, &input).unwrap();
+        assert!(read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
     }
 
-    unsafe extern "Rust" fn observe_block(_data: usize, _thread: ThreadId, reason: SwitchReason) {
-        if reason == SwitchReason::Blocked && DIRECT_WAIT_ARMED.swap(false, Ordering::AcqRel) {
-            DIRECT_BLOCKED.store(true, Ordering::Release);
+    #[axtest::axtest]
+    fn exclusive_epoll_and_direct_reader_both_wake_in_either_order() {
+        for observer_first in [true, false] {
+            let (read, write) = Pipe::new();
+            let read = Arc::new(read);
+            let (first, second) = if observer_first {
+                (park_observer(&read), park_reader(&read))
+            } else {
+                (park_reader(&read), park_observer(&read))
+            };
+            IoWorker::exercise_pair(first, second, || matches!(write_bytes(&write, b"x"), Ok(1)));
         }
     }
 
-    unsafe extern "Rust" fn ignore_thread_event(_data: usize, _thread: ThreadId) {}
-
-    unsafe extern "Rust" fn ignore_extension_drop(_data: usize) {}
-
-    static BLOCK_OBSERVER_OPS: ThreadExtensionOps = ThreadExtensionOps {
-        on_switch_in: ignore_switch_in,
-        on_switch_out: observe_block,
-        on_exit: ignore_thread_event,
-        on_deadline_overrun: ignore_thread_event,
-        drop: ignore_extension_drop,
-    };
-
-    struct CountWake(AtomicUsize);
-
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::AcqRel);
-        }
+    fn park_observer(read: &Arc<Pipe>) -> IoWorker {
+        let epoll = Epoll::new();
+        let file: Arc<dyn FileLike> = read.clone();
+        let event = EpollEvent {
+            events: IoEvents::IN,
+            user_data: 1,
+        };
+        epoll
+            .add_file(1, &file, event, EpollFlags::EXCLUSIVE)
+            .unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let published = armed.clone();
+        let worker = IoWorker::spawn(move || {
+            // A later scan can legitimately find the byte already consumed.
+            // Observe the actual epoll wake, not a second readiness snapshot.
+            let mut waiter = epoll.waiter();
+            let result = {
+                let mut wait = pin!(waiter.wait());
+                block_on_user(
+                    &current_user_task(),
+                    poll_fn(|cx| {
+                        let result = wait.as_mut().poll(cx);
+                        if result.is_pending() {
+                            published.store(true, Ordering::Release);
+                        }
+                        result
+                    }),
+                )
+            };
+            matches!(result.into_result(), Ok(Ok(()))) && waiter.withdraw()
+        });
+        worker.await_park(&armed)
     }
 
-    struct WakeOrder {
-        next: AtomicUsize,
-        slots: [AtomicUsize; 3],
+    fn park_reader(read: &Arc<Pipe>) -> IoWorker {
+        let pipe = read.clone();
+        let worker = IoWorker::spawn(move || {
+            let mut byte = [0];
+            matches!(read_bytes(&pipe, &mut byte), Ok(1)) && byte == *b"x"
+        });
+        worker.await_park(&read.shared.reader_armed)
     }
 
-    struct OrderedWake {
-        id: usize,
-        order: Arc<WakeOrder>,
+    /// Each worker owns its PID until join; no shared scheduler probes.
+    pub(in crate::file) struct IoWorker {
+        task: UserTaskRef,
+        _reservation: PidReservation,
+        success: Arc<AtomicBool>,
+        parked: bool,
     }
 
-    impl Wake for OrderedWake {
-        fn wake(self: Arc<Self>) {
-            let index = self.order.next.fetch_add(1, Ordering::AcqRel);
-            self.order
-                .slots
-                .get(index)
-                .expect("pipe wake callback count exceeded the expected budget")
-                .store(self.id, Ordering::Release);
-        }
-    }
-
-    fn wait_for(flag: &AtomicBool, message: &str) {
-        for _ in 0..1_000_000 {
-            if flag.load(Ordering::Acquire) {
-                return;
+    impl IoWorker {
+        pub(in crate::file) fn exercise_pair(
+            first: Self,
+            second: Self,
+            write: impl FnOnce() -> bool,
+        ) {
+            let parked = first.parked && second.parked;
+            let wrote = parked && write();
+            if !wrote {
+                first.task.interrupt();
+                second.task.interrupt();
             }
-            ax_std::thread::yield_now();
+            let first_ok = first.finish();
+            let second_ok = second.finish();
+            assert!(
+                wrote && first_ok && second_ok,
+                "parked={parked}, write={wrote}, first={first_ok}, second={second_ok}"
+            );
         }
-        panic!("{message}");
-    }
 
-    fn spawn_direct_waiter(waiters: Arc<PipeWaitSet>) -> ThreadHandle {
-        DIRECT_WAIT_ARMED.store(false, Ordering::Release);
-        DIRECT_BLOCKED.store(false, Ordering::Release);
-        DIRECT_WOKEN.store(false, Ordering::Release);
-        DIRECT_READY.store(false, Ordering::Release);
+        pub(in crate::file) fn spawn(operation: impl FnOnce() -> bool + Send + 'static) -> Self {
+            let (reservation, thread) = new_test_user_thread(scope_local::Scope::new());
+            let success = Arc::new(AtomicBool::new(false));
+            let result = success.clone();
+            let task = prepare_user_thread(
+                move || result.store(operation(), Ordering::Release),
+                thread,
+                UserThreadOptions::new("readiness-io").unwrap(),
+            )
+            .unwrap()
+            .stage()
+            .unwrap()
+            .activate();
+            Self {
+                task,
+                _reservation: reservation,
+                success,
+                parked: false,
+            }
+        }
 
-        // SAFETY: the extension owns no data and only publishes bounded atomic
-        // observations from scheduler switch callbacks.
-        let extension = unsafe { ThreadExtension::new(0, &BLOCK_OBSERVER_OPS) };
-        let direct =
-            ax_std::os::arceos::thread::builder("pipe-direct-exclusive-waiter".to_string())
-                .stack_size(256 * 1024)
-                .extension(extension)
-                .spawn(move || {
-                    DIRECT_WAIT_ARMED.store(true, Ordering::Release);
-                    waiters.wait_until(|| DIRECT_READY.load(Ordering::Acquire));
-                    DIRECT_WOKEN.store(true, Ordering::Release);
-                })
-                .expect("failed to spawn direct pipe waiter");
-        wait_for(&DIRECT_BLOCKED, "direct pipe waiter did not block");
-        direct
+        pub(in crate::file) fn await_park(mut self, registered: &AtomicBool) -> Self {
+            self.parked = Self::wait_until(|| {
+                registered.load(Ordering::Acquire) && self.task.state() == ThreadState::Blocked
+            });
+            self
+        }
+
+        pub(in crate::file) fn finish(self) -> bool {
+            let exited = Self::wait_until(|| self.task.state() == ThreadState::Exited);
+            if !exited {
+                self.task.interrupt();
+                assert!(
+                    Self::wait_until(|| self.task.state() == ThreadState::Exited),
+                    "AXTEST_SUITE_FAIL: interrupted I/O worker did not exit"
+                );
+            }
+            let code = self.task.join();
+            exited && code == 0 && self.success.load(Ordering::Acquire)
+        }
+
+        fn wait_until(ready: impl Fn() -> bool) -> bool {
+            let deadline = ax_time::monotonic_time_nanos() + 2_000_000_000;
+            while !ready() {
+                if ax_time::monotonic_time_nanos() >= deadline {
+                    return false;
+                }
+                yield_now();
+            }
+            true
+        }
     }
 
     #[axtest::axtest]
@@ -1763,310 +1558,8 @@ mod tests {
     }
 
     #[axtest::axtest]
-    fn exclusive_pipe_poll_registration_marks_linux_poll_usage() {
-        let (read_end, _write_end) = Pipe::new();
-        let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker = Waker::from(wakes);
-        let mut registrar = PollRegistrar::<ExclusiveConsumer>::new(&waker);
-
-        unsafe { read_end.register_exclusive(&mut registrar, IoEvents::IN) };
-
-        assert!(
-            read_end.shared.poll_usage.load(Ordering::Acquire),
-            "every Linux pipe_poll registration must publish poll_usage"
-        );
-    }
-
-    #[axtest::axtest]
-    fn nonempty_pipe_batches_poll_wake_until_write_completion() {
-        let wake_readers =
-            super::pipe_write_reader_wake_due(false, true, super::PipeWriteWakePhase::BeforeWait);
-        assert!(
-            !wake_readers,
-            "Linux defers poll_usage wake for a nonempty pipe until write completion"
-        );
-    }
-
-    #[axtest::axtest]
     fn pipe_resize_rounding_and_state_rules_hold() {
         assert!(super::pipe_resize_rounding_and_state_rules_hold_for_test());
-    }
-
-    #[axtest::axtest]
-    fn direct_and_epollexclusive_waiters_share_one_wake_budget() {
-        let waiters = Arc::new(PipeWaitSet::new());
-        let direct = spawn_direct_waiter(Arc::clone(&waiters));
-
-        let poll_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&poll_wakes));
-        // SAFETY: the registration and source outlive this wake transaction.
-        let registration = unsafe {
-            PollSource::register(
-                waiters.as_ref(),
-                &waker,
-                IoEvents::IN,
-                RegistrationMode::Exclusive,
-            )
-        }
-        .expect("exclusive poll registration must succeed");
-
-        DIRECT_READY.store(true, Ordering::Release);
-        wake_pipe_waiter_sync(waiters.as_ref(), IoEvents::IN);
-        wait_for(&DIRECT_WOKEN, "direct pipe waiter was not selected");
-        direct.join().expect("direct pipe waiter must exit cleanly");
-        drop(registration);
-
-        assert_eq!(
-            poll_wakes.0.load(Ordering::Acquire),
-            0,
-            "one pipe event must not consume a second EPOLLEXCLUSIVE quota"
-        );
-    }
-
-    #[axtest::axtest]
-    fn shared_poll_callbacks_precede_exclusive_in_linux_queue_order() {
-        let waiters = PipeWaitSet::new();
-        let order = Arc::new(WakeOrder {
-            next: AtomicUsize::new(0),
-            slots: core::array::from_fn(|_| AtomicUsize::new(0)),
-        });
-        let waker = |id| {
-            Waker::from(Arc::new(OrderedWake {
-                id,
-                order: Arc::clone(&order),
-            }))
-        };
-
-        // Linux inserts non-exclusive poll waiters at the queue head, so the
-        // later shared registration runs first. Exclusive waiters stay at the
-        // tail and consume the single wake quota only after all shared entries.
-        // SAFETY: every registration and waker outlives this wake transaction.
-        let shared_one = unsafe {
-            PollSource::register(&waiters, &waker(1), IoEvents::IN, RegistrationMode::Shared)
-        }
-        .expect("first shared registration must succeed");
-        // SAFETY: every registration and waker outlives this wake transaction.
-        let shared_two = unsafe {
-            PollSource::register(&waiters, &waker(2), IoEvents::IN, RegistrationMode::Shared)
-        }
-        .expect("second shared registration must succeed");
-        // SAFETY: every registration and waker outlives this wake transaction.
-        let exclusive = unsafe {
-            PollSource::register(
-                &waiters,
-                &waker(3),
-                IoEvents::IN,
-                RegistrationMode::Exclusive,
-            )
-        }
-        .expect("exclusive registration must succeed");
-
-        wake_pipe_waiter_sync(&waiters, IoEvents::IN);
-
-        assert_eq!(order.next.load(Ordering::Acquire), 3);
-        assert_eq!(
-            order
-                .slots
-                .each_ref()
-                .map(|slot| slot.load(Ordering::Acquire)),
-            [2, 1, 3],
-            "pipe wake order must match Linux waitqueue insertion and quota rules"
-        );
-        assert!(shared_one.was_notified());
-        assert!(shared_two.was_notified());
-        assert!(exclusive.was_notified());
-    }
-
-    #[axtest::axtest]
-    fn earlier_epollexclusive_waiter_precedes_a_later_direct_waiter() {
-        let waiters = Arc::new(PipeWaitSet::new());
-        let poll_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&poll_wakes));
-        // SAFETY: the registration and source outlive both wake transactions.
-        let registration = unsafe {
-            PollSource::register(
-                waiters.as_ref(),
-                &waker,
-                IoEvents::IN,
-                RegistrationMode::Exclusive,
-            )
-        }
-        .expect("exclusive poll registration must succeed");
-        let direct = spawn_direct_waiter(Arc::clone(&waiters));
-
-        DIRECT_READY.store(true, Ordering::Release);
-        wake_pipe_waiter_sync(waiters.as_ref(), IoEvents::IN);
-        assert_eq!(poll_wakes.0.load(Ordering::Acquire), 1);
-        assert!(
-            !DIRECT_WOKEN.load(Ordering::Acquire),
-            "later direct waiter must not bypass the older exclusive registration"
-        );
-
-        wake_pipe_waiter_sync(waiters.as_ref(), IoEvents::IN);
-        wait_for(&DIRECT_WOKEN, "second wake did not select direct waiter");
-        direct.join().expect("direct pipe waiter must exit cleanly");
-        drop(registration);
-    }
-
-    #[axtest::axtest]
-    fn selected_epollexclusive_notification_precedes_registration_drop() {
-        let waiters = PipeWaitSet::new();
-        let poll_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&poll_wakes));
-        // SAFETY: the source remains alive until the selected callback runs.
-        let registration = unsafe {
-            PollSource::register(&waiters, &waker, IoEvents::IN, RegistrationMode::Exclusive)
-        }
-        .expect("exclusive poll registration must succeed");
-        let boundary = waiters.state.lock().next_id;
-
-        let selected = waiters
-            .take_next_exclusive(IoEvents::IN, boundary, None)
-            .expect("registered exclusive waiter must be selected");
-        assert!(
-            registration.was_notified(),
-            "selection must publish notification under the registration lock"
-        );
-        drop(registration);
-
-        let PipeWaitTarget::Poll { waker, .. } = selected.target else {
-            panic!("selected registration must retain its poll callback");
-        };
-        waker.wake();
-        assert_eq!(poll_wakes.0.load(Ordering::Acquire), 1);
-    }
-
-    #[axtest::axtest]
-    fn condition_race_preserves_linux_exclusive_handoff() {
-        let waiters = PipeWaitSet::new();
-
-        assert!(
-            waiters.wait_until(|| true),
-            "returning from an exclusive wait must hand remaining readiness to the next waiter"
-        );
-    }
-
-    #[axtest::axtest]
-    fn pipe_wait_set_lock_remains_schedulable_like_linux_rt() {
-        let current = scheduler::thread::current::current_thread_id()
-            .expect("axtest must run in task context");
-        let original_affinity = scheduler::thread::ThreadHandle::lookup(current)
-            .and_then(|thread| thread.affinity())
-            .expect("current affinity must be available");
-        let cpu = scheduler::sched::CpuId::new(
-            u32::try_from(ax_percpu::this_cpu_id())
-                .expect("logical CPU ID must fit the scheduler ABI"),
-        );
-        let mut affinity = scheduler::sched::CpuSet::empty(ax_percpu::cpu_num());
-        assert!(affinity.insert(cpu));
-        scheduler::thread::current::set_current_thread_affinity(affinity.clone())
-            .expect("test task must remain on its current CPU");
-
-        let waiters = Arc::new(PipeWaitSet::new());
-        let attempted = Arc::new(AtomicBool::new(false));
-        let acquired = Arc::new(AtomicBool::new(false));
-        // Establish the tested ownership before publishing the contender. A
-        // timer interrupt between spawn and lock would otherwise let the
-        // contender acquire and release an initially unlocked mutex, making
-        // the later assertion report a mutual-exclusion failure that never
-        // happened while this guard was held.
-        let state = waiters.state.lock();
-        let contender_state = Arc::clone(&waiters.state);
-        let contender_attempted = Arc::clone(&attempted);
-        let contender_acquired = Arc::clone(&acquired);
-        let contender =
-            ax_std::os::arceos::thread::builder("pipe-wait-set-lock-contender".to_string())
-                .stack_size(256 * 1024)
-                .affinity(affinity)
-                .spawn(move || {
-                    contender_attempted.store(true, Ordering::Release);
-                    let _state = contender_state.lock();
-                    contender_acquired.store(true, Ordering::Release);
-                })
-                .expect("failed to spawn pipe wait-set lock contender");
-
-        for _ in 0..32 {
-            scheduler::thread::current::yield_current_cpu()
-                .expect("Linux RT waitqueue lock must remain schedulable while held");
-            if attempted.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        assert!(
-            attempted.load(Ordering::Acquire),
-            "same-CPU contender did not attempt the held wait-set lock"
-        );
-        assert!(
-            !acquired.load(Ordering::Acquire),
-            "contender acquired the wait-set lock before its owner released it"
-        );
-        drop(state);
-
-        contender
-            .join()
-            .expect("pipe wait-set lock contender must exit");
-        scheduler::thread::current::set_current_thread_affinity(original_affinity)
-            .expect("test task affinity must be restored");
-        assert!(acquired.load(Ordering::Acquire));
-    }
-
-    #[axtest::axtest]
-    fn pipe_wait_registration_locks_before_publishing_parking() {
-        let current = scheduler::thread::current::current_thread_id()
-            .expect("axtest must run in task context");
-        let original_affinity = scheduler::thread::ThreadHandle::lookup(current)
-            .and_then(|thread| thread.affinity())
-            .expect("current affinity must be available");
-        let cpu = scheduler::sched::CpuId::new(
-            u32::try_from(ax_percpu::this_cpu_id())
-                .expect("logical CPU ID must fit the scheduler ABI"),
-        );
-        let mut affinity = scheduler::sched::CpuSet::empty(ax_percpu::cpu_num());
-        assert!(affinity.insert(cpu));
-        scheduler::thread::current::set_current_thread_affinity(affinity.clone())
-            .expect("test task must remain on its current CPU");
-
-        let waiters = Arc::new(PipeWaitSet::new());
-        let waiter_started = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(AtomicBool::new(false));
-        let waiter_completed = Arc::new(AtomicBool::new(false));
-        let state = waiters.state.lock();
-        let waiter_set = Arc::clone(&waiters);
-        let waiter_started_flag = Arc::clone(&waiter_started);
-        let waiter_ready = Arc::clone(&ready);
-        let waiter_completed_flag = Arc::clone(&waiter_completed);
-        let waiter =
-            ax_std::os::arceos::thread::builder("pipe-wait-registration-order".to_string())
-                .stack_size(256 * 1024)
-                .affinity(affinity)
-                .spawn(move || {
-                    waiter_started_flag.store(true, Ordering::Release);
-                    waiter_set.wait_until(|| waiter_ready.load(Ordering::Acquire));
-                    waiter_completed_flag.store(true, Ordering::Release);
-                })
-                .expect("failed to spawn pipe wait registration task");
-
-        for _ in 0..32 {
-            scheduler::thread::current::yield_current_cpu()
-                .expect("wait-set lock owner must remain schedulable");
-            if waiter_started.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        assert!(
-            waiter_started.load(Ordering::Acquire),
-            "pipe waiter did not attempt registration"
-        );
-        drop(state);
-        ready.store(true, Ordering::Release);
-        waiters.wake_all(IoEvents::IN);
-
-        waiter
-            .join()
-            .expect("pipe wait registration task must exit");
-        scheduler::thread::current::set_current_thread_affinity(original_affinity)
-            .expect("test task affinity must be restored");
-        assert!(waiter_completed.load(Ordering::Acquire));
     }
 
     fn read_bytes(pipe: &Pipe, buf: &mut [u8]) -> super::StarryResult<usize> {
@@ -2098,12 +1591,12 @@ mod tests {
         assert!(nonblocking_reader.nonblocking());
         assert!(
             blocking_reader
-                .poll()
+                .readiness()
                 .contains(IoEvents::IN | IoEvents::HUP)
         );
         assert!(
             nonblocking_reader
-                .poll()
+                .readiness()
                 .contains(IoEvents::IN | IoEvents::HUP),
             "anonymous pipe O_RDONLY|O_NONBLOCK reopen must not suppress POLLHUP"
         );
@@ -2112,8 +1605,8 @@ mod tests {
         assert!(matches!(read_bytes(&blocking_reader, &mut output), Ok(5)));
         assert_eq!(&output[..5], payload);
 
-        let blocking_events = blocking_reader.poll();
-        let nonblocking_events = nonblocking_reader.poll();
+        let blocking_events = blocking_reader.readiness();
+        let nonblocking_events = nonblocking_reader.readiness();
         assert!(blocking_events.contains(IoEvents::HUP) && !blocking_events.contains(IoEvents::IN));
         assert!(
             nonblocking_events.contains(IoEvents::HUP)
@@ -2148,12 +1641,12 @@ mod tests {
         assert!(nonblocking_writer.nonblocking());
         assert!(
             blocking_writer
-                .poll()
+                .readiness()
                 .contains(IoEvents::ERR | IoEvents::OUT)
         );
         assert!(
             nonblocking_writer
-                .poll()
+                .readiness()
                 .contains(IoEvents::ERR | IoEvents::OUT)
         );
 
@@ -2186,7 +1679,7 @@ mod tests {
             reader.stat().expect("reopened reader stat").ino,
             expected_ino
         );
-        assert!(reader.poll().contains(IoEvents::HUP));
+        assert!(reader.readiness().contains(IoEvents::HUP));
         let mut buf = [0u8; 4];
         assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
         drop(reader);
@@ -2198,7 +1691,7 @@ mod tests {
             writer.stat().expect("reopened writer stat").ino,
             expected_ino
         );
-        assert!(writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+        assert!(writer.readiness().contains(IoEvents::ERR | IoEvents::OUT));
         assert!(matches!(
             write_bytes(&writer, b"x"),
             Err(StarryError::BrokenPipe)
@@ -2210,11 +1703,11 @@ mod tests {
             .expect("O_RDWR reopen after both original ends drop must succeed");
         assert_eq!(rw.stat().expect("reopened rw stat").ino, expected_ino);
         assert!(rw.is_read() && rw.is_write());
-        let rw_initial = rw.poll();
+        let rw_initial = rw.readiness();
         assert!(rw_initial.contains(IoEvents::OUT));
         assert!(!rw_initial.contains(IoEvents::HUP) && !rw_initial.contains(IoEvents::ERR));
         assert!(matches!(write_bytes(&rw, b"ok"), Ok(2)));
-        assert!(rw.poll().contains(IoEvents::IN | IoEvents::OUT));
+        assert!(rw.readiness().contains(IoEvents::IN | IoEvents::OUT));
         let mut rw_buf = [0u8; 4];
         assert!(matches!(read_bytes(&rw, &mut rw_buf), Ok(2)));
         assert_eq!(&rw_buf[..2], b"ok");
@@ -2272,26 +1765,26 @@ mod tests {
         let path = read_end.anonymous_path();
 
         drop(write_end);
-        assert!(read_end.poll().contains(IoEvents::HUP));
+        assert!(read_end.readiness().contains(IoEvents::HUP));
         let mut buf = [0u8; 4];
         assert!(matches!(read_bytes(&read_end, &mut buf), Ok(0)));
 
         let revived_writer = path
             .reopen(O_WRONLY | O_NONBLOCK)
             .expect("reviving writer via reopen must succeed");
-        let after_revive = read_end.poll();
+        let after_revive = read_end.readiness();
         assert!(!after_revive.contains(IoEvents::HUP));
         assert!(matches!(
             read_bytes(&read_end, &mut buf),
             Err(StarryError::WouldBlock)
         ));
         assert!(matches!(write_bytes(&revived_writer, b"hi"), Ok(2)));
-        assert!(read_end.poll().contains(IoEvents::IN));
+        assert!(read_end.readiness().contains(IoEvents::IN));
         assert!(matches!(read_bytes(&read_end, &mut buf), Ok(2)));
         assert_eq!(&buf[..2], b"hi");
 
         drop(revived_writer);
-        assert!(read_end.poll().contains(IoEvents::HUP));
+        assert!(read_end.readiness().contains(IoEvents::HUP));
         assert!(matches!(read_bytes(&read_end, &mut buf), Ok(0)));
         drop(read_end);
 
@@ -2300,7 +1793,7 @@ mod tests {
         let path = write_end.anonymous_path();
 
         drop(read_end);
-        assert!(write_end.poll().contains(IoEvents::ERR));
+        assert!(write_end.readiness().contains(IoEvents::ERR));
         assert!(matches!(
             write_bytes(&write_end, b"x"),
             Err(StarryError::BrokenPipe)
@@ -2309,14 +1802,14 @@ mod tests {
         let revived_reader = path
             .reopen(O_RDONLY | O_NONBLOCK)
             .expect("reviving reader via reopen must succeed");
-        let writer_events = write_end.poll();
+        let writer_events = write_end.readiness();
         assert!(writer_events.contains(IoEvents::OUT) && !writer_events.contains(IoEvents::ERR));
         assert!(matches!(write_bytes(&write_end, b"ok"), Ok(2)));
         assert!(matches!(read_bytes(&revived_reader, &mut buf), Ok(2)));
         assert_eq!(&buf[..2], b"ok");
 
         drop(revived_reader);
-        assert!(write_end.poll().contains(IoEvents::ERR));
+        assert!(write_end.readiness().contains(IoEvents::ERR));
         assert!(matches!(
             write_bytes(&write_end, b"x"),
             Err(StarryError::BrokenPipe)
@@ -2339,7 +1832,7 @@ mod tests {
             read_bytes(&rw, &mut buf),
             Err(StarryError::WouldBlock)
         ));
-        let events = rw.poll();
+        let events = rw.readiness();
         assert!(events.contains(IoEvents::OUT | IoEvents::WRNORM));
         assert!(!events.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR));
 
@@ -2351,7 +1844,7 @@ mod tests {
             .reopen(O_RDONLY | O_NONBLOCK)
             .expect("O_RDONLY|O_NONBLOCK reopen must succeed");
         drop(rw);
-        assert!(reader.poll().contains(IoEvents::HUP));
+        assert!(reader.readiness().contains(IoEvents::HUP));
         assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
     }
 }

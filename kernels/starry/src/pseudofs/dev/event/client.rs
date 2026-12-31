@@ -5,8 +5,7 @@ use core::time::Duration;
 
 use ax_input::Event;
 use ax_time::{monotonic_time, wall_time};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use linux_raw_sys::{
     general::{
         __kernel_old_time_t, __kernel_suseconds_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME,
@@ -108,7 +107,7 @@ impl ClientState {
 
 pub(super) struct EventClient {
     state: RawSpinLock<ClientState>,
-    waiters: PollSet,
+    waiters: Source,
 }
 
 impl EventClient {
@@ -120,7 +119,7 @@ impl EventClient {
                 revoked: false,
                 clock: EventClock::Realtime,
             }),
-            waiters: PollSet::new(),
+            waiters: Source::new(),
         }
     }
 
@@ -161,10 +160,10 @@ impl EventClient {
 
     pub(super) fn wake_readers(&self) {
         let events = self.readiness();
-        if !events.is_empty() {
-            // SAFETY: each registered sink retains its FileLike owner, and
-            // the client's PollSet remains pinned by that open description.
-            unsafe { self.waiters.wake(events) };
+        if events.intersects(IoEvents::ERR | IoEvents::HUP) {
+            self.waiters.notify_all(events);
+        } else if !events.is_empty() {
+            self.waiters.notify(events);
         }
     }
 
@@ -211,6 +210,7 @@ pub(crate) fn open_event_file(
     let base = KernelFile::new(file, flags)?;
     base.set_nonblocking(flags & O_NONBLOCK != 0)?;
     Ok(Arc::new(EventFile {
+        epoll_links: crate::file::EpollLinks::new(),
         base,
         device: node.device.clone(),
         client,
@@ -218,6 +218,7 @@ pub(crate) fn open_event_file(
 }
 
 struct EventFile {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     device: Arc<EventDevice>,
     client: Arc<EventClient>,
@@ -305,6 +306,10 @@ impl Drop for EventFile {
 }
 
 impl FileLike for EventFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
@@ -376,28 +381,11 @@ impl FileLike for EventFile {
     }
 }
 
-impl Pollable for EventFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for EventFile {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&self.client.waiters, IoEvents::all());
         self.device.drain_irq_events();
         self.client.readiness()
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        // SAFETY: the sink's registration retains this file and its client.
-        unsafe { sink.register_shared(&self.client.waiters, events) };
-        self.device.drain_irq_events();
-        self.client.wake_readers();
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        // SAFETY: the sink's registration retains this file and its client.
-        unsafe { sink.register_exclusive(&self.client.waiters, events) };
-        self.device.drain_irq_events();
-        self.client.wake_readers();
     }
 }
 
