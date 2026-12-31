@@ -312,11 +312,11 @@ impl HandoffPageTable {
         {
             let mut kernel = kernel_aspace().lock_irqsave();
             let (base, mut size) = (kernel.base(), kernel.size());
-            // A flat kernel advertises 0..usize::MAX, but the root indices
+            // Flat kernel ranges can span multiple windows. Root indices
             // repeat after one address window. Clone each root slot once.
             let width = PageTableRef::valid_bits();
-            if base.as_usize() == 0 && size == usize::MAX && width < usize::BITS as usize {
-                size = 1usize << width;
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
             }
             table
                 .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
