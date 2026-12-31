@@ -51,6 +51,7 @@ pub struct DmaConstraints {
     pub align: usize,
     pub boundary: Option<usize>,
     pub max_segment_size: Option<usize>,
+    pub max_segments: Option<core::num::NonZeroUsize>,
 }
 ```
 
@@ -67,11 +68,26 @@ let info = DmaDeviceInfo::new(
 let dma = DeviceDma::new(info, op);
 ```
 
-Use `DmaDomainId::Direct` only when device addresses are physical addresses.
+Use `DmaDomainId::Direct` for verified bus windows, which may have an offset.
 Use `DmaDomainId::Translated(id)` only with an ID supplied by a real IOMMU
 domain. `coherency` is a required device property obtained from firmware or the
 bus; it is separate from address and layout constraints. Use `with_constraints`
 when a specific queue or transfer has stronger requirements.
+
+### Migrating from 0.10
+
+Select `ContiguousBufferPool::new_fixed` for strict preallocation or
+`new_with_growth` for bounded growth. Propagate initialization errors.
+Use `PreparedDma::prepare_scatter` to transfer ownership of several buffers;
+`segments()` borrows the logical layout, not the payload. Use `single_segment`
+for one-descriptor hardware and `try_into_cpu_buffer` for a single CPU backing.
+Those conditions are different. `DeviceDma::validate_segments` checks exact
+length and limits, not ownership or permissions.
+
+Use `DmaAccessPool::new_with_limits` to bound leases, input count and concurrent
+batches independently. `prepare_batch_iter` consumes borrowed inputs once.
+Keep the published batch until confirmed stop. A generation alone cannot
+identify an access: retain the full pool, slot and generation token.
 
 ### Migrating from 0.9
 
@@ -79,12 +95,12 @@ This release intentionally replaces the legacy global-domain API instead of
 keeping a second compatibility path:
 
 - Replace `DmaDomainId::legacy_global()` and `DmaDomainId::from_raw(0)` with
-  `DmaDomainId::Direct` only for devices whose DMA addresses are physical
-  addresses.
+  `DmaDomainId::Direct` only for devices with verified direct windows.
 - Replace a nonzero raw domain value with `DmaDomainId::Translated(id)` only
   when `id` comes from a real IOMMU domain already attached to the device.
 - Build one `DmaDeviceInfo` from the device domain, coherency property, and
-  constraints, then call `DeviceDma::new(info, op)`.
+  constraints, then call `DeviceDma::new(info, op)` for static direct backends
+  or `DeviceDma::new_shared(info, op)?` for a retained backend.
 - Replace public `sync_for_device` / `sync_for_cpu` calls with
   `prepare_for_device(range)` / `complete_for_cpu(range)` ownership
   transitions.
