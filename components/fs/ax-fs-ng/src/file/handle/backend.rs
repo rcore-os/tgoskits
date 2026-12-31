@@ -272,7 +272,11 @@ impl FileBackend {
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
         while !src.is_empty() {
             let limit = src.remaining().min(buf.len());
-            let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
+            let read = match src.read(&mut buf[..limit]) {
+                Ok(read) => read,
+                Err(_) if total != 0 => return Ok(total),
+                Err(error) => return Err(io_error_to_vfs_error(error)),
+            };
             if read == 0 {
                 break;
             }
@@ -280,7 +284,7 @@ impl FileBackend {
             while chunk_written < read {
                 let written = match io.write_at(&buf[chunk_written..read], offset) {
                     Ok(written) => written,
-                    Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
+                    Err(_) if total > 0 => return Ok(total),
                     Err(err) => return Err(err),
                 };
                 if written == 0 {
@@ -374,7 +378,7 @@ impl FileBackend {
                 .map_err(io_error_to_vfs_error)
             {
                 Ok(written) => written,
-                Err(VfsError::WouldBlock) if total > 0 => break,
+                Err(_) if total > 0 => break,
                 Err(err) => return Err(err),
             };
             total += written;

@@ -36,16 +36,11 @@ impl CacheIo {
         let _round = self.shared.writeback_lock.lock()?;
         self.shared.settle_layout_sync()?;
         let plan = RangeEdit::new(self, offset, len, operation)?;
-        let barrier = MappingBarrier::change(&self.shared, &self.shared.io_lock.lock())?;
         if self.in_memory() {
-            return self.edit_resident(plan, offset, len);
+            let _barrier = MappingBarrier::change(&self.shared, &self.shared.io_lock.lock())?;
+            return self.edit_resident(plan);
         }
-        let retired = plan
-            .pages
-            .as_ref()
-            .map(|pages| self.retire_range(pages.start, pages.end))
-            .transpose()?;
-        let target = plan.submit(barrier, retired);
+        let target = self.begin_range(plan)?;
         let result = self.file.operate_range(offset, len, operation);
         self.complete_layout(target, result)
     }
@@ -65,13 +60,7 @@ impl CacheIo {
         let _round = self.shared.writeback_lock.reserve().await;
         self.shared.settle_layout().await?;
         let plan = RangeEdit::new(self, offset, len, operation)?;
-        let barrier =
-            MappingBarrier::change(&self.shared, &self.shared.io_lock.lock_async().await)?;
-        let retired = match &plan.pages {
-            Some(pages) => Some(self.retire_range_async(pages.start, pages.end).await?),
-            None => None,
-        };
-        let target = plan.submit(barrier, retired);
+        let target = self.begin_range_async(plan).await?;
         let result = self
             .file
             .inner()
@@ -80,11 +69,32 @@ impl CacheIo {
         self.complete_layout_async(target, result).await
     }
 
+    // The caller holds layout and writeback admission. Flush the old
+    // prefix at the old EOF and retire its mappings before exposing a gap.
+    pub(super) fn begin_range(&self, plan: RangeEdit) -> VfsResult<u64> {
+        let barrier = MappingBarrier::change(&self.shared, &self.shared.io_lock.lock())?;
+        let retired = plan
+            .pages()
+            .map(|pages| self.retire_range(pages.start, pages.end))
+            .transpose()?;
+        Ok(plan.submit(barrier, retired))
+    }
+
+    pub(super) async fn begin_range_async(&self, plan: RangeEdit) -> VfsResult<u64> {
+        let barrier =
+            MappingBarrier::change(&self.shared, &self.shared.io_lock.lock_async().await)?;
+        let retired = match plan.pages() {
+            Some(pages) => Some(self.retire_range_async(pages.start, pages.end).await?),
+            None => None,
+        };
+        Ok(plan.submit(barrier, retired))
+    }
+
     // Resident pages are the file. Keep mapped frames and zero just the
     // covered bytes after protecting writable mappings and charging growth.
-    fn edit_resident(&self, plan: RangeEdit, offset: u64, len: u64) -> VfsResult<()> {
+    fn edit_resident(&self, plan: RangeEdit) -> VfsResult<()> {
         let pages = plan
-            .pages
+            .pages()
             .map(|pages| self.cached_pages_in(pages.start, pages.end))
             .transpose()?
             .unwrap_or_default();
@@ -93,15 +103,15 @@ impl CacheIo {
         if plan.target > self.shared.len() {
             self.resize_backing(plan.target)?;
         }
-        let end = (offset + len).min(plan.target);
+        let bytes = plan.affected;
         let mut guard = self.shared.page_cache.lock();
         for pn in pages {
             let Some(mut page) = guard.get_mut(&pn) else {
                 continue;
             };
             let start = u64::from(pn) * PAGE_SIZE as u64;
-            let from = offset.saturating_sub(start) as usize;
-            let to = (end - start).min(PAGE_SIZE as u64) as usize;
+            let from = bytes.start.saturating_sub(start) as usize;
+            let to = (bytes.end - start).min(PAGE_SIZE as u64) as usize;
             if from < to {
                 page.data()[from..to].fill(0);
                 page.dirty = false;
@@ -117,10 +127,10 @@ impl CacheIo {
     }
 }
 
-struct RangeEdit {
+pub(super) struct RangeEdit {
     target: u64,
     epoch: Option<u64>,
-    pages: Option<Range<u64>>,
+    affected: Range<u64>,
     shifts_tail: bool,
 }
 
@@ -150,26 +160,64 @@ impl RangeEdit {
             Allocate(ExtendSize) | ZeroRange(ExtendSize) => end.max(old),
             _ => old,
         };
-        let shifts_tail = matches!(operation, CollapseRange | InsertRange);
-        let pages = if matches!(operation, Allocate(_)) {
-            None
-        } else {
-            let last = if shifts_tail {
-                u64::MAX
-            } else {
-                end.min(target).div_ceil(PAGE_SIZE as u64)
-            };
-            Some(offset / PAGE_SIZE as u64..last)
+        let affected = match operation {
+            Allocate(_) => old..target,
+            CollapseRange | InsertRange => offset..old,
+            _ => offset..end.min(target),
         };
-        let epoch = (pages.is_some() || old != target)
+        Self::plan(
+            file,
+            old,
+            target,
+            affected,
+            matches!(operation, CollapseRange | InsertRange),
+        )
+    }
+
+    pub(super) fn write(file: &CacheIo, offset: Option<u64>, len: usize) -> VfsResult<Self> {
+        file.shared.ensure_writeback_owner_active()?;
+        let old = file.shared.len();
+        let start = offset.unwrap_or(old);
+        let end = start
+            .checked_add(len as u64)
+            .ok_or(VfsError::FileTooLarge)?;
+        Self::plan(file, old, end.max(old), start..end, false)
+    }
+
+    fn plan(
+        file: &CacheIo,
+        old: u64,
+        target: u64,
+        mut affected: Range<u64>,
+        shifts_tail: bool,
+    ) -> VfsResult<Self> {
+        // A writable mapping can contain stores past a partial EOF. A
+        // sparse extension makes those bytes visible even when the actual
+        // write starts on a later page. Include the gap in both paths.
+        if target > old && !shifts_tail {
+            affected.start = affected.start.min(old);
+        }
+        let epoch = (!affected.is_empty() || old != target)
             .then(|| file.shared.prepare_mapping_epoch())
             .transpose()?;
         Ok(Self {
             target,
             epoch,
-            pages,
+            affected,
             shifts_tail,
         })
+    }
+
+    fn pages(&self) -> Option<Range<u64>> {
+        if self.affected.is_empty() {
+            return None;
+        }
+        let end = if self.shifts_tail {
+            u64::MAX
+        } else {
+            self.affected.end.div_ceil(PAGE_SIZE as u64)
+        };
+        Some(self.affected.start / PAGE_SIZE as u64..end)
     }
 
     // Only a shift can use unchanged EOF to prove that retired frames

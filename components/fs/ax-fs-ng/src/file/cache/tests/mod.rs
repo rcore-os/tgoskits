@@ -433,7 +433,13 @@ impl RegularFileOps for CacheTestFile {
                 state.logical_len = state.logical_len.max(end);
                 Ok(())
             }
-            FileRangeOperation::Allocate(_) => Err(VfsError::OperationNotSupported),
+            FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
+                state.logical_len = state.logical_len.max(end);
+                Ok(())
+            }
+            FileRangeOperation::Allocate(PreallocationMode::KeepSize) => {
+                Err(VfsError::OperationNotSupported)
+            }
         }
     }
 }

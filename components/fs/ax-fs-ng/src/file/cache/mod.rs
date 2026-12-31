@@ -1024,6 +1024,7 @@ impl CacheIo {
 
     /// Returns the current length (in bytes) of the backing file.
     pub fn file_len(&self) -> VfsResult<u64> {
+        self.prepare_fault()?;
         self.file.len()
     }
 
@@ -1326,13 +1327,7 @@ impl CacheIo {
         if self.in_memory() {
             return Ok(());
         }
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
+        self.prepare_fault()?;
         // A layout change may be waiting for this mapping's fault lock.
         // Return for retry instead of sleeping behind that layout owner.
         let (_layout, mut reservation, end) = if self.file.needs_cached_write_reservation() {
@@ -1379,23 +1374,7 @@ impl CacheIo {
     /// carries only frame identity, so callers cannot invoke unknown code while
     /// borrowing mutable cache state.
     pub fn pin_page_or_insert(&self, pn: u32) -> VfsResult<CachedPagePin> {
-        if self.shared.layout_pending.load(Ordering::Acquire) {
-            // Fault materialization must never queue behind a live mapping
-            // callback. Only recover an abandoned reservation here.
-            let _round = self
-                .shared
-                .writeback_lock
-                .try_lock()
-                .ok_or(VfsError::ResourceBusy)?;
-            self.shared.settle_layout_sync()?;
-        }
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
+        self.prepare_fault()?;
         self.populate_page_window(&self.file, pn, 1)?;
         if self
             .shared

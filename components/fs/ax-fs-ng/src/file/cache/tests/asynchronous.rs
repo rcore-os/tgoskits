@@ -96,6 +96,9 @@ fn cancelled_range_preserves_dirty_neighbors_and_refetches_committed_bytes() {
                 Some(VfsError::ResourceBusy)
             );
         }
+        // A private fault may be the first user after cancellation. No
+        // explicit read or sync should be needed to reopen the mapping.
+        drop(cached.pin_read_page(0).unwrap().unwrap());
         let mut bytes = [0; 3];
         assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(3));
         assert_eq!(bytes, [2, 0, 4]);
@@ -117,6 +120,27 @@ fn cancelled_range_preserves_dirty_neighbors_and_refetches_committed_bytes() {
         assert_eq!(bytes, [0; 3]);
         assert_eq!(cached.read_at(&mut bytes[..], PAGE_SIZE as u64), Ok(3));
         assert_eq!(bytes, [2, 0, 4]);
+    });
+}
+
+#[test]
+fn a_write_fault_can_settle_a_cancelled_change_on_another_page() {
+    with_test_page_provider(true, |_| {
+        let cached = reopen_cached_file(Arc::new(CacheTestFile::new(vec![1; PAGE_SIZE * 2])));
+        drop(cached.pin_page_or_insert(0).unwrap());
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut punch = pin!(cached.operate_range_async(
+                PAGE_SIZE as u64,
+                1,
+                FileRangeOperation::PunchHole
+            ));
+            assert!(punch.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(cached.mark_mmap_dirty_page(0), Err(VfsError::ResourceBusy));
+        }
+        cached.mark_mmap_dirty_page(0).unwrap();
+        assert_eq!(cached.dirty_pages_in_range(0, 1).unwrap(), vec![0]);
+        cached.sync(false).unwrap();
     });
 }
 

@@ -1,6 +1,7 @@
 //! Faultable input, EOF publication and cache backing are one write boundary.
 
 use super::*;
+use crate::file::FileBackend;
 
 #[test]
 fn a_stream_can_fault_on_its_destination_and_commit_only_a_short_prefix() {
@@ -28,6 +29,26 @@ fn a_stream_can_fault_on_its_destination_and_commit_only_a_short_prefix() {
                 .all(|&b| b == 0)
         );
         assert_eq!(&state.physical_data[offset as usize..], b"abcdefghijk");
+    });
+}
+
+#[test]
+fn direct_write_reports_the_prefix_before_a_busy_page() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0; PAGE_SIZE * 2]));
+        let cached = reopen_cached_file(backing.clone());
+        let pin = cached.pin_page_or_insert(1).unwrap();
+        let direct = FileBackend::DirectRegular(cached);
+        let data = vec![0x52; PAGE_SIZE * 2];
+        assert_eq!(direct.write_at(&data[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(
+            direct.write_at(&data[..PAGE_SIZE], PAGE_SIZE as u64),
+            Err(VfsError::ResourceBusy)
+        );
+        drop(pin);
+        let state = backing.state.lock().unwrap();
+        assert!(state.physical_data[..PAGE_SIZE].iter().all(|&b| b == 0x52));
+        assert!(state.physical_data[PAGE_SIZE..].iter().all(|&b| b == 0));
     });
 }
 

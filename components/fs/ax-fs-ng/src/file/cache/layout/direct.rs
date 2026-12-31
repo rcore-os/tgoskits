@@ -2,15 +2,51 @@
 //! Flush dirty aliases before reading. Before writing, also retire overlapping
 //! mappings so neither an old fill nor a later writeback can restore old data.
 
-use axfs_ng_vfs::{CachedWriteGuard, VfsError, VfsResult};
+use core::sync::atomic::Ordering;
 
-use super::{CacheIo, MappingBarrier, PAGE_SIZE, PendingLayout};
+use axfs_ng_vfs::{CachedWriteGuard, VfsResult};
+
+use super::{CacheIo, PAGE_SIZE, range::RangeEdit};
 
 impl CacheIo {
     pub(crate) fn read_direct(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
+        let epoch = self.mapping_epoch();
+        let read = self.read_backing(buf, offset)?;
+        if self.read_layout_current(epoch) {
+            return Ok(read);
+        }
+        let _layout = self.shared.mapping_layout_lock.lock()?;
+        self.read_backing(buf, offset)
+    }
+
+    pub(crate) async fn read_direct_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let epoch = self.mapping_epoch();
+        let read = self.read_backing_async(buf, offset).await?;
+        if self.read_layout_current(epoch) {
+            return Ok(read);
+        }
+        let _layout = self.shared.mapping_layout_lock.reserve().await;
+        self.read_backing_async(buf, offset).await
+    }
+
+    // The backing inode can grow between the dirty-page check and the
+    // device read. Retry once under layout admission on a conflict. Clean
+    // readers on a stable inode never serialize with one another.
+    fn read_layout_current(&self, epoch: u64) -> bool {
+        !self
+            .shared
+            .mapping_update_in_progress
+            .load(Ordering::Acquire)
+            && self.mapping_epoch() == epoch
+    }
+
+    fn read_backing(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.shared.recover_layout_sync()?;
         if self.has_dirty_alias(offset, buf.len()) {
             let _round = self.shared.writeback_lock.lock()?;
@@ -22,10 +58,7 @@ impl CacheIo {
         self.file.read_at(buf, offset)
     }
 
-    pub(crate) async fn read_direct_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+    async fn read_backing_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.recover_layout().await?;
         if self.has_dirty_alias(offset, buf.len()) {
             let _round = self.shared.writeback_lock.reserve().await;
@@ -45,13 +78,7 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok((0, offset.unwrap_or_else(|| self.shared.len())));
         }
-        let plan = DirectWrite::new(self, offset, buf.len())?;
-        let io = self.shared.io_lock.lock();
-        let barrier = MappingBarrier::change(&self.shared, &io)?;
-        drop(io);
-        let (first, end) = page_range(plan.start, buf.len());
-        self.retire_range(first, end)?.retire_invalidated();
-        barrier.transfer(plan.change);
+        self.begin_range(RangeEdit::write(self, offset, buf.len())?)?;
         let result = match offset {
             Some(at) => self
                 .file
@@ -80,17 +107,8 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok((0, offset.unwrap_or_else(|| self.shared.len())));
         }
-        let plan = DirectWrite::new(self, offset, buf.len())?;
-        let io = self.shared.io_lock.lock_async().await;
-        let barrier = MappingBarrier::change(&self.shared, &io)?;
-        drop(io);
-        let (first, end) = page_range(plan.start, buf.len());
-        self.retire_range_async(first, end)
-            .await?
-            .retire_invalidated();
-        // The backing write can finish after this future is dropped. Keep
-        // the mapping closed until settle_layout observes its real EOF.
-        barrier.transfer(plan.change);
+        self.begin_range_async(RangeEdit::write(self, offset, buf.len())?)
+            .await?;
         let file = self.file.inner();
         let result = match offset {
             Some(at) => file
@@ -131,30 +149,4 @@ fn page_range(offset: u64, len: usize) -> (u64, u64) {
         offset / page,
         offset.saturating_add(len as u64).div_ceil(page),
     )
-}
-
-struct DirectWrite {
-    start: u64,
-    change: PendingLayout,
-}
-
-impl DirectWrite {
-    // Append chooses its offset after admission, before retiring any page.
-    fn new(cache: &CacheIo, offset: Option<u64>, len: usize) -> VfsResult<Self> {
-        cache.shared.ensure_writeback_owner_active()?;
-        let old = cache.shared.len();
-        let start = offset.unwrap_or(old);
-        let end = start
-            .checked_add(len as u64)
-            .ok_or(VfsError::FileTooLarge)?;
-        let epoch = cache.shared.prepare_mapping_epoch()?;
-        Ok(Self {
-            start,
-            change: PendingLayout::Range {
-                target: old.max(end),
-                epoch: Some(epoch),
-                shifted: None,
-            },
-        })
-    }
 }

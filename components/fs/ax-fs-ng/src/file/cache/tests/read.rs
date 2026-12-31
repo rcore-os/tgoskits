@@ -165,6 +165,27 @@ fn backing_failure_leaves_cursor_prefix_and_no_new_cached_page() {
 }
 
 #[test]
+fn a_direct_read_racing_buffered_growth_never_returns_the_unwritten_gap() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x51]));
+        let cached = reopen_cached_file(backing.clone());
+        let writer = cached.clone();
+        let storage = backing.clone();
+        backing.set_read_observer(Some(Arc::new(move || {
+            storage.set_read_observer(None);
+            writer.write_at(&[0x52; PAGE_SIZE - 1][..], 1).unwrap();
+        })));
+        let mut bytes = [0; PAGE_SIZE];
+        let count = cached.read_direct(&mut bytes, 0).unwrap();
+        assert_eq!(cached.len(), PAGE_SIZE as u64);
+        assert_eq!(bytes[0], 0x51);
+        // The old EOF and the newly written prefix are both valid snapshots.
+        assert!(count == 1 || count == PAGE_SIZE && bytes[1..].iter().all(|&b| b == 0x52));
+        cached.sync(false).unwrap();
+    });
+}
+
+#[test]
 fn direct_backend_cursor_handles_short_reads_and_eof_incrementally() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(b"contents".to_vec()));
