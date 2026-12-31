@@ -122,6 +122,7 @@ impl ReadyVolume {
             });
             Ok(fs)
         })
+        .inspect(|_| log::info!("kext4: mounted successfully"))
     }
 }
 
@@ -164,6 +165,7 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
                 MountStep::Replay => None,
                 MountStep::RecoverOrphans => Some(Operation::RecoverOrphans),
             };
+            log::info!("kext4: recovery required ({step:?})");
             engine.execute(request).await.inspect_err(|error| {
                 log::error!("ext4: mount step {step:?} failed: {error:?}");
             })?;
