@@ -258,7 +258,10 @@ fn allocate_virtual_stack(request: StackRequest) -> Result<StackHandle, RuntimeS
                 _ => RuntimeStatus::Platform,
             })?
         }
-        Err(_) => return Err(RuntimeStatus::Platform),
+        Err(error) => {
+            error!("kernel stack virtual allocation failed: {error}");
+            return Err(RuntimeStatus::Platform);
+        }
     };
     let stack = Box::write(
         stack,
