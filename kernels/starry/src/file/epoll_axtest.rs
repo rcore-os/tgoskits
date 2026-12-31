@@ -36,37 +36,37 @@ fn concurrent_reverse_add_is_serialized() {
     // Retain both endpoints until both operations have completed. Otherwise
     // closing the first child could legitimately permit the reverse edge.
     let first = spawn(0, left.clone(), right.clone()).unwrap();
-    let second = spawn(1, right.clone(), left.clone());
+    let second = match spawn(1, right.clone(), left.clone()) {
+        Ok(handle) => handle,
+        Err(error) => {
+            drop(graph);
+            let first_result = first.join();
+            first_result.unwrap();
+            panic!("failed to spawn second epoll writer: {error:?}");
+        }
+    };
     let contended = Arc::new(AtomicBool::new(false));
     let deadline = ax_time::monotonic_time_nanos() + 2_000_000_000;
-    let observer = match second.as_ref() {
-        Ok(second) => {
-            let first = first.clone();
-            let second = second.clone();
-            let entered = entered.clone();
-            let contended = contended.clone();
-            Some(
-                kernel_thread_builder("epoll-reverse-add-observer".into()).spawn(move || {
-                    if wait_for_blocked_writers(&first, &second, &entered, deadline) {
-                        contended.store(true, Ordering::Release);
-                    }
-                }),
-            )
-        }
-        Err(_) => None,
-    };
     // Park the lock owner in `join` so PI adaptive spinning stops seeing the
     // owner on CPU and both waiters can actually block on the graph mutex.
-    let observer_result = observer.map(|result| result.map(|handle| handle.join()));
+    let observer_result = {
+        let first = first.clone();
+        let second = second.clone();
+        let contended = contended.clone();
+        kernel_thread_builder("epoll-reverse-add-observer".into())
+            .spawn(move || {
+                if wait_for_blocked_writers(&first, &second, &entered, deadline) {
+                    contended.store(true, Ordering::Release);
+                }
+            })
+            .and_then(ThreadHandle::join)
+    };
     drop(graph);
     let first_result = first.join();
-    let second_result = second.map(|handle| handle.join());
-    second_result.unwrap().unwrap();
+    let second_result = second.join();
+    second_result.unwrap();
     first_result.unwrap();
-    observer_result
-        .expect("observer must start when both writers start")
-        .unwrap()
-        .unwrap();
+    observer_result.unwrap();
     assert!(
         contended.load(Ordering::Acquire),
         "both graph writers must reach the transaction"
