@@ -106,7 +106,11 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     // Only this probe assembles the concrete PCI status source, Klib MMIO
     // and direct Klib DMA. MSI-X leases and IOMMU providers stay conservative.
     let irq = if direct_dma {
-        probe.register_block(DirectIntxNvme(driver), PciIrqRequirement::Required)?
+        let controller = DirectIntxNvme {
+            driver,
+            device_id: probe.device_id(),
+        };
+        probe.register_block(controller, PciIrqRequirement::Required)?
     } else {
         probe.register_block(driver, PciIrqRequirement::Required)?
     };
@@ -161,15 +165,18 @@ impl NvmeIntxSource for PciNvmeIntxSource {
 
 // Private to the physical probe: no constructor accepts a caller's controller,
 // IRQ lease, MMIO provider or DMA provider.
-struct DirectIntxNvme(NvmeBlockDriver);
+struct DirectIntxNvme {
+    driver: NvmeBlockDriver,
+    device_id: rdrive::DeviceId,
+}
 
 impl rdif_block::DriverGeneric for DirectIntxNvme {
     fn name(&self) -> &str {
-        self.0.name()
+        self.driver.name()
     }
 
     fn raw_any(&self) -> Option<&dyn core::any::Any> {
-        self.0.raw_any()
+        self.driver.raw_any()
     }
 
     // Do not expose the inner controller for replacement through Any:
@@ -178,17 +185,23 @@ impl rdif_block::DriverGeneric for DirectIntxNvme {
 
 impl rdif_block::BlockController for DirectIntxNvme {
     fn device_info(&self) -> rdif_block::DeviceInfo {
-        self.0.device_info()
+        self.driver.device_info()
+    }
+
+    fn handoff_device_id(&self) -> Option<u64> {
+        // No MSI lease or translation domain outlives this controller. The
+        // NVMe state machine masks INTx and waits for CSTS.RDY to clear.
+        Some(self.device_id.into())
     }
 
     fn max_io_queues(&self) -> usize {
-        self.0.max_io_queues()
+        self.driver.max_io_queues()
     }
 
     fn advance(
         &mut self,
         event: rdif_block::ControllerEvent,
     ) -> Result<rdif_block::ControllerUpdate, rdif_block::BlkError> {
-        self.0.advance(event)
+        self.driver.advance(event)
     }
 }

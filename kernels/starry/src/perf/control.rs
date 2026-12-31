@@ -9,14 +9,14 @@ use alloc::sync::Arc;
 use core::{any::Any, fmt::Debug};
 
 use ax_memory_addr::PhysAddr;
-use axpoll::Pollable;
+use axpoll::Readiness;
 
 use super::PerfReadValues;
 #[cfg(target_arch = "aarch64")]
 use super::output::{PerfOutputScope, PerfRingOutput};
 
 /// Sleepable, task-context operations for one perf fd.
-pub(super) trait PerfControl: Pollable + Send + Sync + Debug {
+pub(super) trait PerfControl: Readiness + Send + Sync + Debug {
     /// Starts the event and waits until its owner context has committed it.
     fn enable(&self) -> crate::StarryResult<()>;
 

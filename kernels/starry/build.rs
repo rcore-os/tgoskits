@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rustc-check-cfg=cfg(axtest)");
     println!("cargo:rustc-check-cfg=cfg(sa_restorer)");
+    println!("cargo:rustc-check-cfg=cfg(starry_kexec)");
 
     let arch =
         std::env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH must be set by Cargo");
@@ -15,6 +16,13 @@ fn main() {
 
     if std::env::var_os("CARGO_FEATURE_LINUX").is_none() {
         return;
+    }
+
+    if std::env::var_os("CARGO_FEATURE_KEXEC").is_some()
+        && std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|os| os == "none")
+        && matches!(arch.as_str(), "aarch64" | "riscv64")
+    {
+        println!("cargo:rustc-cfg=starry_kexec");
     }
 
     if std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|target_os| target_os == "linux") {
@@ -38,13 +46,6 @@ fn main() {
             "__CPU_LOCAL_TSS_OFFSET",
         ] {
             println!("cargo::rustc-link-arg=-Wl,--defsym={symbol}=0");
-        }
-        // Host-test link needs the CPU-area template layout just like
-        // ax-irq's own tests: without the script the def_percpu storage
-        // sections can precede the template header and every per-CPU
-        // symbol offset lookup fails its range check at runtime.
-        if let Ok(script) = std::env::var("DEP_AX_PERCPU_HOST_SCRIPT") {
-            println!("cargo::rustc-link-arg=-T{script}");
         }
     }
 

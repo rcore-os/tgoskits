@@ -6,25 +6,21 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 /*
- * Rechecking an epoll descriptor from poll()/select() must not re-create the
- * registration of an interest it does not own. A signalfd interest binds its
- * waker to the thread that waits on it, so a poll(epfd) issued by another
- * thread or by a forked child that rebuilt the registration would move the
- * wakeup source away from the waiting thread and lose later signals.
- *
- * Both pollers stay alive until the waiting thread is done so their thread
- * sources keep the registration they may have stolen.
+ * Linux registers against the adding task's sighand, but signalfd_poll
+ * examines the current task's private and shared pending signals. Rechecking
+ * epfd may discard a candidate, not consume a signal or move the registration
+ * to a forked child's sighand. Keep each poller alive through the recheck.
  */
 
 struct poll_once_arg {
     int epfd;
-    int result;
     int done_wr;
     int release_rd;
 };
@@ -40,8 +36,7 @@ static void *poll_once(void *opaque)
 {
     struct poll_once_arg *arg = opaque;
     struct pollfd pfd = { .fd = arg->epfd, .events = POLLIN, .revents = 0 };
-    arg->result = poll(&pfd, 1, 0);
-    char done = 'd';
+    char done = poll(&pfd, 1, 0) == 0 ? 'd' : 'x';
     ssize_t ignored = write(arg->done_wr, &done, 1);
     (void)ignored;
     char release = 0;
@@ -100,12 +95,14 @@ static int drain_signalfd(int sfd)
 {
     struct signalfd_siginfo info;
     ssize_t n = read(sfd, &info, sizeof(info));
-    return n == (ssize_t)sizeof(info) ? 0 : -1;
+    return n == (ssize_t)sizeof(info) && info.ssi_signo == SIGUSR1 ? 0 : -1;
 }
+
+static void check_signalfd_copy_fault(int sfd, sigset_t mask);
 
 int main(void)
 {
-    TEST_START("epoll poll recheck keeps the signalfd wakeup owner");
+    TEST_START("epoll rechecks signalfd in the caller's view without moving the wake source");
 
     sigset_t mask;
     CHECK(sigemptyset(&mask) == 0, "sigemptyset");
@@ -123,22 +120,22 @@ int main(void)
     pid_t tgid = getpid();
     pid_t tid = (pid_t)syscall(SYS_gettid);
 
-    /* A thread-directed signal queues the interest; draining the signalfd
-     * directly turns the queued entry into a stale one. */
+    /* Establish a real candidate before the other thread checks epfd. */
     CHECK_RET(syscall(SYS_tgkill, tgid, tid, SIGUSR1), 0, "signal the main thread");
     struct pollfd readable = { .fd = sfd, .events = POLLIN, .revents = 0 };
     CHECK_RET(poll(&readable, 1, 1000), 1, "the signalfd becomes readable");
+    struct pollfd queued = { .fd = epfd, .events = POLLIN };
+    CHECK_RET(poll(&queued, 1, 0), 1, "the owner observes the queued epoll candidate");
+    CHECK(queued.revents == POLLIN, "the candidate makes epfd readable");
 
-    /* Another thread polls epfd while the owner's private signal is still
-     * pending: its own view is not ready, but it must not destroy the owner's
-     * candidate. The owner's epoll_wait still receives the queued signal. */
+    /* Linux __ep_eventpoll_poll removes a candidate if it is not ready for
+     * the caller, even when another thread can still read the signal. */
     int pending_done[2];
     int pending_release[2];
     CHECK_RET(pipe(pending_done), 0, "pipe for the pending-state poller status");
     CHECK_RET(pipe(pending_release), 0, "pipe for the pending-state poller release");
     struct poll_once_arg pending_arg = {
         .epfd = epfd,
-        .result = -1,
         .done_wr = pending_done[1],
         .release_rd = pending_release[0],
     };
@@ -148,29 +145,31 @@ int main(void)
     char pending_status = 0;
     CHECK_RET(read(pending_done[0], &pending_status, 1), 1,
               "the pending-state poller finished poll(epfd)");
-    CHECK_RET(pending_arg.result, 0,
-              "poll(epfd) from another thread does not see the owner's private signal");
+    CHECK(pending_status == 'd',
+          "poll(epfd) from another thread does not see the owner's private signal");
     struct epoll_event pending_out[4];
     int pending_n = epoll_wait(epfd, pending_out, 4, 0);
     char pending_release_byte = 'r';
     ssize_t pending_ignored = write(pending_release[1], &pending_release_byte, 1);
     (void)pending_ignored;
     CHECK_RET(pthread_join(pending_worker, NULL), 0, "join the pending-state poller thread");
-    CHECK_RET(pending_n, 1, "the owner's epoll_wait still sees the preserved candidate");
-    CHECK(pending_n == 1 && (pending_out[0].events & EPOLLIN) != 0,
-          "the preserved event is EPOLLIN");
-    CHECK_RET(drain_signalfd(sfd), 0, "drain the signalfd directly without epoll_wait");
+    CHECK_RET(pending_n, 0, "the foreign recheck removed the stale epoll candidate");
+    CHECK_RET(drain_signalfd(sfd), 0, "the owner's private SIGUSR1 remains readable");
+    close(pending_done[0]);
+    close(pending_done[1]);
+    close(pending_release[0]);
+    close(pending_release[1]);
 
-    /* Another thread in the same process polls epfd while the queued entry is
-     * stale. It may clean the stale entry, but it must not rebind the interest
-     * registration to its own thread. */
+    /* Create a distinct stale entry, this time by draining before the poll. */
+    CHECK_RET(syscall(SYS_tgkill, tgid, tid, SIGUSR1), 0, "queue a fresh private signal");
+    CHECK_RET(poll(&queued, 1, 0), 1, "a new signal queues the same interest again");
+    CHECK_RET(drain_signalfd(sfd), 0, "make the new candidate stale before the recheck");
     int done_pipe[2];
     int release_pipe[2];
     CHECK_RET(pipe(done_pipe), 0, "pipe for the poller thread status");
     CHECK_RET(pipe(release_pipe), 0, "pipe for the poller thread release");
     struct poll_once_arg arg = {
         .epfd = epfd,
-        .result = -1,
         .done_wr = done_pipe[1],
         .release_rd = release_pipe[0],
     };
@@ -178,7 +177,7 @@ int main(void)
     CHECK_RET(pthread_create(&worker, NULL, poll_once, &arg), 0, "spawn the poller thread");
     char done = 0;
     CHECK_RET(read(done_pipe[0], &done, 1), 1, "the poller thread finished poll(epfd)");
-    CHECK_RET(arg.result, 0, "poll(epfd) from another thread reports no stale readiness");
+    CHECK(done == 'd', "poll(epfd) from another thread reports no stale readiness");
 
     struct epoll_event out[4];
     struct signal_arg sigarg;
@@ -194,8 +193,13 @@ int main(void)
     (void)ignored;
     CHECK_RET(pthread_join(worker, NULL), 0, "join the poller thread");
     CHECK_RET(n, 1, "epoll_wait still receives the thread-directed signal");
-    CHECK(n == 1 && (out[0].events & EPOLLIN) != 0, "the delivered event is EPOLLIN");
-    CHECK_RET(drain_signalfd(sfd), 0, "drain the second signal");
+    CHECK(n == 1 && out[0].events == EPOLLIN && out[0].data.u64 == ev.data.u64,
+          "a new signal delivers EPOLLIN with the original registration data");
+    CHECK_RET(drain_signalfd(sfd), 0, "drain the thread-directed signal");
+    close(done_pipe[0]);
+    close(done_pipe[1]);
+    close(release_pipe[0]);
+    close(release_pipe[1]);
 
     /* The level-triggered interest is queued again and stale after the drain
      * above, so a forked child polling epfd exercises the inherited case. */
@@ -232,8 +236,7 @@ int main(void)
     CHECK(n == 1 && (out[0].events & EPOLLIN) != 0, "the delivered event after fork is EPOLLIN");
     CHECK_RET(drain_signalfd(sfd), 0, "drain the final signal");
 
-    /* Edge-triggered signalfd interest: the owner waiter refreshes the
-     * consumed lease after each notification and receives the next signal. */
+    /* One persistent edge-triggered interest observes successive signals. */
     int et_epfd = epoll_create1(0);
     CHECK(et_epfd >= 0, "epoll_create1 for the edge signalfd");
     struct epoll_event et_ev = { .events = EPOLLIN | EPOLLET, .data.u64 = 0x63 };
@@ -338,6 +341,39 @@ int main(void)
     close(nested_et_inner);
 
     close(epfd);
+    check_signalfd_copy_fault(sfd, mask);
     close(sfd);
     TEST_DONE();
+}
+
+static void check_signalfd_copy_fault(int sfd, sigset_t mask)
+{
+    size_t page = getpagesize();
+    char *pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED, "map two pages for signalfd records");
+    if (pages == MAP_FAILED)
+        return;
+
+    char *guard = pages + page;
+    CHECK_RET(mprotect(guard, page, PROT_NONE), 0, "protect the second record");
+    CHECK_RET(sigaddset(&mask, SIGUSR2), 0, "include a second distinct signal");
+    CHECK_RET(pthread_sigmask(SIG_BLOCK, &mask, NULL), 0, "block both signals");
+    CHECK_RET(signalfd(sfd, &mask, SFD_NONBLOCK), sfd, "read both signals via signalfd");
+    CHECK_RET(raise(SIGUSR1), 0, "queue the first record");
+    CHECK_RET(raise(SIGUSR2), 0, "queue the second record");
+
+    struct signalfd_siginfo *first = (void *)(guard - sizeof(*first));
+    CHECK_RET(read(sfd, first, 2 * sizeof(*first)), sizeof(*first),
+              "a second copy fault returns one complete record");
+    CHECK(first->ssi_signo == SIGUSR1, "the first record contains SIGUSR1");
+    sigset_t pending;
+    CHECK(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2) == 0,
+          "SIGUSR2 is not merely hidden by the signalfd mask");
+    CHECK_ERR(read(sfd, first, sizeof(*first)), EAGAIN, "the faulting second signal was dequeued");
+
+    CHECK_RET(raise(SIGUSR1), 0, "queue a record for the first-copy fault");
+    CHECK_ERR(read(sfd, guard, sizeof(*first)), EFAULT, "a first copy fault returns EFAULT");
+    CHECK_ERR(read(sfd, first, sizeof(*first)), EAGAIN, "the faulting first signal was dequeued");
+    CHECK_CLEANUP(munmap(pages, 2 * page) == 0, "unmap the signalfd record pages");
 }

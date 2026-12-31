@@ -475,25 +475,18 @@ poll 边界通过 `poll_interrupt()` 消费该状态并返回类型化的 `Inter
 |-------------|---------|-----------|---------|
 | `waitpid` | 子进程未退出 | `block_on_user(wait_future)` | SIGCHLD |
 | `futex` | 互斥锁/条件变量 | `block_on_user_timeout(futex_future)` | 任意可递达信号 |
-| `read` (pipe) | 同步读取返回 `EAGAIN` | `block_on_user(poll_io_with_wake(...))` 慢路径 | 可递达信号或 I/O readiness |
+| `read` (pipe) | 同步读取返回 `EAGAIN` | `wait_for_pipe` → `wait_until_registered` | 可递达信号或 I/O readiness |
 | `sigtimedwait` | 无匹配 pending signal | `block_on_user(signal_future)` | 目标信号 |
 
 当子进程也因同一 bug 而挂起时，父进程在 `waitpid` 中永远等不到子进程退出——而子进程恰好在等某个信号来唤醒自己。系统形成死锁循环。
 
 ### 与 I/O readiness 的配合
 
-普通 pipe `read`/`write` 先同步执行一次数据操作：就绪时直接返回，不创建
-`LocalExecutor` 或 registration。只有同步尝试得到 `EAGAIN`，才进入下述 I/O
-future 慢路径。这样保留 Linux 的同步 I/O 快路径，同时避免在 pipe 内再增加一套
-与 `PollSet` 竞争 waiter 选择权的等待队列。
+普通 pipe `read`/`write` 先同步尝试数据操作。已经就绪就直接返回，非阻塞且没有进展则返回 `EAGAIN`。需要阻塞时，`wait_for_pipe` 在进入 Parking 之前把本次消费端点挂到管道源上，再绑定调度器给出的精确 `WaitQueueWakeToken`。若通知先于令牌到达，本次不睡，重新检查条件。这条路径不需要 `LocalExecutor`。观察端收到 `EPOLLEXCLUSIVE` 提示并不等于有人取走数据，所以直接读者有独立的唤醒名额。
 
-I/O future 持有类型化 `PollRegistrar`，并通过
-`Pollable::register_shared()` 或 `register_exclusive()` 获取精确可取消的
-registration lease；设备或 task-context service 在 readiness 变化后调用
-`PollSet::wake()`。信号路径不能依赖 I/O 最终完成，因此仍必须直接唤醒目标
-scheduler thread。`poll_io_with_wake()` 在注册后再次尝试 I/O；统一的 `block_on_user()`
-poll 边界随后检查 interruption。park 入口又在 WaitQueue 谓词内复查 sticky
-interruption，从而闭合“状态变化发生在第一次检查与注册之间”的竞态窗口。
+其它共享等待用 `axpoll::wait_for`，由 `Query` 在各源登记并复核。`Subscription` 表示一次可撤销的登记，超时、信号和正常返回都释放它。`epoll_wait` 每轮通过 `Waiter` 仲裁选中和撤销；先被选中的等待者必须复核候选，即使定时器已经返回。详见[就绪与候选交付设计](../../../docs/design/axpoll-linux-waitqueue.md)。
+
+信号不能依赖 I/O 最终完成。信号发送者先发布可持续观察的中断原因，再直接唤醒目标线程。管道把中断作为等待条件之一；使用 `block_on_user()` 的路径在 Future 尚未完成时检查中断，进入 park 时再次核对。排查挂起应分别核对资源发布、订阅选择和这一代 park 的结果。
 
 ### 修复演进历史
 
@@ -527,7 +520,7 @@ interruption，从而闭合“状态变化发生在第一次检查与注册之�
 |------|------|
 | `components/ax-task/src/executor/*` | `LocalExecutor` 与 generation-valid waker |
 | `components/ax-task/src/wait_queue.rs` | prepare/publish/commit park 与 wake |
-| `kernels/starryos/kernel/src/task/future.rs` | `block_on_user`、`block_on_user_timeout`、`poll_io_with_wake` |
+| `kernels/starry/src/task/future.rs` | `block_on_user`、`block_on_user_timeout`、`poll_io` |
 | `kernels/starryos/kernel/src/task/scheduler_task.rs` | Starry interruption bit + `ThreadWakeHandle` |
 | `kernels/starryos/kernel/src/task/signal.rs` | `send_signal_to_process` — 信号入队 + 唤醒目标 |
 | `kernels/starryos/kernel/src/task/user.rs` | syscall 返回路径的 signal drain loop |

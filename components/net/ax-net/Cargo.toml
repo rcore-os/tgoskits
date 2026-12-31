@@ -11,9 +11,8 @@ license.workspace = true
 # Run-bound RX delivery observation for the ArceOS network test.
 irq-test = []
 host-test = [
-    "ax-irq/host-test",
     "ax-time/host-test",
-    "axpoll-set/host-test",
+    "axpoll/host-test",
     "ax-sync/host-test",
     "ax-task/host-test",
 ]
@@ -26,10 +25,8 @@ ax-time.workspace = true
 async-channel = { version = "2.5", default-features = false }
 async-trait = "0.1"
 ax-io = { workspace = true }
-ax-irq.workspace = true
 ax-lazyinit.workspace = true
 axpoll = { workspace = true }
-axpoll-set.workspace = true
 ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 ax-task.workspace = true
 bitflags.workspace = true

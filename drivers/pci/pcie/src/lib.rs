@@ -21,7 +21,8 @@ pub use mmio_api::{MapError, Mmio, MmioAddr, MmioOp};
 pub use msix::{MsiMessage, MsixError, MsixTableEntry, MsixTableInfo, MsixTableRegion};
 pub use rdif_pcie::{Interface as Controller, PciMem32, PciMem64, PcieController};
 pub use root::{
-    EnumeratedEndpoint, PciIntxRoute, enumerate_by_controller, enumerate_by_controller_skipping,
-    enumerate_by_controller_with_info,
+    EnumeratedEndpoint, PciFunction, PciIntxRoute, enumerate_by_controller,
+    enumerate_by_controller_skipping, enumerate_by_controller_with_info,
+    enumerate_observing_functions,
 };
 pub use types::*;

@@ -1287,6 +1287,12 @@ def _references_runtime_input(case: _RuntimeCase, changed: Path, workspace_root:
             pending.append(source.parent / entry)
         for entry in document.get("vm_configs", []):
             pending.append(workspace_root / str(entry).replace("${workspace}/", ""))
+        # Preflight argv is workspace-relative. Include the script's adjacent
+        # policy files, but not unrelated cases in subdirectories below it.
+        for argument in document.get("qemu_preflight", []):
+            tool = workspace_root / argument
+            if tool.parent == changed.parent and tool.is_file():
+                return True
         probe = document.get("host_http_probe", {}).get("probe_script")
         if probe:
             pending.append(source.parent / probe)

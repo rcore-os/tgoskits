@@ -207,16 +207,9 @@ impl OpaquePath {
     }
 }
 
-impl axpoll::Pollable for OpaquePath {
-    fn poll(&self) -> axpoll::IoEvents {
+impl axpoll::Readiness for OpaquePath {
+    fn poll_ready(&self, _: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
     }
 }
 

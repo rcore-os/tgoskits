@@ -9,8 +9,7 @@ use core::{
 use alsa_pcm_uapi::{Info, SwParams, Timespec};
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use bytemuck::Zeroable;
 use linux_raw_sys::general::{O_ACCMODE, O_NONBLOCK, O_RDONLY, O_WRONLY};
 use rdif_audio::{Config, Direction, Error, Finish, Run, StreamInfo};
@@ -23,7 +22,7 @@ use crate::{
     sync::Mutex,
     task::{
         UserTaskRef, current_user_task,
-        future::{UserWaitOutcome, block_on_user, poll_exclusive},
+        future::{UserWaitOutcome, block_on_user, try_poll_shared},
     },
 };
 
@@ -213,9 +212,9 @@ struct Stream {
     group: usize,
     busy: AtomicBool,
     session: Mutex<Session>,
-    openers: PollSet,
-    pollers: PollSet,
-    transfers: PollSet,
+    openers: Source,
+    pollers: Source,
+    transfers: Source,
 }
 
 impl Stream {
@@ -226,9 +225,9 @@ impl Stream {
             group,
             busy: AtomicBool::new(false),
             session: Mutex::new(Session::new()),
-            openers: PollSet::new(),
-            pollers: PollSet::new(),
-            transfers: PollSet::new(),
+            openers: Source::new(),
+            pollers: Source::new(),
+            transfers: Source::new(),
         }
     }
 
@@ -245,16 +244,21 @@ impl Stream {
     }
 
     fn wake(&self) {
-        // SAFETY: task context, with no session or queue lock held. Waiters
-        // recheck their own availability threshold and current PCM generation.
-        unsafe {
-            self.pollers.wake_all(PCM_EVENTS);
-            self.transfers.wake_all(PCM_EVENTS);
+        // The IRQ worker must never block behind a control request.
+        let disconnected = self
+            .session
+            .try_lock()
+            .is_some_and(|s| s.state == State::Disconnected);
+        if disconnected {
+            self.pollers.notify_all(PCM_EVENTS);
+        } else {
+            self.pollers.notify(PCM_EVENTS);
         }
+        self.transfers.notify(PCM_EVENTS);
     }
 
     fn reserve(&self, current: &UserTaskRef, nonblocking: bool) -> StarryResult {
-        let attempt = poll_exclusive(
+        let attempt = try_poll_shared(
             || {
                 if self
                     .busy
@@ -270,14 +274,9 @@ impl Stream {
                     Poll::Pending
                 }
             },
-            |registrar| {
-                // SAFETY: task context; registration is followed by another reservation attempt.
-                unsafe {
-                    registrar.register_exclusive(&self.openers, IoEvents::OUT | IoEvents::ERR)
-                };
-            },
+            |q| q.watch(&self.openers, IoEvents::OUT | IoEvents::ERR),
         );
-        wait_result(block_on_user(current, attempt))
+        wait_result(block_on_user(current, attempt))?
     }
 }
 
@@ -314,6 +313,7 @@ impl DeviceDriver for AudioNode {
             stream.reserve(current, flags & O_NONBLOCK != 0)?;
         }
         Ok(DeviceOpenAction::Session(Arc::new(AudioFile {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             card: self.card.clone(),
             stream: self.stream.clone(),
@@ -322,6 +322,7 @@ impl DeviceDriver for AudioNode {
 }
 
 struct AudioFile {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     card: Arc<Card>,
     stream: Option<Arc<Stream>>,
@@ -350,14 +351,10 @@ impl Drop for AudioFile {
             if released {
                 stream.busy.store(false, Ordering::Release);
             }
-            // SAFETY: final close published the released or disconnected state
-            // and dropped the session lock before waking task-context openers.
-            unsafe {
-                if released {
-                    stream.openers.wake(IoEvents::OUT);
-                } else {
-                    stream.openers.wake_all(IoEvents::ERR);
-                }
+            if released {
+                stream.openers.notify(IoEvents::OUT);
+            } else {
+                stream.openers.notify_all(IoEvents::ERR);
             }
             stream.wake();
         }
@@ -388,17 +385,14 @@ impl AudioFile {
         current: &UserTaskRef,
         mut operation: impl FnMut() -> StarryResult<T>,
     ) -> StarryResult<T> {
-        let attempt = poll_exclusive(
+        let attempt = try_poll_shared(
             || match operation() {
                 Err(error) if error.is_would_block() && !self.nonblocking() => Poll::Pending,
                 result => Poll::Ready(result),
             },
-            |registrar| {
-                // SAFETY: the future registers in task context and rechecks before parking.
-                unsafe { registrar.register_exclusive(&stream.transfers, PCM_EVENTS) };
-            },
+            |q| q.watch(&stream.transfers, PCM_EVENTS),
         );
-        wait_result(block_on_user(current, attempt))
+        wait_result(block_on_user(current, attempt))?
     }
 
     fn transfer(
@@ -570,6 +564,10 @@ fn transfer_count(
 }
 
 impl FileLike for AudioFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }
@@ -634,11 +632,12 @@ impl FileLike for AudioFile {
     }
 }
 
-impl Pollable for AudioFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for AudioFile {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
         let Some(stream) = &self.stream else {
             return IoEvents::empty();
         };
+        q.watch(&stream.pollers, PCM_EVENTS);
         let ready = if stream.info.direction == Direction::Capture {
             IoEvents::IN | IoEvents::RDNORM
         } else {
@@ -652,22 +651,6 @@ impl Pollable for AudioFile {
             State::Draining if stream.info.direction == Direction::Capture => ready,
             _ if session.available >= session.sw.avail_min => ready,
             _ => IoEvents::empty(),
-        }
-    }
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if let Some(stream) = &self.stream {
-            // SAFETY: delegated registration preserves the caller's task context.
-            unsafe { sink.register_shared(&stream.pollers, events) };
-        }
-    }
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(stream) = &self.stream {
-            // SAFETY: delegated registration preserves the caller's task context.
-            unsafe { sink.register_exclusive(&stream.pollers, events) };
         }
     }
 }

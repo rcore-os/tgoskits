@@ -8,9 +8,10 @@ use ax_fs_ng::{
     FileTime, TimeUpdate,
     fops::{DirHandle, OpenEntry, OpenOptions},
 };
-use ax_io::{PollState, SeekFrom};
+use ax_io::SeekFrom;
+use axpoll::{IoEvents, Query, Readiness};
 
-use super::fd_ops::{FileLike, get_file_like};
+use super::fd_ops::{FileLike, OpenFile, get_file_like};
 use crate::{PosixError, PosixResult, ctypes, sync::Mutex, utils::char_ptr_to_str};
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
@@ -128,14 +129,11 @@ impl File {
     }
 
     fn add_to_fd_table(self) -> PosixResult<c_int> {
-        super::fd_ops::add_file_like(Arc::new(self))
+        super::fd_ops::add_file_like(self)
     }
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        let f = super::fd_ops::get_file_like(fd)?;
-        f.into_any()
-            .downcast::<Self>()
-            .map_err(|_| PosixError::EINVAL)
+    fn from_fd(fd: c_int) -> PosixResult<Arc<OpenFile<Self>>> {
+        OpenFile::lookup(fd, PosixError::EINVAL)
     }
 }
 
@@ -147,18 +145,21 @@ impl Directory {
     }
 
     fn add_to_fd_table(self) -> PosixResult<c_int> {
-        super::fd_ops::add_file_like(Arc::new(self))
+        super::fd_ops::add_file_like(self)
     }
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        let f = super::fd_ops::get_file_like(fd)?;
-        f.into_any()
-            .downcast::<Self>()
-            .map_err(|_| PosixError::ENOTDIR)
+    fn from_fd(fd: c_int) -> PosixResult<Arc<OpenFile<Self>>> {
+        OpenFile::lookup(fd, PosixError::ENOTDIR)
     }
 
     fn dir_handle(&self) -> DirHandle {
         self.inner.lock().dir_handle()
+    }
+}
+
+impl Readiness for File {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.inner.lock().poll_ready(q)
     }
 }
 
@@ -176,21 +177,14 @@ impl FileLike for File {
         Ok(metadata_to_stat(metadata))
     }
 
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: true,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
-    }
-
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
         Ok(())
+    }
+}
+
+impl Readiness for Directory {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
+        IoEvents::IN | IoEvents::RDNORM
     }
 }
 
@@ -205,19 +199,6 @@ impl FileLike for Directory {
 
     fn stat(&self) -> PosixResult<ctypes::stat> {
         Ok(metadata_to_stat(self.inner.lock().get_attr()?))
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: false,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
     }
 
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
@@ -252,13 +233,6 @@ fn flags_to_options(flags: c_int, _mode: ctypes::mode_t) -> OpenOptions {
     options
 }
 
-fn dir_handle_for_at(dirfd: c_int, path: &str) -> PosixResult<Option<DirHandle>> {
-    if path.starts_with('/') || dirfd == AT_FDCWD {
-        return Ok(None);
-    }
-    Ok(Some(Directory::from_fd(dirfd)?.dir_handle()))
-}
-
 /// Open a file or directory relative to `dirfd` and insert it into the file
 /// descriptor table.
 pub fn sys_openat(
@@ -274,11 +248,36 @@ pub fn sys_openat(
         let filename = filename?;
         let dir = dir_handle_for_at(dirfd, filename)?;
         let directory_only = (flags as u32) & ctypes::O_DIRECTORY != 0;
-        match ax_fs_ng::fops::open_at(dir.as_ref(), filename, &options, directory_only)? {
+        match ax_fs_ng::fops::open_at(dir.as_deref(), filename, &options, directory_only)? {
             OpenEntry::File(file) => File::new(file).add_to_fd_table(),
             OpenEntry::Directory(dir) => Directory::new(dir).add_to_fd_table(),
         }
     })
+}
+
+// The VFS handle pins a location, not the opened directory watched by epoll.
+struct DirectoryBase {
+    handle: DirHandle,
+    _file: Arc<OpenFile<Directory>>,
+}
+
+fn dir_handle_for_at(dirfd: c_int, path: &str) -> PosixResult<Option<DirectoryBase>> {
+    if path.starts_with('/') || dirfd == AT_FDCWD {
+        return Ok(None);
+    }
+    let file = Directory::from_fd(dirfd)?;
+    Ok(Some(DirectoryBase {
+        handle: file.dir_handle(),
+        _file: file,
+    }))
+}
+
+impl core::ops::Deref for DirectoryBase {
+    type Target = DirHandle;
+
+    fn deref(&self) -> &DirHandle {
+        &self.handle
+    }
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -340,10 +339,14 @@ pub fn sys_lseek(fd: c_int, offset: ctypes::off_t, whence: c_int) -> ctypes::off
             2 => SeekFrom::End(offset as _),
             _ => return Err(PosixError::EINVAL),
         };
-        if let Ok(file) = File::from_fd(fd) {
+        let owner = get_file_like(fd)?;
+        let file: &dyn core::any::Any = owner.file();
+        if let Some(file) = file.downcast_ref::<File>() {
             return Ok(file.inner.lock().seek(pos)?);
         }
-        let dir = Directory::from_fd(fd)?;
+        let dir = file
+            .downcast_ref::<Directory>()
+            .ok_or(PosixError::ENOTDIR)?;
         Ok(dir.inner.lock().seek(pos)?)
     })
 }
@@ -508,7 +511,7 @@ pub unsafe fn sys_fstatat(
             } else {
                 let dir = dir_handle_for_at(dirfd, path)?;
                 let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-                metadata_to_stat(ax_fs_ng::api::metadata_at(dir.as_ref(), path, follow)?)
+                metadata_to_stat(ax_fs_ng::api::metadata_at(dir.as_deref(), path, follow)?)
             }
         };
 
@@ -535,7 +538,7 @@ pub fn sys_renameat(
         let new_path = new_path?;
         let old_dir = dir_handle_for_at(olddirfd, old_path)?;
         let new_dir = dir_handle_for_at(newdirfd, new_path)?;
-        ax_fs_ng::api::rename_at(old_dir.as_ref(), old_path, new_dir.as_ref(), new_path)?;
+        ax_fs_ng::api::rename_at(old_dir.as_deref(), old_path, new_dir.as_deref(), new_path)?;
         Ok(0)
     })
 }
@@ -555,7 +558,7 @@ pub fn sys_mkdirat(dirfd: c_int, path: *const c_char, mode: ctypes::mode_t) -> c
     syscall_body!(sys_mkdirat, {
         let path = path?;
         let dir = dir_handle_for_at(dirfd, path)?;
-        ax_fs_ng::api::create_dir_at(dir.as_ref(), path)?;
+        ax_fs_ng::api::create_dir_at(dir.as_deref(), path)?;
         Ok(0)
     })
 }
@@ -571,9 +574,9 @@ pub fn sys_unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
         let path = path?;
         let dir = dir_handle_for_at(dirfd, path)?;
         if flags & AT_REMOVEDIR != 0 {
-            ax_fs_ng::api::remove_dir_at(dir.as_ref(), path)?;
+            ax_fs_ng::api::remove_dir_at(dir.as_deref(), path)?;
         } else {
-            ax_fs_ng::api::remove_file_at(dir.as_ref(), path)?;
+            ax_fs_ng::api::remove_file_at(dir.as_deref(), path)?;
         }
         Ok(0)
     })

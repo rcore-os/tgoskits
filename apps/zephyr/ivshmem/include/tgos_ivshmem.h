@@ -64,8 +64,9 @@ void tgos_ivshmem_close(void);
  * Send one record on the legacy two-peer session.
  *
  * timeout_ms == 0 is nonblocking. timeout_ms > 0 bounds the wait in
- * milliseconds. timeout_ms < 0 waits indefinitely and must be used only when
- * the application explicitly permits waiting for a peer that may not start.
+ * milliseconds. timeout_ms < 0 waits indefinitely with notifications enabled.
+ * If notifications are disabled and the operation would need to wait, a
+ * negative timeout returns -EINVAL to prevent unbounded polling.
  *
  * @return 0 on success, -EAGAIN if the peer is not ready or the timeout
  *         expires, -EMSGSIZE for len > TGOS_IVSHMEM_MAX_RECORD_BYTES, -EPIPE when

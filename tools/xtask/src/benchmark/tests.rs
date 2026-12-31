@@ -113,6 +113,12 @@ fn typed_backends_and_side_effect_policy_share_one_catalog() {
     assert_eq!(*program, "tests/benchmarks/arceos/component-bench/run.sh");
     assert_eq!(render_script_args(args), "board load --raw");
 
+    let plan = execute_plan("--os axvisor --test ivshmem");
+    let BenchmarkBackend::Axbuild(args) = &plan.backend else {
+        panic!("expected an axbuild backend");
+    };
+    assert!(args.ends_with(&["--test-case", "ivshmem-benchmark,ivshmem-latency"]));
+
     let plan = execute_plan("--os starry --test block-rw");
     let args = board_args(&plan);
     assert_board(

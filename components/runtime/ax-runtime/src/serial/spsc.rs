@@ -86,6 +86,12 @@ pub(crate) struct Consumer<T> {
 }
 
 impl<T> Consumer<T> {
+    pub(crate) fn observer(&self) -> Observer<T> {
+        Observer {
+            ring: self.ring.clone(),
+        }
+    }
+
     pub(crate) fn pop(&mut self) -> Option<T> {
         let head = self.ring.head.load(Ordering::Relaxed);
         if head == self.ring.tail.load(Ordering::Acquire) {
@@ -118,6 +124,17 @@ impl<T> Consumer<T> {
 
     pub(crate) fn clear(&mut self) {
         while self.pop().is_some() {}
+    }
+}
+
+/// Read-only occupancy snapshot, never a reservation or access to a slot.
+pub(crate) struct Observer<T> {
+    ring: Arc<Ring<T>>,
+}
+
+impl<T> Observer<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ring.head.load(Ordering::Acquire) == self.ring.tail.load(Ordering::Acquire)
     }
 }
 

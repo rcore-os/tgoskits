@@ -87,14 +87,15 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, Ipv4Addr},
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    task::Waker,
     time::Duration,
 };
 
 use ax_lazyinit::{LazyLock, OnceLock};
 use ax_sync::Mutex;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_task::sync::WaitQueue;
+use axpoll::{IoEvents, Source};
 pub use error::{NetError, NetResult};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -166,10 +167,14 @@ static PROTOCOL_POLL: ProtocolPollRuntime = ProtocolPollRuntime::new();
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static PROTOCOL_EXECUTOR: Mutex<Option<ax_task::thread::ThreadHandle>> = Mutex::new(None);
 static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
-type DeferredPollEntry = (Arc<PollSet>, IoEvents);
+enum DeferredPollEntry {
+    Ready(Arc<Source>, IoEvents),
+    Protocol(Arc<readiness::ProtocolWake>),
+    Dns(Arc<DnsCompletion>),
+}
 static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
-static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
-    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
+static DEFERRED_POLL_WAKES: LazyLock<Mutex<alloc::collections::VecDeque<DeferredPollEntry>>> =
+    LazyLock::new(|| Mutex::new_initialized(alloc::collections::VecDeque::new()));
 struct WifiInterfaceControl {
     ifname: alloc::string::String,
     device_index: usize,
@@ -205,78 +210,6 @@ fn next_wifi_connection_entropy() -> NetResult<[u8; 32]> {
         .expect("Wi-Fi entropy was initialized above")
         .lock()
         .next_connection_entropy())
-}
-
-pub(crate) struct DeferPollWake {
-    pub(crate) poll: Arc<PollSet>,
-    pub(crate) ready: IoEvents,
-}
-
-impl Wake for DeferPollWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        // smoltcp invokes socket wakers from the protocol executor after
-        // updating readiness. The socket set may still be locked there, so
-        // defer the actual PollSet wake to the protocol executor outer loop.
-        defer_poll_wake(self.poll.clone(), self.ready);
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ReadinessVersion(Arc<AtomicU64>);
-
-impl ReadinessVersion {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(0)))
-    }
-
-    pub(crate) fn publish(&self) {
-        // The protocol state change happens before this release operation;
-        // polling observes both through `current` before reporting readiness.
-        self.0.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn current(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-pub(crate) struct SocketDeferPollWake {
-    poll: Arc<PollSet>,
-    ready: IoEvents,
-    readiness_version: ReadinessVersion,
-}
-
-impl SocketDeferPollWake {
-    pub(crate) fn new(
-        poll: Arc<PollSet>,
-        ready: IoEvents,
-        readiness_version: ReadinessVersion,
-    ) -> Self {
-        Self {
-            poll,
-            ready,
-            readiness_version,
-        }
-    }
-}
-
-impl Wake for SocketDeferPollWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.readiness_version.publish();
-        defer_poll_wake(self.poll.clone(), self.ready);
-    }
-}
-
-pub(crate) const fn receive_starts_next_edge(consumed: usize, remaining: usize) -> bool {
-    consumed != 0 && remaining == 0
 }
 
 const DHCP_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -788,33 +721,62 @@ pub(crate) fn flush_egress() {
     PROTOCOL_POLL.wait_for_completion(generation);
 }
 
-pub(crate) fn defer_poll_wake(poll: Arc<PollSet>, ready: IoEvents) {
-    // `PollSet::wake` runs registered wakers that may re-enter service/socket/
-    // device code. Producers run in hard-IRQ context (device RX/TX) and in
-    // task context while the socket-set lock is still held (smoltcp waker
-    // handoff, ingress drain), so readiness fan-out must never run here: only
-    // queue the wake, and let `drain_deferred_poll_wakes` deliver it from the
-    // protocol executor outer loop with all network locks dropped.
-    DEFERRED_POLL_WAKES.lock().push((poll, ready));
-    if !DEFERRED_POLL_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+pub(crate) fn defer_poll_wake(poll: Arc<Source>, ready: IoEvents) {
+    enqueue_poll_wake(DeferredPollEntry::Ready(poll, ready));
+}
+
+/// Queues a readiness wake for later delivery. `Source` dispatch runs the
+/// registered wakers, and those may re-enter service/socket/device code.
+/// Producers run in hard-IRQ context (device RX/TX) and in task context while
+/// the socket-set lock is still held (smoltcp waker handoff, ingress drain),
+/// so readiness fan-out must never run here: only queue the wake, and let
+/// `drain_deferred_poll_wakes` deliver it from the protocol executor outer
+/// loop with all network locks dropped.
+fn enqueue_poll_wake(entry: DeferredPollEntry) {
+    let schedule = {
+        let mut wakes = DEFERRED_POLL_WAKES.lock();
+        wakes.push_back(entry);
+        !DEFERRED_POLL_WAKE_PENDING.swap(true, Ordering::AcqRel)
+    };
+    if schedule {
         PROTOCOL_POLL.schedule();
     }
 }
 
 fn drain_deferred_poll_wakes() {
     loop {
-        let wakes = {
+        // Leave the backing storage with the producer. Taking the whole
+        // collection would allocate again on every steady-state wake.
+        let batch: [_; 16] = {
             let mut wakes = DEFERRED_POLL_WAKES.lock();
             if wakes.is_empty() {
                 DEFERRED_POLL_WAKE_PENDING.store(false, Ordering::Release);
                 return;
             }
-            core::mem::take(&mut *wakes)
+            core::array::from_fn(|_| wakes.pop_front())
         };
-        for (poll, ready) in wakes {
+        for entry in batch.into_iter().flatten() {
+            let (poll, ready) = match entry {
+                DeferredPollEntry::Ready(poll, ready) => (poll, ready),
+                DeferredPollEntry::Dns(completion) => {
+                    completion.ready.store(true, Ordering::Release);
+                    completion.wait.notify_one();
+                    continue;
+                }
+                DeferredPollEntry::Protocol(wake) => {
+                    let Some(ready) = wake.rearm() else {
+                        continue;
+                    };
+                    ready
+                }
+            };
             // Readiness was published before the wake was deferred, and no
             // service/socket/device locks are held while draining.
-            unsafe { poll.wake(ready) };
+            if ready.intersects(IoEvents::HUP | IoEvents::ERR | IoEvents::RDHUP) {
+                poll.notify_all(ready);
+            } else {
+                poll.notify(ready);
+            }
         }
     }
 }
@@ -1135,47 +1097,55 @@ impl DnsSocketGuard {
         query_type: DnsQueryType,
         timeout: Duration,
     ) -> NetResult<Vec<IpAddr>> {
+        let completion = Arc::new(DnsCompletion {
+            ready: AtomicBool::new(false),
+            wait: WaitQueue::new(),
+        });
+        let waker = Waker::from(completion.clone());
         let query_handle = {
             let mut service = get_service();
             let mut sockets = SOCKET_SET.inner.lock();
-            sockets.get_mut::<dns::Socket>(self.0).start_query(
-                service.iface.context(),
-                name,
-                query_type,
-            )
-        }
-        .map_err(|err| match err {
-            StartQueryError::NoFreeSlot => NetError::ResourceBusy,
-            StartQueryError::InvalidName => NetError::InvalidInput,
-            StartQueryError::NameTooLong => NetError::InvalidInput,
-        })?;
-
-        let start_time = ax_time::monotonic_time_nanos();
-        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        let deadline = start_time.saturating_add(timeout_ns);
-
-        loop {
-            request_poll();
-            match SOCKET_SET.with_socket_mut::<dns::Socket, _, _>(self.0, |socket| {
-                socket
-                    .get_query_result(query_handle)
-                    .map_err(|err| match err {
-                        GetQueryResultError::Pending => NetError::WouldBlock,
-                        GetQueryResultError::Failed => NetError::ConnectionRefused,
-                    })
-            }) {
-                Ok(addrs) => {
-                    return Ok(addrs.into_iter().map(IpAddr::from).collect());
-                }
-                Err(NetError::WouldBlock) => {
-                    if ax_time::monotonic_time_nanos() >= deadline {
-                        return Err(NetError::TimedOut);
+            let socket = sockets.get_mut::<dns::Socket>(self.0);
+            let handle = socket
+                .start_query(service.iface.context(), name, query_type)
+                .map_err(|err| match err {
+                    StartQueryError::NoFreeSlot => NetError::ResourceBusy,
+                    StartQueryError::InvalidName | StartQueryError::NameTooLong => {
+                        NetError::InvalidInput
                     }
-                    yield_network_thread();
-                }
-                Err(err) => return Err(err),
-            }
+                })?;
+            socket.register_query_waker(handle, &waker);
+            handle
+        };
+
+        request_poll();
+        completion
+            .wait
+            .wait_timeout_until(timeout, || completion.ready.load(Ordering::Acquire));
+        // Completion can race the timeout before its deferred wake is drained.
+        let result = SOCKET_SET.with_socket_mut::<dns::Socket, _, _>(self.0, |socket| {
+            socket.get_query_result(query_handle)
+        });
+        match result {
+            Ok(addrs) => Ok(addrs.into_iter().map(IpAddr::from).collect()),
+            Err(GetQueryResultError::Pending) => Err(NetError::TimedOut),
+            Err(GetQueryResultError::Failed) => Err(NetError::ConnectionRefused),
         }
+    }
+}
+
+struct DnsCompletion {
+    ready: AtomicBool,
+    wait: WaitQueue,
+}
+
+impl Wake for DnsCompletion {
+    fn wake(self: Arc<Self>) {
+        enqueue_poll_wake(DeferredPollEntry::Dns(self));
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.clone().wake();
     }
 }
 
@@ -1215,23 +1185,67 @@ pub(crate) fn ensure_loopback_service_for_test() {
 }
 
 #[cfg(test)]
-mod readiness_version_tests {
-    use super::{ReadinessVersion, receive_starts_next_edge};
+mod observations {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn readiness_wake_publishes_a_new_generation() {
-        let version = ReadinessVersion::new();
-        let before = version.current();
+    use axpoll::{IoEvents, Notify, Query, Readiness, Receipt, Role, Source, Subscriptions};
 
-        version.publish();
-
-        assert_eq!(version.current(), before.wrapping_add(1));
+    pub(crate) struct Observation {
+        counter: Arc<Counter>,
+        subscriptions: Subscriptions,
     }
 
-    #[test]
-    fn only_a_drained_receive_starts_the_next_readiness_edge() {
-        assert!(!receive_starts_next_edge(0, 0));
-        assert!(!receive_starts_next_edge(1, 1));
-        assert!(receive_starts_next_edge(1, 0));
+    impl Observation {
+        pub(crate) fn woke(&self) -> usize {
+            self.counter.deliveries.load(Ordering::Relaxed)
+        }
+    }
+
+    pub(crate) fn observe(socket: &impl Readiness, interests: IoEvents) -> Observation {
+        Observation::new(interests, |query| {
+            socket.poll_ready(query);
+        })
+    }
+
+    pub(crate) fn subscribe(source: &Source, interests: IoEvents) -> Observation {
+        Observation::new(interests, |query| query.watch(source, interests))
+    }
+
+    impl Observation {
+        fn new(interests: IoEvents, register: impl FnOnce(&mut Query<'_>)) -> Self {
+            let mut observer = Self {
+                counter: Arc::new(Counter {
+                    interests,
+                    deliveries: AtomicUsize::new(0),
+                }),
+                subscriptions: Subscriptions::default(),
+            };
+            let mut query = Query::observe(
+                interests,
+                Role::Shared,
+                true,
+                observer.counter.clone(),
+                &mut observer.subscriptions,
+            );
+            register(&mut query);
+            query.finish().unwrap();
+            observer
+        }
+    }
+
+    struct Counter {
+        interests: IoEvents,
+        deliveries: AtomicUsize,
+    }
+
+    impl Notify for Counter {
+        fn notify(&self, events: IoEvents, _: bool) -> Receipt {
+            if !events.intersects(self.interests) {
+                return Receipt::Skipped;
+            }
+            self.deliveries.fetch_add(1, Ordering::Relaxed);
+            Receipt::Delivered
+        }
     }
 }

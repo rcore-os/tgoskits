@@ -282,6 +282,9 @@ pub fn init_module(elf: &[u8], params: Option<&str>) -> StarryResult<()> {
         return Err(StarryError::AlreadyExists);
     }
 
+    #[cfg(starry_kexec)]
+    crate::kexec::admit_module_activation()?;
+
     let ret = owner
         .call_init()
         .map_err(|err| linux_code_to_starry_error(err.code()))?;

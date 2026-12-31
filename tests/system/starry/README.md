@@ -56,9 +56,11 @@ cargo xtask starry test board --board orangepi-5-plus --list
 cargo xtask starry test board --board orangepi-5-plus -c exec-cache,pwm-sysfs --server <host> --port <port>
 ```
 
-AArch64 默认执行 13 个外层用例，实际启动 QEMU 15 次。其中 `qemu/system` 包括常规测试、使用 `icount` 的性能计数器测试、根文件系统扩容、只读挂载和两次额外的 FAT 根文件系统启动，共 6 次。持续集成还会另行构建并启动一次内核自测程序。
+AArch64 默认执行 17 个外层用例，实际启动 QEMU 19 次。其中 `qemu/system` 包括常规测试、使用 `icount` 的性能计数器测试、根文件系统扩容、只读挂载和两次额外的 FAT 根文件系统启动，共 6 次。持续集成还会另行构建并启动一次内核自测程序。
 
-同一架构按完整编译配置复用内核。AArch64 的 12 个外层用例共享 `qemu/standard` 内核，独占处理器检查与 PID 1 检查共用一次启动。只有 `qemu/minimal` 需要关闭默认功能来验证缺少相应能力时的行为。四个 PID 1 场景分别加载静态链接的 `/init`，无需磁盘。需要真实文件系统的场景仍使用隔离的磁盘副本。
+同一架构按完整编译配置复用内核。AArch64 的 16 个外层用例共享 `qemu/standard` 内核，独占处理器检查与 PID 1 检查共用一次启动。只有 `qemu/minimal` 需要关闭默认功能来验证缺少相应能力时的行为。四个 PID 1 场景分别加载静态链接的 `/init`，无需磁盘。需要真实文件系统的场景仍使用隔离的磁盘副本。
+
+`kexec-abi`、`kexec-its`、`kexec-unsupported` 和 `kexec-two-hop` 复用标准冷启动内核。前者验证系统调用，中间两项需要不同设备拓扑，最后一项由 PID 1 连续交接两次，因此各自启动一次 QEMU。RISC-V64 没有 ITS，运行其余三项。
 
 功能测试保留各架构的完整 LTP 清单。八项并发测试的完整轮次由夜间应用 `stress/system-concurrency` 执行。手动复现使用 `cargo xtask starry app qemu -t stress/system-concurrency --arch riscv64`。性能测量由 `benchmark/` 入口执行。`perf-*` 中的计数器、采样和事件检查继续参加功能验证。
 

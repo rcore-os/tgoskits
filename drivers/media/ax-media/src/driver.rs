@@ -4,7 +4,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::any::Any;
 
 use ax_sync::Mutex;
-use axpoll_set::PollSet;
+use axpoll::Source;
 
 use crate::{
     Result,
@@ -45,7 +45,7 @@ pub trait V4L2DriverOps: Send + Sync + IoctlOps + LegacyIoctlOps {
     }
 
     /// 获取 vb2 唤醒源。
-    fn vb_poll_set(&self) -> Option<Arc<PollSet>> {
+    fn vb_poll_set(&self) -> Option<Arc<Source>> {
         None
     }
 

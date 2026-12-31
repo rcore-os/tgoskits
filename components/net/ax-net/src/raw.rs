@@ -36,13 +36,11 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU8,
     sync::atomic::{AtomicBool, Ordering},
-    task::Waker,
 };
 
 use ax_io::prelude::*;
 use ax_sync::{RawSpinLock, RawSpinRwLock};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 pub use smoltcp::wire::{IpProtocol, IpVersion};
 use smoltcp::{
     iface::SocketHandle,
@@ -52,14 +50,15 @@ use smoltcp::{
 };
 
 use crate::{
-    ConnectStatus, DeferPollWake, NetError, NetResult, RecvFlags, RecvOptions, SOCKET_SET,
-    SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketOps,
+    ConnectStatus, NetError, NetResult, RecvFlags, RecvOptions, SOCKET_SET, SendFlags, SendOptions,
+    Shutdown, SocketAddrEx, SocketOps,
     config::{DeviceBinding, InterfaceId},
     consts::{RAW_RX_BUF_LEN, RAW_TX_BUF_LEN},
     general::GeneralOptions,
     get_control, interface_by_id,
     ip_tos::apply_ip_tos,
     options::{Configurable, DEFAULT_IP_TTL, GetSocketOption, SetSocketOption},
+    readiness::{Protocol, ProtocolBinding},
     request_poll,
 };
 
@@ -120,7 +119,8 @@ pub struct RawSocket {
     /// Shared socket options and blocking helpers.
     general: GeneralOptions,
     /// Multiplexes protocol and timer wakeups to owned poll registrations.
-    poll_state: Arc<PollSet>,
+    poll_state: Arc<Source>,
+    binding: ProtocolBinding,
 }
 
 impl RawSocket {
@@ -145,13 +145,15 @@ impl RawSocket {
         };
         let general = GeneralOptions::new(socket_type, 2, u8::from(ip_protocol) as i32);
         general.set_device_binding(DeviceBinding::default());
+        let handle = SOCKET_SET.add(smol::Socket::new(
+            Some(ip_version),
+            Some(ip_protocol),
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; RAW_RX_BUF_LEN]),
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; RAW_TX_BUF_LEN]),
+        ));
+        let poll_state = Arc::new(Source::new());
         Self {
-            handle: SOCKET_SET.add(smol::Socket::new(
-                Some(ip_version),
-                Some(ip_protocol),
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; RAW_RX_BUF_LEN]),
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; RAW_TX_BUF_LEN]),
-            )),
+            handle,
             ip_version,
             mode,
             local_addr: RawSpinRwLock::new_initialized(None),
@@ -163,7 +165,13 @@ impl RawSocket {
             rx_closed: AtomicBool::new(false),
             tx_closed: AtomicBool::new(false),
             general,
-            poll_state: Arc::new(PollSet::new()),
+            binding: ProtocolBinding::new(
+                &mut SOCKET_SET.inner.lock(),
+                handle,
+                Protocol::Raw,
+                &poll_state,
+            ),
+            poll_state,
         }
     }
 
@@ -422,6 +430,8 @@ impl SocketOps for RawSocket {
         *self.local_addr.write() = Some(local);
         self.general.set_device_binding(binding);
         *self.peer_addr.write() = Some(remote);
+        // Reconnecting can expose a packet held by the previous peer filter.
+        self.poll_state.notify(IoEvents::IN);
         Ok(ConnectStatus::Connected)
     }
 
@@ -474,6 +484,7 @@ impl SocketOps for RawSocket {
             {
                 // The echo peer can differ from the route's local source on 127/8.
                 *self.loopback_rx.lock_irqsave() = Some((remote, reply));
+                crate::defer_poll_wake(self.poll_state.clone(), IoEvents::IN);
             }
             Ok(written)
         })?;
@@ -559,12 +570,17 @@ impl SocketOps for RawSocket {
         if how.has_write() {
             self.tx_closed.store(true, Ordering::Release);
         }
+        self.poll_state.notify_all(self.closed_events());
         Ok(())
     }
 }
 
-impl Pollable for RawSocket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for RawSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.poll_state,
+            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP,
+        );
         request_poll();
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
@@ -591,53 +607,25 @@ impl Pollable for RawSocket {
                     .as_ref()
                     .is_some_and(|(source, _)| self.source_matches_peer(*source)),
         );
-        events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        unsafe { sink.register_shared(&self.poll_state, events) };
-        self.arm_poll_sources(events);
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { sink.register_exclusive(&self.poll_state, events) };
-        self.arm_poll_sources(events);
+        events | self.closed_events()
     }
 }
 
 impl RawSocket {
-    fn arm_poll_sources(&self, events: IoEvents) {
-        self.with_smol_socket(|socket| {
-            if events.contains(IoEvents::IN) {
-                socket.register_recv_waker(&Waker::from(Arc::new(DeferPollWake {
-                    poll: self.poll_state.clone(),
-                    ready: IoEvents::IN,
-                })));
-            }
-            if events.contains(IoEvents::OUT) {
-                socket.register_send_waker(&Waker::from(Arc::new(DeferPollWake {
-                    poll: self.poll_state.clone(),
-                    ready: IoEvents::OUT,
-                })));
-            }
-        });
-        if events.intersects(IoEvents::IN | IoEvents::OUT) {
-            self.general
-                .register_waker(&Waker::from(Arc::new(DeferPollWake {
-                    poll: self.poll_state.clone(),
-                    ready: events,
-                })));
-        }
+    fn closed_events(&self) -> IoEvents {
+        let rx = self.rx_closed.load(Ordering::Acquire);
+        let tx = self.tx_closed.load(Ordering::Acquire);
+        let mut events = IoEvents::empty();
+        events.set(IoEvents::IN | IoEvents::RDHUP, rx);
+        events.set(IoEvents::OUT, tx);
+        events.set(IoEvents::HUP, rx && tx);
+        events
     }
 }
 
 impl Drop for RawSocket {
     fn drop(&mut self) {
-        self.shutdown(Shutdown::Both).ok();
+        self.binding.retire();
         SOCKET_SET.remove(self.handle);
     }
 }

@@ -19,7 +19,7 @@ use ax_media::{
     },
     videobuffer::{BufferState, VbMemOps},
 };
-use axpoll_set::PollSet;
+use axpoll::Source;
 use log::*;
 
 use crate::{FrameIntervals, UvcDevice, UvcHandle, VideoFormat};
@@ -61,13 +61,13 @@ impl<H: UvcHandle, M: VbMemOps + 'static> V4L2DriverOps for UvcDevice<H, M> {
         self.pool.num_buffers()
     }
 
-    fn vb_poll_set(&self) -> Option<Arc<PollSet>> {
+    fn vb_poll_set(&self) -> Option<Arc<Source>> {
         Some(self.pool.vb_poll_set().clone())
     }
 
     fn release(&self) {
         self.close_stream();
-        self.pool.streamoff();
+        self.pool.reset_stream();
         let _ = self.pool.reqbufs(0, &[]);
         let _ = self.handle.release_interface(self.vs_iface_num);
         let _ = self.handle.release_interface(self.vc_iface_num);
@@ -75,7 +75,7 @@ impl<H: UvcHandle, M: VbMemOps + 'static> V4L2DriverOps for UvcDevice<H, M> {
 
     fn close_owner(&self) {
         self.close_stream();
-        self.pool.streamoff();
+        self.pool.reset_stream();
         let _ = self.pool.reqbufs(0, &[]);
     }
 
@@ -427,7 +427,7 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
         }
         self.pool.streamon()?;
         if let Err(e) = self.start_streaming().map_err(|_| V4l2Error::Io) {
-            self.pool.streamoff();
+            self.pool.reset_stream();
             self.close_stream();
             return Err(e);
         }
@@ -439,7 +439,7 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
             return Err(V4l2Error::InvalidArgument);
         }
         self.close_stream();
-        self.pool.streamoff();
+        self.pool.reset_stream();
         Ok(())
     }
 

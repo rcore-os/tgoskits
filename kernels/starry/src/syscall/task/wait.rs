@@ -17,7 +17,7 @@ use crate::{
         PtraceWaitAction, PtraceWaitStop, ROOT_PID_NS, Tgid, Tid, TidNumber, current_pid_view,
         decode_wait_status, future::block_on_user, get_task_by_number, get_zombie_cred,
         is_reaped_process, is_zombie_clone_child, is_zombie_process, processes, reap_process,
-        traced_zombies_for, wait_on_pollset, zombie_wait_parent_tid,
+        traced_zombies_for, wait_on_source, zombie_wait_parent_tid,
     },
 };
 
@@ -490,11 +490,11 @@ pub fn sys_waitpid(
     let task = current;
     block_on_user(
         task,
-        wait_on_pollset(proc_data.child_exit_event(), || {
+        wait_on_source(proc_data.child_exit_event(), || {
             check_children().transpose()
         }),
     )
-    .into_result()?
+    .into_result()??
 }
 
 pub fn sys_waitid(
@@ -656,11 +656,11 @@ pub fn sys_waitid(
     let task = current;
     block_on_user(
         task,
-        wait_on_pollset(proc_data.child_exit_event(), || {
+        wait_on_source(proc_data.child_exit_event(), || {
             check_children().transpose()
         }),
     )
-    .into_result()?
+    .into_result()??
 }
 
 #[cfg(all(test, not(axtest)))]

@@ -5,7 +5,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::fmt::Debug;
 
-use axpoll::Pollable;
+use axpoll::Readiness;
 use kbpf_basic::{preprocessor::EbpfPreProcessor, prog::BpfProgMeta};
 
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
 /// stream of instructions, and on drop releases any per-map `Arc`s the
 /// preprocessor stashed as raw pointers in operand fields.
 pub struct BpfProg {
+    epoll_links: crate::file::EpollLinks,
     _meta: BpfProgMeta,
     preprocessor: EbpfPreProcessor,
 }
@@ -34,6 +35,7 @@ impl BpfProg {
     /// stream.
     pub fn new(meta: BpfProgMeta, preprocessor: EbpfPreProcessor) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             _meta: meta,
             preprocessor,
         }
@@ -60,21 +62,17 @@ impl Drop for BpfProg {
     }
 }
 
-impl Pollable for BpfProg {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for BpfProg {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-        // No poll semantics on bpf prog fds.
     }
 }
 
 impl FileLike for BpfProg {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
