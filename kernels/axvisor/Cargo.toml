@@ -169,4 +169,5 @@ axfs-backends = { workspace = true, features = ["memory"] }
 axtest = { path = "../../components/testing/axtest/axtest" }
 
 [target.'cfg(target_env = "musl")'.dev-dependencies]
+libc.workspace = true
 axplat-dyn = { workspace = true, features = ["hv", "smp", "tls"] }

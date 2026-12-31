@@ -1999,6 +1999,12 @@ fn futex_wake(addr: *mut u32, count: u32) -> c_int {
     count.min(i32::MAX as u32) as c_int
 }
 
+/// Distinguish a retired futex from a stale entry with zero waiters.
+#[cfg(axtest)]
+pub fn futex_waiters_for_test(addr: *const u32) -> Option<usize> {
+    FUTEX_QUEUES.lock().get(&addr.addr()).map(|q| q.waiters)
+}
+
 struct FutexQueue {
     wq: Arc<ax_api::task::AxWaitQueueHandle>,
     waiters: usize,
