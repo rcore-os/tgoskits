@@ -1443,7 +1443,6 @@ impl JBD2DEVSYSTEM {
         })
     }
 
-    #[allow(clippy::result_large_err)] // ReplayFailure keeps two Ext4Error copies by design.
     fn allocate_replay_buffer(
         byte_capacity: usize,
         restart_rel: u32,
@@ -1460,7 +1459,6 @@ impl JBD2DEVSYSTEM {
         Ok(buffer)
     }
 
-    #[allow(clippy::result_large_err)] // ReplayFailure keeps two Ext4Error copies by design.
     fn read_replay_payload<D: FilesystemBlockIo>(
         &self,
         block_dev: &mut D,
@@ -1494,7 +1492,6 @@ impl JBD2DEVSYSTEM {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)] // ReplayFailure keeps two Ext4Error copies by design.
     fn write_replay_batch<D: FilesystemBlockIo>(
         block_dev: &mut D,
         first_home: Option<AbsoluteBN>,
@@ -1524,7 +1521,6 @@ impl JBD2DEVSYSTEM {
             .map_err(|error| ReplayFailure::at(JournalReplayPhase::Replay, error, restart_rel))
     }
 
-    #[allow(clippy::result_large_err)] // ReplayFailure keeps two Ext4Error copies by design.
     fn replay_transaction<D: FilesystemBlockIo>(
         &self,
         block_dev: &mut D,

@@ -60,15 +60,15 @@ pub enum ErrorContext {
     /// field requires. `site` names the field or serialization region.
     BadSlice {
         site: &'static str,
-        need: usize,
-        got: usize,
+        need: u32,
+        got: u32,
     },
     /// A computed byte range fell outside the available buffer.
     BadRange {
         site: &'static str,
-        start: usize,
-        end: usize,
-        len: usize,
+        start: u32,
+        end: u32,
+        len: u32,
     },
 }
 
