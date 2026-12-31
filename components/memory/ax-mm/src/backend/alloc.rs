@@ -39,11 +39,6 @@ impl KernelVirtualAllocationId {
     pub(crate) const fn for_test(raw: u64) -> Self {
         Self(raw)
     }
-
-    #[cfg(all(feature = "fault-injection", not(doc)))]
-    pub(crate) const fn as_u64(self) -> u64 {
-        self.0
-    }
 }
 
 struct KernelVirtualFrameSet {

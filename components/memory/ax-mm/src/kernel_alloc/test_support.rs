@@ -5,7 +5,6 @@
 //! production builds omit this module completely.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use ax_plat::mem::phys_to_virt;
@@ -74,28 +73,25 @@ pub(super) fn take_observation_result() -> Option<KernelVirtualQuarantineRetry> 
 // Retire fault injection (one-shot, exact candidate match)
 // ---------------------------------------------------------------------------
 
-static FAULT_STAGE: AtomicU8 = AtomicU8::new(0);
-static FAULT_TARGET_ID: AtomicU64 = AtomicU64::new(0);
-static FAULT_TARGET_START: AtomicUsize = AtomicUsize::new(0);
-static FAULT_TARGET_SIZE: AtomicUsize = AtomicUsize::new(0);
+static RETIRE_FAULT: RawSpinLock<Option<(RetireFaultStage, KernelVirtualRetireCandidate)>> =
+    RawSpinLock::new(None);
 
 /// Stage at which a scoped one-shot fault is injected into a target candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
 pub(crate) enum RetireFaultStage {
     /// Fails `prepare_kernel_virtual_release` before `Retiring -> Quarantined`.
-    BeforePrepareTransition = 1,
+    BeforePrepareTransition,
     /// Fails leaf detachment after `Retiring -> Quarantined` has committed.
-    AfterQuarantineDetachLeaves = 2,
+    AfterQuarantineDetachLeaves,
     /// Returns `TlbShootdownError::Timeout` after leaf detachment completes.
-    FlushTlbTimeout     = 3,
+    FlushTlbTimeout,
     /// Fails `retire_kernel_virtual_allocation` after TLB acknowledgement.
-    BeforeRetireRemoval = 4,
+    BeforeRetireRemoval,
 }
 
 /// Scoped one-shot fault restricted to a single candidate `(id, start, size)`.
 pub(super) struct ScopedRetireFault {
-    _private: (),
+    target: (RetireFaultStage, KernelVirtualRetireCandidate),
 }
 
 /// Arms a one-shot failure for `stage` on the exact target candidate only.
@@ -105,64 +101,20 @@ pub(super) fn arm_retire_fault(
     start: VirtAddr,
     size: usize,
 ) -> ScopedRetireFault {
-    FAULT_TARGET_ID
-        .compare_exchange(
-            0,
-            id.as_u64()
-                .checked_add(1)
-                .expect("kernel virtual allocation id overflow"),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .expect("another retire fault is already armed");
-    FAULT_TARGET_START.store(start.as_usize(), Ordering::Release);
-    FAULT_TARGET_SIZE.store(size, Ordering::Release);
-    FAULT_STAGE
-        .compare_exchange(0, stage as u8, Ordering::AcqRel, Ordering::Acquire)
-        .expect("another retire fault stage is already armed");
-    ScopedRetireFault { _private: () }
+    let target = (stage, (id, start, size));
+    let mut fault = RETIRE_FAULT.lock();
+    assert!(fault.is_none(), "another retire fault is already armed");
+    *fault = Some(target);
+    ScopedRetireFault { target }
 }
 
 impl Drop for ScopedRetireFault {
     fn drop(&mut self) {
-        FAULT_STAGE.store(0, Ordering::Release);
-        FAULT_TARGET_SIZE.store(0, Ordering::Release);
-        FAULT_TARGET_START.store(0, Ordering::Release);
-        FAULT_TARGET_ID.store(0, Ordering::Release);
+        let mut fault = RETIRE_FAULT.lock();
+        if *fault == Some(self.target) {
+            *fault = None;
+        }
     }
-}
-
-fn consume_fault(
-    expected: RetireFaultStage,
-    id: KernelVirtualAllocationId,
-    start: VirtAddr,
-    size: usize,
-) -> bool {
-    if FAULT_STAGE.load(Ordering::Acquire) != expected as u8 {
-        return false;
-    }
-    if FAULT_TARGET_ID.load(Ordering::Acquire)
-        != id
-            .as_u64()
-            .checked_add(1)
-            .expect("kernel virtual allocation id overflow")
-        || FAULT_TARGET_START.load(Ordering::Acquire) != start.as_usize()
-        || FAULT_TARGET_SIZE.load(Ordering::Acquire) != size
-    {
-        return false;
-    }
-    FAULT_STAGE
-        .compare_exchange(expected as u8, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-}
-
-pub(crate) fn should_fail_stage(
-    stage: RetireFaultStage,
-    id: KernelVirtualAllocationId,
-    start: VirtAddr,
-    size: usize,
-) -> bool {
-    consume_fault(stage, id, start, size)
 }
 
 pub(super) fn check_tlb_fault(
@@ -170,7 +122,7 @@ pub(super) fn check_tlb_fault(
     start: VirtAddr,
     size: usize,
 ) -> Result<(), KernelVirtualReleaseError> {
-    if consume_fault(RetireFaultStage::FlushTlbTimeout, id, start, size) {
+    if should_fail_stage(RetireFaultStage::FlushTlbTimeout, id, start, size) {
         return Err(KernelVirtualReleaseError::Tlb(TlbShootdownError::Timeout));
     }
     Ok(())
@@ -181,12 +133,27 @@ pub(super) fn check_retire_removal_fault(
     start: VirtAddr,
     size: usize,
 ) -> Result<(), KernelVirtualReleaseError> {
-    if consume_fault(RetireFaultStage::BeforeRetireRemoval, id, start, size) {
+    if should_fail_stage(RetireFaultStage::BeforeRetireRemoval, id, start, size) {
         return Err(KernelVirtualReleaseError::Mapping(MmError::BadState(
             "injected retire removal failure",
         )));
     }
     Ok(())
+}
+
+pub(crate) fn should_fail_stage(
+    expected: RetireFaultStage,
+    id: KernelVirtualAllocationId,
+    start: VirtAddr,
+    size: usize,
+) -> bool {
+    let mut fault = RETIRE_FAULT.lock();
+    if *fault == Some((expected, (id, start, size))) {
+        *fault = None;
+        true
+    } else {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------

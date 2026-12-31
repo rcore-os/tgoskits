@@ -11,6 +11,7 @@ bench = false
 
 [features]
 default = []
+# The paging suite calls run_kernel_virtual_paging_tests, gated by ax-mm/fault-injection.
 paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-mm/fault-injection", "ax-std/paging", "ax-std/ipi"]
 fp-context = ["ax-cpu/fp-simd", "ax-std/fp-simd"]
 pmu = ["ax-cpu/pmu", "ax-std/ipi"]

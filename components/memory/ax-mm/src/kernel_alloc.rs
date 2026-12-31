@@ -481,4 +481,85 @@ pub(crate) mod kernel_tests;
 #[cfg(all(feature = "fault-injection", not(doc)))]
 pub(crate) mod test_support;
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_rejects_empty_unaligned_and_user_ranges() {
+        let kernel_flags = MappingFlags::READ | MappingFlags::WRITE;
+        assert!(matches!(
+            KernelVirtualAllocationLayout::new(0, kernel_flags, UsageKind::TaskStack),
+            Err(MmError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            KernelVirtualAllocationLayout::new(
+                PAGE_SIZE_4K + 1,
+                kernel_flags,
+                UsageKind::TaskStack
+            ),
+            Err(MmError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            KernelVirtualAllocationLayout::new(
+                PAGE_SIZE_4K,
+                MappingFlags::READ | MappingFlags::USER,
+                UsageKind::TaskStack
+            ),
+            Err(MmError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn guard_pages_extend_reservation_without_reducing_usable_size() {
+        let layout = KernelVirtualAllocationLayout::new(
+            64 * PAGE_SIZE_4K,
+            MappingFlags::READ | MappingFlags::WRITE,
+            UsageKind::TaskStack,
+        )
+        .unwrap()
+        .with_leading_guard_pages(1)
+        .unwrap();
+        assert_eq!(layout.usable_size, 64 * PAGE_SIZE_4K);
+        assert_eq!(layout.total_size().unwrap(), 65 * PAGE_SIZE_4K);
+    }
+
+    #[test]
+    fn quarantine_retry_preserves_first_error_and_counts_failed_attempts() {
+        let candidates = [1usize, 2, 3, 4].map(|page| {
+            (
+                KernelVirtualAllocationId::for_test(page as u64),
+                VirtAddr::from(page * PAGE_SIZE_4K),
+                PAGE_SIZE_4K,
+            )
+        });
+        let timeout = KernelVirtualReleaseError::Tlb(TlbShootdownError::Timeout);
+        let mut expected = candidates[..3].iter();
+        let report = retry_kernel_virtual_quarantines_with(
+            3,
+            |cursor| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|(_, start, _)| cursor.is_none_or(|previous| *start > previous))
+            },
+            |candidate| {
+                assert_eq!(Some(&candidate), expected.next());
+                if candidate == candidates[0] {
+                    Err(timeout)
+                } else if candidate == candidates[2] {
+                    Err(KernelVirtualReleaseError::Tlb(
+                        TlbShootdownError::Unsupported,
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(expected.next(), None);
+        assert_eq!(report.attempted(), 3);
+        assert_eq!(report.reclaimed(), 1);
+        assert_eq!(report.failed(), 2);
+        assert_eq!(report.first_error(), Some(timeout));
+    }
+}
