@@ -99,7 +99,7 @@ impl CacheIo {
         while !remaining.is_empty() {
             let at = progress.end;
             let old = self.shared.len();
-            let (count, growing) = Self::write_window(at, remaining.len(), old)?;
+            let (count, growing) = self.write_window(at, remaining.len(), old)?;
             let (data, rest) = remaining.split_at(count);
             if growing {
                 let result = self.grow(at, data);
@@ -115,14 +115,15 @@ impl CacheIo {
         Ok(true)
     }
 
-    pub(super) fn write_window(offset: u64, len: usize, old: u64) -> VfsResult<(usize, bool)> {
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or(VfsError::FileTooLarge)?;
+    pub(super) fn write_window(
+        &self,
+        offset: u64,
+        len: usize,
+        old: u64,
+    ) -> VfsResult<(usize, bool)> {
+        let len = self.write_prefix(offset, len)?;
+        let end = offset + len as u64;
         let page = PAGE_SIZE as u64;
-        if (end - 1) / page > u64::from(u32::MAX) {
-            return Err(VfsError::FileTooLarge);
-        }
         if end <= old {
             return Ok((len, false));
         }
@@ -141,7 +142,7 @@ impl CacheIo {
         progress: &mut WriteProgress,
     ) -> VfsResult<()> {
         let end = offset + data.len() as u64;
-        let (start, stop) = Self::writeback_range(offset, end, old)?;
+        let (start, stop) = Self::writeback_range(offset, end, old);
         let mut backing = if self.file.needs_cached_write_reservation() {
             self.file.reserve_cached_write(start, stop)?
         } else {
@@ -209,15 +210,12 @@ impl CacheIo {
     }
 
     // One dirty page is written from its start through the visible EOF.
-    pub(super) fn writeback_range(offset: u64, end: u64, old: u64) -> VfsResult<(u64, u64)> {
+    pub(super) fn writeback_range(offset: u64, end: u64, old: u64) -> (u64, u64) {
         let page = PAGE_SIZE as u64;
-        if (end - 1) / page > u64::from(u32::MAX) {
-            return Err(VfsError::FileTooLarge);
-        }
-        Ok((
+        (
             offset / page * page,
             end.max(old.min(end.div_ceil(page) * page)),
-        ))
+        )
     }
 
     // An extension can share the resize transaction only when its

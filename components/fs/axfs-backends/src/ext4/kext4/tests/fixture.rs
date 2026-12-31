@@ -125,9 +125,9 @@ impl Image {
         let file = File::create_new(&path).unwrap();
         let image = Self { path, gate };
         let features = if journal {
-            "extent,64bit,metadata_csum"
+            "extent,64bit,huge_file,metadata_csum"
         } else {
-            "extent,64bit,metadata_csum,^has_journal"
+            "extent,64bit,huge_file,metadata_csum,^has_journal"
         };
         file.set_len(32 << 20).unwrap();
         assert!(

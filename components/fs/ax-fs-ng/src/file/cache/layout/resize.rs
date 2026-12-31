@@ -22,6 +22,7 @@ struct PreparedPageWrite {
 impl CacheIo {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.check_len(len)?;
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
         if !self.in_memory() && file.inner().resize_zeroes_tail() {
@@ -340,6 +341,7 @@ impl CacheIo {
         write: Option<PreparedWrite>,
         growth: Option<Box<dyn CachedWriteGrowth>>,
     ) -> VfsResult<()> {
+        self.check_len(len)?;
         let _round = self.shared.writeback_lock.reserve().await;
         self.shared.settle_layout().await?;
         self.shared.ensure_writeback_owner_active()?;

@@ -147,11 +147,13 @@ impl RangeEdit {
         file.shared.ensure_writeback_owner_active()?;
         let old = file.shared.len();
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        file.check_len(end)?;
         if file.in_memory() && matches!(operation, Allocate(KeepSize) | CollapseRange | InsertRange)
         {
             return Err(VfsError::OperationNotSupported);
         }
         let plan = file.file.plan_range(old, offset..end, operation)?;
+        file.check_len(plan.size)?;
         Self::plan(
             file,
             old,
@@ -161,16 +163,20 @@ impl RangeEdit {
         )
     }
 
-    pub(super) fn write(file: &CacheIo, offset: Option<u64>, len: usize) -> VfsResult<Self> {
+    pub(super) fn write(
+        file: &CacheIo,
+        offset: Option<u64>,
+        len: usize,
+    ) -> VfsResult<(Self, usize)> {
         file.shared.ensure_writeback_owner_active()?;
         let old = file.shared.len();
         let start = offset.unwrap_or(old);
-        let end = start
-            .checked_add(len as u64)
-            .ok_or(VfsError::FileTooLarge)?;
+        let count = file.write_prefix(start, len)?;
+        let end = start + count as u64;
         // A mapped store past a partial EOF must not become visible if the
         // direct write starts on a later page. Retire the sparse gap too.
-        Self::plan(file, old, end.max(old), start.min(old)..end, false)
+        let plan = Self::plan(file, old, end.max(old), start.min(old)..end, false)?;
+        Ok((plan, count))
     }
 
     fn plan(

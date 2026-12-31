@@ -65,6 +65,15 @@ impl InodeMetadataReader {
             .transpose()
     }
 
+    /// Returns the storage limit for this inode format without reading the disk.
+    pub fn max_file_size(&self, flags: InodeFlags) -> Ext4Result<u64> {
+        crate::file::maximum_file_bytes(
+            u64::from(self.layout.block_size),
+            self.layout.huge_file,
+            flags.contains(InodeFlags::EXTENTS),
+        )
+    }
+
     /// Returns the validated filesystem block size captured after mounting.
     pub fn block_size(&self) -> u32 {
         self.layout.block_size

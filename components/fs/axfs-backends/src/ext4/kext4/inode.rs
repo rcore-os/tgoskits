@@ -5,9 +5,9 @@ use core::any::Any;
 
 use ::kext4::{Operation, Output, RangeMode};
 use axfs_ng_vfs::{
-    FileNode, FileRangeOperation, FileRangePlan, FileTime, FilesystemOps, InodeLock, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError,
-    VfsFuture, VfsResult,
+    FileCacheLayout, FileNode, FileRangeOperation, FileRangePlan, FileTime, FilesystemOps,
+    InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, RawSpinLock, RegularFileOps,
+    SymlinkOps, TypeMap, VfsError, VfsFuture, VfsResult,
 };
 
 use super::{Inode, wait};
@@ -92,6 +92,24 @@ impl NodeOps for Inode {
 }
 
 impl RegularFileOps for Inode {
+    fn cache_layout(&self) -> VfsResult<FileCacheLayout> {
+        wait(self.cache_layout_async())
+    }
+
+    fn cache_layout_async(&self) -> VfsFuture<'_, FileCacheLayout> {
+        Box::pin(async move {
+            Ok(FileCacheLayout {
+                size: self.identity.stat().await?.size,
+                max_size: self
+                    .fs()
+                    .engine
+                    .core
+                    .superblock()
+                    .max_inode_size(self.disk_flags),
+            })
+        })
+    }
+
     fn pin_data(self: Arc<Self>) -> VfsResult<FileNode> {
         // Only regular files receive a FileNode at lookup. Pinning their
         // existing identity must not issue blocking I/O during async open.
@@ -169,15 +187,12 @@ impl RegularFileOps for Inode {
     ) -> VfsResult<FileRangePlan> {
         let plan = range_mode(operation)
             .plan(
-                self.fs().engine.core.geometry(),
+                self.fs().engine.core.superblock(),
                 size,
                 self.disk_flags,
                 bytes,
             )
-            .map_err(|error| match error {
-                ::kext4::Error::Overflow => VfsError::FileTooLarge,
-                other => super::vfs_error(other),
-            })?;
+            .map_err(super::vfs_error)?;
         Ok(FileRangePlan {
             size: plan.size(),
             affected: plan.affected(),

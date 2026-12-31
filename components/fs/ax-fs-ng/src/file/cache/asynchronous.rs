@@ -107,7 +107,7 @@ impl CacheIo {
         while !buf.is_empty() {
             let old = self.len();
             let at = progress.end;
-            let (count, growing) = Self::write_window(at, buf.len(), old)?;
+            let (count, growing) = self.write_window(at, buf.len(), old)?;
             let (data, rest) = buf.split_at(count);
             if growing {
                 let result = self.grow_async(at, data).await;
@@ -131,7 +131,7 @@ impl CacheIo {
         progress: &mut WriteProgress,
     ) -> VfsResult<()> {
         let end = offset + buf.len() as u64;
-        let (first, stop) = Self::writeback_range(offset, end, old)?;
+        let (first, stop) = Self::writeback_range(offset, end, old);
         let mut reservation = if self.file.needs_cached_write_reservation() {
             self.file
                 .inner()

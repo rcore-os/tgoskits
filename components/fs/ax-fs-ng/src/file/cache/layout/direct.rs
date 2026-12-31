@@ -78,7 +78,9 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok((0, offset.unwrap_or_else(|| self.shared.len())));
         }
-        self.begin_range(RangeEdit::write(self, offset, buf.len())?)?;
+        let (plan, count) = RangeEdit::write(self, offset, buf.len())?;
+        self.begin_range(plan)?;
+        let buf = &buf[..count];
         let result = match offset {
             Some(at) => self
                 .file
@@ -107,8 +109,9 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok((0, offset.unwrap_or_else(|| self.shared.len())));
         }
-        self.begin_range_async(RangeEdit::write(self, offset, buf.len())?)
-            .await?;
+        let (plan, count) = RangeEdit::write(self, offset, buf.len())?;
+        self.begin_range_async(plan).await?;
+        let buf = &buf[..count];
         let file = self.file.inner();
         let result = match offset {
             Some(at) => file

@@ -724,7 +724,10 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
         for (len, expected_pages) in [(0, 512), (4 * 1024 * 1024, 1024), (u64::MAX, 65536)] {
             let backing = FileNode::new(Arc::new(CacheTestFile::new(Vec::new())));
             let shared = CachedFileShared::new(
-                len,
+                axfs_ng_vfs::FileCacheLayout {
+                    size: len,
+                    max_size: u64::MAX,
+                },
                 backing,
                 #[cfg(feature = "vfs")]
                 Filesystem::new(

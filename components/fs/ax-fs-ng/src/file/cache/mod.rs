@@ -33,7 +33,8 @@ use core::{
 #[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
-    FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError, VfsResult,
+    FileCacheLayout, FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError,
+    VfsResult,
 };
 use index::PageIndex;
 use pages::CachedPages;
@@ -366,6 +367,7 @@ struct CachedFileShared {
     #[cfg(feature = "vfs")]
     inode_key: Option<CachedFileKey>,
     len: AtomicU64,
+    max_len: u64,
     /// Generation of mapping-changing file operations (truncate, hole punch,
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
     /// objects cannot be mistaken for the current file view.
@@ -393,12 +395,16 @@ struct CachedFileShared {
 }
 
 impl CachedFileShared {
+    // The final cache page is numbered u32::MAX, including its full length.
+    const MAX_CACHE_BYTES: u64 = (u32::MAX as u64 + 1) * PAGE_SIZE as u64;
+
     pub fn new(
-        len: u64,
+        layout: FileCacheLayout,
         backing: FileNode,
         #[cfg(feature = "vfs")] filesystem_id: FilesystemId,
         #[cfg(feature = "vfs")] inode_key: Option<CachedFileKey>,
     ) -> Self {
+        let len = layout.size;
         Self {
             identity: CachedFileIdentity::allocate(),
             page_cache: PageIndex::new(CachedPages::new(Self::disk_reclaim_target(len))),
@@ -418,6 +424,7 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             inode_key,
             len: AtomicU64::new(len),
+            max_len: layout.max_size.min(Self::MAX_CACHE_BYTES),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
@@ -456,6 +463,7 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             inode_key: None,
             len: AtomicU64::new(len),
+            max_len: Self::MAX_CACHE_BYTES,
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
@@ -852,8 +860,8 @@ impl CachedFile {
             cached.shared.recover_layout_sync()?;
             return Ok(cached);
         }
-        let len = location.len()?;
-        let cached = Self::install(location, file, len)?;
+        let layout = file.inner().cache_layout()?;
+        let cached = Self::install(location, file, layout)?;
         cached.shared.recover_layout_sync()?;
         Ok(cached)
     }
@@ -864,8 +872,8 @@ impl CachedFile {
             cached.recover_layout().await?;
             return Ok(cached);
         }
-        let len = file.inner().len_async().await?;
-        let cached = Self::install(location, file, len)?;
+        let layout = file.inner().cache_layout_async().await?;
+        let cached = Self::install(location, file, layout)?;
         cached.recover_layout().await?;
         Ok(cached)
     }
@@ -906,14 +914,14 @@ impl CachedFile {
         None
     }
 
-    fn install(location: Location, file: FileNode, len: u64) -> VfsResult<Self> {
+    fn install(location: Location, file: FileNode, layout: FileCacheLayout) -> VfsResult<Self> {
         let capabilities = location.filesystem().capabilities();
         let filesystem_id = location.mountpoint().filesystem_id();
         let inode_key = capabilities
             .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
             .then(|| (filesystem_id, InodeId::new(location.inode())));
         let candidate = Arc::new(CachedFileShared::new(
-            len,
+            layout,
             file.clone(),
             #[cfg(feature = "vfs")]
             filesystem_id,
@@ -1002,6 +1010,22 @@ impl CacheIo {
     /// Returns the current cached file length.
     pub fn len(&self) -> u64 {
         self.shared.len()
+    }
+
+    fn check_len(&self, len: u64) -> VfsResult<()> {
+        if len > self.shared.max_len {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(())
+    }
+
+    // A nonempty write can stop at the limit, while a resize is indivisible.
+    fn write_prefix(&self, offset: u64, len: usize) -> VfsResult<usize> {
+        let remaining = self.shared.max_len.saturating_sub(offset);
+        if remaining == 0 {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(remaining.min(len as u64) as usize)
     }
 
     /// Returns whether a file page currently has a page-cache object.

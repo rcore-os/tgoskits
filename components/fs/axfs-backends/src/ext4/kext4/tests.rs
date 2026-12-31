@@ -203,6 +203,28 @@ async fn check_range_aliases(context: &FsContext) -> VfsResult<()> {
     assert_eq!(file.read_at_async(&mut data, 0).await?, 0);
     assert_eq!(direct.append_async(b"done").await?, (4, 4));
     assert_eq!(context.read_async("/work/range").await?, b"done");
+
+    // Crossing the storage limit accepts the representable prefix. Both
+    // descriptions must see that prefix at the same sparse EOF.
+    // The Linux fixture enables huge_file. The in-memory formatter uses
+    // a narrow sector count even when block addresses are 64 bits wide.
+    let blocks = if cfg!(feature = "host-image-tests") {
+        u32::MAX
+    } else {
+        u32::MAX / 8
+    };
+    let limit = u64::from(blocks) * 4096;
+    assert_eq!(file.write_at(&b"x"[..], limit), Err(VfsError::FileTooLarge));
+    assert_eq!(direct.write_at_async(b"xy", limit - 1).await, Ok(1));
+    assert_eq!(file.write_at(&b"zw"[..], limit - 1), Ok(1));
+    assert_eq!(direct.read_at_async(&mut data, limit - 1).await?, 1);
+    assert_eq!(data[0], b'z');
+    assert_eq!(
+        direct.set_len_async(limit + 1).await,
+        Err(VfsError::FileTooLarge)
+    );
+    assert_eq!(cache.len(), limit);
+    direct.set_len_async(4).await?;
     Ok(())
 }
 

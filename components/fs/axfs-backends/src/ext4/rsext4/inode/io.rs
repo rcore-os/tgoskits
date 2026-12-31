@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc};
 
 use axfs_ng_vfs::{
-    FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
+    FileCacheLayout, FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
     FileRangeOperation as VfsRangeOperation, FileRangePlan, NodeOps,
     PreallocationMode as VfsPreallocationMode, RegularFileOps, SymlinkOps, VfsError, VfsResult,
 };
@@ -31,6 +31,14 @@ impl SymlinkOps for Inode {
 }
 
 impl RegularFileOps for Inode {
+    fn cache_layout(&self) -> VfsResult<FileCacheLayout> {
+        let inode = self.lifetime.metadata().map_err(into_vfs_err)?;
+        Ok(FileCacheLayout {
+            size: inode.size,
+            max_size: self.fs().max_file_size(inode.flags).map_err(into_vfs_err)?,
+        })
+    }
+
     fn pin_data(self: Arc<Self>) -> VfsResult<axfs_ng_vfs::FileNode> {
         self.admit_regular_data()?;
         // InodeLifetime owns this filesystem and inode number, including after
@@ -98,12 +106,7 @@ impl RegularFileOps for Inode {
         {
             return Err(VfsError::InvalidInput);
         }
-        let end = bytes.end;
-        let plan = operation.plan(size, bytes)?;
-        if plan.size.max(end).div_ceil(block) > u64::from(u32::MAX) {
-            return Err(VfsError::FileTooLarge);
-        }
-        Ok(plan)
+        operation.plan(size, bytes)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {

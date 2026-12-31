@@ -10,7 +10,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ::kext4::{Error, Ext4Error, MountProgress, MountStep, Operation, Output};
+use ::kext4::{Error, MountProgress, MountStep, Operation, Output};
 use ax_block::{BlockDevice, BlockRegion, VolumePermissions, os::sync::Mutex};
 use ax_fs_ng::block_filesystem::BlockFilesystemAccess;
 use axfs_ng_vfs::{
@@ -473,13 +473,9 @@ impl Drop for Identity {
 
 fn vfs_error(error: Error) -> VfsError {
     match error {
-        Error::Disk(
-            Ext4Error::Unsupported(_)
-            | Ext4Error::UnsupportedFeature { .. }
-            | Ext4Error::UnsupportedJournalFeature { .. },
-        )
-        | Error::Unsupported => VfsError::OperationNotSupported,
-        Error::Disk(Ext4Error::Io | Ext4Error::JournalAborted) | Error::Io => VfsError::Io,
+        Error::Unsupported => VfsError::OperationNotSupported,
+        Error::Io => VfsError::Io,
+        Error::FileTooLarge => VfsError::FileTooLarge,
         Error::Disk(_) | Error::Corrupt => VfsError::FilesystemCorrupted,
         Error::Pending | Error::Conflict => VfsError::WouldBlock,
         Error::Busy => VfsError::ResourceBusy,

@@ -34,6 +34,16 @@ pub enum FileRangeOperation {
     InsertRange,
 }
 
+/// Initial state of one inode's data cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileCacheLayout {
+    /// Visible length when the cache is installed.
+    pub size: u64,
+    /// Largest representable file length, independent of available space.
+    /// The backend must keep this bound valid while the cache is live.
+    pub max_size: u64,
+}
+
 /// Effects visible to a cache before a byte-range operation is submitted.
 /// The caller holds layout admission until it can publish or recover the edit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,6 +202,19 @@ pub trait FileWriteback: Send {
 
 /// Byte-addressed regular-file operations implemented by filesystem backends.
 pub trait RegularFileOps: NodeOps {
+    /// Samples the initial length and storage limit together on a cache miss.
+    fn cache_layout(&self) -> VfsResult<FileCacheLayout> {
+        Ok(FileCacheLayout {
+            size: self.len()?,
+            max_size: i64::MAX as u64,
+        })
+    }
+
+    /// Async backends should fetch the same layout without blocking the caller.
+    fn cache_layout_async(&self) -> crate::VfsFuture<'_, FileCacheLayout> {
+        Box::pin(async move { self.cache_layout() })
+    }
+
     /// Creates operations for one new open file description after access checks.
     ///
     /// The original location keeps pathname, mount and inode identity. New opens

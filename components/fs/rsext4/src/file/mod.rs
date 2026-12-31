@@ -49,6 +49,7 @@ pub(crate) use delete::{
 pub use delete::{
     RemoveEffect, UnlinkOutcome, delete_dir, delete_file, is_dir_empty, reap_unlinked_inode, unlink,
 };
+pub(crate) use extent_map::maximum_file_bytes;
 pub use extent_map::{
     FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, inspect_inode_extents,
 };
