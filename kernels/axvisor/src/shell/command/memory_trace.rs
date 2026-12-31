@@ -14,18 +14,12 @@
 
 //! Shell entry points for bounded allocator tracing.
 
-use std::{
-    collections::BTreeSet,
-    fs::File,
-    io::{BufWriter, Write as _},
-};
+use std::collections::BTreeSet;
 
 use ax_alloc::memory_trace;
 
 use super::CommandHistory;
-
-const FNV_OFFSET: u32 = 0x811c_9dc5;
-const FNV_PRIME: u32 = 0x0100_0193;
+use crate::trace_file::emit_trace;
 
 pub(super) fn handle(tokens: Vec<String>, history: Option<&CommandHistory>) {
     let result = match tokens.as_slice() {
@@ -84,36 +78,4 @@ fn sync_trace_fs(path: &str) -> anyhow::Result<()> {
     ax_fs_ng::file::sync_filesystem_cached_files(location.mountpoint().filesystem_id())?;
     location.filesystem().flush()?;
     Ok(())
-}
-
-fn emit_trace(trace: &memory_trace::Trace, run_id: u64, path: &str) -> anyhow::Result<u32> {
-    let mut file = BufWriter::with_capacity(64 * 1024, File::create_new(path)?);
-    writeln!(file, "MT B 6 {run_id:x}")?;
-    let mut checksum = 0u32;
-    for (index, event) in trace.events.iter().enumerate() {
-        let seq = index as u64;
-        let code = event.code;
-        let address = event.address as u64;
-        let size = event.size as u64;
-        checksum = checksum.wrapping_add(checksum_event(FNV_OFFSET, seq, code, address, size));
-        writeln!(file, "MT E 6 {seq:x} {code:x} {address:x} {size:x}")?;
-    }
-    writeln!(
-        file,
-        "MT Z 6 {:x} {:x} {checksum:x}",
-        trace.events.len(),
-        trace.lost
-    )?;
-    file.flush()?;
-    Ok(checksum)
-}
-
-fn checksum_event(mut hash: u32, sequence: u64, code: u8, address: u64, size: u64) -> u32 {
-    for value in [sequence, u64::from(code), address, size] {
-        for byte in value.to_le_bytes() {
-            hash ^= u32::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
 }

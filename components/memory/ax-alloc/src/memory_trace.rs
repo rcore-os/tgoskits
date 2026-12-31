@@ -24,7 +24,9 @@ static BUFFER: RawSpinLock<Trace> = RawSpinLock::new(Trace {
 #[derive(Clone, Copy)]
 pub(crate) enum TracePath {
     Heap,
+    /// Ordinary page allocations and all page releases, including DMA32.
     Pages,
+    /// Allocation constrained to the 32-bit physical address window.
     Dma32Pages,
 }
 
@@ -87,6 +89,17 @@ fn record(free: bool, path: TracePath, usage: UsageKind, address: usize, size: u
     if EPOCH.load(Ordering::Relaxed) != epoch {
         return;
     }
+    append(&mut buffer, free, path, usage, address, size);
+}
+
+fn append(
+    buffer: &mut Trace,
+    free: bool,
+    path: TracePath,
+    usage: UsageKind,
+    address: usize,
+    size: usize,
+) {
     if buffer.events.len() == CAPACITY {
         buffer.lost += 1;
         return;
@@ -110,4 +123,48 @@ pub(crate) fn record_alloc(path: TracePath, usage: UsageKind, address: usize, si
 
 pub(crate) fn record_dealloc(path: TracePath, usage: UsageKind, address: usize, size: usize) {
     record(true, path, usage, address, size);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt6_encodes_the_allocation_source_and_release_path() {
+        use TracePath::*;
+        use UsageKind::*;
+        let mut trace = Trace::default();
+        for (free, path, usage, code) in [
+            (false, Heap, RustHeap, 0),
+            (true, Heap, RustHeap, 1),
+            (false, Pages, PageTable, 26),
+            (false, Dma32Pages, Dma, 44),
+            (true, Pages, Dma, 43),
+            (false, Pages, NonCacheable, 50),
+            (true, Pages, Global, 51),
+        ] {
+            append(&mut trace, free, path, usage, 0x1000, 4096);
+            assert_eq!(trace.events.last().unwrap().code, code);
+        }
+    }
+
+    #[test]
+    fn full_buffer_keeps_the_first_events_and_counts_every_loss() {
+        let mut trace = Trace::default();
+        trace.events.reserve_exact(CAPACITY);
+        for i in 0..CAPACITY + 2 {
+            append(
+                &mut trace,
+                false,
+                TracePath::Heap,
+                UsageKind::RustHeap,
+                i,
+                1,
+            );
+        }
+        assert_eq!(trace.events.len(), CAPACITY);
+        assert_eq!(trace.events[0].address, 0);
+        assert_eq!(trace.events[CAPACITY - 1].address, CAPACITY - 1);
+        assert_eq!(trace.lost, 2);
+    }
 }

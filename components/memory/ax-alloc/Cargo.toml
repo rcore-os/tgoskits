@@ -22,6 +22,9 @@ alloc-audit = ["dep:ax-percpu", "global-allocator"]
 memory-trace = []
 tracking = ["dep:ax-percpu", "dep:axbacktrace"]
 
+[package.metadata.axbuild]
+std_test_features = ["buddy-slab", "memory-trace"]
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "doc_cfg"]
