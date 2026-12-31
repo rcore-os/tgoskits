@@ -1,4 +1,9 @@
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -62,8 +67,8 @@ pub trait TtyRead: Send + Sync + 'static {
     fn discard_input(&mut self) -> StarryResult<()>;
 
     /// Whether the writer peer has been fully closed (last fd dropped).
-    /// Default: never closed. Lets a Passive reader report hangup
-    /// (POLLHUP / read EOF) once the writer side is gone.
+    /// A passive master can observe a later reopen. An interrupt-driven
+    /// reader reports closure only when its input stream ends permanently.
     fn closed(&self) -> bool {
         false
     }
@@ -89,12 +94,8 @@ pub trait TtyWrite: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Called for every close of this side, before the last-close [`Self::close`].
+    /// Account for each close and publish the last-close transition.
     fn closing(&self) {}
-
-    /// Called when the last fd referencing this writer side is closed, so the
-    /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
-    fn close(&self) {}
 
     fn write(&self, buf: &[u8]);
 
@@ -490,8 +491,20 @@ pub struct LineDiscipline<R, W> {
     buf_rx: CachingCons<ReadBuf>,
     input_ready: Arc<Source>,
     worker_source: Arc<Source>,
+    input_ended: Arc<AtomicBool>,
     eof_ready: Arc<AtomicBool>,
     processor: Processor<R, W>,
+}
+
+impl<R, W> Drop for LineDiscipline<R, W> {
+    fn drop(&mut self) {
+        // A slave may be reopened. Only retirement of the owner, not the
+        // transient last slave close, cancels its input worker here.
+        if matches!(self.processor, Processor::InterruptDriven(_)) {
+            self.input_ended.store(true, Ordering::Release);
+            self.worker_source.notify_all(IoEvents::HUP);
+        }
+    }
 }
 
 impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
@@ -501,6 +514,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         let eof_ready = Arc::new(AtomicBool::new(false));
         let input_ready = Arc::new(Source::new());
         let worker_source = Arc::new(Source::new());
+        let input_ended = Arc::new(AtomicBool::new(false));
         let echo = EchoQueue::new(config.writer);
         let reader = InputReader {
             terminal: terminal.clone(),
@@ -521,11 +535,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             ProcessMode::InterruptDriven { input, output } => {
                 let reader = Arc::new(Mutex::new(reader));
                 Self::spawn_interrupt_driven_reader(
-                    reader.clone(),
+                    Arc::downgrade(&reader),
                     input,
                     output,
                     input_ready.clone(),
                     worker_source.clone(),
+                    input_ended.clone(),
                 );
                 Processor::InterruptDriven(reader)
             }
@@ -546,46 +561,75 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             buf_rx,
             input_ready,
             worker_source,
+            input_ended,
             eof_ready,
             processor,
         }
     }
 
     fn spawn_interrupt_driven_reader(
-        reader: Arc<Mutex<InputReader<R, W>>>,
+        reader: Weak<Mutex<InputReader<R, W>>>,
         input_source: Arc<Source>,
         output_source: Option<Arc<Source>>,
         input_ready: Arc<Source>,
         worker_source: Arc<Source>,
+        input_ended: Arc<AtomicBool>,
     ) {
         crate::task::kernel_thread_builder("tty-reader".into())
             .spawn(move || {
-                let echo = reader.lock().echo.clone();
                 loop {
                     let result = block_on(try_poll_shared(
-                        || {
-                            let progressed = Self::drive_input_locked(&mut reader.lock());
-                            echo.writer.publish_pending();
-                            if progressed {
-                                input_ready.notify(IoEvents::IN);
-                            }
-                            Poll::<()>::Pending
-                        },
+                        || Self::pump_input(&reader, &input_ready, &input_ended),
                         |q| {
-                            q.watch(&input_source, IoEvents::IN);
+                            q.watch(&input_source, IoEvents::IN | IoEvents::HUP);
                             if let Some(output) = &output_source {
                                 q.watch(output, IoEvents::OUT);
                             }
-                            q.watch(&worker_source, IoEvents::OUT);
+                            q.watch(&worker_source, IoEvents::OUT | IoEvents::HUP);
                         },
                     ));
-                    // The permanent worker has no caller to report ENOMEM to.
-                    if result.is_err() {
-                        crate::task::yield_now();
+                    if result.is_ok() {
+                        break;
                     }
+                    // A worker has no caller to report ENOMEM to.
+                    crate::task::yield_now();
                 }
             })
             .expect("failed to spawn kernel thread");
+    }
+
+    fn pump_input(
+        reader: &Weak<Mutex<InputReader<R, W>>>,
+        input_ready: &Source,
+        input_ended: &AtomicBool,
+    ) -> Poll<()> {
+        if input_ended.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        let Some(reader) = reader.upgrade() else {
+            return Poll::Ready(());
+        };
+        let (echo, progressed, closed) = {
+            let mut reader = reader.lock();
+            // Only the slave has a PTY worker. Its master cannot reopen.
+            // Sample closure before draining so a racing final write is seen.
+            let closed = reader.reader.closed();
+            let progressed = Self::drive_input_locked(&mut reader);
+            (reader.echo.clone(), progressed, closed)
+        };
+        if input_ended.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        echo.writer.publish_pending();
+        if closed {
+            input_ended.store(true, Ordering::Release);
+            input_ready.notify_all(IoEvents::HUP);
+            return Poll::Ready(());
+        }
+        if progressed {
+            input_ready.notify(IoEvents::IN);
+        }
+        Poll::Pending
     }
 
     fn drive_input_locked(reader: &mut InputReader<R, W>) -> bool {
@@ -652,20 +696,30 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         (progressed || self.poll_read() || noncanon_zero_vmin).then(|| self.input_ready.clone())
     }
 
-    pub fn poll_read(&mut self) -> bool {
-        // Peer writer fully closed (Passive mode) → report readable so poll()
-        // wakes and the caller's read() observes EOF / POLLHUP instead of
-        // blocking forever after the last fd to the writer side is dropped.
-        let writer_closed = match &self.processor {
-            Processor::Passive(reader, _) => reader.closed(),
-            _ => false,
-        };
+    pub fn input_events(&mut self, foreground: bool) -> IoEvents {
+        let mut events = IoEvents::empty();
         if let Processor::Passive(reader, _) = &mut self.processor {
+            // A last close is independent of queued data. Reopening the
+            // slave clears the hangup without replacing the master's source.
+            events.set(IoEvents::HUP, reader.closed());
             reader.poll();
+            events.set(IoEvents::IN, !self.buf_rx.is_empty());
+        } else {
+            let ended = self.input_ended.load(Ordering::Acquire);
+            events.set(IoEvents::HUP, ended);
+            if foreground {
+                let readable = if ended {
+                    !self.buf_rx.is_empty()
+                } else {
+                    self.poll_read()
+                };
+                events.set(IoEvents::IN, readable);
+            }
         }
-        if writer_closed {
-            return true;
-        }
+        events
+    }
+
+    fn poll_read(&self) -> bool {
         let term = self.terminal.termios.lock_irqsave().clone();
         if term.canonical() {
             return self.eof_ready.load(Ordering::Acquire) || !self.buf_rx.is_empty();
@@ -699,6 +753,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             return Ok(0);
         }
         if let Processor::Passive(reader, _) = &mut self.processor {
+            let closed = reader.closed();
             reader.poll();
             if !self.buf_rx.is_empty() {
                 let prefix_len = if let Some(prefix) = prefix {
@@ -710,7 +765,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 return Ok(prefix_len + self.buf_rx.pop_slice(&mut buf[prefix_len..]));
             }
             // An empty stream has no data header, including at EOF.
-            return if reader.closed() {
+            return if closed {
                 Ok(0)
             } else {
                 Err(StarryError::WouldBlock)
@@ -718,6 +773,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
         if prefix.is_some() {
             return Err(StarryError::NotATty);
+        }
+        if self.input_ended.load(Ordering::Acquire) {
+            // No future input can satisfy a minimum read size.
+            return Ok(self.buf_rx.pop_slice(buf));
         }
 
         let term = self.terminal.termios.lock_irqsave().clone();
@@ -1136,9 +1195,14 @@ mod tests {
             },
         );
 
+        assert_eq!(
+            ldisc.input_events(true),
+            axpoll::IoEvents::IN | axpoll::IoEvents::HUP
+        );
         let mut buf = [0; 15];
         assert_eq!(ldisc.read(&mut buf).unwrap(), payload.len());
         assert_eq!(&buf, payload);
+        assert_eq!(ldisc.input_events(true), axpoll::IoEvents::HUP);
         assert_eq!(ldisc.read(&mut buf).unwrap(), 0);
     }
 
@@ -1333,6 +1397,7 @@ mod tests {
             buf_rx,
             input_ready,
             worker_source,
+            input_ended: Arc::new(AtomicBool::new(false)),
             eof_ready,
             processor: super::Processor::InterruptDriven(placeholder),
         };

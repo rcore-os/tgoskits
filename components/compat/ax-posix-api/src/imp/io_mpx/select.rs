@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use ax_time::monotonic_time;
 use axpoll::IoEvents;
 
-use super::{normal_events, temporary};
+use super::temporary;
 use crate::{PosixError, ctypes, imp::fd_ops::get_file_like};
 
 const FD_SETSIZE: usize = 1024;
@@ -50,7 +50,7 @@ pub unsafe fn sys_select(
             }
         }
 
-        temporary::wait(deadline, |q| {
+        temporary::wait(deadline, |files| {
             let mut count = 0;
             let classes = [READ, WRITE, IoEvents::PRI];
             let mut report = |fd: usize, ready: IoEvents| {
@@ -77,11 +77,9 @@ pub unsafe fn sys_select(
                 }
                 if !mask.is_empty() {
                     let file = get_file_like(fd as c_int)?;
-                    let ready = q
-                        .with_interests(normal_events(mask), |q| normal_events(file.poll_ready(q)))
-                        & mask;
+                    let ready = temporary::observe(files, file, mask);
                     if !ready.is_empty() {
-                        q.stop_registering();
+                        files.stop_registering();
                     }
                     count += report(fd, ready);
                 }

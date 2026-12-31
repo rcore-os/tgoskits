@@ -51,11 +51,8 @@ pub fn sys_pipe2(fds: &mut [c_int], flags: c_int) -> c_int {
         }
 
         let (read_end, write_end) = Pipe::new();
-        let endpoints = add_file_like_pair(
-            Arc::new(read_end),
-            Arc::new(write_end),
-            flags as u32 & ctypes::O_CLOEXEC != 0,
-        )?;
+        let endpoints =
+            add_file_like_pair(read_end, write_end, flags as u32 & ctypes::O_CLOEXEC != 0)?;
         fds.copy_from_slice(&endpoints);
 
         Ok(0)
@@ -163,10 +160,6 @@ impl FileLike for Pipe {
             st_blksize: 4096,
             ..Default::default()
         })
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
     }
 
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {

@@ -6,7 +6,6 @@
 //! `Waker` creates one with `EFD_CLOEXEC | EFD_NONBLOCK` and writes `1` to
 //! wake).
 
-use alloc::sync::Arc;
 use core::ffi::{c_int, c_uint};
 
 use axpoll::{IoEvents, Query, Readiness, Source};
@@ -91,10 +90,6 @@ impl FileLike for EventFd {
         })
     }
 
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
     fn set_nonblocking(&self, nonblocking: bool) -> PosixResult {
         self.inner.lock().nonblocking = nonblocking;
         Ok(())
@@ -161,6 +156,6 @@ pub fn sys_eventfd(initval: c_uint, flags: c_int) -> c_int {
             flags & ctypes::EFD_SEMAPHORE != 0,
             flags & ctypes::EFD_NONBLOCK != 0,
         );
-        add_file_like(Arc::new(eventfd))
+        add_file_like(eventfd)
     })
 }

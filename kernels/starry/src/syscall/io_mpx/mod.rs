@@ -5,12 +5,13 @@ mod select;
 use core::{task::Poll, time::Duration};
 
 use ax_time::monotonic_time;
-use axpoll::{IoEvents, Query};
-use linux_raw_sys::general::timespec;
+use axpoll::{FileScan, IoEvents};
+use linux_raw_sys::general::{O_PATH, timespec};
 
 pub use self::{epoll::*, poll::*, select::*};
 use crate::{
     StarryError, StarryResult,
+    file::{FileLike, get_file_like},
     mm::{UserConstPtr, vm_write_slice},
     signal::SignalSet,
     syscall::signal::check_sigset_size,
@@ -88,35 +89,33 @@ fn read_mask(
 fn wait_for_fds(
     current: &UserTaskRef,
     timeout: Timeout,
-    mut scan: impl FnMut(&mut Query<'_>) -> isize,
+    mut scan: impl FnMut(&mut FileScan<'_, '_, dyn FileLike>) -> isize,
 ) -> StarryResult<isize> {
-    let remaining = timeout.remaining();
-    if remaining == Some(Duration::ZERO) {
-        // Linux poll/select prefer ready descriptors, then interruption, then timeout.
-        let count = probe_fds(&mut scan)?;
-        if count == 0 && current.take_interrupt() {
-            return Err(StarryError::Interrupted);
-        }
-        return Ok(count);
-    }
-
-    let wait = axpoll::wait_for_ready(IoEvents::all(), |q| match scan(q) {
+    let scan = |files: &mut FileScan<'_, '_, dyn FileLike>| match scan(files) {
         0 => Poll::Pending,
         count => Poll::Ready(count),
-    });
+    };
+    if timeout.remaining() == Some(Duration::ZERO) {
+        // Linux poll/select prefer ready descriptors, then interruption, then timeout.
+        return match FileScan::probe(scan).map_err(|_| StarryError::NoMemory)? {
+            Poll::Ready(count) => Ok(count),
+            Poll::Pending if current.take_interrupt() => Err(StarryError::Interrupted),
+            Poll::Pending => Ok(0),
+        };
+    }
+
     let deadline = timeout.deadline.map(monotonic_deadline_from_time);
-    match block_on_user_until(current, deadline, wait) {
+    match block_on_user_until(current, deadline, FileScan::wait(scan)) {
         UserWaitOutcome::Ready(result) => result.map_err(|_| StarryError::NoMemory),
         UserWaitOutcome::TimedOut => Ok(0),
         UserWaitOutcome::Interrupted => Err(StarryError::Interrupted),
     }
 }
 
-fn probe_fds(scan: &mut impl FnMut(&mut Query<'_>) -> isize) -> StarryResult<isize> {
-    let mut query = Query::probe(IoEvents::all());
-    let count = scan(&mut query);
-    if count == 0 {
-        query.finish().map_err(|_| StarryError::NoMemory)?;
+fn poll_fd(files: &mut FileScan<'_, '_, dyn FileLike>, fd: i32, interest: IoEvents) -> Option<IoEvents> {
+    let file = get_file_like(fd).ok()?;
+    if file.open_flags() & O_PATH != 0 {
+        return None;
     }
-    Ok(count)
+    Some(files.poll_file(file, interest))
 }

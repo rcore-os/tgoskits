@@ -4,7 +4,6 @@ use ax_lazyinit::OnceLock;
 use {
     crate::PosixError,
     crate::PosixResult,
-    alloc::sync::Arc,
     axpoll::{IoEvents, Query, Readiness},
 };
 
@@ -134,10 +133,6 @@ impl super::fd_ops::FileLike for Stdin {
         })
     }
 
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
         Ok(())
     }
@@ -171,10 +166,6 @@ impl super::fd_ops::FileLike for Stdout {
             st_mode,
             ..Default::default()
         })
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
     }
 
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {

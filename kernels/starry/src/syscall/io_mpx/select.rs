@@ -5,10 +5,10 @@ use core::time::Duration;
 use axpoll::IoEvents;
 use linux_raw_sys::general::*;
 
-use super::{Timeout, read_mask, wait_for_fds};
+use super::{Timeout, poll_fd, read_mask, wait_for_fds};
 use crate::{
     StarryError, StarryResult,
-    file::{current_fd_table, get_file_like},
+    file::current_fd_table,
     mm::{UserConstPtr, UserPtr, vm_read_slice, vm_write_slice},
     task::{UserTaskRef, with_blocked_signals},
 };
@@ -129,7 +129,7 @@ fn do_select(
         IoEvents::OUT | IoEvents::WRNORM | IoEvents::WRBAND | IoEvents::ERR | IoEvents::NVAL,
         IoEvents::PRI | IoEvents::NVAL,
     ];
-    let count = wait_for_fds(current, timeout, |q| {
+    let count = wait_for_fds(current, timeout, |files| {
         output.fill(0);
         let mut count = 0;
         for fd in selected_fds(input, words) {
@@ -141,13 +141,13 @@ fn do_select(
                     interest |= mask;
                 }
             }
-            let ready = match get_file_like(fd as i32) {
-                Ok(file) => q.with_interests(interest, |q| file.poll_ready(q)),
-                Err(_) => IoEvents::NVAL,
-            };
+            // O_PATH passes the open-fd bitmap check but select_poll_one
+            // returns NVAL, which satisfies each requested set.
+            let ready = poll_fd(files, fd as i32, interest)
+                .unwrap_or(IoEvents::NVAL);
             for (offset, mask) in offsets.into_iter().zip(masks) {
                 if input[offset] & bit != 0 && ready.intersects(mask) {
-                    q.stop_registering();
+                    files.stop_registering();
                     output[offset] |= bit;
                     count += 1;
                 }

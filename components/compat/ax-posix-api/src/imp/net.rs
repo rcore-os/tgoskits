@@ -15,7 +15,7 @@ use ax_net::{
 };
 use axpoll::{IoEvents, Query, Readiness};
 
-use super::fd_ops::FileLike;
+use super::fd_ops::{FileLike, OpenFile};
 use crate::{PosixError, PosixResult, ctypes, utils::char_ptr_to_str};
 
 pub enum Socket {
@@ -25,14 +25,11 @@ pub enum Socket {
 
 impl Socket {
     fn add_to_fd_table(self) -> PosixResult<c_int> {
-        super::fd_ops::add_file_like(Arc::new(self))
+        super::fd_ops::add_file_like(self)
     }
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        let f = super::fd_ops::get_file_like(fd)?;
-        f.into_any()
-            .downcast::<Self>()
-            .map_err(|_| PosixError::EINVAL)
+    fn from_fd(fd: c_int) -> PosixResult<Arc<OpenFile<Self>>> {
+        OpenFile::lookup(fd, PosixError::EINVAL)
     }
 
     fn send(&self, buf: &[u8]) -> PosixResult<usize> {
@@ -282,10 +279,6 @@ impl FileLike for Socket {
             st_blksize: 4096,
             ..Default::default()
         })
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
     }
 
     fn set_nonblocking(&self, nonblock: bool) -> PosixResult {

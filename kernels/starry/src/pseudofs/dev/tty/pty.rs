@@ -76,23 +76,6 @@ impl PtyLinkState {
         self.slave_locked
     }
 
-    /// Linux pty_open() refuses a locked slave or one whose master is gone with `EIO`.
-    fn open(&mut self, master: bool) -> crate::StarryResult<()> {
-        if master {
-            self.master_creating = false;
-            self.master_opens += 1;
-        } else {
-            if self.slave_locked
-                || self.master_closed
-                || (self.master_opens == 0 && !self.master_creating)
-            {
-                return Err(crate::StarryError::Io);
-            }
-            self.slave_opens += 1;
-        }
-        Ok(())
-    }
-
     /// The ptmx open failed on its way to installing the master, so the index
     /// its creation reserved goes back exactly as a close would return it.
     fn abandon_creation(&mut self) -> SlotAction {
@@ -150,30 +133,6 @@ pub(crate) struct PtyLink {
     echo_pending: AtomicBool,
 }
 
-impl Drop for PtyLink {
-    /// Both writers hold the link, and the line discipline holds a copy of one
-    /// of them, so this is the first point at which nothing can open the pty
-    /// again: a creation whose master never opened gives its index back here.
-    fn drop(&mut self) {
-        let mut state = self.state.lock_irqsave();
-        let action = state.abandon_creation();
-        let Some((instance, index)) = state.slot.clone() else {
-            return;
-        };
-        let Some(instance) = instance.upgrade() else {
-            return;
-        };
-        match action {
-            SlotAction::Keep => {}
-            SlotAction::Hide => instance.hide_slave(index),
-            SlotAction::Release => {
-                drop(state);
-                instance.release_slave(index);
-            }
-        }
-    }
-}
-
 impl PtyLink {
     fn new(
         master_closed: Arc<AtomicBool>,
@@ -208,48 +167,6 @@ impl PtyLink {
 
     fn slave_locked(&self) -> bool {
         self.state.lock_irqsave().slave_locked()
-    }
-
-    /// Linux pty_open() clears TTY_OTHER_CLOSED on the peer, so an end that
-    /// opens again stops reading as hung up from the other side.
-    fn opening(&self, master: bool) -> crate::StarryResult<()> {
-        let mut state = self.state.lock_irqsave();
-        state.open(master)?;
-        self.end_closed(master).store(false, Ordering::Release);
-        Ok(())
-    }
-
-    fn closing(&self, master: bool) {
-        let mut state = self.state.lock_irqsave();
-        let action = state.close(master);
-        if state.opens(master) == 0 {
-            self.end_closed(master).store(true, Ordering::Release);
-        }
-        drop(state);
-        self.settle(action);
-    }
-
-    fn settle(&self, action: SlotAction) {
-        if matches!(action, SlotAction::Keep) {
-            return;
-        }
-        let mut state = self.state.lock_irqsave();
-        let Some((instance, index)) = state.slot.clone() else {
-            return;
-        };
-        let Some(instance) = instance.upgrade() else {
-            state.slot = None;
-            return;
-        };
-        match action {
-            SlotAction::Keep => {}
-            SlotAction::Hide => instance.hide_slave(index),
-            SlotAction::Release => {
-                state.slot = None;
-                drop(state);
-                instance.release_slave(index);
-            }
-        }
     }
 }
 
@@ -344,6 +261,16 @@ impl PtyReader {
     }
 }
 
+impl Drop for PtyReader {
+    fn drop(&mut self) {
+        // The passive master owns a single reader. Waiting for the link's
+        // last reference would leave an unpublished master pinned by devpts.
+        if self.endpoint.master() && self.endpoint.link.abandon_master() {
+            self.endpoint.peer_readable.notify_all(IoEvents::HUP);
+        }
+    }
+}
+
 impl TtyRead for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> usize {
         read_pty_buffer(&mut self.consumer.lock(), buf)
@@ -383,7 +310,10 @@ impl TtyWrite for PtyWriter {
     }
 
     fn closing(&self) {
-        self.endpoint.link.closing(self.endpoint.master());
+        // Use the same count that publishes the peer's closed flag.
+        if self.endpoint.link.closing(self.endpoint.master()) {
+            self.endpoint.peer_readable.notify_all(IoEvents::HUP);
+        }
     }
 
     fn write(&self, buf: &[u8]) {
@@ -485,10 +415,88 @@ impl TtyWrite for PtyWriter {
         self.endpoint.notify_packet(flags);
         Ok(())
     }
+}
 
-    fn close(&self) {
-        // `closing()` published the hangup before the peer can observe it.
-        self.endpoint.peer_readable.notify_all(IoEvents::IN);
+impl PtyLink {
+    fn abandon_master(&self) -> bool {
+        let mut state = self.state.lock_irqsave();
+        let action = state.abandon_creation();
+        if action == SlotAction::Keep {
+            return false;
+        }
+        self.master_closed.store(true, Ordering::Release);
+        drop(state);
+        self.settle(action);
+        true
+    }
+
+    /// Linux pty_open() clears TTY_OTHER_CLOSED on the peer, so an end that
+    /// opens again stops reading as hung up from the other side.
+    fn opening(&self, master: bool) -> crate::StarryResult<()> {
+        let mut state = self.state.lock_irqsave();
+        state.open(master)?;
+        self.end_closed(master).store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn closing(&self, master: bool) -> bool {
+        let mut state = self.state.lock_irqsave();
+        let action = state.close(master);
+        let last = state.opens(master) == 0;
+        if last {
+            self.end_closed(master).store(true, Ordering::Release);
+        }
+        drop(state);
+        self.settle(action);
+        last
+    }
+
+    fn settle(&self, action: SlotAction) {
+        if matches!(action, SlotAction::Keep) {
+            return;
+        }
+        let mut state = self.state.lock_irqsave();
+        let Some((instance, index)) = state.slot.clone() else {
+            return;
+        };
+        let Some(instance) = instance.upgrade() else {
+            state.slot = None;
+            return;
+        };
+        match action {
+            SlotAction::Keep => {}
+            SlotAction::Hide => {
+                instance.hide_slave(index);
+                drop(state);
+            }
+            SlotAction::Release => {
+                state.slot = None;
+                drop(state);
+                instance.release_slave(index);
+            }
+        }
+    }
+}
+
+impl PtyLinkState {
+    /// Linux pty_open() refuses a locked slave or one whose master is gone with `EIO`.
+    fn open(&mut self, master: bool) -> crate::StarryResult<()> {
+        if master {
+            if self.master_closed {
+                return Err(crate::StarryError::Io);
+            }
+            self.master_creating = false;
+            self.master_opens += 1;
+        } else {
+            if self.slave_locked
+                || self.master_closed
+                || (self.master_opens == 0 && !self.master_creating)
+            {
+                return Err(crate::StarryError::Io);
+            }
+            self.slave_opens += 1;
+        }
+        Ok(())
     }
 }
 
@@ -700,6 +708,7 @@ mod tests {
         state.open(true).unwrap();
         assert_eq!(state.close(true), SlotAction::Release);
         assert!(state.open(false).is_err());
+        assert!(state.open(true).is_err());
     }
 
     #[test]
@@ -727,5 +736,64 @@ mod tests {
         let mut state = PtyLinkState::default();
         state.open(true).unwrap();
         assert_eq!(state.close(true), SlotAction::Release);
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod lifecycle_tests {
+    use alloc::{sync::Arc, vec::Vec};
+    use core::task::Waker;
+
+    use axpoll::{IoEvents, Query, Readiness, Role};
+
+    use crate::device::{DeviceDriver, DeviceOpen};
+
+    #[axtest::axtest]
+    fn slave_hangup_is_reversible_but_master_close_retires_the_pump() {
+        let (master, slave, link) = super::create_pty_pair();
+        let master_open = DeviceOpen::new(master.clone(), false).unwrap();
+        link.set_slave_locked(false);
+        let slave_open = DeviceOpen::new(slave.clone(), false).unwrap();
+        let mut leases = Vec::new();
+        for _ in 0..2 {
+            let mut q = Query::observe(
+                IoEvents::empty(),
+                Role::ExclusiveObserver,
+                false,
+                Arc::new(Waker::noop().clone()),
+                &mut leases,
+            );
+            assert!(!master.poll_ready(&mut q).contains(IoEvents::HUP));
+            q.finish().unwrap();
+        }
+        drop(slave_open);
+        assert_eq!(leases.len(), 2);
+        assert!(leases.iter().all(|lease| lease.was_notified()));
+        let input = IoEvents::HUP | IoEvents::IN;
+        assert_eq!(master.readiness() & input, IoEvents::HUP);
+        let reopened = DeviceOpen::new(slave.clone(), false).unwrap();
+        assert!((master.readiness() & input).is_empty());
+        drop(leases);
+        assert_eq!(master.write_at(b"x\n", 0).unwrap(), 2);
+
+        // The slave stays open. After the master goes away only the worker
+        // owns its input source; final release proves it left the wait.
+        let input = Arc::downgrade(&master.writer.endpoint.peer_readable);
+        drop(master_open);
+        drop(master);
+        let deadline = ax_time::monotonic_time_nanos() + 2_000_000_000;
+        while input.strong_count() != 0 {
+            assert!(
+                ax_time::monotonic_time_nanos() < deadline,
+                "PTY worker retained its input"
+            );
+            crate::task::yield_now();
+        }
+        assert!(slave.readiness().contains(IoEvents::HUP | IoEvents::IN));
+        let mut data = [0; 2];
+        assert_eq!(slave.read_at(&mut data, 0).unwrap(), 2);
+        assert_eq!(&data, b"x\n");
+        assert_eq!(slave.read_at(&mut data, 0).unwrap(), 0);
+        drop(reopened);
     }
 }

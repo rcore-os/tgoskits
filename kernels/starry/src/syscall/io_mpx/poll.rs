@@ -6,10 +6,9 @@ use core::time::Duration;
 use axpoll::IoEvents;
 use linux_raw_sys::general::{POLLNVAL, RLIMIT_NOFILE, pollfd, timespec};
 
-use super::{Timeout, read_mask, wait_for_fds};
+use super::{Timeout, poll_fd, read_mask, wait_for_fds};
 use crate::{
     StarryError, StarryResult,
-    file::get_file_like,
     mm::{UserConstPtr, UserPtr, vm_read_slice, vm_write_slice},
     signal::SignalSet,
     task::{UserTaskRef, with_blocked_signals},
@@ -61,21 +60,20 @@ fn do_poll(
         // SAFETY: all nfds entries were copied and contain only integer fields.
         unsafe { entries.set_len(nfds) };
     }
-    let result = wait_for_fds(current, timeout, |q| {
+    let result = wait_for_fds(current, timeout, |files| {
         let mut count = 0;
         for entry in &mut entries {
             entry.revents = if entry.fd < 0 {
                 0
-            } else if let Ok(file) = get_file_like(entry.fd) {
-                let interest = IoEvents::from_bits_truncate(u32::from(entry.events as u16));
-                let ready =
-                    q.with_interests(interest | IoEvents::ALWAYS_POLL, |q| file.poll_ready(q));
-                mask_poll_revents(ready, interest).bits() as _
             } else {
-                POLLNVAL as _
+                let interest = IoEvents::from_bits_truncate(u32::from(entry.events as u16));
+                match poll_fd(files, entry.fd, interest | IoEvents::ALWAYS_POLL) {
+                    Some(ready) => mask_poll_revents(ready, interest).bits() as _,
+                    None => POLLNVAL as _,
+                }
             };
             if entry.revents != 0 {
-                q.stop_registering();
+                files.stop_registering();
                 count += 1;
             }
         }
@@ -104,7 +102,15 @@ fn mask_poll_revents(ready: IoEvents, requested: IoEvents) -> IoEvents {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use axpoll::IoEvents;
+    use alloc::{boxed::Box, sync::Arc, task::Wake};
+    use core::{
+        cell::RefCell,
+        future::Future,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Waker},
+    };
+
+    use axpoll::{IoEvents, Query, Readiness, Source};
 
     use super::{mask_poll_revents, nfds_within_limit};
 
@@ -130,5 +136,75 @@ mod tests {
             mask_poll_revents(ready, IoEvents::IN | IoEvents::RDHUP),
             IoEvents::IN | IoEvents::RDHUP | IoEvents::ERR
         );
+    }
+
+    #[test]
+    fn only_registered_files_survive_close_until_their_waiter_detaches() {
+        let slot = RefCell::new(Some(Arc::new(Endpoint(Source::new()))));
+        let filtered = RefCell::new(Some(Arc::new(Endpoint(Source::new()))));
+        let first = Arc::downgrade(slot.borrow().as_ref().unwrap());
+        let unwatched = Arc::downgrade(filtered.borrow().as_ref().unwrap());
+        let mut wait = Box::pin(axpoll::FileScan::<Endpoint>::wait(|files| {
+            if let Some(file) = slot.borrow().clone() {
+                files.poll_file(file, IoEvents::IN);
+            }
+            if let Some(file) = filtered.borrow().clone() {
+                files.poll_file(file, IoEvents::OUT);
+            }
+            core::task::Poll::<()>::Pending
+        }));
+        let old = Arc::new(WakeFlag::default());
+        let new = Arc::new(WakeFlag::default());
+        let old_waker = Waker::from(old.clone());
+        let new_waker = Waker::from(new.clone());
+        let mut cx = Context::from_waker(&old_waker);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(filtered.take());
+        assert!(unwatched.upgrade().is_none());
+
+        // Replace the slot. A probe sees its new owner without retiring the old lease.
+        let replacement = Arc::new(Endpoint(Source::new()));
+        let second = Arc::downgrade(&replacement);
+        drop(slot.replace(Some(replacement)));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert!(first.upgrade().is_some());
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&new_waker))
+                .is_pending()
+        );
+        assert!(first.upgrade().is_none());
+        assert!(!old.0.load(Ordering::Relaxed));
+
+        drop(slot.take());
+        assert!(second.upgrade().is_some());
+        drop(wait);
+        assert!(second.upgrade().is_none());
+        assert!(!new.0.load(Ordering::Relaxed));
+    }
+
+    struct Endpoint(Source);
+
+    impl Readiness for Endpoint {
+        fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+            q.watch(&self.0, IoEvents::IN);
+            IoEvents::empty()
+        }
+    }
+
+    impl Drop for Endpoint {
+        fn drop(&mut self) {
+            // A release before unsubscribe would still reach the previous waker.
+            self.0.notify_all(IoEvents::IN);
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
     }
 }

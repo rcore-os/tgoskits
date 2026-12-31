@@ -264,7 +264,14 @@ impl Entry {
                 true
             }
             Receipt::Stale => {
-                self.cancel(queue, index);
+                if consumer {
+                    // A reservation is not a delivery. Retire and revoke it
+                    // together so no producer can select this stale entry again.
+                    let prior = self.state.swap(RETIRED, Ordering::AcqRel);
+                    self.unlink(queue, index, prior);
+                } else {
+                    self.cancel(queue, index);
+                }
                 false
             }
             Receipt::Skipped => {
@@ -278,8 +285,13 @@ impl Entry {
 
     fn cancel(&self, queue: &RawSpinLock<Queue>, index: usize) -> u8 {
         let prior = self.state.fetch_or(RETIRED, Ordering::AcqRel);
+        self.unlink(queue, index, prior);
+        prior
+    }
+
+    fn unlink(&self, queue: &RawSpinLock<Queue>, index: usize, prior: u8) {
         if prior & RETIRED != 0 {
-            return prior;
+            return;
         }
         // Exactly one canceller owns removal; stale batches retain the old
         // Entry, never authority over a subsequent occupant of this slot.
@@ -292,7 +304,6 @@ impl Entry {
             entry
         };
         drop(detached);
-        prior
     }
 }
 

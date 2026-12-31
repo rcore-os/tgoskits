@@ -704,8 +704,13 @@ impl SocketOps for TcpSocket {
         if never_connected {
             return Err(NetError::NotConnected);
         }
+        let mut events = IoEvents::empty();
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
+            events |= IoEvents::IN | IoEvents::RDHUP;
+        }
+        if how.has_write() {
+            events |= IoEvents::OUT;
         }
 
         // A half-shutdown keeps the public socket connected. smoltcp's
@@ -739,6 +744,8 @@ impl SocketOps for TcpSocket {
                     Ok(())
                 })?;
             }
+            // Either half can complete a local shutdown without a peer FIN.
+            events |= self.poll_stream() & IoEvents::HUP;
         }
 
         // listener
@@ -753,13 +760,6 @@ impl SocketOps for TcpSocket {
             })?;
         }
 
-        let mut events = IoEvents::empty();
-        if how.has_read() {
-            events |= IoEvents::IN | IoEvents::RDHUP;
-        }
-        if how.has_write() {
-            events |= IoEvents::OUT;
-        }
         self.poll_state.notify_all(events);
         Ok(())
     }
@@ -883,14 +883,24 @@ impl TcpSocket {
     fn poll_stream(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
+            let rx_closed = self.rx_closed.load(Ordering::Acquire);
             events.set(
                 IoEvents::IN,
-                !self.rx_closed.load(Ordering::Acquire)
-                    && (!socket.may_recv() || socket.can_recv()),
+                rx_closed || !socket.may_recv() || socket.can_recv(),
             );
             events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
             if self.state.get() != State::Idle {
                 events |= crate::readiness::tcp_terminal(socket.state());
+                // FIN-WAIT closes only TX. Buffered data and peer FIN are
+                // independent of whether the application also shut down RX.
+                if rx_closed
+                    && matches!(
+                        socket.state(),
+                        smol::State::FinWait1 | smol::State::FinWait2
+                    )
+                {
+                    events |= IoEvents::HUP;
+                }
             }
         });
         events
@@ -1181,15 +1191,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn half_shutdown_keeps_connected_public_state() {
-        for how in [Shutdown::Read, Shutdown::Write] {
-            let socket = TcpSocket::new().unwrap();
-            socket.state.set(State::Connected);
-
-            socket.shutdown(how).unwrap();
-
-            assert_eq!(socket.state.get(), State::Connected);
+    fn local_shutdown_reports_hangup_only_after_both_halves_close() {
+        for (first, last) in [
+            (Some(Shutdown::Read), Shutdown::Write),
+            (Some(Shutdown::Write), Shutdown::Read),
+            (None, Shutdown::Both),
+        ] {
+            let socket = connected_without_peer_fin();
+            let hup = crate::observations::subscribe(&socket.poll_state, IoEvents::HUP);
+            if let Some(how) = first {
+                socket.shutdown(how).unwrap();
+                assert_eq!(socket.state.get(), State::Connected);
+                let ready = socket.readiness();
+                assert!(ready.contains(IoEvents::IN));
+                assert_eq!(ready.contains(IoEvents::RDHUP), how.has_read());
+                assert!(!ready.contains(IoEvents::HUP));
+                assert_eq!(hup.woke(), 0);
+            }
+            socket.shutdown(last).unwrap();
+            assert_eq!(
+                socket.with_smol_socket(|s| s.state()),
+                smol::State::FinWait1
+            );
+            assert!(
+                socket
+                    .readiness()
+                    .contains(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
+            );
+            assert!(hup.woke() > 0);
+            socket.with_smol_socket(|s| s.abort());
         }
+    }
+
+    fn connected_without_peer_fin() -> TcpSocket {
+        use smoltcp::{
+            iface::{Config, Interface, SocketSet},
+            phy::{Loopback, Medium},
+            time::Instant,
+            wire::{HardwareAddress, IpCidr},
+        };
+
+        // Complete a real handshake without driving the shared protocol owner.
+        crate::ensure_loopback_service_for_test();
+        let now = Instant::from_millis(0);
+        let mut device = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+        let ip = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+        iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip, 8)).unwrap());
+        let buffer = || smol::SocketBuffer::new(alloc::vec![0; 128]);
+        let mut server = smol::Socket::new(buffer(), buffer());
+        server.listen(8000).unwrap();
+        let mut client = smol::Socket::new(buffer(), buffer());
+        client.connect(iface.context(), (ip, 8000), 8001).unwrap();
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(server);
+        let peer = sockets.add(client);
+        // SYN, SYN-ACK, ACK, then delivery to the listener.
+        for _ in 0..4 {
+            iface.poll(now, &mut device, &mut sockets);
+        }
+        // Unread payload makes SHUT_WR readable, but is not a peer FIN.
+        sockets
+            .get_mut::<smol::Socket>(peer)
+            .send_slice(b"x")
+            .unwrap();
+        iface.poll(now, &mut device, &mut sockets);
+        iface.poll(now, &mut device, &mut sockets);
+        let smoltcp::socket::Socket::Tcp(server) = sockets.remove(handle) else {
+            unreachable!()
+        };
+        assert_eq!(server.state(), smol::State::Established);
+        TcpSocket::new_connected(AcceptedTcp {
+            local_endpoint: server.local_endpoint().unwrap(),
+            remote_endpoint: server.remote_endpoint().unwrap(),
+            handle: SOCKET_SET.add(server),
+            ip_options: Default::default(),
+        })
     }
 
     #[test]

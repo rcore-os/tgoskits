@@ -16,7 +16,7 @@ use axpoll::{
 use super::normal_events;
 use crate::{
     PosixError, PosixResult, ctypes,
-    imp::fd_ops::{FileDescriptor, FileLike, add_file_like, descriptor, get_file_like},
+    imp::fd_ops::{ErasedFile, FileLike, OpenFile, add_file_like, get_file_like},
     sync::Mutex,
 };
 
@@ -46,14 +46,14 @@ struct Watches {
 
 struct WatchedEvent {
     key: Key,
-    file: Weak<dyn FileLike>,
+    file: Weak<dyn ErasedFile>,
     event: StoredEvent,
     _subscriptions: Vec<Subscription>,
     _close: Subscription,
 }
 
 struct OnClose {
-    owner: Weak<EpollInstance>,
+    owner: Weak<OpenFile<EpollInstance>>,
     id: WatchId,
 }
 
@@ -69,7 +69,7 @@ pub fn sys_epoll_create1(flags: c_int) -> c_int {
     debug!("sys_epoll_create1 <= {flags}");
     syscall_body!(sys_epoll_create1, {
         let epoll_instance = EpollInstance::new(flags as usize)?;
-        add_file_like(Arc::new(epoll_instance))
+        add_file_like(epoll_instance)
     })
 }
 
@@ -83,7 +83,7 @@ pub fn sys_epoll_create(size: c_int) -> c_int {
             return Err(PosixError::EINVAL);
         }
         let epoll_instance = EpollInstance::new(0)?;
-        add_file_like(Arc::new(epoll_instance))
+        add_file_like(epoll_instance)
     })
 }
 
@@ -154,13 +154,12 @@ impl EpollInstance {
         })
     }
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        get_file_like(fd)?
-            .into_any()
-            .downcast::<Self>()
-            .map_err(|_| PosixError::EINVAL)
+    fn from_fd(fd: c_int) -> PosixResult<Arc<OpenFile<Self>>> {
+        OpenFile::lookup(fd, PosixError::EINVAL)
     }
+}
 
+impl OpenFile<EpollInstance> {
     fn control(
         self: &Arc<Self>,
         op: c_int,
@@ -174,8 +173,8 @@ impl EpollInstance {
         ) {
             return Err(PosixError::EINVAL);
         }
-        let entry = descriptor(fd)?;
-        let key = (fd, Arc::as_ptr(&entry.file) as *const () as usize);
+        let entry = get_file_like(fd)?;
+        let key = (fd, Arc::as_ptr(&entry) as *const () as usize);
         if op == ctypes::EPOLL_CTL_DEL {
             let mut watches = self.watches.lock();
             let id = *watches.keys.get(&key).ok_or(PosixError::ENOENT)?;
@@ -189,7 +188,7 @@ impl EpollInstance {
             return Err(PosixError::EINVAL);
         }
         // Nested instances remain unsupported by the ArceOS ABI.
-        if entry.file.clone().into_any().is::<Self>() {
+        if (entry.as_ref() as &dyn core::any::Any).is::<Self>() {
             return Err(PosixError::ELOOP);
         }
 
@@ -206,7 +205,7 @@ impl EpollInstance {
                 .ready
                 .insert(mask, edge, oneshot)
                 .map_err(|_| syscalls::Errno::ENOMEM)?;
-            let armed = self.arm(&entry, id, &mut subscriptions, mask);
+            let armed = self.arm(entry.as_ref(), id, &mut subscriptions, mask);
             let Ok((ready, close)) = armed else {
                 self.ready.remove(id);
                 return Err(syscalls::Errno::ENOMEM.into());
@@ -216,7 +215,7 @@ impl EpollInstance {
                 id,
                 WatchedEvent {
                     key,
-                    file: Arc::downgrade(&entry.file),
+                    file: Arc::downgrade(&entry),
                     event: StoredEvent(event),
                     _subscriptions: subscriptions,
                     _close: close,
@@ -229,7 +228,7 @@ impl EpollInstance {
                 .ready
                 .modify(id, mask, edge, oneshot, || {
                     let mut query = Query::probe(mask);
-                    let ready = entry.file.poll_ready(&mut query);
+                    let ready = entry.poll_ready(&mut query);
                     query.finish().map(|()| ready)
                 })
                 .map_err(|_| syscalls::Errno::ENOMEM)?;
@@ -254,10 +253,10 @@ fn event_mask(events: u32) -> IoEvents {
     IoEvents::from_bits_truncate(events & EPOLL_RETURN_EVENTS) | IoEvents::ALWAYS_POLL
 }
 
-impl EpollInstance {
+impl OpenFile<EpollInstance> {
     fn arm(
         self: &Arc<Self>,
-        entry: &FileDescriptor,
+        entry: &dyn ErasedFile,
         id: WatchId,
         subscriptions: &mut Vec<Subscription>,
         mask: IoEvents,
@@ -269,9 +268,9 @@ impl EpollInstance {
             self.ready.target(id),
             subscriptions,
         );
-        let ready = entry.file.poll_ready(&mut q);
+        let ready = entry.poll_ready(&mut q);
         q.finish()?;
-        let close = entry.close.0.subscribe(
+        let close = entry.close_source().subscribe(
             IoEvents::HUP,
             Role::Shared,
             Arc::new(OnClose {
@@ -281,7 +280,9 @@ impl EpollInstance {
         )?;
         Ok((ready, close))
     }
+}
 
+impl EpollInstance {
     fn scan(&self, mut output: Option<&mut [MaybeUninit<ctypes::epoll_event>]>) -> usize {
         let mut held = Vec::new();
         let watches = self.watches.lock();
@@ -363,10 +364,6 @@ impl FileLike for EpollInstance {
             st_mode,
             ..Default::default()
         })
-    }
-
-    fn into_any(self: Arc<Self>) -> alloc::sync::Arc<dyn core::any::Any + Send + Sync> {
-        self
     }
 
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {

@@ -169,6 +169,77 @@ pub async fn wait_for_ready<T>(
     .await
 }
 
+/// A temporary poll/select scan. Resolve each descriptor afresh; only
+/// registrations, not subsequent probes, retain the original open files.
+pub struct FileScan<'a, 'q, F: ?Sized> {
+    query: &'a mut Query<'q>,
+    files: &'a mut Vec<Arc<F>>,
+}
+
+impl<F: ?Sized> FileScan<'_, '_, F> {
+    /// Run one nonblocking scan without subscribing or creating a waker.
+    pub fn probe<T>(
+        scan: impl FnOnce(&mut FileScan<'_, '_, F>) -> Poll<T>,
+    ) -> Result<Poll<T>, ArmError> {
+        let mut query = Query::probe(IoEvents::all());
+        let result = scan(&mut FileScan {
+            query: &mut query,
+            files: &mut Vec::new(),
+        });
+        if result.is_pending() {
+            query.finish()?;
+        }
+        Ok(result)
+    }
+
+    /// Wait until the scan has a result, including errors from the fd table.
+    pub async fn wait<T>(
+        mut scan: impl FnMut(&mut FileScan<'_, '_, F>) -> Poll<T>,
+    ) -> Result<T, ArmError> {
+        // Borrow the files from outside the future owning the subscriptions:
+        // completion and cancellation must both unlink before final release.
+        let mut files = Vec::new();
+        wait_for_ready(IoEvents::all(), |query| {
+            if query.is_registering() {
+                // A waker change has already detached the previous pass.
+                files.clear();
+            }
+            scan(&mut FileScan {
+                query,
+                files: &mut files,
+            })
+        })
+        .await
+    }
+
+    /// Poll one open file and pin it if it added any subscriptions.
+    pub fn poll_file(&mut self, file: Arc<F>, interest: IoEvents) -> IoEvents
+    where
+        F: Readiness,
+    {
+        let before = self.query.registration_count();
+        let ready = self.query.with_interests(interest, |q| file.poll_ready(q));
+        if let Some((_, leases)) = &mut self.query.observer
+            && leases.len() > before
+        {
+            if self.files.try_reserve(1).is_ok() {
+                self.files.push(file);
+            } else {
+                // Unlink this file before releasing it. The sticky error
+                // prevents further subscriptions, not later ready results.
+                leases.truncate(before);
+                self.query.fail_allocation();
+            }
+        }
+        ready
+    }
+
+    /// Finish the scan without subscribing to further files.
+    pub fn stop_registering(&mut self) {
+        self.query.stop_registering();
+    }
+}
+
 /// One traversal of a readiness object and its underlying sources.
 pub struct Query<'a> {
     interests: IoEvents,
@@ -236,6 +307,10 @@ impl<'a> Query<'a> {
     /// Whether this traversal collects subscriptions.
     pub fn is_registering(&self) -> bool {
         self.observer.is_some()
+    }
+
+    fn registration_count(&self) -> usize {
+        self.observer.as_ref().map_or(0, |(_, leases)| leases.len())
     }
 
     /// Stop collecting leases after the first result, without skipping the

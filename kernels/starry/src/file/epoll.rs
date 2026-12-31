@@ -887,6 +887,9 @@ mod tests {
         let shared = Arc::new(Hits::default());
         let observers = Arc::new(Hits::default());
         let consumers = Arc::new(Hits::default());
+        let stale = source
+            .subscribe(channels, Role::Consumer, Arc::new(Callback(|| Receipt::Stale)))
+            .unwrap();
         for (role, hits) in [
             (Role::Shared, &shared),
             (Role::ExclusiveObserver, &observers),
@@ -906,6 +909,7 @@ mod tests {
             ]
         };
         assert_eq!(source.notify(E::IN), 5);
+        assert!(!stale.was_notified());
         assert_eq!(totals(), [3, 1, 1]);
         assert_eq!(source.notify_all(E::HUP), 8);
         assert_eq!(totals(), [6, 4, 3]);
