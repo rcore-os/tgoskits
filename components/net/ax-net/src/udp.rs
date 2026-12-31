@@ -29,13 +29,11 @@ use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU8,
     sync::atomic::{AtomicBool, Ordering},
-    task::Waker,
 };
 
 use ax_io::prelude::*;
 use ax_sync::{Mutex, RawSpinLock};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use smoltcp::{
     phy::PacketMeta,
     socket::udp::{self as smol, UdpMetadata},
@@ -44,8 +42,8 @@ use smoltcp::{
 };
 
 use crate::{
-    CMsgData, ConnectStatus, IpCmsg, NetError, NetResult, ReadinessVersion, RecvFlags, RecvOptions,
-    SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
+    CMsgData, ConnectStatus, IpCmsg, NetError, NetResult, RecvFlags, RecvOptions, SOCKET_SET,
+    SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
     consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
@@ -54,6 +52,7 @@ use crate::{
     get_control, interface_by_id,
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
     options::{Configurable, GetSocketOption, SetSocketOption},
+    readiness::{Protocol, ProtocolBinding},
     request_poll,
     rx_meta::{ReceivedTrafficClass, received_ipv4_ttl, received_traffic_class},
 };
@@ -90,9 +89,8 @@ pub struct UdpSocket {
     /// Standalone receive switch; packet publication uses the socket-set lock.
     recv_ttl: AtomicBool,
     /// Multiplexes protocol and timer wakeups to owned poll registrations.
-    poll_state: Arc<PollSet>,
-    /// Generation published for each socket readiness wake.
-    readiness_version: ReadinessVersion,
+    poll_state: Arc<Source>,
+    binding: ProtocolBinding,
     /// Egress IP_TOS policies registered for recently used UDP destinations.
     tos_keys: RawSpinLock<Vec<EgressIpTosKey>>,
     // Linux serializes UDP corking with the process-context socket lock. This
@@ -105,8 +103,7 @@ impl UdpSocket {
     /// Creates a new UDP socket.
     pub fn new() -> Self {
         let general = Arc::new(GeneralOptions::new(2, 2, 17));
-        let poll_state = Arc::new(PollSet::new());
-        let readiness_version = ReadinessVersion::new();
+        let poll_state = Arc::new(Source::new());
         let handle = SOCKET_SET.add(smol::Socket::new(
             // Every ingress call transfers this one staging slot immediately.
             smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0; UDP_RX_BUF_LEN]),
@@ -117,7 +114,6 @@ impl UdpSocket {
             SOCKET_SET.udp_ingress.clone(),
             general.clone(),
             poll_state.clone(),
-            readiness_version.clone(),
         );
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, |socket| receiver.arm(socket));
         Self {
@@ -128,16 +124,16 @@ impl UdpSocket {
 
             general,
             recv_ttl: AtomicBool::new(false),
+            binding: ProtocolBinding::new(
+                &mut SOCKET_SET.inner.lock(),
+                handle,
+                Protocol::Udp,
+                &poll_state,
+            ),
             poll_state,
-            readiness_version,
             tos_keys: RawSpinLock::new_initialized(Vec::new()),
             cork: Mutex::new_initialized(None),
         }
-    }
-
-    /// Returns the latest readiness wake generation for edge-triggered pollers.
-    pub fn readiness_version(&self) -> u64 {
-        self.readiness_version.current()
     }
 
     /// Restricts this socket to one interface for route selection.
@@ -316,6 +312,9 @@ impl SocketOps for UdpSocket {
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
         request_poll();
         self.with_smol_socket(|_| {
+            if self.receiver.is_closed() {
+                return Ok(0);
+            }
             self.receiver.with_datagram(options.flags, |meta, payload| {
                 let sender = meta.transport.endpoint;
                 if let Some(from) = options.from.as_deref_mut() {
@@ -588,52 +587,24 @@ impl CorkState {
     }
 }
 
-impl Pollable for UdpSocket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for UdpSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.poll_state,
+            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP,
+        );
         request_poll();
         // A first send can bind implicitly; writability only needs TX space.
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, self.receiver.can_recv());
+            if self.receiver.is_closed() {
+                events |= IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP;
+            } else {
+                events.set(IoEvents::IN, self.receiver.can_recv());
+            }
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        unsafe { sink.register_shared(&self.poll_state, events) };
-        self.arm_poll_sources(events);
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { sink.register_exclusive(&self.poll_state, events) };
-        self.arm_poll_sources(events);
-    }
-}
-
-impl UdpSocket {
-    fn arm_poll_sources(&self, events: IoEvents) {
-        self.with_smol_socket(|socket| {
-            if events.contains(IoEvents::OUT) {
-                socket.register_send_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
-                    self.poll_state.clone(),
-                    IoEvents::OUT,
-                    self.readiness_version.clone(),
-                ))));
-            }
-        });
-        if events.intersects(IoEvents::IN | IoEvents::OUT) {
-            self.general
-                .register_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
-                    self.poll_state.clone(),
-                    events,
-                    self.readiness_version.clone(),
-                ))));
-        }
     }
 }
 
@@ -652,6 +623,7 @@ impl Drop for UdpSocket {
         flush_egress();
         self.close_protocol();
         self.clear_tracked_egress_ip_tos();
+        self.binding.retire();
         SOCKET_SET.remove(self.receiver.handle());
     }
 }

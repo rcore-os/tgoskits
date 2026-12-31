@@ -1346,7 +1346,6 @@ version = "0.1.0"
 dependencies = [
  "ax-sync",
  "axpoll",
- "axpoll-set",
  "bitflags 2.13.2",
  "log",
  "thiserror 2.0.21",
@@ -1405,7 +1404,6 @@ dependencies = [
  "ax-task",
  "ax-time",
  "axpoll",
- "axpoll-set",
  "bitflags 2.13.2",
  "cfg-if",
  "enum_dispatch",
@@ -1552,7 +1550,6 @@ dependencies = [
  "axpanic",
  "axplat-arch",
  "axpoll",
- "axpoll-set",
  "cfg-if",
  "chrono",
  "cpu-local",
@@ -1975,21 +1972,11 @@ dependencies = [
 
 [[package]]
 name = "axpoll"
-version = "0.7.0"
-dependencies = [
- "bitflags 2.13.2",
- "linux-raw-sys",
-]
-
-[[package]]
-name = "axpoll-set"
-version = "0.1.1"
+version = "0.8.0"
 dependencies = [
  "ax-lazyinit",
  "ax-sync",
- "axpoll",
- "futures",
- "tokio",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -5824,7 +5811,7 @@ dependencies = [
  "anyhow",
  "ax-media",
  "ax-sync",
- "axpoll-set",
+ "axpoll",
  "bitflags 2.13.2",
  "crab-usb",
  "log",
@@ -9085,7 +9072,6 @@ dependencies = [
  "axplat-arch",
  "axplat-dyn",
  "axpoll",
- "axpoll-set",
  "axtest",
  "axvm-execution",
  "axvm-types",

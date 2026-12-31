@@ -5,15 +5,14 @@ use core::task::Waker;
 
 use ax_atomic::{AtomicBool, Ordering};
 use ax_lazyinit::OnceLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 use crate::{
     RuntimeError, RuntimeResult,
     irq::FixedIrqWorkerSignal,
     serial::{
         RxFlag, RxItem,
-        spsc::{Consumer as SpscConsumer, Producer as SpscProducer},
+        spsc::{Consumer as SpscConsumer, Observer, Producer as SpscProducer},
     },
     task::{
         sched::{CpuId, CpuSet},
@@ -26,10 +25,11 @@ const RAW_RX_CAPACITY: usize = 4_096;
 static RAW_INPUT: OnceLock<RuntimeResult<Arc<RawInputRuntime>>> = OnceLock::new();
 
 struct RawInputRuntime {
+    observer: Observer<RxItem>,
     available: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     overflow: AtomicBool,
     progress: WaitQueue,
-    poll_source: Arc<PollSet>,
+    poll_source: Arc<Source>,
     worker_signal: FixedIrqWorkerSignal,
     irq_handle: OnceLock<ax_irq::IrqHandle>,
 }
@@ -50,6 +50,24 @@ impl Wake for InputWake {
 pub(crate) struct RawConsoleInput {
     consumer: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     runtime: Arc<RawInputRuntime>,
+}
+
+pub(crate) fn poll_input(q: &mut Query<'_>) -> IoEvents {
+    // A cold queue cannot contain data. Only arm its IRQ for a reader or
+    // an observer that can need input, including a later persistent MOD.
+    let runtime = if q.is_persistent() || q.interests().contains(IoEvents::IN) {
+        RAW_INPUT.call_once(init_raw_input)
+    } else if let Some(runtime) = RAW_INPUT.get() {
+        runtime
+    } else if ax_plat::console::irq_num().is_none() {
+        return IoEvents::ERR;
+    } else {
+        return IoEvents::empty();
+    };
+    match runtime {
+        Ok(runtime) => runtime.poll_ready(q),
+        Err(_) => IoEvents::ERR,
+    }
 }
 
 pub(crate) fn take_input() -> RuntimeResult<RawConsoleInput> {
@@ -87,10 +105,11 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
     ax_plat::console::set_input_irq_enabled(false);
     let (mut producer, consumer) = crate::serial::spsc::channel(RAW_RX_CAPACITY);
     let runtime = Arc::new(RawInputRuntime {
+        observer: consumer.observer(),
         available: RawSpinLock::new(Some(consumer)),
         overflow: AtomicBool::new(false),
         progress: WaitQueue::new(),
-        poll_source: Arc::new(PollSet::new()),
+        poll_source: Arc::new(Source::new()),
         worker_signal: FixedIrqWorkerSignal::new(),
         irq_handle: OnceLock::new(),
     });
@@ -145,10 +164,10 @@ fn run_raw_input_worker(runtime: Arc<RawInputRuntime>) -> ! {
             .wait()
             .unwrap_or_else(|error| panic!("raw console IRQ waiter could not quiesce: {error}"));
         runtime.progress.notify_all();
-        // SAFETY: the IRQ endpoint publishes queue and overflow state before
+        // The IRQ endpoint publishes queue and overflow state before
         // ringing the fixed worker. Readiness fanout runs here in task context
         // without holding a lock that a registered waker can re-enter.
-        unsafe { runtime.poll_source.wake(IoEvents::IN) };
+        runtime.poll_source.notify(IoEvents::IN);
     }
 }
 
@@ -216,6 +235,23 @@ fn publish_rx_item(
     }
 }
 
+impl Readiness for RawConsoleInput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.runtime.poll_ready(q)
+    }
+}
+
+impl Readiness for RawInputRuntime {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_source, IoEvents::IN);
+        if self.has_pending() {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
+    }
+}
+
 impl RawConsoleInput {
     pub(crate) fn event_waker(&self) -> Waker {
         Waker::from(Arc::new(InputWake(self.runtime.clone())))
@@ -224,7 +260,7 @@ impl RawConsoleInput {
     pub(crate) fn wait_readable_until(&self, ready: impl Fn() -> bool) {
         self.runtime
             .progress
-            .wait_until(|| ready() || self.has_pending());
+            .wait_until(|| ready() || self.runtime.has_pending());
     }
 
     pub(crate) fn try_read(&self, out: &mut [RxItem]) -> usize {
@@ -243,7 +279,9 @@ impl RawConsoleInput {
     }
 
     pub(crate) fn wait_readable(&self) {
-        self.runtime.progress.wait_until(|| self.has_pending());
+        self.runtime
+            .progress
+            .wait_until(|| self.runtime.has_pending());
     }
 
     pub(crate) fn discard_pending(&self) {
@@ -253,17 +291,14 @@ impl RawConsoleInput {
         }
     }
 
-    pub(crate) fn poll_source(&self) -> Arc<PollSet> {
+    pub(crate) fn poll_source(&self) -> Arc<Source> {
         self.runtime.poll_source.clone()
     }
+}
 
+impl RawInputRuntime {
     fn has_pending(&self) -> bool {
-        self.runtime.overflow.load(Ordering::Acquire)
-            || self
-                .consumer
-                .lock_irqsave()
-                .as_ref()
-                .is_some_and(|consumer| !consumer.is_empty())
+        self.overflow.load(Ordering::Acquire) || !self.observer.is_empty()
     }
 }
 
@@ -309,10 +344,11 @@ mod tests {
     fn raw_irq_queue_preserves_bytes_and_reports_overflow() {
         let (mut producer, consumer) = crate::serial::spsc::channel(1);
         let runtime = Arc::new(RawInputRuntime {
+            observer: consumer.observer(),
             available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
-            poll_source: Arc::new(PollSet::new()),
+            poll_source: Arc::new(Source::new()),
             worker_signal: FixedIrqWorkerSignal::new(),
             irq_handle: OnceLock::new(),
         });
@@ -332,21 +368,24 @@ mod tests {
         assert!(publish_rx_item(&mut producer, &runtime, retained));
         assert!(!publish_rx_item(&mut producer, &runtime, dropped));
 
+        assert_eq!(runtime.readiness(), IoEvents::IN);
         let mut out = [RxItem::default(); 2];
         assert_eq!(input.try_read(&mut out), 2);
         assert_eq!(out, [RxItem::Overrun, retained]);
         assert_eq!(input.try_read(&mut out), 0);
+        assert!(runtime.readiness().is_empty());
     }
 
     #[test]
     fn raw_irq_drain_has_a_fixed_per_interrupt_budget() {
         let source_bytes = RAW_RX_CAPACITY + 64;
-        let (mut producer, _consumer) = crate::serial::spsc::channel(source_bytes);
+        let (mut producer, consumer) = crate::serial::spsc::channel(source_bytes);
         let runtime = RawInputRuntime {
+            observer: consumer.observer(),
             available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
-            poll_source: Arc::new(PollSet::new()),
+            poll_source: Arc::new(Source::new()),
             worker_signal: FixedIrqWorkerSignal::new(),
             irq_handle: OnceLock::new(),
         };

@@ -5,7 +5,7 @@
 //! # Stack Boundary
 //!
 //! Vsock is not an IP protocol and is not driven through smoltcp. The facade
-//! shares the same `SocketOps`, `Pollable`, and socket option plumbing as IP
+//! shares the same `SocketOps`, `Readiness`, and socket option plumbing as IP
 //! sockets, but actual connection state lives in `connection_manager` and the
 //! device event loop in `device::vsock`.
 
@@ -13,7 +13,7 @@ pub(crate) mod connection_manager;
 pub(crate) mod stream;
 
 use ax_io::{IoBuf, IoBufMut, Read, Write};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness};
 #[cfg(axtest)]
 pub use connection_manager::{axtest_connection_pending, axtest_listen, axtest_unlisten};
 #[cfg(axtest)]
@@ -118,20 +118,8 @@ impl SocketOps for VsockSocket {
     }
 }
 
-impl Pollable for VsockSocket {
-    fn poll(&self) -> IoEvents {
-        self.transport.poll()
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        unsafe { self.transport.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.transport.register_exclusive(sink, events) };
+impl Readiness for VsockSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.transport.poll_ready(q)
     }
 }

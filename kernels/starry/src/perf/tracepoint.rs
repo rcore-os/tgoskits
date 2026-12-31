@@ -19,7 +19,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::any::Any;
 
 use ax_tracepoint::{TraceCallbackType, TraceEventFunc};
-use axpoll::Pollable;
+use axpoll::Readiness;
 use kbpf_basic::perf::{PerfProbeArgs, PerfProbeConfig};
 
 use crate::{
@@ -61,18 +61,9 @@ impl TracepointPerfEvent {
     }
 }
 
-impl Pollable for TracepointPerfEvent {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for TracepointPerfEvent {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-        // Tracepoint perf events do not deliver readiness through poll;
-        // sample delivery is via the attached BPF program or trace_pipe.
     }
 }
 

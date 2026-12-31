@@ -8,7 +8,6 @@ repository.workspace = true
 [dependencies]
 ax-sync = { workspace = true, features = ["mutex"] }
 axpoll = { workspace = true }
-axpoll-set = { workspace = true }
 bitflags = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

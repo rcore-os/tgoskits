@@ -56,7 +56,7 @@ use smoltcp::{
 
 use crate::{
     LISTEN_TABLE,
-    config::{DeviceBinding, InterfaceId, RouteInfo},
+    config::{InterfaceId, RouteInfo},
     consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
     device::{ArpEntry, Device, DeviceRxPacket, DeviceRxPoll, NetDeviceError},
     ip_tos::apply_egress_ip_tos,
@@ -875,12 +875,6 @@ impl Router {
             .flatten()
             .map(DeviceHandle::stats)
             .collect()
-    }
-
-    /// Device IRQs schedule queue groups directly; socket-side registration
-    /// only needs to publish protocol work through the global generation.
-    pub fn register_waker(&self, _binding: DeviceBinding, _waker: &core::task::Waker) {
-        crate::request_poll();
     }
 
     /// Routes smoltcp-emitted TX packets to loopback or queue-backed frame ports.

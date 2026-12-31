@@ -1030,7 +1030,13 @@ impl IvshmemChannelState {
         Ok((len, events))
     }
 
-    pub(super) fn ready_events(&mut self) -> IoEvents {
+    pub(super) fn ready_events(&mut self) -> (IoEvents, bool) {
+        let was_failed = self.failed;
+        let events = self.snapshot_events();
+        (events, !was_failed && self.failed)
+    }
+
+    fn snapshot_events(&mut self) -> IoEvents {
         let advance = self.advance();
         if advance.lost {
             return IoEvents::ERR | IoEvents::HUP;

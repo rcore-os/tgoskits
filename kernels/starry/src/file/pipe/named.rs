@@ -142,6 +142,7 @@ impl Pipe {
         // From here every cancellation, failed fd installation and final close
         // rolls back endpoint counts through the same Pipe destructor.
         let endpoint = Self {
+            epoll_links: crate::file::EpollLinks::new(),
             access,
             shared,
             non_blocking: core::sync::atomic::AtomicBool::new(nonblocking),

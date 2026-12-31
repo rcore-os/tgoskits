@@ -47,7 +47,6 @@ members = [
     "components/base/axio",
     "components/base/axklib",
     "components/base/axpoll",
-    "components/base/axpoll-set",
     "components/base/crate_interface",
     "components/base/crate_interface/test_crates/*",
     "components/base/ctor_bare/ctor_bare",
@@ -230,7 +229,6 @@ ax-log = { version = "0.6", path = "components/diagnostics/ax-log" }
 ax-memory-addr = { version = "0.7", path = "components/memory/memory_addr" }
 ax-memory-set = { version = "0.8", path = "components/memory/memory_set" }
 axpanic = { version = "0.1", path = "components/diagnostics/axpanic" }
-axpoll-set = { version = "0.1", path = "components/base/axpoll-set" }
 ax-mm = { version = "0.8", path = "components/memory/ax-mm" }
 ax-net = { version = "0.13", path = "components/net/ax-net" }
 ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
@@ -258,7 +256,7 @@ axhvc = { version = "0.5", path = "components/virtualization/axhvc" }
 axivshmem = { version = "0.1", path = "components/virtualization/axivshmem" }
 axklib = { version = "0.9", path = "components/base/axklib" }
 axplat-dyn = { version = "0.10.4", path = "platforms/axplat-dyn", default-features = false }
-axpoll = { version = "0.7", path = "components/base/axpoll" }
+axpoll = { version = "0.8", path = "components/base/axpoll" }
 axvirtio-blk = { version = "0.4", path = "components/virtualization/axvirtio-blk" }
 axvirtio-common = { version = "0.2", path = "components/virtualization/axvirtio-common" }
 axvirtio-net = { version = "0.2", path = "components/virtualization/axvirtio-net" }

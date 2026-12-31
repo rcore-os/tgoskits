@@ -4,7 +4,7 @@
 use alloc::sync::Arc;
 
 use ax_lazyinit::OnceLock;
-use axpoll::PollSource;
+use axpoll::Source;
 
 /// An event can be consumed by a reader. Unplug and fence completion persist.
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ pub enum Notification {
 
 /// The host supplies the registration set and defers wakers to task context.
 pub trait EventSink: Send + Sync {
-    fn source(&self) -> &dyn PollSource;
+    fn source(&self) -> &Source;
 
     /// Producers can hold the event or fence lock. Do not block, allocate,
     /// run a waker inline, or call back into the producing object.
@@ -30,7 +30,7 @@ pub struct EventSource(OnceLock<Arc<dyn EventSink>>);
 impl EventSource {
     /// Registration is followed by a readiness check. Producers never wait
     /// for first registration and need no queue before a listener exists.
-    pub fn subscribe(&self, create: impl FnOnce() -> Arc<dyn EventSink>) -> &dyn PollSource {
+    pub fn subscribe(&self, create: impl FnOnce() -> Arc<dyn EventSink>) -> &Source {
         self.0.call_once(create).source()
     }
 

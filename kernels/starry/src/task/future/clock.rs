@@ -1,6 +1,6 @@
 //! Realtime deadlines retain their clock domain across scheduler wakeups.
 
-use alloc::{boxed::Box, sync::Arc, task::Wake};
+use alloc::{sync::Arc, task::Wake};
 use core::{
     future::{Future, IntoFuture, poll_fn},
     pin::{Pin, pin},
@@ -10,14 +10,13 @@ use core::{
 
 use ax_std::os::arceos::task as scheduler;
 use ax_time::TimeValue;
-use axpoll::{IoEvents, PollRegistration, PollSource, RegistrationMode};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Role, Source, Subscription};
 
 use super::{Elapsed, TimerFuture, UserTaskRef};
 use crate::time::{ClockDeadline, ClockSnapshot};
 
 static WALL_CLOCK_CHANGE_GENERATION: AtomicU64 = AtomicU64::new(0);
-static WALL_CLOCK_CHANGE_EVENT: PollSet = PollSet::new();
+static WALL_CLOCK_CHANGE_EVENT: Source = Source::new();
 
 /// Requires a future to complete before an optional wall-clock deadline.
 pub async fn timeout_at_wall<F: IntoFuture>(
@@ -59,10 +58,7 @@ pub async fn timeout_at_wall<F: IntoFuture>(
 /// Publishes a clock change after the shared realtime adjustment is committed.
 pub(crate) fn notify_wall_clock_changed() {
     WALL_CLOCK_CHANGE_GENERATION.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: Clock setting runs in task context, after publishing the new
-    // generation, and holds no lock needed by a registered waker. PollSet
-    // releases its queue lock before invoking each waker.
-    unsafe { WALL_CLOCK_CHANGE_EVENT.wake(IoEvents::IN) };
+    WALL_CLOCK_CHANGE_EVENT.notify_all(IoEvents::IN);
 }
 
 struct ClockChangeWake(scheduler::thread::ThreadWakeHandle);
@@ -80,7 +76,7 @@ impl Wake for ClockChangeWake {
 /// One generation of clock-change observation, with an owned cancellation lease.
 struct ClockChangeListener {
     generation: u64,
-    registration: Option<Box<dyn PollRegistration>>,
+    registration: Option<Subscription>,
 }
 
 impl ClockChangeListener {
@@ -100,26 +96,26 @@ impl Future for ClockChangeListener {
             || self
                 .registration
                 .as_ref()
-                .is_some_and(|entry| entry.was_notified())
+                .is_some_and(Subscription::was_notified)
         {
             return Poll::Ready(());
         }
         if self.registration.is_none() {
-            // SAFETY: Both users poll in task context. The Acquire recheck
-            // below observes the generation published before notification.
-            self.registration = unsafe {
-                WALL_CLOCK_CHANGE_EVENT.register(
-                    context.waker(),
-                    IoEvents::IN,
-                    RegistrationMode::Shared,
-                )
-            };
+            self.registration = Some(
+                WALL_CLOCK_CHANGE_EVENT
+                    .subscribe(
+                        IoEvents::IN,
+                        Role::Shared,
+                        Arc::new(context.waker().clone()),
+                    )
+                    .expect("realtime wait could not allocate clock subscription"),
+            );
         }
         if WALL_CLOCK_CHANGE_GENERATION.load(Ordering::Acquire) != self.generation
             || self
                 .registration
                 .as_ref()
-                .is_some_and(|entry| entry.was_notified())
+                .is_some_and(Subscription::was_notified)
         {
             Poll::Ready(())
         } else {

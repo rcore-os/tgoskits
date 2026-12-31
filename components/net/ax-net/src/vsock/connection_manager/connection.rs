@@ -3,8 +3,7 @@
 use alloc::sync::Arc;
 
 use ax_sync::{Mutex, MutexGuard};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 
 use super::VsockAddr;
@@ -32,9 +31,7 @@ pub enum ConnectionState {
 /// wake publication never runs while owning `state`.
 pub struct Connection {
     state: Mutex<ConnectionData>,
-    rx_wakers: PollSet,
-    tx_wakers: PollSet,
-    connect_wakers: PollSet,
+    pub(crate) source: Arc<Source>,
 }
 
 /// Mutable state serialized in ordinary task context.
@@ -69,6 +66,7 @@ impl Connection {
         local_addr: VsockAddr,
         peer_addr: Option<VsockAddr>,
         state: ConnectionState,
+        source: Arc<Source>,
     ) -> Arc<Self> {
         let rb = HeapRb::<u8>::new(VSOCK_RX_BUFFER_SIZE);
         let (rx_producer, rx_consumer) = rb.split();
@@ -85,9 +83,7 @@ impl Connection {
                 tx_bytes: 0,
                 dropped_bytes: 0,
             }),
-            rx_wakers: PollSet::new(),
-            tx_wakers: PollSet::new(),
-            connect_wakers: PollSet::new(),
+            source,
         })
     }
 
@@ -95,48 +91,18 @@ impl Connection {
         self.state.lock()
     }
 
-    pub unsafe fn register_rx_shared(&self, sink: &mut dyn SharedRegistrationSink) {
-        unsafe { sink.register_shared(&self.rx_wakers, IoEvents::IN) };
-    }
-
-    pub unsafe fn register_rx_exclusive(&self, sink: &mut dyn ExclusiveRegistrationSink) {
-        unsafe { sink.register_exclusive(&self.rx_wakers, IoEvents::IN) };
-    }
-
-    pub unsafe fn register_tx_shared(&self, sink: &mut dyn SharedRegistrationSink) {
-        unsafe { sink.register_shared(&self.tx_wakers, IoEvents::OUT) };
-    }
-
-    pub unsafe fn register_tx_exclusive(&self, sink: &mut dyn ExclusiveRegistrationSink) {
-        unsafe { sink.register_exclusive(&self.tx_wakers, IoEvents::OUT) };
-    }
-
-    pub unsafe fn register_connect_shared(&self, sink: &mut dyn SharedRegistrationSink) {
-        unsafe { sink.register_shared(&self.connect_wakers, IoEvents::OUT | IoEvents::ERR) };
-    }
-
-    pub unsafe fn register_connect_exclusive(&self, sink: &mut dyn ExclusiveRegistrationSink) {
-        unsafe { sink.register_exclusive(&self.connect_wakers, IoEvents::OUT | IoEvents::ERR) };
-    }
-
     pub fn wake_rx(&self) {
-        // SAFETY: the state transition or RX publication is complete before
-        // this task-context wake.
-        unsafe {
-            self.rx_wakers
-                .wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
-        };
+        self.source.notify(IoEvents::IN);
     }
 
     pub fn wake_tx(&self) {
-        // SAFETY: peer-credit or terminal connection state is published before
-        // this task-context wake.
-        unsafe { self.tx_wakers.wake(IoEvents::OUT | IoEvents::ERR) };
+        self.source.notify(IoEvents::OUT);
     }
 
-    pub fn wake_connect(&self) {
-        // SAFETY: connected/closed state is published before this wake.
-        unsafe { self.connect_wakers.wake(IoEvents::OUT | IoEvents::ERR) };
+    pub fn wake_closed(&self) {
+        self.source.notify_all(
+            IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::RDHUP | IoEvents::HUP,
+        );
     }
 
     pub(crate) fn stats(&self) -> ConnectionStats {
