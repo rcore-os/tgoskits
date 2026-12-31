@@ -237,14 +237,14 @@ impl<'a> AplicState<'a> {
         &mut self,
         routes: &AplicMsiRoutes<'_>,
         source: AplicSource,
-    ) -> Result<(), IrqError> {
+    ) -> Result<SourceMode, IrqError> {
         self.check_host(source)?;
         let index = source.get() as usize;
         let state = self.sources[index];
         let config = state.config();
         let target = routes.target(source, config.affinity)?;
         match state {
-            SourceState::Enabled(_) => return Ok(()),
+            SourceState::Enabled(_) => return Ok(config.mode),
             SourceState::Unconfigured(_) | SourceState::RestorePending(_) => {
                 self.write_config(source, config, target)?;
                 self.sources[index] = SourceState::Configured(config);
@@ -258,7 +258,7 @@ impl<'a> AplicState<'a> {
             .set_enabled(source, true)
             .map_err(|_| IrqError::Controller)?;
         self.sources[index] = SourceState::Enabled(config);
-        Ok(())
+        Ok(config.mode)
     }
 
     pub(crate) fn disable_host(&mut self, source: AplicSource) -> Result<(), IrqError> {

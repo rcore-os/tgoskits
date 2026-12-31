@@ -1,9 +1,10 @@
-use alloc::format;
+use alloc::{format, vec::Vec};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use ax_lazyinit::OnceLock;
 use ax_sync::RawSpinLock;
 use kernutil::StaticCell;
 use rdif_intc::{Interface, Trigger};
@@ -96,6 +97,9 @@ fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let routes = AplicMsiRoutes::new(domain, sources, &imsic.topology);
         let state = AplicState::new(registers, routes.usable_sources);
         APLIC_CONTROLLER.init(AplicController {
+            host_triggers: (0..=routes.usable_sources)
+                .map(|_| OnceLock::new())
+                .collect(),
             routes,
             state: RawSpinLock::new_initialized(state),
             warned_unrouted_identity: AtomicBool::new(false),
@@ -133,6 +137,9 @@ fn msi_parent(node: &NodeType<'_>) -> Result<Option<Phandle>, OnProbeError> {
 
 pub(in crate::arch) struct AplicController {
     routes: AplicMsiRoutes<'static>,
+    // Host ownership and trigger mode are permanent after the first successful
+    // enable, even while masked. Guest activation never publishes here.
+    host_triggers: Vec<OnceLock<HostTrigger>>,
     // Control takes Intc then this IRQ-save lock. Completion takes only this lock.
     state: RawSpinLock<AplicState<'static>>,
     warned_unrouted_identity: AtomicBool,
@@ -144,8 +151,14 @@ pub(crate) struct AplicClaim {
     completion: Option<Completion>,
 }
 
+enum HostTrigger {
+    Edge,
+    Level,
+}
+
 enum Completion {
-    Host,
+    HostLevel,
+    Unclassified,
     Deferred,
 }
 
@@ -155,8 +168,10 @@ impl AplicClaim {
     }
 
     pub(in crate::arch) fn defer(&mut self) -> bool {
-        if matches!(self.completion, Some(Completion::Deferred)) {
-            return true;
+        match self.completion {
+            None | Some(Completion::HostLevel) => return false,
+            Some(Completion::Deferred) => return true,
+            Some(Completion::Unclassified) => {}
         }
         if !self
             .controller
@@ -180,7 +195,7 @@ impl AplicClaim {
         };
         let mut state = self.controller.state.lock_irqsave();
         match kind {
-            Completion::Host => state.complete(self.source),
+            Completion::HostLevel | Completion::Unclassified => state.complete(self.source),
             Completion::Deferred if !state.finish_guest(self.source) => return false,
             Completion::Deferred => {}
         }
@@ -222,13 +237,22 @@ impl AplicController {
     pub(in crate::arch) fn claim_current(&'static self) -> Option<AplicClaim> {
         let identity = imsic::claim()?;
         if let Some(source) = self.routes.source_for(identity) {
-            if self.state.lock_irqsave().consume_masked_msi(source) {
-                return None;
-            }
+            let completion = match self.host_triggers[source.get() as usize].get() {
+                // The IMSIC claim already acknowledged a host edge.
+                Some(HostTrigger::Edge) => None,
+                Some(HostTrigger::Level) => Some(Completion::HostLevel),
+                // Guest sources and claims racing first enable need the locked path.
+                None => {
+                    if self.state.lock_irqsave().consume_masked_msi(source) {
+                        return None;
+                    }
+                    Some(Completion::Unclassified)
+                }
+            };
             return Some(AplicClaim {
                 controller: self,
                 source,
-                completion: Some(Completion::Host),
+                completion,
             });
         }
         if !self.warned_unrouted_identity.swap(true, Ordering::Relaxed) {
@@ -372,9 +396,17 @@ impl Interface for RiscvAplic {
         if !local_boot_cpu_ready && !crate::setup::kernel().irq_cpu_online(cpu) {
             return Err(IrqError::CpuOffline);
         }
-        controller
+        let mode = controller
             .state
             .lock_irqsave()
-            .enable(&controller.routes, source)
+            .enable(&controller.routes, source)?;
+        controller.host_triggers[source.get() as usize].call_once(|| {
+            if mode.is_level() {
+                HostTrigger::Level
+            } else {
+                HostTrigger::Edge
+            }
+        });
+        Ok(())
     }
 }
