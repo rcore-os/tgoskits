@@ -14,7 +14,7 @@ enum {
     KDGKBTYPE = 0x4b33, KB_101 = 2,
     KDSETMODE = 0x4b3a, KDGETMODE = 0x4b3b, KDGKBMODE = 0x4b44, KDSKBMODE = 0x4b45,
     KD_TEXT = 0, KD_GRAPHICS = 1, K_UNICODE = 3, K_OFF = 4,
-    VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
+    VT_OPENQRY = 0x5600, VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
     VT_RELDISP = 0x5605, VT_ACTIVATE = 0x5606, VT_WAITACTIVE = 0x5607,
     VT_AUTO = 0, VT_PROCESS = 1, VT_ACKACQ = 2,
 };
@@ -81,7 +81,13 @@ int main(void) {
     CHECK(VT(first, VT_SETMODE, &mode) == 0);
     CHECK(VT(first, VT_RELDISP, VT_ACKACQ) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_close, alias) == 0);
+    int another = open_tty("/dev/tty2"), available;
+    CHECK(another >= 0);
     CHECK(syscall(SYS_close, second) == 0);
+    CHECK(VT(first, VT_OPENQRY, &available) == 0 && available == 3);
+    CHECK(syscall(SYS_close, another) == 0);
+    CHECK(VT(first, VT_OPENQRY, &available) == 0 && available == 2);
+    CHECK(VT(first, VT_GETSTATE, &state) == 0 && (state.v_state & 7) == 3);
     CHECK(syscall(SYS_close, first) == 0);
     puts("VT_SESSION_PASSED");
     return 0;

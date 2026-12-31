@@ -1,6 +1,6 @@
 //! Local virtual terminals share the line discipline with serial ports.
 use alloc::{collections::VecDeque, vec::Vec};
-use core::task::Poll;
+use core::{sync::atomic::AtomicUsize, task::Poll};
 
 use ax_lazyinit::OnceLock;
 use ax_runtime::local_terminal::{Key, Seat};
@@ -25,6 +25,8 @@ struct Consoles {
 }
 struct Port {
     index: usize,
+    // Counts open descriptions, not references held by the reader or the seat.
+    opens: AtomicUsize,
     bytes: RawSpinLock<VecDeque<u8>>,
     ready: Arc<Source>,
     control: Mutex<Control>,
@@ -65,6 +67,7 @@ pub(crate) fn devices() -> Vec<(u32, Arc<dyn DeviceDriver>)> {
             .map(|index| {
                 let port = Arc::new(Port {
                     index,
+                    opens: AtomicUsize::new(0),
                     bytes: RawSpinLock::new(VecDeque::with_capacity(4096)),
                     ready: Arc::new(Source::new()),
                     control: Mutex::new(Control::default()),
@@ -223,6 +226,16 @@ pub(crate) fn input(key: Key) {
 }
 
 impl TtyWrite for Writer {
+    fn opened(&self) -> StarryResult<()> {
+        // VT ioctls only sample occupancy; the count publishes no other state.
+        self.0.opens.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn closing(&self) {
+        self.0.opens.fetch_sub(1, Ordering::Relaxed);
+    }
+
     fn write(&self, buf: &[u8]) {
         if let Some(c) = CONSOLES.get() {
             c.seat.write(self.0.index, buf)
@@ -255,7 +268,7 @@ impl TtyWrite for Writer {
                 (arg as *mut u16).vm_write(current, c.seat.active() as u16 + 1)?;
                 let mut opened = 1u16;
                 for (i, tty) in c.ttys.iter().enumerate() {
-                    if tty.open_count.load(Ordering::Acquire) > 0 {
+                    if tty.writer.in_use() {
                         opened |= 2 << i;
                     }
                 }
@@ -267,7 +280,7 @@ impl TtyWrite for Writer {
                 let free = c
                     .ttys
                     .iter()
-                    .position(|t| t.open_count.load(Ordering::Acquire) == 0)
+                    .position(|tty| !tty.writer.in_use())
                     .map_or(-1, |i| i as i32 + 1);
                 (arg as *mut i32).vm_write(current, free)?;
             }
@@ -360,5 +373,11 @@ impl TtyWrite for Writer {
             _ => return Err(StarryError::NotATty),
         }
         Ok(0)
+    }
+}
+
+impl Writer {
+    fn in_use(&self) -> bool {
+        self.0.opens.load(Ordering::Relaxed) != 0
     }
 }
