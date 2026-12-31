@@ -123,11 +123,6 @@ const AX_BLOCK_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
 
 const AXFS_BACKEND_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+vfs+kext4",
-        no_default_features: false,
-        features: &["host-test", "vfs", "kext4"],
-    },
-    PackageFeatureProfile {
         name: "host-test+vfs",
         no_default_features: false,
         features: &["host-test", "vfs"],
@@ -136,6 +131,16 @@ const AXFS_BACKEND_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         name: "host-test",
         no_default_features: false,
         features: &["host-test"],
+    },
+    PackageFeatureProfile {
+        name: "host-test+vfs+rsext4",
+        no_default_features: false,
+        features: &["host-test", "vfs", "rsext4"],
+    },
+    PackageFeatureProfile {
+        name: "host-test+rsext4",
+        no_default_features: false,
+        features: &["host-test", "rsext4"],
     },
 ];
 

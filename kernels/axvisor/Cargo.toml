@@ -50,7 +50,8 @@ CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
 SMP = "2"
 
 [features]
-kext4 = ["runtime", "ax-runtime/kext4"]
+kext4 = ["runtime"]
+rsext4 = ["runtime", "ax-runtime/rsext4"]
 default = []
 runtime = [
   "dep:ax-alloc",

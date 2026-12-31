@@ -8,7 +8,6 @@ repository = "https://github.com/rcore-os/tgoskits"
 version = "0.13.5"
 
 [features]
-kext4 = ["fs", "dep:axfs-backends", "axfs-backends/kext4", "axfs-backends/vfs"]
 # Runtime policy only. The final platform selects its firmware backend.
 host-firmware = []
 # Opt in to reserving additional logical CPUs at boot.
@@ -70,6 +69,8 @@ fs = [
   "drivers", "ax-driver/block",
   "axbacktrace/alloc",
 ]
+kext4 = ["ext4fs"]
+rsext4 = ["ext4fs", "axfs-backends/rsext4"]
 ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
 fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
 input = ["drivers", "paging", "dep:ax-input", "ax-driver/input"]

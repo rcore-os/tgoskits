@@ -328,7 +328,7 @@ pub(super) fn init(
     bootargs: Option<&str>,
     archive: Option<ax_plat::boot::Initramfs>,
 ) {
-    #[cfg(any(feature = "ext4fs", feature = "kext4"))]
+    #[cfg(feature = "ext4fs")]
     axfs_backends::ext4::register_ext4().expect("register the ext4 backend before disk discovery");
 
     #[cfg(feature = "fatfs")]

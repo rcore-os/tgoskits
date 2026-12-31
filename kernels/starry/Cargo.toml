@@ -22,7 +22,6 @@ targets = [
 ]
 
 [features]
-kext4 = ["linux", "ax-runtime/kext4"]
 boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
 local-terminal = ["linux", "graphics", "input", "boot-splash", "ax-runtime/local-terminal"]
@@ -120,6 +119,8 @@ usb = ["linux", "ax-driver/usb", "dep:crab-usb", "dep:usb-serial"]
 ptrace-registers = ["linux"]
 nixos = ["linux"]
 dev-log = ["linux"]
+kext4 = ["ext4"]
+rsext4 = ["ext4", "ax-runtime/rsext4"]
 ext4 = ["linux", "ax-runtime/ext4fs"]
 fat = ["linux", "ax-runtime/fatfs"]
 memtrack = ["linux", "ax-alloc/tracking"]
@@ -306,7 +307,7 @@ required-features = ["axtest"]
 name = "axtest_kext4"
 path = "src/axtest_kext4.rs"
 harness = false
-required-features = ["axtest", "kext4"]
+required-features = ["axtest", "ext4"]
 
 [package.metadata.axtest]
 runtime = "starry"

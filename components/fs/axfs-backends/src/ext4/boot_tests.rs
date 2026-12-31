@@ -28,7 +28,7 @@ use ax_fs_ng::{
     root::{RootSelector, host_test::RootObservation},
 };
 use axfs_ng_vfs::{Mountpoint, VfsError};
-#[cfg(not(feature = "kext4"))]
+#[cfg(feature = "rsext4")]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
 use super::{
@@ -37,12 +37,12 @@ use super::{
 };
 
 fn filesystem_geometry(bytes: &[u8]) -> (u64, u64) {
-    #[cfg(feature = "kext4")]
+    #[cfg(not(feature = "rsext4"))]
     {
         let sb = ::kext4::Ext4DiskSuperblock::decode(bytes).unwrap();
         (sb.blocks_count(), u64::from(sb.block_size()))
     }
-    #[cfg(not(feature = "kext4"))]
+    #[cfg(feature = "rsext4")]
     {
         let sb = Ext4Superblock::from_disk_bytes(bytes);
         (sb.blocks_count(), sb.block_size())
@@ -210,7 +210,7 @@ fn grow_observed_image(
 /// A fresh read-only backend also verifies persisted namespace-specific xattrs.
 #[test]
 fn root_growth_preserves_other_partitions_and_ext4_contents() {
-    #[cfg(feature = "kext4")]
+    #[cfg(not(feature = "rsext4"))]
     ax_block::os::task::install_test_runtime_ops();
     super::test_register_ext4();
     // Cover both a usable partial group and a tail too small for metadata.

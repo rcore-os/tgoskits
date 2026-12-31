@@ -757,7 +757,7 @@ impl FilesystemOps for OverlayFs {
     }
 }
 
-#[cfg(all(test, feature = "host-test", not(feature = "kext4")))]
+#[cfg(all(test, feature = "host-test", feature = "rsext4"))]
 pub(crate) use tests::assert_copy_up_after_publish_failure;
 #[cfg(all(test, feature = "host-test"))]
 mod tests;

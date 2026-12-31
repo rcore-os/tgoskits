@@ -2,7 +2,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use ax_block::{BlockDevice as FsBlockDevice, BlockResult, block::BlockRegion};
 use axfs_ng_vfs::VfsError;
-#[cfg(not(feature = "kext4"))]
+#[cfg(feature = "rsext4")]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
 pub(super) fn matches_format(
@@ -60,13 +60,13 @@ pub(super) fn read_uuid(
     device: &mut dyn FsBlockDevice,
     region: BlockRegion,
 ) -> axfs_ng_vfs::VfsResult<Option<String>> {
-    #[cfg(feature = "kext4")]
+    #[cfg(not(feature = "rsext4"))]
     let uuid = {
         let bytes = read_filesystem_bytes(device, region, 1024, 1024)?;
         let sb = kext4::Ext4DiskSuperblock::decode(&bytes).map_err(|_| VfsError::InvalidData)?;
         u128::from_be_bytes(sb.uuid())
     };
-    #[cfg(not(feature = "kext4"))]
+    #[cfg(feature = "rsext4")]
     let uuid = {
         let bytes = read_filesystem_bytes(device, region, 1024, rsext4::SUPERBLOCK_SIZE)?;
         let superblock = Ext4Superblock::from_disk_bytes(&bytes);
