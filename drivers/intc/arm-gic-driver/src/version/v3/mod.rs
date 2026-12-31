@@ -471,9 +471,40 @@ impl Gic {
         self.gicd().max_intid()
     }
 
+    /// Exclusive upper bound for the implemented standard SPI registers.
+    /// The wider interrupt ID space may include LPIs managed by an ITS.
+    pub fn spi_limit(&self) -> u32 {
+        self.gicd().max_spi_num().min(crate::define::SPI_RANGE.end)
+    }
+
+    /// Waits for pending Distributor writes, including SPI disables.
+    pub fn wait_for_distributor(&self) -> Result<(), &'static str> {
+        self.gicd().wait_for_rwp()
+    }
+
     /// Returns whether the Distributor advertises LPI support.
     pub fn supports_lpis(&self) -> bool {
         self.gicd().has_lpis()
+    }
+
+    /// Reports whether any redistributor still uses memory-backed LPI tables.
+    pub fn lpis_enabled(&self) -> bool {
+        self.supports_lpis()
+            && self.rd_slice().iter().any(|rd| {
+                // SAFETY: the controller owns the mapped redistributor frames for
+                // its lifetime. This reads only the frame's control register.
+                unsafe { rd.as_ref() }.lpi.is_lpi_enabled()
+            })
+    }
+
+    /// Checks the calling CPU's GICv3 system-register access, including the
+    /// lower-level enable bit when the caller owns the EL2 register bank.
+    pub fn system_register_access_enabled(&self) -> bool {
+        if arch::current_el() == 2 {
+            ICC_SRE_EL2.is_set(ICC_SRE_EL2::SRE) && ICC_SRE_EL2.is_set(ICC_SRE_EL2::ENABLE)
+        } else {
+            ICC_SRE_EL1.is_set(ICC_SRE_EL1::SRE)
+        }
     }
 
     /// Counts redistributor frames by walking GICR until `TYPER.Last` is set.
@@ -954,14 +985,19 @@ impl Gic {
     }
 
     /// If `affinity` is `None`, interrupts routed to any PE defined as a participating node.
-    pub fn set_target_cpu(&self, id: IntId, affinity: Option<Affinity>) {
+    /// Returns an error if the SPI route cannot be programmed or retired.
+    pub fn set_target_cpu(
+        &self,
+        id: IntId,
+        affinity: Option<Affinity>,
+    ) -> Result<(), &'static str> {
         // Only SPIs (Shared Peripheral Interrupts) can have their target CPU set
         // SGIs and PPIs are always private to a specific CPU core
         assert!(
             !id.is_private(),
             "Cannot set target CPU for private interrupt (SGI/PPI): {id:?}"
         );
-        let _ = self.gicd().set_interrupt_route(id.to_u32(), affinity);
+        self.gicd().set_interrupt_route(id.to_u32(), affinity)
     }
 
     /// Returns the affinity routed for an SPI, if a specific PE is targeted.

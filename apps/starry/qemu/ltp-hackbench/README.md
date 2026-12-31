@@ -38,22 +38,10 @@ exactly one `LTP_HACKBENCH_SMOKE_PASSED`.
 
 ## Performance benchmark
 
-Select the x86_64-only benchmark profile explicitly when performance data is
-required. The benchmark variant is kept with the nightly measurement under
-`benchmarks/starry/qemu/ltp-hackbench`, so it is selected as
-`-t benchmark/qemu/ltp-hackbench`; this directory only keeps the smoke profiles
-and the payload they build.
+性能基准的源码和脚本位于 [tests/benchmarks/starry/qemu/ltp-hackbench](../../../../tests/benchmarks/starry/qemu/ltp-hackbench/)。功能测试通过相对链接复用同一份源码和脚本。
 
 ```bash
-(
-  set -eo pipefail
-  mkdir -p target/ltp-hackbench
-  cargo xtask starry app qemu \
-    -t benchmark/qemu/ltp-hackbench \
-    --arch x86_64 \
-    --qemu-config qemu-x86_64-benchmark.toml \
-    2>&1 | tee target/ltp-hackbench/current-performance.log
-)
+cargo xtask benchmark --os starry --test ltp-hackbench
 ```
 
 For both process and thread mode, the benchmark performs one warmup and five
@@ -77,4 +65,4 @@ Structured benchmark output includes `LTP_HACKBENCH_SOURCE`,
 本次测试基于 `dev` 提交 `dec1a7f9573`，在官方开发容器中使用 QEMU 11.1.1 和 LTP 20260529。
 x86_64 冒烟测试分别用 1 个和 4 个 vCPU 运行进程模式和线程模式，四种组合均通过。
 完整测试在 x86_64 MTTCG、4 个 vCPU、512 MiB 内存的配置下通过。
-采样次数和耗时见 [benchmark 记录](../../../../benchmarks/starry/qemu/ltp-hackbench/README.md)。
+采样次数和耗时见 [benchmark 记录](../../../../tests/benchmarks/starry/qemu/ltp-hackbench/README.md)。

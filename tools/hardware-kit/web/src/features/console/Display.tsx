@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type Job } from "../../shared/model";
 import { coordinates, keyName } from "./input";
 
+import { useVideo, openControl } from "./streams";
 type Input =
   | { type: "key"; key: string; down: boolean }
   | {
@@ -17,12 +18,16 @@ type Input =
 export default function Display({ j, visible }: { j: Job; visible: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null),
     [native, scale] = useState(false);
-  const frame = useFrame(canvas, j, visible);
+  const video = useVideo(j, visible);
+  const streaming = video.transport !== "PNG";
+  const frame = useFrame(canvas, j, visible && !streaming);
+  const [width, height] = j.size ?? [0, 0];
   const control = useInput(
     j.job.id,
-    visible && j.ready && !!j.sequence && !frame.error,
+    visible && j.ready && !!j.sequence && (streaming || !frame.error),
+    !!j.streams?.input,
   );
-  const lastMove = useRef(0);
+
   function key(event: React.KeyboardEvent) {
     const key = keyName(event.code);
     if (!control.owned || !key) return;
@@ -38,12 +43,6 @@ export default function Display({ j, visible }: { j: Job; visible: boolean }) {
     if (!control.owned) return;
     event.preventDefault();
     const target = event.currentTarget;
-    if (
-      event.type === "pointermove" &&
-      performance.now() - lastMove.current < 45
-    )
-      return;
-    lastMove.current = performance.now();
     if (event.type === "pointerdown" && "pointerId" in event) {
       target.setPointerCapture(event.pointerId);
       target.focus();
@@ -58,13 +57,15 @@ export default function Display({ j, visible }: { j: Job; visible: boolean }) {
         : ["left", "middle", "right"][event.button];
     const position = coordinates(event, target.getBoundingClientRect(), target);
     if (button === undefined || !position) return;
-    control.send({
+    const action: Input = {
       type: "pointer",
-      generation: frame.generation.current,
+      generation: streaming ? j.generation : frame.generation.current,
       ...position,
       button,
       down: wheel || event.type === "pointerdown",
-    });
+    };
+    control.send(action);
+    if (wheel) control.send({ ...action, down: false });
   }
   return (
     <div className="display">
@@ -73,7 +74,12 @@ export default function Display({ j, visible }: { j: Job; visible: boolean }) {
           {control.owned ? "正在控制" : j.controlled ? "他人控制" : "旁观"}
         </span>
         <button
-          disabled={!j.ready || !j.sequence || control.pending || !!frame.error}
+          disabled={
+            !j.ready ||
+            !j.sequence ||
+            control.pending ||
+            (!streaming && !!frame.error)
+          }
           onClick={async () => {
             if (control.owned) control.release();
             else if (await control.claim()) canvas.current?.focus();
@@ -84,22 +90,60 @@ export default function Display({ j, visible }: { j: Job; visible: boolean }) {
         <button onClick={() => scale(!native)}>
           {native ? "适应窗口" : "原始大小"}
         </button>
-        <span role="status">{control.error || frame.error}</span>
+        {j.streams?.rtc && (
+          <div className="quality" role="group" aria-label="画面传输">
+            <button
+              aria-pressed={!video.lossless}
+              onClick={() => video.choose(false)}
+            >
+              自动
+            </button>
+            <button
+              aria-pressed={video.lossless}
+              onClick={() => video.choose(true)}
+            >
+              无损
+            </button>
+          </div>
+        )}
+        <small>
+          {video.transport} {video.rate}
+        </small>
+        <span role="status">
+          {control.error || (!streaming && frame.error)}
+        </span>
       </div>
       <div id="screen" className={native ? "native" : ""}>
-        <canvas
-          ref={canvas}
-          tabIndex={0}
-          aria-label="设备显示器"
-          onKeyDown={key}
-          onKeyUp={key}
-          onPointerDown={pointer}
-          onPointerMove={pointer}
-          onPointerUp={pointer}
-          onPointerCancel={control.release}
-          onWheel={pointer}
-          onContextMenu={(e) => e.preventDefault()}
-        />
+        <div
+          className={streaming ? "surface live" : "surface"}
+          style={
+            streaming
+              ? {
+                  aspectRatio: width + "/" + height,
+                  width: native
+                    ? width
+                    : "min(100cqw, " + (100 * width) / height + "cqh)",
+                }
+              : undefined
+          }
+        >
+          <div className="remote" ref={video.host} />
+          <canvas
+            width={streaming ? width : undefined}
+            height={streaming ? height : undefined}
+            ref={canvas}
+            tabIndex={0}
+            aria-label="设备显示器"
+            onKeyDown={key}
+            onKeyUp={key}
+            onPointerDown={pointer}
+            onPointerMove={pointer}
+            onPointerUp={pointer}
+            onPointerCancel={control.release}
+            onWheel={pointer}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        </div>
       </div>
     </div>
   );
@@ -154,7 +198,32 @@ function useFrame(
   return { generation, error };
 }
 
-function useInput(id: string, enabled: boolean) {
+function useInput(id: string, enabled: boolean, stream: boolean) {
+  const link = useRef<WebSocket | null>(null);
+  const move = useRef<Input | null>(null),
+    raf = useRef(0);
+  function flush() {
+    cancelAnimationFrame(raf.current);
+    raf.current = 0;
+    if (move.current) transmit(move.current);
+    move.current = null;
+  }
+  function flushMove() {
+    if ((link.current?.bufferedAmount ?? 0) > 4096) {
+      raf.current = requestAnimationFrame(flushMove);
+      return;
+    }
+    flush();
+  }
+  function send(action: Input) {
+    if (action.type === "pointer" && !action.button) {
+      move.current = action;
+      if (!raf.current) raf.current = requestAnimationFrame(flushMove);
+      return;
+    }
+    flush();
+    transmit(action);
+  }
   const [owned, setOwned] = useState(false),
     [pending, wait] = useState(false),
     [error, fail] = useState("");
@@ -162,9 +231,19 @@ function useInput(id: string, enabled: boolean) {
     queue = useRef(Promise.resolve()),
     epoch = useRef(0);
   const path = "jobs/" + id + "/input";
-  function send(action: Input) {
+  function transmit(action: Input) {
     const key = token.current;
     if (!key) return;
+    if (link.current) {
+      const socket = link.current;
+      if (socket.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify({ token: key, ...action }));
+      if (action.type === "release") {
+        link.current = null;
+        socket.close();
+      }
+      return;
+    }
     queue.current = queue.current
       .then(async () => {
         if (key === token.current || action.type === "release")
@@ -190,17 +269,32 @@ function useInput(id: string, enabled: boolean) {
     try {
       await queue.current;
       if (stamp !== epoch.current) return false;
-      const { token: key } = await (await api(path, { type: "claim" })).json();
+      const connection = stream
+        ? await openControl(id, (reason) => {
+            if (stamp === epoch.current) {
+              link.current = null;
+              token.current = null;
+              setOwned(false);
+              fail(reason);
+            }
+          })
+        : null;
+      const key =
+        connection?.token ??
+        (await (await api(path, { type: "claim" })).json()).token;
       if (stamp !== epoch.current || !document.hasFocus()) {
-        await api(path, { token: key, type: "release" });
+        if (connection) connection.socket.close();
+        else await api(path, { token: key, type: "release" });
         return false;
       }
+      link.current = connection?.socket ?? null;
       token.current = key;
       setOwned(true);
       fail("");
       return true;
-    } catch {
-      fail("输入暂不可用");
+    } catch (error) {
+      if (stamp === epoch.current)
+        fail(stream && error instanceof Error ? error.message : "输入暂不可用");
       return false;
     } finally {
       wait(false);

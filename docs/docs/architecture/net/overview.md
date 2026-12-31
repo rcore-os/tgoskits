@@ -4,11 +4,11 @@ sidebar_label: "概览"
 ---
 
 # 网络栈概览
-TGOSKits 的网络能力收敛在 `net/ax-net`。ArceOS 和 StarryOS 直接复用这一实现；Axvisor 仅在启用依赖 `ax-std/net` 的管理服务功能时通过 ArceOS 间接使用。它向上提供 TCP、UDP、raw/ICMP socket、Unix domain socket、可选 vsock、DNS、DHCP、ARP、接口查询、网卡统计和 readiness/poll 能力，向下消费 `rd_net::PreparedNetDevice`：设备一次性拆成 poll group、move-only DMA queue、hard IRQ、task rearm 与 control endpoint。
+TGOSKits 的网络能力收敛在 `components/net/ax-net`。ArceOS 和 Starry 直接复用这一实现；Axvisor 仅在启用依赖 `ax-std/net` 的管理服务功能时通过 ArceOS 间接使用。它向上提供 TCP、UDP、raw/ICMP socket、Unix domain socket、可选 vsock、DNS、DHCP、ARP、接口查询、网卡统计和 readiness/poll 能力，向下消费 `rd_net::PreparedNetDevice`：设备一次性拆成 poll group、move-only DMA queue、hard IRQ、task rearm 与 control endpoint。
 
 ## 1. 能力矩阵
 
-能力矩阵区分当前主路径、受限能力和仅由特定 transport 提供的功能，避免把 smoltcp 编译 feature 等同于完整 OS 支持。每一项都对应 `Service`、具体 socket backend、设备层或 StarryOS ABI 的代码锚点，扩展能力时应同步更新实现状态和限制说明。
+能力矩阵区分当前主路径、受限能力和仅由特定 transport 提供的功能，避免把 smoltcp 编译 feature 等同于完整 OS 支持。每一项都对应 `Service`、具体 socket backend、设备层或 Starry ABI 的代码锚点，扩展能力时应同步更新实现状态和限制说明。
 
 | 能力 | 实现方式 | 状态 |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ TGOSKits 的网络能力收敛在 `net/ax-net`。ArceOS 和 StarryOS 直接复�
 | QoS/TOS 兼容 | `IP_TOS` 发包时在 Router 边界改写 IP header；`IP_RECVTOS`/`IPV6_RECVTCLASS` 通过 smoltcp `PacketMeta` 返回 cmsg；`SO_PRIORITY` 仅保存兼容值 | 基础完成 |
 | 运行期 IPv4 地址 | `set_interface_ipv4()` / `remove_interface_ipv4()` 原子更新接口、connected route 和 DHCP 状态 | 每接口仅一个 IPv4，无运行期 gateway 参数 |
 | TX checksum offload | 驱动保留显式 `TxSubmitOptions`；Router 保留软件计算，Ethernet/loopback 不修改 raw transport checksum | 自动卸载等待协议生成端的逐包计算意图 |
-| 网卡统计 | `NetDevStats` 汇总 L2 包/字节、错误和丢包，供 StarryOS `/proc/net/dev` 使用 | 累计统计，不含硬件专属计数器 |
+| 网卡统计 | `NetDevStats` 汇总 L2 包/字节、错误和丢包，供 Starry `/proc/net/dev` 使用 | 累计统计，不含硬件专属计数器 |
 
 矩阵中的“支持”意味着存在可用实现路径，“受限”则需要结合后文章节理解范围。设计原则说明这些取舍为何围绕单协议核心、多设备 Router 和有界资源展开。
 
@@ -90,7 +90,7 @@ SERVICE (Mutex<Service>)
 
 ## 3. 源码边界
 
-前两节的能力状态与设计约束最终都落到具体模块所有者上。源码位于 `net/ax-net/src/`，入口 `lib.rs`。Socket backend 包括 IP 类（`tcp.rs`、`udp.rs`、`raw.rs`，基于 smoltcp）、`unix/`（自包含 stream/dgram，不经 smoltcp）和可选的 `vsock/`（基于 `rdif-vsock` 驱动，含 connection manager 与 ring buffer）。
+前两节的能力状态与设计约束最终都落到具体模块所有者上。源码位于 `components/net/ax-net/src/`，入口 `lib.rs`。Socket backend 包括 IP 类（`tcp.rs`、`udp.rs`、`raw.rs`，基于 smoltcp）、`unix/`（自包含 stream/dgram，不经 smoltcp）和可选的 `vsock/`（基于 `rdif-vsock` 驱动，含 connection manager 与 ring buffer）。
 
 | 模块 | 角色 | 关键类型 |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ SERVICE (Mutex<Service>)
 | `device/` | loopback、Ethernet frame 与 vsock 设备适配 | `Device`, `EthernetDevice`, `EthernetFramePort` |
 | `consts.rs` | 缓冲区大小等常量 | `STANDARD_MTU`, `SOCKET_BUFFER_SIZE` |
 
-源码边界表显示核心状态集中在 `ax-net`，而 runtime 与 StarryOS 只承担设备接入和 ABI 适配；前文能力矩阵的实现状态与限制均以这些真实所有者为准，不从依赖名称推断尚未接入的功能。各模块的详细行为见后续专题章节。
+源码边界表显示核心状态集中在 `ax-net`，而 runtime 与 Starry 只承担设备接入和 ABI 适配；前文能力矩阵的实现状态与限制均以这些真实所有者为准，不从依赖名称推断尚未接入的功能。各模块的详细行为见后续专题章节。
 
 ## 4. 核心方案
 
@@ -193,7 +193,7 @@ IPv4 multicast 只保证基础发送选择策略。IGMP/MLD snooping、按接口
 
 ### 5.6 网络命名空间
 
-StarryOS 目前只做初步可见性过滤（root namespace 可见全部接口）。完整 Linux net namespace 需要独立 route table、接口集合和 resolver 策略。
+Starry 目前只做初步可见性过滤（root namespace 可见全部接口）。完整 Linux net namespace 需要独立 route table、接口集合和 resolver 策略。
 
 ### 5.7 动态接口管理
 

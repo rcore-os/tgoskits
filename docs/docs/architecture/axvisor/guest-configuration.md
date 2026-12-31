@@ -5,7 +5,7 @@ sidebar_label: "客户机配置"
 
 # Axvisor 客户机配置架构
 
-客户机 TOML 是 VM 需求的持久化格式。`axvmconfig` 定义 schema，负责反序列化和配置内校验；`os/axvisor` 把它转换成 `AxVMConfigParams`，再由 AxVM 的 boot prepare 和设备 prepare 阶段补齐运行时事实。配置只表达客户机身份、启动输入、内存和设备选择，不允许用户填写设备地址、IRQ、MSI 或 LPI 等框架资源。
+客户机 TOML 是 VM 需求的持久化格式。`axvmconfig` 定义 schema，负责反序列化和配置内校验；`kernels/axvisor` 把它转换成 `AxVMConfigParams`，再由 AxVM 的 boot prepare 和设备 prepare 阶段补齐运行时事实。配置只表达客户机身份、启动输入、内存和设备选择，不允许用户填写设备地址、IRQ、MSI 或 LPI 等框架资源。
 
 平台固定资源和分配算法见 [Machine 与资源规划架构](./machine-profile.md)，设备图之后的注册与中断路径见 [设备运行时与中断架构](./device-runtime.md)。model 的实现、注册和资源声明见 [Axvisor 模拟设备框架](./emulated-devices.md)。
 
@@ -17,15 +17,15 @@ sidebar_label: "客户机配置"
 
 | 位置 | 主要类型或入口 | 职责 | 运行阶段 |
 | --- | --- | --- | --- |
-| `virtualization/axvmconfig/src/lib.rs` | `GuestConfig`、`VMBaseConfig`、`VMKernelConfig`、`GuestDevices`、`VirtualDeviceRequest` | 定义持久化 schema，完成 Serde 解析、boot/device 校验和兼容字段读取 | 配置读取 |
-| `virtualization/axvmconfig/src/error.rs` | `AxVmConfigError` | 区分 TOML 形状错误、启动组合错误和设备选择错误 | 配置读取与校验 |
-| `os/axvisor/src/config.rs` | `build_axvm_config` | 把配置字段转换为 AxVM 参数，注入应用拥有的串口后端，并在默认 catalog 上注册 `virtio-blk`、`virtio-net` | 应用层转换 |
-| `virtualization/axvm/src/config.rs` | `AxVMConfigParams`、`AxVMConfig` | 承接 CPU、镜像、地址空间策略、内存、物理设备 selector、虚拟设备请求和 catalog | VM 创建前 |
-| `virtualization/axvm/src/boot/prepared.rs` | `prepare_guest_boot`、`PreparedGuestBoot` | 按架构处理 DTB、固件和启动资源，返回准备后的 `GuestConfig` 与客户机 DTB | boot prepare |
-| `os/axvisor/src/config.rs` | `sync_axvm_config_from_crate_config`、`set_boot_policy` | 把准备阶段新增的内存区域同步到 draft `AxVMConfig`，并设置 boot policy | 应用层同步 |
-| `virtualization/axvm/src/configured.rs` | `ConfiguredDeviceCatalog`、`instantiate_node` | 按 model 查找构造器，把 `VirtualDeviceRequest` 的 model/options 转成 `DeviceNodeSpec` | device prepare |
-| `virtualization/axvm/src/configured/append.rs` | `append_configured_devices` | 合并默认串口请求和用户请求，逐项调用 catalog，加入待规划设备图 | device prepare |
-| `scripts/axbuild/src/axvisor/mod.rs` | `jkconfig::run::<GuestConfig>` | 通过 `schemars::JsonSchema` 生成 menuconfig 所需 schema 并编辑 TOML | 构建工具运行期 |
+| `components/virtualization/axvmconfig/src/lib.rs` | `GuestConfig`、`VMBaseConfig`、`VMKernelConfig`、`GuestDevices`、`VirtualDeviceRequest` | 定义持久化 schema，完成 Serde 解析、boot/device 校验和兼容字段读取 | 配置读取 |
+| `components/virtualization/axvmconfig/src/error.rs` | `AxVmConfigError` | 区分 TOML 形状错误、启动组合错误和设备选择错误 | 配置读取与校验 |
+| `kernels/axvisor/src/config.rs` | `build_axvm_config` | 把配置字段转换为 AxVM 参数，注入应用拥有的串口后端，并在默认 catalog 上注册 `virtio-blk`、`virtio-net` | 应用层转换 |
+| `components/virtualization/axvm/src/config.rs` | `AxVMConfigParams`、`AxVMConfig` | 承接 CPU、镜像、地址空间策略、内存、物理设备 selector、虚拟设备请求和 catalog | VM 创建前 |
+| `components/virtualization/axvm/src/boot/prepared.rs` | `prepare_guest_boot`、`PreparedGuestBoot` | 按架构处理 DTB、固件和启动资源，返回准备后的 `GuestConfig` 与客户机 DTB | boot prepare |
+| `kernels/axvisor/src/config.rs` | `sync_axvm_config_from_crate_config`、`set_boot_policy` | 把准备阶段新增的内存区域同步到 draft `AxVMConfig`，并设置 boot policy | 应用层同步 |
+| `components/virtualization/axvm/src/configured.rs` | `ConfiguredDeviceCatalog`、`instantiate_node` | 按 model 查找构造器，把 `VirtualDeviceRequest` 的 model/options 转成 `DeviceNodeSpec` | device prepare |
+| `components/virtualization/axvm/src/configured/append.rs` | `append_configured_devices` | 合并默认串口请求和用户请求，逐项调用 catalog，加入待规划设备图 | device prepare |
+| `tools/axbuild/src/axvisor/mod.rs` | `jkconfig::run::<GuestConfig>` | 通过 `schemars::JsonSchema` 生成 menuconfig 所需 schema 并编辑 TOML | 构建工具运行期 |
 
 `axvmconfig` 不依赖具体 Machine，也不分配硬件资源。`ConfiguredDeviceCatalog` 是请求进入设备图的转换点；catalog 的内置 model 和应用扩展项不是持久化 schema 的枚举。
 
@@ -38,11 +38,11 @@ flowchart LR
     TOML["guest TOML<br/>base / kernel / devices"]
     SERDE["Serde 反序列化<br/>GuestConfig"]
     VALIDATE["boot/device validation<br/>启动矩阵、selector、ID、资源键"]
-    CONVERT["os/axvisor::build_axvm_config<br/>应用层转换与 catalog 扩展"]
+    CONVERT["kernels/axvisor::build_axvm_config<br/>应用层转换与 catalog 扩展"]
     DRAFT["draft AxVMConfig"]
     BOOT["prepare_guest_boot<br/>固件、DTB、镜像准备"]
     PREPARED_BOOT["PreparedGuestBoot<br/>prepared GuestConfig + guest DTB"]
-    SYNC["os/axvisor sync<br/>同步新增内存、设置 boot policy"]
+    SYNC["kernels/axvisor sync<br/>同步新增内存、设置 boot policy"]
     AXCFG["prepared AxVMConfig"]
     REQUESTS["configured requests<br/>id + model + options"]
     CATALOG["ConfiguredDeviceCatalog::instantiate_node"]
@@ -64,7 +64,7 @@ flowchart LR
 - `entry_point`、镜像加载地址、CPU 参数和 `memory_regions` 写入 `AxVMConfigParams`。
 - `devices.virtual` 原样保留为请求，catalog 由 AxVM 内置注册项与 Axvisor 的 `virtio-blk`、`virtio-net` 注册项组成。
 - 若 `guest_type = "passthrough"`、用户没有填写 `devices.passthrough`，且 Machine 提供 `default_passthrough_device_path`，`build_axvm_config()` 会注入一个内部 selector。当前 AArch64、RISC-V 和 LoongArch Machine 使用 `/` 作为发现根；x86_64 不注入。
-- `prepare_guest_boot()` 根据 host 固件和架构启动方式准备 DTB 并校验保留范围，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `os/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把校验后的 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
+- `prepare_guest_boot()` 根据 host 固件和架构启动方式准备 DTB 并校验保留范围，返回持有准备后 `GuestConfig` 与客户机 DTB 的 `PreparedGuestBoot`。随后应用层在 `kernels/axvisor/src/config.rs` 调用 `sync_axvm_config_from_crate_config()`，把校验后的 `memory_regions` 写回 draft `AxVMConfig`，再设置 boot policy。设备 prepare 在这之后才把请求实例化为图节点。
 
 Machine 负责选择固定串口、中断控制器与地址池，规划器负责解析图节点的资源。配置层只保留用户请求。相关算法见 [Machine 与资源规划架构](./machine-profile.md)。
 
@@ -92,6 +92,26 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 默认 `console0` 模拟宿主调试串口的型号、地址、中断和固件身份：AArch64/RISC-V 从宿主 FDT 中选定的控制台读取，x86/LoongArch 从 ACPI SPCR 读取。没有选定串口时使用 machine profile 的固定资源；已经选定但描述无效时直接报错。镜像需要固定串口地址时，可在 `[[devices.virtual]]` 的串口 model 下指定 `address`。例如 Orange Pi 5 Plus 上使用 QEMU PL011 地址的 Linux 客户机配置 `model = "pl011-mmio"` 和 `address = 0x09000000`；此时串口地址优先于宿主，中断自动分配，固件描述使用最终资源。
 
+#### CPU 调频
+
+物理 CPU 调频控制权与客户机是否暴露调频接口分离。默认由宿主持有全部物理 CPU DVFS 控制资源；只有可信宿主启动参数显式委托时，才允许唯一一个 immutable builtin VM 作为 native owner。配置中不提供 per-VM owner 或自动推断字段，编译哪些驱动、驱动是否 probe 成功、是否存在 OPP、是否使用 `phys_cpu_sets` 或设备选择器都不改变归属。
+
+宿主启动参数只接受一个显式入口：
+
+```text
+axvisor.native_cpu_dvfs_owner=<builtin VM id>
+```
+
+省略表示宿主保留控制权。参数重复、值为零/非数字、超出范围、指向不存在的 builtin 配置，或需要交接但平台无法证明安全时，都会明确失败，不会自动切换为其他模式；`axvisor.vm_start` 的语义不变。
+
+- **宿主模式**：宿主 CPUFreq 驱动、thermal/DSU 限制、单策略 worker 和 `cpufreq.default_governor=<ondemand|performance>` 继续正常工作；可用 `cpufreq.fixed_frequency_hz=<hz>` 固定 OPP（受 thermal/DSU 约束并记录实际确认频率）。普通客户机不获得原生 CPU power control；需要调频接口的客户机使用 `virtual-cpufreq`（宿主归一化性能 hint），不能直接写物理 clock/PMIC/SCMI CPU 通道。
+- **Native 模式**：仅启动参数授权的 builtin VM 可申请整组控制资源。要求 passthrough 地址空间、宿主派生固件（显式 `dtb_path` 无法核对物理 provider 对应关系而拒绝）、`phys_cpu_ids` 与实际 vCPU/pCPU 一一对应、客户机 CPU `reg` 与物理 CPU 身份一致、覆盖所暴露物理频域的全部 CPU，并通过现有 `exclusive_vcpus` / `VcpuPlacement` 取得独占 CPU 租约；不把 `phys_cpu_sets` 当成授权依据，也不另建 CPU allocator。显式设备选择器可用，但必须明确覆盖全部资源依赖，缺失时报告缺少的 provider，不会偷偷扩大直通范围。
+- **互斥与错误**：native 授权与 `virtual-cpufreq` 互斥；资源委托后，其他 VM 的 `virtual-cpufreq`、Host governor/fixed 写接口和 guest hint 写入口返回 typed ownership conflict/unavailable。native 请求不满足条件时返回 `InvalidConfig`/`ResourceConflict`/`Unsupported`，不会静默剥离后继续。
+- **资源清单**：平台适配层从可信宿主固件和 typed driver capability 发布不可变 `NativePowerResources`，包括频域/CPU/OPP、exact phandle+specifier provider、SMC function ID 与 shmem、mutable MMIO、clock/rail/DSU/PMIC/PVTM/NVMEM/thermal 依赖。AxVM 通用层不包含 RK3588 compatible、寄存器地址或固定 clock ID。未知 provider、无法安全划分的 SCMI agent/channel、缺少独立通道或 Host 必须资源无法释放时 fail-closed 为 `Unsupported`。
+- **SCMI 与共享 provider**：宿主模式保留单个宿主 SCMI agent/锁，客户机只看到每 VM 私有 shmem 窗口；客户机看到虚拟 PSCI 1.0 与 SMCCC 1.2 只读探测，标准 Linux SCMI SMC conduit 可正常工作而生命周期仍由虚拟 PSCI 处理。doorbell SMC 经 runtime 的 `FirmwareCallPort` 做有界 length/header/type/reserved/protocol/resource 校验并回显 guest token，仅代理 BASE discovery 与当前 VM 已分配外设的 Clock 查询/同步安全配置（flags=0、标准 enable bit），BASE/Clock 发现结果按实际协议面和允许 clock 集合裁剪；平台级全局保护覆盖 CPU/DSU、DMC 内存控制器和宿主 console 等不可分配 clock，直通给该 VM 的设备（如根盘 MMC）clock 按分配白名单放行，不在白名单内的 host-owned/disabled/protected-provider clock 及未知/vendor/异步请求拒绝。真实 SCMI shmem、CPU 专用 GRF、PMIC bus、TSADC、OTP 等 mutable provider 的完整 MMIO 范围建模为固定 claim 的 `HostReplacement` 并拒绝 raw guest 访问，从 passthrough stage-2 打洞；指向这些受保护 provider 的客户机 `*-supply` 引用会被移除，若 MMC 控制器的 `vqmmc-supply` 指向 manifest 声明的受保护两级电压域（如 RK806 `vccio_sd_s0` 的 1.8 V/3.3 V），则改写为标准 `regulator-gpio` 客户机代理节点并配套一页固定 GPA 的虚拟 `wd,mbl-gpio` 控制寄存器；客户机切换状态的 MMIO 写入经 AxVM 按域/电压白名单校验后调用宿主 `VoltageDomainProxy` 执行受控调压和读回确认，VM 停止/复位/失败时恢复安全默认电压，客户机原有 UHS 能力属性保持完整；没有受控电压域能力时拒绝构建而不是静默降级；在启用 `native-power-protection` 的构建中，清单缺失或结构无效、未知 mutable provider 拒绝 VM 构建；未启用该能力的既有平台构建保留基线兼容白名单语义：PSCI/SMCCC 只读探测保持虚拟，仅宿主分配给该 VM 的 SCMI doorbell 以零参数转发 EL3，其余 SMC 返回 `SMCCC_RET_NOT_SUPPORTED`。只有独占 native owner 的精确 SMC doorbell 与授权通道可按当前 generation lease 转发，其他 VM 无真实 shmem 映射。
+- **生命周期**：宿主级唯一 owner 与 generation lease 跨所有 `VmManager` 生效；provisional reservation 贯穿准备、创建、设备装配和 spawn，只有在设备/运行资源安装成功后才提升为当前 generation 的运行期 lease，创建/装配/spawn 失败随失败实例清理完成后再释放。lease 在 Ready/Running/Paused/Stopped 保持，销毁先停止 vCPU、排空固件/设备调用、撤销 generation、unmap shmem/MMIO 后由 `ControlExit`/RAII 释放。销毁后静态策略仍为 `DelegatedTo`，只能由原授权 builtin 以新 generation 重建，旧 generation 调用被拒；不会自动恢复 Host，运行时切回 Host 需重启且不带委托参数。直接映射物理设备且无法证明 DMA 停止的 passthrough VM 仍按现有保留契约拒绝管理 stop/reset/delete，需要宿主复位。
+- **平台现状**：RK3588 的单一 SCMI agent 同时服务宿主外设，且整组 8 核与控制组全覆盖，无法满足当前独占 CPU 分区和独立通道要求。带显式委托 bootarg 启动时 AxVisor 在初始化阶段以 `Unsupported` typed 错误（`unsupported VM operation native CPU DVFS: ...`）明确失败（不会半禁用 Host CPUFreq 后继续或自动回退）；性能对照必须在**不设置**委托 bootarg 的 Host 模式下使用上述 Host 固定 OPP 方案，不报告 native 成功。
+
 ### 3.2 `kernel`
 
 `VMKernelConfig` 覆盖入口地址、镜像来源、固件输入和内存描述，是三个表中字段最多的一段。其中多数地址字段在 boot prepare 阶段还会按架构和镜像格式调整，因此配置值是初始输入，不等于最终的加载布局。
@@ -114,6 +134,8 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `memory_regions` | 具名记录列表 | 空列表 | 表达 RAM 来源、GPA 放置、大小及分配约束 |
 
 配置不直接授予宿主地址。来源默认 `allocated`，位置默认 `fixed`；常见区域只需指定 `gpa` 和 `size`，普通 RAM 默认可读、可写、可执行。
+
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`），不因继承 bootargs 的规则改写。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，只把 `--` 之前的独立 `ro` token 改成 `rw`：首尾 token 都正确处理，`root=/dev/ro`、`rodata=off`、参数值中的子串以及 `--` 之后的客户机参数内容保持不变。
 
 ```toml
 [kernel]
@@ -199,7 +221,7 @@ lpi_id
 
 ### 3.6 共享内存设备示例
 
-四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
+四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
 
 ```toml
 [[devices.virtual]]
@@ -254,10 +276,10 @@ CPU selector 与 `cpu_num` 的通用长度不一致仍不在表中作为统一�
 
 | 测试位置 | 覆盖内容 |
 | --- | --- |
-| `virtualization/axvmconfig/src/test.rs` | 三段顶层 schema、内存映射反序列化、用户内存区域计数、开放 options、重复 ID、精确资源键拒绝、物理 selector、旧字段拒绝、canonical 序列化不输出 `vm_type`、JSON Schema 和启动错误类型 |
-| `virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
-| `virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划 |
-| `os/axvisor/src/config.rs` 内单元测试 | boot prepare 增补内存后同步回 `AxVMConfig` 的应用层边界 |
+| `components/virtualization/axvmconfig/src/test.rs` | 三段顶层 schema、内存映射反序列化、用户内存区域计数、开放 options、重复 ID、精确资源键拒绝、物理 selector、旧字段拒绝、canonical 序列化不输出 `vm_type`、JSON Schema 和启动错误类型 |
+| `components/virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
+| `components/virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划 |
+| `kernels/axvisor/src/config.rs` 内单元测试 | boot prepare 增补内存后同步回 `AxVMConfig` 的应用层边界 |
 
 修改持久化字段、兼容规则或设备请求格式后，至少运行：
 

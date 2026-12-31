@@ -1,4 +1,4 @@
-# StarryOS 挂载命名空间修复设计
+# Starry 挂载命名空间修复设计
 
 本文说明 PR #3166 挂载修复的状态归属、事务边界和验收要求。设计材料用于先审查整体方案，再核对具体实现；本地验证不替代最终提交的 CI 和领域审查。Linux 语义固定对照本地 Linux 7.1 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。
 
@@ -86,11 +86,11 @@ sysfs 按捕获的 net namespace 通过弱缓存复用实例，第一次创建�
 
 ## 4. 验证与剩余边界
 
-系统用例位于 `test-suit/starryos/qemu/standard/system/`。下文列出当前源码入口。历史运行结果按当时的提交和用例名保存在[兼容性验证记录](starry-mount-namespace-validation.md)中。
+系统用例位于 `tests/system/starry/qemu/standard/system/`。下文列出当前源码入口。历史运行结果按当时的提交和用例名保存在[兼容性验证记录](starry-mount-namespace-validation.md)中。
 
 ### 4.1 回归证明
 
-`fs/test-remount-flags` 集中检查重新挂载、传播、绑定继承和 tmpfs 归属。其中 `src/propagation.c` 检查传播方向，`src/bind_inheritance.c` 检查继承限制，`src/tmpfs_ownership.c` 检查实例管理权限。挂载属性、sysfs 视图和 Nix 流程分别由 `fs/mount-setattr`、`fs/test-sysfs-mount` 和 `compat/test-nixpkgs-first-divergence` 检查。
+`fs/test-remount-flags` 集中检查重新挂载、传播、绑定继承和 tmpfs 归属。其中 `src/propagation.c` 检查传播方向，`src/bind_inheritance.c` 检查继承限制，`src/tmpfs_ownership.c` 检查实例管理权限。sysfs 视图和 Nix 流程分别由 `fs/test-sysfs-mount` 和 `compat/test-nixpkgs-first-divergence` 检查。原 `fs/mount-setattr` 已在 syscall 测试迁移中退出；挂载属性及跨命名空间描述符场景的覆盖损失见迁移账本。
 
 主机测试 `file_bind_anchor_does_not_keep_its_containing_mount_alive` 与 `namespace_copy_enforces_attributes_and_preserves_detached_locked_subtree` 分别检查普通父挂载释放和锁定子树存续。`readonly_publication_respects_active_namespace_writes` 检查只读发布与目录写入的互斥范围。`reconfiguration_commits_to_retained_mount_after_detach` 还覆盖两个别名间的双向互斥和回调期间卸载后的提交。
 

@@ -729,10 +729,19 @@
   stroke-linecap: round;
 }
 
+.linuxLine {
+  stroke-dasharray: 5 3;
+}
 
 .point {
   stroke: var(--bench-surface);
   stroke-width: 1.5;
+}
+
+.linuxPoint {
+  fill: var(--bench-surface);
+  stroke: var(--bench-compare);
+  stroke-width: 1.75;
 }
 
 .crosshair {
@@ -829,6 +838,23 @@
   opacity: 0.35;
 }
 
+.legendStatic {
+  cursor: default;
+}
+
+.legendStatic:hover {
+  border-color: transparent;
+}
+
+.legendStatic[data-hidden='true'] {
+  color: var(--bench-muted);
+  text-decoration: line-through;
+}
+
+.legendStatic[data-hidden='true'] .swatchLinux {
+  opacity: 0.35;
+}
+
 .swatch {
   flex: 0 0 auto;
   width: 14px;
@@ -836,6 +862,12 @@
   border-radius: 2px;
 }
 
+.swatchLinux {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 0;
+  border-top: 2px dashed var(--bench-compare);
+}
 
 .chartEmpty {
   display: grid;
@@ -865,6 +897,11 @@
   font-size: 11px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+}
+
+.table .linuxValue {
+  color: var(--bench-compare);
+  font-weight: 650;
 }
 
 .swatchCompare {

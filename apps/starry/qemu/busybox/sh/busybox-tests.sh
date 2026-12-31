@@ -100,8 +100,21 @@ _t=$({ timeout 10 sh -c "busybox beep 2>&1"; } 2>&1)
 if echo "$_t" | grep -qF "can't open console"; then echo "PASS: busybox_beep"; bb_case_pass; else echo "FAIL_DETAIL: busybox_beep"; bb_case_fail; fi
 
 bb_case_start "busybox_brctl"
-_t=$({ timeout 10 sh -c "busybox brctl -h 2>&1"; } 2>&1)
-if echo "$_t" | grep -qF "/sys/class/net"; then echo "PASS: busybox_brctl"; bb_case_pass; else echo "FAIL_DETAIL: busybox_brctl"; bb_case_fail; fi
+bb_brctl_show_out=$(timeout 10 busybox brctl show 2>&1); bb_brctl_show_rc=$?
+bb_brctl_deny_out=$(timeout 10 busybox brctl show lo 2>&1); bb_brctl_deny_rc=$?
+if [ "$bb_brctl_show_rc" -eq 0 ] &&
+   [ -d /sys/class/net/lo ] &&
+   [ "$bb_brctl_deny_rc" -eq 1 ] &&
+   [ "$bb_brctl_deny_out" = "brctl: bridge lo does not exist" ]
+then
+    printf '%s\n' "PASS: busybox_brctl"
+    bb_case_pass
+else
+    printf '%s\n' "FAIL_DETAIL: busybox_brctl" \
+        "show rc=$bb_brctl_show_rc: $bb_brctl_show_out" \
+        "show lo rc=$bb_brctl_deny_rc: $bb_brctl_deny_out"
+    bb_case_fail
+fi
 
 bb_case_start "busybox_bunzip2"
 _t=$({ timeout 10 sh -c "busybox sh -c 'busybox echo bunzip_ok > /tmp/bb_bunzip_t && busybox bzip2 -f /tmp/bb_bunzip_t && busybox bunzip2 -f /tmp/bb_bunzip_t.bz2 && busybox cat /tmp/bb_bunzip_t' 2>&1"; } 2>&1)

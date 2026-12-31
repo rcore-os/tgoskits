@@ -263,6 +263,11 @@ impl LioIntcController {
         self.regs.phys_addr().as_usize() as u64
     }
 
+    /// Returns the committed enable state shared with the CPU interface.
+    pub fn is_enabled(&self, input: LioInput) -> bool {
+        self.enabled.load(Ordering::Acquire) & (1u32 << input.raw()) != 0
+    }
+
     /// Enables or disables one input using the LIOINTC write-one protocol.
     ///
     /// Enable writes hardware before Release-publishing the input. Disable

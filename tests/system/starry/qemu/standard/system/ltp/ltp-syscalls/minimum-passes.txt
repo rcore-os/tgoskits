@@ -1,0 +1,473 @@
+# LTP 20260529 source-derived minimum TPASS counts, not previous run totals.
+# dup3_01: two close-on-exec flag settings checked with F_GETFD.
+dup3_01 2
+# dup3_02: two identical descriptor cases and one invalid flags case.
+dup3_02 3
+# getrlimit01: one assertion per Linux resource type.
+getrlimit01 16
+# getrlimit02: one invalid output address and one invalid resource type.
+getrlimit02 2
+# syslog12: six errno cases across operations, arguments, and permissions.
+syslog12 6
+# unshare01: three namespace and fd/fs flag combinations.
+unshare01 3
+# unshare02: invalid flags and one unprivileged namespace attempt.
+unshare02 2
+# close_range02: range endpoints, two invalid inputs, empty range, CLOEXEC and UNSHARE.
+close_range02 11
+# dup201: four invalid source or target descriptors.
+dup201 4
+# dup202: six access modes across the duplicated descriptors.
+dup202 6
+# dup203: two targets, each checking file contents and cleared CLOEXEC.
+dup203 4
+# epoll_ctl01: event checks for ADD, MOD and DEL.
+epoll_ctl01 3
+# mremap01: expanded mapping is writable and can be synchronized.
+mremap01 1
+# mremap02: unaligned address is rejected.
+mremap02 1
+# mremap03: unmapped region is rejected.
+mremap03 1
+# msync01: MS_ASYNC and read-back content check.
+msync01 1
+# msync02: MS_INVALIDATE and mapped-content check.
+msync02 1
+# personality01: 18 common settings, plus PER_LINUX32 on x86_64.
+personality01 18
+# sendfile02: two explicit file offsets.
+sendfile02 2
+# sendfile03: four invalid descriptor or access-mode combinations.
+sendfile03 4
+# setgroups02: set the group, read its count and compare the GID.
+setgroups02 3
+# waitid02: missing event selection returns EINVAL.
+waitid02 1
+# waitid03: no child returns ECHILD.
+waitid03 1
+# waitid04: WNOHANG returns zero and leaves si_pid zero while the child runs.
+waitid04 2
+# execve03.c: tst_test.tcnt = ARRAY_SIZE(tcases), with six errno cases.
+# https://github.com/linux-test-project/ltp/blob/20260529/testcases/kernel/syscalls/execve/execve03.c
+execve03 6
+# sched_getaffinity01.c: one mask check and three errno checks.
+sched_getaffinity01 4
+# sched_get_priority_{max,min}01.c: six scheduling policies each.
+sched_get_priority_max01 6
+sched_get_priority_min01 6
+# sched_get_priority_{max,min}02.c: invalid policy must return EINVAL.
+sched_get_priority_max02 1
+sched_get_priority_min02 1
+# accept01: five invalid descriptor, socket, or address cases.
+accept01 5
+# kill05: signal delivery to a process owned by another user fails with EPERM.
+kill05 1
+# kill06: the signal from kill() to the process group is observed by wait.
+kill06 1
+# pidfd_open01: opens a pidfd for self and checks close-on-exec.
+pidfd_open01 1
+# pidfd_open03: poll on a child pidfd observes readiness after the child exits.
+pidfd_open03 1
+# alarm02.c: three settings, each with arm and cancel assertions.
+alarm02 6
+# alarm05.c: arm, replace, and delivered signal count.
+alarm05 3
+# alarm06.c: remaining seconds and no signal after cancellation.
+alarm06 2
+# epoll_create01/02.c: two inputs in both raw and libc variants.
+epoll_create01 4
+epoll_create02 4
+# epoll_ctl02.c: nine errno cases; epoll_wait01.c: OUT, IN, and combined IO.
+epoll_ctl02 9
+epoll_wait01 3
+# epoll_wait03.c: five errno cases.
+epoll_wait03 5
+# epoll_wait06.c: nine pipe edge-trigger assertions.
+epoll_wait06 9
+# rmdir02.c: nine errno cases; rename03.c: eight replacement/inode assertions per filesystem.
+rmdir02 9
+rename03 8
+# faccessat201/202.c: seven success paths and six errno cases.
+faccessat201 7
+faccessat202 6
+# access04.c: six errno cases for root and nobody.
+access04 12
+# epoll_create1_02.c: both invalid-flag cases must complete before driver exit.
+epoll_create1_02 2
+# LTP 20260529 source-derived lock testcase completion counts.
+fcntl14 2
+fcntl17 1
+# LTP 20260529 source-derived lock testcase completion counts.
+fcntl34 1
+fcntl36 7
+# LTP 20260529 source-derived lock testcase completion counts.
+fcntl15 12
+# LTP 20260529 source-derived lock testcase completion counts.
+flock02 4
+flock04 6
+flock06 4
+# LTP 20260529 source-derived lock testcase completion counts.
+flock07 2
+# LTP 20260529 source-derived lock testcase completion counts.
+futex_wait03 1
+# LTP 20260529 source-derived lock testcase completion counts.
+getcwd01 5
+getcwd02 3
+# linkat01.c: twenty-two basic path, descriptor, flag and error cases.
+linkat01 22
+
+# nanosleep02.c: EINTR and elapsed/remaining time after the signal handler.
+nanosleep02 2
+# clock_nanosleep04.c: MONOTONIC and REALTIME in raw and libc variants.
+clock_nanosleep04 4
+# LTP 20260529 testcases/kernel/syscalls/fchmodat2/fchmodat2_02.c: complete upstream assertions.
+fchmodat2_02 3
+# LTP 20260529 testcases/kernel/syscalls/mkdir/mkdir03.c: complete upstream assertions.
+mkdir03 11
+# LTP 20260529 testcases/kernel/syscalls/mknodat/mknodat01.c: complete upstream assertions.
+mknodat01 5
+# LTP 20260529 testcases/kernel/syscalls/mount/mount05.c: complete upstream assertions.
+mount05 2
+# LTP 20260529 testcases/kernel/syscalls/mprotect/mprotect02.c: complete upstream assertions.
+mprotect02 2
+# LTP 20260529 testcases/kernel/syscalls/open/open11.c: complete upstream assertions.
+open11 28
+# LTP 20260529 testcases/kernel/syscalls/open/open06.c: complete upstream assertions.
+open06 1
+# LTP 20260529 testcases/kernel/syscalls/open/open07.c: complete upstream assertions.
+open07 5
+# LTP 20260529 testcases/kernel/syscalls/openat/openat01.c: complete upstream assertions.
+openat01 5
+# LTP 20260529 testcases/kernel/syscalls/ppoll/ppoll01.c: complete upstream assertions.
+ppoll01 20
+# LTP 20260529 testcases/kernel/syscalls/pread/pread01.c: complete upstream assertions.
+pread01 1
+# LTP 20260529 testcases/kernel/syscalls/preadv2/preadv202.c: complete upstream assertions.
+preadv202 8
+# LTP 20260529 testcases/kernel/syscalls/preadv2/preadv201.c: complete upstream assertions.
+preadv201 6
+# LTP 20260529 testcases/kernel/syscalls/prctl/prctl05.c: complete upstream assertions.
+prctl05 8
+# LTP 20260529 testcases/kernel/syscalls/pwrite/pwrite01.c: complete upstream assertions.
+pwrite01 1
+# LTP 20260529 testcases/kernel/syscalls/pwritev2/pwritev201.c: complete upstream assertions.
+pwritev201 6
+# LTP 20260529 testcases/kernel/syscalls/rename/rename06.c: complete upstream assertions.
+rename06 1
+# LTP 20260529 testcases/kernel/syscalls/waitid/waitid01.c: complete upstream assertions.
+waitid01 5
+# LTP 20260529 testcases/kernel/syscalls/link/link02.c: complete upstream assertions.
+link02 2
+# LTP 20260529 testcases/kernel/syscalls/unlinkat/unlinkat01.c: complete upstream assertions.
+unlinkat01 7
+# LTP 20260529 testcases/kernel/syscalls/wait4/wait401.c: complete upstream assertions.
+wait401 3
+# LTP 20260529 testcases/kernel/syscalls/write/write03.c: complete upstream assertions.
+write03 1
+# LTP 20260529 testcases/kernel/syscalls/execveat/execveat01.c: complete upstream assertions.
+execveat01 4
+# LTP 20260529 testcases/kernel/syscalls/mincore/mincore02.c: complete upstream assertions.
+mincore02 2
+# LTP 20260529 testcases/kernel/syscalls/mount/mount01.c: complete upstream assertions.
+mount01 2
+# LTP 20260529 testcases/kernel/syscalls/signalfd/signalfd01.c: complete upstream assertions.
+signalfd01 7
+# LTP 20260529 testcases/kernel/syscalls/statx/statx12.c: complete upstream assertions.
+statx12 4
+# LTP 20260529 testcases/kernel/syscalls/timerfd/timerfd01.c: complete upstream assertions.
+timerfd01 12
+# LTP 20260529 testcases/kernel/syscalls/times/times03.c: complete upstream assertions.
+times03 12
+# LTP 20260529 testcases/kernel/syscalls/getsockopt/getsockopt02.c: complete upstream assertions.
+getsockopt02 1
+# LTP 20260529 testcases/kernel/syscalls/epoll_wait/epoll_wait05.c: complete upstream assertions.
+epoll_wait05 1
+# LTP 20260529 testcases/kernel/syscalls/getxattr/getxattr01.c: complete upstream assertions.
+getxattr01 4
+# LTP 20260529 testcases/kernel/syscalls/arch_prctl/arch_prctl01.c: complete upstream assertions.
+arch_prctl01 4
+# LTP 20260529 testcases/kernel/syscalls/capset/capset02.c: complete upstream assertions.
+capset02 6
+# LTP 20260529 testcases/kernel/syscalls/chmod/chmod01.c: complete upstream assertions.
+chmod01 32
+# LTP 20260529 testcases/kernel/syscalls/chown/chown05.c: complete upstream assertions.
+chown05 6
+# LTP 20260529 testcases/kernel/syscalls/clock_gettime/clock_gettime01.c: complete upstream assertions.
+clock_gettime01 16
+# LTP 20260529 testcases/kernel/syscalls/close/close01.c: complete upstream assertions.
+close01 3
+# LTP 20260529 testcases/kernel/syscalls/fork/fork01.c: complete upstream assertions.
+fork01 2
+# LTP 20260529 testcases/kernel/syscalls/copy_file_range/copy_file_range01.c: complete upstream assertions.
+copy_file_range01 4
+# LTP 20260529 testcases/kernel/syscalls/setresuid/setresuid01.c: complete upstream assertions.
+setresuid01 9
+# LTP 20260529 testcases/kernel/syscalls/bpf/bpf_map01.c: complete upstream assertions.
+bpf_map01 7
+# LTP 20260529 testcases/kernel/syscalls/epoll_pwait/epoll_pwait01.c: complete upstream assertions.
+epoll_pwait01 4
+# LTP 20260529 testcases/kernel/syscalls/eventfd2/eventfd2_03.c: complete upstream assertions.
+eventfd2_03 2
+# LTP 20260529 testcases/kernel/syscalls/faccessat/faccessat01.c: complete upstream assertions.
+faccessat01 3
+# LTP 20260529 testcases/kernel/syscalls/fadvise/posix_fadvise01.c: complete upstream assertions.
+posix_fadvise01 6
+# LTP 20260529 testcases/kernel/syscalls/fchmod/fchmod01.c: complete upstream assertions.
+fchmod01 8
+# LTP 20260529 testcases/kernel/syscalls/fchmodat/fchmodat01.c: complete upstream assertions.
+fchmodat01 6
+# LTP 20260529 testcases/kernel/syscalls/fchown/fchown05.c: complete upstream assertions.
+fchown05 6
+# LTP 20260529 testcases/kernel/syscalls/fchownat/fchownat01.c: complete upstream assertions.
+fchownat01 6
+# LTP 20260529 testcases/kernel/syscalls/fdatasync/fdatasync02.c: complete upstream assertions.
+fdatasync02 2
+# LTP 20260529 testcases/kernel/syscalls/madvise/madvise03.c: complete upstream assertions.
+madvise03 1
+# LTP 20260529 testcases/kernel/syscalls/ftruncate/ftruncate03.c: complete upstream assertions.
+ftruncate03 4
+# LTP 20260529 testcases/kernel/syscalls/futex/futex_wake02.c: complete upstream assertions.
+futex_wake02 11
+# LTP 20260529 testcases/kernel/syscalls/getcpu/getcpu01.c: complete upstream assertions.
+getcpu01 1
+# LTP 20260529 testcases/kernel/syscalls/getgroups/getgroups01.c: complete upstream assertions.
+getgroups01 4
+# LTP 20260529 testcases/kernel/syscalls/getrandom/getrandom03.c: complete upstream assertions.
+getrandom03 9
+# LTP 20260529 testcases/kernel/syscalls/getrusage/getrusage01.c: complete upstream assertions.
+getrusage01 2
+# LTP 20260529 testcases/kernel/syscalls/io_uring/io_uring03.c: complete upstream assertions.
+io_uring03 7
+# LTP 20260529 testcases/kernel/syscalls/tgkill/tgkill03.c: complete upstream assertions.
+tgkill03 6
+# LTP 20260529 testcases/kernel/syscalls/lseek/lseek01.c: complete upstream assertions.
+lseek01 4
+# LTP 20260529 testcases/kernel/syscalls/mlock2/mlock202.c: complete upstream assertions.
+mlock202 4
+# LTP 20260529 testcases/kernel/syscalls/membarrier/membarrier01.c: complete upstream assertions.
+membarrier01 12
+# LTP 20260529 testcases/kernel/syscalls/mmap/mmap06.c: complete upstream assertions.
+mmap06 8
+# LTP 20260529 testcases/kernel/syscalls/mmap/mmap01.c: complete upstream assertions.
+mmap01 1
+# LTP 20260529 testcases/kernel/syscalls/fdatasync/fdatasync01.c: complete upstream assertions.
+fdatasync01 1
+# LTP 20260529 testcases/kernel/syscalls/sendmmsg/sendmmsg01.c: complete upstream assertions.
+sendmmsg01 4
+# LTP 20260529 testcases/kernel/syscalls/ipc/msgget/msgget01.c: complete upstream assertions.
+msgget01 1
+# LTP 20260529 testcases/kernel/syscalls/ipc/msgrcv/msgrcv07.c: complete upstream assertions.
+msgrcv07 15
+# LTP 20260529 testcases/kernel/syscalls/ipc/msgsnd/msgsnd02.c: complete upstream assertions.
+msgsnd02 6
+# LTP 20260529 testcases/kernel/syscalls/recvmsg/recvmsg02.c: complete upstream assertions.
+recvmsg02 1
+# LTP 20260529 testcases/kernel/syscalls/mmap/mmap02.c: complete upstream assertions.
+mmap02 1
+# LTP 20260529 testcases/kernel/syscalls/pidfd_getfd/pidfd_getfd02.c: complete upstream assertions.
+pidfd_getfd02 5
+# LTP 20260529 testcases/kernel/syscalls/prctl/prctl03.c: complete upstream assertions.
+prctl03 6
+# LTP 20260529 testcases/kernel/syscalls/prctl/prctl01.c: complete upstream assertions.
+prctl01 2
+# LTP 20260529 testcases/kernel/syscalls/read/read04.c: complete upstream assertions.
+read04 1
+# LTP 20260529 testcases/kernel/syscalls/rt_sigprocmask/rt_sigprocmask01.c: complete upstream assertions.
+rt_sigprocmask01 1
+# LTP 20260529 testcases/kernel/syscalls/poll/poll01.c: complete upstream assertions.
+poll01 6
+# LTP 20260529 testcases/kernel/syscalls/socketpair/socketpair02.c: complete upstream assertions.
+socketpair02 4
+# LTP 20260529 testcases/kernel/syscalls/ipc/shmat/shmat01.c: complete upstream assertions.
+shmat01 4
+# LTP 20260529 testcases/kernel/syscalls/sigaltstack/sigaltstack01.c: complete upstream assertions.
+sigaltstack01 1
+# LTP 20260529 testcases/kernel/syscalls/sigsuspend/sigsuspend01.c: complete upstream assertions.
+sigsuspend01 1
+# LTP 20260529 testcases/kernel/syscalls/splice/splice01.c: complete upstream assertions.
+splice01 1
+# LTP 20260529 testcases/kernel/syscalls/fstat/fstat02.c: complete upstream assertions.
+fstat02 6
+# LTP 20260529 testcases/kernel/syscalls/rt_tgsigqueueinfo/rt_tgsigqueueinfo01.c: complete upstream assertions.
+rt_tgsigqueueinfo01 3
+# LTP 20260529 testcases/kernel/syscalls/tkill/tkill01.c: complete upstream assertions.
+tkill01 2
+# LTP 20260529 testcases/kernel/syscalls/truncate/truncate02.c: complete upstream assertions.
+truncate02 2
+# LTP 20260529 testcases/kernel/syscalls/setuid/setuid01.c: complete upstream assertions.
+setuid01 1
+# LTP 20260529 testcases/kernel/syscalls/getuid/getuid03.c: complete upstream assertions.
+getuid03 2
+# LTP 20260529 testcases/kernel/syscalls/setreuid/setreuid01.c: complete upstream assertions.
+setreuid01 7
+# LTP 20260529 testcases/kernel/syscalls/umask/umask01.c: complete upstream assertions.
+umask01 1
+# LTP 20260529 writev07.c: complete upstream assertions.
+writev07 8
+# LTP 20260529 testcases/kernel/syscalls/clone/clone05.c: complete upstream assertions.
+clone05 1
+# LTP 20260529 testcases/kernel/syscalls/write/write01.c: complete upstream assertions.
+write01 1
+# capget02.c: five invalid inputs.
+capget02 5
+# clock_settime01.c: forward and backward steps in both libc and raw variants.
+clock_settime01 4
+# fsync01.c: ten writes on each of ext4, tmpfs and vfat.
+fsync01 30
+# fsync03.c: five descriptor and file-type errors.
+fsync03 5
+# mq_notify01.c: seven notification and error scenarios.
+mq_notify01 7
+# mq_timedsend01.c: seventeen send scenarios in both libc and raw variants.
+mq_timedsend01 34
+# mq_unlink01.c: four success and error scenarios.
+mq_unlink01 4
+# openat201.c: eight flag combinations each for dirfd and AT_FDCWD.
+openat201 16
+# openat202.c: three successful lookups and six resolution errors.
+openat202 9
+# openat203.c: nine invalid open_how and path inputs.
+openat203 9
+# rt_sigqueueinfo02.c: invalid signal, si_code and target.
+rt_sigqueueinfo02 3
+# rt_sigtimedwait01.c and libs/sigwait/tse_sigwait.c: thirteen scenarios, nineteen checks.
+rt_sigtimedwait01 19
+# setrlimit02.c: invalid resource and unprivileged hard-limit increase.
+setrlimit02 2
+# bind03: bound socket, occupied pathname, and no leftover pathname.
+bind03 3
+# fallocate02: eight entries in test_data.
+fallocate02 8
+# msgctl02: IPC_SET succeeds and IPC_STAT returns the new queue size.
+msgctl02 2
+# msgctl03: IPC_RMID succeeds and IPC_STAT on the removed ID returns EINVAL.
+msgctl03 2
+# rt_sigaction02/03: five flag combinations for each of musl's 30 RT signals.
+rt_sigaction02 150
+rt_sigaction03 150
+# sigaction02: invalid signal, SIGKILL and SIGSTOP. The build disables the libc bad-pointer cases.
+sigaction02 3
+# setpgid01: four parent assertions and three child assertions.
+setpgid01 7
+# setpgid02: invalid PGID, parent target and nonexistent process group.
+setpgid02 3
+# setpgid03: session leader, different session and child after exec.
+setpgid03 3
+# sysinfo01: syscall success, uptime, load averages and six memory checks.
+sysinfo01 9
+# sysinfo02: bad output address returns EFAULT.
+sysinfo02 1
+# uname01: successful call and Linux sysname.
+uname01 2
+# uname02: bad output address returns EFAULT.
+uname02 1
+# getpriority01: query process, process group, and user.
+getpriority01 3
+# getpriority02: invalid selector and missing process, group, and user.
+getpriority02 4
+# readlinkat01: six path/descriptor combinations, two assertions each.
+readlinkat01 12
+# sched_setaffinity01: bad address, empty mask, missing task, and permission failure.
+sched_setaffinity01 4
+# setpriority02: four invalid arguments and three permission checks.
+setpriority02 7
+# inotify_init1_01: two descriptors and their close-on-exec states.
+inotify_init1_01 4
+# inotify_init1_02: two descriptors and their nonblocking states.
+inotify_init1_02 4
+# fstatfs01: one regular file and one pipe on ext4, vfat and tmpfs.
+fstatfs01 6
+# sync_file_range01: invalid descriptor, file type, offset, length and flags.
+sync_file_range01 5
+# clone302: struct size and eleven argument validation cases.
+clone302 12
+# getpeername01: seven descriptor, connection, length and address errors.
+getpeername01 7
+# getsockname01: six descriptor, address and length errors.
+getsockname01 6
+# ioctl03: four features advertised by TUNGETFEATURES.
+ioctl03 4
+# memfd_create02: fourteen name and flag cases.
+memfd_create02 14
+# setgid01: changing to the current group succeeds.
+setgid01 1
+# setgid02: an unprivileged caller cannot change to the root group.
+setgid02 1
+# setns02: UTS and IPC checks on clone and unshare paths.
+setns02 8
+# delete_module02: five errno checks for names, bad memory and permission.
+delete_module02 5
+# fsopen01: two mount sequences per filesystem, with and without FSOPEN_CLOEXEC.
+fsopen01 6
+# shmctl08: six checks while changing and restoring mode and observing ctime.
+shmctl08 6
+# shmdt01: attachment count decrements and the mapping is removed.
+shmdt01 2
+# shmdt02: reject an unmapped address and an unaligned address.
+shmdt02 2
+# shmget04: read, write and read/write permission failures.
+shmget04 3
+# setns01: five error cases across IPC, mount, net, PID and UTS namespaces.
+setns01 25
+# listen01: three invalid descriptor, file-type and UDP socket checks.
+listen01 3
+# open_tree01: two open_tree flag combinations per filesystem.
+open_tree01 6
+# LTP 20260529 testcases/kernel/syscalls/chdir/chdir04.c: complete upstream assertions.
+chdir04 3
+# LTP 20260529 testcases/kernel/syscalls/chroot/chroot03.c: complete upstream assertions.
+chroot03 5
+# LTP 20260529 testcases/kernel/syscalls/connect/connect01.c: complete upstream assertions.
+connect01 7
+# LTP 20260529 testcases/kernel/syscalls/name_to_handle_at/name_to_handle_at02.c: complete upstream assertions.
+name_to_handle_at02 9
+# LTP 20260529 testcases/kernel/syscalls/pause/pause02.c: complete upstream assertions.
+pause02 1
+# LTP 20260529 testcases/kernel/syscalls/socket/socket01.c: complete upstream assertions.
+socket01 9
+# LTP 20260529 testcases/kernel/syscalls/mknod/mknod01.c: complete upstream assertions.
+mknod01 7
+# LTP 20260529 testcases/kernel/syscalls/stat/stat02.c: complete upstream assertions.
+stat02 2
+# LTP 20260529 testcases/kernel/syscalls/statfs/statfs02.c: complete upstream assertions.
+statfs02 6
+# statfs03: a path component lacks search permission.
+statfs03 1
+
+# creat01: two modes, each checking truncation, write and read rejection.
+creat01 6
+# getrlimit03: compare legacy and prlimit64 results for each Linux resource.
+getrlimit03 16
+
+# shutdown01: three shutdown operations and three expected send/receive errors.
+shutdown01 6
+
+# futex_cmp_requeue02: two invalid counts and one mismatched comparison.
+futex_cmp_requeue02 3
+
+# timer_gettime01: disarmed timer, invalid timer and invalid output pointer.
+timer_gettime01 3
+
+# timer_delete02: reject an invalid timer id.
+timer_delete02 1
+
+# pipe12: three nonblocking write scenarios and three pipe byte counts.
+pipe12 6
+kcmp02 6
+ioprio_get01 1
+ioprio_set02 3
+ioprio_set03 3
+# inotify01: seven file events (ATTRIB, OPEN, ACCESS, CLOSE_NOWRITE, OPEN, MODIFY, CLOSE_WRITE).
+inotify01 7
+# inotify02: nine directory events (ISDIR|ATTRIB, CREATE, OPEN, CLOSE_WRITE, MOVED_FROM/TO, MOVE_SELF, DELETE, coalesced MOVE_SELF).
+inotify02 9
+# inotify04: rmdir DELETE_SELF/IGNORED and unlink ATTRIB/DELETE_SELF/IGNORED.
+inotify04 5
+# inotify07: four overlay directory events after drop_caches and copy-up.
+inotify07 4
+# inotify08: three overlay file events after drop_caches and copy-up.
+inotify08 3
+# inotify10: ten parent/child interest-matched IN_ATTRIB events across four subcases.
+inotify10 10
+# inotify12: three mask-flag subcases checking proc fdinfo and first/second events (3 TPASS each).
+inotify12 9

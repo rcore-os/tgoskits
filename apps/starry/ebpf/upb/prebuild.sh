@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the `upb` uprobe demo (aya loader + embedded eBPF bytecode) as a static
-# musl binary and install it into the StarryOS rootfs overlay.
+# musl binary and install it into the Starry rootfs overlay.
 #
 # The loader self-attaches a uprobe to its own `uprobe_test` symbol, drives a
 # fixed number of calls, then reads the hit count back from a BPF HashMap and
@@ -20,7 +20,7 @@ case "$arch" in
 esac
 
 # Make the musl cross toolchain discoverable if it is installed under /opt
-# (as in the StarryOS dev container); harmless if the dir is absent.
+# (as in the Starry dev container); harmless if the dir is absent.
 cross_bin="/opt/${cross_prefix}-cross/bin"
 if [[ -d "$cross_bin" ]]; then
     export PATH="$cross_bin:$PATH"

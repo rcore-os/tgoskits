@@ -17,5 +17,8 @@ pub mod motorcomm;
 #[cfg(feature = "realtek-rtl8125")]
 /// Realtek RTL8125 PCIe Ethernet controller support.
 pub mod realtek;
+#[cfg(feature = "rk3568-gmac")]
+/// Rockchip RK3568 DWMAC 4.20a FDT Ethernet controller support.
+pub mod rk3568_gmac;
 
 pub use binding::*;

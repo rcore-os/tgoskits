@@ -1,10 +1,10 @@
 # llvm22 - LLVM 22 工具链地毯式测试
 
 工业级、精确断言（exact-assertion）的 LLVM 22 工具链正确性测试：由 **musl 原生 LLVM 22.1.x**
-（Alpine `apk add llvm22 clang22 lld22 g++ ...`）在 StarryOS 四个架构（x86_64 / aarch64 / riscv64 /
+（Alpine `apk add llvm22 clang22 lld22 g++ ...`）在 Starry 四个架构（x86_64 / aarch64 / riscv64 /
 loongarch64）上运行真实的工具，覆盖工业级测试的七个维度（文档逐项、`--help`/`--version`、逐选项单测、
 功能输出、边界输入、异常处理、集成流水线），每项一条精确断言。**不使用交叉编译产物替代**: `lli`、`llc`、
-`opt`、`clang`、`clang++`、`lld`、`llvm-ar` 等本体都在 StarryOS 上运行。
+`opt`、`clang`、`clang++`、`lld`、`llvm-ar` 等本体都在 Starry 上运行。
 
 每个维度的覆盖集都**从实际命令输出派生**，而非写死的手挑清单：工具集来自 `ls /usr/lib/llvm22/bin`，
 后端目标集来自 `llc --version`，前端语言集来自 `clang -x`，pass 集来自 `opt --print-passes`。新版 LLVM
@@ -34,7 +34,7 @@ loongarch64）上运行真实的工具，覆盖工业级测试的七个维度（
 | 异常处理 | 畸形 IR 被 `llvm-as`/`llc` 拒绝；未知 pass 名被 `opt` 拒绝；缺失输入被 `lli` 拒绝 | 4 |
 | 集成流水线 | `clang -emit-llvm \| opt -O2 \| llc \| clang -fuse-ld=lld` 端到端；`opt -O2` 优化后 IR 回灌 `lli` 仍算 SUM=5050 | 2 |
 
-**Fortran / flang**: Alpine edge 无 `flang22` 包，LLVM Fortran 前端未随工具链提供，据实记录、未测（非 StarryOS 问题）。
+**Fortran / flang**: Alpine edge 无 `flang22` 包，LLVM Fortran 前端未随工具链提供，据实记录、未测（非 Starry 问题）。
 **renderscript**: 此 Alpine clang 未内建，`clang -x renderscript` 不识别，据实记录、未断言。
 
 断言全部针对**与补丁版本无关的稳定不变量**（精确整数、闭式代数、bitcode 魔数、逐目标 ELF `e_machine`、
@@ -55,7 +55,7 @@ cargo xtask starry app qemu -t llvm22 --arch loongarch64
 ### Linux 对照
 
 地毯里的断言只依赖工具自身的输出，因此在 Linux 上跑同一份脚本应当得到逐字相同的结果。要拿到这个参照，
-在与 prebuild 同源的 Alpine 环境里装同一批包并直接执行脚本即可（无需 StarryOS、无需 qemu）：
+在与 prebuild 同源的 Alpine 环境里装同一批包并直接执行脚本即可（无需 Starry、无需 qemu）：
 
 ```
 docker run --rm -it --platform linux/amd64 \
@@ -71,7 +71,7 @@ docker run --rm -it --platform linux/amd64 \
 `run-llvm22.sh` 与测例源码随仓库提供（`programs/run-llvm22.sh`、`src/`），挂载进容器后按同一路径约定运行：
 `LLVMBIN=/usr/lib/llvm22/bin` 必须在 `PATH` 最前，测例源码位于 `/root/llvm22/src`。Linux 侧同样要求
 `LLVM22_OK=<total>/<total>` 与 `TEST PASSED` 两个锚点；两侧断言数一致才算对照成立。差异清单按
-「内核问题 / 工具链问题 / 环境问题」分类记录，只有内核问题才进入 StarryOS 修复流程。
+「内核问题 / 工具链问题 / 环境问题」分类记录，只有内核问题才进入 Starry 修复流程。
 
 
 `prebuild.sh` 通过 qemu-user-static 把 base Alpine rootfs 解到 staging 树后，将其 apk 仓库指向

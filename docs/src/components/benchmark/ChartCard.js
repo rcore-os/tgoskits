@@ -11,16 +11,20 @@ import {
   comparisonsFor,
   directionHint,
   formatUnit,
+  isFiniteNumber,
   summarizeComparisons,
 } from '../../lib/benchmark/index.js';
 import {chartAnchor} from '../../lib/benchmark/geometry.js';
+
+const LINUX_COLOR = 'var(--bench-compare)';
 
 /**
  * One chart per metric group. A group with more series than a chart can
  * carry is drawn as the mean with its minimum–maximum band instead of one
  * line per series; the table still lists every series. With every series
  * switched off the card keeps its frame and its legend, so a series can be
- * switched back on.
+ * switched back on. Paired Linux measurements are drawn dashed alongside
+ * their Starry series without changing the Starry summary.
  */
 export default function ChartCard({
   group,
@@ -48,6 +52,23 @@ export default function ChartCard({
     ...line,
     values: slice(line.values),
   }));
+  const pairedLinux = items.flatMap((item) => {
+    const linux = item.series.linux;
+    if (!linux) return [];
+    return [
+      {
+        id: `${item.seriesId}|linux`,
+        title: 'Linux（同轮）',
+        color: LINUX_COLOR,
+        values: slice(linux.values),
+        baseline: null,
+        direction: item.direction,
+        hidden: hidden.has(item.seriesId),
+        linux: true,
+        toggleable: false,
+      },
+    ];
+  });
 
   let lines = [];
   if (aggregated) {
@@ -87,8 +108,52 @@ export default function ChartCard({
         hidden: false,
       },
     ];
+    const linuxSeries = visible.map((item) => item.series.linux).filter(Boolean);
+    if (linuxSeries.length > 0) {
+      const values = aggregateSeries(linuxSeries);
+      if (values.mean.some(isFiniteNumber)) {
+        lines.push(
+          {
+            id: `${group.id}|linux|mean`,
+            title: 'Linux 均值（同轮）',
+            color: LINUX_COLOR,
+            values: slice(values.mean),
+            baseline: null,
+            direction: group.direction,
+            hidden: false,
+            linux: true,
+            toggleable: false,
+          },
+          {
+            id: `${group.id}|linux|min`,
+            title: 'Linux 最小（同轮）',
+            color: LINUX_COLOR,
+            values: slice(values.min),
+            baseline: null,
+            direction: group.direction,
+            hidden: false,
+            linux: true,
+            toggleable: false,
+          },
+          {
+            id: `${group.id}|linux|max`,
+            title: 'Linux 最大（同轮）',
+            color: LINUX_COLOR,
+            values: slice(values.max),
+            baseline: null,
+            direction: group.direction,
+            hidden: false,
+            linux: true,
+            toggleable: false,
+          },
+        );
+      }
+    }
   } else {
-    lines = series.filter((line) => !line.hidden);
+    lines = [
+      ...series.filter((line) => !line.hidden),
+      ...pairedLinux.filter((line) => !line.hidden),
+    ];
   }
 
   const hint = directionHint(group.direction);
@@ -96,7 +161,8 @@ export default function ChartCard({
   // the chart of an aggregated group, or of the one series a chart shows.
   const comparisons = aggregated
     ? comparisonsFor(group.path)
-    : lines.flatMap((line) => comparisonsFor(line.id));
+    : lines.filter((line) => !line.linux).flatMap((line) => comparisonsFor(line.id));
+  const hasLinux = lines.some((line) => line.linux);
 
   return (
     <article className={styles.chartCard} id={chartAnchor(group.id)} tabIndex={-1}>
@@ -119,13 +185,14 @@ export default function ChartCard({
         currentId={currentId}
         unit={group.unit}
         onToggle={aggregated ? undefined : onToggle}
-        legendLines={aggregated ? lines : series}
+        legendLines={aggregated ? lines : [...series, ...pairedLinux]}
       />
       {aggregated && (
         <p className={styles.chartMeta}>
           {group.aggregate
             ? `该组的 ${visible.length} 条折线是同一负载的重复采样，图表用三条线表示它们的均值、最小值与最大值；逐项数值见表格视图。`
             : `该组有 ${visible.length} 个指标，图表用三条线表示它们的均值、最小值与最大值；逐项数值见表格视图。`}
+          {hasLinux && ' 紫色虚线为同一构建的 Linux 实测对照，历史缺失处不补值。'}
         </p>
       )}
     </article>

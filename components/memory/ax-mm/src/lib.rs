@@ -1,0 +1,438 @@
+//! [ArceOS](https://github.com/arceos-org/arceos) memory management module.
+
+#![no_std]
+#![feature(allocator_ext)]
+
+#[macro_use]
+extern crate log;
+extern crate alloc;
+// Link the runtime's host synchronization provider into this test binary.
+#[cfg(all(test, not(target_os = "none")))]
+extern crate ax_runtime as _;
+#[cfg(test)]
+extern crate std;
+
+/// Kernel translation operations of the linked architecture backend.
+pub use ax_plat::arch::paging::kernel_mmu as KernelMmu;
+
+mod aspace;
+mod backend;
+mod boot;
+pub mod cache;
+mod dma_memory;
+mod error;
+mod kernel_alloc;
+mod nc_extent;
+mod nc_pool;
+mod nc_provider;
+pub mod paging;
+mod shared_buffer;
+mod tlb;
+
+use ax_lazyinit::LazyInit;
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
+use ax_plat::mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt};
+use ax_sync::RawSpinLock;
+
+#[cfg(feature = "copy")]
+pub use self::aspace::RootEntryShare;
+#[cfg(target_arch = "aarch64")]
+pub use self::dma_memory::LoanablePages;
+/// Test-only entrypoint invoked by the ArceOS `paging` kernel test batch.
+///
+/// This item exists solely to let the cross-crate `arceos-cpu-tests` `paging`
+/// suite drive real kernel virtual allocation regressions. It is gated behind
+/// the opt-in `fault-injection` feature and hidden from docs, but enabling that
+/// feature on a normal or `--all-features` build does compile it. Do not rely
+/// on this symbol in production code; it is not part of the supported API.
+#[cfg(all(feature = "fault-injection", not(doc)))]
+#[doc(hidden)]
+pub use self::kernel_alloc::kernel_tests::run_kernel_virtual_paging_tests;
+pub use self::{
+    aspace::AddrSpace,
+    dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
+    error::{MmError, MmResult},
+    kernel_alloc::{
+        KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
+        KernelVirtualReleaseError, retry_kernel_virtual_quarantines,
+    },
+    nc_pool::NonCacheableAllocation,
+    nc_provider::{
+        NonCacheableAllocationProvider, NonCacheableMemoryCapability, allocate_non_cacheable,
+        install_non_cacheable_allocation_provider,
+    },
+    shared_buffer::{CpuSyncPhase, SharedBuffer},
+};
+use crate::paging::{
+    MapConfig, MappingFlags, PageTable, PageTableRef, PagingAllocator, PagingError,
+};
+
+static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();
+
+fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
+    let mut ret = MappingFlags::empty();
+    if f.contains(MemRegionFlags::READ) {
+        ret |= MappingFlags::READ;
+    }
+    if f.contains(MemRegionFlags::WRITE) {
+        ret |= MappingFlags::WRITE;
+    }
+    if f.contains(MemRegionFlags::EXECUTE) {
+        ret |= MappingFlags::EXECUTE;
+    }
+    if f.contains(MemRegionFlags::DEVICE) {
+        ret |= MappingFlags::DEVICE;
+    }
+    if f.contains(MemRegionFlags::UNCACHED) {
+        ret |= MappingFlags::UNCACHED;
+    }
+    ret
+}
+
+/// Largest block descriptor allowed for one boot direct-map region.
+///
+/// Allocatable RAM on the AArch64 4 KiB granule must stay mappable at 2 MiB
+/// granularity. A 1 GiB root leaf could not be replaced through a shared
+/// child table on Sv39. Keep the same 2 MiB ceiling on MAE platforms.
+fn boot_direct_map_max_leaf_size(flags: MemRegionFlags) -> Option<usize> {
+    let supports_conversion = cfg!(target_arch = "aarch64")
+        || (cfg!(target_arch = "riscv64") && ax_plat::mem::has_dma_cache_maintenance());
+    if supports_conversion
+        && flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+        && <crate::paging::ArchPagingMeta as crate::paging::TableMeta>::PAGE_SIZE == PAGE_SIZE_4K
+    {
+        return Some(ax_memory_addr::PAGE_SIZE_2M);
+    }
+    None
+}
+
+#[cfg(feature = "copy")]
+/// Creates a new address space for user processes.
+pub fn new_user_aspace(base: VirtAddr, size: usize) -> MmResult<AddrSpace> {
+    let mut aspace = AddrSpace::new_empty(base, size)?;
+    if ax_plat::mem::user_aspace_needs_kernel_mappings() {
+        // SAFETY: the global kernel address space outlives every user address
+        // space, whose memory areas never cover the shared kernel range.
+        unsafe { aspace.share_mappings_from(&kernel_aspace().lock_irqsave())? };
+    }
+    Ok(aspace)
+}
+
+/// Creates a new address space for kernel itself.
+pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
+    let kernel = ax_plat::mem::virtual_address_space()
+        .map_err(|_| MmError::Unsupported)?
+        .kernel();
+    AddrSpace::build_kernel(kernel, |space| {
+        let required = boot::map_runtime_memory(space)?;
+        // SAFETY: the primary CPU still runs on this root. The boot owner keeps
+        // the tree alive and immutable throughout the private table construction.
+        let source = unsafe {
+            PageTableRef::from_paddr(crate::KernelMmu::read_kernel_page_table(), PagingAllocator)
+        };
+        let table = space.page_table_mut();
+        boot::preserve_boot_mappings(table, &source, &required)?;
+        if ax_plat::mem::user_aspace_needs_kernel_mappings() {
+            // Process roots borrow stable kernel directories. Only their children
+            // can change once this address space is published.
+            table.preallocate_shared_root_entries(kernel.start, kernel.size())?;
+        }
+        boot::validate_kernel_mappings(table, &source, &required)
+    })
+}
+
+/// Returns the globally unique kernel address space.
+pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
+    &KERNEL_ASPACE
+}
+
+/// Returns whether the global kernel address space has been initialized.
+///
+/// The direct-map attribute switch has to know this before it takes the lock,
+/// because locking an uninitialized [`LazyInit`] panics.
+pub(crate) fn kernel_aspace_initialized() -> bool {
+    KERNEL_ASPACE.is_inited()
+}
+
+fn kernel_page_table_root() -> PhysAddr {
+    KERNEL_ASPACE.lock_irqsave().page_table_root()
+}
+
+/// Switches this CPU to the global kernel root and invalidates local translations.
+///
+/// # Safety
+/// The kernel address space must be initialized. The caller must exclude
+/// context switches and ensure all live code, stack and data remain mapped
+/// across the switch, including until the local invalidation completes.
+unsafe fn install_kernel_page_table() {
+    let root = kernel_page_table_root();
+    // SAFETY: the global address space retains the root for the kernel's
+    // lifetime. The caller keeps the execution mappings valid across the
+    // switch, and the local flush removes translations from the previous root.
+    unsafe { crate::KernelMmu::write_kernel_page_table(root) };
+    crate::KernelMmu::flush_tlb(None);
+}
+
+/// Initializes virtual memory management.
+///
+/// It mainly sets up the kernel virtual memory address space and recreate a
+/// fine-grained kernel page table.
+pub fn init_memory_management() {
+    info!("Initialize virtual memory management...");
+
+    let kernel_aspace = new_kernel_aspace().expect("failed to initialize kernel address space");
+    debug!("kernel address space init OK: {kernel_aspace:#x?}");
+    KERNEL_ASPACE.init_once(RawSpinLock::new_initialized(kernel_aspace));
+    // SAFETY: before scheduler startup, the new kernel address space retains
+    // the boot mappings needed by the primary CPU, including its stack.
+    unsafe { install_kernel_page_table() };
+}
+
+/// Initializes kernel paging for secondary CPUs.
+pub fn init_memory_management_secondary() {
+    // SAFETY: the primary published the kernel mappings before starting this
+    // CPU. Its boot stack and kernel code are mapped before scheduling starts.
+    unsafe { install_kernel_page_table() };
+}
+
+/// Maps a physical memory region to virtual address space for device access.
+pub fn iomap(addr: PhysAddr, size: usize) -> MmResult<VirtAddr> {
+    if size == 0 {
+        return Err(MmError::InvalidInput("mapping size is zero"));
+    }
+    addr.as_usize()
+        .checked_add(size)
+        .ok_or(MmError::InvalidInput("physical address range overflows"))?;
+    match ax_plat::mem::prepare_iomap(addr, size, IomapAttrs::DEVICE).map_err(map_iomap_error)? {
+        IomapDecision::Mapped(vaddr) => Ok(vaddr),
+        IomapDecision::UseGeneric(paddr) => iomap_generic(paddr, size, MappingFlags::DEVICE),
+    }
+}
+
+/// Maps CPU-owned shared RAM as Normal Write-Back memory.
+///
+/// This is intended for coherent shared-memory windows whose peers also use
+/// cacheable Normal mappings. Device MMIO should continue to use [`iomap`].
+pub fn iomap_cached(addr: PhysAddr, size: usize) -> MmResult<VirtAddr> {
+    if size == 0 {
+        return Err(MmError::InvalidInput("mapping size is zero"));
+    }
+    addr.as_usize()
+        .checked_add(size)
+        .ok_or(MmError::InvalidInput("physical address range overflows"))?;
+    iomap_generic(addr, size, MappingFlags::empty())
+}
+
+/// Maps a physical memory region as Normal Non-cacheable memory.
+///
+/// This is intended for CPU-owned shared RAM, such as an inter-VM shared-memory
+/// window. Device MMIO should continue to use [`iomap`].
+pub fn iomap_uncached(addr: PhysAddr, size: usize) -> MmResult<VirtAddr> {
+    if size == 0 {
+        return Err(MmError::InvalidInput("mapping size is zero"));
+    }
+    addr.as_usize()
+        .checked_add(size)
+        .ok_or(MmError::InvalidInput("physical address range overflows"))?;
+    iomap_generic(addr, size, MappingFlags::UNCACHED)
+}
+
+fn map_iomap_error(err: IomapError) -> MmError {
+    match err {
+        IomapError::InvalidInput => MmError::InvalidInput("platform I/O mapping request"),
+        IomapError::Unsupported => MmError::Unsupported,
+    }
+}
+
+fn checked_align_up_4k(addr: usize) -> MmResult<PhysAddr> {
+    let aligned = addr
+        .checked_add(PAGE_SIZE_4K - 1)
+        .ok_or(MmError::InvalidInput("aligned physical address overflows"))?
+        & !(PAGE_SIZE_4K - 1);
+    Ok(PhysAddr::from_usize(aligned))
+}
+
+fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResult<VirtAddr> {
+    let end = addr
+        .as_usize()
+        .checked_add(size)
+        .ok_or(MmError::InvalidInput("physical address range overflows"))?;
+    let virt = phys_to_virt(addr);
+
+    let virt_aligned = virt.align_down_4k();
+    let addr_aligned = addr.align_down_4k();
+    let size_aligned = checked_align_up_4k(end)? - addr_aligned;
+    let offset = addr - addr_aligned;
+
+    let flags = mem_flags | MappingFlags::READ | MappingFlags::WRITE;
+    let mut tb = kernel_aspace().lock_irqsave();
+
+    let mapped = if tb.contains_range(virt_aligned, size_aligned) {
+        tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
+        virt_aligned
+    } else {
+        // On platforms where `phys_to_virt()` is a hardware direct map outside
+        // the page-table-backed kernel address space, allocate a separate
+        // kernel VA and map the device with PTE attributes.
+        let range = VirtAddrRange::new(tb.base(), tb.end());
+        let mapped = tb
+            .find_free_area(tb.base(), size_aligned, range)
+            .ok_or(MmError::NoMemory)?;
+        tb.map_linear(mapped, addr_aligned, size_aligned, flags)?;
+        mapped
+    };
+
+    Ok(mapped + offset)
+}
+
+/// Visits the active kernel table's physical frames under its IRQ-safe lock.
+/// Returns `BadState` if hardware has switched to a different root. The callback
+/// must not allocate, sleep, or acquire the kernel address-space lock again.
+pub fn visit_active_table_frames<E>(
+    visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+) -> Result<Result<(), E>, MmError> {
+    let aspace = kernel_aspace().lock_irqsave();
+    if aspace.page_table_root() != crate::KernelMmu::read_kernel_page_table() {
+        return Err(MmError::BadState("active kernel page-table root differs"));
+    }
+    Ok(aspace.visit_table_frames(visit))
+}
+
+/// Private page-table frames for the last execution context of this kernel.
+/// Leaf storage is borrowed: only mappings kept alive by the caller may be used.
+pub struct HandoffPageTable(PageTable);
+
+impl HandoffPageTable {
+    /// Copies the kernel mappings without sharing intermediate frames.
+    ///
+    /// Workers draining devices can still change the live table after this
+    /// returns. On a unified root the trampoline also needs an identity
+    /// translation; split-root callers install their own low-half table
+    /// separately.
+    pub fn prepare(trampoline: PhysAddr) -> MmResult<Self> {
+        let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
+        {
+            let mut kernel = kernel_aspace().lock_irqsave();
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
+            let width = PageTableRef::valid_bits();
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
+            table
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
+                .map_err(|error| match error {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("cannot copy terminal kernel mappings"),
+                })?;
+        }
+        if ax_plat::mem::user_aspace_needs_kernel_mappings() {
+            let vaddr = VirtAddr::from_usize(trampoline.as_usize());
+            let rx = MappingFlags::READ | MappingFlags::EXECUTE;
+            let mapping_error = |error| match error {
+                PagingError::NoMemory => MmError::NoMemory,
+                _ => MmError::BadState("cannot map terminal trampoline"),
+            };
+            // A low identity-mapped kernel already maps the allocation as data.
+            // Split only the private copy; never make adjacent data executable.
+            loop {
+                match table.query(vaddr) {
+                    Ok((frame, ..)) if frame != trampoline => {
+                        return Err(MmError::BadState(
+                            "terminal trampoline aliases kernel mapping",
+                        ));
+                    }
+                    Ok((_, _, PAGE_SIZE_4K)) => {
+                        table.protect_page(vaddr, rx).map_err(mapping_error)?;
+                        break;
+                    }
+                    Ok(_) => {
+                        table.split_huge_page(vaddr).map_err(mapping_error)?;
+                    }
+                    Err(PagingError::NotMapped) => {
+                        table
+                            .map(&MapConfig {
+                                vaddr,
+                                paddr: trampoline,
+                                size: PAGE_SIZE_4K,
+                                pte: rx,
+                                allow_huge: false,
+                                flush: false,
+                            })
+                            .map_err(mapping_error)?;
+                        break;
+                    }
+                    Err(error) => return Err(mapping_error(error)),
+                }
+            }
+        }
+        Ok(Self(table))
+    }
+
+    /// Visits exactly the root and intermediate frames that `install` retains.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.0.visit_table_frames(visit)
+    }
+
+    /// Transfers ownership of the active table frames to the receiving kernel.
+    ///
+    /// # Safety
+    /// Only the last CPU may install this table, with IRQs and preemption off.
+    /// All mappings used until transfer (including the executing stack) must
+    /// remain valid from preparation through entry. Do not resume the runtime.
+    pub unsafe fn install(self) {
+        let root = self.0.root_paddr();
+        core::mem::forget(self);
+        // SAFETY: the caller guarantees live execution mappings and exclusive
+        // CPU access. The table cannot be freed by the outgoing kernel.
+        unsafe { KernelMmu::write_kernel_page_table(root) };
+        KernelMmu::flush_tlb(None);
+    }
+}
+
+/// Builds a dedicated low-half page table that maps one trampoline page at its
+/// physical address.
+///
+/// The kernel address space already owns unrelated vmap allocations in the
+/// low half, so mapping the trampoline into the kernel root can conflict. The
+/// returned root is installed into TTBR0 only at the terminal handoff. Its
+/// page-table frames stay allocated until the old image stops executing.
+#[cfg(target_arch = "aarch64")]
+pub struct KexecIdentityPage {
+    aspace: AddrSpace,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl KexecIdentityPage {
+    /// Returns the root installed into TTBR0 only at the terminal handoff.
+    pub fn root(&self) -> PhysAddr {
+        self.aspace.page_table_root()
+    }
+
+    /// Visits the page-table frames owned by this table so the receiver can
+    /// reclaim them after the old image stops executing.
+    pub fn visit_table_frames<E>(
+        &self,
+        visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<KexecIdentityPage> {
+    let page = paddr.align_down_4k();
+    let vaddr = VirtAddr::from_usize(page.as_usize());
+    let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
+    aspace.map_linear(
+        vaddr,
+        page,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::EXECUTE,
+    )?;
+    Ok(KexecIdentityPage { aspace })
+}

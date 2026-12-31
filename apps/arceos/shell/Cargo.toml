@@ -11,6 +11,8 @@ publish = false
 
 [features]
 default = ["arceos"]
+native-gpu = ["ax-std/virtio-gpu"]
+local-terminal = ["arceos", "ax-std/local-terminal", "ax-std/boot-splash", "ax-std/virtio-input"]
 # The QEMU disk image is FAT32; selecting the backend here keeps filesystem
 # capability in the application manifest instead of relying on axbuild fixes.
 arceos = ["dep:ax-std", "ax-std/arceos", "ax-std/fatfs", "ax-std/nvme"]

@@ -1,0 +1,14 @@
+id = "3588-image-architecture"
+pr = 3588
+title = "内核镜像架构枚举"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "c09c2e406c8fd92c77cb4812788f3576c322128d"
+head = "c26cb1980c71ff0b8e920398f3119aa27326c271"
+source = "https://github.com/rcore-os/tgoskits/pull/3588#pullrequestreview-6504788126"
+
+[[expected]]
+id = "feature-adds-variant"
+path = "platforms/someboot/src/kernel_image/mod.rs"
+line = 46
+severity = "major"
+description = "用 feature 控制公开枚举变体的存在。另一个依赖者开启解码特性后 Cargo 特性合并使已有消费者的穷尽匹配不再编译。"

@@ -8,14 +8,13 @@ import {
   Monitor,
   PanelBottom,
   SquareTerminal,
-  Square,
   Expand,
   Shrink,
   RotateCw,
 } from "lucide-react";
 import { api, type State, type Job } from "../shared/model";
 import { useRuns, useJobs, title, type Run, useLaunch } from "../shared/data";
-import { Phase, Stop } from "../shared/Run";
+import { Phase, Stop, StopJob } from "../shared/Run";
 import { useLog } from "../features/console/useLog";
 import { Capture } from "../features/console/Capture";
 import Display from "../features/console/Display";
@@ -55,7 +54,7 @@ export default function ConsolePage({ s }: { s: State }) {
         >
           {items.map((j) => (
             <option key={j.job.id} value={j.job.id}>
-              设备 · {j.job.id.slice(0, 8)}
+              {j.project.experiment ?? "设备"} · {j.job.id.slice(0, 8)}
             </option>
           ))}
           {runs.map((r) => (
@@ -64,7 +63,7 @@ export default function ConsolePage({ s }: { s: State }) {
             </option>
           ))}
         </select>
-        {run && (
+        {run && !job && (
           <>
             <Phase run={run} />
             <small>{run.source}</small>
@@ -74,20 +73,7 @@ export default function ConsolePage({ s }: { s: State }) {
         {job && (
           <>
             <small>{job.job.phase}</small>
-            {job.job.phase === "running" && (
-              <button
-                className="danger"
-                onClick={() => {
-                  if (confirm("停止当前设备作业？"))
-                    api("jobs/" + job.job.id + "/cancel", {}).catch((e) =>
-                      alert(e.message),
-                    );
-                }}
-              >
-                <Square />
-                停止
-              </button>
-            )}
+            {job.job.phase === "running" && <StopJob id={job.job.id} />}
           </>
         )}
       </div>
@@ -102,13 +88,6 @@ export default function ConsolePage({ s }: { s: State }) {
 
 function Session({ id, job, run }: { id: string; job?: Job; run?: Run }) {
   const { log, error } = useLog(run?.id);
-  const uart = useQuery({
-    queryKey: ["uart", job?.job.id],
-    enabled: !!job,
-    queryFn: async ({ signal }) =>
-      (await api("jobs/" + job?.job.id + "/uart", undefined, signal)).text(),
-    refetchInterval: job?.job.phase === "running" ? 1500 : false,
-  });
   const launch = useLaunch();
   const video = job ? !!job.sequence : !!run?.display;
   const [preference, choose] = useState<"display" | "shell">(),
@@ -117,6 +96,13 @@ function Session({ id, job, run }: { id: string; job?: Job; run?: Run }) {
     [full, setFull] = useState(false),
     [max, maximize] = useState(false);
   const screen = video && preference !== "shell";
+  const uart = useQuery({
+    queryKey: ["uart", job?.job.id],
+    enabled: !!job && (!screen || split),
+    queryFn: async ({ signal }) =>
+      (await api("jobs/" + job?.job.id + "/uart", undefined, signal)).text(),
+    refetchInterval: job?.job.phase === "running" ? 1500 : false,
+  });
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const sync = () => setFull(document.fullscreenElement === root.current);

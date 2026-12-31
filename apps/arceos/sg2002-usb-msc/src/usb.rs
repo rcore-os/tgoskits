@@ -3,7 +3,7 @@ use alloc::{string::String, vec};
 use core::{fmt, time::Duration};
 
 use ax_driver::usb::PlatformUsbHost;
-use ax_runtime::hal::irq::IrqError;
+use ax_irq::IrqError;
 use ax_std as std;
 use crab_usb::{
     DeviceInfo, EndpointHandle,

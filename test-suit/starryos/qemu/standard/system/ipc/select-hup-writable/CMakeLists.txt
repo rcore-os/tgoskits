@@ -1,8 +1,0 @@
-cmake_minimum_required(VERSION 3.20)
-project(select-hup-writable C)
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS ON)
-add_executable(select-hup-writable src/main.c)
-target_compile_options(select-hup-writable PRIVATE -Wall -Wextra -Werror)
-install(TARGETS select-hup-writable RUNTIME DESTINATION usr/bin/starry-test-suit)

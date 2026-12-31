@@ -1,9 +1,9 @@
 #!/bin/sh
-# run-go.sh — on-target gate for the StarryOS go-lang carpet (#764).
+# run-go.sh — on-target gate for the Starry go-lang carpet (#764).
 #
 # Staged into the rootfs by prebuild.sh and invoked by every qemu-<arch>.toml as the
 # entire shell-check step command (`sh /usr/local/bin/run-go.sh`). Keeping the gate logic in a
-# staged script (not inline in the step command) is deliberate: the StarryOS app harness
+# staged script (not inline in the step command) is deliberate: the Starry app harness
 # echoes the step command text back over the serial console, and an inline
 # `echo "TEST PASSED"` would land — verbatim — in the captured stream and be matched by
 # the harness `success_regex = (?m)^TEST PASSED$` as a FALSE POSITIVE (it would "pass"
@@ -21,7 +21,7 @@ GOT=/tmp/got.txt
 GOLDEN=/root/golang-lang-golden.txt
 
 # go-zero probes cgroup cpuset.cpus at import (CPU-quota detection); on a kernel without
-# cgroup cpuset (StarryOS) it emits a structured JSON diagnostic to stdout carrying a
+# cgroup cpuset (Starry) it emits a structured JSON diagnostic to stdout carrying a
 # non-deterministic @timestamp. Those JSON log lines are incidental go-zero diagnostics —
 # never part of the carpet's chk() assertions — so filter them out to keep the output
 # byte-exact vs the host golden (the host has cgroup, so it never emits them).

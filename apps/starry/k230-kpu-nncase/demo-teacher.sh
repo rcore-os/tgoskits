@@ -7,7 +7,7 @@ usage() {
     cat <<'EOF'
 Usage: demo-teacher.sh [--with-replay] [--no-docker]
 
-Run the teacher-facing StarryOS K230 KPU demo.
+Run the teacher-facing Starry K230 KPU demo.
 
 Default:
   Run the native NNCase runtime path:
@@ -15,7 +15,7 @@ Default:
 
 Options:
   --with-replay  Also run the optional full-sequence replay fallback if local capture assets exist.
-  --no-docker    Do not auto-enter the starryos-dev Docker image.
+  --no-docker    Do not auto-enter the starry-dev Docker image.
   -h, --help     Show this help.
 EOF
 }
@@ -48,7 +48,7 @@ done
 find_repo_root() {
     local dir=$1
     while [[ "${dir}" != "/" ]]; do
-        if [[ -f "${dir}/Cargo.toml" && -d "${dir}/test-suit" ]]; then
+        if [[ -f "${dir}/Cargo.toml" && -d "${dir}/tests/system" ]]; then
             printf '%s\n' "${dir}"
             return 0
         fi
@@ -70,7 +70,7 @@ if [[ ! -f /.dockerenv && "${USE_DOCKER}" == "1" ]]; then
         exit 1
     fi
 
-    IMAGE=${K230_TEACHER_DEMO_IMAGE:-starryos-dev:ubuntu-qemu11.1.1}
+    IMAGE=${K230_TEACHER_DEMO_IMAGE:-starry-dev:ubuntu-qemu11.1.1}
     CONTAINER_BASE=/workspace
     CONTAINER_REPO="${CONTAINER_BASE}${REPO_ROOT#"${BASE_ROOT}"}"
     CONTAINER_SCRIPT="${CONTAINER_REPO}/apps/starry/k230-kpu-nncase/demo-teacher.sh"
@@ -158,9 +158,9 @@ export PATH="${BASE_ROOT}/target/qemu-k230-docker-build:${BASE_ROOT}/target/qemu
 
 section "Demo Goal"
 cat <<'EOF'
-StarryOS on QEMU K230 can run the native KPU path:
+Starry on QEMU K230 can run the native KPU path:
   real yolov8n_320.kmodel
-  -> official NNCase runtime inside StarryOS guest
+  -> official NNCase runtime inside Starry guest
   -> generated KPU command stream
   -> /dev/kpu submit
   -> IRQ/done
@@ -190,7 +190,7 @@ fi
 
 section "Native Runtime Result"
 cat <<'EOF'
-PASS: StarryOS guest loaded the real .kmodel, NNCase generated KPU commands,
+PASS: Starry guest loaded the real .kmodel, NNCase generated KPU commands,
 and QEMU KPU returned IRQ/done plus nonzero Starry output tensor hashes.
 Known boundary: YOLO detection semantics are still being aligned with the official RT-Smart reference.
 EOF
@@ -221,7 +221,7 @@ fi
 section "Final Demo Summary"
 cat <<'EOF'
 1. Bottom layer is complete: FDT probe, /dev/kpu, mmap/ioctl, command submit, IRQ/done.
-2. Runtime layer is demonstrated: real .kmodel is loaded in StarryOS guest and NNCase generates 54 KPU commands.
+2. Runtime layer is demonstrated: real .kmodel is loaded in Starry guest and NNCase generates 54 KPU commands.
 3. Output evidence is checkable: nonzero tensor hashes/stats are printed.
 4. Remaining work is semantic alignment of YOLO boxes/postprocess, not KPU device bring-up.
 EOF

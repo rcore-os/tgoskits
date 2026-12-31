@@ -1,7 +1,4 @@
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    vec,
-};
+use alloc::{collections::VecDeque, vec};
 use core::num::NonZeroU32;
 
 use rdif_display::transaction::{
@@ -11,10 +8,26 @@ use rdif_display::transaction::{
 };
 use rdif_image::FourCc;
 
-use super::{Image, ImageSource, Resource, Scanout, Step};
+use super::{Image, ImageSource, Scanout, Step};
 use crate::{CursorCommand, DisplayControl, Rect};
 
-const SIDE: u32 = 64;
+pub(super) const SIDE: u32 = 64;
+
+/// One host-only image per output, retained until device reset. A used
+/// descriptor only releases the command, never the referenced host image.
+pub(super) struct Slot {
+    resource: NonZeroU32,
+    pub(super) created: bool,
+}
+
+impl Slot {
+    pub(super) fn new(id: u32) -> Self {
+        Self {
+            resource: NonZeroU32::new(id).expect("reserved wire ID"),
+            created: false,
+        }
+    }
+}
 
 pub(super) fn layer(index: usize) -> (LayerInfo, LayerState) {
     let id = LayerId::new(index as u64 * 2 + 1);
@@ -51,13 +64,15 @@ pub(super) fn append(
     before: Scanout,
     target: &mut Scanout,
     lookup: impl Fn(DisplayImageId) -> Option<Image>,
-    resources: &BTreeMap<u64, Resource>,
+    slot: Option<&Slot>,
     steps: &mut VecDeque<Step>,
 ) -> Result<(), DisplayError> {
     let active = matches!(target.pipeline.config, PipelineConfig::Active { .. });
     let scanout = index as u32;
     let before_usage = usage(before.cursor);
     if let Some(change) = change {
+        let slot = slot.ok_or(DisplayError::InvalidObject)?;
+        let resource = slot.resource;
         let layer = target.cursor.as_mut().ok_or(DisplayError::InvalidObject)?;
         match change {
             CursorChange::Set(state) => {
@@ -74,25 +89,28 @@ pub(super) fn append(
                 {
                     return Err(DisplayError::Unsupported);
                 }
-                let ImageSource::Legacy2d { byte_len } = image.source else {
+                let ImageSource::Legacy2d { .. } = image.source else {
                     return Err(DisplayError::Unsupported);
                 };
-                let resource = resource_id(image, resources)?;
                 let hotspot = hotspot(state.hotspot)?;
-                steps.push_back(Step::Upload {
-                    resource: image.resource,
-                    byte_len,
-                    control: DisplayControl::Transfer2d {
-                        rect: Rect {
-                            x: 0,
-                            y: 0,
-                            width: SIDE,
-                            height: SIDE,
-                        },
-                        offset: 0,
-                        resource_id: resource.get(),
-                    },
+                if !slot.created {
+                    steps.push_back(Step::CreateCursor(resource.get()));
+                }
+                steps.push_back(Step::AttachImport {
+                    image,
+                    resource_id: resource.get(),
                 });
+                steps.push_back(Step::Control(DisplayControl::Transfer2d {
+                    rect: Rect {
+                        x: 0,
+                        y: 0,
+                        width: SIDE,
+                        height: SIDE,
+                    },
+                    offset: 0,
+                    resource_id: resource.get(),
+                }));
+                steps.push_back(Step::DetachImport(resource.get()));
                 steps.push_back(Step::Cursor(CursorCommand::Update {
                     scanout,
                     resource,
@@ -109,8 +127,7 @@ pub(super) fn append(
                     if !active {
                         return Err(DisplayError::InvalidState);
                     }
-                    let image = lookup(state.image).ok_or(DisplayError::InvalidImage)?;
-                    let resource = resource_id(image, resources)?;
+
                     steps.push_back(Step::Cursor(CursorCommand::Move {
                         scanout,
                         resource,
@@ -135,14 +152,4 @@ fn hotspot(point: Point) -> Result<[u32; 2], DisplayError> {
         return Err(DisplayError::InvalidState);
     }
     Ok([point.x as u32, point.y as u32])
-}
-
-fn resource_id(
-    image: Image,
-    resources: &BTreeMap<u64, Resource>,
-) -> Result<NonZeroU32, DisplayError> {
-    let resource = resources
-        .get(&image.resource)
-        .ok_or(DisplayError::InvalidImage)?;
-    NonZeroU32::new(resource.id).ok_or(DisplayError::InvalidImage)
 }

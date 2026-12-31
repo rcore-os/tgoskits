@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a single Codex task or an interactive session inside StarryOS QEMU."""
+"""Run a single Codex task or an interactive session inside Starry QEMU."""
 import argparse
 from contextlib import contextmanager
 import getpass
@@ -46,6 +46,23 @@ class Session:
         self.stats = {'requests': 0, 'completed': 0, 'tokens': 0,
                       'tool_calls': dict.fromkeys(modes, 0)}
         self.error = None
+        self.interactive = set(self.routes.values()) == {'chat'}
+        self.limited_at = None
+
+    def finish_request(self, request_id, error=None, *, rate_limited=False):
+        with self.lock:
+            if error is not None:
+                if self.interactive and rate_limited:
+                    if self.error and self.limited_at is None:
+                        return  # Preserve an earlier non-recoverable failure.
+                    # Already in-flight requests cannot prove recovery.
+                    self.limited_at = self.stats['requests']
+                else:
+                    self.limited_at = None
+                self.error = error
+            elif self.limited_at is not None and request_id > self.limited_at:
+                self.error = None
+                self.limited_at = None
 
     def record(self, event, mode):
         if not isinstance(event, dict):
@@ -118,9 +135,10 @@ class Session:
                         self.send_error(429)
                         return
                     session.stats['requests'] += 1
-                self.forward(body, mode)
+                    request_id = session.stats['requests']
+                self.forward(body, mode, request_id)
 
-            def forward(self, body, mode):
+            def forward(self, body, mode, request_id):
                 upstream = http.client.HTTPSConnection('token-plan-cn.xiaomimimo.com', timeout=60)
                 started = False
                 try:
@@ -133,27 +151,36 @@ class Session:
                     if response.status != 200:
                         hint = {401: 'check the Token Plan key', 403: 'access denied',
                                 429: 'rate limit or quota exceeded'}.get(response.status, 'request failed')
-                        session.error = f'MiMo HTTP {response.status}: {hint}'
-                        self.send_error(502, session.error)
+                        error = f'MiMo HTTP {response.status}: {hint}'
+                        session.finish_request(request_id, error, rate_limited=response.status == 429)
+                        self.send_error(429 if response.status == 429 else 502, error)
                         return
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
                     self.end_headers()
                     started = True
                     completed = False
+                    data = bytearray()
                     for line in response:
-                        if line.startswith(b'data:') and line[5:].lstrip().startswith(b'{'):
-                            event = json.loads(line[5:])
-                            session.record(event, mode)
-                            if event.get('type') == 'response.completed':
-                                completed = True
+                        # Forward each line, but count only events terminated by a
+                        # blank line. EOF may truncate even a complete JSON object.
+                        if line.startswith(b'data:'):
+                            data.extend(line[5:])  # Keep newlines between JSON fragments.
+                        elif line in (b'\n', b'\r\n'):
+                            if data.lstrip().startswith(b'{'):
+                                event = json.loads(data)
+                                session.record(event, mode)
+                                if event.get('type') == 'response.completed':
+                                    completed = True
+                            data.clear()
                         self.wfile.write(line)
-                    if not completed:
-                        session.error = 'MiMo stream ended before response.completed'
+                    error = None if completed else 'MiMo stream ended before response.completed'
+                    session.finish_request(request_id, error)
                 except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
-                    session.error = f'MiMo transport failed: {type(exc).__name__}'
+                    error = f'MiMo transport failed: {type(exc).__name__}'
+                    session.finish_request(request_id, error)
                     if not started:
-                        self.send_error(502, session.error)
+                        self.send_error(502, error)
                 finally:
                     upstream.close()
 
@@ -217,12 +244,12 @@ def main():
     elif not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error('chat requires an interactive terminal')
     session = Session(read_key(parser), args.model, [args.mode], prompt=prompt)
-    print(f'Starting StarryOS with {args.model} ...', file=sys.stderr, flush=True)
+    print(f'Starting Starry with {args.model} ...', file=sys.stderr, flush=True)
     status = launch(session, args.mode)
     if session.error:
         raise SystemExit(session.error)
     if status:
-        raise SystemExit(f'StarryOS session failed (status {status})')
+        raise SystemExit(f'Starry session failed (status {status})')
     stats = session.stats
     print(f"MiMo responses: {stats['completed']}, tool calls: {stats['tool_calls'][args.mode]}",
           file=sys.stderr)

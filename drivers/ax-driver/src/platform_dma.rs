@@ -128,7 +128,11 @@ pub unsafe fn install_guest_ram_windows(
         .ok_or(ProviderInstallError::AlreadyInstalled)
 }
 
-#[cfg(any(feature = "virtio-gpu", feature = "virtio-net", feature = "virtio-blk"))]
+#[cfg(any(
+    feature = "virtio-gpu-base",
+    feature = "virtio-net",
+    feature = "virtio-blk"
+))]
 pub(crate) fn guest_ram_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
     let provider = GUEST_RAM
         .get()

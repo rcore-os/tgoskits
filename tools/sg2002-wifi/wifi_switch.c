@@ -1,8 +1,8 @@
 /*
- * wifi_switch — runtime Wi-Fi mode switch demo for StarryOS (sg2002 / aic8800).
+ * wifi_switch — runtime Wi-Fi mode switch demo for Starry (sg2002 / aic8800).
  *
  * Drives the kernel's wireless-extensions ioctl path (see
- * os/StarryOS/kernel/src/file/wext.rs) to switch the wlan0 interface between
+ * kernels/starry/src/file/wext.rs) to switch the wlan0 interface between
  * Station and SoftAP at runtime. Setters stage config; SIOCSIWCOMMIT applies it
  * atomically (link-layer VIF teardown + switch + IP/DHCP role reconfig).
  *

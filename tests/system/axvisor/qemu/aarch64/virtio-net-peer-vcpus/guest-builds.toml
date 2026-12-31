@@ -1,0 +1,26 @@
+# Opt into finite rounds only for this scenario; the normal demo keeps its cadence.
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+smp = 2
+env = { AXVIRTIO_VM_TAG = "VM1", AXVIRTIO_LOCAL_IP = "10.0.2.15", AXVIRTIO_CHECK_ROUNDS = "3", AXVIRTIO_SERVER_ONLY = "0", AXVIRTIO_HEARTBEAT_PASS_AFTER = "3" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm1.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM2", AXVIRTIO_LOCAL_IP = "10.0.2.16", AXVIRTIO_CHECK_ROUNDS = "10", AXVIRTIO_SERVER_ONLY = "0", AXVIRTIO_HEARTBEAT_PASS_AFTER = "3" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm2.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM3", AXVIRTIO_LOCAL_IP = "10.0.2.17", AXVIRTIO_CHECK_ROUNDS = "10", AXVIRTIO_SERVER_ONLY = "0", AXVIRTIO_HEARTBEAT_PASS_AFTER = "3" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm3.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM4", AXVIRTIO_LOCAL_IP = "10.0.2.18", AXVIRTIO_CHECK_ROUNDS = "10", AXVIRTIO_SERVER_ONLY = "1", AXVIRTIO_HEARTBEAT_PASS_AFTER = "3" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm4.bin"

@@ -32,7 +32,7 @@ flowchart TB
 | `RawSpinLock` / `RawSpinRwLock` | 获取与持有期间不可睡眠；IRQ 策略由获取方法表达 |
 | `LocalLock` | 当前 CPU 的本地状态保护 |
 
-普通 raw 获取禁抢占，`*_irqsave` 同时保存 IRQ 状态；显式 raw 获取承担其上下文契约。RT 锁没有不改变 IRQ 状态的 `*_irqsave` 兼容拼写。无数据后端使用 `MutexBackend`、`RwSemaphoreBackend`、`RawSpinLockIrqSaveBackend`；外部 `lock_api` trait 保持原契约。所有同义 mutex 别名删除。
+普通 raw 获取禁抢占，`*_irqsave` 同时保存 IRQ 状态；显式 raw 获取承担其上下文契约。RT 锁没有不改变 IRQ 状态的 `*_irqsave` 兼容拼写。项目代码使用原生守卫。`lock_api` 仅用于第三方适配，通用入口限于睡眠互斥锁。其他上下文按[锁架构](ax-sync-lock-architecture.md)单独适配。
 
 raw guard 只修改它拥有的短状态。唤醒、IPI、设备回调、join 和可能阻塞的析构在 guard 外执行。注册表和 mailbox 锁外执行 VM 操作。等待队列谓词只读取本 vCPU 的 request、pending 和准入状态。
 

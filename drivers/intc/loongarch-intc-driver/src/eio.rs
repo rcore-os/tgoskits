@@ -112,6 +112,7 @@ pub struct EioIntcParts<A: IocsrAccess> {
 
 impl<A: IocsrAccess> EioIntcParts<A> {
     /// Validates and initializes one EIOINTC, returning split ownership.
+    /// All configured vectors start disabled.
     ///
     /// # Errors
     ///
@@ -142,6 +143,13 @@ impl<A: IocsrAccess> EioIntcController<A> {
     /// Returns the number of vectors implemented by this controller.
     pub const fn vector_count(&self) -> usize {
         self.config.vector_count
+    }
+
+    /// Reads the programmed enable bit without claiming a pending vector.
+    pub fn is_enabled(&self, vector: EioVector) -> Result<bool, IntcError> {
+        self.check_vector(vector)?;
+        let (offset, bit) = eio_register_bit(vector);
+        Ok(self.access.read_u64(REG_ENABLE + offset) & bit != 0)
     }
 
     /// Enables or disables one EIOINTC vector.
@@ -176,6 +184,10 @@ impl<A: IocsrAccess> EioIntcController<A> {
         self.access
             .write_u64(IOCSR_MISC_FUNC, misc | MISC_FUNC_EXT_IOI_ENABLE);
 
+        // A warm reset can leave vectors enabled. Mask them before changing routes.
+        for group in 0..self.config.vector_count / VECTORS_PER_U64 {
+            self.access.write_u64(REG_ENABLE + group * 8, 0);
+        }
         for group in 0..self.config.vector_count / 32 {
             let local = 1u32 << (group * 2);
             let node = 1u32 << (group * 2 + 1);

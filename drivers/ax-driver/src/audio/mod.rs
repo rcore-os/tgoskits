@@ -15,6 +15,8 @@ use crate::{
 
 #[cfg(feature = "intel-hda")]
 mod hda;
+#[cfg(any(feature = "sg200x-audio", feature = "virtio-snd"))]
+mod locking;
 #[cfg(any(feature = "intel-hda", feature = "virtio-snd"))]
 mod pci;
 #[cfg(feature = "sg200x-audio")]

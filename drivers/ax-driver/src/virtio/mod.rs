@@ -11,7 +11,7 @@ use virtio_drivers::{
 
 #[cfg(feature = "virtio-blk")]
 pub mod block;
-#[cfg(feature = "virtio-gpu")]
+#[cfg(feature = "virtio-gpu-base")]
 pub mod display;
 #[cfg(feature = "virtio-input")]
 /// Virtio input device discovery and registration.
@@ -28,7 +28,7 @@ pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 #[cfg(any(
     feature = "virtio-blk",
     feature = "virtio-net",
-    feature = "virtio-gpu",
+    feature = "virtio-gpu-base",
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
@@ -45,7 +45,7 @@ crate::model_register!(
 #[cfg(any(
     feature = "virtio-blk",
     feature = "virtio-net",
-    feature = "virtio-gpu",
+    feature = "virtio-gpu-base",
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
@@ -67,7 +67,7 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     if device_type == DeviceType::Socket {
         return vsock::register_fdt_transport(&info, platform_device, transport);
     }
-    #[cfg(feature = "virtio-gpu")]
+    #[cfg(feature = "virtio-gpu-base")]
     if device_type == DeviceType::GPU {
         let binding = crate::binding_info_from_fdt(&info)?;
         return display::register_transport_with_info(
@@ -88,7 +88,7 @@ pub const fn has_static_mmio_drivers() -> bool {
     cfg!(any(
         feature = "virtio-blk",
         feature = "virtio-net",
-        feature = "virtio-gpu",
+        feature = "virtio-gpu-base",
         feature = "virtio-input",
         feature = "virtio-socket",
     ))
@@ -231,7 +231,7 @@ pub fn register_static_mmio(
 #[cfg(any(
     feature = "virtio-blk",
     feature = "virtio-net",
-    feature = "virtio-gpu",
+    feature = "virtio-gpu-base",
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
@@ -260,7 +260,7 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
         DeviceType::Network => Err(rdrive::probe::OnProbeError::other(
             "virtio-net requires a resolved IRQ binding",
         )),
-        #[cfg(feature = "virtio-gpu")]
+        #[cfg(feature = "virtio-gpu-base")]
         DeviceType::GPU => display::register_transport(_plat_dev, _transport),
         #[cfg(feature = "virtio-input")]
         DeviceType::Input => input::register_transport(_plat_dev, _transport),
@@ -275,7 +275,7 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
 #[cfg(not(any(
     feature = "virtio-blk",
     feature = "virtio-net",
-    feature = "virtio-gpu",
+    feature = "virtio-gpu-base",
     feature = "virtio-input",
     feature = "virtio-socket",
 )))]
@@ -341,7 +341,7 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
 
 /// Binds a coherent VirtIO device after it has declined ACCESS_PLATFORM.
 /// Callers must reject conflicting firmware routes and noncoherent devices.
-#[cfg(any(feature = "virtio-net", feature = "virtio-gpu"))]
+#[cfg(any(feature = "virtio-net", feature = "virtio-gpu-base"))]
 fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, rdrive::probe::OnProbeError> {
     let windows = crate::platform_dma::guest_ram_windows(name)?;
     let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);

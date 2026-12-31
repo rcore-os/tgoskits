@@ -1,193 +1,200 @@
-//! Split host PLIC completion for RISC-V passthrough devices.
+//! One guest vPLIC over a physical supervisor PLIC or APLIC/IMSIC.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use ax_irq::{
+    HwIrq, IrqError, IrqId, IrqSource,
+    riscv64_hv::{
+        ClaimCompletionError, ClaimRejection, ExternalClaimToken, GuestIrqControl, GuestIrqUse,
+        HostClaimSlot, HostSlotLease, IrqTranslation, RiscvHvIrqIf,
+        publish_physical_external_claim,
+    },
+};
+use ax_riscv_plic::SOURCE_COUNT;
+use somehal::irq::{self, RiscvExternalIrqClaim};
 
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-use ax_plat::irq::{HwIrq, IrqError, IrqId, RiscvHvIrqIf};
+use super::InterruptController;
 
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-use super::IrqIfImpl;
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-use super::RISCV_PLIC_SOURCE_COUNT;
+static HOST_EXTERNAL_CLAIMS: [HostClaimSlot<RiscvExternalIrqClaim>; SOURCE_COUNT] =
+    [const { HostClaimSlot::new() }; SOURCE_COUNT];
 
-const NO_CLAIM_CONTEXT: usize = 0;
-
-struct ClaimContextSlot {
-    encoded_context: AtomicUsize,
+fn slot(irq: IrqId) -> Option<&'static HostClaimSlot<RiscvExternalIrqClaim>> {
+    HOST_EXTERNAL_CLAIMS.get(irq.hwirq.0 as usize)
 }
 
-impl ClaimContextSlot {
-    const fn new() -> Self {
-        Self {
-            encoded_context: AtomicUsize::new(NO_CLAIM_CONTEXT),
-        }
-    }
-
-    fn reserve(&self, context: usize) -> bool {
-        let Some(encoded) = context.checked_add(1) else {
-            return false;
-        };
-        self.encoded_context
-            .compare_exchange(
-                NO_CLAIM_CONTEXT,
-                encoded,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn take(&self) -> Option<usize> {
-        let encoded = self
-            .encoded_context
-            .swap(NO_CLAIM_CONTEXT, Ordering::AcqRel);
-        (encoded != NO_CLAIM_CONTEXT).then(|| encoded - 1)
-    }
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-static HOST_PLIC_CLAIMS: [ClaimContextSlot; RISCV_PLIC_SOURCE_COUNT] =
-    [const { ClaimContextSlot::new() }; RISCV_PLIC_SOURCE_COUNT];
-
-/// Completes a detached claim after host dispatch unless guest publication
-/// disarms the guard.
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-pub(super) struct GuestPlicClaim {
-    completion: GuestPlicCompletion,
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-enum GuestPlicCompletion {
-    Direct { context: usize, source: u32 },
-    Stored { source: u32 },
-    Deferred,
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-impl GuestPlicClaim {
-    pub(super) fn detach(active: &mut somehal::irq::ActiveIrq, irq: IrqId) -> Option<Self> {
-        let claim = active.defer_riscv_plic_completion()?;
-        let (context, source) = claim.into_parts();
-        debug_assert_eq!(irq.hwirq.0, source);
-        let completion = claim_slot(source)
-            .filter(|slot| slot.reserve(context))
-            .map_or(GuestPlicCompletion::Direct { context, source }, |_| {
-                GuestPlicCompletion::Stored { source }
-            });
-        Some(Self { completion })
-    }
-
-    pub(super) fn publish_to_guest(&mut self) -> bool {
-        let GuestPlicCompletion::Stored { source } = self.completion else {
-            return false;
-        };
-        if !ax_plat::irq::riscv64_hv::publish_physical_plic_claim(source) {
-            return false;
-        }
-        self.completion = GuestPlicCompletion::Deferred;
-        true
-    }
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-impl Drop for GuestPlicClaim {
-    fn drop(&mut self) {
-        match self.completion {
-            GuestPlicCompletion::Direct { context, source } => {
-                complete_claim(context, source);
-            }
-            GuestPlicCompletion::Stored { source } => {
-                complete_guest_plic_source(source);
-            }
-            GuestPlicCompletion::Deferred => {}
-        }
-    }
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-fn claim_slot(source: u32) -> Option<&'static ClaimContextSlot> {
-    let source = source as usize;
-    (source != 0)
-        .then(|| HOST_PLIC_CLAIMS.get(source))
-        .flatten()
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-fn complete_claim(context: usize, source: u32) {
-    if let Err(error) = somehal::irq::complete_deferred_riscv_plic_claim(context, source) {
-        warn!(
-            "failed to complete RISC-V host PLIC source {source} in context {context}: {error:?}"
-        );
-    }
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-fn complete_guest_plic_source(source: u32) -> bool {
-    let Some(context) = claim_slot(source).and_then(ClaimContextSlot::take) else {
-        return false;
+/// On refusal the interrupt handler still owns the original transaction.
+/// Claims cannot be reissued or released between publication and recovery.
+pub(super) fn publish_claim(claim: RiscvExternalIrqClaim) -> Result<(), RiscvExternalIrqClaim> {
+    let irq = claim.id();
+    let Some(slot) = slot(irq) else {
+        return Err(claim);
     };
-    complete_claim(context, source);
-    true
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-fn resolve_plic_irq(source: u32) -> Result<IrqId, IrqError> {
-    if source == 0 || source as usize >= RISCV_PLIC_SOURCE_COUNT {
-        return Err(IrqError::InvalidIrq);
-    }
-    let domain = somehal::irq::domain_by_kind_fast(somehal::irq::IrqDomainKind::RiscvPlic)
-        .ok_or(IrqError::Unsupported)?;
-    Ok(IrqId::new(domain, HwIrq(source)))
-}
-
-#[cfg(all(target_arch = "riscv64", feature = "hv"))]
-#[impl_plat_interface]
-impl RiscvHvIrqIf for IrqIfImpl {
-    fn activate_guest_plic_source(source: u32, target_cpu: usize) -> Result<(), IrqError> {
-        let irq = resolve_plic_irq(source)?;
-        somehal::irq::irq_set_affinity(
-            irq,
-            somehal::irq::IrqAffinity::Fixed { cpu_id: target_cpu },
-        )?;
-        if let Err(error) = somehal::irq::irq_set_enable(irq, true) {
-            let _ = somehal::irq::irq_set_affinity(irq, somehal::irq::IrqAffinity::Any);
-            return Err(error);
+    let token = match slot.issue_claim(irq, claim) {
+        Ok(token) => token,
+        Err(ClaimRejection::Unclaimed(claim)) => return Err(claim),
+        Err(ClaimRejection::Quarantined(extra)) => {
+            // The static slot retains the first two conflicting owners.
+            // Any further acknowledgement has only a static port reference.
+            // It must never run its EOI destructor on this isolated gateway.
+            if let Some(excess) = extra {
+                core::mem::forget(excess);
+            } else {
+                error!("duplicate outstanding guest IRQ {irq:?}, retaining both until reset");
+            }
+            return Ok(());
         }
-        Ok(())
+    };
+    let binding = token.binding();
+    if let Err(rejected) = publish_physical_external_claim(token) {
+        // A bound source never becomes a host interrupt on guest refusal.
+        // Retry a failed local completion from the same slot at teardown.
+        if let Err(failure) = slot.return_claim(rejected) {
+            // A conflicting hardware claim can quarantine the original
+            // during publication. Neither acknowledgement may be completed.
+            let (_, error) = failure.into_parts();
+            error!("guest IRQ {irq:?} cannot be returned to its issuing slot: {error}");
+            return Ok(());
+        }
+        if let Err(error) = slot.finish_returned(binding, RiscvExternalIrqClaim::complete) {
+            error!("retaining rejected guest IRQ {irq:?}: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[ax_plat::impl_plat_interface]
+impl RiscvHvIrqIf for InterruptController {
+    fn resolve_guest_external_irq(controller: u32, source: u32) -> Result<IrqId, IrqError> {
+        let domain = irq::external_irq_domain().ok_or(IrqError::Unsupported)?;
+        let owner =
+            rdrive::fdt_phandle_to_device_id(controller.into()).ok_or(IrqError::NotFound)?;
+        if !irq::domain_by_id(domain).is_some_and(|active| active.owner == owner) {
+            return Err(IrqError::Unsupported);
+        }
+        let id = irq::resolve_irq_source(IrqSource::ControllerLine {
+            domain,
+            hwirq: HwIrq(source),
+        })?;
+        if id.hwirq.0 != source || id.domain != domain || irq::resolve_irq_route(id) != id {
+            return Err(IrqError::Unsupported);
+        }
+        Ok(id)
     }
 
-    fn deactivate_guest_plic_source(source: u32) -> Result<(), IrqError> {
-        let irq = resolve_plic_irq(source)?;
-        somehal::irq::irq_set_enable(irq, false)?;
-        somehal::irq::irq_set_affinity(irq, somehal::irq::IrqAffinity::Any)
+    fn validate_guest_irq(route: IrqTranslation, usage: GuestIrqUse) -> Result<(), IrqError> {
+        let id = route.id;
+        if irq::resolve_irq_route(id) != id {
+            return Err(IrqError::Unsupported);
+        }
+        if id.hwirq.0 == 0 || slot(id).is_none() {
+            return Err(IrqError::InvalidIrq);
+        }
+        irq::validate_guest_source(route, usage)
     }
 
-    fn complete_guest_plic_source(source: u32) -> bool {
-        complete_guest_plic_source(source)
+    fn bind_guest_irq_slot(control: &GuestIrqControl<'_>) -> Result<HostSlotLease, IrqError> {
+        let slot = slot(control.routes()[0].id).ok_or(IrqError::InvalidIrq)?;
+        irq::bind_guest_source(control, slot)
+    }
+
+    fn activate_guest_irqs(control: &GuestIrqControl<'_>) -> Result<(), IrqError> {
+        if !ax_irq::is_cpu_online(control.receiver().0) {
+            return Err(IrqError::CpuOffline);
+        }
+        irq::activate_guest_sources(control)
+    }
+
+    fn mask_guest_irq(control: &GuestIrqControl<'_>) -> Result<(), IrqError> {
+        irq::mask_guest_source(control)
+    }
+
+    fn unbind_guest_irq_slot(
+        control: &GuestIrqControl<'_>,
+        lease: &mut HostSlotLease,
+    ) -> Result<(), IrqError> {
+        let slot = slot(lease.binding().irq()).ok_or(IrqError::InvalidIrq)?;
+        slot.finish_returned(lease.binding(), RiscvExternalIrqClaim::complete)?;
+        irq::unbind_guest_source(control, slot, lease)
+    }
+
+    fn valid_guest_external_claim(token: &ExternalClaimToken) -> bool {
+        slot(token.irq()).is_some_and(|slot| slot.owns(token))
+    }
+
+    fn complete_guest_external_claim(
+        token: ExternalClaimToken,
+        publish_idle: &mut (dyn FnMut() + Send),
+    ) -> Result<(), ClaimCompletionError> {
+        let Some(slot) = slot(token.irq()).filter(|slot| slot.owns(&token)) else {
+            return Err(token.reject(IrqError::InvalidIrq));
+        };
+        let receiver = token.binding().receiver();
+        let _pin = ax_sync::PreemptGuard::new();
+        let mut completion = Completion {
+            slot,
+            token: Some(token),
+            publish_idle,
+            result: Ok(()),
+        };
+        if super::current_irq_cpu() == receiver {
+            completion.commit();
+        } else if !ax_cpu::interrupt::irqs_enabled() {
+            return Err(completion.cancel(IrqError::InIrqContext));
+        } else {
+            // SAFETY: the token and Send callback are exclusively borrowed
+            // by the synchronous call until the receiver has finished or the
+            // request has been cancelled before execution. Neither the slot
+            // nor the route lock is held while waiting.
+            let response = unsafe {
+                ax_irq::run_on_cpu_sync(
+                    receiver,
+                    complete_on_receiver,
+                    core::ptr::from_mut(&mut completion).cast(),
+                )
+            };
+            if let Err(error) = response {
+                return Err(completion.cancel(error));
+            }
+        }
+        completion.result
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Unmasking may immediately expose another gateway request on this CPU.
+// Keep local IRQs disabled through completion and the consumer's Idle
+// publication. The controller never calls back into the VM under a lock.
+struct Completion<'a> {
+    slot: &'static HostClaimSlot<RiscvExternalIrqClaim>,
+    token: Option<ExternalClaimToken>,
+    publish_idle: &'a mut (dyn FnMut() + Send),
+    result: Result<(), ClaimCompletionError>,
+}
 
-    #[test]
-    fn claim_context_is_consumed_exactly_once_and_can_be_reused() {
-        let slot = ClaimContextSlot::new();
-
-        assert!(slot.reserve(7));
-        assert!(!slot.reserve(9));
-        assert_eq!(slot.take(), Some(7));
-        assert_eq!(slot.take(), None);
-        assert!(slot.reserve(9));
-        assert_eq!(slot.take(), Some(9));
+impl Completion<'_> {
+    fn commit(&mut self) {
+        let _guard = ax_sync::PreemptIrqSaveGuard::new();
+        let token = self
+            .token
+            .take()
+            .expect("one completion per synchronous call");
+        self.result = self
+            .slot
+            .complete_claim(token, RiscvExternalIrqClaim::complete);
+        if self.result.is_ok() {
+            (self.publish_idle)();
+        }
     }
 
-    #[test]
-    fn claim_context_rejects_unencodable_context() {
-        let slot = ClaimContextSlot::new();
-
-        assert!(!slot.reserve(usize::MAX));
-        assert_eq!(slot.take(), None);
+    fn cancel(self, error: IrqError) -> ClaimCompletionError {
+        self.token
+            .expect("cancelled before execution")
+            .reject(error)
     }
+}
+
+/// # Safety
+/// The argument must point to the live, exclusively borrowed completion
+/// for this synchronous call on the reserved receiver.
+unsafe fn complete_on_receiver(argument: *mut ()) {
+    // SAFETY: the sender passes this aligned stack object only to the
+    // designated CPU and waits for this single invocation to return.
+    unsafe { &mut *argument.cast::<Completion<'_>>() }.commit();
 }

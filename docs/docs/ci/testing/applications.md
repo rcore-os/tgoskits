@@ -62,7 +62,7 @@ Nix 和 py-sci2 的客户机脚本不带 `--ci` 时仍执行完整检查。恢�
 验证映射语义、原两科学计算模块及 Firefox 完整渲染判定。单独 NixOS Stage-2、
 其他科学计算模块和已修复的基本功能测试继续保留。
 
-smoke 矩阵只来自 `starry-apps.toml`；`build_starry_apps_plan()` 返回 `starry_apps_matrix`，其中只有应用 smoke、NixOS 和可选 Clippy 行。性能 QEMU 与板卡矩阵已经迁移到 [基准验证](benchmarks.md)，因此应用工作流不再准备 `tg-xtask` artifact，也不会因为性能用例失败而影响应用 smoke 的调度边界。
+smoke 矩阵只来自 `starry-apps.toml`；`build_starry_apps_plan()` 返回 `starry_apps_matrix`，其中只有应用 smoke、NixOS 和可选 Clippy 行。性能 QEMU 与板卡矩阵已经迁移到 [基准验证](benchmarks.md)，其中 Starry 性能 check 在同一行内先运行真实 Linux 再运行 StarryOS，不新增 Linux CI job；因此应用工作流不再准备 `tg-xtask` artifact，也不会因为性能用例失败而影响应用 smoke 的调度边界。
 
 ### 2.2 NixOS 与 Clippy
 

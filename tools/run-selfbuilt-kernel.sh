@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+#
+# run-selfbuilt-kernel.sh — Extract the self-compiled starry from rootfs and
+# boot it in QEMU.
+#
+# Prerequisites:
+#   - cargo starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64
+#     (for the x86_64 app rootfs)
+#   - qemu-system-<arch>, debugfs
+#
+# Usage:
+#   ./tools/run-selfbuilt-kernel.sh [OPTIONS] [rootfs-image]
+#
+#   --arch <arch>   Target architecture: riscv64 (default), x86_64.  Must match
+#                   the self-built artifact.  aarch64 is boot-capable here but
+#                   requires an explicit --kernel or rootfs artifact.
+#   --smp <N>       Number of QEMU CPUs (default: 4).
+#   --kernel <path> Self-compiled kernel binary (default: tmp/starry-selfbuilt-<arch>).
+#                   Rootfs defaults to the arch-specific image unless specified.
+#   rootfs-image    Path to the selfhost rootfs (by arch default).
+#
+#   x86_64 notes: KVM acceleration is enabled when /dev/kvm is available.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+# ─── Argument parsing ───────────────────────────────────────────────────────────
+
+ARCH="riscv64"
+SMP=4
+ROOTFS_IMG=""
+KERNEL_PATH=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --arch)   ARCH="$2"; shift 2 ;;
+        --smp)    SMP="$2"; shift 2 ;;
+        --kernel) KERNEL_PATH="$2"; shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--arch riscv64|x86_64|aarch64] [--smp N] [--kernel <path>] [rootfs-image]"
+            echo "  --kernel <path>  Self-compiled kernel binary (default: tmp/starry-selfbuilt-<arch>)"
+            exit 0
+            ;;
+        *) ROOTFS_IMG="$1"; shift ;;
+    esac
+done
+
+# ─── Architecture mapping ───────────────────────────────────────────────────────
+
+case "$ARCH" in
+    riscv64)
+        TARGET="riscv64gc-unknown-none-elf"
+        QEMU_BIN="qemu-system-riscv64"
+        QEMU_MACHINE="virt"
+        QEMU_CPU="rv64"
+        QEMU_EXTRA=""
+        QEMU_BLK_DEV="nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65"
+        QEMU_NET_DEV="virtio-net-pci,netdev=net0"
+        ;;
+    x86_64)
+        TARGET="x86_64-unknown-none"
+        QEMU_BIN="qemu-system-x86_64"
+        QEMU_MACHINE="q35"
+        if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            QEMU_CPU="host"
+            QEMU_EXTRA="-enable-kvm"
+        else
+            QEMU_CPU="IvyBridge"
+            QEMU_EXTRA=""
+        fi
+        QEMU_BLK_DEV="nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65"
+        QEMU_NET_DEV="virtio-net-pci,netdev=net0"
+        ;;
+    aarch64)
+        TARGET="aarch64-unknown-none-softfloat"
+        QEMU_BIN="qemu-system-aarch64"
+        QEMU_MACHINE="virt"
+        QEMU_CPU="cortex-a72"
+        QEMU_EXTRA=""
+        QEMU_BLK_DEV="nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65"
+        QEMU_NET_DEV="virtio-net-device,netdev=net0"
+        ;;
+    *)
+        printf "[run-selfbuilt] ERROR: Unsupported arch: %s (valid: riscv64, x86_64, aarch64)\n" "$ARCH" >&2
+        exit 1
+        ;;
+esac
+
+# Default rootfs image per arch
+if [ -z "$ROOTFS_IMG" ]; then
+    case "$ARCH" in
+        riscv64)  ROOTFS_IMG="target/axbuild/rootfs/rootfs-riscv64-debian-selfhost-v2.img" ;;
+        x86_64)
+            ROOTFS_STORAGE="${TGOS_IMAGE_EXTRACT_DIR:-$REPO_ROOT/target/axbuild/rootfs}"
+            ROOTFS_IMG="$ROOTFS_STORAGE/rootfs-x86_64-selfhost.img"
+            ;;
+        aarch64)  ROOTFS_IMG="target/axbuild/rootfs/rootfs-aarch64-debian-selfhost.img" ;;
+    esac
+fi
+
+CACHED_KERNEL="$REPO_ROOT/tmp/starry-selfbuilt-${ARCH}"
+
+info()  { printf "[run-selfbuilt] %s\n" "$*"; }
+error() { printf "[run-selfbuilt] ERROR: %s\n" "$*" >&2; exit 1; }
+
+info "Architecture: $ARCH | QEMU: $QEMU_BIN | SMP: $SMP"
+
+# ─── Prerequisite checks ───────────────────────────────────────────────────────
+
+for cmd in "$QEMU_BIN" debugfs; do
+    command -v "$cmd" &>/dev/null || error "$cmd not found"
+done
+
+[ -f "$ROOTFS_IMG" ] || error "Rootfs image not found: $ROOTFS_IMG"
+
+# ─── Step 1: Resolve the self-compiled kernel ──────────────────────────────────
+
+if [ -n "$KERNEL_PATH" ]; then
+    # Explicit kernel path — use directly, no extraction needed.
+    if [ ! -f "$KERNEL_PATH" ] || [ ! -s "$KERNEL_PATH" ]; then
+        error "Specified kernel not found or empty: $KERNEL_PATH"
+    fi
+    CACHED_KERNEL="$KERNEL_PATH"
+    info "Using specified kernel: $CACHED_KERNEL"
+else
+    info "Extracting self-compiled kernel from rootfs..."
+    mkdir -p "$(dirname "$CACHED_KERNEL")"
+    rm -f "$CACHED_KERNEL"
+    debugfs -R "dump /opt/starry-selfbuilt $CACHED_KERNEL" "$ROOTFS_IMG" 2>/dev/null || true
+
+    if [ ! -f "$CACHED_KERNEL" ] || [ ! -s "$CACHED_KERNEL" ]; then
+        error "Failed to extract kernel from rootfs. Run: cargo starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64"
+    fi
+
+    KERNEL_SIZE=$(stat -c%s "$CACHED_KERNEL")
+    info "Kernel extracted: $CACHED_KERNEL (${KERNEL_SIZE} bytes)"
+fi
+
+# ─── Step 2: Show kernel info ─────────────────────────────────────────────────
+
+if [ -f "$CACHED_KERNEL" ] && [ -s "$CACHED_KERNEL" ]; then
+    info "Kernel path: $CACHED_KERNEL"
+    info "Kernel size: $(stat -c%s "$CACHED_KERNEL") bytes"
+    info "Kernel md5:  $(md5sum "$CACHED_KERNEL" | cut -d' ' -f1)"
+fi
+
+# ─── Step 3: Boot ─────────────────────────────────────────────────────────────
+#
+# x86_64: the self-compiled kernel IS an EFI binary (built with plat-dyn
+# + axplat-dyn/efi).  We convert it to raw binary (objcopy), place it in
+# an EFI System Partition, and boot via OVMF UEFI firmware — the same
+# boot path used by the seed kernel.
+#
+# riscv64 / aarch64: bare-metal ELF booted via QEMU's -kernel loader.
+
+case "$ARCH" in
+    x86_64)
+        info "Booting self-compiled kernel via UEFI / OVMF ..."
+
+        [ -f "$CACHED_KERNEL" ] || error "Self-compiled kernel not found: $CACHED_KERNEL"
+
+        # The self-compiled kernel is an x86_64-unknown-none ELF whose
+        # EFI stub (axplat-dyn/efi) makes it an EFI application.  Strip
+        # the ELF headers (objcopy -O binary) to produce the raw PE/COFF
+        # payload that OVMF loads from the EFI System Partition.
+        command -v objcopy &>/dev/null || error "objcopy not found (install binutils)"
+
+        BIN_KERNEL="$REPO_ROOT/tmp/starry-selfbuilt-${ARCH}.bin"
+        info "Converting ELF to raw binary for UEFI boot..."
+        objcopy -O binary "$CACHED_KERNEL" "$BIN_KERNEL" || error "objcopy failed"
+        info "Raw binary: $(stat -c%s "$BIN_KERNEL") bytes"
+
+        ESP_DIR="$REPO_ROOT/tmp/esp-${ARCH}"
+        rm -rf "$ESP_DIR"
+        mkdir -p "$ESP_DIR/EFI/BOOT"
+        cp "$BIN_KERNEL" "$ESP_DIR/EFI/BOOT/BOOTX64.EFI"
+        info "ESP ready: $ESP_DIR/EFI/BOOT/BOOTX64.EFI"
+
+        # Fetch the same verified OVMF asset used by xtask QEMU flows.
+        OVMF_JSON="$(cargo xtask ovmf --arch x86_64)" ||
+            error "failed to prepare OVMF firmware"
+        OVMF_PATHS="$(python3 -c \
+            'import json, sys; value = json.load(sys.stdin); print(value["code"]); print(value["vars"])' \
+            <<<"$OVMF_JSON")" || error "failed to parse OVMF path JSON"
+        OVMF_CODE="$(printf '%s\n' "$OVMF_PATHS" | sed -n '1p')"
+        OVMF_VARS_TEMPLATE="$(printf '%s\n' "$OVMF_PATHS" | sed -n '2p')"
+        [ -f "$OVMF_CODE" ] || error "OVMF code firmware not found: $OVMF_CODE"
+        [ -f "$OVMF_VARS_TEMPLATE" ] ||
+            error "OVMF vars firmware not found: $OVMF_VARS_TEMPLATE"
+        info "OVMF firmware: $OVMF_CODE"
+
+        OVMF_VARS="$REPO_ROOT/tmp/OVMF_VARS.x86_64.fd"
+        if [ ! -f "$OVMF_VARS" ]; then
+            cp "$OVMF_VARS_TEMPLATE" "$OVMF_VARS"
+        fi
+
+        info "Boot via OVMF UEFI: self-compiled kernel as EFI/BOOT/BOOTX64.EFI"
+        info "Press Ctrl+A then X to exit QEMU."
+
+        exec "$QEMU_BIN" \
+            -nographic \
+            -machine "$QEMU_MACHINE" \
+            -cpu "$QEMU_CPU" \
+            $QEMU_EXTRA \
+            -smp "$SMP" \
+            -m 8G \
+            -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
+            -drive if=pflash,format=raw,unit=1,file="$OVMF_VARS" \
+            -drive format=raw,file=fat:rw:"$ESP_DIR" \
+            -device nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65 \
+            -drive id=disk0,if=none,format=raw,file="$ROOTFS_IMG",file.locking=off \
+            -device virtio-net-pci,netdev=net0 \
+            -netdev user,id=net0
+        ;;
+    *)
+        info "Booting self-compiled Starry kernel ($ARCH)..."
+        info "Press Ctrl+A then X to exit QEMU."
+
+        exec "$QEMU_BIN" \
+            -nographic \
+            -machine "$QEMU_MACHINE" \
+            -cpu "$QEMU_CPU" \
+            $QEMU_EXTRA \
+            -smp "$SMP" \
+            -m 8G \
+            -kernel "$CACHED_KERNEL" \
+            -device "$QEMU_BLK_DEV" \
+            -drive id=disk0,if=none,format=raw,file="$ROOTFS_IMG",file.locking=off \
+            -device "$QEMU_NET_DEV" \
+            -netdev user,id=net0
+        ;;
+esac
