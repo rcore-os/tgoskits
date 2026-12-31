@@ -430,6 +430,69 @@ impl ToolResultShape {
     }
 }
 
+/// Body shape of the user turn the harness sends (manifest `body_shape`).
+///
+/// Some harnesses wrap the user's typed line in runtime-injected metadata
+/// blocks (claude-code puts `<system-reminder>` notes around it). Scenarios
+/// assert the typed line strictly, so the adapter declares the envelope and
+/// the runner unwraps it before a scenario sees the body — the same rule as
+/// `tool_result` shells and the same boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BodyShape {
+    /// Tag names whose `<tag>...</tag>` blocks are transport metadata, not
+    /// user text.
+    pub strip_blocks: Vec<String>,
+}
+
+impl BodyShape {
+    fn parse(value: &Json) -> Result<Self, String> {
+        Ok(Self {
+            strip_blocks: string_array(value.get("strip_blocks"), "strip_blocks")?,
+        })
+    }
+
+    /// Remove every `<tag>…</tag>` block for each declared tag and trim the
+    /// remainder, leaving the user's typed body.
+    pub fn normalize(&self, prompt: &str) -> String {
+        let mut out = prompt.to_string();
+        for tag in &self.strip_blocks {
+            out = strip_tag_blocks(&out, tag);
+        }
+        out.trim().to_string()
+    }
+}
+
+/// Cut every well-formed `<tag …>…</tag>` block out of `text`. A lookalike
+/// opener whose tag name runs on (`<tag-x>`) is left alone, and an opener
+/// with no closing marker keeps its text rather than dropping half a body.
+fn strip_tag_blocks(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let boundary = after.chars().next();
+        if !matches!(boundary, Some('>') | Some(' ') | Some('\n') | Some('\t')) {
+            out.push_str(&rest[..start + open.len()]);
+            rest = after;
+            continue;
+        }
+        match after.find(&close) {
+            Some(end) => {
+                out.push_str(&rest[..start]);
+                rest = &after[end + close.len()..];
+            }
+            None => {
+                out.push_str(&rest[..start + open.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A fully parsed adapter manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentManifest {
@@ -441,6 +504,7 @@ pub struct AgentManifest {
     pub config_files: Vec<ConfigFile>,
     pub tools: BTreeMap<String, Option<ToolSpec>>,
     pub tool_result: ToolResultShape,
+    pub body_shape: BodyShape,
     pub ui: UiSpec,
     pub caps: Vec<String>,
     pub markers: Markers,
@@ -500,6 +564,11 @@ impl AgentManifest {
             Some(shape) => ToolResultShape::parse(shape)?,
         };
 
+        let body_shape = match value.get("body_shape") {
+            Some(Json::Null) | None => BodyShape::default(),
+            Some(shape) => BodyShape::parse(shape)?,
+        };
+
         let ui = match value.get("ui") {
             Some(Json::Null) | None => UiSpec::default(),
             Some(ui) => UiSpec::parse(ui)?,
@@ -534,6 +603,7 @@ impl AgentManifest {
             config_files,
             tools,
             tool_result,
+            body_shape,
             ui,
             caps,
             markers,
@@ -643,5 +713,41 @@ mod tests {
         ToolResultShape::default().normalize(&mut raw);
         assert_eq!(raw.content, "1\t你好");
         assert!(!raw.is_error);
+    }
+
+    #[test]
+    fn body_shape_strips_injected_blocks_around_the_typed_line() {
+        let shape = BodyShape {
+            strip_blocks: vec!["system-reminder".into()],
+        };
+        // claude-code wraps the typed line in a runtime-injected reminder.
+        assert_eq!(
+            shape.normalize(
+                "<system-reminder>\nAttribution for git commits...\n</system-reminder>\nd6-turn-one"
+            ),
+            "d6-turn-one"
+        );
+        // A clean body passes through untouched.
+        assert_eq!(shape.normalize("d6-turn-two"), "d6-turn-two");
+        // Several blocks may sandwich typed text.
+        assert_eq!(
+            shape.normalize(
+                "<system-reminder>a</system-reminder>hello<system-reminder>b</system-reminder>"
+            ),
+            "hello"
+        );
+        // Without the shape nothing is rewritten.
+        assert_eq!(
+            BodyShape::default().normalize("<system-reminder>x</system-reminder>keep"),
+            "<system-reminder>x</system-reminder>keep"
+        );
+    }
+
+    #[test]
+    fn body_shape_parses_strip_blocks_from_manifest() {
+        let shape =
+            BodyShape::parse(&Json::parse(r#"{"strip_blocks": ["system-reminder"]}"#).unwrap())
+                .unwrap();
+        assert_eq!(shape.strip_blocks, vec!["system-reminder".to_string()]);
     }
 }

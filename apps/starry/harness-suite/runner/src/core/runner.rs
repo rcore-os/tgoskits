@@ -139,6 +139,7 @@ pub fn run_dimension(
     // shapes before it reaches the wire.
     let bindings = crate::adapter::manifest::tool_bindings(manifest);
     let tool_result = manifest.tool_result.clone();
+    let body_shape = manifest.body_shape.clone();
     let mut inner_script = dim.script(manifest);
     let script = Box::new(move |req: &crate::protocol::ModelRequest| {
         // Fold concrete tool results into the abstract shape before the
@@ -147,6 +148,9 @@ pub fn run_dimension(
         for result in &mut req.tool_results {
             tool_result.normalize(result);
         }
+        // Same fold for the user body: claude-code wraps the typed line in
+        // runtime-injected `<system-reminder>` blocks.
+        req.prompt = body_shape.normalize(&req.prompt);
         match inner_script(&req) {
             crate::protocol::MockReply::Tools(calls) => crate::protocol::MockReply::Tools(
                 crate::adapter::manifest::translate_calls(&bindings, calls),
