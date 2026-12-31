@@ -46,12 +46,12 @@ impl Rknpu {
     /// Synchronously runs a snapshot of raw PC tasks.
     ///
     /// `before_publish` is called once, after validation and before the first
-    /// command write. If the call times out, only already-published chunks may
+    /// command write. A callback error prevents submission. If the call times out, only already-published chunks may
     /// still be running. The ABI timeout is in milliseconds.
     ///
     /// # Safety
     /// The caller must authorize the producer and own all DMA accesses before
-    /// `before_publish` returns. It must retain those accesses, including on
+    /// `before_publish` succeeds. It must retain those accesses, including on
     /// errors, until [`Self::reap_submission`] confirms that none can continue.
     /// Do not service or reset the PC engines concurrently. `clock` must be
     /// monotonic in nanoseconds; neither callback may unwind.
@@ -60,7 +60,7 @@ impl Rknpu {
         args: &mut RknpuSubmit,
         tasks: &mut [RknpuTask],
         clock: &mut impl FnMut() -> u64,
-        before_publish: impl FnOnce(),
+        before_publish: impl FnOnce() -> Result<(), RknpuError>,
     ) -> Result<(), RknpuError> {
         self.reap_submission()?;
         let mut states = self.prepare_submission(args, tasks)?;
@@ -70,7 +70,7 @@ impl Rknpu {
             self.clear_pending_interrupts(state.core_idx, deadline, clock)?;
         }
 
-        before_publish();
+        before_publish()?;
         let result = self.run_chunks(&mut states, args, tasks, deadline, clock);
         if states.iter().any(|state| state.inflight.is_some()) {
             self.unfinished = Some(UnfinishedSubmission {
@@ -397,6 +397,16 @@ mod tests {
         };
         assert_eq!(result, Err(RknpuError::InvalidParameter));
         assert_eq!(mmio.read(PC_CMD_ADDR), 0);
+
+        tasks[1] = task(0x4000);
+        // SAFETY: the callback rejects publication; the fixture uses private RAM.
+        let result = unsafe {
+            npu.submit_rawio(&mut args, &mut tasks, &mut || 0, || {
+                Err(RknpuError::HardwareFault)
+            })
+        };
+        assert_eq!(result, Err(RknpuError::HardwareFault));
+        assert_eq!(mmio.read(PC_CMD_ADDR), 0);
     }
 
     #[test]
@@ -416,7 +426,7 @@ mod tests {
             7 * NANOS_PER_MILLISECOND
         };
         // SAFETY: no real commands can run on the fixture.
-        unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || {}) }.unwrap();
+        unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || Ok(())) }.unwrap();
         assert_eq!(args.hw_elapse_time, (7 * NANOS_PER_MILLISECOND) as i64);
         let status = tasks[0].int_status;
         assert_eq!(status, EXPECTED_COMPLETION);
@@ -441,7 +451,7 @@ mod tests {
             }
         };
         // SAFETY: no real commands can run on the fixture.
-        unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || {}) }.unwrap();
+        unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || Ok(())) }.unwrap();
         assert_eq!(args.hw_elapse_time, NANOS_PER_MILLISECOND as i64);
     }
 
@@ -476,6 +486,7 @@ mod tests {
             npu.submit_rawio(&mut args, &mut tasks, &mut clock, || {
                 assert_eq!(core0.read(PC_CMD_ADDR), 0);
                 assert_eq!(core1.read(PC_CMD_ADDR), 0);
+                Ok(())
             })
         };
         assert_eq!(result, Err(RknpuError::Timeout));
@@ -506,7 +517,7 @@ mod tests {
             0
         };
         // SAFETY: no real commands can run on the fixture.
-        let result = unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || {}) };
+        let result = unsafe { npu.submit_rawio(&mut args, &mut tasks, &mut clock, || Ok(())) };
         assert_eq!(result, Err(RknpuError::HardwareFault));
         mmio.write(PC_RAW_STATUS, 0);
         assert_eq!(npu.reap_submission(), Err(RknpuError::TaskError));

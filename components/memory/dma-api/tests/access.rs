@@ -80,7 +80,7 @@ fn fixed_pool_warmup_performs_zero_heap_allocations() {
             .unwrap();
         let _ = prepared.segments(0).unwrap();
         let _ = prepared.segments(2).unwrap();
-        let published = prepared.publish();
+        let published = prepared.publish().unwrap();
         let _ = pool.records().len();
         let _ = pool.stats();
         // SAFETY: No hardware DMA is started in this test.
@@ -94,7 +94,8 @@ fn fixed_pool_warmup_performs_zero_heap_allocations() {
         let batch = pool
             .prepare_batch(&[(&m2, DmaDirection::ToDevice)])
             .unwrap()
-            .publish();
+            .publish()
+            .unwrap();
         pool.quarantine();
         // SAFETY: Simulated confirmed stop in test harness.
         unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
@@ -164,7 +165,11 @@ fn prepare_batch_iter_ignores_lying_len_consumes_once_and_releases_temps() {
         reported_len: 100,
         next_calls: &mut over_calls,
     };
-    let batch = pool.prepare_batch_iter(over_iter).unwrap().publish();
+    let batch = pool
+        .prepare_batch_iter(over_iter)
+        .unwrap()
+        .publish()
+        .unwrap();
     assert_eq!(over_calls, 3);
     // SAFETY: No hardware DMA is started in this test.
     unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
@@ -210,7 +215,7 @@ fn prepare_batch_iter_handles_4096_unique_mappings_with_zero_allocations() {
             .unwrap();
         let _ = prepared.segments(0).unwrap();
         let _ = prepared.segments(COUNT - 1).unwrap();
-        let published = prepared.publish();
+        let published = prepared.publish().unwrap();
         // SAFETY: No hardware DMA is started in this test.
         unsafe { pool.retire_batch_after_stop(published) }.unwrap();
     });
@@ -258,7 +263,8 @@ fn input_unique_lease_and_batch_limits_are_bounded_independently() {
             (&m1, DmaDirection::ToDevice),
         ])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().free_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);
@@ -304,12 +310,14 @@ fn multiple_active_batches_retire_out_of_order_and_reject_stale_or_cross_pool_id
     let batch_a = pool
         .prepare_batch(&[(&m1, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let id_a = pool.records().next().unwrap().id().clone();
     let batch_b = pool
         .prepare_batch(&[(&m2, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let id_b = pool.records().nth(1).unwrap().id().clone();
     assert_eq!(pool.stats().active_batches, 2);
     assert_eq!(pool.stats().active_leases, 2);
@@ -330,7 +338,8 @@ fn multiple_active_batches_retire_out_of_order_and_reject_stale_or_cross_pool_id
     let batch_c = pool
         .prepare_batch(&[(&m1, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let id_c = pool
         .records()
         .find(|record| record.id().slot() == id_a.slot())
@@ -354,7 +363,8 @@ fn multiple_active_batches_retire_out_of_order_and_reject_stale_or_cross_pool_id
     let other_batch = other_pool
         .prepare_batch(&[(&other_mapping, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let other_id = other_pool.records().next().unwrap().id().clone();
     assert_ne!(other_id.pool_id(), id_c.pool_id());
     // SAFETY: Verifies cross-pool ID rejection.
@@ -430,6 +440,35 @@ fn atomic_prepare_rollback_preserves_siblings_and_skips_invalidation() {
 }
 
 #[test]
+fn terminal_fault_in_another_pool_cancels_unpublished_readers() {
+    let dev = new_device();
+    let mut first = DmaAccessPool::new(dev.clone(), nz(1)).unwrap();
+    let mut second = DmaAccessPool::new(dev.clone(), nz(1)).unwrap();
+    let storage = CountingStorage::new(64);
+    let mapping = import_view(&first, &dev, &storage, DmaDirection::ToDevice);
+    let active = second
+        .begin_access(&mapping, DmaDirection::ToDevice)
+        .unwrap();
+    let prepared = first
+        .prepare_batch(&[(&mapping, DmaDirection::ToDevice)])
+        .unwrap();
+    second.quarantine_backings();
+    assert!(matches!(
+        prepared.segments(0),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        prepared.publish(),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert_eq!(first.stats().active_leases, 0);
+    assert_eq!(first.stats().published_batches, 0);
+    // SAFETY: the test never made the mapping visible to hardware.
+    unsafe { second.retire_after_stop(&active) }.unwrap();
+    assert!(mapping.is_quarantined());
+}
+
+#[test]
 fn close_quarantine_and_late_completion_require_stop_evidence() {
     let dev = new_device();
     let mut pool = DmaAccessPool::new_with_limits(dev.clone(), nz(2), nz(2), nz(2)).unwrap();
@@ -441,11 +480,13 @@ fn close_quarantine_and_late_completion_require_stop_evidence() {
     let batch_a = pool
         .prepare_batch(&[(&m1, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let batch_b = pool
         .prepare_batch(&[(&m2, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let id_b = pool.records().nth(1).unwrap().id().clone();
 
     pool.close();
@@ -509,7 +550,7 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     let storage = CountingStorage::new(64);
     let mapping = import_view(&pool, &dev, &storage, DmaDirection::ToDevice);
 
-    let empty = pool.prepare_batch(&[]).unwrap().publish();
+    let empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
     assert_eq!(pool.stats().active_leases, 0);
     assert_eq!(pool.stats().active_batches, 1);
     // SAFETY: Empty batch has no hardware DMA.
@@ -520,7 +561,8 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     let lost = pool
         .prepare_batch(&[(&mapping, DmaDirection::ToDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     drop(lost);
     assert_eq!(pool.stats().active_leases, 1);
     assert_eq!(pool.stats().active_batches, 1);

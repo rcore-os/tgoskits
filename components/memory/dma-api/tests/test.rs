@@ -573,11 +573,13 @@ fn streaming_map_rejects_backend_address_outside_mask() {
 #[test]
 fn pool_reuses_contiguous_buffers_without_implicit_zeroing() {
     let (dev, tracker) = new_tracking_device();
-    let pool = dev.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dev.clone(),
         core::alloc::Layout::from_size_align(64, 64).unwrap(),
         DmaDirection::ToDevice,
         1,
-    );
+    )
+    .unwrap();
 
     {
         let mut buff = pool.alloc().unwrap();
@@ -893,7 +895,7 @@ fn batch_deduplicates_mapping_handles_and_unites_device_directions() {
         Err(DmaAccessError::InvalidArgument(_))
     ));
 
-    let published = prepared.publish();
+    let published = prepared.publish().unwrap();
     assert_eq!(pool.records().len(), 2);
     assert_eq!(
         pool.records().next().unwrap().direction(),
@@ -1009,14 +1011,16 @@ fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
     let published = pool
         .prepare_batch(&[(&mapping, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let replacement_batch = replacement
         .prepare_batch(&[(&other, DmaDirection::FromDevice)])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     assert_eq!(
-        pool.records().next().unwrap().id().serial(),
-        replacement.records().next().unwrap().id().serial()
+        pool.records().next().unwrap().id().generation(),
+        replacement.records().next().unwrap().id().generation()
     );
 
     // SAFETY: No real device can observe this batch, including on failure.

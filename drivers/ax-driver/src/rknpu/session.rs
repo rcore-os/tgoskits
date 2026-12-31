@@ -247,10 +247,11 @@ impl Session {
             self.core
                 .submit_rawio(args, tasks, &mut axklib::time::monotonic_nanos, || {
                     *inflight = Some(InFlight {
-                        batch: Some(prepared.publish()),
+                        batch: Some(prepared.publish().map_err(|_| RknpuError::HardwareFault)?),
                         buffers: mem::take(snapshot),
                     });
                     stats.submissions.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
                 })
         };
         self.check_iommu()?;

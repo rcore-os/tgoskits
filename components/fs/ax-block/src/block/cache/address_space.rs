@@ -487,12 +487,18 @@ impl BlockAddressSpace {
         if let Some(permit) = self.budget.acquire() {
             let snapshot = folio.snapshot()?;
             drop(folio);
-            for (slot, count) in snapshot.dirty_runs() {
+            let result = snapshot.dirty_runs().try_for_each(|(slot, count)| {
                 dev.write_block(base + slot as u64, snapshot.slot_bytes(slot, count))?;
                 entry.data.lock().finish_writeback(&snapshot, slot, count);
-            }
+                Ok(())
+            });
+            // A writer can be between allocating and installing its private
+            // copy. Wait for that handoff before returning the frame budget,
+            // including when the device write failed.
+            let _folio = entry.data.lock();
             drop(snapshot);
             drop(permit);
+            return result;
         } else {
             // A full budget cannot allocate a hidden extra frame. Write this
             // one folio in place; unrelated folios and index hits still run.

@@ -387,7 +387,7 @@ where
             log::debug!("mpp: JPEG submission rejected: {error}");
             VfsError::InvalidInput
         })?;
-    engine.pending = Some(prepared.publish());
+    engine.pending = Some(prepared.publish().map_err(map_access_error)?);
     let mut readback = [0u32; registers::REG_COUNT];
     let result = submit(&engine.dma, command.regs(), &mut readback);
     Ok((result, readback))

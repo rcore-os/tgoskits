@@ -289,7 +289,14 @@ impl PreparedBatch<'_> {
     ///
     /// The session must retain the returned token before any action that can
     /// start DMA. This method does not issue a barrier or start hardware.
-    pub fn publish(mut self) -> PublishedBatch {
+    pub fn publish(mut self) -> Result<PublishedBatch, DmaAccessError> {
+        // The exclusive pool borrow excludes local closure. Other pools may
+        // still quarantine the same storage while descriptors are encoded.
+        // Quarantine is monotonic, so a successful scan admits the whole
+        // batch at the first load; later faults must retain all its leases.
+        for id in &self.pool.scratch.unique_ids {
+            self.pool.segments(id)?;
+        }
         let batch = self.pool.batch_at_mut(self.batch_slot);
         debug_assert_eq!(batch.generation, self.batch_generation);
         debug_assert_eq!(batch.phase, BatchPhase::Prepared);
@@ -297,11 +304,11 @@ impl PreparedBatch<'_> {
         self.pool.stats.published_batches += 1;
         self.pool.scratch.clear();
         self.published = true;
-        PublishedBatch {
+        Ok(PublishedBatch {
             pool_id: self.pool.pool_id,
             slot: self.batch_slot,
             generation: self.batch_generation,
-        }
+        })
     }
 }
 
@@ -627,7 +634,7 @@ impl DmaAccessPool {
     pub fn segments(&self, id: &DmaAccessId) -> Result<&[DmaSegment], DmaAccessError> {
         let slot = self.entry_slot(id)?;
         let record = self.record_at(slot);
-        if record.state == DmaAccessState::Quarantined {
+        if record.state == DmaAccessState::Quarantined || record.mapping.is_quarantined() {
             return Err(DmaAccessError::Quarantined);
         }
         self.check_open()?;
@@ -690,11 +697,11 @@ impl DmaAccessPool {
         let mut cursor = self.active_head;
         while let Some(slot) = cursor {
             let record = self.record_at_mut(slot);
+            cursor = record.active_next;
             if record.state != DmaAccessState::Quarantined {
                 record.state = DmaAccessState::Quarantined;
                 self.stats.quarantined_leases += 1;
             }
-            cursor = record.active_next;
         }
     }
 
@@ -749,8 +756,7 @@ impl DmaAccessPool {
             mappings: &mut self.scratch.unique_mappings,
             clear_on_drop: true,
         };
-        let mut input_count = 0usize;
-        for (mapping, direction) in requests {
+        for (input_count, (mapping, direction)) in requests.enumerate() {
             if let Some(limit) = batch_input_limit
                 && input_count >= limit.get()
             {
@@ -786,6 +792,7 @@ impl DmaAccessPool {
                 if let Some(limit) = lease_limit
                     && unique_index >= limit.get()
                 {
+                    drop(guard);
                     return Err(self.lease_capacity_error(unique_index + 1));
                 }
                 if lease_limit.is_none() {
@@ -807,7 +814,6 @@ impl DmaAccessPool {
                     unique_index,
                 );
             }
-            input_count += 1;
         }
         guard.clear_on_drop = false;
         Ok(guard.mappings.len())
@@ -1741,13 +1747,14 @@ fn reserve_growing_unique(
             .try_reserve(1)
             .map_err(|_| DmaError::NoMemory)?;
     }
-    if unique_ids.len() == unique_ids.capacity() {
-        unique_ids.try_reserve(1).map_err(|_| DmaError::NoMemory)?;
-    }
     let next_unique = unique_mappings
         .len()
         .checked_add(1)
         .ok_or(DmaError::NoMemory)?;
+    // IDs are pushed only in the second pass, after reservations start.
+    unique_ids
+        .try_reserve(next_unique)
+        .map_err(|_| DmaError::NoMemory)?;
     let required = next_unique.checked_mul(2).ok_or(DmaError::NoMemory)?;
     if dedup_table.len() < required {
         let new_len = if dedup_table.is_empty() {

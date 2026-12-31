@@ -55,7 +55,7 @@ fn batch_generation_exhaustion_retires_batch_slot_without_wrapping() {
     let mapping = make_mapping(&pool, 64);
 
     pool.batches[0].next_generation = u64::MAX;
-    let batch = pool.prepare_batch(&[]).unwrap().publish();
+    let batch = pool.prepare_batch(&[]).unwrap().publish().unwrap();
     assert_eq!(batch.slot(), 0);
     assert_eq!(batch.generation(), u64::MAX);
 
@@ -92,7 +92,8 @@ fn batch_partial_individual_retire_rejects_whole_batch_retire() {
             (&second, DmaDirection::FromDevice),
         ])
         .unwrap()
-        .publish();
+        .publish()
+        .unwrap();
     let ids: Vec<DmaAccessId> = pool.records().map(|record| record.id().clone()).collect();
     assert_eq!(ids.len(), 2);
 
@@ -190,7 +191,7 @@ fn dedup_epoch_overflow_resets_buckets_without_stale_match() {
         .unwrap();
     assert_eq!(pool.scratch.dedup_epoch, 1);
     assert!(pool.scratch.unique_mappings.is_empty());
-    let batch = prepared.publish();
+    let batch = prepared.publish().unwrap();
     // SAFETY: Test fixture submits no hardware DMA.
     unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
     assert_invariants(&pool);
