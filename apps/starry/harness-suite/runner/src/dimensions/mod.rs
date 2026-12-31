@@ -193,7 +193,7 @@ fn append_session_output(detail: &mut String, outcome: &crate::core::SessionOutc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ToolResult;
+    use crate::protocol::{ModelProtocol, ToolResult};
 
     fn request(results: Vec<ToolResult>) -> ModelRequest {
         ModelRequest {
@@ -280,6 +280,45 @@ mod tests {
         ]);
         let err = check_tool_result(&pseudo, "d1-1").unwrap_err();
         assert!(err.contains("d1-01"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_relisting_is_rejected_through_the_parse_entry() {
+        // Regression through the production parse entry: the Anthropic parse
+        // must carry both listings of the same id into the request unchanged
+        // (no silent retain-last), so check_tool_result rules on the
+        // contradiction — not the parse picking a winner.
+        let body = r#"{
+            "stream": true,
+            "tools": [],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "d1-1", "content": "the one true hit line", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "d1-1", "content": "the one true hit line\n./decoy.rs:1:noise", "is_error": false}
+                ]}
+            ]
+        }"#;
+        let req = crate::mock::http::HttpRequest {
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: [
+                ("x-api-key".to_string(), "test".to_string()),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            body: body.as_bytes().to_vec(),
+        };
+        let parsed = crate::protocol::anthropic::AnthProtocol
+            .parse(&req)
+            .expect("request parses");
+        assert_eq!(
+            parsed.tool_results.len(),
+            2,
+            "the parse must not silently drop a duplicate listing"
+        );
+        let err = check_tool_result(&parsed, "d1-1").unwrap_err();
+        assert!(err.contains("listed twice"), "{err}");
     }
 
     #[test]
