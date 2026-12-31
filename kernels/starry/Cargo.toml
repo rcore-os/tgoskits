@@ -135,6 +135,7 @@ kvm = ["virt", "ax-cpu/virtualization", "dep:kvm-uapi", "dep:page-table-generic"
 virt = ["linux", "dep:axaddrspace", "dep:axvm-execution", "dep:axvm-types"]
 k230-kpu = ["linux", "ax-cpu/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = ["linux"]
+kexec = ["linux", "dep:someboot"]
 sg2002 = [
     "linux",
     "usb",
@@ -151,7 +152,7 @@ sg2002-cvi-usb-camera = [
 ]
 uvc = ["linux", "usb", "dep:anyhow", "dep:ax-media", "dep:media-uvc"]
 host-test = ["linux", "ax-runtime/host-test"]
-axtest = ["linux", "smp", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
+axtest = ["linux", "smp", "kexec", "ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["linux", "ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 
 [lints.rust]
@@ -274,6 +275,9 @@ tock-registers = { workspace = true, optional = true }
 ax-tracepoint = { workspace = true, optional = true }
 kbpf-basic = { version = "0.6", optional = true }
 rbpf = { optional = true, version = "0.4", default-features = false }
+
+[target.'cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64")))'.dependencies]
+someboot = { workspace = true, optional = true, features = ["uspace"] }
 
 [dev-dependencies]
 axplat-arch = { workspace = true, features = ["uspace"] }

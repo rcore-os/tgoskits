@@ -100,7 +100,7 @@ impl InstalledAddressSpace {
         self.mode
     }
 
-    #[cfg(feature = "uspace")]
+    #[cfg(any(feature = "uspace", test))]
     /// Returns the physical root installed for the current address space.
     pub const fn root(self) -> ax_memory_addr::PhysAddr {
         self.root

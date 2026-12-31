@@ -74,6 +74,7 @@ function isEntry(entry) {
   );
 }
 
+const IVSHMEM_LATENCY = /^ivshmem-latency\/roundtrip\/(min|avg|p50|p95|p99|max)$/;
 const RR_LOAD_NS = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
 const RR_LOAD_US = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
 const COMPONENT_DYNAMIC_US =
@@ -98,7 +99,17 @@ function readMetrics(entry, sourceId) {
     }
     const targetValues = isLinux ? linuxValues : values;
     const targetUnits = isLinux ? linuxUnits : units;
-    // Merge only the old RR load metric, before grouping by name across builds.
+    // The original latency series used the same names for ns and us.
+    // Normalize each reading before the first build sets the series unit.
+    if (sourceId === 'axvisor' && IVSHMEM_LATENCY.test(name)) {
+      if (value <= 0 || (unit !== 'ns' && unit !== 'us')) continue;
+      if (unit === 'ns') {
+        if (!Number.isSafeInteger(value) || targetValues.has(name)) continue;
+        value /= 1000;
+        unit = 'us';
+      }
+    }
+    // Merge the old RR load metric before grouping by name across builds.
     // A native μs record takes precedence over its legacy alias in the same build.
     if (name === RR_LOAD_NS) {
       if (

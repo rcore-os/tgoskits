@@ -21,7 +21,7 @@ impl Drop for MmOwner {
 fn user_context_resource_failure_rollback() {
     // The bootstrap owns the kernel table for the whole test. Failed contexts
     // never install this root or enter user mode; no fake runtime is involved.
-    let root = crate::kernel_test_page_table_root();
+    let root = ax_mm::kernel_page_table_root();
     let cases: &[(S, &[E])] = &[
         (S::Mm, &[E::Mm]),
         (S::Stack, &[E::Mm, E::Stack]),
@@ -88,7 +88,7 @@ fn user_context_resource_failure_rollback() {
 #[axtest::axtest]
 fn user_context_heap_failure_rollback() {
     use ax_task::thread::ThreadAllocationProbe;
-    let root = crate::kernel_test_page_table_root();
+    let root = ax_mm::kernel_page_table_root();
     let prepare = |drops: Arc<AtomicUsize>| {
         TaskAddressSpace::new(root, MmOwner(drops)).and_then(|mm| {
             // SAFETY: the kernel root is permanent, and the entry never enters
@@ -154,7 +154,8 @@ fn user_kernel_mm_switch_matrix() {
         .affinity()
         .unwrap();
     current::set_current_thread_affinity(affinity.clone()).unwrap();
-    let root = crate::kernel_test_page_table_root();
+    let (lazy_mm, lazy_backing, lazy_root) = seed_managed_lazy_mm(&affinity, cpu);
+    let root = ax_mm::kernel_page_table_root();
     let before = ax_runtime::thread::creation_probe::mm_switch_counts();
     let gate = Arc::new(Semaphore::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
@@ -231,6 +232,7 @@ fn user_kernel_mm_switch_matrix() {
     .unwrap();
     replacement.join().unwrap();
     wait_for_mm_drop(&mm_drops[1]);
+    verify_and_reclaim_managed_lazy_mm(lazy_mm, lazy_backing, lazy_root, cpu);
     current::set_current_thread_affinity(original_affinity).unwrap();
     let after = ax_runtime::thread::creation_probe::mm_switch_counts();
     for (index, label) in ["KK", "KU", "UK", "UU"].iter().enumerate() {
@@ -238,6 +240,77 @@ fn user_kernel_mm_switch_matrix() {
             after[index] > before[index],
             "missing MM transition {label}"
         );
+    }
+}
+
+fn seed_managed_lazy_mm(
+    affinity: &ax_task::sched::CpuSet,
+    cpu: usize,
+) -> (
+    crate::MmHandle,
+    alloc::sync::Weak<crate::sync::Mutex<crate::mm::AddrSpace>>,
+    ax_memory_addr::PhysAddr,
+) {
+    let mut aspace = crate::mm::AddrSpace::new_empty(
+        ax_memory_addr::VirtAddr::from_usize(0x1000),
+        0x1000,
+    )
+    .unwrap();
+    crate::mm::copy_from_kernel(&mut aspace).unwrap();
+    let aspace = Arc::new(crate::sync::Mutex::new(aspace));
+    let backing = Arc::downgrade(&aspace);
+    let mm = crate::MmHandle::from_arc(aspace).unwrap();
+    let user_mm = mm.scheduler_address_space().unwrap();
+    let lazy_root = mm.installed().root();
+    // SAFETY: `user_mm` holds a real managed address space whose kernel half is
+    // mapped. The thread stays in kernel mode and only installs and detaches the MM.
+    let handle = unsafe {
+        prepare_user_thread(
+            builder("seed-lazy-mm".into()).affinity(affinity.clone()),
+            move || {
+                assert_eq!(ax_cpu::mmu::read_user_page_table(), lazy_root);
+                ax_runtime::thread::detach_current_address_space().unwrap();
+            },
+            UserContextOptions::new(user_mm),
+        )
+    }
+    .unwrap()
+    .publish()
+    .unwrap();
+    handle.join().unwrap();
+    assert_ne!(
+        mm.active_cpu_mask() & (1usize << cpu),
+        0,
+        "CPU must retain the managed lazy MM before switch matrix"
+    );
+    (mm, backing, lazy_root)
+}
+
+fn verify_and_reclaim_managed_lazy_mm(
+    lazy_mm: crate::MmHandle,
+    lazy_backing: alloc::sync::Weak<crate::sync::Mutex<crate::mm::AddrSpace>>,
+    lazy_root: ax_memory_addr::PhysAddr,
+    cpu: usize,
+) {
+    assert_eq!(
+        lazy_mm.active_cpu_mask() & (1usize << cpu),
+        0,
+        "switch matrix must deactivate the preceding managed lazy MM"
+    );
+    assert_ne!(
+        ax_cpu::mmu::read_user_page_table(),
+        lazy_root,
+        "CPU must leave a deactivated managed MM hardware root before retirement"
+    );
+    drop(lazy_mm);
+    let start = ax_task::runtime::task_runtime::monotonic_now().as_nanos();
+    while lazy_backing.upgrade().is_some() {
+        let _ = crate::mm::reap_retired(usize::MAX);
+        assert!(
+            ax_task::runtime::task_runtime::monotonic_now().as_nanos() - start < 2_000_000_000,
+            "preceding managed lazy MM did not reclaim cleanly"
+        );
+        ax_task::thread::current::yield_current_cpu().unwrap();
     }
 }
 
@@ -278,7 +351,7 @@ fn idle_cpu_cycle_rejection_retains_active_mm() {
     target.insert(CpuId::new(1));
     let drops = Arc::new(AtomicUsize::new(0));
     let mm = TaskAddressSpace::new(
-        crate::kernel_test_page_table_root(),
+        ax_mm::kernel_page_table_root(),
         MmOwner(Arc::clone(&drops)),
     )
     .unwrap();
@@ -325,7 +398,7 @@ fn idle_cpu_cycle_rejection_retains_active_mm() {
     }
     let mut target = CpuSet::empty(ax_percpu::cpu_num());
     target.insert(CpuId::new(1));
-    let mm = TaskAddressSpace::new(crate::kernel_test_page_table_root(), ()).unwrap();
+    let mm = TaskAddressSpace::new(ax_mm::kernel_page_table_root(), ()).unwrap();
     // SAFETY: the permanent kernel root is live and this closure stays in kernel mode.
     unsafe {
         prepare_user_thread(

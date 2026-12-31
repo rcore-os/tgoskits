@@ -86,6 +86,16 @@ cargo xtask starry test qemu --arch x86_64
 
 `cargo xtask test` 运行标准库测试白名单中当前登记的包；改动已经提交后，可以用 `cargo xtask test --since <REF>` 选择受影响的包。QEMU 测试验证对应运行路径，包级测试和静态检查分别覆盖各自的既定边界。
 
+### 2.4 内核热切换（实验）
+
+`axplat-dyn-starry` 的 `kexec` 功能在 AArch64 和 RISC-V64 上启用 `kexec_file_load(2)` 和 `reboot(LINUX_REBOOT_CMD_KEXEC)`。冷启动命令行还需包含 `kexec`。仅支持设备树直启、单处理器、单 NVMe 根盘且无额外端点或热插拔的 QEMU `virt`，AArch64 须关闭 ITS。目标是带版本化 `Someboot` 热入口声明的 ELF64 `ET_DYN`，不支持旧原型的私有声明、Linux `Image`、签名验证、kdump 或传统 `kexec_load(2)`。
+
+装载和卸载要求初始用户命名空间中的 `CAP_SYS_BOOT`。`kexec::sys_kexec_file_load` 先识别目标，再检查归档和命令行，最后校验重定位并替换镜像。失败时原镜像仍可用。内核模块一旦开始执行初始化代码，本次启动不再允许装载或切换，但仍可卸载镜像。
+
+切换前调用方应执行 `sync()`。只有初始 PID 命名空间的 init 独占任务槽时才能发起切换；仍有其他任务时返回 `EBUSY`。`KexecImage::commit` 在可回退阶段预留挂载并封存交接记录；提交后先关闭文件系统，再排空设备。停运失败时记录 `runtime_handoff_failed` 并复位，不能返回旧用户态。普通关机和重启的同步约定不变。
+
+按[测试指南](../../tests/system/starry/GUIDE.md)运行 `kexec-abi`、`kexec-unsupported`、`kexec-its` 和 `kexec-two-hop`。只有最后一项会在同一 QEMU 进程内连续启动两个目标内核。
+
 ## 3. 文档
 
 快速开始、构建和运行参考位于文档站点。OpenRC 启动等子系统说明保存在 `docs/`。

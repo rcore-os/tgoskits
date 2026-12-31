@@ -1,13 +1,8 @@
-use alloc::{
-    collections::{BTreeMap, btree_set::BTreeSet},
-    format,
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
 use core::ops::{Deref, DerefMut};
 
 use ::pcie::*;
-pub use ::pcie::{Endpoint, PciCapability, PciIntxRoute, PcieGeneric};
+pub use ::pcie::{Endpoint, PciCapability, PciFunction, PciIntxRoute, PcieGeneric};
 use ax_lazyinit::OnceLock;
 use ax_sync::RawSpinLock;
 use mmio_api::{MapError, MmioOp};
@@ -69,7 +64,8 @@ fn pcie() -> &'static RawSpinLock<Vec<PcieEnumterator>> {
         for ctrl in ctrl_ls.into_iter() {
             vec.push(PcieEnumterator {
                 ctrl,
-                probed: BTreeSet::new(),
+                probed: BTreeMap::new(),
+                direct: None,
             });
         }
         RawSpinLock::new_initialized(vec)
@@ -239,6 +235,12 @@ impl<'a> ProbePci<'a> {
         }
     }
 
+    /// Identity assigned to the device this callback can register. It becomes
+    /// the function's bound identity only if the callback succeeds.
+    pub fn device_id(&self) -> DeviceId {
+        self.platform.descriptor().device_id()
+    }
+
     /// Returns a copy of the endpoint's discovery metadata.
     pub const fn info(&self) -> PciInfo {
         self.info
@@ -303,9 +305,73 @@ impl DerefMut for EndpointRc {
     }
 }
 
+/// A complete PCI hierarchy consisting of a host bridge and one bound endpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectEndpoint {
+    /// Type-zero host bridge on the root bus.
+    pub host: PciFunction,
+    /// The only other function in this hierarchy.
+    pub endpoint: PciFunction,
+    /// Identity of the successful probe, not just the address it claimed.
+    pub device: DeviceId,
+}
+
+/// Returns the sole direct endpoint of a fixed, fully enumerated FDT platform.
+/// A second root, any downstream bridge or another function (even unbound)
+/// invalidates this proof. This is boot discovery, not a hotplug reservation.
+pub fn sole_direct_endpoint(root: super::fdt::NodeId) -> Option<DirectEndpoint> {
+    let controllers = PCIE.get()?.lock();
+    let [controller] = controllers.as_slice() else {
+        return None;
+    };
+    let node = controller.ctrl.descriptor().fdt_node()?;
+    if node.node_id() != root {
+        return None;
+    }
+    controller.direct
+}
+
+// Fold the actual header walk, not the successful driver list. No downstream
+// bus can be reachable without a bridge, which invalidates the flat topology
+// even if bus numbering fails or the bridge has no registered children.
+#[derive(Default)]
+struct DirectBus {
+    host: Option<PciFunction>,
+    endpoint: Option<PciFunction>,
+}
+
+impl DirectBus {
+    fn observe(mut self, function: PciFunction) -> Option<Self> {
+        if !function.endpoint || function.address.bus() != 0 {
+            return None;
+        }
+        let slot = match function.class {
+            [0x06, 0, 0] => &mut self.host,
+            [0x06, ..] => return None,
+            _ => &mut self.endpoint,
+        };
+        if slot.replace(function).is_some() {
+            return None;
+        }
+        Some(self)
+    }
+
+    fn bound(self, probed: &BTreeMap<PciAddress, Option<DeviceId>>) -> Option<DirectEndpoint> {
+        let endpoint = self.endpoint?;
+        Some(DirectEndpoint {
+            host: self.host?,
+            endpoint,
+            device: probed.get(&endpoint.address).copied().flatten()?,
+        })
+    }
+}
+
 struct PcieEnumterator {
     ctrl: Device<PcieController>,
-    probed: BTreeSet<PciAddress>,
+    // A driver that failed after taking the endpoint keeps its address claimed
+    // for quarantine, but it did not publish a usable binding.
+    probed: BTreeMap<PciAddress, Option<DeviceId>>,
+    direct: Option<DirectEndpoint>,
 }
 
 impl PcieEnumterator {
@@ -318,8 +384,15 @@ impl PcieEnumterator {
         let dma_coherent = g.dma_coherent();
         let iommu_map = g.iommu_map().cloned();
 
+        self.direct = None;
+        let mut bus = Some(DirectBus::default());
         let claimed = self.probed.clone();
-        for ep in enumerate_by_controller_skipping(&mut g, None, |addr| claimed.contains(&addr)) {
+        for ep in enumerate_observing_functions(
+            &mut g,
+            None,
+            |addr| claimed.contains_key(&addr),
+            |function| bus = bus.take().and_then(|bus| bus.observe(function)),
+        ) {
             debug!("PCIe endpiont: {}", ep.endpoint);
             match self.probe_one(
                 ep,
@@ -339,6 +412,7 @@ impl PcieEnumterator {
             }
         }
 
+        self.direct = bus.and_then(|bus| bus.bound(&self.probed));
         Ok(())
     }
 
@@ -354,7 +428,7 @@ impl PcieEnumterator {
         let bridge_depth = endpoint.bridge_depth;
         let endpoint = endpoint.endpoint;
         let address = endpoint.address();
-        if self.probed.contains(&address) {
+        if self.probed.contains_key(&address) {
             return Ok(());
         }
         // The enumerated endpoint and its root are the same controller, so the
@@ -442,16 +516,17 @@ impl PcieEnumterator {
             desc.irq_parent = self.ctrl.descriptor().irq_parent;
 
             let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
+            let device_id = desc.device_id();
             let plat_dev = PlatformDevice::new(desc);
             match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, route)) {
                 Ok(_) => {
-                    self.probed.insert(address);
+                    self.probed.insert(address, Some(device_id));
                     return Ok(());
                 }
                 Err(e) if endpoint.0.is_none() => {
                     // The driver took ownership before failing. It may have
                     // quarantined resources, so no later probe may reuse it.
-                    self.probed.insert(address);
+                    self.probed.insert(address, None);
                     return Err(ProbeError::from(e));
                 }
                 Err(e) => match e {

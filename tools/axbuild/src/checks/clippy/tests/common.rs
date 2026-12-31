@@ -175,7 +175,7 @@ pub(super) fn metadata_for_packages(packages: &[Package]) -> Metadata {
 }
 
 pub(super) fn expand(packages: &[Package]) -> Vec<ClippyCheck> {
-    expand_clippy_checks(packages, &metadata_for_packages(packages))
+    expand_clippy_checks(packages, &[], &metadata_for_packages(packages))
         .expect("test package clippy checks should expand")
 }
 

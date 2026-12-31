@@ -346,6 +346,25 @@ impl BlockRuntime {
             .is_none_or(|runtime| runtime.can_drain())
     }
 
+    /// Checks that the platform's only admitted device is the exact disk
+    /// backing `root` and can participate in terminal shutdown. No submission
+    /// gate is closed here; the terminal transition must still drain it.
+    pub fn root_handoff_supported(root: &Arc<DeviceRef>, device_id: u64) -> bool {
+        BLOCK_RUNTIME
+            .get()
+            .is_some_and(|runtime| runtime.can_handoff_root(root, device_id))
+    }
+
+    fn can_handoff_root(&self, root: &Arc<DeviceRef>, device_id: u64) -> bool {
+        let [device] = self.devices() else {
+            return false;
+        };
+        self.groups.is_empty()
+            && Arc::ptr_eq(device, root)
+            && device.handoff_device_id == Some(device_id)
+            && self.can_drain()
+    }
+
     fn can_drain(&self) -> bool {
         self.startup_retained.lock_irqsave().is_empty()
             && (self.devices.is_empty() || !request_cannot_block())
@@ -1218,6 +1237,7 @@ pub fn release_block_irqs_for_passthrough() -> BlockResult<usize> {
 /// explicit volume lease or an exclusive maintenance transaction.
 pub struct DeviceRef {
     inner: Arc<DeviceInner>,
+    handoff_device_id: Option<u64>,
 }
 
 impl Drop for DeviceRef {
@@ -1453,6 +1473,7 @@ impl DeviceRef {
         group_owner: Option<Arc<GroupOwnerLink>>,
     ) -> Result<Arc<Self>, StartFailure> {
         let info = controller.device_info();
+        let handoff_device_id = controller.handoff_device_id();
         let max_io_queues = controller.max_io_queues().min(MAX_RUNTIME_HCTX);
         if max_io_queues == 0 {
             return Err(StartFailure::clean(BlkError::NotSupported));
@@ -1510,7 +1531,10 @@ impl DeviceRef {
             .map_err(|_| StartFailure::clean(BlkError::NoMemory))?;
         *inner.controller_thread.lock_irqsave() = Some(thread);
 
-        let handle = Arc::new(Self { inner });
+        let handle = Arc::new(Self {
+            inner,
+            handoff_device_id,
+        });
         let state = match handle
             .inner
             .controller

@@ -104,23 +104,13 @@ pub(super) fn run() {
 
     let mut window = allocate(kexec::WINDOW_SIZE / PAGE_SIZE, kexec::WINDOW_ALIGN);
     window.zero();
-    let jump = allocate(1, PAGE_SIZE);
-    let start = kexec_trampoline as *const () as usize;
-    let len = (__kexec_trampoline_end as *const () as usize)
-        .checked_sub(start)
-        .unwrap();
-    assert!((1..=PAGE_SIZE).contains(&len));
-    // SAFETY: the assembly places the end marker immediately after the code.
-    let code = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
-    let jump_segment = segment(&jump);
-    // SAFETY: the allocation is exclusively owned and page-aligned; the copy
-    // stays within the single requested page.
-    unsafe {
-        core::ptr::copy_nonoverlapping(code.as_ptr(), jump_segment.virtual_start.as_mut_ptr(), len);
-    }
+    let mut jump = allocate(1, PAGE_SIZE);
+    jump.zero();
+    let stub_paddr = segment(&jump).physical_start;
+    let trampoline = kexec::Trampoline::prepare(pages_mut(&mut jump), stub_paddr.as_usize())
+        .expect("prepare the warm entry on the boot CPU");
     let stub = range(&jump);
     let slot = range(&window);
-    let stub_paddr = jump_segment.physical_start;
     record.prepare_memory_map(slot, stub, None).unwrap();
 
     let table = ax_mm::HandoffPageTable::prepare(stub_paddr).unwrap();
@@ -182,66 +172,8 @@ pub(super) fn run() {
             {
                 ax_cpu::mmu::write_user_page_table(identity.root());
                 ax_cpu::mmu::flush_tlb(None);
-                let branch: extern "C" fn(usize, usize) -> ! =
-                    core::mem::transmute(stub_paddr.as_usize());
-                branch(record.entry as usize, slot.start as usize);
             }
-            #[cfg(target_arch = "riscv64")]
-            {
-                let branch: extern "C" fn(usize, usize, usize) -> ! =
-                    core::mem::transmute(stub_paddr.as_usize());
-                branch(
-                    record.entry as usize,
-                    slot.start as usize,
-                    someboot::smp::cpu_idx_to_id(0).unwrap(),
-                );
-            }
+            trampoline.enter(record.entry, slot.start);
         })
     }
-}
-
-unsafe extern "C" {
-    fn __kexec_trampoline_end();
-}
-
-#[cfg(target_arch = "riscv64")]
-#[unsafe(naked)]
-unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize, _hart: usize) -> ! {
-    core::arch::naked_asm!(
-        // Runs at its identity address with the old kernel page table still
-        // active, then drops translation in place and enters the physical
-        // target. a0 = entry, a1 = boot info, a2 = hart ID.
-        "csrci sstatus, 2",
-        "csrw sie, zero",
-        "mv t0, a0",
-        "mv a0, a2",
-        "csrw satp, zero",
-        "sfence.vma zero, zero",
-        "jr t0",
-        ".global __kexec_trampoline_end",
-        "__kexec_trampoline_end:",
-    )
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize) -> ! {
-    core::arch::naked_asm!(
-        // x0 = entry, x1 = boot info. Disable translation in place at the
-        // identity address, then branch to the physical target.
-        "msr daifset, #0xf",
-        "mov x9, x0",
-        "mov x0, x1",
-        "mrs x10, sctlr_el1",
-        "bic x10, x10, #(1 << 0)",
-        "bic x10, x10, #(1 << 2)",
-        "bic x10, x10, #(1 << 12)",
-        "msr sctlr_el1, x10",
-        "isb",
-        "ic iallu",
-        "dsb sy",
-        "br x9",
-        ".global __kexec_trampoline_end",
-        "__kexec_trampoline_end:",
-    )
 }

@@ -208,6 +208,7 @@ impl Location {
             .as_dir()?
             .create_authorized_in(txn, name, spec, attr, || {
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                policy.check_create(self, spec)?;
                 self.mountpoint.reserve_namespace_write()
             }))
     }
@@ -246,6 +247,7 @@ impl Location {
                 }
                 policy.check_hard_link(source)?;
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                policy.check_link(source, self)?;
                 Ok(admission)
             }))
     }
@@ -353,12 +355,15 @@ impl Location {
             |from, to, no_op| {
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
                 policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
+                let from_loc = self.wrap(from.clone());
+                let to_loc = to.map(|entry| target_dir.wrap(entry.clone()));
                 if !no_op {
-                    policy.check_sticky_delete(self, &self.wrap(from.clone()))?;
-                    if let Some(to) = to {
-                        policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
+                    policy.check_sticky_delete(self, &from_loc)?;
+                    if let Some(to_loc) = &to_loc {
+                        policy.check_sticky_delete(target_dir, to_loc)?;
                     }
                 }
+                policy.check_rename(self, &from_loc, target_dir, to_loc.as_ref(), options)?;
                 self.mountpoint.reserve_namespace_write()
             },
         )

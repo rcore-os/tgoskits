@@ -52,8 +52,9 @@ fn default_mode_selects_every_workspace_package() {
     )
     .unwrap();
 
-    assert!(resolved.iter().any(|pkg| pkg.name == "alpha"));
-    assert!(resolved.iter().any(|pkg| pkg.name == "beta"));
+    assert!(resolved.check.is_empty());
+    assert!(resolved.lint.iter().any(|pkg| pkg.name == "alpha"));
+    assert!(resolved.lint.iter().any(|pkg| pkg.name == "beta"));
 }
 
 #[test]
@@ -76,8 +77,9 @@ fn unavailable_since_ref_falls_back_to_every_workspace_package() {
     let resolved =
         resolve_requested_packages(&clippy_args, root.path(), &metadata, &packages).unwrap();
 
-    assert!(resolved.iter().any(|pkg| pkg.name == "alpha"));
-    assert!(resolved.iter().any(|pkg| pkg.name == "beta"));
+    assert!(resolved.check.is_empty());
+    assert!(resolved.lint.iter().any(|pkg| pkg.name == "alpha"));
+    assert!(resolved.lint.iter().any(|pkg| pkg.name == "beta"));
 }
 
 #[test]
@@ -101,8 +103,8 @@ fn package_selection_overrides_default_workspace_selection() {
     )
     .unwrap();
 
-    assert!(resolved.iter().any(|pkg| pkg.name == "beta"));
-    assert!(resolved.iter().all(|pkg| pkg.name != "alpha"));
+    assert!(resolved.lint.iter().any(|pkg| pkg.name == "beta"));
+    assert!(resolved.lint.iter().all(|pkg| pkg.name != "alpha"));
 }
 
 #[test]
@@ -133,7 +135,7 @@ fn unsupported_packages_are_filtered_from_generic_clippy() {
     )
     .unwrap();
 
-    let filtered = skip_unsupported_packages(resolved);
+    let filtered = skip_unsupported_packages(resolved.lint);
 
     assert!(filtered.iter().any(|package| package.name == "alpha"));
     assert!(filtered.iter().any(|package| package.name == "axvisor"));

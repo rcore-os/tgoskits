@@ -13,6 +13,7 @@ use super::{
 
 pub(super) fn expand_clippy_checks(
     packages: &[Package],
+    affected_roots: &[Package],
     metadata: &Metadata,
 ) -> anyhow::Result<Vec<ClippyCheck>> {
     let mut checks = Vec::new();
@@ -54,15 +55,9 @@ pub(super) fn expand_clippy_checks(
             .cloned()
             .collect::<BTreeSet<_>>();
         features.retain(|feature| !host_only_features.contains(feature));
-        let targets = docs_rs_targets(package);
-        let target_iter = if targets.is_empty() {
-            vec![None]
-        } else {
-            targets.into_iter().map(Some).collect()
-        };
         let env = clippy_env(package);
 
-        for target in target_iter {
+        for target in package_targets(package) {
             checks.push(ClippyCheck {
                 package: package.name.to_string(),
                 kind: ClippyCheckKind::Base,
@@ -116,5 +111,24 @@ pub(super) fn expand_clippy_checks(
         }
     }
 
+    for root in affected_roots {
+        for target in package_targets(root) {
+            checks.push(ClippyCheck {
+                package: root.name.to_string(),
+                kind: ClippyCheckKind::Integration,
+                target,
+                env: clippy_env(root),
+            });
+        }
+    }
     Ok(checks)
+}
+
+fn package_targets(package: &Package) -> Vec<Option<String>> {
+    let targets = docs_rs_targets(package);
+    if targets.is_empty() {
+        vec![None]
+    } else {
+        targets.into_iter().map(Some).collect()
+    }
 }

@@ -278,6 +278,28 @@ impl PidNamespace {
         ))
     }
 
+    /// Whole-machine transitions are restricted to the initial PID namespace.
+    #[cfg(starry_kexec)]
+    pub(crate) fn is_initial(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// Require a single published user task in the entire PID tree. A clone
+    /// in progress also occupies a slot in the initial namespace. Retained
+    /// identities conservatively block handoff until they are released.
+    #[cfg(starry_kexec)]
+    pub(crate) fn has_only_init_task(&self) -> bool {
+        let _publication = PUBLICATION_GATE.lock_irqsave();
+        let state = self.state.lock_irqsave();
+        self.is_initial()
+            && state.lifecycle == PidNamespaceLifecycle::Active
+            && state.by_number.len() == 1
+            && state.by_number.values().next().is_some_and(|slot| {
+                slot.state == PidSlotState::Published
+                    && Some(slot.identity_id) == state.init_identity
+            })
+    }
+
     /// The immutable user namespace governing this PID namespace.
     pub(crate) fn user_namespace(&self) -> &UserNamespaceRef {
         &self.owner

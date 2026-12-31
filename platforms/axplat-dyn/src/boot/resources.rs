@@ -74,6 +74,15 @@ impl BootIf for BootResources {
         somehal::reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len))
     }
 
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    fn uspace_handoff_device() -> Option<u64> {
+        if someboot::firmware_system_table().is_some() || someboot::rsdp_addr_phys().is_some() {
+            return None;
+        }
+        let device = crate::drivers::handoff::root_device(rdrive::fdt_ref()?)?;
+        Some(device.into())
+    }
+
     unsafe fn complete_kexec_boot_takeover(transfer: fn(PhysicalRange) -> bool) {
         // SAFETY: BootIf requires the new CPU state and exclusive boot phase.
         // Someboot verifies each retired range before offering it once.

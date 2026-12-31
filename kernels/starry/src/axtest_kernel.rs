@@ -28,24 +28,9 @@ fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
 }
 
 fn init_kernel_test_services() {
-    // Capture the permanent kernel root before any user-capable test thread can
-    // leave a borrowed user root active under lazy MM.
-    KERNEL_TEST_PAGE_TABLE_ROOT.init_once(ax_cpu::mmu::read_kernel_page_table());
     cgroup::init();
     stop_machine::init();
     trap::init_handlers();
-}
-
-static KERNEL_TEST_PAGE_TABLE_ROOT: ax_lazyinit::LazyInit<ax_cpu::PhysAddr> =
-    ax_lazyinit::LazyInit::new();
-
-/// Returns the permanent kernel page-table root recorded before KTest runs.
-///
-/// Only test contexts that never enter user mode may pass this root to
-/// `TaskAddressSpace::new`.
-#[cfg(axtest)]
-pub(crate) fn kernel_test_page_table_root() -> ax_cpu::PhysAddr {
-    *KERNEL_TEST_PAGE_TABLE_ROOT
 }
 
 #[axtest::tests(setup = init_kernel_test_services)]
