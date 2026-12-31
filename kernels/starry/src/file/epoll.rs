@@ -706,7 +706,7 @@ impl InterestWaker {
 pub(super) struct EpollInner {
     interests: RawSpinLock<HashMap<EntryKey, Arc<EpollInterest>>>,
     pub(super) topology: EpollTopology,
-    ready_queue: RawSpinLock<VecDeque<Weak<EpollInterest>>>,
+    ready_queue: RawSpinLock<VecDeque<ReadyEntry>>,
     /// Task-context owner of this instance's scan/delivery/control
     /// transaction. `has_ready_events`, `poll_events_with`, ADD/MOD/DEL and the
     /// task-context registration refresh all run under this guard, so at most
@@ -719,6 +719,12 @@ pub(super) struct EpollInner {
     scan_lock: std::sync::Mutex<()>,
     poll_ready: PollSet,
     pending_wakes: AtomicUsize,
+    /// Nesting depth of in-flight wake delivery. A waker callback re-enters
+    /// this epoll through its collect scan; a nested delivery would consume
+    /// exclusive waiters before the current publish wave finished enqueuing
+    /// its interests. Nested calls accumulate into `pending_wakes` and the
+    /// outermost delivery owns the fan-out.
+    wake_delivery_depth: AtomicUsize,
     notify_state: AtomicUsize,
     notify_next: AtomicPtr<EpollInner>,
 }
@@ -733,6 +739,34 @@ enum ReadyEnqueue {
     /// A scan owns the interest, so the readiness was recorded for it to queue
     /// the interest for the next wait.
     Noted,
+}
+
+/// A ready-queue slot. `rearmed` marks a candidate linked back after a
+/// scan visited it (level-triggered re-arm, merged notifications, and
+/// candidates preserved for another context); slots without it are
+/// unvisited. The queue keeps every unvisited slot ahead of every
+/// re-armed one, so claim order always visits fresh readiness before
+/// re-armed candidates, exactly as `poll_events_with_locked` documents.
+#[derive(Clone)]
+struct ReadyEntry {
+    interest: Weak<EpollInterest>,
+    rearmed: bool,
+}
+
+impl ReadyEntry {
+    fn fresh(interest: Weak<EpollInterest>) -> Self {
+        Self {
+            interest,
+            rearmed: false,
+        }
+    }
+
+    fn rearmed(interest: Weak<EpollInterest>) -> Self {
+        Self {
+            interest,
+            rearmed: true,
+        }
+    }
 }
 
 /// Outcome of taking the next candidate from the ready queue.
@@ -779,6 +813,7 @@ impl Default for EpollInner {
             scan_lock: std::sync::Mutex::new(()),
             poll_ready: PollSet::new(),
             pending_wakes: AtomicUsize::new(0),
+            wake_delivery_depth: AtomicUsize::new(0),
             notify_state: AtomicUsize::new(0),
             notify_next: AtomicPtr::new(ptr::null_mut()),
         }
@@ -1091,7 +1126,15 @@ impl EpollInner {
             queue.len() < queue.capacity(),
             "epoll ready queue capacity is reserved for every registered interest"
         );
-        queue.push_back(Arc::downgrade(interest));
+        // Unvisited slots claim ahead of re-armed ones: insert before the
+        // first re-armed slot so a candidate re-linked mid-burst cannot be
+        // re-claimed ahead of readiness published after that link.
+        let entry = ReadyEntry::fresh(Arc::downgrade(interest));
+        let at = queue
+            .iter()
+            .position(|slot| slot.rearmed)
+            .unwrap_or(queue.len());
+        queue.insert(at, entry);
         ReadyEnqueue::Enqueued
     }
 
@@ -1114,11 +1157,11 @@ impl EpollInner {
             };
             // Upgrading under the queue lock could drop the last reference to
             // an epoll interest, whose destructor may sleep.
-            let Some(interest) = head.upgrade() else {
+            let Some(interest) = head.interest.upgrade() else {
                 let mut queue = self.ready_queue.lock_irqsave();
                 if queue
                     .front()
-                    .is_some_and(|front| Weak::ptr_eq(front, &head))
+                    .is_some_and(|front| Weak::ptr_eq(&front.interest, &head.interest))
                 {
                     queue.pop_front();
                     return ReadyClaim::Skipped;
@@ -1129,7 +1172,7 @@ impl EpollInner {
                 let mut queue = self.ready_queue.lock_irqsave();
                 if !queue
                     .front()
-                    .is_some_and(|front| Weak::ptr_eq(front, &head))
+                    .is_some_and(|front| Weak::ptr_eq(&front.interest, &head.interest))
                 {
                     // A publisher replaced the entry; re-read the head instead
                     // of processing a stale snapshot.
@@ -1175,8 +1218,12 @@ impl EpollInner {
         );
         let entry = Arc::downgrade(interest);
         match position {
-            LinkPosition::Front => queue.push_front(entry),
-            LinkPosition::Tail => queue.push_back(entry),
+            // Front restores the original FIFO position of a ready or
+            // failed candidate: it is still unvisited.
+            LinkPosition::Front => queue.push_front(ReadyEntry::fresh(entry)),
+            // Tail lands behind every unvisited entry, per LinkPosition's
+            // contract.
+            LinkPosition::Tail => queue.push_back(ReadyEntry::rearmed(entry)),
         }
         link
     }
@@ -1201,7 +1248,7 @@ impl EpollInner {
                     queue.len() < queue.capacity(),
                     "epoll ready queue capacity is reserved for every registered interest"
                 );
-                queue.push_back(Arc::downgrade(interest));
+                queue.push_back(ReadyEntry::rearmed(Arc::downgrade(interest)));
                 true
             }
             _ => false,
@@ -1241,19 +1288,36 @@ impl EpollInner {
         // fan-out is not safe. Routing task-context wakes through it made
         // every readiness delivery wait for the worker to be scheduled, which
         // showed up as multi-second `epoll_wait` latencies under load.
-        if !ax_irq::in_irq_context() {
-            self.wake_ready_waiters(published);
+        //
+        // Fan-out is batched per wake wave. A waker callback re-enters this
+        // epoll through its collect scan and links claimed candidates back;
+        // fanning out from that nested point would consume exclusive waiters
+        // while the current publish wave is still enqueuing its interests, so
+        // one interest could be delivered twice and another never. Nested
+        // calls therefore only accumulate into `pending_wakes`; the outermost
+        // delivery fans the accumulated batch out in one round.
+        self.pending_wakes.fetch_add(published, Ordering::SeqCst);
+        if ax_irq::in_irq_context() {
+            #[cfg(not(all(test, not(axtest))))]
+            if self.notify_state.fetch_or(NOTIFY_QUEUED, Ordering::SeqCst) & NOTIFY_QUEUED == 0 {
+                Arc::clone(self).queue_notify();
+            }
             return;
         }
-
-        // Keep the count-before-CAS and clear-before-swap pairs in one order:
-        // a producer that observes an already queued node must have its count
-        // included in that worker's swap, or another node will be queued.
-        self.pending_wakes.fetch_add(published, Ordering::SeqCst);
-        #[cfg(not(all(test, not(axtest))))]
-        if self.notify_state.fetch_or(NOTIFY_QUEUED, Ordering::SeqCst) & NOTIFY_QUEUED == 0 {
-            Arc::clone(self).queue_notify();
+        if self.wake_delivery_depth.fetch_add(1, Ordering::SeqCst) == 0 {
+            let batched = self.pending_wakes.swap(0, Ordering::SeqCst);
+            self.wake_ready_waiters(batched);
+        } else {
+            // The outermost delivery owns this wave's fan-out. Anything
+            // enqueued by collect scans during that fan-out stays pending for
+            // the next delivery point (scan tail, `flush_ready_waiters`, or
+            // the notification worker).
+            #[cfg(not(all(test, not(axtest))))]
+            if self.notify_state.fetch_or(NOTIFY_QUEUED, Ordering::SeqCst) & NOTIFY_QUEUED == 0 {
+                Arc::clone(self).queue_notify();
+            }
         }
+        self.wake_delivery_depth.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Hands a poll callback's strong reference to the notification worker,
@@ -1376,10 +1440,10 @@ impl EpollInner {
         let mut queue = self.ready_queue.lock_irqsave();
         let mut removed = false;
         queue.retain(|entry| {
-            if entry.strong_count() == 0 {
+            if entry.interest.strong_count() == 0 {
                 return false;
             }
-            if Weak::ptr_eq(entry, &target) {
+            if Weak::ptr_eq(&entry.interest, &target) {
                 removed = true;
                 return false;
             }
@@ -1634,7 +1698,7 @@ impl Epoll {
         let queue = self.inner.ready_queue.lock_irqsave();
         let entries = queue
             .iter()
-            .filter(|entry| Weak::ptr_eq(entry, &target))
+            .filter(|entry| Weak::ptr_eq(&entry.interest, &target))
             .count();
         (entries, interest.is_in_queue())
     }
@@ -1792,7 +1856,7 @@ impl Epoll {
             let _scan = lock_epoll_scan(&self.inner, 0);
             self.poll_events_with_locked(max_events, put_event)
         };
-        self.inner.wake_ready_waiters(outcome.1);
+        self.inner.defer_ready_waiters(outcome.1);
         outcome.0
     }
 
@@ -1811,7 +1875,7 @@ impl Epoll {
                 Err(err) => (Err(err), 0),
             }
         };
-        self.inner.wake_ready_waiters(outcome.1);
+        self.inner.defer_ready_waiters(outcome.1);
         outcome.0
     }
 

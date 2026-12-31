@@ -59,6 +59,7 @@ pub(super) fn epoll_add_test_barrier() {
 
 #[cfg(all(test, axtest))]
 fn concurrent_reverse_add_is_serialized_for_test() -> bool {
+    bind_test_cpu_area();
     let left = Arc::new(Epoll::new());
     let right = Arc::new(Epoll::new());
     let results = Arc::new(RawSpinLock::new([None, None]));
@@ -119,6 +120,7 @@ impl Wake for DeferredWakeWaiter {
 
 #[cfg(all(test, axtest))]
 fn epoll_notify_worker_flushes_deferred_wake_for_test() -> bool {
+    bind_test_cpu_area();
     // The worker registers its first wait only after it is scheduled. Waiting
     // for that readiness removes the startup race that could otherwise let the
     // notification land before the worker is ready to consume it.
@@ -285,6 +287,7 @@ impl Pollable for NestedChildFile {
 /// scheduling, barriers, or repetition are involved.
 #[cfg(all(test, axtest))]
 fn nested_child_last_ref_drops_outside_topology_lock_for_test() -> bool {
+    bind_test_cpu_area();
     // The lock-held sampler must observe a real acquisition, otherwise the
     // final assertion would be vacuous.
     {
@@ -352,6 +355,7 @@ fn nested_child_last_ref_drops_outside_topology_lock_for_test() -> bool {
 /// above; no scheduling, barriers, or repetition are involved.
 #[cfg(all(test, axtest))]
 fn scanned_child_last_ref_drops_outside_topology_lock_for_test() -> bool {
+    bind_test_cpu_area();
     // The lock-held sampler must observe a real acquisition, otherwise the
     // final assertion would be vacuous.
     {
@@ -464,6 +468,7 @@ fn reset_entry_key_upgrade_observation_for_test() {
 
 #[cfg(all(test, axtest))]
 fn entry_key_upgraded_under_topology_lock_for_test() -> bool {
+    bind_test_cpu_area();
     ENTRY_KEY_UPGRADE_UNDER_TOPOLOGY_LOCK.load(Ordering::Acquire)
 }
 
@@ -603,6 +608,7 @@ fn classified_file_survives_interest_construction_for_test(
 /// locks are held, even when its interest construction is the last reference.
 #[cfg(all(test, axtest))]
 fn modify_classified_file_last_ref_drops_outside_locks_for_test() -> bool {
+    bind_test_cpu_area();
     classified_file_survives_interest_construction_for_test(
         |epoll, file| {
             epoll
@@ -621,6 +627,7 @@ fn modify_classified_file_last_ref_drops_outside_locks_for_test() -> bool {
 /// locks are held, even when its interest construction is the last reference.
 #[cfg(all(test, axtest))]
 fn add_classified_file_last_ref_drops_outside_locks_for_test() -> bool {
+    bind_test_cpu_area();
     classified_file_survives_interest_construction_for_test(
         |_epoll, _file| true,
         |epoll, file_weak| epoll.add_parked_file_for_test(6, file_weak, 0x66).is_ok(),
@@ -829,6 +836,7 @@ impl PollSource for HandoffSource {
 /// worker, so the destructor must run in the worker's thread.
 #[cfg(all(test, axtest))]
 fn callback_releases_last_reference_in_notify_worker_for_test() -> bool {
+    bind_test_cpu_area();
     if !super::epoll::wait_epoll_notify_worker_ready() {
         warn!("epoll-notify worker never reached its wait loop before the handoff test");
         return false;
@@ -1125,8 +1133,44 @@ impl Pollable for WakeDuringRegisterFile {
     }
 }
 
+/// In-kernel axtest runs get every CPU area bound by boot initialization; this
+/// hook exists so readiness paths can request the binding uniformly.
+#[cfg(all(test, axtest))]
+fn bind_test_cpu_area() {}
+
+/// Host std tests run on plain OS threads with no bound CPU-local area, while
+/// the readiness publish path queries `ax_irq::in_irq_context()`, whose
+/// contract requires an installed CPU area on the calling thread. Initialize
+/// the host per-CPU layout and install CPU 0's area on the calling thread
+/// before touching any readiness publish or drop path.
+#[cfg(all(test, not(axtest)))]
+fn bind_test_cpu_area() {
+    use core::num::NonZeroU32;
+
+    std::thread_local! {
+        static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    BOUND.with(|bound| {
+        if bound.get() {
+            return;
+        }
+        bound.set(true);
+        // A bare CPU-area prefix would leave every typed per-CPU object
+        // uninitialized and out of range for symbol-offset lookups; the
+        // layout initializer constructs those objects in each allocated area.
+        ax_percpu::host_test::initialize(NonZeroU32::new(1).unwrap())
+            .expect("host per-CPU layout must initialize once per process");
+        let cpu0 =
+            ax_percpu::area(ax_percpu::CpuIndex::try_from(0).unwrap()).expect("CPU 0 must exist");
+        // SAFETY: the host-test allocation remains live until process shutdown,
+        // and this test thread models offline CPU 0 and never migrates.
+        unsafe { cpu_local::install_cpu_area(cpu0.cpu_area().unwrap()) }.unwrap();
+    });
+}
+
 #[cfg(all(test, not(axtest)))]
 fn wake_during_registration_is_deferred_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Arc::new(Epoll::new());
     let target = WakeDuringRegisterFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1153,6 +1197,7 @@ fn wake_during_registration_is_deferred_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn level_aliases_are_both_delivered_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Arc::new(Epoll::new());
     let target = ReadyFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1188,6 +1233,7 @@ fn level_aliases_are_both_delivered_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn exclusive_aliases_publish_only_one_interest_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = ReadyFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1211,6 +1257,7 @@ fn exclusive_aliases_publish_only_one_interest_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn edge_readiness_requires_a_new_notification_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = ReadyFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1232,6 +1279,7 @@ fn edge_readiness_requires_a_new_notification_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn edge_callback_does_not_reenter_target_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = CallbackBoundaryFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1247,6 +1295,7 @@ fn edge_callback_does_not_reenter_target_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn level_callback_does_not_reenter_target_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = CallbackBoundaryFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1320,6 +1369,7 @@ impl Pollable for ReadyDuringRegisterFile {
 
 #[cfg(all(test, not(axtest)))]
 fn epoll_requeues_readiness_observed_during_rearm_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let file = Arc::new(ReadyDuringRegisterFile::new());
     let file_like: Arc<dyn FileLike> = file.clone();
@@ -1469,6 +1519,7 @@ impl Pollable for CountedFile {
 
 #[cfg(all(test, not(axtest)))]
 fn armed_lease_survives_repeated_waits_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let source = CountedSource::new();
     let target = CountedFile::new(false, &source);
@@ -1490,6 +1541,7 @@ fn armed_lease_survives_repeated_waits_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn notified_lease_is_registered_again_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let source = CountedSource::new();
     let target = CountedFile::new(false, &source);
@@ -1513,6 +1565,7 @@ fn notified_lease_is_registered_again_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn one_shot_queued_by_recheck_releases_its_lease_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let source = CountedSource::new();
     let target = CountedFile::new(true, &source);
@@ -1532,6 +1585,7 @@ fn one_shot_queued_by_recheck_releases_its_lease_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn closed_file_releases_its_armed_lease_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let source = CountedSource::new();
     let target = CountedFile::new(false, &source);
@@ -1643,6 +1697,7 @@ impl Pollable for FlappingReadyFile {
 
 #[cfg(all(test, not(axtest)))]
 fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Arc::new(Epoll::new());
     let target = FlappingReadyFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -1704,6 +1759,7 @@ fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bo
 
 #[cfg(all(test, not(axtest)))]
 fn concurrent_stale_cleaners_keep_ready_queue_invariants_for_test() -> bool {
+    bind_test_cpu_area();
     const ROUNDS: usize = 64;
 
     let epoll = Arc::new(Epoll::new());
@@ -1724,6 +1780,7 @@ fn concurrent_stale_cleaners_keep_ready_queue_invariants_for_test() -> bool {
         let epoll = Arc::clone(&epoll);
         let barrier = Arc::clone(&barrier);
         workers.push(std::thread::spawn(move || {
+            bind_test_cpu_area();
             for _ in 0..ROUNDS {
                 barrier.wait();
                 let _ = epoll.inner.has_ready_events();
@@ -1735,6 +1792,7 @@ fn concurrent_stale_cleaners_keep_ready_queue_invariants_for_test() -> bool {
         let target = Arc::clone(&target);
         let barrier = Arc::clone(&barrier);
         workers.push(std::thread::spawn(move || {
+            bind_test_cpu_area();
             for _ in 0..ROUNDS {
                 barrier.wait();
                 target.make_stale();
@@ -1773,6 +1831,7 @@ fn concurrent_stale_cleaners_keep_ready_queue_invariants_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
+    bind_test_cpu_area();
     const INTERESTS: usize = 64;
 
     let epoll = Epoll::new();
@@ -1829,6 +1888,7 @@ fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn ready_queue_capacity_holds_every_recorded_interest_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let targets: Vec<Arc<FlappingReadyFile>> = (0..4).map(|_| FlappingReadyFile::new()).collect();
     for (index, target) in targets.iter().enumerate() {
@@ -1883,6 +1943,7 @@ fn ready_queue_capacity_holds_every_recorded_interest_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn stale_ready_queue_walk_keeps_live_entries_in_place_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let stale = FlappingReadyFile::new();
     let live = FlappingReadyFile::new();
@@ -1909,6 +1970,7 @@ fn stale_ready_queue_walk_keeps_live_entries_in_place_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn ready_scan_rotates_unvisited_entries_behind_level_triggered_ones_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let mut targets = Vec::new();
     for index in 0..3 {
@@ -1961,6 +2023,7 @@ fn ready_scan_rotates_unvisited_entries_behind_level_triggered_ones_for_test() -
 
 #[cfg(all(test, not(axtest)))]
 fn failed_event_delivery_requeues_the_claimed_interest_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = FlappingReadyFile::new();
     target.make_ready();
@@ -2159,6 +2222,7 @@ impl CopyGate {
 
 #[cfg(all(test, not(axtest)))]
 fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
+    bind_test_cpu_area();
     use std::{sync::mpsc, time::Duration};
 
     let epoll = Arc::new(Epoll::new());
@@ -2173,12 +2237,16 @@ fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
     }
     target.arm_next_poll();
     let epoll_a = Arc::clone(&epoll);
-    let a = std::thread::spawn(move || epoll_a.inner.has_ready_events());
+    let a = std::thread::spawn(move || {
+        bind_test_cpu_area();
+        epoll_a.inner.has_ready_events()
+    });
     target.wait_poll_entered();
 
     let epoll_b = Arc::clone(&epoll);
     let (sender, receiver) = mpsc::channel();
     let b = std::thread::spawn(move || {
+        bind_test_cpu_area();
         let _ = sender.send(epoll_b.inner.has_ready_events());
     });
     // A second query must wait for A's scan ownership instead of observing an
@@ -2200,6 +2268,7 @@ fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
+    bind_test_cpu_area();
     use std::{sync::mpsc, time::Duration};
 
     let epoll = Arc::new(Epoll::new());
@@ -2217,6 +2286,7 @@ fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
     let epoll_delivery = Arc::clone(&epoll);
     let gate = Arc::clone(&copy_gate);
     let delivery = std::thread::spawn(move || {
+        bind_test_cpu_area();
         let mut delivered = None;
         let result = epoll_delivery.poll_events_with(1, |_index, event| {
             let _ = entered_sender.send(());
@@ -2238,6 +2308,7 @@ fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
     let epoll_query = Arc::clone(&epoll);
     let (sender, receiver) = mpsc::channel();
     let query = std::thread::spawn(move || {
+        bind_test_cpu_area();
         let _ = sender.send(epoll_query.inner.has_ready_events());
     });
     // The delivery owns the candidate while it is in the user-copy window; a
@@ -2261,6 +2332,7 @@ fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn callback_during_claimed_scan_keeps_tail_candidate_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Arc::new(Epoll::new());
     let target = GatedReadyFile::new();
     target.make_ready();
@@ -2277,7 +2349,10 @@ fn callback_during_claimed_scan_keeps_tail_candidate_for_test() -> bool {
     target.make_stale();
     target.arm_next_poll();
     let epoll_scan = Arc::clone(&epoll);
-    let scan = std::thread::spawn(move || epoll_scan.inner.has_ready_events());
+    let scan = std::thread::spawn(move || {
+        bind_test_cpu_area();
+        epoll_scan.inner.has_ready_events()
+    });
     target.wait_poll_entered();
     // A notification lands while the candidate is claimed: it must merge into
     // the ownership state instead of being dropped or duplicating the entry.
@@ -2293,6 +2368,7 @@ fn callback_during_claimed_scan_keeps_tail_candidate_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn query_after_edge_delivery_reports_no_stale_readiness_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = GatedReadyFile::new();
     let target_file: Arc<dyn FileLike> = target.clone();
@@ -2313,6 +2389,7 @@ fn query_after_edge_delivery_reports_no_stale_readiness_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn oneshot_delivery_disables_until_mod_rearms_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = GatedReadyFile::new();
     target.make_ready();
@@ -2341,6 +2418,7 @@ fn oneshot_delivery_disables_until_mod_rearms_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn failed_event_copy_restores_candidate_at_front_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let first = FlappingReadyFile::new();
     let second = FlappingReadyFile::new();
@@ -2379,6 +2457,7 @@ fn failed_event_copy_restores_candidate_at_front_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn modify_and_delete_replace_queued_candidate_identity_for_test() -> bool {
+    bind_test_cpu_area();
     let epoll = Epoll::new();
     let target = FlappingReadyFile::new();
     target.make_ready();

@@ -39,6 +39,13 @@ fn main() {
         ] {
             println!("cargo::rustc-link-arg=-Wl,--defsym={symbol}=0");
         }
+        // Host-test link needs the CPU-area template layout just like
+        // ax-irq's own tests: without the script the def_percpu storage
+        // sections can precede the template header and every per-CPU
+        // symbol offset lookup fails its range check at runtime.
+        if let Ok(script) = std::env::var("DEP_AX_PERCPU_HOST_SCRIPT") {
+            println!("cargo::rustc-link-arg=-T{script}");
+        }
     }
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
