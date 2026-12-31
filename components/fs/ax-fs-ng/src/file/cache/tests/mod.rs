@@ -274,6 +274,19 @@ impl RegularFileOps for CacheTestFile {
         })
     }
 
+    fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> axfs_ng_vfs::VfsFuture<'_, ()> {
+        Box::pin(async move {
+            let result = self.operate_range(offset, len, operation);
+            asynchronous::suspend_once().await;
+            result
+        })
+    }
+
     fn set_len_async(&self, len: u64) -> axfs_ng_vfs::VfsFuture<'_, ()> {
         Box::pin(async move {
             let result = self.set_len(len);
@@ -2255,6 +2268,24 @@ fn failed_shifted_backing_operation_restores_retired_cache_owners() {
             ),
             Err(VfsError::Io)
         );
+        // Repeat with cancellation after the backend rejected the shift.
+        // Settlement must restore the exact frames, not just their bytes.
+        let address = |pn| cached.pin_cached_page(pn).unwrap().paddr();
+        let original = [address(1), address(2)];
+        let epoch = cached.mapping_epoch();
+        backing.fail_next_range_operation();
+        {
+            let mut failed = core::pin::pin!(cached.operate_range_async(
+                PAGE_SIZE as u64,
+                PAGE_SIZE as u64,
+                FileRangeOperation::CollapseRange
+            ));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            assert!(failed.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(cached.settled_len(), Ok((PAGE_SIZE * 3) as u64));
+        assert_eq!([address(1), address(2)], original);
+        assert_eq!(cached.mapping_epoch(), epoch);
         assert!(cached.is_page_cached(1));
         assert!(cached.is_page_cached(2));
         assert_eq!(cached.len(), (PAGE_SIZE * 3) as u64);

@@ -79,7 +79,7 @@ impl FsContext {
 
     /// Reads through EOF, preserving short successful reads.
     pub async fn read_async(&self, path: impl AsRef<Path>) -> VfsResult<Vec<u8>> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .open_async(self, path)
             .await?
@@ -91,9 +91,7 @@ impl FsContext {
                 .try_reserve(ax_io::DEFAULT_BUF_SIZE)
                 .map_err(|_| VfsError::NoMemory)?;
             result.resize(offset + ax_io::DEFAULT_BUF_SIZE, 0);
-            let count = file
-                .read_at_async(&mut result[offset..], offset as u64)
-                .await?;
+            let count = file.read_async(&mut result[offset..]).await?;
             result.truncate(offset + count);
             if count == 0 {
                 return Ok(result);

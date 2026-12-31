@@ -344,17 +344,21 @@ impl OpenOptions {
                 operations,
             });
         }
-        if always_cache || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)) {
-            if ASYNC {
-                Ok(FileBackend::Cached(
-                    super::CachedFile::get_or_create_async(loc).await?,
-                ))
-            } else {
-                FileBackend::new_cached(loc)
-            }
-        } else {
-            Ok(FileBackend::new_direct(loc))
+        if !always_cache && node_flags.contains(NodeFlags::NON_CACHEABLE) {
+            return Ok(FileBackend::new_direct(loc));
         }
+        // A regular direct open bypasses page data, but participates in
+        // the same inode's dirty-page, EOF and mapping lifetime protocol.
+        let cached = if ASYNC {
+            super::CachedFile::get_or_create_async(loc).await?
+        } else {
+            super::CachedFile::get_or_create(loc)?
+        };
+        Ok(if self.direct && !always_cache {
+            FileBackend::DirectRegular(cached)
+        } else {
+            FileBackend::Cached(cached)
+        })
     }
 
     /// Opens a file at the given [`Location`] using these options.

@@ -94,7 +94,7 @@ impl<'a> CachedRead<'a> {
         capacity: usize,
         scratch: Option<&mut Snapshot<'_>>,
     ) -> VfsResult<Option<Self>> {
-        cached.shared.recover_resize_sync()?;
+        cached.shared.recover_layout_sync()?;
         let end = offset
             .saturating_add(capacity as u64)
             .min(cached.shared.len());
@@ -170,7 +170,7 @@ impl<'a> CachedRead<'a> {
                     // Ordinary buffered readers may wait for a layout mutation;
                     // fault preparation uses the same fill API and retries in MM.
                     let _layout = self.cached.shared.mapping_layout_lock.lock()?;
-                    self.cached.shared.recover_resize_sync()?;
+                    self.cached.shared.recover_layout_sync()?;
                 }
                 Err(VfsError::InvalidInput) if self.cached.len() <= self.current => {
                     self.end = self.current;

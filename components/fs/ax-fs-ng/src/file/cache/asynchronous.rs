@@ -7,16 +7,16 @@ use axfs_ng_vfs::{CachedWriteGuard, VfsError, VfsResult, WritebackPolicy};
 use super::{CacheIo, Ordering, PAGE_SIZE, index::ReadBatch, write::WriteProgress};
 
 impl CacheIo {
-    pub(super) async fn recover_resize(&self) -> VfsResult<()> {
-        if self.shared.resize_pending.load(Ordering::Acquire) {
+    pub(super) async fn recover_layout(&self) -> VfsResult<()> {
+        if self.shared.layout_pending.load(Ordering::Acquire) {
             let _round = self.shared.writeback_lock.reserve().await;
-            self.shared.settle_resize().await?;
+            self.shared.settle_layout().await?;
         }
         Ok(())
     }
 
     pub(crate) async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.recover_resize().await?;
+        self.recover_layout().await?;
         let end = offset.saturating_add(buf.len() as u64).min(self.len());
         if offset >= end {
             return Ok(0);
@@ -57,7 +57,7 @@ impl CacheIo {
                         .load(Ordering::Acquire) =>
                 {
                     let _layout = self.shared.mapping_layout_lock.reserve().await;
-                    self.recover_resize().await?;
+                    self.recover_layout().await?;
                 }
                 Err(VfsError::InvalidInput) if self.len() <= at => break,
                 result => result?,
@@ -77,7 +77,7 @@ impl CacheIo {
     async fn write_async(&self, buf: &[u8], offset: Option<u64>) -> VfsResult<(usize, u64)> {
         let _write = CachedWriteGuard::acquire(self.file.filesystem())?;
         let layout = self.shared.mapping_layout_lock.reserve().await;
-        self.recover_resize().await?;
+        self.recover_layout().await?;
         self.shared.ensure_writeback_owner_active()?;
         let mut progress = WriteProgress {
             end: offset.unwrap_or_else(|| self.len()),

@@ -300,6 +300,27 @@ impl File {
         self.inner.operate_range(offset, len, operation)
     }
 
+    /// Reserves backing storage asynchronously.
+    pub async fn preallocate_async(
+        &self,
+        offset: u64,
+        len: u64,
+        mode: PreallocationMode,
+    ) -> VfsResult<()> {
+        self.operate_range_async(offset, len, FileRangeOperation::Allocate(mode))
+            .await
+    }
+
+    /// Applies a range operation through the selected asynchronous backend.
+    pub async fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.inner.operate_range_async(offset, len, operation).await
+    }
+
     /// Reads bytes at the current cursor and advances it by the number read.
     pub fn read(&mut self, buf: &mut [u8]) -> VfsResult<usize> {
         self.inner.read(buf).map_err(io_error_to_vfs_error)

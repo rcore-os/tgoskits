@@ -70,6 +70,57 @@ fn writeback_cancellation_and_redirty_retain_the_newest_generation() {
 }
 
 #[test]
+fn cancelled_range_preserves_dirty_neighbors_and_refetches_committed_bytes() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![1; 2 * PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        cached.write_at(&[2, 3, 4][..], 0).unwrap();
+        {
+            let mut punch = pin!(cached.operate_range_async(1, 1, FileRangeOperation::PunchHole));
+            assert!(punch.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(cached.dirty_pages_in_range(0, 1).unwrap(), vec![0]);
+        assert_eq!(backing.state.lock().unwrap().physical_data[1], 1);
+        let epoch = cached.mapping_epoch();
+        {
+            let mut punch = pin!(cached.operate_range_async(1, 1, FileRangeOperation::PunchHole));
+            assert!(punch.as_mut().poll(&mut cx).is_pending());
+            assert!(punch.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                &backing.state.lock().unwrap().physical_data[..3],
+                &[2, 0, 4]
+            );
+            assert_eq!(
+                cached.pin_page_or_insert(0).err(),
+                Some(VfsError::ResourceBusy)
+            );
+        }
+        let mut bytes = [0; 3];
+        assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(3));
+        assert_eq!(bytes, [2, 0, 4]);
+        assert!(cached.mapping_epoch() > epoch);
+        {
+            let mut insert = pin!(cached.operate_range_async(
+                0,
+                PAGE_SIZE as u64,
+                FileRangeOperation::InsertRange
+            ));
+            assert!(insert.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            pin!(cached.sync_async(false)).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(cached.len(), (3 * PAGE_SIZE) as u64);
+        assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(3));
+        assert_eq!(bytes, [0; 3]);
+        assert_eq!(cached.read_at(&mut bytes[..], PAGE_SIZE as u64), Ok(3));
+        assert_eq!(bytes, [2, 0, 4]);
+    });
+}
+
+#[test]
 fn cancelled_truncate_settles_before_append_selects_eof() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(vec![1; PAGE_SIZE]));
@@ -143,10 +194,10 @@ fn cancelled_growth_keeps_data_if_and_only_if_backing_eof_was_published() {
                 let mut pending = pin!(cached.write_at_async(b"prefix", 7));
                 // The backend suspends after attempting to change its length.
                 assert!(pending.as_mut().poll(&mut cx).is_pending());
-                assert!(cached.shared.resize_pending.load(Ordering::Acquire));
+                assert!(cached.shared.layout_pending.load(Ordering::Acquire));
             }
             cached.sync(false).unwrap();
-            assert!(!cached.shared.resize_pending.load(Ordering::Acquire));
+            assert!(!cached.shared.layout_pending.load(Ordering::Acquire));
             if !committed {
                 assert_eq!(cached.len(), 0);
                 assert!(!cached.is_page_cached(0));

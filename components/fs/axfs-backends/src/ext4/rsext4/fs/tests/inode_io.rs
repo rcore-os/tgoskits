@@ -39,12 +39,24 @@ fn prepared_ext4_data_preserves_io_mode_and_open_unlinked_identity() {
         let cached_data = FileDataHandle::from_prepared_backing(&cached).unwrap();
         cached_data.write_at(b"cache", 0).unwrap();
         let mut bytes = [0; 5];
-        // Turning Direct into Cached would read the dirty "cache" bytes.
-        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        // Distinguish a real direct read from merely reading a dirty cache
+        // hit. Before the read only the cache has changed. Afterwards the
+        // backing file must contain those bytes without an explicit fsync.
+        assert!(direct_data.cached_mapping().unwrap().is_none());
+        assert!(cached_data.cached_mapping().unwrap().is_some());
+        let backing = location.entry().as_file().unwrap();
+        assert_eq!(backing.read_at(&mut bytes, 0), Ok(5));
         assert_eq!(&bytes, b"disk!");
-        cached_data.sync(false).unwrap();
         assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
         assert_eq!(&bytes, b"cache");
+        assert_eq!(backing.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"cache");
+        assert_eq!(direct_data.write_at(b"fresh", 0), Ok(5));
+        assert_eq!(backing.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"fresh");
+        assert_eq!(cached_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"fresh");
+        cached_data.sync(false).unwrap();
         drop((direct, cached, location));
 
         root.rename("image", &root, "renamed").unwrap();

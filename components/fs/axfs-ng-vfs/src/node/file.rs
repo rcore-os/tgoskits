@@ -119,7 +119,7 @@ pub enum GrowthTarget {
 /// The cache consumes this plan in place of set_len, after preparing the
 /// mapping change. Dropping it beforehand must have no effect. Completion
 /// must publish both the new EOF and the backing for the specified range,
-/// or neither. After cancellation, settle_resize must wait for any pending
+/// or neither. After cancellation, settle_layout must wait for any pending
 /// publication. Unpublished claims must be returned even if the caller
 /// never receives the result.
 pub trait CachedWriteGrowth: Send {
@@ -261,6 +261,27 @@ pub trait RegularFileOps: NodeOps {
         self.operate_range(offset, len, FileRangeOperation::Allocate(mode))
     }
 
+    /// Applies a range operation asynchronously. After cancellation, both
+    /// settlement methods must order later access behind pending publication.
+    fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> crate::VfsFuture<'_, ()> {
+        Box::pin(async move { self.operate_range(offset, len, operation) })
+    }
+
+    /// Reserves backing storage asynchronously.
+    fn preallocate_async(
+        &self,
+        offset: u64,
+        len: u64,
+        mode: PreallocationMode,
+    ) -> crate::VfsFuture<'_, ()> {
+        self.operate_range_async(offset, len, FileRangeOperation::Allocate(mode))
+    }
+
     /// Queries allocated mappings without exposing filesystem disk structs.
     fn map_extents(
         &self,
@@ -293,14 +314,14 @@ pub trait RegularFileOps: NodeOps {
 
     /// Synchronous settlement after a possibly cancelled resize. Backends
     /// with detached commits must wait for those commits before reading EOF.
-    fn settle_resize(&self) -> VfsResult<u64> {
+    fn settle_layout(&self) -> VfsResult<u64> {
         self.len()
     }
 
-    /// Returns the authoritative length after all previously submitted
-    /// resizes have settled. Providers that commit after cancellation must
-    /// order this query behind those commits, even after the future is dropped.
-    fn settle_resize_async(&self) -> crate::VfsFuture<'_, u64> {
+    /// Waits for previously submitted layout changes, then returns the
+    /// authoritative EOF. Include direct writes and range edits even when
+    /// they do not change EOF. A dropped waiter does not cancel a commit.
+    fn settle_layout_async(&self) -> crate::VfsFuture<'_, u64> {
         self.len_async()
     }
 

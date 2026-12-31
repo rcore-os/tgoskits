@@ -92,7 +92,7 @@ impl CacheIo {
         progress: &mut WriteProgress,
     ) -> VfsResult<bool> {
         let _layout = self.shared.mapping_layout_lock.lock()?;
-        self.shared.recover_resize_sync()?;
+        self.shared.recover_layout_sync()?;
         self.shared.ensure_writeback_owner_active()?;
         progress.end = offset.unwrap_or_else(|| self.shared.len());
         let mut remaining = bytes;

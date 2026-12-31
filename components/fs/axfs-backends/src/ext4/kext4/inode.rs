@@ -151,10 +151,10 @@ impl RegularFileOps for Inode {
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         wait(self.append_async(buf))
     }
-    fn settle_resize(&self) -> VfsResult<u64> {
-        wait(self.settle_resize_async())
+    fn settle_layout(&self) -> VfsResult<u64> {
+        wait(self.settle_layout_async())
     }
-    fn settle_resize_async(&self) -> VfsFuture<'_, u64> {
+    fn settle_layout_async(&self) -> VfsFuture<'_, u64> {
         Box::pin(async move {
             self.identity.writes.enter()?.drain_earlier().await;
             Ok(self.identity.stat().await?.size)
@@ -166,33 +166,42 @@ impl RegularFileOps for Inode {
         len: u64,
         op: axfs_ng_vfs::FileRangeOperation,
     ) -> VfsResult<()> {
-        use axfs_ng_vfs::{FileRangeOperation as RangeOp, PreallocationMode};
-        // A fallocate request must not inherit the unpublished tail of a
-        // cancelled write and subsequently lose it to asynchronous cleanup.
-        let reservation = self.identity.reservations.queue_exclusive()?;
-        wait(async {
+        wait(self.operate_range_async(offset, len, op))
+    }
+
+    fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        op: axfs_ng_vfs::FileRangeOperation,
+    ) -> VfsFuture<'_, ()> {
+        Box::pin(async move {
+            use axfs_ng_vfs::{FileRangeOperation as RangeOp, PreallocationMode};
+            // A fallocate request must not inherit the unpublished tail of a
+            // cancelled write and subsequently lose it to asynchronous cleanup.
+            let reservation = self.identity.reservations.queue_exclusive()?;
             reservation.drain_earlier().await;
+            let ino = self.number();
+            self.access_file(match op {
+                RangeOp::Allocate(mode) => Operation::Preallocate {
+                    ino,
+                    offset,
+                    len,
+                    keep_size: mode == PreallocationMode::KeepSize,
+                },
+                RangeOp::ZeroRange(mode) => Operation::ZeroRange {
+                    ino,
+                    offset,
+                    len,
+                    keep_size: mode == PreallocationMode::KeepSize,
+                },
+                RangeOp::PunchHole => Operation::PunchHole { ino, offset, len },
+                RangeOp::CollapseRange => Operation::CollapseRange { ino, offset, len },
+                RangeOp::InsertRange => Operation::InsertRange { ino, offset, len },
+            })
+            .await?;
             Ok(())
-        })?;
-        let ino = self.number();
-        wait(self.access_file(match op {
-            RangeOp::Allocate(mode) => Operation::Preallocate {
-                ino,
-                offset,
-                len,
-                keep_size: mode == PreallocationMode::KeepSize,
-            },
-            RangeOp::ZeroRange(mode) => Operation::ZeroRange {
-                ino,
-                offset,
-                len,
-                keep_size: mode == PreallocationMode::KeepSize,
-            },
-            RangeOp::PunchHole => Operation::PunchHole { ino, offset, len },
-            RangeOp::CollapseRange => Operation::CollapseRange { ino, offset, len },
-            RangeOp::InsertRange => Operation::InsertRange { ino, offset, len },
-        }))?;
-        Ok(())
+        })
     }
 
     fn map_extents(

@@ -63,7 +63,7 @@ fn a_short_backing_extension_publishes_exactly_the_accepted_prefix() {
                     .mapping_update_in_progress
                     .load(Ordering::Acquire)
             );
-            assert!(!cached.shared.resize_pending.load(Ordering::Acquire));
+            assert!(!cached.shared.layout_pending.load(Ordering::Acquire));
             assert_eq!(cached.append(&b"!"[..]), Ok((1, committed as u64 + 1)));
             cached.sync(false).unwrap();
             let state = backing.state.lock().unwrap();

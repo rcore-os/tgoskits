@@ -67,7 +67,7 @@ struct WritebackPages<'a> {
 impl CachedFileShared {
     pub(super) async fn flush_async(&self, barrier: Option<bool>, periodic: bool) -> VfsResult<()> {
         let _round = self.writeback_lock.reserve().await;
-        self.settle_resize().await?;
+        self.settle_layout().await?;
         #[cfg(feature = "vfs")]
         if barrier.is_none()
             && (self.retired.load(core::sync::atomic::Ordering::Acquire)
@@ -88,6 +88,21 @@ impl CachedFileShared {
             self.backing()?.inner().sync_async(data_only).await?;
         }
         Ok(())
+    }
+
+    // Direct transfers and range edits require visibility of prior writes.
+    // The caller owns writeback admission. Only an explicit sync requires
+    // a durability barrier after the selected data reaches the backing file.
+    pub(super) fn write_range_locked(&self, selected: &[u32]) -> VfsResult<()> {
+        let mut pages = WritebackPages::begin(self, Some(selected))?;
+        pages.protect(WritebackProtection::Required)?;
+        pages.write_back()
+    }
+
+    pub(super) async fn write_range_locked_async(&self, selected: &[u32]) -> VfsResult<()> {
+        let mut pages = WritebackPages::begin_async(self, Some(selected)).await?;
+        pages.protect(WritebackProtection::Required)?;
+        pages.write_async().await
     }
 
     pub(super) async fn balance_async(&self, pressure: Pressure) -> VfsResult<()> {
@@ -230,7 +245,7 @@ impl CachedFileShared {
     #[cfg(feature = "vfs")]
     pub(super) fn writeback_dirty_for_background(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         let selected = self.oldest_dirty_pages(Balance::Watermark)?;
         if selected.is_empty() {
             return Ok(());
@@ -241,14 +256,14 @@ impl CachedFileShared {
     #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_periodic(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         self.writeback_registered_pages(None, WritebackProtection::Opportunistic)
     }
 
     #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_global_sync(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         self.writeback_registered_pages(None, WritebackProtection::Required)
     }
 
@@ -272,7 +287,7 @@ impl CachedFileShared {
 
     pub(super) fn writeback(&self) -> VfsResult<Vec<u32>> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
         let numbers = round.numbers()?;
         round.protect(WritebackProtection::Required)?;
@@ -284,17 +299,14 @@ impl CachedFileShared {
 
     pub(super) fn writeback_pages(&self, pns: &[u32]) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
-        let mut round = WritebackPages::begin(self, Some(pns))?;
-        round.protect(WritebackProtection::Required)?;
-        round.write_back()?;
-        drop(round);
+        self.settle_layout_sync()?;
+        self.write_range_locked(pns)?;
         self.backing()?.sync(false)
     }
 
     pub(super) fn sync(&self, data_only: bool) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
         round.protect(WritebackProtection::Required)?;
         round.write_back()?;
@@ -307,7 +319,7 @@ impl CachedFileShared {
         #[cfg(test)]
         self.notify_retirement_lock_attempt();
         let _writeback = self.writeback_lock.lock()?;
-        self.settle_resize_sync()?;
+        self.settle_layout_sync()?;
         if self.is_closed_zero_link() {
             super::reclaim::reclaim_closed_zero_link(self);
             return Ok(());

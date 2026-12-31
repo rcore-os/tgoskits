@@ -4,6 +4,7 @@ mod backing;
 mod fill;
 mod growth;
 mod index;
+mod layout;
 mod mapping;
 mod pages;
 mod prefetch;
@@ -11,7 +12,6 @@ mod read;
 mod readahead;
 #[cfg(feature = "vfs")]
 mod reclaim;
-mod resize;
 mod update;
 mod write;
 mod writeback;
@@ -33,8 +33,7 @@ use core::{
 #[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
-    FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId, Location,
-    VfsError, VfsResult,
+    FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError, VfsResult,
 };
 use index::PageIndex;
 use pages::CachedPages;
@@ -345,35 +344,14 @@ impl Drop for CachedPagePin {
     }
 }
 
-/// Serializes a file mapping-layout change against buffered cache publication.
-///
-/// Linux uses `address_space::invalidate_lock` for the same boundary: buffered
-/// cache population takes the shared side while truncate and hole-punch take
-/// the exclusive side. `ax-sync` does not yet provide a sleepable RW lock, so
-/// cached I/O and layout mutation use this exclusive sleepable lock. Faults do
-/// not acquire it while holding address-space state; they observe the atomic
-/// publication barrier and retry instead.
-struct MappingUpdateGuard<'a> {
-    shared: &'a CachedFileShared,
-    _layout: admission::SyncOwner<'a>,
-}
-
 #[cfg(all(test, feature = "native-block", feature = "vfs"))]
 type RetirementObserver = Arc<dyn Fn() + Send + Sync>;
-
-impl Drop for MappingUpdateGuard<'_> {
-    fn drop(&mut self) {
-        self.shared
-            .mapping_update_in_progress
-            .store(false, Ordering::Release);
-    }
-}
 
 struct CachedFileShared {
     identity: CachedFileIdentity,
     page_cache: PageIndex,
-    resize_pending: AtomicBool,
-    pending_resize: Mutex<Option<resize::PendingResize>>,
+    layout_pending: AtomicBool,
+    pending_layout: Mutex<Option<layout::PendingLayout>>,
     #[cfg(test)]
     before_snapshot: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     pending_fills: fill::PendingFills,
@@ -424,8 +402,8 @@ impl CachedFileShared {
         Self {
             identity: CachedFileIdentity::allocate(),
             page_cache: PageIndex::new(CachedPages::new(Self::disk_reclaim_target(len))),
-            resize_pending: AtomicBool::new(false),
-            pending_resize: Mutex::new_initialized(None),
+            layout_pending: AtomicBool::new(false),
+            pending_layout: Mutex::new_initialized(None),
             #[cfg(test)]
             before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
@@ -462,8 +440,8 @@ impl CachedFileShared {
         Self {
             identity: CachedFileIdentity::allocate(),
             page_cache: PageIndex::new(CachedPages::unbounded()),
-            resize_pending: AtomicBool::new(false),
-            pending_resize: Mutex::new_initialized(None),
+            layout_pending: AtomicBool::new(false),
+            pending_layout: Mutex::new_initialized(None),
             #[cfg(test)]
             before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
@@ -866,42 +844,29 @@ impl ResidentPages {
     }
 }
 
-#[derive(Clone)]
-enum FileUserData {
-    Strong(CachedFileOwner),
-}
-
-impl FileUserData {
-    pub fn get(&self) -> CachedFileOwner {
-        match self {
-            FileUserData::Strong(strong) => strong.clone(),
-        }
-    }
-}
-
 impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> VfsResult<Self> {
         let file = location.entry().as_file()?.clone();
         if let Some(cached) = Self::existing(&location, &file) {
-            cached.shared.recover_resize_sync()?;
+            cached.shared.recover_layout_sync()?;
             return Ok(cached);
         }
         let len = location.len()?;
         let cached = Self::install(location, file, len)?;
-        cached.shared.recover_resize_sync()?;
+        cached.shared.recover_layout_sync()?;
         Ok(cached)
     }
 
     pub(crate) async fn get_or_create_async(location: Location) -> VfsResult<Self> {
         let file = location.entry().as_file()?.clone();
         if let Some(cached) = Self::existing(&location, &file) {
-            cached.recover_resize().await?;
+            cached.recover_layout().await?;
             return Ok(cached);
         }
         let len = file.inner().len_async().await?;
         let cached = Self::install(location, file, len)?;
-        cached.recover_resize().await?;
+        cached.recover_layout().await?;
         Ok(cached)
     }
 
@@ -925,10 +890,7 @@ impl CachedFile {
             } else {
                 location.user_data()
             };
-            guard
-                .get::<FileUserData>()
-                .as_deref()
-                .map(FileUserData::get)
+            guard.get::<CachedFileOwner>().as_deref().cloned()
         };
         if let Some(shared) = existing {
             #[cfg(feature = "vfs")]
@@ -963,7 +925,6 @@ impl CachedFile {
         } else {
             (CachedFileOwner::acquire(candidate), true)
         };
-        let mut pending_user_data = Some(FileUserData::Strong(created.clone()));
 
         let shared = {
             let mut guard = if inode_key.is_some() {
@@ -971,19 +932,11 @@ impl CachedFile {
             } else {
                 location.user_data()
             };
-            if let Some(shared) = guard
-                .get::<FileUserData>()
-                .as_deref()
-                .map(FileUserData::get)
-            {
-                shared
-            } else {
-                guard.insert(pending_user_data.take().unwrap());
-                created.clone()
-            }
+            guard.get_or_insert_with(|| created.clone())
         };
-        // Drop any unused owner handles strictly outside the user_data spinlock.
-        drop(pending_user_data);
+        // A losing candidate can reclaim its inode on drop. Release it
+        // only after unlocking the dentry.
+        let shared = shared.as_ref().clone();
         drop(created);
 
         // If the inode already reached zero links with no other backend inode
@@ -1036,28 +989,6 @@ impl CacheIo {
         }
     }
 
-    fn operate_backing(
-        &self,
-        offset: u64,
-        len: u64,
-        operation: FileRangeOperation,
-    ) -> VfsResult<()> {
-        if self.resident_resize.is_none() {
-            return self.file.operate_range(offset, len, operation);
-        }
-        use axfs_ng_vfs::{FileRangeOperation::*, PreallocationMode::*};
-        match operation {
-            Allocate(ExtendSize) | ZeroRange(ExtendSize) => {
-                let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                self.resize_backing(self.shared.len().max(end))
-            }
-            PunchHole | ZeroRange(KeepSize) => Ok(()),
-            Allocate(KeepSize) | CollapseRange | InsertRange => {
-                Err(VfsError::OperationNotSupported)
-            }
-        }
-    }
-
     /// Returns `true` if both handles refer to the same shared state.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
@@ -1097,7 +1028,7 @@ impl CacheIo {
     }
 
     pub(crate) fn settled_len(&self) -> VfsResult<u64> {
-        self.shared.recover_resize_sync()?;
+        self.shared.recover_layout_sync()?;
         Ok(self.len())
     }
 
@@ -1448,7 +1379,7 @@ impl CacheIo {
     /// carries only frame identity, so callers cannot invoke unknown code while
     /// borrowing mutable cache state.
     pub fn pin_page_or_insert(&self, pn: u32) -> VfsResult<CachedPagePin> {
-        if self.shared.resize_pending.load(Ordering::Acquire) {
+        if self.shared.layout_pending.load(Ordering::Acquire) {
             // Fault materialization must never queue behind a live mapping
             // callback. Only recover an abandoned reservation here.
             let _round = self
@@ -1456,7 +1387,7 @@ impl CacheIo {
                 .writeback_lock
                 .try_lock()
                 .ok_or(VfsError::ResourceBusy)?;
-            self.shared.settle_resize_sync()?;
+            self.shared.settle_layout_sync()?;
         }
         if self
             .shared
@@ -1474,45 +1405,6 @@ impl CacheIo {
             return Err(VfsError::ResourceBusy);
         }
         self.pin_cached_page(pn)
-    }
-
-    fn begin_mapping_update(&self) -> VfsResult<MappingUpdateGuard<'_>> {
-        self.begin_mapping_update_inner(true)
-    }
-
-    fn begin_mapping_reclaim(&self) -> VfsResult<MappingUpdateGuard<'_>> {
-        // Reclaim changes only cache ownership, not file contents. An active
-        // fill cannot cover an indexed candidate: admission stops before the
-        // first cached page, and the I/O lock serializes its publication with
-        // candidate detachment. Keep unrelated fills valid across eviction.
-        self.begin_mapping_update_inner(false)
-    }
-
-    fn begin_mapping_update_inner(
-        &self,
-        invalidate_fills: bool,
-    ) -> VfsResult<MappingUpdateGuard<'_>> {
-        let layout = if invalidate_fills {
-            let layout = self.shared.mapping_layout_lock.lock()?;
-            self.shared.recover_resize_sync()?;
-            layout
-        } else {
-            self.shared
-                .mapping_layout_lock
-                .try_lock()
-                .ok_or(VfsError::ResourceBusy)?
-        };
-        self.shared
-            .mapping_update_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| VfsError::ResourceBusy)?;
-        if invalidate_fills {
-            self.shared.pending_fills.invalidate();
-        }
-        Ok(MappingUpdateGuard {
-            shared: &self.shared,
-            _layout: layout,
-        })
     }
 
     /// Pins an already-resident cache page without performing backing I/O.

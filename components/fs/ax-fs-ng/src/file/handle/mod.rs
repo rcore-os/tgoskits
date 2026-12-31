@@ -313,6 +313,29 @@ impl File {
             .operate_range(offset, len, operation)
     }
 
+    /// Reserves backing storage asynchronously.
+    pub async fn preallocate_async(
+        &self,
+        offset: u64,
+        len: u64,
+        mode: PreallocationMode,
+    ) -> VfsResult<()> {
+        self.operate_range_async(offset, len, FileRangeOperation::Allocate(mode))
+            .await
+    }
+
+    /// Applies a range operation through the selected asynchronous backend.
+    pub async fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.access(FileFlags::WRITE)?
+            .operate_range_async(offset, len, operation)
+            .await
+    }
+
     /// Queries allocated file-to-device mappings without changing file state.
     pub fn map_extents(
         &self,
