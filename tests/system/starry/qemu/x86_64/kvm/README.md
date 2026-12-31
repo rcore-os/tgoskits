@@ -64,3 +64,52 @@ x86_64-linux-musl-gcc -std=c11 -pthread -static -O2 -Wall -Wextra -Werror "$src"
 ```
 
 Linux 的结果只作为接口对照。只有第二节能证明 StarryOS 完成了嵌套硬件执行。
+
+## 4. 双后端对照
+
+比较 VMX 和 SVM 时，先固定内核和用户程序的版本，再分别记录实际执行方式。两个版本都打印通过标记，也可能只因旧程序少检查了一个条件。对照时要保留测试用例的输出和外层 QEMU 命令。
+
+### 4.1 确认测试输入
+
+在两台主机上分别从仓库根目录记录提交、工作区差异、处理器和嵌套开关。两端应编译同一份[用户程序](../kvm-vmx/c/src/main.c)。如果使用了本地补丁，还需保留补丁或对应的源码树编号。
+
+```bash
+git rev-parse HEAD
+git status --short
+sha256sum tests/system/starry/qemu/x86_64/kvm-vmx/c/src/main.c
+grep -m1 'model name' /proc/cpuinfo
+grep -H . /sys/module/kvm_*/parameters/nested
+qemu-system-x86_64 --version
+```
+
+Intel 运行第 2 节的 `kvm-vmx/run.sh`。含 SVM 后端的版本在 AMD 上运行 `bash tests/system/starry/qemu/x86_64/kvm-svm/run.sh`。若当前版本缺少对应入口，记录未提供。若脚本因缺少嵌套能力返回 77，记录跳过。外层 QEMU 使用 `accel=tcg` 时，即使客户机能看到 SVM，也只记录软件模拟结果。
+
+### 4.2 核对执行结果
+
+每个后端单列一份结果。下表的 SVM 入口和通过标记来自 [AMD 后端 PR #3746](https://github.com/rcore-os/tgoskits/pull/3746)。把[设备层](../../../../../../kernels/starry/src/pseudofs/dev/kvm/mod.rs)的 `extension` 返回值与功能实测分开。比如外层 `-smp 2` 可以用来检查并发进入同一个 vCPU，不能证明一台内层 VM 支持两个 vCPU。
+
+| 核对项 | VMX 硬件运行 | SVM 硬件运行 |
+| --- | --- | --- |
+| 外层 QEMU | `accel=kvm`、`host,+vmx` | `accel=kvm`、`host,+svm` |
+| 共享用例 | `KVM_VMX_PASSED` | `KVM_SVM_PASSED` |
+| 中断计数与时序 | `count=1` 和三个时序值均为 1 | 与 VMX 相同 |
+| 嵌套启动 | 简易 VMM、内层 KVM 和 TCG 分开记录 | 与 VMX 相同 |
+
+`check_irq_delivery` 确认中断只投递一次。`check_interrupt_shadow` 还检查中断有没有迟到。若 `count=1` 但 `IRQ first=0`，说明 HLT 后的第一条普通指令还没看到这次中断。同时核对 `HLT ready=1` 和 `IN ready=1`，分别检查停机和输入补全后是否已解除临时屏蔽。
+
+按 [nested-qemu 的启动步骤](../../../../../../apps/starry/nested-qemu/README.md) 运行 `--kvm`。[check.c](../../../../../../apps/starry/nested-qemu/kvm/check.c) 先后调用 [boot_qemu](../../../../../../apps/starry/nested-qemu/kvm/qemu.c) 两次，每次启动一个 QEMU 进程。第一次只指定 `-enable-kvm`，第二次指定 `-accel tcg`。两次都应输出 `FQK` 并以 85 退出。单看 `FQK` 无法判断走了哪条路径，也无法说明加速幅度。
+
+### 4.3 复跑 AxVisor
+
+在同一台主机上选定对应后端，用同样的配置分别运行基线和待测版本。Intel 使用 `vmx`，AMD 使用 `svm`。两边共用 smoke 和 functional，VMX 另有 web-ui。
+
+```bash
+backend=vmx
+cases="qemu/x86_64/$backend/smoke,qemu/x86_64/$backend/functional"
+if [ "$backend" = vmx ]; then
+    cases="$cases,qemu/x86_64/vmx/web-ui"
+fi
+cargo xtask axvisor test qemu --arch x86_64 --test-case "$cases"
+```
+
+对照日志中的内核和 initramfs 校验值、QEMU 参数、退出码及最后到达的检查点。functional 按 [VMX 顺序](../../../../axvisor/qemu/x86_64/vmx/functional/boot-group.toml) 或 [SVM 顺序](../../../../axvisor/qemu/x86_64/svm/functional/boot-group.toml) 共用一次启动。若首项超时，后续未执行项单列。即使两个版本在相同位置超时，该组也没有通过。

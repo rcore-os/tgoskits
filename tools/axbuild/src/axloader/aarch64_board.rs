@@ -54,6 +54,7 @@ static DEVICES_STOPPED_RE: LazyLock<Regex> =
 
 #[derive(Default)]
 struct CaptureBuffer {
+    start_marker: String,
     bytes: Vec<u8>,
     overflowed: bool,
 }
@@ -220,7 +221,12 @@ async fn run_session(
         Some(fail),
     )?;
 
-    install_boot_steps(&mut prepared.cfg, &prepared.payload.mode, steps);
+    let start_marker = install_boot_steps(
+        &mut prepared.cfg,
+        &prepared.seed,
+        &prepared.payload.mode,
+        steps,
+    );
     let temp = TempDir::new().context("failed to create temporary session file directory")?;
     let staged_files = stage_session_files(
         temp.path(),
@@ -236,7 +242,7 @@ async fn run_session(
     // Reuse the console tee observer so `axloader_file_error:` can continue through
     // `AXFETCH` network diagnostics while final verification still enforces
     // `axloader_file_ok:`; no direct host HTTP networking is used in session mode.
-    let (capture, guard) = install_capture_guard()?;
+    let (capture, guard) = install_capture_guard(start_marker)?;
     let board_res = app
         .board_prepared_elf_with_request(prepared.loader_elf, Some(prepared.build_cfg), request)
         .await;
@@ -307,12 +313,12 @@ async fn run_direct(
             timeout: None,
         })
         .collect();
-    install_boot_steps(&mut prepared.cfg, &mode, steps);
+    let start_marker = install_boot_steps(&mut prepared.cfg, &prepared.seed, &mode, steps);
     let request = board_run_request(&prepared.cfg_path, prepared.cfg, prepared.opts)?
         .with_allocation(prepared.board_id, prepared.wait);
 
     let mut app = AppContext::from_workspace_root(workspace.root(), Some(workspace.target_dir()))?;
-    let (capture, guard) = install_capture_guard()?;
+    let (capture, guard) = install_capture_guard(start_marker)?;
     let (board_res, v7_res) = {
         let board_fut = app.board_prepared_elf_with_request(
             prepared.loader_elf,
@@ -394,8 +400,13 @@ async fn run_direct(
     Ok(())
 }
 
-fn install_capture_guard() -> anyhow::Result<(Arc<Mutex<CaptureBuffer>>, QemuOutputCaptureGuard)> {
-    let capture = Arc::new(Mutex::new(CaptureBuffer::default()));
+fn install_capture_guard(
+    start_marker: String,
+) -> anyhow::Result<(Arc<Mutex<CaptureBuffer>>, QemuOutputCaptureGuard)> {
+    let capture = Arc::new(Mutex::new(CaptureBuffer {
+        start_marker,
+        ..Default::default()
+    }));
     let cb_buf = Arc::clone(&capture);
     // Keep the callback silent and non-blocking; printing here can deadlock the pipe tee.
     let guard = QemuOutputCaptureGuard::install_with_callback(move |chunk| {
@@ -453,13 +464,28 @@ fn resolve_payload_cmdline(mode: &PayloadMode, run_id: &str, base: &str) -> Opti
 // success marker. The built-in probe never forwards commands to its payload.
 fn install_boot_steps(
     cfg: &mut BoardRunConfig,
+    seed: &str,
     mode: &PayloadMode,
     mut steps: Vec<ShellCheckStep>,
-) {
+) -> String {
+    // Both U-Boot and HTTP Boot pass the seed. Image selection does not
+    // identify which loader produced the preceding console output.
+    let marker = format!("axloader_probe_start: {seed}");
+    steps.insert(
+        0,
+        ShellCheckStep {
+            shell_prefix: None,
+            shell_cmd: None,
+            success_regex: Some(vec![format!(r"(?m)^{}\r?\n", regex::escape(&marker))]),
+            fail_regex: None,
+            timeout: None,
+        },
+    );
     if matches!(mode, PayloadMode::Custom { .. }) {
         steps.append(&mut cfg.shell_check_steps);
     }
     cfg.shell_check_steps = steps;
+    marker
 }
 
 fn direct_step_patterns(mode: &PayloadMode, run_id: &str) -> Vec<String> {
@@ -468,6 +494,7 @@ fn direct_step_patterns(mode: &PayloadMode, run_id: &str) -> Vec<String> {
             vec![host_cmdline_pattern(run_id), HELLO_WORLD_PATTERN.to_owned()]
         }
         PayloadMode::Custom { success_regex, .. } => vec![
+            r"axloader_file_(?:ok|error):".to_owned(),
             READY_TO_HANDOFF_PATTERN.to_owned(),
             DEVICES_STOPPED_PATTERN.to_owned(),
             success_regex.clone(),
@@ -580,7 +607,7 @@ fn build_session_steps(
         // Accept `axloader_file_error:` here so network fetch diagnostics still run;
         // post-run verification enforces a valid `axloader_file_ok:` proof for pass.
         passive(vec![
-            file_ok_pattern(expected_file),
+            direct::file_proof_pattern(Some(expected_file)),
             FILE_ERROR_PATTERN.to_owned(),
         ]),
         // Gate `AXFETCH` on the exact complete standalone beacon line after file proof.
@@ -615,13 +642,6 @@ fn build_session_steps(
         }
     }
     Ok(steps)
-}
-
-fn file_ok_pattern(expected_file: &str) -> String {
-    format!(
-        r"axloader_file_ok:\s+path={}\s+bytes=[1-9][0-9]*\s+sha256=[0-9a-fA-F]{{64}}\s+volume=disk\S*",
-        regex::escape(expected_file)
-    )
 }
 
 fn fetch_ok_pattern(kernel_size: u64, kernel_sha256: &str) -> String {
@@ -681,6 +701,18 @@ fn verify_direct_evidence(
     }
 }
 
+// Both loaders can probe storage and hand off. Only the requested seed
+// identifies the start of this run's evidence.
+fn loader_console<'a>(bytes: &'a [u8], marker: &str) -> &'a [u8] {
+    let Some(start) = serial::find_standalone_line_offset(bytes, marker.as_bytes()) else {
+        return &[];
+    };
+    let tail = &bytes[start + marker.len()..];
+    tail.strip_prefix(b"\r\n")
+        .or_else(|| tail.strip_prefix(b"\n"))
+        .unwrap_or_default()
+}
+
 fn verify_session_evidence(
     raw_bytes: &[u8],
     ev: &direct::ConsoleEvidence,
@@ -696,14 +728,16 @@ fn verify_session_evidence(
         !log.contains(SESSION_FETCH_ERROR_MARKER),
         "console reported `{SESSION_FETCH_ERROR_MARKER}`"
     );
-    let file_ok_re = Regex::new(&file_ok_pattern(expected_file))
-        .context("failed to compile expected file proof regex")?;
     let fetch_ready_offset =
         serial::find_standalone_line_offset(raw_bytes, SESSION_FETCH_PREFIX.as_bytes());
     let before_fetch_ready = fetch_ready_offset
         .map(|offset| String::from_utf8_lossy(&raw_bytes[..offset]))
         .unwrap_or_else(|| log.clone());
-    if !file_ok_re.is_match(&before_fetch_ready) {
+    if !before_fetch_ready
+        .lines()
+        .filter_map(direct::parse_file_proof)
+        .any(|proof| proof.path == expected_file)
+    {
         match ev.file_error.as_deref() {
             Some(detail) => bail!(
                 "missing valid `axloader_file_ok:` proof for `{expected_file}` \
@@ -760,7 +794,11 @@ async fn run_v7_flow(
             "console capture exceeded {MAX_CAPTURE_BYTES} bytes"
         );
         ev.ensure_no_failure()?;
-        if let (Some(ip), Some(epoch)) = (ev.board_ip, ev.boot_epoch) {
+        // A resident loader may advertise its endpoint before handoff. Only
+        // the tested boot's file probe may open the direct v7 flow.
+        if (ev.file_proof.is_some() || ev.file_error.is_some())
+            && let (Some(ip), Some(epoch)) = (ev.board_ip, ev.boot_epoch)
+        {
             break (ip, epoch);
         }
         tokio::time::sleep(V7_POLL_INTERVAL).await;
@@ -847,9 +885,9 @@ async fn wait_for_serial_beacon(
 }
 
 fn read_capture_bytes(capture: &Mutex<CaptureBuffer>) -> (Vec<u8>, bool) {
-    // Copy under the lock and drop it before parsing or awaiting.
     let buf = capture.lock().unwrap_or_else(PoisonError::into_inner);
-    (buf.bytes.clone(), buf.overflowed)
+    let bytes = loader_console(&buf.bytes, &buf.start_marker);
+    (bytes.to_vec(), buf.overflowed)
 }
 
 fn parse_capture(capture: &Mutex<CaptureBuffer>) -> (direct::ConsoleEvidence, bool) {

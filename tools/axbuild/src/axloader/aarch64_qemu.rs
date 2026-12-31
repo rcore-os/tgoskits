@@ -2,13 +2,14 @@
 
 use std::{
     fs::{self, File},
-    net::TcpListener,
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail, ensure};
+use httpboot_protocol::{LoaderAnnouncement, LoaderDeviceStatus};
 use tempfile::TempDir;
 
 use super::{
@@ -27,7 +28,7 @@ const QEMU_BINARY: &str = "qemu-system-aarch64";
 const BOOT_DISK_PLACEHOLDER: &str = "${workspace}/target/axbuild/axloader/aarch64-ext4.img";
 const HOSTFWD_PLACEHOLDER: &str = "hostfwd=tcp:127.0.0.1:3999-:2999";
 const SERIAL_BEACON_TIMEOUT: Duration = Duration::from_secs(15);
-const SERIAL_BEACON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const BEACON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct QemuGuard {
     child: Child,
@@ -57,8 +58,6 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
 
     let temp_dir = TempDir::new().context("failed to create temporary QEMU run directory")?;
     let ext4_path = create_ext4_fixture(temp_dir.path())?;
-    let expected_sha256 = sha256_hex(EXT4_HOSTNAME_CONTENT);
-    let expected_bytes = EXT4_HOSTNAME_CONTENT.len() as u64;
 
     let qemu_args = build_qemu_args(
         qemu_config,
@@ -70,6 +69,7 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
     )?;
 
     let log_path = temp_dir.path().join("qemu.log");
+    let capture = temp_dir.path().join("network.pcap");
     let log_file = File::create(&log_path)
         .with_context(|| format!("failed to create {}", log_path.display()))?;
     let stderr_file = log_file
@@ -82,6 +82,11 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
     );
     let child = Command::new(QEMU_BINARY)
         .args(&qemu_args)
+        .arg("-object")
+        .arg(format!(
+            "filter-dump,id=discovery,netdev=net0,file={}",
+            capture.display()
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr_file))
@@ -94,8 +99,7 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
         &log_path,
         port,
         kernel_bytes,
-        expected_bytes,
-        &expected_sha256,
+        &capture,
         &run_id,
     )
     .await;
@@ -118,7 +122,9 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
     }) {
         println!("{line}");
     }
-    println!("axloader qemu-aarch64: file proof, v7 protocol, and second kernel verified");
+    println!(
+        "axloader qemu-aarch64: file proof, UDP discovery, v7 protocol, and second kernel verified"
+    );
     Ok(())
 }
 
@@ -127,8 +133,7 @@ async fn run_qemu_assertions(
     log_path: &Path,
     port: u16,
     kernel_bytes: Vec<u8>,
-    expected_bytes: u64,
-    expected_sha256: &str,
+    capture: &Path,
     run_id: &str,
 ) -> anyhow::Result<()> {
     let client = V7Client::new(format!("http://127.0.0.1:{port}"))?;
@@ -142,7 +147,9 @@ async fn run_qemu_assertions(
         "expected unbound serial state before QEMU negative checks, got {:?}",
         serial_status.binding
     );
-    wait_for_serial_beacon(child, log_path, &serial_id, SERIAL_BEACON_TIMEOUT).await?;
+    let source_ip =
+        wait_for_serial_beacon(child, log_path, &serial_id, &epoch, SERIAL_BEACON_TIMEOUT).await?;
+    wait_for_discovery(child, capture, &status, &serial_id, source_ip).await?;
     client.verify_unbound_status(&epoch, &serial_id).await?;
     let binding_id = fresh_seed_hex()?;
 
@@ -196,24 +203,141 @@ async fn run_qemu_assertions(
     serial::verify_matching_beacon(&raw_log, &serial_id)?;
     evidence.verify_complete(
         DEFAULT_BOOT_FILE,
-        Some((expected_bytes, expected_sha256)),
+        Some((
+            EXT4_HOSTNAME_CONTENT.len() as u64,
+            &sha256_hex(EXT4_HOSTNAME_CONTENT),
+        )),
         run_id,
     )
+}
+
+/// Check the actual Ethernet broadcast against the independently queried HTTP identity.
+async fn wait_for_discovery(
+    child: &mut Child,
+    capture: &Path,
+    status: &LoaderDeviceStatus,
+    serial_id: &str,
+    source_ip: Ipv4Addr,
+) -> anyhow::Result<()> {
+    // Announcements repeat every two seconds, independently of serial output.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match fs::read(capture) {
+            Ok(bytes) if has_discovery(&bytes, status, serial_id, source_ip)? => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", capture.display()));
+            }
+        }
+        if let Some(exit) = child.try_wait()? {
+            bail!("QEMU exited with {exit} before UDP discovery");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for axloader UDP broadcast to port 2998 in {}",
+                capture.display()
+            );
+        }
+        tokio::time::sleep(BEACON_POLL_INTERVAL).await;
+    }
+}
+
+fn has_discovery(
+    bytes: &[u8],
+    status: &LoaderDeviceStatus,
+    serial_id: &str,
+    source_ip: Ipv4Addr,
+) -> anyhow::Result<bool> {
+    // QEMU filter-dump writes native-endian classic pcap with Ethernet frames.
+    let Some(mut records) = bytes.get(24..) else {
+        return Ok(false);
+    };
+    while let Some((header, data)) = records.split_first_chunk::<16>() {
+        let captured = u32::from_ne_bytes(header[8..12].try_into()?) as usize;
+        let Some((frame, rest)) = data.split_at_checked(captured) else {
+            break; // QEMU may still be writing the final record.
+        };
+        records = rest;
+        // The fixture uses untagged Ethernet and IPv4 without options.
+        let Some((ethernet, packet)) = frame.split_first_chunk::<14>() else {
+            continue;
+        };
+        if ethernet[..6] != [0xff; 6] || ethernet[12..] != [0x08, 0x00] {
+            continue;
+        }
+        let Some((ip, datagram)) = packet.split_first_chunk::<20>() else {
+            continue;
+        };
+        if ip[0] != 0x45 || ip[9] != 17 {
+            continue;
+        }
+        let Some((udp, _)) = datagram.split_first_chunk::<8>() else {
+            continue;
+        };
+        if u16::from_be_bytes([udp[2], udp[3]]) != 2998 {
+            continue;
+        }
+        // The board pool uses the datagram source to connect back to the loader.
+        let sender = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        ensure!(
+            sender == source_ip,
+            "discovery source {sender} differs from network_ready IP {source_ip}"
+        );
+        // net0 uses QEMU user networking with the default 10.0.2.0/24 subnet.
+        ensure!(
+            ip[16..20] == [10, 0, 2, 255],
+            "unexpected discovery IPv4 destination: {:?}",
+            &ip[16..20]
+        );
+        let len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+        let announcement: LoaderAnnouncement = serde_json::from_slice(
+            datagram
+                .get(udp.len()..len)
+                .context("invalid discovery datagram length")?,
+        )?;
+        ensure!(
+            ethernet[6..12] == status.current_mac_address.octets(),
+            "discovery frame source MAC does not match the active HTTP interface"
+        );
+        ensure!(
+            announcement.protocol_version == status.protocol_version
+                && announcement.arch == status.arch
+                && announcement.loader_version == status.loader_version
+                && announcement.boot_epoch == status.boot_epoch
+                && announcement.mac_address == status.mac_address
+                && announcement.current_mac_address == status.current_mac_address
+                && announcement.serial_id.as_deref() == Some(serial_id)
+                && announcement.serial_ready
+                && announcement.http_port == 2999,
+            "discovery identity does not match HTTP status: {announcement:?}"
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn wait_for_serial_beacon(
     child: &mut Child,
     log_path: &Path,
     expected_serial_id: &str,
+    epoch: &str,
     timeout: Duration,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Ipv4Addr> {
     let deadline = Instant::now() + timeout;
     loop {
         let status = child.try_wait().context("failed to poll QEMU process")?;
         let raw_log = fs::read(log_path).unwrap_or_default();
-        ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_log)).ensure_no_failure()?;
-        if let Some(count) = serial::poll_matching_beacon(&raw_log, expected_serial_id)? {
-            return Ok(count);
+        let evidence = ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_log));
+        evidence.ensure_no_failure()?;
+        if serial::poll_matching_beacon(&raw_log, expected_serial_id)?.is_some() {
+            ensure!(
+                evidence.boot_epoch.as_deref() == Some(epoch),
+                "network_ready epoch does not match HTTP status"
+            );
+            return evidence
+                .board_ip
+                .context("missing network_ready IPv4 address");
         }
         if let Some(status) = status {
             bail!(
@@ -227,7 +351,7 @@ async fn wait_for_serial_beacon(
                 log_path.display()
             );
         }
-        tokio::time::sleep(SERIAL_BEACON_POLL_INTERVAL).await;
+        tokio::time::sleep(BEACON_POLL_INTERVAL).await;
     }
 }
 
@@ -428,6 +552,70 @@ fn dump_log_tail(path: &Path, lines: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_waits_for_complete_records_and_rejects_stale_identity() {
+        let serial = "0123456789abcdef0123456789abcdef";
+        let status = super::super::v7_client::tests::sample_status(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            serial,
+            None,
+        );
+        let payload = serde_json::to_vec(&LoaderAnnouncement {
+            protocol_version: status.protocol_version,
+            mac_address: status.mac_address,
+            current_mac_address: status.current_mac_address,
+            arch: status.arch.clone(),
+            loader_version: status.loader_version.clone(),
+            boot_epoch: status.boot_epoch.clone(),
+            http_port: 2999,
+            serial_id: Some(serial.into()),
+            serial_ready: true,
+        })
+        .unwrap();
+        // A filter-dump record with Ethernet, IPv4 and UDP headers.
+        let mut frame = vec![0xff; 6];
+        frame.extend(status.current_mac_address.octets());
+        frame.extend([0x08, 0x00]);
+        let udp_len = 8 + payload.len() as u16;
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(20 + udp_len).to_be_bytes());
+        ip[9] = 17;
+        let source_ip = Ipv4Addr::new(10, 0, 2, 15);
+        ip[12..16].copy_from_slice(&source_ip.octets());
+        ip[16..].copy_from_slice(&[10, 0, 2, 255]);
+        let source_offset = frame.len() + 12;
+        frame.extend(ip);
+        frame.extend(12345u16.to_be_bytes());
+        frame.extend(2998u16.to_be_bytes());
+        frame.extend(udp_len.to_be_bytes());
+        frame.extend([0, 0]);
+        frame.extend(payload);
+        let mut capture = vec![0; 24 + 8];
+        let size = (frame.len() as u32).to_ne_bytes();
+        capture.extend(size);
+        capture.extend(size);
+        let source = capture.len() + source_offset;
+        capture.extend(frame);
+        for end in 0..capture.len() {
+            assert!(!has_discovery(&capture[..end], &status, serial, source_ip).unwrap());
+        }
+        assert!(has_discovery(&capture, &status, serial, source_ip).unwrap());
+        assert!(
+            has_discovery(
+                &capture,
+                &status,
+                "ffffffffffffffffffffffffffffffff",
+                source_ip
+            )
+            .is_err()
+        );
+        for wrong_ip in [[0; 4], [10, 0, 2, 16]] {
+            capture[source..source + 4].copy_from_slice(&wrong_ip);
+            assert!(has_discovery(&capture, &status, serial, source_ip).is_err());
+        }
+    }
 
     #[test]
     fn allocate_local_port_returns_nonzero() {
