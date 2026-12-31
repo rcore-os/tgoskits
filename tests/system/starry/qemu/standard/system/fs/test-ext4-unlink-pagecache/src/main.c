@@ -1,6 +1,8 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,6 +21,89 @@ static void fail(const char *msg)
 {
     printf("  FAIL: %s (errno=%d: %s)\n", msg, errno, strerror(errno));
     fails++;
+}
+
+static int check_page(int fd, const unsigned char *expected, const char *message)
+{
+    static _Alignas(4096) unsigned char readback[4096];
+    ssize_t n = pread(fd, readback, sizeof(readback), 0);
+    if (n < 0) {
+        fail(message);
+        return 0;
+    }
+    if (n != (ssize_t)sizeof(readback) || memcmp(expected, readback, sizeof(readback)) != 0) {
+        printf("  FAIL: %s (read %zd bytes, first byte %#x, expected %#x)\n",
+               message, n, n ? readback[0] : 0, expected[0]);
+        fails++;
+        return 0;
+    }
+    return 1;
+}
+
+static void check_direct_alias(void)
+{
+    /* Keep both descriptions alive after unlink. Use the root disk even
+     * on images with an in-memory /tmp, and use block-aligned direct I/O. */
+    char path[] = "/ext4-alias-XXXXXX";
+    static _Alignas(4096) unsigned char page[4096];
+    int buffered = mkstemp(path);
+    if (buffered < 0) {
+        fail("create buffered alias on root disk");
+        return;
+    }
+    int direct = openat(AT_FDCWD, path, O_DIRECT | O_RDWR);
+    if (direct < 0) {
+        fail("open direct alias");
+        goto out;
+    }
+    if (unlink(path) != 0) {
+        fail("unlink aliased inode");
+        goto out;
+    }
+    path[0] = '\0';
+
+    memset(page, 0x35, sizeof(page));
+    if (write(buffered, page, sizeof(page)) != sizeof(page)) {
+        fail("write dirty page");
+        goto out;
+    }
+    if (!check_page(direct, page, "direct read must see dirty buffered data"))
+        goto out;
+
+    memset(page, 0x67, sizeof(page));
+    if (pwrite(direct, page, sizeof(page), 0) != sizeof(page)) {
+        fail("overwrite through direct alias");
+        goto out;
+    }
+    if (!check_page(buffered, page, "buffered read must see direct overwrite"))
+        goto out;
+
+    if (fallocate(direct, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  0, sizeof(page)) != 0) {
+        fail("punch a resident page through the direct alias");
+        goto out;
+    }
+    memset(page, 0, sizeof(page));
+    if (!check_page(buffered, page, "old cached bytes survived hole punch"))
+        goto out;
+
+    memset(page, 0x79, sizeof(page));
+    if (pwrite(buffered, page, sizeof(page), 0) != sizeof(page) ||
+        ftruncate(direct, 0) != 0 || fsync(buffered) != 0 ||
+        pread(buffered, page, sizeof(page), 0) != 0 ||
+        read(direct, page, sizeof(page)) != 0) {
+        fail("buffered writeback restored bytes after direct truncate");
+        goto out;
+    }
+    pass("unlinked direct and buffered descriptions share data and EOF");
+
+out:
+    if (direct >= 0 && close(direct) != 0)
+        fail("close direct alias");
+    if (close(buffered) != 0)
+        fail("close buffered alias");
+    if (path[0] != '\0' && unlink(path) != 0)
+        fail("remove alias fixture");
 }
 
 /*
@@ -274,6 +359,7 @@ out:
     }
     unlink(path);
 
+    check_direct_alias();
     printf("\n=== Results: %s ===\n", fails == 0 ? "pass" : "fail");
     if (fails == 0) {
         printf("TEST PASSED\n");

@@ -31,6 +31,14 @@ pub(super) fn filesystem_images(root: &Path) -> anyhow::Result<()> {
             &["--lib", "ext4::boot_tests::"],
         ),
         (
+            "axfs-backends",
+            &["--features", "vfs,kext4"],
+            &[
+                "--lib",
+                "ext4::kext4::tests::journaled_mount_open_unlink_and_reopen",
+            ],
+        ),
+        (
             "starry-fatfs",
             &[],
             &[

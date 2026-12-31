@@ -1,21 +1,22 @@
 //! Real ext4 image with a nonzero partition offset and mixed sync/async users.
 
-use core::{future::poll_fn, task::Poll, time::Duration};
-use std::{fs::File, os::unix::fs::FileExt, path::PathBuf, process::Command};
+use core::{future::poll_fn, task::Poll};
 
-use atomic_waker::AtomicWaker;
 use ax_block::{BlockError, BlockResult};
 use ax_fs_ng::{FsContext, file::OpenOptions};
 use axfs_ng_vfs::{AllowAllPolicy, FileTime, MetadataUpdate, Mountpoint, NodePermission};
+use fixture::{Image, formatted_bytes, prepare_directory};
 
 use super::*;
+mod fixture;
+mod native;
 
 #[test]
 fn journaled_mount_open_unlink_and_reopen() {
     ax_block::os::task::install_test_runtime_ops();
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         crate::ext4::test_register_ext4();
-        let image = Image::new("extent,64bit,metadata_csum");
+        let image = Image::new(true);
         let (fs, context) = image.mount();
         assert!(
             context
@@ -40,8 +41,9 @@ fn journaled_mount_open_unlink_and_reopen() {
                 )
                 .await?;
             fs.flush_async().await?;
-            // mke2fs preallocates several directory blocks here. The last
-            // cookie of the first block belongs to the next block.
+            // Linux preallocates lost+found. Grow the same directory on
+            // the minimal fixture so the last cookie crosses a block.
+            prepare_directory(&context).await?;
             let lost = context.resolve_async("/lost+found").await?;
             let directory = lost.entry().downcast::<Inode>()?;
             let (page, _) = directory.identity.directory_page(0).await?;
@@ -61,6 +63,7 @@ fn journaled_mount_open_unlink_and_reopen() {
             assert!(Arc::ptr_eq(&before, &resumed));
             assert_eq!(resumed.entries[first].0.name, b"..");
             image.check_mapped_writeback(&fs, &context).await?;
+            check_range_aliases(&context).await?;
             check_buffered_times(&context).await?;
             let (after, _) = parent.identity.directory_page(0).await?;
             let contains_runs = |entries: &[(::kext4::DirEntry, u64)]| {
@@ -115,7 +118,7 @@ fn journaled_mount_open_unlink_and_reopen() {
         drop(context);
         fs.shutdown().unwrap();
         drop(fs);
-        assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
+        image.wait_released();
         let (fs, context) = image.mount();
         let clock = context.resolve("/work/clock").unwrap().metadata().unwrap();
         assert_eq!((clock.atime, clock.mtime, clock.ctime), explicit_times());
@@ -128,19 +131,66 @@ fn journaled_mount_open_unlink_and_reopen() {
         drop(context);
         fs.shutdown().unwrap();
         drop(fs);
-        assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
+        image.wait_released();
         image.check_clean_mount();
-        assert!(
-            Command::new("e2fsck")
-                .arg("-fn")
-                .arg(&image.0)
-                .status()
-                .unwrap()
-                .success()
-        );
         drop(image);
         check_cancelled_access_update();
     });
+}
+
+// A direct description skips the data cache, not the inode's layout.
+async fn check_range_aliases(context: &FsContext) -> VfsResult<()> {
+    use axfs_ng_vfs::{FileRangeOperation as Range, PreallocationMode as Mode};
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open_async(context, "/work/range")
+        .await?
+        .into_file()?;
+    context
+        .link_async(file.location(), "/work/raw", &AllowAllPolicy)
+        .await?;
+    let direct = OpenOptions::new()
+        .direct(true)
+        .read(true)
+        .write(true)
+        .open_async(context, "/work/raw")
+        .await?
+        .into_file()?;
+    file.preallocate_async(0, 3 * 4096, Mode::ExtendSize)
+        .await?;
+    assert_eq!(file.write_at_async(b"abcd", 4096).await?, 4);
+    let mut data = [0; 4];
+    assert_eq!(direct.read_at_async(&mut data, 4096).await?, 4);
+    assert_eq!(&data, b"abcd", "direct read missed a dirty alias");
+    direct
+        .operate_range_async(4097, 2, Range::PunchHole)
+        .await?;
+    assert_eq!(file.read_at_async(&mut data, 4096).await?, 4);
+    assert_eq!(&data, b"a\0\0d");
+    assert_eq!(direct.write_at(&b"bc"[..], 4097)?, 2);
+    assert_eq!(file.read_at(&mut data[..], 4096)?, 4);
+    assert_eq!(&data, b"abcd", "cached read kept a stale page");
+    file.operate_range_async(4096, 4096, Range::InsertRange)
+        .await?;
+    assert_eq!(direct.read_at(&mut data[..], 8192)?, 4);
+    assert_eq!(&data, b"abcd");
+    direct
+        .operate_range_async(4096, 4096, Range::CollapseRange)
+        .await?;
+    file.operate_range_async(4096, 1, Range::ZeroRange(Mode::KeepSize))
+        .await?;
+    assert_eq!(file.read_at_async(&mut data, 4096).await?, 4);
+    assert_eq!(&data, b"\0bcd");
+    assert_eq!(file.write_at_async(b"late", 4096).await?, 4);
+    direct.set_len_async(0).await?;
+    file.sync_async(false).await?;
+    assert_eq!(file.read_at_async(&mut data, 0).await?, 0);
+    assert_eq!(direct.append_async(b"done").await?, (4, 4));
+    assert_eq!(context.read_async("/work/range").await?, b"done");
+    Ok(())
 }
 
 // A later explicit timestamp wins over both physical writeback and the
@@ -167,6 +217,14 @@ async fn check_buffered_times(context: &FsContext) -> VfsResult<()> {
         ..Default::default()
     };
     alias.update_metadata_async(update.clone()).await?;
+    assert_eq!(alias.metadata()?.atime, atime);
+    let now = || FileTime::from_duration_saturating(ax_fs_ng::os::wall_time());
+    let before = now();
+    assert_eq!(context.read_async("/work/clock").await?, b"tomorrow!");
+    let after = now();
+    let observed = alias.metadata()?.atime;
+    assert_ne!(observed, atime);
+    assert!((before..=after).contains(&observed));
     assert_eq!(file.write_at_async(b"", 0).await?, 0);
     assert_eq!(alias.metadata()?.mtime, mtime);
     assert_eq!(file.write_at_async(b"yest", 0).await?, 4);
@@ -193,7 +251,7 @@ fn explicit_times() -> (FileTime, FileTime, FileTime) {
 // Without a journal, an inode write can remain in flight after the VFS
 // waiter drops its metadata transaction. Old closes must already be fenced.
 fn check_cancelled_access_update() {
-    let image = Image::new("extent,64bit,metadata_csum,^has_journal");
+    let image = Image::new(false);
     let (fs, context) = image.mount();
     wait(async {
         context.write_async("/clock", b"x").await?;
@@ -212,10 +270,10 @@ fn check_cancelled_access_update() {
             atime: Some(atime),
             ..Default::default()
         }));
-        image.1.armed.store(true, Ordering::Release);
+        image.gate.armed.store(true, Ordering::Release);
         poll_fn(|cx| {
-            image.1.ready.register(cx.waker());
-            if image.1.blocked.load(Ordering::Acquire) {
+            image.gate.ready.register(cx.waker());
+            if image.gate.blocked.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
             assert!(update.as_mut().poll(cx).is_pending());
@@ -226,7 +284,7 @@ fn check_cancelled_access_update() {
         // Sample the exact check made by the closing file. Waiting for the
         // worker first would hide the cancellation window.
         let during = inode.identity.times.access_epoch();
-        image.1.resume.notify();
+        image.gate.resume.notify();
         fs.flush_async().await?;
         drop(file);
         assert_eq!(inode.identity.stat().await?.atime, atime);
@@ -240,7 +298,7 @@ fn check_cancelled_access_update() {
     drop(context);
     fs.shutdown().unwrap();
     drop(fs);
-    assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
+    image.wait_released();
 }
 
 // Returning a token must fence the next use of its range, including when
@@ -313,56 +371,7 @@ async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
     Ok(())
 }
 
-struct Image(PathBuf, Arc<IoGate>);
-
-struct IoGate {
-    writes: AtomicU64,
-    flushes: AtomicU64,
-    fail_next: AtomicBool,
-    armed: AtomicBool,
-    read_lba: AtomicU64,
-    blocked: AtomicBool,
-    ready: AtomicWaker,
-    resume: Arc<dyn ax_block::os::BlockNotification>,
-    released: Arc<dyn ax_block::os::BlockNotification>,
-}
-
-impl IoGate {
-    fn pause(&self) {
-        self.blocked.store(true, Ordering::Release);
-        self.ready.wake();
-        assert!(!self.resume.wait_timeout(Duration::from_secs(10)));
-    }
-}
-
 impl Image {
-    fn new(features: &str) -> Self {
-        let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
-        let file = File::create_new(&path).unwrap();
-        let gate = IoGate {
-            writes: AtomicU64::new(0),
-            flushes: AtomicU64::new(0),
-            fail_next: AtomicBool::new(false),
-            armed: AtomicBool::new(false),
-            read_lba: AtomicU64::new(u64::MAX),
-            blocked: AtomicBool::new(false),
-            ready: AtomicWaker::new(),
-            resume: ax_block::os::runtime_ops().unwrap().notification(),
-            released: ax_block::os::runtime_ops().unwrap().notification(),
-        };
-        let image = Self(path, Arc::new(gate));
-        file.set_len(32 << 20).unwrap();
-        assert!(
-            Command::new("mke2fs")
-                .args(["-q", "-F", "-t", "ext4", "-b", "4096", "-O", features])
-                .arg(&image.0)
-                .status()
-                .unwrap()
-                .success()
-        );
-        image
-    }
-
     async fn check_sync_policy(&self, context: &FsContext, parent: &Inode) -> VfsResult<()> {
         use ::kext4::disk::inode::{EXT4_DIRSYNC_FL, EXT4_SYNC_FL};
         use axfs_ng_vfs::{NodeOps, RegularFileOps};
@@ -387,7 +396,7 @@ impl Image {
             project_id: dir.project_id,
         })
         .await?;
-        let count = || self.1.flushes.load(Ordering::Acquire);
+        let count = || self.gate.flushes.load(Ordering::Acquire);
         let before = count();
         let file = OpenOptions::new()
             .create(true)
@@ -443,7 +452,7 @@ impl Image {
         assert_ne!(inode.fs().run_async(Operation::Space).await?, baseline);
         drop(backing);
         inode.identity.reservations.drain(false).await;
-        assert_eq!(inode.settle_resize_async().await?, 12288);
+        assert_eq!(inode.settle_layout_async().await?, 12288);
         assert_eq!(inode.fs().run_async(Operation::Space).await?, baseline);
         inode.set_len_async(0).await?;
 
@@ -453,7 +462,7 @@ impl Image {
         fs.flush_async().await?;
         // A failed transfer cannot expose an unwritten extent or change EOF.
         let mut extending = inode.begin_writeback().unwrap();
-        self.1.fail_next.store(true, Ordering::Release);
+        self.gate.fail_next.store(true, Ordering::Release);
         assert_eq!(
             extending.write_async(0, page.repeat(3)).await,
             Err(VfsError::Io)
@@ -475,7 +484,7 @@ impl Image {
         let mut round = inode.begin_writeback().unwrap();
         // The first initialized run has the same completion and retry
         // contract as the other runs in a writeback round.
-        self.1.fail_next.store(true, Ordering::Release);
+        self.gate.fail_next.store(true, Ordering::Release);
         assert_eq!(
             round.write_async(0, alloc::vec![0x44; 4096]).await,
             Err(VfsError::Io)
@@ -491,11 +500,11 @@ impl Image {
         inode.read_at_async(&mut out, 0).await?;
         assert_eq!(out, [0x44; 4096]);
 
-        self.1.armed.store(true, Ordering::Release);
+        self.gate.armed.store(true, Ordering::Release);
         let mut write = round.write_async(8192, alloc::vec![0x55; 4096]);
         poll_fn(|cx| {
-            self.1.ready.register(cx.waker());
-            if self.1.blocked.load(Ordering::Acquire) {
+            self.gate.ready.register(cx.waker());
+            if self.gate.blocked.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
             assert!(write.as_mut().poll(cx).is_pending());
@@ -517,11 +526,11 @@ impl Image {
         })
         .await;
         drop(later);
-        self.1.resume.notify();
+        self.gate.resume.notify();
         assert!(matches!(admitted, Poll::Ready(Ok(None))));
         assert!(fenced);
         shrink.await?;
-        self.1.blocked.store(false, Ordering::Release);
+        self.gate.blocked.store(false, Ordering::Release);
         inode.sync_async(true).await?;
         assert_eq!(inode.len_async().await?, 8193);
         assert_eq!(inode.read_at_async(&mut out, 8192).await?, 1);
@@ -564,7 +573,7 @@ impl Image {
         data[4096..8192].fill(0x42);
         data[8192..].fill(0x53);
         let mut round = inode.begin_writeback().unwrap();
-        self.1.fail_next.store(true, Ordering::Release);
+        self.gate.fail_next.store(true, Ordering::Release);
         assert_eq!(round.write_async(0, data.clone()).await, Err(VfsError::Io));
         round.write_async(0, data.clone()).await?;
         drop(round);
@@ -593,13 +602,13 @@ impl Image {
     async fn check_cancelled_read(&self, inode: &Inode, lba: u64, len: usize) -> VfsResult<()> {
         use axfs_ng_vfs::RegularFileOps;
 
-        self.1.blocked.store(false, Ordering::Release);
-        self.1.read_lba.store(lba, Ordering::Release);
+        self.gate.blocked.store(false, Ordering::Release);
+        self.gate.read_lba.store(lba, Ordering::Release);
         let mut buf = alloc::vec![0; len];
         let mut read = inode.read_at_async(&mut buf, 0);
         poll_fn(|cx| {
-            self.1.ready.register(cx.waker());
-            if self.1.blocked.load(Ordering::Acquire) {
+            self.gate.ready.register(cx.waker());
+            if self.gate.blocked.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
             assert!(read.as_mut().poll(cx).is_pending());
@@ -611,10 +620,10 @@ impl Image {
         // behind the image worker even after releasing the block too soon.
         let mut exclusive = Box::pin(inode.identity.writes.exclusive());
         let fenced = poll_fn(|cx| Poll::Ready(exclusive.as_mut().poll(cx).is_pending())).await;
-        self.1.resume.notify();
+        self.gate.resume.notify();
         assert!(fenced);
         drop(exclusive.await?);
-        self.1.blocked.store(false, Ordering::Release);
+        self.gate.blocked.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -625,10 +634,10 @@ impl Image {
         context.write(path, b"orphan").unwrap();
         wait(context.remove_file_async(path, &AllowAllPolicy)).unwrap();
         let mut sync = Box::pin(fs.flush_async());
-        self.1.armed.store(true, Ordering::Release);
+        self.gate.armed.store(true, Ordering::Release);
         wait(poll_fn(|cx| {
-            self.1.ready.register(cx.waker());
-            if self.1.blocked.load(Ordering::Acquire) {
+            self.gate.ready.register(cx.waker());
+            if self.gate.blocked.load(Ordering::Acquire) {
                 return Poll::Ready(Ok(()));
             }
             assert!(sync.as_mut().poll(cx).is_pending());
@@ -636,108 +645,12 @@ impl Image {
         }))
         .unwrap();
         drop(sync);
-        self.1.resume.notify();
+        self.gate.resume.notify();
         wait(fs.flush_async()).unwrap();
         assert!(matches!(
             wait(context.resolve_async(path)),
             Err(VfsError::NotFound)
         ));
-    }
-
-    fn check_clean_mount(&self) {
-        let counts = || {
-            (
-                self.1.writes.load(Ordering::Acquire),
-                self.1.flushes.load(Ordering::Acquire),
-            )
-        };
-        let before = counts();
-        let device = Partition(File::open(&self.0).unwrap(), self.1.clone());
-        let region = BlockRegion::new(8, device.num_blocks() - 8);
-        let volume = Arc::new(Volume::new(Box::new(device), region).unwrap());
-        let ready = wait(ReadyVolume::open(volume, MountMode::CleanReadOnly)).unwrap();
-        let fs = ready
-            .publish(
-                ax_fs_ng::filesystem_domain(),
-                ax_fs_ng::block_filesystem::page_cache_host(),
-                None,
-            )
-            .unwrap();
-        assert!(fs.is_readonly());
-        assert!(fs.root_dir().metadata().is_ok());
-        fs.shutdown().unwrap();
-        drop(fs);
-        assert!(!self.1.released.wait_timeout(Duration::from_secs(10)));
-        assert_eq!(counts(), before);
-    }
-
-    fn mount(&self) -> (Filesystem, FsContext) {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(&self.0)
-            .unwrap();
-        let device = Partition(file, self.1.clone());
-        let region = BlockRegion::new(8, device.num_blocks() - 8);
-        let fs = crate::ext4::mount_test_volume(Box::new(device), region, false, None).unwrap();
-        let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
-        (fs, context)
-    }
-}
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct Partition(File, Arc<IoGate>);
-
-impl Drop for Partition {
-    fn drop(&mut self) {
-        self.1.released.notify();
-    }
-}
-
-impl BlockDevice for Partition {
-    fn name(&self) -> &str {
-        "kext4-offset"
-    }
-    fn block_size(&self) -> usize {
-        512
-    }
-    fn num_blocks(&self) -> u64 {
-        8 + (32 << 20) / 512
-    }
-    fn read_block(&mut self, lba: u64, out: &mut [u8]) -> BlockResult {
-        if self
-            .1
-            .read_lba
-            .compare_exchange(lba, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.1.pause();
-        }
-        self.0
-            .read_exact_at(out, (lba - 8) * 512)
-            .map_err(|_| BlockError::Io)
-    }
-    fn write_block(&mut self, lba: u64, data: &[u8]) -> BlockResult {
-        self.1.writes.fetch_add(1, Ordering::Release);
-        if self.1.fail_next.swap(false, Ordering::AcqRel) {
-            return Err(BlockError::Io);
-        }
-        if self.1.armed.swap(false, Ordering::AcqRel) {
-            self.1.pause();
-        }
-        self.0
-            .write_all_at(data, (lba - 8) * 512)
-            .map_err(|_| BlockError::Io)
-    }
-    fn flush(&mut self) -> BlockResult {
-        self.0.sync_all().map_err(|_| BlockError::Io)?;
-        self.1.flushes.fetch_add(1, Ordering::Release);
-        Ok(())
     }
 }
 
