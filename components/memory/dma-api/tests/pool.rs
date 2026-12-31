@@ -225,7 +225,7 @@ fn local_cache_and_cross_thread_returns_preserve_all_tokens() {
     let (dev, _op) = non_coherent_device();
     let layout = Layout::from_size_align(128, 64).unwrap();
     let pool =
-        ContiguousBufferPool::new_fixed(dev, layout, DmaDirection::Bidirectional, 4).unwrap();
+        ContiguousBufferPool::new_fixed(dev, layout, DmaDirection::Bidirectional, 2).unwrap();
     let mut local = pool.local();
 
     let b1 = local.alloc().unwrap();
@@ -252,7 +252,7 @@ fn local_cache_and_cross_thread_returns_preserve_all_tokens() {
     assert_eq!(stats.local_returns, 1);
     assert_eq!(stats.remote_returns, 4);
     assert_eq!(stats.checkouts, 5);
-    assert_eq!(stats.available_slots, 4);
+    assert_eq!(stats.available_slots, 2);
     assert_eq!(stats.checked_out_slots, 0);
 }
 
