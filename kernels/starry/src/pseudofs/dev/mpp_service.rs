@@ -604,7 +604,7 @@ mod tests {
     fn new_test_engine() -> DeviceEngine {
         let info = DmaDeviceInfo::new(
             DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
-            DmaCoherency::Coherent,
+            DmaCoherency::NonCoherent,
             DmaConstraints::new(u32::MAX as u64),
         );
         let dma = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();

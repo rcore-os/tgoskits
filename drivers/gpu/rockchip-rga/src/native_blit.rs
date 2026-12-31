@@ -494,9 +494,9 @@ mod tests {
     };
 
     use dma_api::{
-        CpuAccessModel, CpuMemoryType, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding,
-        DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaMapHandle, DmaMemoryAccess,
-        DmaSegment, DmaStreaming,
+        CacheOps, CpuAccessModel, CpuMemoryType, DmaAddr, DmaAllocHandle, DmaAllocation,
+        DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaMapHandle,
+        DmaMemoryAccess, DmaSegment, DmaStreaming,
     };
     use rdif_image::{ImageFormat, Modifier, PlaneLayout, Point, Size};
 
@@ -774,7 +774,19 @@ mod tests {
 
     impl DmaBinding for TestOp {}
 
-    impl DmaCache for TestOp {}
+    impl DmaCache for TestOp {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    // Synthetic command buffers never reach hardware. TestBacking separately
+    // counts the ownership transfers of the imported image planes.
+    impl CacheOps for TestOp {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
 
     struct TestStorage {
         _bytes: alloc::vec::Vec<u8>,
