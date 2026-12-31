@@ -376,15 +376,22 @@ impl Cpu {
             }
             Ok(VmxExitReason::CrAccess) => {
                 let qualification = c.read(VmcsReadOnlyNW::EXIT_QUALIFICATION)?;
-                if self
+                let previous_cr8 = self.state.sregs.cr8;
+                if !self
                     .state
                     .control_access(CrAccessInfo::decode(qualification))
                 {
-                    self.state.complete_instruction(next);
-                } else {
                     self.state.pending_gp = true;
+                    return Ok(Exit::Nothing);
                 }
-                Exit::Nothing
+                self.state.complete_instruction(next);
+                // A lower task priority may unblock an interrupt in the
+                // userspace LAPIC. Let it reassess delivery before re-entry.
+                if self.state.sregs.cr8 < previous_cr8 {
+                    Exit::Arch(X86Exit::TprLowered)
+                } else {
+                    Exit::Nothing
+                }
             }
             Ok(VmxExitReason::Hlt) => {
                 self.state.complete_instruction(next);

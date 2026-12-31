@@ -23,6 +23,7 @@ use crate::{Errno, StarryResult, mm::MmPin, sync::Mutex};
 #[derive(Debug)]
 pub(crate) enum X86Exit {
     Window,
+    TprLowered,
     Unknown(u64),
 }
 

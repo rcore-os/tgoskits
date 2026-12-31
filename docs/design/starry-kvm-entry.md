@@ -106,7 +106,7 @@ slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映
 
 VMM 可用 `KVM_SET_SREGS` 一次装入长模式现场，也可让客户机从保护模式执行 `MOV CR4`、`MOV CR3`、`WRMSR`、`MOV CR0` 和远跳转。两条路径共用[状态校验](../../kernels/starry/src/virt/x86/state.rs)。开启分页且设置 EFER.LME 时，CR0.PE、CR4.PAE 和 EFER.LMA 必须同时置位。远跳转前允许 CS.L 为 0。导入无效组合返回 `EINVAL` 并保留原现场，客户机的非法写入则在原 RIP 投递 `#GP`。规则对照 [Linux 的 kvm_is_valid_sregs](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L12258-L12302)。
 
-每个 vCPU 独占停止时的寄存器。EFER、FS 和 GS 基址直接使用 SREGS 中的值，避免 MSR 与 SREGS 两套读回值分离。切换分页时由后端推导 LMA，并同步 VMCS 的 IA-32e 进入控制位。CR2 和 SYSCALL 寄存器组由 ax-cpu 在进入和退出时切换，SWAPGS 后重新保存两侧的 GS 基址。导入时检查地址的规范形式，禁止把任意地址交给宿主的 WRMSR。用户态中断控制器在每次运行时仍通过 `kvm_run.cr8` 交换任务优先级。
+每个 vCPU 独占停止时的寄存器。EFER、FS 和 GS 基址直接使用 SREGS 中的值，避免 MSR 与 SREGS 两套读回值分离。切换分页时由后端推导 LMA，并同步 VMCS 的 IA-32e 进入控制位。CR2 和 SYSCALL 寄存器组由 ax-cpu 在进入和退出时切换，SWAPGS 后重新保存两侧的 GS 基址。导入时检查地址的规范形式，禁止把任意地址交给宿主的 WRMSR。用户态中断控制器在每次运行时仍通过 `kvm_run.cr8` 交换任务优先级。客户机降低 CR8 后，待处理中断可能变为可投递。后端先完成指令，再按 [Linux VMX 的处理顺序](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/vmx/vmx.c#L5479-L5495) 返回 `KVM_EXIT_SET_TPR`，让用户态重新检查中断。
 
 长模式下，用户态 xAPIC 和 I/O APIC 需要处理带基址、缩放索引和位移的 32 位访问。[MMIO 解码器](../../kernels/starry/src/pseudofs/dev/kvm/run/mmio.rs) 在硬件卸载后经 slot 读取页表和指令，每跨一页重新翻译取指地址，并核对操作数译出的 GPA 与 EPT 报告值。仅处理对齐的 MOV、TEST、OR 和 AND。TEST 支持立即数和寄存器掩码。OR 和 AND 可以用寄存器作源或目的操作数，也支持立即数写回设备。读改写先交付读，再交付写，最后一次补全才更新标志和 RIP。带 LOCK、无基址、RIP 相对寻址或不支持的操作数宽度返回 `EOPNOTSUPP`。取指和页表遍历本身的 EPT 错误返回 `EFAULT`。
 

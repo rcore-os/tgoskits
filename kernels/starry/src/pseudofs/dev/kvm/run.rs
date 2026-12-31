@@ -228,6 +228,10 @@ impl Cpu {
                     area.reason(abi::KVM_EXIT_IRQ_WINDOW_OPEN);
                     return Ok(());
                 }
+                Exit::Arch(X86Exit::TprLowered) => {
+                    area.reason(abi::KVM_EXIT_SET_TPR);
+                    return Ok(());
+                }
                 Exit::Arch(X86Exit::Unknown(code)) => {
                     area.payload(
                         abi::KVM_EXIT_UNKNOWN,

@@ -60,6 +60,7 @@ struct kvm_run {
 #define KVM_CAP_IMMEDIATE_EXIT 136
 #define KVM_EXIT_IO 2
 #define KVM_EXIT_HLT 5
+#define KVM_EXIT_SET_TPR 11
 #define KVM_EXIT_IO_IN 0
 #define KVM_EXIT_IO_OUT 1
 #define KVM_GET_API_VERSION _IO(0xae, 0)

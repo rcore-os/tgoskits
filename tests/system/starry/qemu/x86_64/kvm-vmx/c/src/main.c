@@ -580,6 +580,7 @@ static void check_long_syscall(struct guest g, uint64_t entry)
         0x81, 0x8f, 0x20, 3, 0, 0, 0, 0, 1, 0, /* orl $0x10000, 0x320(%rdi) */
         0x81, 0xa7, 0x20, 3, 0, 0, 0xff, 0xff, 0xfe, 0xff, /* andl $~0x10000, 0x320(%rdi) */
         0x45, 0x0f, 0x20, 0xc2,                /* mov %cr8, %r10 */
+        0x45, 0x0f, 0x22, 0xc0,                /* mov %r8, %cr8: lower TPR from 3 to 1 */
         0xf4,
     };
     uint64_t marker = UINT64_C(0x8877665544332211);
@@ -635,19 +636,23 @@ static void check_long_syscall(struct guest g, uint64_t entry)
         else
             memcpy(g.run->mmio.data, &accesses[i].value, sizeof(uint32_t));
     }
+    CHECK(g.run->cr8 == 3);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_SET_TPR && g.run->cr8 == 1);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler) - 1);
     run_vcpu(g.cpu);
     CHECK(g.run->exit_reason == KVM_EXIT_HLT);
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler));
     CHECK((r.r11 & 1) && !r.r14 && (r.rflags & 0x8c5) == 0x44 && r.rcx == entry + 0x82);
     CHECK(r.rax == 0xc0170011 && r.rdx == 0x11);
-    CHECK(r.rbx == 1 && r.r8 == 1 && r.r9 == version && r.r10 == 3 && g.run->cr8 == 3);
+    CHECK(r.rbx == 1 && r.r8 == 1 && r.r9 == version && r.r10 == 3 && g.run->cr8 == 1);
     CHECK(r.r12 == marker && r.r13 == 0x12345678 && r.r15 == reply);
     struct kvm_sregs s;
     CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr2 == entry && s.gs.base == entry + 0x300);
     CHECK(ioctl(g.cpu, KVM_GET_MSRS, m) == 6);
     CHECK(m->entries[0].data == s.efer && m->entries[4].data == 0 && m->entries[5].data == entry + 0x100);
     free(m);
-    puts("KVM long mode: SYSCALL, SWAPGS, CR2, CR8 and 32-bit MMIO passed");
+    puts("KVM long mode: SYSCALL, SWAPGS, CR2, CR8, SET_TPR and 32-bit MMIO passed");
 }
 
 /* A guest cannot clear CR4.PAE while IA-32e mode is active. Check the
