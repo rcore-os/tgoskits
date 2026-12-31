@@ -53,6 +53,7 @@ members = [
     "components/base/kernutil",
     "components/base/linked_list_r4l",
     "components/base/trait-ffi/test_crates/*",
+    "components/base/fdt-validation",
     "components/base/trait-ffi/trait-ffi",
     "components/base/trait-ffi/trait-ffi-macros",
     "components/compat/*",
@@ -351,6 +352,7 @@ httpboot-protocol = { version = "0.7.0", default-features = false, features = ["
 x86_vlapic = { version = "0.5", path = "components/virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "components/memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "boot/someboot" }
+fdt-validation = { version = "0.1", path = "components/base/fdt-validation" }
 efi-boot = { version = "0.1", path = "boot/efi-boot" }
 some-serial = { version = "0.7", path = "drivers/serial/some-serial" }
 kernutil = { path = "components/base/kernutil", version = "0.3" }
@@ -428,9 +430,9 @@ cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
-# Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.34.0"
-ostool-service = "0.2.0"
+# Keep the CLI and service in sync for DTB-first HTTP boot uploads.
+ostool = "0.35.0"
+ostool-service = "0.3.0"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

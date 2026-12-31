@@ -27,8 +27,13 @@ pub struct BootJob {
     manifest: DeviceBootJob,
     kernel: Option<Vec<u8>>,
     initramfs: Option<Vec<u8>>,
-    dtb: Option<Vec<u8>>,
+    dtb: Option<DtbUpload>,
     failure: Option<DeviceOperationError>,
+}
+
+enum DtbUpload {
+    Bytes(Vec<u8>),
+    Published,
 }
 
 impl BootJob {
@@ -49,7 +54,14 @@ impl BootJob {
 
     /// Borrows the immutable DTB upload.
     pub fn dtb(&self) -> Option<&[u8]> {
-        self.dtb.as_deref()
+        match &self.dtb {
+            Some(DtbUpload::Bytes(bytes)) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expects_dtb(&self) -> bool {
+        self.manifest.dtb.is_some() && self.dtb.is_none()
     }
 }
 
@@ -132,6 +144,16 @@ impl BootJobStore {
         self.stored_job(id).map(|job| job.failure.as_ref())
     }
 
+    pub(crate) fn mark_dtb_published(&mut self) {
+        self.job.as_mut().expect("preflight checked the job").dtb = Some(DtbUpload::Published);
+    }
+
+    pub(crate) fn has_published_dtb(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| matches!(job.dtb, Some(DtbUpload::Published)))
+    }
+
     /// Stores a complete file after checking its declared size and digest.
     pub fn upload(
         &mut self,
@@ -178,7 +200,7 @@ impl BootJobStore {
         match kind {
             FileKind::Kernel => job.kernel = Some(data),
             FileKind::Initramfs => job.initramfs = Some(data),
-            FileKind::Dtb => job.dtb = Some(data),
+            FileKind::Dtb => job.dtb = Some(DtbUpload::Bytes(data)),
         }
         Ok(())
     }

@@ -5,13 +5,9 @@ use super::HandoffError;
 use super::MAX_DTB;
 
 pub(super) fn validate(bytes: &[u8]) -> Result<&[u8], HandoffError> {
-    let tree = crate::dtb::checked_tree(bytes, HandoffError::InvalidDtb, |address, size| {
-        address
-            .checked_add(size)
-            .map(|_| ())
-            .ok_or(HandoffError::InvalidDtb)
-    })?;
-    Ok(&bytes[..tree.header().totalsize as usize])
+    fdt_validation::ValidatedFdt::parse(bytes)
+        .map(|tree| tree.as_bytes())
+        .map_err(|_| HandoffError::InvalidDtb)
 }
 
 #[cfg(test)]
@@ -21,7 +17,7 @@ mod tests {
     use fdt_raw::Token;
 
     use super::{HandoffError, MAX_DTB, validate};
-    use crate::dtb::MAX_DEPTH as MAX_NODE_DEPTH;
+    const MAX_NODE_DEPTH: usize = 16;
     const HEADER_SIZE: usize = core::mem::size_of::<fdt_raw::Header>();
 
     const FDT_MAGIC: u32 = 0xd00d_feed;

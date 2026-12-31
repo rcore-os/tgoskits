@@ -13,7 +13,8 @@ futures-util = "0.3"
 jsonschema = { version = "0.37", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
-rusqlite = { version = "0.39", features = ["bundled"] }
+# Share libsqlite3-sys 0.30 with SQLx 0.8 used by ostool-service.
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 rust-embed = { version = "8", features = ["debug-embed", "interpolate-folder-path"] }
 rustix = { version = "1", features = ["process", "fs"] }
 serde = { version = "1", features = ["derive"] }

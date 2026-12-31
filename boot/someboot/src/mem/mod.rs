@@ -11,7 +11,7 @@ use ranges_ext::*;
 mod layout;
 /// Boot-time page-table construction and mapping operations.
 pub mod mmu;
-pub(crate) mod no_map;
+pub(crate) use crate::no_map;
 pub(crate) mod ram;
 pub(crate) mod region;
 
@@ -104,18 +104,13 @@ static mut KIMAGE_START: Option<PhysAddr> = None;
 /// Load address of the kernel end
 static mut KIMAGE_END: PhysAddr = PhysAddr::from_usize(0);
 
-const BOOT_INPUT_MAP_CAPACITY: usize = 512;
-// Each committed subrange can split its backing range at two boundaries.
-const BOOT_ALLOCATION_RANGES: usize = 3; // DTB, per-CPU areas, and page tables.
-const BOOT_CONSOLE_RANGES: usize = 1;
-pub(crate) const MEMORY_MAP_CAPACITY: usize =
-    BOOT_INPUT_MAP_CAPACITY + 2 * (BOOT_ALLOCATION_RANGES + BOOT_CONSOLE_RANGES);
+pub use crate::no_map::MemoryMap;
+pub(crate) use crate::no_map::{
+    BOOT_INPUT_MAP_CAPACITY, MEMORY_MAP_CAPACITY, insert_memory_descriptor,
+};
 
 /// Bound for the final inventory, including platform resources and boot allocations.
 pub const MAX_PHYS_MEMORY_REGIONS: usize = MEMORY_MAP_CAPACITY;
-
-/// Bounded list of physical memory descriptors produced during boot.
-pub type MemoryMap = heapless::Vec<MemoryDescriptor, MEMORY_MAP_CAPACITY>;
 
 pub(crate) fn setup_entry(
     kernel_start: PhysAddr,
@@ -554,22 +549,6 @@ pub(crate) fn add_memory_descriptor(
     unsafe { MEMORY_MAP.update(|mem| insert_memory_descriptor(mem, desc)) }
 }
 
-pub(crate) fn insert_memory_descriptor(
-    map: &mut MemoryMap,
-    mut desc: MemoryDescriptor,
-) -> Result<(), RangeError<MemoryDescriptor>> {
-    let range = desc.range();
-    if let Some(neighbor) = map.iter().find(|entry| {
-        let existing = entry.range();
-        entry.mergeable(&desc) && existing.end >= range.start && range.end >= existing.start
-    }) {
-        // Cover an existing slot so merge_add can reuse it on a full map.
-        let existing = neighbor.range();
-        desc = desc.clone_with_range(range.start.min(existing.start)..range.end.max(existing.end));
-    }
-    map.merge_add(desc)
-}
-
 /// A checked physical mapping change. Dropping it preserves existing ownership.
 pub(crate) struct BootMmioReservation<'a> {
     map: &'a mut MemoryMap,
@@ -908,7 +887,6 @@ pub(crate) fn prepare_boot_memory(
     let kernel = required_boot_mappings(&excluded, kernel, 0..0)?;
     reserve_kimage(map, &kernel)?;
     check_required_memory(map, &excluded)?;
-    map.sort_unstable_by_key(|entry| entry.physical_start);
     excluded.apply(map)?;
     platform.reserve(map, &excluded)?;
     let display = crate::display::prepare(map, &excluded, fdt)?;
@@ -965,6 +943,122 @@ mod tests {
     use num_align::NumAlign;
 
     use super::*;
+
+    #[test]
+    fn reserved_ram_mapping_excludes_no_map_and_rejects_required_backing() {
+        use alloc::vec::Vec;
+
+        let word =
+            |structure: &mut Vec<u8>, value: u32| structure.extend_from_slice(&value.to_be_bytes());
+        let mut structure = Vec::new();
+        word(&mut structure, 1);
+        word(&mut structure, 0);
+        word(&mut structure, 1);
+        structure.extend_from_slice(b"reserved-memory\0");
+        for (offset, value) in [
+            (0, &2u32.to_be_bytes()[..]),
+            (15, &2u32.to_be_bytes()[..]),
+            (27, &[][..]),
+        ] {
+            word(&mut structure, 3);
+            word(&mut structure, value.len() as u32);
+            word(&mut structure, offset);
+            structure.extend_from_slice(value);
+        }
+        word(&mut structure, 1);
+        structure.extend_from_slice(b"pool\0\0\0\0");
+        word(&mut structure, 3);
+        word(&mut structure, 16);
+        word(&mut structure, 34);
+        structure.extend_from_slice(&0x2001u64.to_be_bytes());
+        structure.extend_from_slice(&0x1000u64.to_be_bytes());
+        for value in [3, 0, 38, 2, 2, 2, 9] {
+            word(&mut structure, value);
+        }
+        let strings = b"#address-cells\0#size-cells\0ranges\0reg\0no-map\0";
+        let mut bytes = alloc::vec![0u8; 56];
+        let total = 56 + structure.len() + strings.len();
+        for (index, value) in [
+            0xd00dfeed,
+            total as u32,
+            56,
+            (56 + structure.len()) as u32,
+            40,
+            17,
+            16,
+            0,
+            strings.len() as u32,
+            structure.len() as u32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&structure);
+        bytes.extend_from_slice(strings);
+        let excluded = NoMapRegions::from_fdt(&bytes).unwrap();
+        let mut map = MemoryMap::new();
+        let mut runtime =
+            MemoryDescriptor::new_with_range(0x1000..0x9000, MemoryType::FirmwareRuntime);
+        runtime.mapping = MemoryMapping::Mapped {
+            cache: crate::mem::MemoryCache::Uncached,
+            writable: false,
+            executable: false,
+        };
+        map.push(runtime.clone()).unwrap();
+        for kind in [
+            MemoryType::FirmwareRuntime,
+            MemoryType::KImage,
+            MemoryType::PerCpuData,
+            MemoryType::BootData,
+            MemoryType::ReclaimableInitramfs,
+            MemoryType::BootReclaimable,
+        ] {
+            let required = [MemoryDescriptor::new_with_range(0x3000..0x5000, kind)];
+            assert!(matches!(
+                check_required_memory(&required, &excluded),
+                Err(NoMapError::MappingConflict { .. })
+            ));
+        }
+        NoMapRegions::default().apply(&mut map).unwrap();
+        assert_eq!(map.as_slice(), &[runtime.clone()]);
+
+        // A regular reservation can carry its own policy on either side of
+        // the exclusion. The excluded pages themselves skip both mappings.
+        runtime.memory_type = MemoryType::Reserved;
+        map[0] = runtime.clone();
+        excluded.apply(&mut map).unwrap();
+        assert_eq!(
+            map.as_slice(),
+            &[
+                runtime.clone_with_range(0x1000..0x2000),
+                MemoryDescriptor {
+                    mapping: MemoryMapping::NoMap,
+                    ..MemoryDescriptor::new_with_range(0x2000..0x4000, MemoryType::Reserved)
+                },
+                runtime.clone_with_range(0x4000..0x9000),
+            ]
+        );
+
+        // Later platform ranges can fill gaps in the firmware inventory.
+        // The exclusion must survive even where no descriptor covered it.
+        map.clear();
+        map.push(runtime.clone_with_range(0x1000..0x3000)).unwrap();
+        map.push(runtime.clone_with_range(0x5000..0x9000)).unwrap();
+        excluded.apply(&mut map).unwrap();
+        assert_eq!(
+            map.as_slice(),
+            &[
+                runtime.clone_with_range(0x1000..0x2000),
+                MemoryDescriptor {
+                    mapping: MemoryMapping::NoMap,
+                    ..MemoryDescriptor::new_with_range(0x2000..0x4000, MemoryType::Reserved)
+                },
+                runtime.clone_with_range(0x5000..0x9000),
+            ]
+        );
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

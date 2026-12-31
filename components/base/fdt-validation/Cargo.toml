@@ -1,0 +1,13 @@
+[package]
+name = "fdt-validation"
+version = "0.1.0"
+description = "Bounded flattened device-tree validation shared by firmware and kernels"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+categories = ["embedded", "no-std"]
+
+[dependencies]
+fdt-raw.workspace = true
+thiserror.workspace = true

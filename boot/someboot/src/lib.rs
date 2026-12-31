@@ -17,8 +17,9 @@ extern crate alloc;
 extern crate core;
 
 pub mod boot_resources;
-#[cfg(any(not(target_os = "uefi"), feature = "efi-handoff"))]
-mod dtb;
+#[cfg(any(not(target_os = "uefi"), target_arch = "riscv64"))]
+pub mod no_map;
+
 pub mod handoff;
 #[cfg(not(target_os = "uefi"))]
 pub mod kernel_image;

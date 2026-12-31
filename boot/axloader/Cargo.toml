@@ -20,6 +20,8 @@ required-features = ["uefi-launcher"]
 default = []
 uefi-launcher = []
 qemu-fail-202-write = []
+qemu-dt-fixup = []
+qemu-snp-receive-error = []
 arceos = ["dep:ax-std", "dep:ax-net", "ax-std/arceos", "ax-std/net"]
 arceos-efi = [
     "arceos",
@@ -65,6 +67,19 @@ thiserror = { workspace = true }
 [target.'cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))'.dependencies]
 sha2 = { workspace = true, features = ["force-soft"] }
 
+[target.'cfg(all(target_arch = "riscv64", target_os = "uefi"))'.dependencies]
+fdt-validation.workspace = true
+heapless.workspace = true
+
+[dev-dependencies]
+efi-boot.workspace = true
+someboot = { workspace = true, features = ["efi"] }
+smoltcp = { workspace = true, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+fdt-edit.workspace = true
+fdt-validation.workspace = true
+heapless.workspace = true
+uefi-raw.workspace = true
+
 [target.'cfg(any(windows, unix))'.dependencies]
 anyhow = { workspace = true }
 object.workspace = true
@@ -73,6 +88,7 @@ object.workspace = true
 uefi = { workspace = true, features = ["alloc", "global_allocator"] }
 uefi-raw.workspace = true
 efi-boot.workspace = true
+smoltcp = { workspace = true, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 someboot = { workspace = true, features = ["efi-handoff"] }
 
 [target.'cfg(all(target_arch = "loongarch64", not(target_os = "uefi")))'.dependencies]
@@ -106,6 +122,7 @@ target = "x86_64-unknown-uefi"
 [[package.metadata.clippy.configurations]]
 name = "riscv64-uefi"
 target = "riscv64-unknown-uefi"
+features = ["qemu-dt-fixup", "qemu-fail-202-write", "qemu-snp-receive-error", "uefi-launcher"]
 
 [[package.metadata.clippy.configurations]]
 name = "loongarch64-uefi"

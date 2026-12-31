@@ -150,7 +150,7 @@ unsafe extern "C" fn enter_after_relocation(
     let Some(dtb) = crate::fdt::fdt_bytes() else {
         return Status::NOT_FOUND;
     };
-    if crate::fdt::checked_memory_tree(dtb).is_err() {
+    if crate::no_map::checked_memory_tree(dtb).is_err() {
         return Status::COMPROMISED_DATA;
     };
     // SAFETY: the boot context still owns the live firmware output protocol.

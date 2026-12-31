@@ -66,7 +66,21 @@ pub fn read_exact_body(
         .map_err(|_| BodyReadError::OutOfMemory)?;
     // Keep the allocation initialized and stable for DMA-backed reads such as UEFI TCP4.
     body.resize(length, 0);
-    body[..initial.len()].copy_from_slice(initial);
+    read_body_into(&mut body, initial, upload, source)?;
+    Ok(body)
+}
+
+/// Fills caller-owned storage, including the preallocated UEFI DTB scratch area.
+pub(super) fn read_body_into(
+    body: &mut [u8],
+    initial: &[u8],
+    upload: Option<FileKind>,
+    source: &mut impl BodySource,
+) -> Result<(), BodyReadError> {
+    let length = body.len();
+    body.get_mut(..initial.len())
+        .ok_or(BodyReadError::Overflow)?
+        .copy_from_slice(initial);
     let mut received = initial.len();
     let mut next_percent = 10_u64;
     let name = upload.map(file_label);
@@ -96,7 +110,7 @@ pub fn read_exact_body(
     if let Some(name) = name {
         source.report_progress(&format!("received {name} 100%, verifying SHA-256"));
     }
-    Ok(body)
+    Ok(())
 }
 
 /// Formats an HTTP/1.1 JSON response header block for `status` and `body_len`.

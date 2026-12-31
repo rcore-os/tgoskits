@@ -5,8 +5,8 @@ use httpboot_protocol::{
     SerialProtocolError, valid_serial_id,
 };
 
-/// Exact byte length of a standalone CRLF-delimited `AXLOADER-SERIAL/1` frame.
-pub const SERIAL_BEACON_FRAME_LEN: usize = 2 + SERIAL_BEACON_PREFIX.len() + SERIAL_ID_BYTES + 2;
+/// Exact byte length of a standalone LF-delimited `AXLOADER-SERIAL/1` frame.
+pub const SERIAL_BEACON_FRAME_LEN: usize = 1 + SERIAL_BEACON_PREFIX.len() + SERIAL_ID_BYTES + 1;
 
 /// Returns whether a host holds an active `Bound` serial binding grant.
 pub fn is_serial_bound(status: &LoaderSerialStatus) -> bool {
@@ -37,7 +37,7 @@ pub fn beacon_serial_id(status: &LoaderSerialStatus, allow_unready: bool) -> Opt
     valid_serial_id(&status.serial_id).then_some(status.serial_id.as_str())
 }
 
-/// Builds a standalone CRLF-delimited `AXLOADER-SERIAL/1 <id>` wire frame.
+/// Builds a standalone LF-delimited `AXLOADER-SERIAL/1 <id>` wire frame.
 ///
 /// Returns [`SerialProtocolError::InvalidId`] if `serial_id` is not 32
 /// lowercase hexadecimal characters.
@@ -48,11 +48,12 @@ pub fn format_serial_beacon_frame(
         return Err(SerialProtocolError::InvalidId);
     }
     let mut frame = [0_u8; SERIAL_BEACON_FRAME_LEN];
-    let prefix_end = 2 + SERIAL_BEACON_PREFIX.len();
+    let prefix_end = 1 + SERIAL_BEACON_PREFIX.len();
     let id_end = prefix_end + SERIAL_ID_BYTES;
-    frame[..2].copy_from_slice(b"\r\n");
-    frame[2..prefix_end].copy_from_slice(SERIAL_BEACON_PREFIX);
+    // Some firmware UARTs expand LF to CRLF. An explicit CR would be duplicated.
+    frame[0] = b'\n';
+    frame[1..prefix_end].copy_from_slice(SERIAL_BEACON_PREFIX);
     frame[prefix_end..id_end].copy_from_slice(serial_id.as_bytes());
-    frame[id_end..].copy_from_slice(b"\r\n");
+    frame[id_end] = b'\n';
     Ok(frame)
 }

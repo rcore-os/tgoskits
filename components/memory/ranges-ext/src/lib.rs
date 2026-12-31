@@ -4,7 +4,7 @@
 //! provides conflict-aware insertion and same-kind coalescing over a range
 //! collection.
 
-#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(any(target_os = "none", target_os = "uefi"), no_std)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -16,7 +16,7 @@ mod vec;
 
 mod less;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "uefi")))]
 /// Test-oriented range and category types for exercising [`RangeOp`] and
 /// [`VecOp`] behavior.
 pub mod test_helper;

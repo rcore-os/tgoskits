@@ -11,15 +11,15 @@ pub(crate) use earlycon::stdout_registers as stdout_console;
 #[cfg(efi)]
 pub(crate) use memory::initramfs_from_fdt;
 pub(crate) use memory::{
-    append_fdt_ram, checked_memory_tree, console_overlaps_ram, console_shares_reserved_page,
-    direct_boot_initramfs, no_map_regions, reserve_fdt_initramfs, reserve_static_memory,
+    append_fdt_ram, console_overlaps_ram, console_shares_reserved_page, direct_boot_initramfs,
+    reserve_fdt_initramfs, reserve_static_memory,
 };
 
 use crate::mem::phys_to_virt;
 
 pub(crate) static mut FDT_ADDR: usize = 0;
 
-const MAX_FDT_SIZE: usize = 16 * 1024 * 1024;
+const MAX_FDT_SIZE: usize = fdt_validation::MAX_DTB_BYTES;
 
 /// Returns a virtual pointer to the retained flattened device tree, if one was
 /// recorded by the platform.
@@ -194,8 +194,12 @@ unsafe fn validated_fdt_slice<'a>(ptr: *mut u8) -> Option<&'a [u8]> {
 }
 
 fn cpu_nodes_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = fdt_raw::Node<'a>> + 'a {
-    fdt.find_children_by_path("/cpus")
-        .filter(|node| is_cpu_node_available(node))
+    fdt_validation::cpu_children(fdt).filter(|node| is_cpu_node_available(node))
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn cpu_timebase_frequency(fdt: &fdt_raw::Fdt<'_>) -> Option<usize> {
+    usize::try_from(fdt_validation::riscv_timebase_frequency(fdt)?).ok()
 }
 
 fn cpu_id_list_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = usize> + 'a {
@@ -298,6 +302,39 @@ mod tests {
 
         unsafe {
             FDT_ADDR = 0;
+        }
+    }
+
+    #[test]
+    fn cpu_ids_and_timebase_use_only_root_cpus() {
+        let mut fdt = Fdt::new();
+        let metadata = fdt.add_node(fdt.root_id(), Node::new("metadata"));
+        let nested = fdt.add_node(metadata, Node::new("cpus"));
+        fdt.node_mut(nested)
+            .unwrap()
+            .set_property(prop_u32s("timebase-frequency", &[10_000_000]));
+        let cpus = fdt.add_node(fdt.root_id(), Node::new("cpus"));
+        fdt.node_mut(cpus)
+            .unwrap()
+            .set_property(prop_u32s("#address-cells", &[1]));
+        fdt.node_mut(cpus)
+            .unwrap()
+            .set_property(prop_u32s("#size-cells", &[0]));
+        add_cpu(&mut fdt, cpus, 0, None, true);
+        add_cpu(&mut fdt, cpus, 3, None, true);
+        for (words, hz) in [
+            (&[24_000_000][..], Some(24_000_000)),
+            (&[0][..], None),
+            (&[0, 24_000_000][..], Some(24_000_000)),
+            (&[0, 1, 2][..], None),
+        ] {
+            fdt.node_mut(cpus)
+                .unwrap()
+                .set_property(prop_u32s("timebase-frequency", words));
+            let bytes = fdt.encode();
+            let raw = crate::no_map::checked_memory_tree(bytes.as_ref()).unwrap();
+            assert_eq!(cpu_timebase_frequency(&raw), hz);
+            assert_eq!(cpu_id_list_from_fdt(raw).collect::<Vec<_>>(), [0, 3]);
         }
     }
 

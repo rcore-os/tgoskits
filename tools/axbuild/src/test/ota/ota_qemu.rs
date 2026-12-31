@@ -1,10 +1,11 @@
-//! Persistent FAT image OTA checks using real OVMF TCP4 and host forwarding.
+//! Persistent FAT image OTA checks using real UEFI SNP and host forwarding.
 
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -29,11 +30,40 @@ const QEMU_202_WRITE_FAILURE_BOOT_ID: &str = "qemu-202-write-failure";
 
 mod payloads;
 
-struct QemuChild(Mutex<Child>);
+struct QemuChild {
+    firmware_arch: Arch,
+    process: Mutex<Child>,
+    _no_dhcp_peer: Option<UdpSocket>,
+    monitor: Option<BufReader<TcpStream>>,
+}
 
 impl QemuChild {
+    fn qmp(&mut self, command: &str, arguments: Value) -> anyhow::Result<()> {
+        let monitor = self
+            .monitor
+            .as_mut()
+            .context("QEMU monitor is unavailable")?;
+        serde_json::to_writer(
+            monitor.get_mut(),
+            &serde_json::json!({"execute": command, "arguments": arguments}),
+        )?;
+        monitor.get_mut().write_all(b"\n")?;
+        loop {
+            let mut line = String::new();
+            ensure!(monitor.read_line(&mut line)? != 0, "QEMU monitor closed");
+            let reply: Value = serde_json::from_str(&line)?;
+            ensure!(
+                reply.get("error").is_none(),
+                "QMP {command} failed: {reply}"
+            );
+            if reply.get("return").is_some() {
+                return Ok(());
+            }
+        }
+    }
+
     fn ensure_running(&self, root: &Path) -> anyhow::Result<()> {
-        let mut child = self.0.lock().expect("QEMU process lock poisoned");
+        let mut child = self.process.lock().expect("QEMU process lock poisoned");
         let Some(status) = child.try_wait().context("failed to poll QEMU process")? else {
             return Ok(());
         };
@@ -49,7 +79,7 @@ impl QemuChild {
 
 impl Drop for QemuChild {
     fn drop(&mut self) {
-        if let Ok(child) = self.0.get_mut() {
+        if let Ok(child) = self.process.get_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -68,6 +98,7 @@ pub(super) struct QemuProfile {
     default_memory: &'static str,
     default_cpus: &'static str,
     guest_payloads: bool,
+    no_dhcp_nic: bool,
 }
 
 impl QemuProfile {
@@ -84,6 +115,7 @@ impl QemuProfile {
                 default_memory: "256M",
                 default_cpus: "1",
                 guest_payloads: true,
+                no_dhcp_nic: false,
             }),
             super::LOONGARCH64_UEFI_TARGET => Ok(Self {
                 artifact_prefix: "loongarch64-",
@@ -96,6 +128,20 @@ impl QemuProfile {
                 default_memory: "1G",
                 default_cpus: "1",
                 guest_payloads: false,
+                no_dhcp_nic: false,
+            }),
+            crate::axloader::RISCV64_UEFI_TARGET => Ok(Self {
+                artifact_prefix: "riscv64-",
+                qemu_binary: "qemu-system-riscv64",
+                machine: "virt,acpi=off",
+                cpu: "rv64",
+                accel: "tcg",
+                firmware_arch: Arch::Riscv64,
+                boot_filename: "BOOTRISCV64.EFI",
+                default_memory: "1G",
+                default_cpus: "1",
+                guest_payloads: false,
+                no_dhcp_nic: false,
             }),
             _ => bail!("unsupported axloader UEFI target `{target}`"),
         }
@@ -124,6 +170,7 @@ fn start_qemu(
         port,
         profile.default_memory,
         profile.default_cpus,
+        None,
     )
 }
 
@@ -134,6 +181,7 @@ fn start_qemu_with_resources(
     port: u16,
     memory: &str,
     cpus: &str,
+    firmware_tree: Option<&Path>,
 ) -> anyhow::Result<QemuChild> {
     // Preserve each completed boot; the live serial path is shared by HTTP waiters.
     if root.join("ota-qemu.log").exists() {
@@ -151,8 +199,11 @@ fn start_qemu_with_resources(
     }
     let serial = fs::File::create(root.join("ota-qemu.log"))?;
     let stderr = fs::File::create(root.join("qemu-stderr.log"))?;
-    let vars = root.join("vars.fd");
-    let disk = root.join("esp.img");
+    // QEMU treats a single comma as a separator between drive options.
+    let drive_path = |path: &Path| path.display().to_string().replace(',', ",,");
+    let code = drive_path(firmware.code());
+    let vars = drive_path(firmware.vars());
+    let disk = drive_path(&root.join("esp.img"));
     let mut command = Command::new(profile.qemu_executable());
     let netdev = format!("user,id=user0,hostfwd=tcp:127.0.0.1:{port}-:2999");
     command.args([
@@ -175,26 +226,61 @@ fn start_qemu_with_resources(
         "-netdev",
         &netdev,
     ]);
-    let network_device = if matches!(profile.firmware_arch, Arch::LoongArch64) {
+    if let Some(tree) = firmware_tree {
+        command.arg("-dtb").arg(tree);
+    }
+    let no_dhcp_peer = profile
+        .no_dhcp_nic
+        .then(|| UdpSocket::bind("127.0.0.1:0"))
+        .transpose()?;
+    let monitor_listener = profile
+        .no_dhcp_nic
+        .then(|| TcpListener::bind("127.0.0.1:0"))
+        .transpose()?;
+    if let Some(listener) = &monitor_listener {
+        // Pause before firmware execution so the usable NIC starts without a
+        // link. The existing first boot then also exercises whole-pass recovery.
+        command.args([
+            "-S",
+            "-qmp",
+            &format!("tcp:{},server=off", listener.local_addr()?),
+        ]);
+    }
+    if let Some(peer) = &no_dhcp_peer {
+        command.args([
+            "-netdev",
+            &format!(
+                "socket,id=no_dhcp,udp={},localaddr=127.0.0.1:0",
+                peer.local_addr()?
+            ),
+            "-device",
+            "virtio-net-pci,netdev=no_dhcp,mac=02:00:00:00:00:fe,romfile=",
+        ]);
+    }
+    let network_device = if matches!(profile.firmware_arch, Arch::LoongArch64 | Arch::Riscv64) {
         "virtio-net-pci,netdev=user0,mac=02:00:00:00:00:01,romfile="
     } else {
         "virtio-net-pci,netdev=user0,mac=02:00:00:00:00:01"
     };
     command.args(["-device", network_device]);
     match profile.firmware_arch {
-        Arch::LoongArch64 => {
+        Arch::LoongArch64 | Arch::Riscv64 => {
+            // RISC-V EDK II saves the disk's device path at the first boot.
+            // Keep that path when the DHCP failure NIC is removed.
+            let boot_disk = if matches!(profile.firmware_arch, Arch::Riscv64) {
+                "virtio-blk-pci,drive=esp,addr=0x3"
+            } else {
+                "virtio-blk-pci,drive=esp"
+            };
             command.args([
                 "-drive",
-                &format!(
-                    "if=pflash,format=raw,unit=0,readonly=on,file={}",
-                    firmware.code().display()
-                ),
+                &format!("if=pflash,format=raw,unit=0,readonly=on,file={code}"),
                 "-drive",
-                &format!("if=pflash,format=raw,unit=1,file={}", vars.display()),
+                &format!("if=pflash,format=raw,unit=1,file={vars}"),
                 "-drive",
-                &format!("id=esp,if=none,format=raw,file={}", disk.display()),
+                &format!("id=esp,if=none,format=raw,file={disk}"),
                 "-device",
-                "virtio-blk-pci,drive=esp",
+                boot_disk,
                 "-device",
                 "virtio-rng-pci,romfile=",
             ]);
@@ -202,14 +288,11 @@ fn start_qemu_with_resources(
         _ => {
             command.args([
                 "-drive",
-                &format!(
-                    "if=pflash,format=raw,readonly=on,file={}",
-                    firmware.code().display()
-                ),
+                &format!("if=pflash,format=raw,readonly=on,file={code}"),
                 "-drive",
-                &format!("if=pflash,format=raw,file={}", vars.display()),
+                &format!("if=pflash,format=raw,file={vars}"),
                 "-drive",
-                &format!("format=raw,if=ide,file={}", disk.display()),
+                &format!("format=raw,if=ide,file={disk}"),
             ]);
         }
     }
@@ -219,7 +302,38 @@ fn start_qemu_with_resources(
         .stderr(Stdio::from(stderr))
         .spawn()
         .context("failed to start OTA OVMF guest")?;
-    Ok(QemuChild(Mutex::new(child)))
+    let mut qemu = QemuChild {
+        firmware_arch: profile.firmware_arch,
+        process: Mutex::new(child),
+        _no_dhcp_peer: no_dhcp_peer,
+        monitor: None,
+    };
+    if let Some(listener) = monitor_listener {
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    qemu.ensure_running(root)?;
+                    ensure!(Instant::now() < deadline, "QEMU monitor did not connect");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        qemu.monitor = Some(BufReader::new(stream));
+        qemu.qmp("qmp_capabilities", serde_json::json!({}))?;
+        qemu.qmp(
+            "set_link",
+            serde_json::json!({"name": "user0", "up": false}),
+        )?;
+        qemu.qmp("cont", serde_json::json!({}))?;
+    }
+    Ok(qemu)
 }
 
 async fn status(
@@ -283,6 +397,7 @@ async fn upload(
     port: u16,
     bytes: &[u8],
     digest: &str,
+    version: &str,
 ) -> anyhow::Result<reqwest::Response> {
     client
         .put(format!("http://127.0.0.1:{port}/api/v1/ota/image"))
@@ -292,6 +407,7 @@ async fn upload(
         )
         .header("X-Boot-Epoch", epoch(client, port).await?)
         .header("X-Image-Sha256", digest)
+        .header("X-Image-Version", version)
         .body(bytes.to_vec())
         .send()
         .await
@@ -320,22 +436,33 @@ async fn build_boot_kernels(
     let mut app = AppContext::from_workspace_root(workspace.root(), Some(workspace.target_dir()))?;
     let build_config = workspace.root().join("Cargo.toml");
     let runtime_env = ax_config::RuntimeEnv::capture()?;
-    let (target, cmdline_feature, initramfs_feature) =
-        if matches!(profile.firmware_arch, Arch::LoongArch64) {
-            (
-                "loongarch64-unknown-none-softfloat",
-                "loong-efi-cmdline-smoke",
-                "loong-efi-initramfs-smoke",
-            )
-        } else {
-            ("x86_64-unknown-none", "cmdline-smoke", "initramfs-smoke")
-        };
+    let (target, cmdline_feature, initramfs_feature) = match profile.firmware_arch {
+        Arch::LoongArch64 => (
+            "loongarch64-unknown-none-softfloat",
+            "loong-efi-cmdline-smoke",
+            "loong-efi-initramfs-smoke",
+        ),
+        Arch::Riscv64 => (
+            "riscv64gc-unknown-none-elf",
+            "cmdline-smoke",
+            "initramfs-smoke",
+        ),
+        _ => ("x86_64-unknown-none", "cmdline-smoke", "initramfs-smoke"),
+    };
     let build = |feature: &str| {
-        let info = CommonConfig {
-            features: vec![feature.to_string()],
+        let mut features = vec![feature.to_string()];
+        if matches!(profile.firmware_arch, Arch::Riscv64) {
+            features.push("boot-resources-smoke".into());
+        }
+        let mut info = CommonConfig {
+            features,
             max_cpu_num: Some(1),
             ..CommonConfig::default()
         };
+        if matches!(profile.firmware_arch, Arch::Riscv64) {
+            // The guest reports the no-map interval it consumed from the uploaded DTB.
+            info.log = crate::build::LogLevel::Info;
+        }
         let runtime = ax_config::resolve_runtime(info.max_cpu_num, info.runtime, &runtime_env)?;
         let mut cargo = crate::build::into_prepared_std_cargo_config_with_metadata(
             info,
@@ -369,6 +496,7 @@ async fn build_boot_kernels(
 
 pub(crate) async fn test_direct_ota(
     workspace: &WorkspaceContext,
+    loader_path: &Path,
     target: &str,
     server_only: bool,
     firmware: Option<OvmfFirmware>,
@@ -385,7 +513,6 @@ pub(crate) async fn test_direct_ota(
         Some(payloads::OsPayloads::build(workspace).await?)
     };
     let workspace_root = workspace.root();
-    let target_dir = workspace.target_dir();
     let artifacts = workspace.axbuild_artifact_dir().join("axloader/qemu");
     fs::create_dir_all(&artifacts)?;
     let root = tempfile::Builder::new()
@@ -412,16 +539,14 @@ pub(crate) async fn test_direct_ota(
         None => OvmfFirmware::fetch(profile.firmware_arch).await?,
     };
     let firmware = prepare_firmware(profile, &firmware, root)?;
-    let loader = fs::read(target_dir.join(target).join("release/axloader.efi"))?;
+    let loader = fs::read(loader_path)?;
     // Distinct, valid PE files represent the old and the first new loader.
     let mut old_loader = loader.clone();
     old_loader.push(0x01);
     fs::write(root.join("A.EFI"), &old_loader)?;
     fs::write(root.join("B.EFI"), &loader)?;
     fs::copy(
-        target_dir
-            .join(target)
-            .join("release/axloader-launcher.efi"),
+        loader_path.with_file_name("axloader-launcher.efi"),
         root.join(profile.boot_filename),
     )?;
     let output = Command::new("python3")
@@ -450,8 +575,64 @@ pub(crate) async fn test_direct_ota(
         .no_proxy()
         .timeout(Duration::from_secs(35))
         .build()?;
+    let mut initial_profile = profile;
+    initial_profile.no_dhcp_nic = true;
+    let mut qemu = start_qemu(initial_profile, &firmware, root, port)?;
+    let deadline = Instant::now() + STATUS_TIMEOUT;
+    loop {
+        qemu.ensure_running(root)?;
+        let log = fs::read_to_string(root.join("ota-qemu.log"))?;
+        ensure!(
+            !log.contains("loader_snp_stop_failed:"),
+            "SNP cleanup failed before link recovery: {}",
+            output_tail(&log, 4096)
+        );
+        // Restore the link only after the entire first pass, including the
+        // injected receive error and the disconnected NIC, has finished.
+        if log.contains("loader_snp_retry:") {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "initial NIC failures were not observed: {}",
+            output_tail(&log, 4096)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    qemu.qmp("set_link", serde_json::json!({"name": "user0", "up": true}))?;
+    status(&qemu, &client, port, root, |_| true).await?;
+    let initial_log = fs::read_to_string(root.join("ota-qemu.log"))?;
+    ensure!(
+        initial_log.matches("loader_network_backend: snp").count() == 1
+            && initial_log
+                .matches("loader_snp_receive_error_injected")
+                .count()
+                == 1
+            && initial_log.contains("loader_snp_open: mac=02:00:00:00:00:fe")
+            && initial_log
+                .lines()
+                .any(|line| line.contains("loader_snp_candidate_dhcp_failed:")
+                    && line.contains("DEVICE_ERROR"))
+            && initial_log
+                .lines()
+                .any(|line| line.contains("loader_snp_candidate_dhcp_failed:")
+                    && line.contains("TIMEOUT"))
+            && initial_log.contains("loader_snp_open: mac=02:00:00:00:00:01")
+            && !initial_log.contains("loader_snp_unavailable:"),
+        "the initial network failure did not recover within the same loader: {initial_log}"
+    );
+    println!("axloader QEMU: initial DHCP and link failures recover on the usable controller");
+    let mut probe = TcpStream::connect(("127.0.0.1", port))?;
+    probe.set_read_timeout(Some(Duration::from_secs(5)))?;
+    probe.shutdown(Shutdown::Write)?;
+    ensure!(
+        probe
+            .read(&mut [0; 1])
+            .context("empty HTTP connection did not close")?
+            == 0,
+        "unexpected response on an empty HTTP connection"
+    );
     if server_only {
-        let qemu = start_qemu(profile, &firmware, root, port)?;
         status(&qemu, &client, port, root, |value| {
             value["running_slot"] == "a"
         })
@@ -461,7 +642,6 @@ pub(crate) async fn test_direct_ota(
         println!("axloader OTA QEMU: assigned v7 upload and confirmation passed");
         return Ok(());
     }
-    let mut qemu = start_qemu(profile, &firmware, root, port)?;
     let status0 = status(&qemu, &client, port, root, |value| {
         value["pending_update_id"] == initial_id && value["trial"] == true
     })
@@ -490,15 +670,27 @@ pub(crate) async fn test_direct_ota(
     })
     .await?;
 
+    if matches!(profile.firmware_arch, Arch::Riscv64) {
+        check_dtb_rejection(&client, port).await?;
+    }
     let kernels = kernels.context("boot smoke kernels were not built")?;
     let host_initramfs = host_initramfs.context("host initramfs was not packed")?;
-    // Exercise EFI table rollback on the injected 202 failure in the combined
-    // scenario. The LoongArch frontend has already left boot services.
-    let dtb = matches!(profile.firmware_arch, Arch::X64).then(|| {
-        let mut tree = fdt_edit::Fdt::new();
-        tree.add_node(tree.root_id(), fdt_edit::Node::new("chosen"));
-        tree.encode().as_ref().to_vec()
-    });
+    let mut firmware_tree = None;
+    let dtb = match profile.firmware_arch {
+        Arch::Riscv64 => {
+            let tree = riscv_boot_tree(profile, root).await?;
+            let fixture = root.join("firmware-limit.dtb");
+            fs::write(&fixture, check_external_trees(&client, port, &tree).await?)?;
+            firmware_tree = Some(fixture);
+            Some(tree)
+        }
+        Arch::X64 => {
+            let mut tree = fdt_edit::Fdt::new();
+            tree.add_node(tree.root_id(), fdt_edit::Node::new("chosen"));
+            Some(tree.encode().as_ref().to_vec())
+        }
+        _ => None,
+    };
     let scenarios = [
         BootScenario {
             name: "no-options",
@@ -544,17 +736,57 @@ pub(crate) async fn test_direct_ota(
             check_retries: true,
         },
     ];
-    for scenario in scenarios {
+    let mut scenarios = scenarios.into_iter().peekable();
+    while let Some(scenario) = scenarios.next() {
         status(&qemu, &client, port, root, |value| {
             value["running_slot"] == "b"
         })
         .await?;
         boot_smoke(&qemu, &client, port, root, scenario).await?;
         drop(qemu);
+        if scenarios.peek().is_none() {
+            break;
+        }
         qemu = start_qemu(profile, &firmware, root, port)?;
     }
-    drop(qemu);
+    if let Some(tree) = firmware_tree {
+        let guest = start_qemu_with_resources(
+            profile,
+            &firmware,
+            root,
+            port,
+            profile.default_memory,
+            profile.default_cpus,
+            Some(&tree),
+        )?;
+        status(&guest, &client, port, root, |value| {
+            value["running_slot"] == "b"
+        })
+        .await?;
+        boot_smoke(
+            &guest,
+            &client,
+            port,
+            root,
+            BootScenario {
+                name: "firmware-limit",
+                dtb: dtb.as_deref(),
+                kernel: &kernels.cmdline,
+                initramfs: None,
+                cmdline: None,
+                expected_lines: &["HOST_CMDLINE: ", "Hello, world!"],
+                check_retries: false,
+            },
+        )
+        .await?;
+    }
     write_esp_file(&disk, "EFI/BOOT/initramfs.cpio", &host_initramfs)?;
+    // Verified slots must ignore a stale standalone kernel on the same ESP.
+    write_esp_file(&disk, "EFI/BOOT/kernel.elf", b"stale")?;
+    if matches!(profile.firmware_arch, Arch::Riscv64) {
+        // A stale local DTB must not override the firmware tree or block HTTP boot.
+        write_esp_file(&disk, "EFI/BOOT/board.dtb", b"stale")?;
+    }
     qemu = start_qemu(profile, &firmware, root, port)?;
     status(&qemu, &client, port, root, |value| {
         value["running_slot"] == "b"
@@ -590,11 +822,27 @@ pub(crate) async fn test_direct_ota(
     println!("axloader OTA QEMU: checking failed uploads on stable B");
 
     let digest = format!("{:x}", Sha256::digest(&old_loader));
-    let wrong = upload(&client, port, &old_loader, &"0".repeat(64)).await?;
+    let wrong = upload(&client, port, &old_loader, &"0".repeat(64), "qemu-ota").await?;
     ensure!(
         wrong.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
         "bad image SHA was accepted"
     );
+    if matches!(profile.firmware_arch, Arch::LoongArch64 | Arch::Riscv64) {
+        // A valid digest alone cannot establish the self-relocating PE contract.
+        let pe = usize::try_from(crate::axloader::read_u32(&loader, 0x3c)?)?;
+        let mut image = loader.clone();
+        image
+            .get_mut(pe + 48..pe + 56)
+            .context("missing PE32+ ImageBase")?
+            .copy_from_slice(&0x40_0000u64.to_le_bytes());
+        let sha = format!("{:x}", Sha256::digest(&image));
+        let response = upload(&client, port, &image, &sha, "qemu-ota").await?;
+        ensure!(
+            response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                && response.json::<Value>().await?["code"] == "invalid_ota_image",
+            "expected rejection of a nonzero ImageBase before staging the trial"
+        );
+    }
     let mut short = TcpStream::connect(format!("127.0.0.1:{port}"))?;
     short.write_all(
         format!(
@@ -607,27 +855,47 @@ pub(crate) async fn test_direct_ota(
         )
         .as_bytes(),
     )?;
-    short.shutdown(std::net::Shutdown::Write)?;
+    short.shutdown(Shutdown::Write)?;
+    let (code, error) = read_http_json_response(&mut short)?;
+    ensure!(
+        code == 422 && error["code"] == "image_receive_failed",
+        "short OTA upload did not reach the receive failure path: {code} {error}"
+    );
     drop(short);
     status(&qemu, &client, port, root, |value| {
-        value["active_slot"] == "b" && value["pending_update_id"].is_null()
+        value["active_slot"] == "b"
+            && value["pending_update_id"].is_null()
+            && value["last_failure_reason"] == "short_image_upload"
     })
     .await?;
 
-    let staged = upload(&client, port, &old_loader, &digest).await?;
+    let before_epoch = epoch(&client, port).await?;
+    let staged = upload(
+        &client,
+        port,
+        &old_loader,
+        &digest,
+        "qemu-ota-response-write-failure",
+    )
+    .await;
     ensure!(
-        staged.status() == reqwest::StatusCode::ACCEPTED,
-        "OTA upload failed: {}",
-        staged.status()
+        staged.is_err(),
+        "OTA response write failure was not injected"
     );
-    let id = staged.json::<Value>().await?["update_id"]
+    let trial = status(&qemu, &client, port, root, |value| {
+        value["trial"] == true && value["running_slot"] == "a" && value["running_sha256"] == digest
+    })
+    .await?;
+    ensure!(
+        epoch(&client, port).await? != before_epoch
+            && fs::read_to_string(root.join("ota-qemu.log"))?
+                .contains("loader_ota_response_write_failure_injected"),
+        "committed OTA did not reboot after its response write failed"
+    );
+    let id = trial["pending_update_id"]
         .as_str()
         .context("missing update ID")?
         .to_owned();
-    status(&qemu, &client, port, root, |value| {
-        value["trial"] == true && value["running_slot"] == "a" && value["pending_update_id"] == id
-    })
-    .await?;
     // A killed trial retains its attempted record on the *same* FAT image.
     drop(qemu);
     qemu = start_qemu(profile, &firmware, root, port)?;
@@ -636,11 +904,13 @@ pub(crate) async fn test_direct_ota(
     })
     .await?;
     ensure!(
-        rolled["active_slot"] == "b" && rolled["pending_update_id"].is_null(),
+        rolled["active_slot"] == "b"
+            && rolled["pending_update_id"].is_null()
+            && rolled["last_update_id"] == id,
         "wrong rollback: {rolled}"
     );
 
-    let staged = upload(&client, port, &old_loader, &digest).await?;
+    let staged = upload(&client, port, &old_loader, &digest, "qemu-ota").await?;
     ensure!(
         staged.status() == reqwest::StatusCode::ACCEPTED,
         "second OTA upload failed"
@@ -722,7 +992,7 @@ pub(crate) async fn test_direct_ota(
     .await?;
     server_assignment(&qemu, &client, port, root, &loader).await?;
     drop(qemu);
-    println!("axloader OTA QEMU: assigned v7 confirmation and subsequent FAT boot passed");
+    println!("axloader OTA QEMU: assigned v7 trial boot and confirmation passed");
     Ok(())
 }
 
@@ -731,30 +1001,30 @@ fn prepare_firmware(
     source: &OvmfFirmware,
     root: &Path,
 ) -> anyhow::Result<OvmfFirmware> {
-    let flash_size = matches!(profile.firmware_arch, Arch::LoongArch64).then_some(16 * 1024 * 1024);
+    let flash_size = match profile.firmware_arch {
+        Arch::LoongArch64 => Some(16 * 1024 * 1024),
+        Arch::Riscv64 => Some(32 * 1024 * 1024),
+        _ => None,
+    };
+    // Create writable files instead of inheriting the template's permissions.
+    let copy_flash = |path: &Path, name: &str| -> anyhow::Result<PathBuf> {
+        let destination = root.join(name);
+        let mut file = fs::File::create(&destination)?;
+        let size = std::io::copy(&mut fs::File::open(path)?, &mut file)?;
+        if let Some(target) = flash_size
+            && size < target
+        {
+            file.set_len(target)?;
+        }
+        Ok(destination)
+    };
     let code = if flash_size.is_some() {
-        let destination = root.join("code.fd");
-        fs::copy(source.code(), &destination)?;
-        pad_flash(&destination, flash_size)?;
-        destination
+        copy_flash(source.code(), "code.fd")?
     } else {
         source.code().to_path_buf()
     };
-    let vars = root.join("vars.fd");
-    fs::copy(source.vars(), &vars)?;
-    pad_flash(&vars, flash_size)?;
+    let vars = copy_flash(source.vars(), "vars.fd")?;
     OvmfFirmware::from_paths(code, vars)
-}
-
-fn pad_flash(path: &Path, target_size: Option<usize>) -> anyhow::Result<()> {
-    let Some(target_size) = target_size else {
-        return Ok(());
-    };
-    let file = OpenOptions::new().write(true).open(path)?;
-    if file.metadata()?.len() < target_size as u64 {
-        file.set_len(target_size as u64)?;
-    }
-    Ok(())
 }
 
 fn create_esp_image(profile: QemuProfile, root: &Path, disk_path: &Path) -> anyhow::Result<()> {
@@ -881,28 +1151,40 @@ async fn server_assignment(
 ) -> anyhow::Result<()> {
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
     let digest = format!("{:x}", Sha256::digest(image));
+    let before_epoch = epoch(client, port).await?;
     let response = client
         .put(format!("http://127.0.0.1:{port}/api/v1/ota/image"))
         .header(
             DEVICE_PROTOCOL_VERSION_HEADER,
             device_protocol_version_header_value(),
         )
-        .header("X-Boot-Epoch", epoch(client, port).await?)
+        .header("X-Boot-Epoch", &before_epoch)
         .header("X-Image-Sha256", digest.clone())
         .header("X-Update-Source", "server")
         .header("X-Update-Id", ID)
         .body(image.to_vec())
         .send()
-        .await?;
-    ensure!(
-        response.status() == reqwest::StatusCode::ACCEPTED,
-        "assigned upload failed: {}",
-        response.status()
-    );
+        .await;
+    if let Ok(response) = response {
+        ensure!(
+            response.status() == reqwest::StatusCode::ACCEPTED,
+            "assigned upload failed: {}",
+            response.status()
+        );
+    }
     status(qemu, client, port, root, |value| {
-        value["pending_update_id"] == ID && value["running_slot"] == "b"
+        value["pending_update_id"] == ID
+            && value["running_slot"] == "b"
+            && value["trial"] == true
+            && value["running_sha256"] == digest
     })
     .await?;
+    ensure!(
+        epoch(client, port).await? != before_epoch
+            && fs::read_to_string(root.join("ota-qemu.log"))?
+                .contains("loader_ota_response_reset_injected"),
+        "committed OTA did not reboot after its response connection was reset"
+    );
     let response = client
         .post(format!("http://127.0.0.1:{port}/api/v1/ota/confirm"))
         .header(
@@ -1031,7 +1313,7 @@ fn invalid_elf_cases(kernel: &[u8]) -> anyhow::Result<Vec<(&'static str, Vec<u8>
     ])
 }
 
-async fn expect_injected_start_failure(
+async fn expect_injected_start_failures(
     qemu: &QemuChild,
     client: &reqwest::Client,
     port: u16,
@@ -1074,7 +1356,7 @@ async fn expect_injected_start_failure(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let status: Value = client
+    let job: Value = client
         .get(format!(
             "http://127.0.0.1:{port}/api/v1/boot/jobs/{boot_id}"
         ))
@@ -1084,8 +1366,81 @@ async fn expect_injected_start_failure(
         .json()
         .await?;
     ensure!(
-        status["phase"] == "ready" && status["kernel_received"] == true,
-        "failed 202 write changed the ready transaction: {status}"
+        job["phase"] == "ready" && job["kernel_received"] == true,
+        "failed 202 write changed the ready transaction: {job}"
+    );
+
+    for (marker, expected) in [
+        ("loader_http_response_reset_injected", "ABORTED"),
+        ("loader_http_no_ack_injected", "TIMEOUT"),
+        ("loader_http_lease_loss_injected", "ABORTED"),
+    ] {
+        let log_offset = fs::read(root.join("ota-qemu.log"))?.len();
+        let response = client
+            .post(format!(
+                "http://127.0.0.1:{port}/api/v1/boot/jobs/{boot_id}/start"
+            ))
+            .header(
+                DEVICE_PROTOCOL_VERSION_HEADER,
+                device_protocol_version_header_value(),
+            )
+            .header("X-Boot-Epoch", &epoch)
+            .header("X-Serial-Binding", binding_id)
+            .send()
+            .await;
+        // The host may receive a response before the guest sees its ACK.
+        // Neither outcome authorizes handoff before the transport confirms it.
+        if let Ok(response) = response {
+            let _ = response.bytes().await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read(root.join("ota-qemu.log"))?;
+            let recent = String::from_utf8_lossy(log.get(log_offset..).unwrap_or_default());
+            ensure!(
+                !recent.contains("elf_loaded:"),
+                "an unconfirmed response handed off the kernel"
+            );
+            if let Some((_, failure)) = recent.split_once("loader_http_response_failed:")
+                && failure.contains('\n')
+            {
+                ensure!(
+                    recent.contains(marker)
+                        && failure
+                            .lines()
+                            .next()
+                            .is_some_and(|line| line.contains(expected)),
+                    "unexpected failure for {marker}: {recent}"
+                );
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{marker} did not reach the error path: {recent}"
+            );
+            qemu.ensure_running(root)?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if marker == "loader_http_lease_loss_injected" {
+            status(qemu, client, port, root, |_| true).await?;
+        }
+        let status: Value = client
+            .get(format!(
+                "http://127.0.0.1:{port}/api/v1/boot/jobs/{boot_id}"
+            ))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            status["phase"] == "ready" && status["kernel_received"] == true,
+            "{marker} changed the ready transaction: {status}"
+        );
+    }
+    println!(
+        "axloader QEMU: failed 202 write, reset, missing ACK and lease loss preserve the \
+         retryable job"
     );
     Ok(())
 }
@@ -1306,7 +1661,17 @@ async fn elf_rejection_matrix(
         "short upload failed transaction could not be deleted"
     );
 
-    for (name, image, expected_code) in invalid_elf_cases(kernel)? {
+    expect_start_rejections(client, &base, epoch, binding_id, invalid_elf_cases(kernel)?).await
+}
+
+async fn expect_start_rejections(
+    client: &reqwest::Client,
+    base: &str,
+    epoch: &str,
+    binding_id: &str,
+    cases: Vec<(&str, Vec<u8>, &str)>,
+) -> anyhow::Result<()> {
+    for (name, image, expected_code) in cases {
         let boot_id = format!("qemu-invalid-{name}");
         let digest = format!("{:x}", Sha256::digest(&image));
         let manifest = serde_json::json!({
@@ -1314,7 +1679,7 @@ async fn elf_rejection_matrix(
             "kernel": {"size": image.len(), "sha256": digest.clone()},
         });
         let response = client
-            .post(&base)
+            .post(base)
             .header(
                 DEVICE_PROTOCOL_VERSION_HEADER,
                 device_protocol_version_header_value(),
@@ -1325,7 +1690,7 @@ async fn elf_rejection_matrix(
             .await?;
         ensure!(
             response.status() == reqwest::StatusCode::CREATED,
-            "{name} invalid ELF manifest was rejected before execution"
+            "{name} test manifest was rejected before execution"
         );
         let response = client
             .put(format!("{base}/{boot_id}/kernel"))
@@ -1340,7 +1705,7 @@ async fn elf_rejection_matrix(
             .await?;
         ensure!(
             response.status().is_success(),
-            "{name} invalid ELF upload failed before device validation"
+            "{name} test upload failed before device validation"
         );
 
         let start = client
@@ -1355,7 +1720,7 @@ async fn elf_rejection_matrix(
             .await?;
         ensure!(
             start.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-            "{name} invalid ELF did not fail with 422"
+            "{name} test did not fail with 422"
         );
         let error: Value = start.json().await?;
         ensure!(
@@ -1428,6 +1793,441 @@ async fn elf_rejection_matrix(
     Ok(())
 }
 
+// Mark one otherwise free page inside the 1 GiB virt guest. Only the replacement
+// tree describes this no-map interval, so firmware fallback cannot satisfy the test.
+const DTB_PAGE: u64 = 0x9800_0000;
+
+async fn riscv_boot_tree(profile: QemuProfile, root: &Path) -> anyhow::Result<Vec<u8>> {
+    use fdt_edit::{Fdt, Node, Property};
+    let mut command = tokio::process::Command::new(profile.qemu_executable());
+    command.current_dir(root).args([
+        "-machine",
+        &format!("{},dumpdtb=virt.dtb", profile.machine),
+        "-cpu",
+        profile.cpu,
+        "-m",
+        profile.default_memory,
+        "-smp",
+        profile.default_cpus,
+        "-display",
+        "none",
+        "-nic",
+        "none",
+    ]);
+    crate::support::process::run_process(&mut command, 30, "dump RISC-V virt device tree").await?;
+    let mut tree = Fdt::from_bytes(&fs::read(root.join("virt.dtb"))?)
+        .map_err(|error| anyhow::anyhow!("invalid virt DTB: {error:?}"))?;
+    let reserved = tree.get_by_path_id("/reserved-memory").unwrap_or_else(|| {
+        let mut node = Node::new("reserved-memory");
+        for name in ["#address-cells", "#size-cells"] {
+            node.set_property(Property::new(name, 2u32.to_be_bytes().to_vec()));
+        }
+        node.set_property(Property::new("ranges", vec![]));
+        tree.add_node(tree.root_id(), node)
+    });
+    let mut page = Node::new(&format!("test@{DTB_PAGE:x}"));
+    // Boot at the receiver's limit with one EFI claim and 127 exclusions
+    // outside guest RAM. All 128 must survive through kernel takeover.
+    let mut reg = [DTB_PAGE.to_be_bytes(), 4096u64.to_be_bytes()].concat();
+    for index in 0..127u64 {
+        reg.extend_from_slice(&(0x1_0000_0000 + index * 8192).to_be_bytes());
+        reg.extend_from_slice(&4096u64.to_be_bytes());
+    }
+    page.set_property(Property::new("reg", reg));
+    page.set_property(Property::new("no-map", vec![]));
+    tree.add_node(reserved, page);
+    Ok(tree.encode().as_ref().to_vec())
+}
+
+// Each isolated RAM page adds two boundaries. An exclusion above RAM
+// adds one entry, so both parities can reach the exact admission limit.
+fn handoff_tree(virt: &[u8], extra: u64) -> anyhow::Result<Vec<u8>> {
+    use fdt_edit::{Fdt, MemoryReservation, Property};
+    let mut tree =
+        Fdt::from_bytes(virt).map_err(|error| anyhow::anyhow!("invalid virt tree: {error:?}"))?;
+    let page = tree
+        .get_by_path_id(&format!("/reserved-memory/test@{DTB_PAGE:x}"))
+        .context("missing test reservation")?;
+    let mut reg = [DTB_PAGE.to_be_bytes(), 4096u64.to_be_bytes()].concat();
+    if extra % 2 == 1 {
+        reg.extend_from_slice(&0x1_0000_0000u64.to_be_bytes());
+        reg.extend_from_slice(&4096u64.to_be_bytes());
+    }
+    tree.node_mut(page)
+        .unwrap()
+        .set_property(Property::new("reg", reg));
+    for i in 1..=extra / 2 {
+        tree.memory_reservations.push(MemoryReservation {
+            address: DTB_PAGE + i * 8192,
+            size: 4096,
+        });
+    }
+    Ok(tree.encode().as_ref().to_vec())
+}
+
+// The firmware's own descriptor count varies across EDK2 versions. Find
+// the last accepted layout through the normal upload path, then load the
+// real kernel in the same guest. No test hook changes the receiver limit.
+async fn check_handoff_capacity(
+    client: &reqwest::Client,
+    base: &str,
+    epoch: &str,
+    binding: &str,
+    kernel: &[u8],
+    virt: &[u8],
+    root: &Path,
+) -> anyhow::Result<()> {
+    let request = |r: reqwest::RequestBuilder| {
+        r.header(
+            DEVICE_PROTOCOL_VERSION_HEADER,
+            device_protocol_version_header_value(),
+        )
+        .header("X-Boot-Epoch", epoch)
+    };
+    let id = "handoff-capacity";
+    let job = format!("{base}/{id}");
+    let digest = format!("{:x}", Sha256::digest(kernel));
+    let (mut low, mut high) = (0, 513);
+    let log = root.join("ota-qemu.log");
+    let upload_offset = loop {
+        let final_probe = high - low == 1;
+        let extra = (low + high) / 2;
+        let tree = handoff_tree(virt, extra)?;
+        let sha = format!("{:x}", Sha256::digest(&tree));
+        let manifest = serde_json::json!({
+            "boot_id": id,
+            "kernel": {"size": kernel.len(), "sha256": digest},
+            "dtb": {"size": tree.len(), "sha256": sha},
+        });
+        request(client.post(base))
+            .json(&manifest)
+            .send()
+            .await?
+            .error_for_status()?;
+        let offset = fs::metadata(&log)?.len() as usize;
+        let put = request(client.put(format!("{job}/dtb")))
+            .header("X-Image-Sha256", sha)
+            .body(tree)
+            .send()
+            .await?;
+        let status = put.status().as_u16();
+        let body: Value = put.json().await?;
+        if status == 200 && body["dtb_received"] == true {
+            if final_probe {
+                break offset;
+            }
+            low = extra;
+        } else {
+            ensure!(
+                !final_probe && status == 422 && body["code"] == "dtb_prepare_failed",
+                "unexpected DTB result at {extra}: {status} {body}"
+            );
+            high = extra;
+        }
+        request(client.delete(&job))
+            .send()
+            .await?
+            .error_for_status()?;
+    };
+    let ready: Value = request(client.put(format!("{job}/kernel")))
+        .header("X-Image-Sha256", digest)
+        .body(kernel.to_vec())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        ready["phase"] == "ready"
+            && ready["kernel_received"] == true
+            && ready["dtb_received"] == true,
+        "boundary job not ready: {ready}"
+    );
+    let offset = fs::metadata(&log)?.len() as usize;
+    let start = request(client.post(format!("{job}/start")))
+        .header("X-Serial-Binding", binding)
+        .send()
+        .await?;
+    let status = start.status().as_u16();
+    let error: Value = start.json().await?;
+    ensure!(
+        status == 422 && error["code"] == "dtb_prepare_failed",
+        "expected post-load capacity rejection at {low}: {status} {error}"
+    );
+    let failed: Value = client
+        .get(&job)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(
+        failed["phase"] == "failed"
+            && failed["kernel_received"] == false
+            && failed["dtb_received"] == false,
+        "unexpected failed job status: {failed}"
+    );
+    let data = fs::read(log)?;
+    // Earlier probes reuse the same pages. Only the final upload owns
+    // the claims that must be released after this start request.
+    let upload = String::from_utf8_lossy(&data[upload_offset..offset]);
+    let recent = String::from_utf8_lossy(&data[offset..]);
+    check_dtb_rollback(&upload, &recent)?;
+    request(client.delete(&job))
+        .send()
+        .await?
+        .error_for_status()?;
+    println!(
+        "axloader QEMU: post-load capacity rejection and rollback passed ({low} extra entries)"
+    );
+    Ok(())
+}
+
+fn check_dtb_rollback(upload: &str, recent: &str) -> anyhow::Result<()> {
+    let mut held = BTreeSet::new();
+    for range in upload
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("loader_fdt_page: held "))
+    {
+        ensure!(held.insert(range), "duplicate DTB claim: {range}");
+    }
+    let first = format!("{DTB_PAGE:#x}..{:#x}", DTB_PAGE + 4096);
+    ensure!(
+        held.contains(first.as_str()) && held.len() > 1,
+        "missing boundary DTB claims"
+    );
+    let installed = format!("loader_fdt_installed: source=http claims={}", held.len());
+    ensure!(
+        upload.lines().any(|line| line.trim_end() == installed),
+        "incomplete DTB claim trace"
+    );
+    if let Some(error) = recent
+        .lines()
+        .find(|line| line.contains("loader_fdt_free_failed"))
+    {
+        bail!("DTB rollback failed: {error}");
+    }
+    let mut lines = recent.lines().map(str::trim_end);
+    for marker in ["loader_fdt_capacity_exceeded", "loader_fdt_restored"] {
+        ensure!(
+            lines.any(|line| line == marker),
+            "missing post-load rollback event: {marker}"
+        );
+    }
+    for range in lines.filter_map(|line| line.strip_prefix("loader_fdt_page: free ")) {
+        ensure!(
+            held.remove(range),
+            "unexpected or duplicate DTB release: {range}"
+        );
+    }
+    ensure!(held.is_empty(), "DTB claims not released: {held:?}");
+    Ok(())
+}
+
+// Use holes outside guest RAM so the EFI allocation count stays zero
+// while the receiver's merged exclusion count crosses its limit.
+async fn check_external_trees(
+    client: &reqwest::Client,
+    port: u16,
+    virt: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    use fdt_edit::{Fdt, Property};
+
+    let mut tree =
+        Fdt::from_bytes(virt).map_err(|e| anyhow::anyhow!("invalid test tree: {e:?}"))?;
+    let page = tree
+        .get_by_path_id(&format!("/reserved-memory/test@{DTB_PAGE:x}"))
+        .context("missing test reservation")?;
+    let mut reg = Vec::new();
+    let mut cases = Vec::new();
+    for index in 0..129u64 {
+        reg.extend_from_slice(&(0x1_0000_0000 + index * 8192).to_be_bytes());
+        reg.extend_from_slice(&4096u64.to_be_bytes());
+        if index >= 127 {
+            tree.node_mut(page)
+                .unwrap()
+                .set_property(Property::new("reg", reg.clone()));
+            cases.push((
+                if index == 127 { "limit" } else { "over-limit" },
+                tree.encode(),
+                index == 127,
+            ));
+        }
+    }
+    let firmware_tree = tree.encode().as_ref().to_vec();
+    // A late tuple bridges two of the first 129 disjoint regions.
+    reg.extend_from_slice(&0x1_0000_1000u64.to_be_bytes());
+    reg.extend_from_slice(&4096u64.to_be_bytes());
+    tree.node_mut(page)
+        .unwrap()
+        .set_property(Property::new("reg", reg));
+    cases.push(("merged", tree.encode(), true));
+
+    let chosen = tree
+        .get_by_path_id("/chosen")
+        .context("missing virt chosen node")?;
+    for (key, address) in [
+        ("linux,initrd-start", 0x9000_0000u64),
+        ("linux,initrd-end", 0x9100_0000),
+    ] {
+        tree.node_mut(chosen)
+            .unwrap()
+            .set_property(Property::new(key, address.to_be_bytes().to_vec()));
+        cases.push((key, tree.encode(), false));
+        if key == "linux,initrd-end" {
+            tree.node_mut(chosen)
+                .unwrap()
+                .remove_property("linux,initrd-start");
+            cases.push(("end-only", tree.encode(), false));
+        }
+    }
+    // Ordinary reservations fragment RAM without consuming any no-map slots.
+    // The covering tuple also proves this RAM is actually claimable on virt.
+    tree.node_mut(chosen)
+        .unwrap()
+        .remove_property("linux,initrd-end");
+    tree.node_mut(page).unwrap().remove_property("no-map");
+    let mut fragments = Vec::new();
+    for i in 0..513 {
+        fragments.extend_from_slice(&(DTB_PAGE + i * 8192).to_be_bytes());
+        fragments.extend_from_slice(&4096u64.to_be_bytes());
+        if i == 260 {
+            tree.node_mut(page)
+                .unwrap()
+                .set_property(Property::new("reg", fragments.clone()));
+            cases.push(("fragmented-ram", tree.encode(), false));
+        }
+    }
+    fragments.extend_from_slice(&DTB_PAGE.to_be_bytes());
+    fragments.extend_from_slice(&(512u64 * 8192 + 4096).to_be_bytes());
+    tree.node_mut(page)
+        .unwrap()
+        .set_property(Property::new("reg", fragments));
+    cases.push(("late-cover", tree.encode(), true));
+
+    let epoch = epoch(client, port).await?;
+    let base = format!("http://127.0.0.1:{port}/api/v1/boot/jobs");
+    let request = |r: reqwest::RequestBuilder| {
+        r.header(
+            DEVICE_PROTOCOL_VERSION_HEADER,
+            device_protocol_version_header_value(),
+        )
+        .header("X-Boot-Epoch", &epoch)
+    };
+    let mut failures = Vec::new();
+    for (case, tree, accept) in cases {
+        let bytes: &[u8] = tree.as_ref();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let image = serde_json::json!({"size": bytes.len(), "sha256": digest});
+        let manifest = serde_json::json!({"boot_id": "tree-check", "kernel": image, "dtb": image});
+        request(client.post(&base))
+            .json(&manifest)
+            .send()
+            .await?
+            .error_for_status()?;
+        let job = format!("{base}/tree-check");
+        let response = request(client.put(format!("{job}/dtb")))
+            .header("X-Image-Sha256", digest)
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let body: Value = response.json().await?;
+        request(client.delete(&job))
+            .send()
+            .await?
+            .error_for_status()?;
+        if !(if accept {
+            status == 200 && body["dtb_received"] == true
+        } else {
+            status == 422 && body["code"] == "dtb_prepare_failed"
+        }) {
+            failures.push(format!("{case}: {status} {body}"));
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "external DTB admission failures: {failures:?}"
+    );
+    println!("axloader QEMU: DTB map capacity, late merging and stale initrd rejection passed");
+    Ok(firmware_tree)
+}
+
+// Exercise the optional manifest extension through the real HTTP transport.
+// A rejected tree must not let the job fall back to the firmware tree.
+async fn check_dtb_rejection(client: &reqwest::Client, port: u16) -> anyhow::Result<()> {
+    let base = format!("http://127.0.0.1:{port}/api/v1/boot/jobs");
+    let epoch = epoch(client, port).await?;
+    let mutation = |request: reqwest::RequestBuilder| {
+        request
+            .header(
+                DEVICE_PROTOCOL_VERSION_HEADER,
+                device_protocol_version_header_value(),
+            )
+            .header("X-Boot-Epoch", &epoch)
+    };
+    let id = "qemu-invalid-dtb";
+    let bytes = b"invalid tree";
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let image = serde_json::json!({"size": bytes.len(), "sha256": digest});
+    let manifest = serde_json::json!({"boot_id": id, "kernel": image, "dtb": image});
+    mutation(client.post(&base))
+        .json(&manifest)
+        .send()
+        .await?
+        .error_for_status()?;
+    for (file, status, code) in [
+        ("kernel", 409, "dtb_not_uploaded"),
+        ("dtb", 422, "dtb_prepare_failed"),
+        ("kernel", 422, "dtb_prepare_failed"),
+    ] {
+        let response = mutation(client.put(format!("{base}/{id}/{file}")))
+            .header("X-Image-Sha256", &digest)
+            .body(bytes.as_slice())
+            .send()
+            .await?;
+        let actual = response.status().as_u16();
+        let error: Value = response.json().await?;
+        ensure!(
+            actual == status && error["code"] == code,
+            "expected {status} {code} for {file}, received {actual} {error}"
+        );
+    }
+    mutation(client.delete(format!("{base}/{id}")))
+        .send()
+        .await?
+        .error_for_status()?;
+    println!("axloader QEMU: DTB upload order, failure replay and cancellation passed");
+    Ok(())
+}
+
+fn check_protocol_guard(port: u16, epoch: &str) -> anyhow::Result<()> {
+    for version in [None, Some("6"), Some("invalid")] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        let header = version
+            .map(|version| format!("{DEVICE_PROTOCOL_VERSION_HEADER}: {version}\r\n"))
+            .unwrap_or_default();
+        // The advertised body is deliberately withheld: rejection must precede body reads.
+        write!(
+            stream,
+            "POST /api/v1/boot/jobs HTTP/1.1\r\nHost: localhost\r\n{header}X-Boot-Epoch: \
+             {epoch}\r\nContent-Length: 1000\r\n\r\n"
+        )?;
+        let (status, error) = read_http_json_response(&mut stream)
+            .with_context(|| format!("protocol guard response for version {version:?}"))?;
+        ensure!(
+            status == 400,
+            "legacy request was not rejected before its body: status={status}, error={error}"
+        );
+        ensure!(
+            error["code"] == "unsupported_protocol"
+                && error["message"] == "axloader protocol 7 is required",
+            "unexpected protocol error: {error}"
+        );
+    }
+    Ok(())
+}
+
 async fn boot_smoke(
     qemu: &QemuChild,
     client: &reqwest::Client,
@@ -1438,18 +2238,16 @@ async fn boot_smoke(
     let kernel = scenario.kernel;
     let base = format!("http://127.0.0.1:{port}/api/v1/boot/jobs");
     let epoch = epoch(client, port).await?;
+    if scenario.check_retries {
+        check_protocol_guard(port, &epoch)?;
+    }
     let boot_id = if scenario.check_retries {
         QEMU_202_WRITE_FAILURE_BOOT_ID.to_string()
     } else {
         format!("qemu-v7-{}", scenario.name)
     };
     let mut manifest = serde_json::json!({ "boot_id": boot_id });
-    let resources = [
-        ("kernel", Some(kernel)),
-        ("initramfs", scenario.initramfs),
-        ("dtb", scenario.dtb),
-    ];
-    let uploads = resources
+    let uploads = crate::axloader::boot_uploads(kernel, scenario.dtb, scenario.initramfs)
         .into_iter()
         .filter_map(|(kind, bytes)| bytes.map(|bytes| (kind, bytes)));
     for (kind, bytes) in uploads.clone() {
@@ -1462,21 +2260,6 @@ async fn boot_smoke(
         manifest["cmdline"] = serde_json::json!(cmdline);
     }
     if scenario.check_retries {
-        let no_protocol = client
-            .post(&base)
-            .header("X-Boot-Epoch", &epoch)
-            .json(&manifest)
-            .send()
-            .await?;
-        ensure!(
-            no_protocol.status() == reqwest::StatusCode::BAD_REQUEST,
-            "mutation without the v7 header was accepted"
-        );
-        let error: Value = no_protocol.json().await?;
-        ensure!(
-            error["code"] == "unsupported_protocol",
-            "missing protocol header produced the wrong error: {error}"
-        );
         let mut legacy_manifest = manifest.clone();
         legacy_manifest["arch"] = serde_json::json!("future-isa");
         let legacy = client
@@ -1711,8 +2494,9 @@ async fn boot_smoke(
                 .await?;
             ensure!(
                 response.status().is_success(),
-                "{kind} upload failed: {}",
-                response.status()
+                "{kind} upload failed: {} {}",
+                response.status(),
+                response.text().await?
             );
         }
         Ok::<_, anyhow::Error>(())
@@ -1751,6 +2535,12 @@ async fn boot_smoke(
     } else {
         None
     };
+    let frame = format!(
+        "AXLOADER-SERIAL/1 {}",
+        observed["serial"]["serial_id"]
+            .as_str()
+            .context("missing UART ID")?
+    );
     if let Some(id) = serial_id.as_deref() {
         ensure!(
             observed["serial"]["ready"] == true,
@@ -1888,7 +2678,8 @@ async fn boot_smoke(
             regranted.text().await?
         );
     }
-    if scenario.check_retries {
+    let recovery = scenario.name == "firmware-limit";
+    if scenario.check_retries || recovery {
         let deleted = client
             .delete(format!("{base}/{boot_id}"))
             .header(
@@ -1900,9 +2691,32 @@ async fn boot_smoke(
             .await?;
         ensure!(
             deleted.status() == reqwest::StatusCode::NO_CONTENT,
-            "ready job could not be deleted for the ELF error matrix"
+            "ready job could not be deleted for start rejection checks"
         );
-        elf_rejection_matrix(client, port, &epoch, binding_id, kernel).await?;
+        if recovery {
+            // Invalid ELF distinguishes a missing firmware guard from the
+            // post-load layout check. Retry with the valid uploaded tree.
+            expect_start_rejections(
+                client,
+                &base,
+                &epoch,
+                binding_id,
+                vec![("firmware-limit", b"xyz".to_vec(), "dtb_prepare_failed")],
+            )
+            .await?;
+            check_handoff_capacity(
+                client,
+                &base,
+                &epoch,
+                binding_id,
+                kernel,
+                scenario.dtb.context("missing recovery DTB")?,
+                root,
+            )
+            .await?;
+        } else {
+            elf_rejection_matrix(client, port, &epoch, binding_id, kernel).await?;
+        }
 
         let recreated = client
             .post(&base)
@@ -1916,12 +2730,14 @@ async fn boot_smoke(
             .await?;
         ensure!(
             recreated.status() == reqwest::StatusCode::CREATED,
-            "boot job could not be recreated after the ELF error matrix"
+            "boot job could not be recreated after start rejection checks"
         );
         upload_resources()
             .await
-            .context("upload after ELF error matrix")?;
-        expect_injected_start_failure(qemu, client, port, root, &boot_id, binding_id).await?;
+            .context("upload after start rejection checks")?;
+        if scenario.check_retries {
+            expect_injected_start_failures(qemu, client, port, root, &boot_id, binding_id).await?;
+        }
     }
     let wrong = client
         .post(format!("{base}/{boot_id}/start"))
@@ -1937,21 +2753,39 @@ async fn boot_smoke(
         !wrong.status().is_success(),
         "conflicting binding token authorized boot"
     );
-    let response = client
-        .post(format!("{base}/{boot_id}/start"))
-        .header(
+    if scenario.check_retries {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        write!(
+            stream,
+            "POST /api/v1/boot/jobs/{boot_id}/start HTTP/1.1\r\nHost: localhost\r\n{}: \
+             {}\r\nX-Boot-Epoch: {epoch}\r\nX-Serial-Binding: {binding_id}\r\nContent-Length: \
+             0\r\n\r\n",
             DEVICE_PROTOCOL_VERSION_HEADER,
             device_protocol_version_header_value(),
-        )
-        .header("X-Boot-Epoch", &epoch)
-        .header("X-Serial-Binding", binding_id)
-        .send()
-        .await?;
-    ensure!(
-        response.status() == reqwest::StatusCode::ACCEPTED,
-        "boot handoff refused: {}",
-        response.text().await?
-    );
+        )?;
+        stream.shutdown(Shutdown::Write)?;
+        let (status, body) = read_http_json_response(&mut stream)?;
+        ensure!(
+            status == 202 && body["phase"] == "ready_to_handoff",
+            "half-closed same-ID retry was refused: {status} {body}"
+        );
+    } else {
+        let response = client
+            .post(format!("{base}/{boot_id}/start"))
+            .header(
+                DEVICE_PROTOCOL_VERSION_HEADER,
+                device_protocol_version_header_value(),
+            )
+            .header("X-Boot-Epoch", &epoch)
+            .header("X-Serial-Binding", binding_id)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == reqwest::StatusCode::ACCEPTED,
+            "boot handoff refused: {}",
+            response.text().await?
+        );
+    }
     let deadline = Instant::now() + STATUS_TIMEOUT;
     while Instant::now() < deadline {
         let log = fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default();
@@ -1963,12 +2797,63 @@ async fn boot_smoke(
             .iter()
             .all(|expected| lines.clone().any(|line| line == *expected))
         {
-            if let Some(tree) = scenario.dtb {
+            if scenario.dtb.is_some() && matches!(qemu.firmware_arch, Arch::Riscv64) {
+                if recovery {
+                    ensure!(
+                        log.contains("loader_fdt_firmware_capacity_exceeded"),
+                        "missing oversized firmware DTB"
+                    );
+                }
+                let interval = format!(
+                    "[PA:{DTB_PAGE:#x}, PA:{:#x}) reserved (RESERVED | NO_MAP)",
+                    DTB_PAGE + 4096
+                );
+                ensure!(
+                    log.contains(&interval),
+                    "guest missed the uploaded reservation: {interval}"
+                );
+                ensure!(
+                    log.contains("[PA:0x1000fc000, PA:0x1000fd000) reserved (RESERVED | NO_MAP)"),
+                    "guest missed the last of 128 no-map regions"
+                );
+                let range = format!("{DTB_PAGE:#x}..{:#x}", DTB_PAGE + 4096);
+                let held = format!("loader_fdt_page: held {range}");
+                let free = format!("loader_fdt_page: free {range}");
+                let mut events = log.lines().map(str::trim_end).filter(|line| {
+                    line.starts_with("loader_fdt_page:") || *line == "loader_fdt_restored"
+                });
+                for expected in [
+                    held.as_str(),
+                    "loader_fdt_restored",
+                    free.as_str(),
+                    held.as_str(),
+                ] {
+                    ensure!(
+                        events.any(|line| line == expected),
+                        "missing EFI reservation transition: {expected}"
+                    );
+                }
+            } else if let Some(tree) = scenario.dtb {
                 let marker = format!("uefi_dtb_published: bytes={} acpi=true", tree.len());
                 ensure!(
                     log.matches(&marker).count() >= 2,
                     "EFI DTB was not published on both attempts"
                 );
+            }
+            // A diagnostic may interrupt the beacon before its prefix is complete.
+            for line in log
+                .lines()
+                .take_while(|line| !line.starts_with("ready_to_handoff"))
+            {
+                if line.contains("axloader: ") {
+                    ensure!(
+                        line.starts_with("axloader: "),
+                        "interleaved UART diagnostic: {line:?}"
+                    );
+                }
+                if line.starts_with("AXLOADER-SERIAL/") {
+                    ensure!(line == frame, "corrupt UART identity frame: {line:?}");
+                }
             }
             println!("axloader QEMU: {} kernel output passed", scenario.name);
             return Ok(());
