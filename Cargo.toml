@@ -292,7 +292,7 @@ rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2.1", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
 rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
-rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
+rdif-block = { version = "0.14", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
@@ -300,7 +300,7 @@ rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
 simple-display = { version = "0.1", path = "drivers/display/simple-display" }
-rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
+rdif-eth = { version = "0.7", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }
 rdif-msi = { version = "0.3", path = "drivers/interface/rdif-msi" }
@@ -423,7 +423,7 @@ sha2 = { version = "0.10", default-features = false }
 syn = "3.0.3"
 subtle = { version = "2.6.1", default-features = false }
 toml = { version = "1", default-features = false }
-dma-api = { version = "0.10.3", path = "components/memory/dma-api" }
+dma-api = { version = "0.11.0", path = "components/memory/dma-api" }
 mmio-api = { version = "0.3", path = "components/memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }

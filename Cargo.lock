@@ -3614,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "dma-api"
-version = "0.10.3"
+version = "0.11.0"
 dependencies = [
  "aarch64-cpu-ext",
  "ax-crate-interface",
@@ -7448,7 +7448,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-block"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "dma-api",
  "rdif-base",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-eth"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ax-runtime",
  "dma-api",
