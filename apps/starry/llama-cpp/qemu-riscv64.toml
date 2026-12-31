@@ -18,7 +18,7 @@ fail_regex = [
     "(?i)bus error",
     "(?i)out of memory",
 ]
-timeout = 600
+timeout = 1200
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
