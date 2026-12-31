@@ -634,7 +634,13 @@ mod tests {
     }
 
     #[test]
-    fn request_shape_rejects_dma_address_outside_mask() {
+    fn request_shape_checks_inclusive_dma_address_limit() {
+        // The inclusive limit is not a bitmask: 0x1000 is below 0x2fff.
+        let limits = queue_limits_with(DmaConstraints::new(0x2fff).with_align(512));
+        assert_eq!(
+            validate_owned_request_shape(info_with(limits).device, limits, &request_with(0x1000, 512)),
+            Ok(())
+        );
         let limits = queue_limits_with(
             DmaConstraints::new(0xffff)
                 .with_align(512)

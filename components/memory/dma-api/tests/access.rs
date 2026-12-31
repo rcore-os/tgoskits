@@ -550,9 +550,12 @@ fn empty_batch_and_lost_token_recovery_release_batch_slots() {
     let storage = CountingStorage::new(64);
     let mapping = import_view(&pool, &dev, &storage, DmaDirection::ToDevice);
 
+    // No lease exists to recover a lost empty token. It must never tie up
+    // the only batch slot or prevent the next real submission.
+    drop(pool.prepare_batch(&[]).unwrap().publish().unwrap());
     let empty = pool.prepare_batch(&[]).unwrap().publish().unwrap();
     assert_eq!(pool.stats().active_leases, 0);
-    assert_eq!(pool.stats().active_batches, 1);
+    assert_eq!(pool.stats().active_batches, 0);
     // SAFETY: Empty batch has no hardware DMA.
     unsafe { pool.retire_batch_after_stop(empty) }.unwrap();
     assert_eq!(pool.stats().active_batches, 0);
