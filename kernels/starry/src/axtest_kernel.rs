@@ -28,28 +28,16 @@ fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
 }
 
 fn init_kernel_test_services() {
-    record_kernel_test_page_table_root();
+    // Capture the permanent kernel root before any user-capable test thread can
+    // leave a borrowed user root active under lazy MM.
+    KERNEL_TEST_PAGE_TABLE_ROOT.init_once(ax_cpu::mmu::read_kernel_page_table());
     cgroup::init();
     stop_machine::init();
     trap::init_handlers();
 }
 
-static KERNEL_TEST_PAGE_TABLE_ROOT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-fn record_kernel_test_page_table_root() {
-    use core::sync::atomic::Ordering;
-
-    // Capture the permanent kernel root before any user-capable test thread can
-    // leave a borrowed user root active under lazy MM.
-    let root = ax_cpu::mmu::read_kernel_page_table().as_usize();
-    assert_ne!(root, 0, "kernel test page-table root must be initialized");
-    let previous = KERNEL_TEST_PAGE_TABLE_ROOT.swap(root, Ordering::Release);
-    assert!(
-        previous == 0 || previous == root,
-        "kernel test page-table root changed during setup: {previous:#x} -> {root:#x}"
-    );
-}
+static KERNEL_TEST_PAGE_TABLE_ROOT: ax_lazyinit::LazyInit<ax_cpu::PhysAddr> =
+    ax_lazyinit::LazyInit::new();
 
 /// Returns the permanent kernel page-table root recorded before KTest runs.
 ///
@@ -57,14 +45,7 @@ fn record_kernel_test_page_table_root() {
 /// `TaskAddressSpace::new`.
 #[cfg(axtest)]
 pub(crate) fn kernel_test_page_table_root() -> ax_cpu::PhysAddr {
-    use core::sync::atomic::Ordering;
-
-    let root = KERNEL_TEST_PAGE_TABLE_ROOT.load(Ordering::Acquire);
-    assert_ne!(
-        root, 0,
-        "kernel test page-table root was not recorded during KTest setup"
-    );
-    ax_cpu::PhysAddr::from(root)
+    *KERNEL_TEST_PAGE_TABLE_ROOT
 }
 
 #[axtest::tests(setup = init_kernel_test_services)]
