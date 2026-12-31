@@ -81,3 +81,30 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 - `DmaAccessPool::quarantine(&mut self)` 仅关闭本池并标记池内租约（确认停止后仍可退休恢复）；终态故障必须调用 `DmaAccessPool::quarantine_backings(&mut self)`，同时把池内每条记录的共享访问门置为终态隔离（幂等、不释放页/IOVA/导出者、不清除已持租约）。`DmaMapping::is_unique(&self) -> bool` 用于独占登记校验；`DmaMapping::quarantine_handle(&self) -> BackingQuarantine` 返回不保活页/映射的弱隔离句柄。
 - `DmaAccessPool::prepare_batch(&mut self, requests: &[(&DmaMapping, DmaDirection)]) -> Result<PreparedBatch<'_>, DmaAccessError>`。`PreparedBatch::segments(index)` 按输入下标借用 `Result<&[DmaSegment], DmaAccessError>`；`publish(self) -> PublishedBatch` 只移动记录，未发布的准备对象析构回滚。`unsafe DmaAccessPool::retire_batch_after_stop(&mut self, batch: PublishedBatch) -> Result<(), DmaAccessError>` 逐项归还。已发布批次不能克隆，丢失时池仍保持访问，异常不得丢失隔离记录。
 - `ax_driver::rknpu` 提供 `dma() -> Result<DeviceDma, Error>` 与 `register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Error>`。登记表按后备访问门和设备约束复用，返回对象的 `dma_addr() -> DmaAddr` 与 `len() -> usize` 只读。相同后备的重复映射应在绑定前复用；Starry 的后备只弱引用对应登记，活跃句柄持有强引用，映射保活不反向拥有登记。保留 `submit_rawio`、`action`、`normalize_core_mask` 和 ABI 类型；`Error` 的新增错误在用户边界按类别转换。
+
+## 通用设备内存交接（0.11 迁移契约）
+
+范围是能被设备访问的内存，不包括纯 CPU 缓冲区。`DeviceDma` 收窄能力，`DmaOp` 提供后端；地址域相等不说明设备作用域相同。地址、长度、方向、对齐、掩码、边界和段数必须在发布前校验。Direct 使用验证窗口，Translated 由域安装和失效，二者都不从裸物理地址猜测可达性。`ax-mm` 持有页与别名属性；文件权限、fence 和配额留在内核，协议、描述符可见性屏障、门铃与硬件完成证据留在驱动。参考 Linux v6.12 [page pool](https://github.com/torvalds/linux/blob/v6.12/Documentation/networking/page_pool.rst) 的回收原则及 [VirtIO 1.2 §2.7、§5.1](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 的队列与网络设备规则；下述 Rust 状态与拒绝策略是本项目选择。
+
+| 入口 | 状态所有者 | 交接 |
+|---|---|---|
+| 固定描述符、借用式 streaming | 队列或独占借用 | 保留一致性数组及受检范围交接；不为 Ring 每项创建共享租约 |
+| 网卡池与块请求 | 唯一令牌，提交后队列持有 | CPU → Prepared → InFlight → Completed → CPU/回池；未发布错误带回原所有权；发布后不得由普通析构归还 |
+| 共享导入 | 后备拥有页，映射持有绑定，池持有每次访问 | 保留上文登记/访问分离；池身份、槽号、代际共同标识记录；代际耗尽拒绝再用，重复/跨池/陈旧完成不能退休新请求 |
+
+只扩展共享池会给独占数据包带来不必要的引用和批处理开销；仅添加检查无法消除重复同步。使用三种存储策略和同一套交接规则。固定队列预分配并持久映射，空闲令牌归队列，跨核归还必须有界且不能丢令牌，耗尽产生背压而不是分配。增长模式显式选择。固定访问池批处理预留工作空间，容量不足在发布前拒绝。每次 CPU/设备转换只有一个维护者：TX 发布有效前缀，RX 发布可写容量、完成只取得已写前缀；保留原始报告长度供协议拒绝。CPU 已改写的数据不得再失效。隔离和范围检查先于任何免维护分支。
+
+块请求持有全部片段而不是仅保存地址。受检设备段按逻辑顺序精确覆盖数据；仅相邻且符合 mask、边界、长度、对齐的段可合并。单段走内联路径；不支持的布局在发布前拒绝或上层拆单。NVMe PRP 首页可有偏移，后续页按控制器页对齐，跨片段的逻辑页不能有物理设备地址空洞；检查列表容量。PRP/PRD/ADMA 的编码不是 DMA 核心职责。多段部分失败退还所有未发布资源，已安装翻译须先撤销并确认失效，失败则隔离。
+
+取消、关闭、超时、热拔插、复位都先阻止不安全的新发布。已发布请求须匹配完成或已证明静止的设备；否则保留队列和资源，迟到完成不可命中新一代。恢复失败终态隔离，不把超时当作停止。诊断计数从池/队列权威状态取得，不引入第二份所有权表。
+
+### 迁移与证明
+
+| 包或调用方 | 迁移边界 |
+|---|---|
+| `dma-api` 0.10 → 0.11；`rdif-eth` 0.6 → 0.7；`rdif-block` 0.13 → 0.14 | 同步 workspace 与锁文件；不提供旧版绕过校验的入口，不发布 crate |
+| `rd-net`、ax-net、VirtIO-Net、E1000、DWMAC、RTL8125、FXMAC、YT6801、AIC8800 | 固定池、队列令牌、设备作用域及一次交接，软件路径保留 CPU 完成语义 |
+| ax-block、NVMe、AHCI、CQHCI、SD/MMC 与主控 | 独占单段与 SG；非 SG 设备显式收窄，保留协议上限 |
+| axklib、ax-mm、ax-runtime、ax-driver、axvm、VirtIO 队列、Starry、图形/音视频/USB/TPU 及测试 | 核对所有直接/间接使用点，沿用适合各自的固定、借用或共享路径；不改用户 ABI |
+
+在相同配置对照 `138bebeea7`，记录预留字节、预热后分配、重映射、复制次数与归还平衡。直接映射固定池每包前三项应为零；必要 bounce 单列。吞吐及尾延迟用相同工作量和计时窗口，不把启动时间当作收发时间。检查错误作用域、池满、代际、回滚及故障；运行 E1000 双 4 MiB、双 VirtIO-Net、NVMe direct/translated 跨页 SG、VirtIO Block、共享 IOMMU、PRIME 和 RK3588 双 DTB；硬件缺席不算通过。回滚时先排空或停机，逆序撤销本轮变更，统一恢复依赖版本并重建；不混用新旧令牌。
