@@ -1,4 +1,5 @@
 board_type = "ROC-RK3568-PC"
+http_boot_image = true
 cmdline = "root=PARTLABEL=boot ro rootfstype=ext4 console=ttyFIQ0 earlycon=uart8250,mmio32,0xfe660000 irqchip.gicv3_nolpi=1 axloader.file=/rk3568-firefly-roc-pc-se.dtb"
 uboot_cmd = [
   "fdt addr ${fdtcontroladdr}",
