@@ -133,6 +133,12 @@ impl ThreadHandle {
         self.core.id
     }
 
+    /// Monotonic count of prepared parks, including re-parks after a wake.
+    #[cfg(feature = "fault-injection")]
+    pub fn park_count_for_test(&self) -> u64 {
+        self.core.park_sequence.load(Ordering::Acquire)
+    }
+
     /// Returns the thread's base scheduling policy.
     pub fn base_policy(&self) -> SchedulePolicy {
         self.core.base_policy.load()

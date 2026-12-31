@@ -18,7 +18,12 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 
-use crate::thread::ThreadWakeHandle;
+use intrusive_collections::LinkedListAtomicLink;
+
+use crate::thread::{ThreadWakeHandle, WakeResult};
+
+mod retry;
+pub(crate) use retry::{IrqWakeRetries, RetryPass};
 
 const REGISTRATION_PHASE_BITS: u32 = 2;
 const REGISTRATION_PHASE_MASK: u64 = (1 << REGISTRATION_PHASE_BITS) - 1;
@@ -79,31 +84,24 @@ fn registration_phase(state: u64) -> RegistrationPhase {
     }
 }
 
-#[derive(Debug)]
-enum IrqWaitWake {
-    Thread(ThreadWakeHandle),
-}
-
-impl IrqWaitWake {
-    fn wake(&self) -> crate::thread::WakeResult {
-        match self {
-            Self::Thread(wake) => wake.wake(),
-        }
-    }
-}
-
 /// Pinned storage published to one [`IrqWaitCell`].
 #[derive(Debug)]
 struct IrqWaitNode {
-    wake: IrqWaitWake,
+    wake: ThreadWakeHandle,
     state: AtomicU64,
+    // Independent of the cell generation: a deferred delivery can only
+    // target the exact scheduler park that failed, never a later wait.
+    retry_link: LinkedListAtomicLink,
+    retry_park: AtomicU64,
 }
 
 impl IrqWaitNode {
-    fn new(wake: IrqWaitWake) -> Self {
+    fn new(wake: ThreadWakeHandle) -> Self {
         Self {
             wake,
             state: AtomicU64::new(registration_state(0, RegistrationPhase::Detached)),
+            retry_link: LinkedListAtomicLink::new(),
+            retry_park: AtomicU64::new(0),
         }
     }
 
@@ -191,6 +189,13 @@ impl IrqWaitNode {
     }
 }
 
+#[cfg(feature = "fault-injection")]
+impl Drop for IrqWaitNode {
+    fn drop(&mut self) {
+        crate::diagnostics::park_wake_race::irq_registration_dropped(self.wake.thread_id());
+    }
+}
+
 fn publish_cell_owner(node: Arc<IrqWaitNode>) -> *mut IrqWaitNode {
     Arc::into_raw(node).cast_mut()
 }
@@ -218,7 +223,7 @@ impl IrqWaitRegistration {
     /// Creates a detached registration reusable across one-shot waits.
     pub fn new(wake: ThreadWakeHandle) -> Self {
         Self {
-            node: Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake))),
+            node: Arc::new(IrqWaitNode::new(wake)),
         }
     }
 }
@@ -346,8 +351,9 @@ pub enum IrqNotifyResult {
     /// A scheduler wake already retained by the target park transition also
     /// counts as delivered.
     Notified,
-    /// No waiter was present, or direct delivery failed; one coalesced pending
-    /// bit was published.
+    /// No waiter was present, or direct delivery failed. A pending bit
+    /// covers the next registration; the scheduler separately retries a
+    /// blocked park whose activation could not be committed.
     Pending,
 }
 
@@ -355,6 +361,8 @@ pub enum IrqNotifyResult {
 #[derive(Debug)]
 pub struct IrqWaitCell {
     waiter: AtomicPtr<IrqWaitNode>,
+    #[cfg(feature = "fault-injection")]
+    fail_wake: core::sync::atomic::AtomicBool,
 }
 
 impl IrqWaitCell {
@@ -362,6 +370,8 @@ impl IrqWaitCell {
     pub const fn new() -> Self {
         Self {
             waiter: AtomicPtr::new(ptr::null_mut()),
+            #[cfg(feature = "fault-injection")]
+            fail_wake: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -542,7 +552,7 @@ impl IrqWaitCell {
                     // SAFETY: the successful CAS transferred the cell-owned
                     // raw reference to this notifier.
                     let registration = unsafe { take_cell_owner(waiter) };
-                    let (generation, result) = Self::wake_registration(&registration);
+                    let (generation, result) = self.wake_registration(&registration);
                     self.finish_notification(result);
                     registration.finish_notification(generation);
                     return Self::notification_result(result);
@@ -561,7 +571,7 @@ impl IrqWaitCell {
         // SAFETY: swap transferred the displaced cell-owned raw reference to
         // this notifier; null and the sentinel were rejected above.
         let registration = unsafe { take_cell_owner(waiter) };
-        let (generation, result) = Self::wake_registration(&registration);
+        let (generation, result) = self.wake_registration(&registration);
         registration.finish_notification(generation);
         Self::notification_result(result)
     }
@@ -581,10 +591,32 @@ impl IrqWaitCell {
         !waiter.is_null() && waiter != pending_waiter() && !is_notification_sentinel(waiter)
     }
 
-    fn wake_registration(registration: &IrqWaitNode) -> (u64, crate::thread::WakeResult) {
+    /// Rejects the next selected wake before any scheduler publication.
+    #[cfg(feature = "fault-injection")]
+    pub fn fail_next_wake_for_test(&self) {
+        self.fail_wake.store(true, Ordering::Release);
+    }
+
+    fn wake_registration(&self, registration: &Arc<IrqWaitNode>) -> (u64, WakeResult) {
         let generation = registration.begin_notification();
-        let result = registration.wake.wake();
+        let result = self.direct_wake(&registration.wake);
+        if result == WakeResult::Unavailable {
+            // An already retained notification needs no second wake. A
+            // blocked thread with no placement, however, cannot consume a
+            // pending cell bit until someone actually makes it runnable.
+            retry::defer(registration);
+        }
+        #[cfg(feature = "fault-injection")]
+        crate::diagnostics::park_wake_race::before_irq_completion(registration.wake.thread_id());
         (generation, result)
+    }
+
+    fn direct_wake(&self, wake: &ThreadWakeHandle) -> WakeResult {
+        #[cfg(feature = "fault-injection")]
+        if self.fail_wake.swap(false, Ordering::AcqRel) {
+            return WakeResult::Unavailable;
+        }
+        wake.wake()
     }
 
     fn finish_notification(&self, result: crate::thread::WakeResult) {

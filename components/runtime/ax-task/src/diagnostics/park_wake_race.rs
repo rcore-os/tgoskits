@@ -19,6 +19,9 @@ const RELEASED: u8 = 4;
 const TIMED_OUT: u8 = 5;
 const SOFT_DEADLINE_ARMED: u8 = 6;
 const PUBLISHED: u8 = 7;
+const IRQ_ARMED: u8 = 8;
+const IRQ_RELEASED_IN_TASK: u8 = 9;
+const IRQ_RELEASED_EARLY: u8 = 10;
 
 static RECEIVER: AtomicU64 = AtomicU64::new(0);
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
@@ -35,6 +38,18 @@ impl ParkWakeGate {
     /// Stops the soft timer worker after completing this receiver's timeout.
     pub fn for_soft_deadline(receiver: ThreadId) -> Self {
         Self::arm(receiver, SOFT_DEADLINE_ARMED)
+    }
+
+    /// Holds the selected notifier after its scheduler wake but before it
+    /// releases the busy claim on this receiver's IRQ registration.
+    pub fn for_irq_notification(receiver: ThreadId) -> Self {
+        Self::arm(receiver, IRQ_ARMED)
+    }
+
+    /// True only after the selected registration was destroyed in task
+    /// context and after the notifier was released.
+    pub fn irq_reclaimed_in_task(&self) -> bool {
+        PHASE.load(Ordering::Acquire) == IRQ_RELEASED_IN_TASK
     }
 
     fn arm(receiver: ThreadId, phase: u8) -> Self {
@@ -90,6 +105,26 @@ pub(crate) fn receiver_registered(receiver: ThreadId) {
 pub(crate) fn before_publish(receiver: ThreadId) {
     if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
         pause(REGISTERED, PUBLISHER_HELD);
+    }
+}
+
+pub(crate) fn before_irq_completion(receiver: ThreadId) {
+    if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
+        pause(IRQ_ARMED, PUBLISHER_HELD);
+    }
+}
+
+pub(crate) fn irq_registration_dropped(receiver: ThreadId) {
+    if RECEIVER.load(Ordering::Acquire) == receiver.as_u64() {
+        let phase = PHASE.load(Ordering::Acquire);
+        if phase == PUBLISHER_HELD || phase == RELEASED {
+            let released = if phase == RELEASED && !task_runtime::in_hard_irq() {
+                IRQ_RELEASED_IN_TASK
+            } else {
+                IRQ_RELEASED_EARLY
+            };
+            PHASE.store(released, Ordering::Release);
+        }
     }
 }
 

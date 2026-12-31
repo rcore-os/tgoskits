@@ -25,7 +25,13 @@ pub mod arceos {
 
     /// Task and native synchronization for ArceOS kernel contexts.
     pub mod sync {
-        pub use ax_runtime::task::sync::*;
+        pub use ax_runtime::{
+            stream_buffer::{
+                IrqSendOutcome, StreamBuffer, StreamBufferError, StreamConsumer, StreamIrqProducer,
+                StreamProducer, StreamRecvError, StreamSendError,
+            },
+            task::sync::*,
+        };
     }
 
     /// OS-independent task scheduler types and ArceOS runtime operations.

@@ -8,7 +8,6 @@ mod control;
 mod ingress;
 mod log_mailbox;
 mod ordered_output;
-pub(crate) mod spsc;
 mod state;
 mod worker;
 
@@ -33,13 +32,13 @@ use self::{
     ingress::TxIngress,
     log_mailbox::{LogMailbox, LogRecordMeta},
     ordered_output::OrderedOutput,
-    spsc::{Consumer as SpscConsumer, Producer as SpscProducer},
     state::{SerialIrqLatch, SerialStatsAtomic},
     worker::SerialWorker,
 };
 use crate::{
     RuntimeError, RuntimeResult,
     irq::FixedIrqWorkerSignal,
+    spsc::{self, Consumer as SpscConsumer, Producer as SpscProducer},
     task::{
         sched::{CpuId, CpuSet, FairMode, Nice, SchedulePolicy},
         sync::{Mutex, RawSpinLock, WaitQueue},

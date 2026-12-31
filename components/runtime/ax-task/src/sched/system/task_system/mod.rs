@@ -373,6 +373,7 @@ impl TaskSystem {
             deferred_deadline_callbacks: SchedulerInbox::new(InboxKind::TaskWork),
             deferred_scheduler_ticks: SchedulerInbox::new(InboxKind::TaskWork),
             retired_waiters: crate::sync::wait::RetiredWaiters::new(),
+            irq_wake_retries: crate::sync::irq::cell::IrqWakeRetries::new(),
             task_work,
         })
     }

@@ -225,7 +225,13 @@ impl WaitQueue {
             })
     }
 
-    pub(super) fn try_wait_until_deadline(
+    /// Fallible form of [`Self::wait_until_deadline`]. Returns `true` only
+    /// if the condition is still false at the absolute monotonic deadline.
+    ///
+    /// The condition runs outside the queue lock. Publish state before
+    /// notifying the queue. A failed park or timer setup withdraws the
+    /// registration and returns the scheduler error, not a timeout.
+    pub fn try_wait_until_deadline(
         &self,
         deadline: MonotonicDeadline,
         condition: impl Fn() -> bool,
@@ -533,7 +539,7 @@ where
     })
 }
 
-pub(super) fn commit_wait_park(
+fn commit_wait_park(
     mut park: PreparedCurrentPark,
     deadline: Option<MonotonicDeadline>,
 ) -> Result<(), TaskError> {

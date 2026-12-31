@@ -98,6 +98,8 @@ mod raw_console;
 mod registers;
 #[cfg(feature = "drivers")]
 pub mod serial;
+mod spsc;
+pub mod stream_buffer;
 mod sync_provider;
 
 /// OS-independent scheduler capabilities.

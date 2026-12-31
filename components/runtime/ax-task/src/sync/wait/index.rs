@@ -120,12 +120,7 @@ impl Index {
         self.sequence
     }
     pub(super) fn pop(&mut self, broadcast: Option<u64>) -> Option<Arc<WaitRegistration>> {
-        // A single FIFO handoff can transfer the queue's reference directly
-        // to an IRQ producer without cloning and dropping it in the handler.
-        if self.priority.is_none() && broadcast.is_none() {
-            return self.arrivals.pop_front();
-        }
-        let node = if broadcast.is_some() {
+        let node = if broadcast.is_some() || self.priority.is_none() {
             self.arrivals.front().clone_pointer()?
         } else {
             self.minimum.clone()?

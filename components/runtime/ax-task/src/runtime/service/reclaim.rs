@@ -10,7 +10,7 @@ use crate::{
         switch::dispatch::yield_current_cpu,
         task_runtime,
     },
-    sync::{irq::IrqWaitToken, wait::DrainOutcome},
+    sync::irq::{IrqWaitToken, cell::RetryPass},
     thread::{TaskError, ThreadBuilder, current::current_thread_handle},
 };
 
@@ -99,8 +99,8 @@ fn task_work_service_loop() -> Result<(), TaskError> {
         if let Some(claim) = doorbell.claim_pending() {
             debug_assert_ne!(claim.epoch(), 0);
         }
-        let retired = system.retired_waiters.drain(system, BATCH_LIMIT);
-        if matches!(retired, DrainOutcome::More) {
+        let retries = system.irq_wake_retries.drain(system, BATCH_LIMIT);
+        if system.retired_waiters.drain(BATCH_LIMIT) || matches!(retries, RetryPass::More) {
             doorbell.reassert_pending();
         }
         let batch = service_task_work_pass(system, &doorbell, BATCH_LIMIT)?;
@@ -110,7 +110,7 @@ fn task_work_service_loop() -> Result<(), TaskError> {
                 yield_current_cpu()?;
                 continue;
             }
-            TaskWorkServiceAction::Wait if matches!(retired, DrainOutcome::Retry) => {
+            TaskWorkServiceAction::Wait if matches!(retries, RetryPass::Unavailable) => {
                 // Only an actual failed delivery needs a retry timer. A new
                 // publication can still interrupt the backoff immediately.
                 match waiter.wait_timeout(doorbell.event(), core::time::Duration::from_millis(1)) {

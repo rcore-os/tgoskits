@@ -40,8 +40,7 @@ task-sleep = ["task-runtime"]
 task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-stream-buffer = [
     "task-runtime",
-    "dep:ax-task",
-    "ax-task/fault-injection",
+    "ax-runtime/fault-injection",
     "dep:ax-alloc",
     "ax-alloc/alloc-audit",
 ]

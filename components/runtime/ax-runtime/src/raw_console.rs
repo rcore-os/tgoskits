@@ -12,10 +12,8 @@ use axpoll::{IoEvents, Query, Readiness, Source};
 use crate::{
     RuntimeError, RuntimeResult,
     irq::FixedIrqWorkerSignal,
-    serial::{
-        RxFlag, RxItem,
-        spsc::{Consumer as SpscConsumer, Observer, Producer as SpscProducer},
-    },
+    serial::{RxFlag, RxItem},
+    spsc::{self, Consumer as SpscConsumer, Observer, Producer as SpscProducer},
     task::{
         sched::{CpuId, CpuSet},
         sync::{RawSpinLock, WaitQueue},
@@ -105,7 +103,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
         return Err(RuntimeError::InvalidCpu { cpu: owner_cpu });
     }
     ax_plat::console::set_input_irq_enabled(false);
-    let (mut producer, consumer) = crate::serial::spsc::channel(RAW_RX_CAPACITY);
+    let (mut producer, consumer) = spsc::channel(RAW_RX_CAPACITY);
     let runtime = Arc::new(RawInputRuntime {
         observer: consumer.observer(),
         available: RawSpinLock::new(Some(consumer)),
@@ -344,7 +342,7 @@ mod tests {
 
     #[test]
     fn raw_irq_queue_preserves_bytes_and_reports_overflow() {
-        let (mut producer, consumer) = crate::serial::spsc::channel(1);
+        let (mut producer, consumer) = crate::spsc::channel(1);
         let runtime = Arc::new(RawInputRuntime {
             observer: consumer.observer(),
             available: RawSpinLock::new(None),
@@ -381,7 +379,7 @@ mod tests {
     #[test]
     fn raw_irq_drain_has_a_fixed_per_interrupt_budget() {
         let source_bytes = RAW_RX_CAPACITY + 64;
-        let (mut producer, consumer) = crate::serial::spsc::channel(source_bytes);
+        let (mut producer, consumer) = crate::spsc::channel(source_bytes);
         let runtime = RawInputRuntime {
             observer: consumer.observer(),
             available: RawSpinLock::new(None),

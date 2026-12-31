@@ -3,8 +3,9 @@ use core::time::Duration;
 
 use ax_lazyinit::OnceLock;
 use ax_task::{
-    sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+    sync::irq::{IrqNotifyResult, IrqWaitCell, IrqWorkerWaiter},
     thread::{TaskError, ThreadId, current::current_thread_handle},
+    time::MonotonicDeadline,
 };
 
 /// One coalescing IRQ doorbell consumed by exactly one runtime worker.
@@ -32,7 +33,25 @@ impl FixedIrqWorkerSignal {
     /// Publishes work from task or hard IRQ context without entering
     /// task-owned wait queues.
     pub fn notify(&self) {
-        let _result = self.doorbell.notify();
+        self.notify_with_result();
+    }
+
+    pub(crate) fn notify_with_result(&self) -> IrqNotifyResult {
+        self.doorbell.notify()
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn fail_next_wake_for_test(&self) {
+        self.doorbell.fail_next_wake_for_test();
+    }
+
+    pub(crate) fn wait_until_deadline(
+        &self,
+        deadline: MonotonicDeadline,
+    ) -> Result<bool, TaskError> {
+        self.current_waiter()?
+            .irq
+            .wait_until_deadline(&self.doorbell, deadline)
     }
 
     /// Consumes one coalesced notification on the signal's fixed worker.
