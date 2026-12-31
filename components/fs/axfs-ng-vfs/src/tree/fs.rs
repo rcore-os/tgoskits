@@ -168,6 +168,17 @@ impl SimpleFsNode {
     pub fn set_device_id(&self, id: DeviceId) {
         self.metadata.lock_irqsave().rdev = id;
     }
+
+    /// Records a fixed `st_size` returned by [`NodeOps::metadata`] (and
+    /// [`SpecialFsFile::len`](super::SpecialFsFile)) for pseudo files backed by
+    /// a fixed-width kernel object or binary attribute (for example
+    /// `/dev/mqueue` entries or sysfs binary attributes).
+    ///
+    /// Passing `0` clears the fixed size override so [`SimpleFsNode::metadata`]
+    /// falls back to the node's live length.
+    pub fn set_fixed_size(&self, size: u64) {
+        self.metadata.lock_irqsave().size = size;
+    }
 }
 
 impl Drop for SimpleFsNode {
@@ -184,9 +195,8 @@ impl NodeOps for SimpleFsNode {
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.metadata.lock_irqsave().clone();
         // A non-zero stored size is a fixed inode width recorded via
-        // `SimpleFile::set_fixed_size` (e.g. mqueuefs `FILENT_SIZE` = 80, which
-        // Linux `mqueue_get_inode` stamps regardless of the rendered status
-        // line's length); otherwise report the live content length.
+        // `SimpleFsNode::set_fixed_size` (e.g. mqueuefs `FILENT_SIZE` = 80 or
+        // sysfs binary attributes); otherwise report the live content length.
         if metadata.size == 0 {
             metadata.size = self.len()?;
         }

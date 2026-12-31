@@ -25,6 +25,14 @@ impl UdpSocket {
         })
     }
 
+    /// Sets `SO_BROADCAST` to allow or deny sending IPv4 broadcasts.
+    ///
+    /// Broadcasts are disabled by default.
+    pub fn set_broadcast(&self, enabled: bool) -> StdResult {
+        api::ax_udp_set_broadcast(&self.0, enabled)?;
+        Ok(())
+    }
+
     /// Returns the socket address that this socket was created from.
     pub fn local_addr(&self) -> StdResult<SocketAddr> {
         Ok(api::ax_udp_socket_addr(&self.0)?)

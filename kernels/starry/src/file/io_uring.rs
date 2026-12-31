@@ -173,11 +173,13 @@ impl IoUringRings {
         } else {
             return Ok(None);
         };
+        // Match the kernel's cached mapping of these RAM pages. An uncached
+        // alias can expose stale ring indices and entries on AArch64.
         Ok(Some(SharedMapping::linear(
             range,
             Some(self.clone()),
             crate::mm::OffsetMode::Resolved,
-            true,
+            false,
         )))
     }
 }

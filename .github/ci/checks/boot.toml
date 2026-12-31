@@ -25,6 +25,13 @@ timeout_minutes = 90
 command = "cargo xtask axloader test qemu --target x86_64-unknown-uefi"
 
 [[check]]
+id = "test-axloader-aarch64-direct"
+impact_packages = ["axloader", "someboot", "arceos-helloworld", "ax-api", "ax-std", "ax-net", "axbuild"]
+name = "AArch64 · AxLoader UDP discovery and HTTP boot"
+runner = "ubuntu-base"
+command = "cargo xtask axloader test qemu --target aarch64-unknown-none-softfloat"
+
+[[check]]
 id = "test-axloader-riscv64-efi"
 impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
 impact_targets = ["arceos:riscv64"]

@@ -278,10 +278,20 @@ pub(crate) struct ConsoleEvidence {
     pub(crate) failure: Option<ConsoleFailure>,
 }
 
-static FILE_PROOF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"axloader_file_ok:\s+path=(\S+)\s+bytes=([0-9]+)\s+sha256=([0-9a-fA-F]{64})")
-        .expect("static regex")
-});
+// Session gates require a specific path. Direct and final verification
+// capture the path and compare it after parsing. The loader prints exactly
+// one space before "bytes="; any preceding whitespace belongs to the path.
+pub(super) fn file_proof_pattern(expected_path: Option<&str>) -> String {
+    let path = expected_path
+        .map(regex::escape)
+        .unwrap_or_else(|| r"[^\r\n]+?".into());
+    format!(
+        r"axloader_file_ok:[ \t]+path=({path}) bytes=([1-9][0-9]*)[ \t]+sha256=([0-9a-fA-F]{{64}})[ \t]+volume=disk[0-9]+(?:p[0-9]+)?(?:[ \t\r\n]|$)"
+    )
+}
+
+static FILE_PROOF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&file_proof_pattern(None)).expect("static file proof regex"));
 static IP_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:ip|ipv4|addr|address)=((?:\d{1,3}\.){3}\d{1,3})\b").expect("static regex")
 });
@@ -578,10 +588,16 @@ mod tests {
 
         let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let ok_log = format!(
-            "axloader_file_ok: path=/etc/hostname bytes=5 sha256={sha}\nnetwork_ready: \
-             arch=aarch64 ip=10.0.2.15 mac=52:54:00:12:34:56 \
+            "axloader_file_ok: path=/etc/hostname bytes=5 sha256={sha} volume=disk0 raw \
+             device\nnetwork_ready: arch=aarch64 ip=10.0.2.15 mac=52:54:00:12:34:56 \
              port=2999\nready_to_handoff\nruntime_handoff_devices_stopped\nHOST_CMDLINE: \
              axloader.run_id=axloader-run-deadbeef\nHello, world!\n"
+        );
+        let missing = ConsoleEvidence::parse(&ok_log.replace(" volume=disk0 raw device", ""));
+        assert!(
+            missing
+                .verify_complete("/etc/hostname", Some((5, sha)), "axloader-run-deadbeef")
+                .is_err()
         );
         let ok = ConsoleEvidence::parse(&ok_log);
         assert_eq!(ok.board_ip, Some(Ipv4Addr::new(10, 0, 2, 15)));
