@@ -47,7 +47,7 @@ pub(crate) fn verify_nvme_io() -> TestResult {
     }
     let io_before_read = nvme_io_stats()?;
 
-    let actual = fs::read(NVME_FILE).map_err(|_| "NVMe namespace file read failed")?;
+    let mut actual = fs::read(NVME_FILE).map_err(|_| "NVMe namespace file read failed")?;
     let io_after_read = nvme_io_stats()?;
     if actual != expected {
         return Err("NVMe namespace readback differed from the written pattern");
@@ -61,7 +61,7 @@ pub(crate) fn verify_nvme_io() -> TestResult {
     {
         return Err("NVMe file readback did not complete the expected cold reads");
     }
-    let sg_reads = verify_scatter_read()?;
+    let sg_reads = verify_scatter_read(&mut actual)?;
     println!(
         "NVME_DEVICE_IO read_ios={} read_sectors={} sg_reads={} write_ios={} write_sectors={} \
          sg_writes={}",
@@ -83,7 +83,8 @@ pub(crate) fn verify_nvme_io() -> TestResult {
 
 // File readback can issue one request per page. Check the multi-page
 // path separately, without writing raw sectors of the mounted namespace.
-fn verify_scatter_read() -> Result<u64, &'static str> {
+fn verify_scatter_read(scratch: &mut [u8]) -> Result<u64, &'static str> {
+    const READ_BYTES: usize = 64 * 1024;
     let disk = ax_fs_ng::root::block_device_nodes()
         .map_err(|_| "cannot enumerate NVMe volume")?
         .into_iter()
@@ -94,20 +95,21 @@ fn verify_scatter_read() -> Result<u64, &'static str> {
             Ok(n) if n == dst.len() => Ok(()),
             _ => Err("short NVMe volume read"),
         };
-    let mut wide = std::vec![0u8; 64 * 1024];
+    // Direct reads refresh resident cache pages. Capture the reference first
+    // so a corrupted SG transfer cannot also overwrite its own oracle.
+    let (reference, wide) = scratch[..2 * READ_BYTES].split_at_mut(READ_BYTES);
+    for (index, page) in reference.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+        read((index * 4096) as u64, page)?;
+    }
     let before = nvme_io_stats()?;
-    read(0, &mut wide)?;
+    read(0, wide)?;
     let after = nvme_io_stats()?;
     let count = after.sg_reads.saturating_sub(before.sg_reads);
     if count == 0 || after.failed_requests != before.failed_requests {
         return Err("NVMe volume read did not complete multi-segment DMA");
     }
-    let mut page = [0u8; 4096];
-    for (index, bytes) in wide.as_chunks::<4096>().0.iter().enumerate() {
-        read((index * 4096) as u64, &mut page)?;
-        if bytes != &page {
-            return Err("NVMe scatter read differs from individual pages");
-        }
+    if wide != reference {
+        return Err("NVMe scatter read differs from individual pages");
     }
     Ok(count)
 }
