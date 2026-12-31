@@ -477,16 +477,13 @@ pub(super) fn limits(
         .max_segments
         .map_or(prp_max_pages, |limit| limit.get().min(prp_max_pages))
         .max(1);
-    let dma = dma.with_constraints(dma_api::DmaConstraints {
-        align: current.align.max(lba_size),
-        max_segment_size: Some(
-            current
-                .max_segment_size
-                .map_or(max_bytes, |limit| limit.min(max_bytes)),
-        ),
-        max_segments: core::num::NonZeroUsize::new(max_segments),
-        ..current
-    });
+    let mut queue_constraints = dma_api::DmaConstraints::new(u64::MAX)
+        .with_align(lba_size)
+        .with_max_segment_size(max_bytes);
+    if let Some(max_segments) = core::num::NonZeroUsize::new(max_segments) {
+        queue_constraints = queue_constraints.with_max_segments(max_segments);
+    }
+    let dma = dma.with_constraints(current.intersect(queue_constraints));
     QueueLimits {
         dma,
         dma_length_alignment: lba_size,
@@ -806,7 +803,7 @@ mod tests {
         };
 
         struct ThreeAddrDma(AtomicUsize);
-        impl dma_api::DmaOp for ThreeAddrDma {
+        unsafe impl dma_api::DmaAllocation for ThreeAddrDma {
             fn page_size(&self) -> usize {
                 4096
             }
@@ -814,23 +811,28 @@ mod tests {
                 &self,
                 _constraints: dma_api::DmaConstraints,
                 layout: Layout,
-            ) -> Option<dma_api::DmaAllocHandle> {
+            ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
                 const ADDRS: [u64; 3] = [0x9000, 0x5000, 0x2000];
                 let addr = ADDRS[self.0.fetch_add(1, Ordering::Relaxed)];
-                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-                Some(unsafe {
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
+                    .ok_or(dma_api::DmaError::NoMemory)?;
+                Ok(unsafe {
                     dma_api::DmaAllocHandle::new(ptr, ptr, dma_api::DmaAddr::from(addr), layout)
                 })
             }
-            unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+            unsafe fn dealloc_contiguous(
+                &self,
+                handle: dma_api::DmaAllocHandle,
+            ) -> Result<(), dma_api::DmaError> {
                 unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
             }
             unsafe fn alloc_coherent(
                 &self,
                 _constraints: dma_api::DmaConstraints,
                 _layout: Layout,
-            ) -> Option<dma_api::DmaAllocHandle> {
-                None
+            ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+                Err(dma_api::DmaError::NoMemory)
             }
             unsafe fn dealloc_coherent(
                 &self,
@@ -838,6 +840,8 @@ mod tests {
             ) -> Result<(), dma_api::DmaError> {
                 Ok(())
             }
+        }
+        unsafe impl dma_api::DmaStreaming for ThreeAddrDma {
             unsafe fn map_streaming(
                 &self,
                 _constraints: dma_api::DmaConstraints,
@@ -847,8 +851,15 @@ mod tests {
             ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
                 Err(dma_api::DmaError::NoMemory)
             }
-            unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+            unsafe fn unmap_streaming(
+                &self,
+                _handle: dma_api::DmaMapHandle,
+            ) -> Result<(), dma_api::DmaError> {
+                Ok(())
+            }
         }
+        impl dma_api::DmaBinding for ThreeAddrDma {}
+        impl dma_api::DmaCache for ThreeAddrDma {}
 
         let op = Box::leak(Box::new(ThreeAddrDma(AtomicUsize::new(0))));
         let dma = dma_api::DeviceDma::new(

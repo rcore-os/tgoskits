@@ -199,6 +199,7 @@ fn map_init_dma_error(error: DmaError) -> Error {
         | DmaError::DirectWindowOverlap { .. }
         | DmaError::DirectWindowNotCovered { .. }
         | DmaError::NullPointer => Error::BusError(ErrorContext::new(Phase::Init)),
+        DmaError::Unsupported(_) => Error::UnsupportedCommand,
     }
 }
 
