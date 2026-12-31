@@ -487,6 +487,7 @@ fn vfs_error(error: Error) -> VfsError {
         Error::Pending | Error::Conflict => VfsError::WouldBlock,
         Error::Busy => VfsError::ResourceBusy,
         Error::Invalid => VfsError::InvalidInput,
+        Error::NameTooLong => VfsError::NameTooLong,
         Error::NotFound => VfsError::NotFound,
         Error::NoAttribute => VfsError::DataMissing,
         Error::Exists => VfsError::AlreadyExists,
