@@ -1254,6 +1254,14 @@ pub fn handle_syscall(
             uctx.arg4(),
         ),
         #[cfg(starry_kexec)]
+        Sysno::kexec_load => crate::kexec::sys_kexec_load(
+            current,
+            uctx.arg0() as u64,
+            uctx.arg1(),
+            uctx.arg2() as *const u8,
+            uctx.arg3() as u64,
+        ),
+        #[cfg(starry_kexec)]
         Sysno::kexec_file_load => crate::kexec::sys_kexec_file_load(
             current,
             uctx.arg0() as i32,

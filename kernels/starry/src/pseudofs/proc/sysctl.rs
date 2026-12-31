@@ -5,8 +5,12 @@ use core::sync::atomic::Ordering;
 
 use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::VfsError;
+#[cfg(starry_kexec)]
+use axfs_ng_vfs::{NodeFlags, NodePermission, OpenAccess};
 
 use super::proc_file;
+#[cfg(starry_kexec)]
+use crate::pseudofs::{DirectRwFsFileOps, SpecialFsFile};
 use crate::{
     pseudofs::{
         DirMaker, RwFile, SimpleFile, SimpleFileOperation, SimpleFs,
@@ -230,9 +234,70 @@ fn ngroups_max_proc_file(fs: &Arc<SimpleFs>) -> Arc<SimpleFile> {
     })
 }
 
+#[cfg(starry_kexec)]
+struct KexecLoadDisabledFile;
+
+#[cfg(starry_kexec)]
+impl DirectRwFsFileOps for KexecLoadDisabledFile {
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+    }
+
+    fn open(&self, access: OpenAccess) -> axfs_ng_vfs::VfsResult<Option<Self>> {
+        // Match Linux fs/proc/proc_sysctl.c test_perm() + proc_sys_permission():
+        // write open on a 0644 root-owned sysctl requires GLOBAL_ROOT_UID.
+        if access.contains(OpenAccess::WRITE) && current_user_task().as_thread().cred().euid != 0 {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(None)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
+        let content: &[u8] = if crate::kexec::is_load_disabled() {
+            b"1\n"
+        } else {
+            b"0\n"
+        };
+        if offset >= content.len() as u64 {
+            return Ok(0);
+        }
+        let remaining = &content[offset as usize..];
+        let read = remaining.len().min(buf.len());
+        buf[..read].copy_from_slice(&remaining[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, input: &[u8], offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
+        // Match Linux fs/proc/proc_sysctl.c proc_sys_call_handler(): write
+        // re-checks sysctl_perm() and returns EPERM on failure.
+        if current_user_task().as_thread().cred().euid != 0 {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        if offset != 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        crate::kexec::parse_load_disabled_write(input).map_err(|()| VfsError::InvalidInput)?;
+        crate::kexec::disable_load();
+        Ok(input.len())
+    }
+}
+
+#[cfg(starry_kexec)]
+fn kexec_load_disabled_proc_file(fs: &Arc<SimpleFs>) -> Arc<SpecialFsFile<KexecLoadDisabledFile>> {
+    SpecialFsFile::new_regular_with_perm(
+        fs.clone(),
+        KexecLoadDisabledFile,
+        NodePermission::from_bits_truncate(0o644),
+    )
+}
+
 const SYSCTL_KERNEL: &[SysctlEntry] = &[
     sysctl_entry!("pid_max", |fs| unsupported_limit_sysctl_file(fs, "32768\n")),
     sysctl_entry!("ngroups_max", |fs| ngroups_max_proc_file(fs)),
+    #[cfg(starry_kexec)]
+    sysctl_entry!("kexec_load_disabled", |fs| kexec_load_disabled_proc_file(
+        fs
+    )),
     sysctl_readonly!("osrelease", "6.6.0-starry\n"),
     sysctl_readonly!("ostype", "Linux\n"),
     sysctl_entry!("hostname", |fs| uts_name_proc_file(

@@ -87,8 +87,12 @@ int main(void)
     CHECK(getuid() == 0, "runs as root in the initial user namespace");
 
     errno = 0;
-    CHECK(syscall(KEXEC_LOAD, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "kexec_load is never implemented");
+    CHECK(syscall(KEXEC_LOAD, 0, 0, NULL, 0x100) == -1 && errno == EINVAL,
+          "initial user namespace kexec_load reaches flag validation");
+
+    errno = 0;
+    CHECK(syscall(KEXEC_LOAD, 0, 0, NULL, 0) == 0,
+          "initial user namespace kexec_load empty unload succeeds");
 
     long ret = kexec_file_load(KEXEC_FILE_UNKNOWN_FLAG);
     CHECK(ret == -1 && errno == EINVAL,
@@ -122,6 +126,11 @@ int main(void)
     ret = kexec_file_load(0);
     CHECK(ret == -1 && errno == EPERM,
           "child user namespace is rejected before fd lookup");
+
+    errno = 0;
+    ret = syscall(KEXEC_LOAD, 0, 0, NULL, 0x100);
+    CHECK(ret == -1 && errno == EPERM,
+          "child user namespace kexec_load is rejected before flag validation");
 
     CHECK(unshare(CLONE_NEWPID) == 0, "create a PID namespace owned by the child user namespace");
     pid_t pid = fork();

@@ -46,6 +46,19 @@ struct clone_args {
 
 #define CAP_SYS_BOOT 22
 #define KEXEC_LOAD 104
+#define KEXEC_ON_CRASH 0x1
+#define KEXEC_PRESERVE_CONTEXT 0x2
+#define KEXEC_UNKNOWN_FLAG 0x100
+#define KEXEC_ARCH_AARCH64 (183UL << 16)
+#define KEXEC_ARCH_RISCV (243UL << 16)
+#ifdef __aarch64__
+#define KEXEC_ARCH_NATIVE KEXEC_ARCH_AARCH64
+#define KEXEC_ARCH_FOREIGN KEXEC_ARCH_RISCV
+#elif defined(__riscv)
+#define KEXEC_ARCH_NATIVE KEXEC_ARCH_RISCV
+#define KEXEC_ARCH_FOREIGN KEXEC_ARCH_AARCH64
+#endif
+#define KEXEC_SEGMENT_MAX 16
 #define KEXEC_FILE_UNLOAD 0x1
 #define KEXEC_FILE_ON_CRASH 0x2
 #define KEXEC_FILE_NO_INITRAMFS 0x4
@@ -53,6 +66,13 @@ struct clone_args {
 #define LINUX_REBOOT_MAGIC1 0xfee1dead
 #define LINUX_REBOOT_MAGIC2 0x28121969
 #define LINUX_REBOOT_CMD_KEXEC 0x45584543
+
+struct kexec_segment {
+    const void *buf;
+    size_t bufsz;
+    const void *mem;
+    size_t memsz;
+};
 
 static int passed;
 static int failed;
@@ -139,6 +159,240 @@ static long kexec_file_load(int kernel, int initrd, unsigned long cmdline_len,
 {
     errno = 0;
     return syscall(SYS_kexec_file_load, kernel, initrd, cmdline_len, cmdline, flags);
+}
+
+static long kexec_load_call(unsigned long entry, unsigned long nr_segments,
+                            const struct kexec_segment *segments, unsigned long flags)
+{
+    errno = 0;
+    return syscall(KEXEC_LOAD, entry, nr_segments, segments, flags);
+}
+
+static int read_small_text(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+static void expect_file_text(const char *path, const char *expected, const char *msg)
+{
+    char buf[64];
+    int ok = read_small_text(path, buf, sizeof(buf)) == 0 && strcmp(buf, expected) == 0;
+    CHECK(ok, msg);
+}
+
+static int find_system_ram(unsigned long *out_start, unsigned long *out_end)
+{
+    FILE *file = fopen("/proc/iomem", "r");
+    if (file == NULL)
+        return -1;
+    char line[256];
+    unsigned long best_start = 0, best_end = 0;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        unsigned long start = 0, end = 0;
+        char label[64];
+        if (sscanf(line, "%lx-%lx : %63[^\n]", &start, &end, label) == 3 &&
+            strcmp(label, "System RAM") == 0) {
+            if (end > start && (end - start) > (best_end - best_start)) {
+                best_start = start;
+                best_end = end;
+            }
+        }
+    }
+    fclose(file);
+    if (best_end <= best_start)
+        return -1;
+    *out_start = best_start;
+    *out_end = best_end;
+    return 0;
+}
+
+static unsigned char *read_fdt_blob(size_t *out_len)
+{
+    int fd = open("/sys/firmware/fdt", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return NULL;
+    }
+    size_t len = (size_t)st.st_size;
+    unsigned char *buf = malloc(len);
+    if (buf == NULL) {
+        close(fd);
+        return NULL;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
+        if (n <= 0) {
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    *out_len = len;
+    return buf;
+}
+
+static void check_kexec_load_and_sysfs(void)
+{
+    struct stat st;
+    CHECK(stat("/sys/kernel/kexec/loaded", &st) == 0 && (st.st_mode & 0777) == 0444,
+          "/sys/kernel/kexec/loaded exists with mode 0444");
+    char link_target[64];
+    ssize_t link_len = readlink("/sys/kernel/kexec_loaded", link_target, sizeof(link_target) - 1);
+    if (link_len >= 0)
+        link_target[link_len] = '\0';
+    CHECK(link_len > 0 && strcmp(link_target, "kexec/loaded") == 0,
+          "/sys/kernel/kexec_loaded symlinks to kexec/loaded");
+    expect_file_text("/sys/kernel/kexec_loaded", "0\n",
+                     "/sys/kernel/kexec_loaded reports 0 before load");
+    expect_file_text("/sys/kernel/kexec/loaded", "0\n",
+                     "/sys/kernel/kexec/loaded reports 0 before load");
+    errno = 0;
+    CHECK(open("/sys/kernel/kexec/loaded", O_WRONLY | O_CLOEXEC) == -1 && errno == EACCES,
+          "/sys/kernel/kexec/loaded rejects write open with EACCES");
+
+    CHECK(kexec_load_call(0, 0, NULL, KEXEC_UNKNOWN_FLAG) == -1 && errno == EINVAL,
+          "kexec_load rejects unknown flags with EINVAL");
+    CHECK(kexec_load_call(0, 0, NULL, KEXEC_PRESERVE_CONTEXT) == -1 && errno == EINVAL,
+          "kexec_load rejects KEXEC_PRESERVE_CONTEXT with EINVAL");
+    CHECK(kexec_load_call(0, KEXEC_SEGMENT_MAX + 1, NULL, 0) == -1 && errno == EINVAL,
+          "kexec_load rejects nr_segments > 16 with EINVAL");
+    CHECK(kexec_load_call(0, 0, NULL, KEXEC_ARCH_FOREIGN) == -1 && errno == EINVAL,
+          "kexec_load rejects foreign KEXEC_ARCH with EINVAL");
+    CHECK(kexec_load_call(0, 0, NULL, KEXEC_ON_CRASH) == -1 && errno == EOPNOTSUPP,
+          "kexec_load rejects KEXEC_ON_CRASH with EOPNOTSUPP");
+    CHECK(kexec_load_call(0, 1, (const struct kexec_segment *)1, 0) == -1 && errno == EFAULT,
+          "kexec_load rejects bad segments pointer with EFAULT");
+    CHECK(kexec_load_call(0, 0, NULL, 0) == 0,
+          "kexec_load unloads an empty slot without dereferencing segments");
+
+    unsigned long ram_start = 0, ram_end = 0;
+    CHECK(find_system_ram(&ram_start, &ram_end) == 0, "locate System RAM from /proc/iomem");
+    size_t fdt_len = 0;
+    unsigned char *fdt = read_fdt_blob(&fdt_len);
+    CHECK(fdt != NULL && fdt_len > 40, "read boot FDT from /sys/firmware/fdt");
+    if (fdt == NULL || ram_end <= ram_start)
+        return;
+
+    unsigned long page_base = (ram_start + 0x100000UL) & ~0xfffUL;
+    size_t fdt_memsz = (fdt_len + 0xfffUL) & ~0xfffUL;
+
+    struct kexec_segment unaligned = {fdt, fdt_len, (const void *)(page_base + 1), fdt_memsz};
+    CHECK(kexec_load_call(page_base, 1, &unaligned, 0) == -1 && errno == EADDRNOTAVAIL,
+          "kexec_load rejects unaligned mem with EADDRNOTAVAIL");
+
+    struct kexec_segment oob = {fdt, fdt_len, (const void *)0x1000UL, fdt_memsz};
+    CHECK(kexec_load_call(0x1000UL, 1, &oob, 0) == -1 && errno == EADDRNOTAVAIL,
+          "kexec_load rejects non-RAM destination with EADDRNOTAVAIL");
+
+    struct kexec_segment overlap[2] = {
+        {fdt, fdt_len, (const void *)page_base, fdt_memsz + 0x1000UL},
+        {fdt, 64, (const void *)(page_base + fdt_memsz), 0x1000UL},
+    };
+    CHECK(kexec_load_call(page_base, 2, overlap, 0) == -1 && errno == EINVAL,
+          "kexec_load rejects overlapping segments with EINVAL");
+
+    struct kexec_segment bad_bufsz = {fdt, 0x2000, (const void *)page_base, 0x1000};
+    CHECK(kexec_load_call(page_base, 1, &bad_bufsz, 0) == -1 && errno == EINVAL,
+          "kexec_load rejects bufsz > memsz with EINVAL");
+
+#ifdef __riscv
+    static const unsigned char non_fdt[64] = {1, 2, 3, 4};
+    struct kexec_segment no_fdt = {non_fdt, sizeof(non_fdt), (const void *)page_base, 0x1000};
+    CHECK(kexec_load_call(page_base, 1, &no_fdt, 0) == -1 && errno == EINVAL,
+          "riscv64 kexec_load requires an FDT segment");
+#endif
+
+    struct kexec_segment valid_seg = {fdt, fdt_len, (const void *)page_base, fdt_memsz};
+    CHECK(kexec_load_call(page_base, 1, &valid_seg, 0) == 0,
+          "kexec_load loads a valid segment with KEXEC_ARCH_DEFAULT");
+    expect_file_text("/sys/kernel/kexec_loaded", "1\n",
+                     "/sys/kernel/kexec_loaded reports 1 after kexec_load");
+
+    CHECK(kexec_load_call(page_base, 1, &valid_seg, KEXEC_ARCH_NATIVE) == 0,
+          "kexec_load replaces image with native KEXEC_ARCH");
+    expect_file_text("/sys/kernel/kexec_loaded", "1\n",
+                     "/sys/kernel/kexec_loaded stays 1 after replacement");
+
+    struct kexec_segment bad_buf[2] = {
+        {fdt, fdt_len, (const void *)page_base, fdt_memsz},
+        {(const void *)1, 64, (const void *)(page_base + fdt_memsz), 0x1000},
+    };
+    CHECK(kexec_load_call(page_base, 2, bad_buf, 0) == -1 && errno == EFAULT,
+          "kexec_load rejects bad segment buffer with EFAULT");
+    expect_file_text("/sys/kernel/kexec_loaded", "1\n",
+                     "failed kexec_load replacement preserves loaded state");
+
+    CHECK(kexec_load_call(0, 0, NULL, 0) == 0,
+          "kexec_load unloads the staged raw image");
+    expect_file_text("/sys/kernel/kexec_loaded", "0\n",
+                     "/sys/kernel/kexec_loaded returns to 0 after unload");
+
+    free(fdt);
+}
+
+static void check_kexec_load_disabled_sysctl(void)
+{
+    expect_file_text("/proc/sys/kernel/kexec_load_disabled", "0\n",
+                     "/proc/sys/kernel/kexec_load_disabled starts at 0");
+
+    /* Non-root open(O_WRONLY) must fail with EACCES. */
+    pid_t child = fork();
+    if (child == 0) {
+        if (setresgid(1000, 1000, 1000) != 0 || setresuid(1000, 1000, 1000) != 0)
+            _exit(1);
+        errno = 0;
+        int fd = open("/proc/sys/kernel/kexec_load_disabled", O_WRONLY | O_CLOEXEC);
+        _exit((fd == -1 && errno == EACCES) ? 0 : 2);
+    }
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "non-root open(O_WRONLY) on kexec_load_disabled fails with EACCES");
+
+    static const char *const bad_vals[] = {"0\n", "2\n", "-1\n", "abc\n"};
+    for (size_t i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); ++i) {
+        errno = 0;
+        CHECK(write_file("/proc/sys/kernel/kexec_load_disabled", bad_vals[i]) == -1 &&
+                  errno == EINVAL,
+              "kexec_load_disabled rejects non-1 write with EINVAL");
+    }
+    expect_file_text("/proc/sys/kernel/kexec_load_disabled", "0\n",
+                     "rejected writes leave kexec_load_disabled at 0");
+
+    CHECK(write_file("/proc/sys/kernel/kexec_load_disabled", "1\n") == 0,
+          "writing 1 latches kexec_load_disabled");
+    expect_file_text("/proc/sys/kernel/kexec_load_disabled", "1\n",
+                     "kexec_load_disabled reads 1 after latch");
+    errno = 0;
+    CHECK(write_file("/proc/sys/kernel/kexec_load_disabled", "0\n") == -1 && errno == EINVAL,
+          "kexec_load_disabled cannot transition back to 0");
+    CHECK(write_file("/proc/sys/kernel/kexec_load_disabled", "1\n") == 0,
+          "writing 1 again to kexec_load_disabled remains accepted");
+
+    CHECK(kexec_load_call(0, 0, NULL, KEXEC_UNKNOWN_FLAG) == -1 && errno == EPERM,
+          "kexec_load_disabled blocks kexec_load with EPERM before flag checks");
+    CHECK(kexec_load_call(0, 0, NULL, 0) == -1 && errno == EPERM,
+          "kexec_load_disabled blocks kexec_load unload with EPERM");
+    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNKNOWN_FLAG) == -1 && errno == EPERM,
+          "kexec_load_disabled blocks kexec_file_load with EPERM before flag checks");
+    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == -1 && errno == EPERM,
+          "kexec_load_disabled blocks kexec_file_load unload with EPERM");
 }
 
 static void expect_errno(const char *msg, int expected)
@@ -255,6 +509,8 @@ static void check_namespace_owners(void)
         CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNKNOWN_FLAG) == -1,
               "child user namespace fails the permission gate first");
         expect_errno("child user namespace returns EPERM", EPERM);
+        CHECK(kexec_load_call(0, 0, NULL, KEXEC_UNKNOWN_FLAG) == -1 && errno == EPERM,
+              "child user namespace kexec_load fails permission gate first");
         CHECK(reboot_kexec() == -1 && errno == EPERM,
               "child user capability cannot reboot the active initial PID namespace");
 
@@ -303,10 +559,6 @@ int main(int argc, char **argv)
     CHECK(getuid() == 0, "runs as root in the initial user namespace");
     CHECK(effective_cap(CAP_SYS_BOOT) == 1, "has CAP_SYS_BOOT");
 
-    errno = 0;
-    CHECK(syscall(KEXEC_LOAD, 0, 0, 0, 0) == -1 && errno == ENOSYS,
-          "kexec_load is never implemented");
-
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNKNOWN_FLAG) == -1,
           "unknown flags are rejected");
     expect_errno("unknown flags return EINVAL", EINVAL);
@@ -348,6 +600,13 @@ int main(int argc, char **argv)
         expect_errno("unsupported topology returns EOPNOTSUPP", EOPNOTSUPP);
         CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
               "unload remains available in an unsupported topology");
+        CHECK(kexec_load_call(0, 0, NULL, 0) == 0,
+              "kexec_load unload remains available in an unsupported topology");
+        struct kexec_segment dummy = {NULL, 0, (const void *)0x1000, 0x1000};
+        CHECK(kexec_load_call(0x1000, 1, &dummy, 0) == -1 && errno == EOPNOTSUPP,
+              "kexec_load rejects non-empty load in an unsupported topology");
+        expect_file_text("/sys/kernel/kexec_loaded", "0\n",
+                         "/sys/kernel/kexec_loaded reports 0 in unsupported topology");
         goto done;
     }
 
@@ -450,10 +709,16 @@ int main(int argc, char **argv)
           "valid reboot magic with an empty slot returns EINVAL");
     CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == 0,
           "install Ready so an empty slot cannot mask namespace errors");
+    expect_file_text("/sys/kernel/kexec_loaded", "1\n",
+                     "/sys/kernel/kexec_loaded reports 1 after kexec_file_load");
     fflush(stdout);
     check_namespace_owners();
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "unload the final image slot");
+    expect_file_text("/sys/kernel/kexec_loaded", "0\n",
+                     "/sys/kernel/kexec_loaded returns to 0 after kexec_file_load unload");
+    check_kexec_load_and_sysfs();
+    check_kexec_load_disabled_sysctl();
 
 done:
     if (target_fd >= 0)

@@ -77,7 +77,7 @@ starry/
 
 ### AArch64特殊执行环境
 
-AArch64 默认执行 17 个外层用例，共启动 QEMU 19 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
+AArch64 默认执行 18 个外层用例，共启动 QEMU 20 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
 
 ARM64 的 `qemu/pid1` 使用标准内核和四核 GICv3 环境。启动参数 `ax.exclusive_cpu=2` 仅为本次启动保留逻辑处理器 2。`test_child_affinity` 在安装信号处理程序前派生子进程，验证默认掩码为 `0xb`、混合请求只保留共享处理器、纯独占请求返回 `EINVAL` 且原掩码不变。父进程回收子进程后继续检查 PID 1 的信号、孤儿收养及线程退出。必须依次收到 `AFFINITY_PASSED` 和 `STARRY_PID1_PASSED`。原 `-c qemu/exclusive-affinity` 可定向运行完整批次。
 
@@ -835,10 +835,11 @@ python3 -m unittest discover -s tools/ci -p 'test_ci_starry_qemu_host.py' -v
 客户机测试按实际启动条件分开。ABI 用例需要登录 shell；两跳程序独占 PID 1 并替换内核；拒绝用例需要不同的设备拓扑。
 单独复现时使用 `cargo xtask starry test qemu --arch <arch> -c qemu/kexec-two-hop`，也可替换为其他公开用例 ID。
 
-- `qemu/kexec-abi` 检查直接系统调用的错误顺序、标志组合、已装入镜像的保留和命名空间权限。
+- `qemu/kexec-abi` 检查 `kexec_file_load` 与 `kexec_load` 直接系统调用的错误顺序、标志组合、已装入镜像的保留、命名空间权限，以及 `/sys/kernel/kexec_loaded`、`/sys/kernel/kexec/loaded` 与 `/proc/sys/kernel/kexec_load_disabled`。
 - `qemu/kexec-unsupported` 在 AArch64 增加驱动会绑定的 `virtio-net-pci`。RISC-V64 只在已核验的单核 PLIC 配置末尾增加 `pci-testdev`，用未绑定的 PCI 端点检验只查驱动列表会漏掉的设备。`--unbound-pci` 预检要求该端点存在，正向配置仍拒绝它。
 - `qemu/kexec-its` 在 AArch64 启用 GICv3 ITS。该用例与上述两个额外设备场景均要求装入返回 `EOPNOTSUPP`，卸载仍可用。
 - `qemu/kexec-two-hop` 在同一 QEMU 进程内执行 A → B → C。两个目标都必须在 `runtime_handoff_devices_stopped` 后从对应架构的热入口启动，输出各自的编译日志级别和非零的 `kexec admitted`，然后干净挂载 ext4。`Mount(Succeeded)` 不能抵消 `Recovery(Required)`。非零接纳量不等于旧页已再次分配。
+- `qemu/kexec-load-boot` 通过 `/proc/iomem` 与 `/sys/firmware/fdt` 定位目标内存、修补 `/chosen/bootargs`，经 `kexec_load(2)` 装载由 `prepare-host.sh` 构建的原始 `target.bin`（`Debug` 日志级别），在 `runtime_handoff_devices_stopped` 后经关 MMU 搬运跳板冷启动目标内核并干净挂载 ext4。
 
 [`c/prepare-host.sh`](qemu/standard/kexec-two-hop/c/prepare-host.sh) 从标准配置构建 `axplat-dyn-starry` 的 `starry`，
 在 Cargo 目标目录下按 `AX_TARGET` 隔离编译缓存，避免覆盖冷启动内核 A。构建配置、B（Debug）、C（Trace）的不同 ELF 和首跳归档写入
