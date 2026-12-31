@@ -92,6 +92,30 @@ test('normalizeHistory sorts builds, aligns gaps, converts units, and drops inva
   assert.deepEqual(uvc.groups.map((group) => group.id), ['uvc|frames/s', 'uvc|MiB/s']);
 });
 
+test('IVSHMEM latency uses microseconds across old and new builds', () => {
+  const names = ['min', 'avg', 'p50', 'p95', 'p99', 'max'].map(
+    (label) => `ivshmem-latency/roundtrip/${label}`,
+  );
+  const other = 'ivshmem-latency/roundtrip/other';
+  const old = names.map((name) => ({name, unit: 'ns', value: 3500}));
+  const current = names.map((name) => ({name, unit: 'us', value: 3.5}));
+  const [source] = normalizeHistory({
+    axvisor: [
+      {date: '2026-11-01', metrics: [...old, {name: other, unit: 'ns', value: 3500}]},
+      {date: '2026-11-02', metrics: current},
+    ],
+  });
+  for (const name of names) {
+    const series = source.seriesById.get(name);
+    assert.equal(series.unit, 'us');
+    assert.deepEqual(series.values, [3.5, 3.5]);
+    assert.equal(compareSeries(series, 1).status, 'stable');
+  }
+  assert.equal(source.seriesById.get(other).unit, 'ns');
+  assert.deepEqual(source.seriesById.get(other).values, [3500, null]);
+  assert.equal(old[0].value, 3500);
+});
+
 test('only the legacy RR load duration joins the new microsecond series', () => {
   const legacy = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns';
   const current = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';

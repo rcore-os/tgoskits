@@ -186,7 +186,7 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 边界要说清三点。其一，**打开连接这一步仍然带通知**：`ivshmem_open_peer` 发布会话时会各写一次门铃，开关只能对已打开的连接生效，所以模式行与统计行里的 `notify=poll` 描述的是打开之后的所有传输。其二，**两侧必须同时静默**：一侧关掉通知而另一侧还在等中断，等待方永远不会被唤醒，只会一直等到超时；对端关闭会话、会话失效这些事件同样写在共享会话状态里，轮询就能观察为 `-EPIPE`，不需要门铃。其三，**hello 等待与计时轮询不同**：Linux 在打印模式行前调用 `wait_for_hello()`，每次 `ivshmem_recv` 都传入 `timeout_ms = 1000` 作为单次有界等待，并由外层 60 秒截止时间兜底；进入 `exchange_probe()` 后，`send_until()` 与 `recv_until()` 才固定使用 `timeout_ms = 0` 的忙等轮询，使发送、Zephyr 回显接收和逐字段校验全部落在 `CLOCK_MONOTONIC_RAW` 计时窗口内。
 
-报告层只把统计行中明确带有 `notify=poll` 的样本发布到 `ivshmem-latency/roundtrip/*` 正式性能曲线；`notify=doorbell` 或缺少通知模式标记（解析为 `notify=unknown`）的样本只保留在报告明细中并注明未发布原因，正式板测若没有有效 `poll` 结果会直接报错。
+报告明细按原单位保留所有有效样本，包括重复行。`notify=doorbell` 或缺少通知模式的样本（`notify=unknown`）只进入明细。正式板测从 `notify=poll` 样本中选取一组结果，以微秒（`us`）发布到 `ivshmem-latency/roundtrip/*` 六条曲线。预热次数、测量次数和六项统计值均一致的重复行只发布一次，旧日志的 `3500 ns` 与 `3.500 us` 视为等值。缺少有效轮询样本或样本相互冲突时，检查失败，任务摘要保留诊断明细。
 
 实测效果：改为轮询后，2026-12-23 板测的 `p50_us` 由旧版门铃模式的 178 µs 降到 3.500 µs、`p99_us` 由 249 µs 降到 3.792 µs，下降约 50 倍（旧版同批实测为 min/avg/p50/p95/p99/max ≈ 151/187/178/230/249/343 µs）。下面 §4.2 的表格都是轮询版的数据：板端 rootfs 启动形态的数据见 4.2 的第一张表，其余 11 步与 13 步两类记录来自改为板端 rootfs 启动之前的 initramfs 启动形态，程序侧的轮询与统计逻辑没有变化，数字只作量级参考。
 

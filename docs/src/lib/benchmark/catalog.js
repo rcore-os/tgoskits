@@ -84,9 +84,7 @@ export const CASES = {
       ],
     },
     source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency',
-    // The report writes the percentiles as
-    // `ivshmem-latency/roundtrip/<label>`; a microsecond batch reports unit
-    // `us`, while a log written before the switch keeps its original `ns`.
+    // All six roundtrip series use us, including normalized legacy ns readings.
     groups: {roundtrip: '往返'},
   },
   'vcpu-perf': {

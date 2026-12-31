@@ -349,12 +349,12 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertEqual(
             ci_perf_report.render_benchmarks(log_text),
             [
-                {"name": "ivshmem-latency/roundtrip/min", "unit": "ns", "value": 21400.0},
-                {"name": "ivshmem-latency/roundtrip/avg", "unit": "ns", "value": 25150.0},
-                {"name": "ivshmem-latency/roundtrip/p50", "unit": "ns", "value": 24800.0},
-                {"name": "ivshmem-latency/roundtrip/p95", "unit": "ns", "value": 30200.0},
-                {"name": "ivshmem-latency/roundtrip/p99", "unit": "ns", "value": 35100.0},
-                {"name": "ivshmem-latency/roundtrip/max", "unit": "ns", "value": 41200.0},
+                {"name": "ivshmem-latency/roundtrip/min", "unit": "us", "value": 21.4},
+                {"name": "ivshmem-latency/roundtrip/avg", "unit": "us", "value": 25.15},
+                {"name": "ivshmem-latency/roundtrip/p50", "unit": "us", "value": 24.8},
+                {"name": "ivshmem-latency/roundtrip/p95", "unit": "us", "value": 30.2},
+                {"name": "ivshmem-latency/roundtrip/p99", "unit": "us", "value": 35.1},
+                {"name": "ivshmem-latency/roundtrip/max", "unit": "us", "value": 41.2},
             ],
         )
 
@@ -400,12 +400,12 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertEqual(
             ci_perf_report.render_benchmarks(log_text),
             [
-                {"name": "ivshmem-latency/roundtrip/min", "unit": "ns", "value": 3100.0},
-                {"name": "ivshmem-latency/roundtrip/avg", "unit": "ns", "value": 4200.0},
-                {"name": "ivshmem-latency/roundtrip/p50", "unit": "ns", "value": 4100.0},
-                {"name": "ivshmem-latency/roundtrip/p95", "unit": "ns", "value": 5600.0},
-                {"name": "ivshmem-latency/roundtrip/p99", "unit": "ns", "value": 6900.0},
-                {"name": "ivshmem-latency/roundtrip/max", "unit": "ns", "value": 8200.0},
+                {"name": "ivshmem-latency/roundtrip/min", "unit": "us", "value": 3.1},
+                {"name": "ivshmem-latency/roundtrip/avg", "unit": "us", "value": 4.2},
+                {"name": "ivshmem-latency/roundtrip/p50", "unit": "us", "value": 4.1},
+                {"name": "ivshmem-latency/roundtrip/p95", "unit": "us", "value": 5.6},
+                {"name": "ivshmem-latency/roundtrip/p99", "unit": "us", "value": 6.9},
+                {"name": "ivshmem-latency/roundtrip/max", "unit": "us", "value": 8.2},
             ],
         )
 
@@ -627,6 +627,19 @@ class PerformanceReportTests(unittest.TestCase):
                 "missing valid poll IVSHMEM latency result", stderr.getvalue()
             )
 
+            first = doorbell.replace("doorbell", "poll")
+            second = unknown + " notify=poll"
+            log.write_text("\n".join([first, second]), encoding="utf-8")
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stderr(stderr):
+                self.assertEqual(ci_perf_report.main(), 1)
+            self.assertRegex(stderr.getvalue(), "conflicting.*poll")
+            self.assertFalse(output.exists())
+            detail = report.read_text(encoding="utf-8")
+            self.assertIn("4.208", detail)
+            self.assertIn("5.208", detail)
+            self.assertEqual(detail.count("| poll | not published: conflicting"), 2)
+
     def test_performance_report_renders_microsecond_latency_result(self):
         log_text = "\n".join(
             [
@@ -669,7 +682,7 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
-    def test_ivshmem_latency_separates_microsecond_and_nanosecond_batches(self):
+    def test_ivshmem_latency_publishes_equivalent_poll_rows_once(self):
         microsecond = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_us=3.208 avg_us=3.621 p50_us=3.500 p95_us=3.500 "
@@ -677,44 +690,89 @@ class PerformanceReportTests(unittest.TestCase):
         )
         nanosecond = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_ns=3208 avg_ns=3621 p50_ns=3500 p95_ns=3500 "
+            "p99_ns=3792 max_ns=60958 notify=poll"
+        )
+        bandwidth = (
+            "AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\n"
+            "[test_output] average sendBandwidth = 1000.00 MB/s, "
+            "average receiveBandwidth = 900.00 MB/s, testTime = 100, datasize = 1048576"
+        )
+        check = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
+        for first, second in (
+            (microsecond, microsecond), (nanosecond, nanosecond),
+            (microsecond, nanosecond), (nanosecond, microsecond),
+        ):
+            with self.subTest(first=first, second=second):
+                text = "\n".join([first, second])
+                metrics = ci_perf_report.render_benchmarks(text, check)
+                self.assertEqual(len(metrics), 6)
+                self.assertEqual({m["unit"] for m in metrics}, {"us"})
+                self.assertEqual(
+                    [m["value"] for m in metrics], [3.208, 3.621, 3.5, 3.5, 3.792, 60.958]
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "log.txt"
+            report = root / "report.md"
+            output = root / "reports" / f"{check}.json"
+            log.write_text(
+                "\n".join([bandwidth, nanosecond, microsecond, microsecond]), encoding="utf-8"
+            )
+            args = [
+                "ci_perf_report.py", "--check-id", check, "--check-name", "IVSHMEM",
+                "--log", str(log), "--output", str(report), "--json-output", str(output),
+            ]
+            with patch.object(sys, "argv", args):
+                self.assertEqual(ci_perf_report.main(), 0)
+            # Use the bridge's real duplicate-name check on the generated artifact.
+            result = subprocess.run(
+                [
+                    sys.executable, str(MODULE_PATH.with_name("ci_perf_updates.py")),
+                    "--source", f"axvisor={output.parent}", "--output-dir", str(root),
+                    "--output-file", str(root / "outputs"),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metrics = json.loads((root / "axvisor.json").read_text(encoding="utf-8"))
+            self.assertEqual(metrics[:2], [
+                {"name": "ivshmem-roundtrip/linux-send/1MiB", "unit": "MiB/s", "value": 1000.0},
+                {"name": "ivshmem-roundtrip/linux-receive/1MiB", "unit": "MiB/s", "value": 900.0},
+            ])
+            self.assertEqual(metrics[2:], ci_perf_report.render_benchmarks(microsecond, check))
+            detail = report.read_text(encoding="utf-8")
+            self.assertIn("#### IVSHMEM latency metrics (us)", detail)
+            self.assertIn("#### IVSHMEM latency metrics (ns)", detail)
+            self.assertIn("60958 | poll | published |", detail)
+            self.assertEqual(detail.count("60.958 | poll | not published: duplicate"), 2)
+
+    def test_ivshmem_latency_rejects_conflicting_poll_samples(self):
+        check = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
+        poll = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=3.208 avg_us=3.621 p50_us=3.500 p95_us=3.500 "
+            "p99_us=3.792 max_us=60.958 notify=poll"
+        )
+        other = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=21400 avg_ns=25150 p50_ns=24800 p95_ns=30200 "
             "p99_ns=35100 max_ns=41200 notify=poll"
         )
-        log_text = "\n".join([microsecond, nanosecond])
-        report = ci_perf_report.render_report("board", "IVSHMEM latency", log_text)
-
-        # Each unit gets its own titled table, so no column mixes the two
-        # scales, and the legacy batch keeps its original numbers.
-        self.assertIn("#### IVSHMEM latency metrics (us)", report)
-        self.assertIn("#### IVSHMEM latency metrics (ns)", report)
-        self.assertIn(
-            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | "
-            "60.958 | poll | published |",
-            report,
-        )
-        self.assertIn(
-            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | "
-            "41200 | poll | published |",
-            report,
-        )
-        self.assertNotIn("已忽略", report)
-        self.assertEqual(
-            ci_perf_report.render_benchmarks(log_text),
-            [
-                {"name": "ivshmem-latency/roundtrip/min", "unit": "us", "value": 3.208},
-                {"name": "ivshmem-latency/roundtrip/avg", "unit": "us", "value": 3.621},
-                {"name": "ivshmem-latency/roundtrip/p50", "unit": "us", "value": 3.5},
-                {"name": "ivshmem-latency/roundtrip/p95", "unit": "us", "value": 3.5},
-                {"name": "ivshmem-latency/roundtrip/p99", "unit": "us", "value": 3.792},
-                {"name": "ivshmem-latency/roundtrip/max", "unit": "us", "value": 60.958},
-                {"name": "ivshmem-latency/roundtrip/min", "unit": "ns", "value": 21400.0},
-                {"name": "ivshmem-latency/roundtrip/avg", "unit": "ns", "value": 25150.0},
-                {"name": "ivshmem-latency/roundtrip/p50", "unit": "ns", "value": 24800.0},
-                {"name": "ivshmem-latency/roundtrip/p95", "unit": "ns", "value": 30200.0},
-                {"name": "ivshmem-latency/roundtrip/p99", "unit": "ns", "value": 35100.0},
-                {"name": "ivshmem-latency/roundtrip/max", "unit": "ns", "value": 41200.0},
-            ],
-        )
+        for conflict in (
+            other,
+            poll.replace("3.621", "3.622"),
+            poll.replace("warmup=200", "warmup=100"),
+            poll.replace("iterations=1000", "iterations=999"),
+        ):
+            with self.subTest(conflict=conflict):
+                text = "\n".join([poll, conflict, poll])
+                with self.assertRaisesRegex(ValueError, "conflicting.*poll"):
+                    ci_perf_report.render_benchmarks(text, check)
+                detail = ci_perf_report.render_report(check, "IVSHMEM", text)
+                self.assertEqual(detail.count("| poll | not published: conflicting"), 3)
+                self.assertNotIn("| poll | published |", detail)
 
     def test_ivshmem_latency_rejects_lines_that_do_not_carry_one_unit(self):
         mixed_units = (
@@ -752,9 +810,10 @@ class PerformanceReportTests(unittest.TestCase):
             "p95_us": "3.500",
             "p99_us": "3.792",
             "max_ns": "60958",
+            "notify": "poll",
         }
         self.assertIsNone(ci_perf_report.ivshmem_latency_row_unit(mixed_row))
-        self.assertFalse(ci_perf_report.ivshmem_latency_row_is_valid(mixed_row))
+        self.assertIsNone(ci_perf_report.ivshmem_latency_sample(mixed_row))
 
     def test_ivshmem_latency_rejects_impossible_microsecond_samples(self):
         good = (
