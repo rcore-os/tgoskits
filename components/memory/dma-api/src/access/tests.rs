@@ -128,8 +128,8 @@ fn active_index_head_replacement_and_backward_shift_stay_consistent() {
     let others: Vec<DmaMapping> = (0..5).map(|_| make_mapping(&pool, 64)).collect();
 
     let head = pool.begin_access(&shared, DmaDirection::ToDevice).unwrap();
-    let sibling = pool.begin_access(&shared, DmaDirection::ToDevice).unwrap();
     let third = pool.begin_access(&shared, DmaDirection::ToDevice).unwrap();
+    let sibling = pool.begin_access(&shared, DmaDirection::ToDevice).unwrap();
     let other_ids: Vec<DmaAccessId> = others
         .iter()
         .map(|mapping| pool.begin_access(mapping, DmaDirection::ToDevice).unwrap())

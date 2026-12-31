@@ -232,7 +232,8 @@ fn tx_pool_exhaustion_recovers_after_reclaim() {
     )
     .unwrap();
     let group = device.poll_groups.pop().unwrap();
-    let tx_cap = group.tx.capacity();
+    let tx_cap = group.tx_pool.capacity();
+    assert_eq!(tx_cap, group.tx.capacity() + 1);
     let mut held = Vec::with_capacity(tx_cap);
     for _ in 0..tx_cap {
         held.push(group.tx_pool.allocate(60).unwrap());
