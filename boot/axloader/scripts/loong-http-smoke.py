@@ -11,10 +11,13 @@ import time
 from pathlib import Path
 
 QEMU_202_WRITE_FAILURE_BOOT_ID = "qemu-202-write-failure"
+# The emulated FAT writer stages the whole image before reporting success
+# or ENOSPC. This operation can take tens of seconds under TCG.
+OTA_STAGE_RESPONSE_TIMEOUT = 90
 
 
 def request(host, port, method, path, body=b"", headers=None, allow_empty=False,
-            protocol=True, declared_length=None, shutdown_write=False):
+            protocol=True, declared_length=None, shutdown_write=False, response_timeout=8):
     headers = dict(headers or {})
     headers.setdefault("Host", "localhost")
     headers.setdefault("Connection", "close")
@@ -26,8 +29,8 @@ def request(host, port, method, path, body=b"", headers=None, allow_empty=False,
     payload.append(b"\r\n")
     payload.append(body)
     with socket.create_connection((host, port), timeout=8) as stream:
-        stream.settimeout(8)
         stream.sendall(b"".join(payload))
+        stream.settimeout(response_timeout)
         if shutdown_write:
             stream.shutdown(socket.SHUT_WR)
         chunks = []
@@ -97,7 +100,7 @@ def stage_trial(args, epoch, image, digest):
     response = request(
         args.host, args.port, "PUT", "/api/v1/ota/image", image,
         {"X-Boot-Epoch": epoch, "X-Image-Sha256": digest},
-        allow_empty=True,
+        allow_empty=True, response_timeout=OTA_STAGE_RESPONSE_TIMEOUT,
     )
     if response[0] not in (0, 202):
         raise RuntimeError(f"valid OTA image staged: expected 202 or reset EOF, got {response}")
@@ -455,6 +458,7 @@ def main():
         response = request(
             args.host, args.port, "PUT", "/api/v1/ota/image", image,
             {"X-Boot-Epoch": epoch, "X-Image-Sha256": image_digest},
+            response_timeout=OTA_STAGE_RESPONSE_TIMEOUT,
         )
         expect(response[0], 409, "full FAT storage failure", response[1])
         expect(response[1]["code"], "ota_storage_failed", "storage failure reason", response[1])

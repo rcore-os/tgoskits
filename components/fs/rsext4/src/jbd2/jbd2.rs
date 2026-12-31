@@ -1661,6 +1661,30 @@ impl JBD2DEVSYSTEM {
         )
     }
 
+    /// Makes the replayed home blocks durable, then records the journal tail.
+    ///
+    /// A device may store cached writes in any order, so without the first
+    /// flush the new tail could outlive the home blocks it no longer covers.
+    fn persist_replay_result<D: FilesystemBlockIo>(
+        &mut self,
+        block_dev: &mut D,
+        journal_blocks: &[AbsoluteBN],
+        initial_rel: u32,
+        initial_sequence: u32,
+    ) -> Ext4Result<()> {
+        if let Err(error) = block_dev.flush() {
+            // The caller aborts the journal, and the abort record writes this
+            // superblock. It must still describe every transaction whose home
+            // blocks may not be durable.
+            self.jbd2_super_block.s_start = initial_rel;
+            self.jbd2_super_block.s_sequence = initial_sequence;
+            self.sequence = initial_sequence;
+            return Err(error);
+        }
+        self.write_journal_superblock_with_mapping(block_dev, journal_blocks)?;
+        block_dev.flush()
+    }
+
     /// Replays committed transactions using the journal inode logical-block map.
     pub(crate) fn replay_with_mapping<D: FilesystemBlockIo>(
         &mut self,
@@ -1782,10 +1806,7 @@ impl JBD2DEVSYSTEM {
 
         // Preserve the replay cause if recording progress also fails. The
         // persistence error is secondary and must not replace the first error.
-        match self
-            .write_journal_superblock_with_mapping(block_dev, journal_blocks)
-            .and_then(|()| block_dev.flush())
-        {
+        match self.persist_replay_result(block_dev, journal_blocks, initial_rel, initial_sequence) {
             Ok(()) => status,
             Err(error) => match status {
                 ReplayStatus::Complete => ReplayStatus::Incomplete(ReplayFailure::without_restart(

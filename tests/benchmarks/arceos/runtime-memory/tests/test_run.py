@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -99,7 +100,7 @@ class ProgressTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def test_exact_fifteen_percent_passes(self):
-        gate = run.evaluate_gate([12_000_040] * 5, [10_200_034] * 5)
+        gate = run.evaluate_gate([12_000_040] * 3, [10_200_034] * 3)
         self.assertTrue(gate["formal"])
         self.assertTrue(gate["passed"])
         self.assertEqual(gate["verdict"], "pass")
@@ -108,23 +109,23 @@ class GateTests(unittest.TestCase):
         self.assertAlmostEqual(gate["improvement_percent"], 15.0, places=6)
 
     def test_just_below_fifteen_percent_fails_unrounded(self):
-        gate = run.evaluate_gate([12_000_040] * 5, [10_200_035] * 5)
+        gate = run.evaluate_gate([12_000_040] * 3, [10_200_035] * 3)
         self.assertFalse(gate["passed"])
         self.assertEqual(gate["verdict"], "fail-threshold")
-        higher_linux = run.evaluate_gate([12_000_041] * 5, [10_200_034] * 5)
+        higher_linux = run.evaluate_gate([12_000_041] * 3, [10_200_034] * 3)
         self.assertTrue(higher_linux["passed"])
-        self.assertFalse(run.evaluate_gate([1000] * 5, [851] * 5)["passed"])
-        self.assertTrue(run.evaluate_gate([1000] * 5, [850] * 5)["passed"])
+        self.assertFalse(run.evaluate_gate([1000] * 3, [851] * 3)["passed"])
+        self.assertTrue(run.evaluate_gate([1000] * 3, [850] * 3)["passed"])
 
     def test_median_of_round_means_and_round_count(self):
-        gate = run.evaluate_gate(
-            [1000, 1000, 5000, 1000, 1000], [840] * 5
-        )
+        gate = run.evaluate_gate([1000, 5000, 900], [840, 810, 990])
         self.assertEqual(gate["linux_median_sum_kb"], 1000)
+        self.assertEqual(gate["arceos_median_sum_kb"], 840)
         self.assertTrue(gate["passed"])
-        short = run.evaluate_gate([1000] * 4, [850] * 4)
-        self.assertFalse(short["passed"])
-        self.assertEqual(short["verdict"], "insufficient-rounds")
+        for linux, arceos in ((2, 3), (3, 2), (4, 3)):
+            short = run.evaluate_gate([1000] * linux, [850] * arceos)
+            self.assertFalse(short["passed"])
+            self.assertEqual(short["verdict"], "insufficient-rounds")
 
     def test_smoke_never_marks_formal_pass(self):
         gate = run.evaluate_gate([1000], [500], required_rounds=1, smoke=True)
@@ -332,7 +333,7 @@ class ValidationTests(unittest.TestCase):
                         "pid": 4242,
                         "phase": phase,
                         "sample_index": index,
-                        "t_rel_s": round(index * 0.1, 3),
+                        "t_rel_s": round(index * self.cfg.sample_interval, 3),
                         "pss_kb": 1000 + index,
                         "rss_kb": 1200 + index,
                         "uss_kb": 900 + index,
@@ -346,16 +347,18 @@ class ValidationTests(unittest.TestCase):
         tasks = []
         seq = 1
         for phase, count in (("warmup", 2), ("steady", 4)):
-            for _ in range(count):
+            for index in range(count):
                 sum_a, sum_b = run.expected_sums(seq, work_bytes, passes)
+                sent = index * self.cfg.request_interval
                 tasks.append(
                     {
                         "side": side,
                         "round": 1,
                         "phase": phase,
                         "seq": seq,
-                        "sent_t_rel_s": 0.0,
-                        "ack_t_rel_s": 0.01,
+                        "sent_t_rel_s": sent,
+                        "received_t_rel_s": sent + 0.009,
+                        "ack_t_rel_s": sent + 0.01,
                         "latency_ms": 10.0,
                         "sum": sum_a,
                         "sum2": sum_b,
@@ -524,6 +527,57 @@ class ValidationTests(unittest.TestCase):
         self.assertNotEqual(first_failure["serial_path"], linux_entry["serial_path"])
         self.assertEqual(len(summary["sides"]["linux"]["rounds"]), 1)
 
+    def test_ack_retry_requires_verified_backlog_and_a_clean_replacement(self):
+        # Four requests spread over six seconds arrive together after a stall.
+        self.cfg = replace(
+            self.cfg, idle_secs=4, warmup_secs=4, steady_secs=8,
+            sample_interval=2, request_interval=2, ack_timeout=15,
+        )
+        for mode, expected_success, attempts in (
+            ("burst", True, 2),
+            ("host-stall", True, 2),
+            ("persistent", False, 2),
+            ("bad-checksum", False, 1),
+            ("no-response", False, 1),
+            ("isolated-delay", True, 1),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                paths = []
+
+                def attempt(path):
+                    paths.append(path)
+                    result = self.make_attempt_result("linux", [], path)
+                    if len(paths) > 1 and mode != "persistent":
+                        return result
+                    steady = result.tasks[-4:]
+                    if mode == "isolated-delay":
+                        steady[-1].update(
+                            received_t_rel_s=11.5, ack_t_rel_s=11.51, latency_ms=5510
+                        )
+                        return result
+                    for task in steady:
+                        if mode != "host-stall":
+                            task["received_t_rel_s"] = 6.1
+                        task["ack_t_rel_s"] = 6.11
+                        task["latency_ms"] = (6.11 - task["sent_t_rel_s"]) * 1000
+                    if mode == "bad-checksum":
+                        steady[0]["sum"] += 1
+                    elif mode == "no-response":
+                        result.tasks.pop()
+                        result.error = "ACK timeout for seq 6"
+                        result.ok = False
+                    return result
+
+                result, retries = run.run_round_with_sampling_retry(
+                    "linux", 1, Path(temp_dir), self.cfg, attempt
+                )
+                self.assertEqual(result.ok, expected_success, result.error)
+                self.assertEqual(len(paths), attempts)
+                self.assertEqual(len(retries), attempts - 1)
+                if retries:
+                    self.assertIn("ACK", retries[0]["error"])
+                    self.assertNotEqual(paths[0], paths[1])
+
     def test_sampling_retry_only_for_pure_gap(self):
         cases = (
             ("persistent-gap", "persistent", 2, 1),
@@ -613,6 +667,10 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("pid", run.TASK_COLUMNS)
         self.assertTrue(all(sample["pid"] > 0 for sample in result.samples))
         self.assertTrue(all(task["pid"] > 0 for task in result.tasks))
+        for task in result.tasks:
+            self.assertLessEqual(task["sent_t_rel_s"], task["received_t_rel_s"])
+            self.assertLessEqual(task["received_t_rel_s"], task["ack_t_rel_s"])
+            self.assertIn("host_load_1m", task)
 
     def test_boot_timeout_fails_and_cleans_up(self):
         cfg = run.RunConfig(
@@ -646,6 +704,34 @@ class HarnessTests(unittest.TestCase):
         result = self.invoke("no-ack", cfg=cfg)
         self.assertFalse(result.ok)
         self.assertIn("timeout", result.error)
+        self.assertIn("received=n/a", result.error)
+        self.assertIn("load1=", result.error)
+
+    def test_ack_read_before_deadline_is_not_lost_while_sampling(self):
+        cfg = replace(
+            self.cfg, idle_secs=0.1, warmup_secs=0.1, steady_secs=0.1,
+            sample_interval=1.0, request_interval=1.0,
+        )
+        queued = threading.Event()
+        offset = 0.0
+
+        def serial(_side, _round, line):
+            if line.startswith("RMEM ACK 1 "):
+                queued.set()
+
+        def host(message):
+            nonlocal offset
+            if not offset and "请求 1 " in message:
+                self.assertTrue(queued.wait(timeout=cfg.boot_timeout))
+                # Only the consumer is late. The reader already saw the ACK.
+                offset = cfg.ack_timeout + 0.5
+
+        with patch.object(run, "time", Mock(monotonic=lambda: time.monotonic() + offset)):
+            result = self.invoke("normal", cfg=cfg, progress=Mock(host=host, serial=serial))
+        self.assertTrue(result.ok, result.error)
+        first = result.tasks[0]
+        self.assertLess(first["received_t_rel_s"], cfg.ack_timeout)
+        self.assertGreater(first["ack_t_rel_s"], cfg.ack_timeout)
 
     def test_wrong_digest_fails(self):
         result = self.invoke("wrong-digest")

@@ -38,4 +38,4 @@ pub use memory_accessor::GuestMemoryAccessor;
 #[cfg(target_arch = "x86_64")]
 pub use npt::NptPageTableMetadata;
 pub use paging::{NestedPageTableOps, PageSize};
-pub use stage2::{MappingOwner, Stage2Root};
+pub use stage2::{MappingOwner, Stage2Root, guest_ram_flags};

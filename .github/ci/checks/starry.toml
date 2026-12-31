@@ -29,8 +29,10 @@ arch = "riscv64"
 id = "test-starry-aarch64-qemu"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Suites"
-cache_key = "test-starry-aarch64"
+cache_key = "test-starry-aarch64-thin"
 command = '''
+# Share one optimization profile across the functional and kernel tests.
+export CARGO_PROFILE_RELEASE_LTO=thin
 cargo xtask starry test qemu --arch aarch64
 cargo xtask ktest qemu -p starry --arch aarch64 \
   --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml
@@ -61,7 +63,11 @@ name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
+# The default MM and virt MM use different pin and locking paths.
 cargo xtask ktest qemu -p starry --arch x86_64
+cargo xtask ktest qemu -p starry --arch x86_64 --features virt
+# The device and VMX adapter add coverage even on a host without nested VMX.
+cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
 '''
 
 [[check.suite]]

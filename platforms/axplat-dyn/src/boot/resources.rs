@@ -39,6 +39,13 @@ impl BootIf for BootResources {
         CACHED_FDT.as_ref()
     }
 
+    fn fdt_bytes() -> Option<&'static [u8]> {
+        static CACHED_FDT_BYTES: LazyLock<Option<&'static [u8]>> =
+            LazyLock::new(somehal::fdt_bytes);
+        BOOTARG.get()?;
+        *CACHED_FDT_BYTES
+    }
+
     fn boot_entropy() -> Option<[u8; 32]> {
         somehal::boot_entropy()
     }
@@ -65,6 +72,16 @@ impl BootIf for BootResources {
 
     fn reclaimed_initramfs() -> Option<PhysicalRange> {
         somehal::reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len))
+    }
+
+    unsafe fn complete_kexec_boot_takeover(transfer: fn(PhysicalRange) -> bool) {
+        // SAFETY: BootIf requires the new CPU state and exclusive boot phase.
+        // Someboot verifies each retired range before offering it once.
+        unsafe {
+            someboot::kexec::complete_boot_takeover(|range| {
+                transfer(PhysicalRange::new(range.start, range.len))
+            })
+        }
     }
 
     unsafe fn draw_early_display(draw: &mut EarlyDisplayDraw<'_>) -> bool {

@@ -52,6 +52,8 @@ mod time;
 mod tracepoint;
 mod trap;
 mod uprobe;
+#[cfg(feature = "virt")]
+pub mod virt;
 
 #[cfg(all(test, axtest))]
 mod alloc_audit_axtest;

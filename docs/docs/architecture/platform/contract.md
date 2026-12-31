@@ -83,16 +83,17 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 
 | 接口 | 实现责任 |
 | --- | --- |
-| `boot::BootIf` | 发布启动参数、可选熵和初始文件系统。归档的读取、转移和释放分别有独立所有权 |
+| `boot::BootIf` | 发布启动参数、可选熵、原始设备树字节和初始文件系统。归档的读取、转移和释放分别有独立所有权 |
 | `mem::MemIf` | 给出内存范围、直接映射、内核地址空间、启动栈及缓存维护条件 |
 | `console::ConsoleIf` | 提供早期输出和输入，在串口接管失败时保持明确的所有权 |
-| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源 |
+| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源，通过 `reachable_cpus` 和 `global_state` 查询可达范围与可恢复状态，提供路由设置接口 |
+| `ax_irq::riscv64_hv::RiscvHvIrqIf` | 在宿主上解析物理中断并管理独占线路，由 `RiscvHvIrqSink` 向客户机提交认领令牌 |
 | `time::TimeIf` | 读取单调计数器，提供频率和单次定时事件 |
 | `init::InitIf` | 分开早期初始化和调度器可用后的硬件初始化 |
 | `cpu::CpuTopologyIf`、`power::PowerIf` | 解析处理器拓扑、释放从核、关机和复位 |
 | `platform::PlatformInfoIf` | 返回板卡名称 |
 
-板卡需要通过 `BootIf::get_fdt` 提供设备树时，在所选内核上启用 `fdt`。固定硬件工程可以省去这个功能和解析器。
+板卡需要通过 `BootIf::get_fdt` 提供已解析设备树时，在所选内核上启用 `fdt`。若仅需向内核暴露已校验的只读原始设备树字节视图，可实现 `BootIf::fdt_bytes`（不依赖 `fdt` 特性，默认返回 `None`）。固定硬件工程可以省去这个功能和解析器。
 
 每个处理器进入运行时后，先核对本地存储和逻辑编号，再安装异常入口。平台的早期初始化钩子负责让单调计数器可读。返回后由运行时统一初始化调度时钟。只要硬件计数器已经可读，固定板卡就无需额外配置时钟。启用分页的内核随后建立正式页表。调度器就绪后，运行时调用可选的后期初始化钩子，最后完成中断注册和处理器上线。
 
@@ -101,6 +102,52 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 中断控制器需要在允许设备注册前准备就绪。单次定时事件应在重新编程前按硬件规则完成确认。处理器间中断以实际的 `IrqId` 派发，调用方不假设中断域编号或寄存器编码。
 
 三个内核都从根模块导出 `platform`、`percpu`、`cpu_local` 和 `irq`，其中 Axvisor 需启用 `runtime`。Starry 的内存管理和时钟分别通过 `paging`、`clock` 提供，关闭 `linux` 后这些底层接口仍然可用。ArceOS 分别在 `display` 和 `input` 启用时导出 `graphics` 和 `input`。
+
+`components/platform/ax-plat/src/irq.rs` 保留兼容域 `LEGACY_IRQ_DOMAIN`（0）、本地 APIC 域 `X86_LAPIC_DOMAIN`（1）和处理器本地域 `CPU_LOCAL_IRQ_DOMAIN`（`u16::MAX`）。外部控制器由 `somehal` 在探测时分配域号。相同类型的两个控制器可以各自拥有同一个来源号，因此调用方要保存完整的 `IrqId`。
+
+迁移已有平台时，设备从固件绑定解析出所属域。确实只能接受单实例的调用方用 `unique_domain` 并处理缺失及歧义。旧的外部控制器常量与枚举顺序均不能用来推断域号。域的注册和分发规则见 [SomeHAL](somehal.md)。
+
+### 全局中断选核
+
+设备在 `IrqRequest::placement` 中声明每个动作的约束，共享线路只保留一个硬件结果。`Registry::resolve_placement` 在硬件可达集合内排除未上线、被 housekeeping 排除或已关闭准入的 CPU。通过写入试探会改变禁用状态下的 PLIC 配置，共享检查失败时也会影响原使用者。因此 `IrqOps::reachable_cpus` 只读，平台写操作只接收 `IrqAffinity`。
+
+| 请求策略 | 首次注册 | 已有共享线路 |
+| --- | --- | --- |
+| `Default` | 无额外限制时保留平台默认路由。有 housekeeping 时先选合法默认核，再选最小合法编号 | 沿用已有结果 |
+| `Fixed(cpu)` | 越界、不可达或策略禁止返回 `InvalidCpu`，未上线或关闭准入返回 `CpuOffline` | 只接受同一固定目标 |
+| `Prefer(cpu)` | 首选、合法默认核、最小合法编号，始终选一个 CPU | 沿用已有固定目标，遇到 `Any` 返回 `Busy` |
+
+`Descriptor::shared_target` 先检查作用域、共享模式、硬中断执行方式和固定目标。共享追加不编程目标。可从 `irq_affinity(handle)` 读取线路的生效值。Timer 和 IPI 使用 `IrqScope::PerCpu`，附加全局选核要求会被拒绝。
+
+`ax_runtime::interrupt_bootstrap` 在主核登记由实际启动上限确定的 CPU 集合。若禁用注册的 `Prefer` 仅能到达尚未启动的次核，框架可先配置已屏蔽线路。此时 `enable_irq` 记录使能意图，只有选定目标进入 `Registry::cpu_online` 才开放投递。等待期间的禁用和释放会取消使能。严格固定请求和运行期已关闭准入的 CPU 不适用此规则。
+
+在允许响应 IPI 的任务上下文中使用 `ax_irq::set_affinity(handle, placement)` 迁移，只有有效的注册句柄能更改该动作的要求。`ax-irq` 的注册表负责调用 `ax-plat` 的硬件路由接口。首次配置和迁移从 `global_state` 读取控制器已提交的目标与使能状态。恢复失败后通过 `irq_fault(irq)` 查询原始错误、恢复错误及屏蔽状态，使用 `retry_irq_recovery(irq)` 继续原回滚。详见[全局中断注册与迁移](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/irq-control.md)。
+
+### 硬件可达性
+
+`somehal::irq::reachable_cpus` 与写入共用控制器身份和目标编码。控制路径按完整 `IrqId` 校验，运行期 MSI 叶通过 `with_control_target` 固定当前映射。硬件检查只在控制面发生，不进入分发路径。
+
+| 后端 | 可达性依据 |
+| --- | --- |
+| RISC-V PLIC | 每实例冻结的 `CpuEndpoints` 中已绑定的逻辑下标，硬件 context 序号只用于控制器操作 |
+| RISC-V AIA | `AplicMsiRoutes` 的来源范围和各 IMSIC 文件的目标编码。已投递消息仍受 APLIC 的迁移限制 |
+| ARM GIC | GICv2 已发现的目标位、GICv3 MPIDR 对应的 Redistributor，LPI 使用 ITS 已验证的 collection |
+| x86 IOAPIC 和 MSI | 所属 GSI 或已分配的向量，物理 APIC ID 必须能编码为 8 位 |
+| LoongArch | PCH 的冻结父路由及 EIOINTC、LIOINTC 当前实际开放的单核级联 |
+
+无法证明单核路由时返回 `Unsupported`。构造 `CpuMask` 时，`try_from_cpus` 对每个逻辑下标检查 128 位边界。改变控制器拓扑后，可在 `components/runtime/irq-framework/tests/std_sim/` 验证约束和写入次数，再用对应架构的 QEMU 验证真实投递。
+
+`IpiTarget::Current` 向当前 CPU 投递，`IpiTarget::Cpu(CpuId)` 向指定逻辑 CPU 投递。`axplat-dyn` 在请求发出前检查目标范围和在线状态。跨核迁移要使用同步调用等待旧接收核返回，单独发送通知无法证明此前的分发已经排空。
+
+### 双 PLIC 板卡的核对方法
+
+FML13V03 的两片 PLIC 各自只覆盖部分 hart。宿主应以 `interrupts-extended` 中的原始序号定位监管者上下文，控制器编号和拓扑均从当前完整 DTB 取得。不得为了适应单控制器删除第二段 DDR 或另一片 PLIC。Starry 的[八核配置](../../../../tests/system/starry/board/fml13v03/build-riscv64gc-unknown-none-elf.toml)可独立检查内核、串口驱动和启动容量。
+
+```sh
+cargo xtask starry build --config tests/system/starry/board/fml13v03/build-riscv64gc-unknown-none-elf.toml
+```
+
+构建日志应显示 `SMP=8`。在实板上还要记录完整 DTB 的摘要，核对 `0x80000000` 和 `0x2000000000` 两段 DDR、八核各自的 CPU Area 与两个中断域。需要从高地址可用内存分配并写回校验，在页表切换前后持续检查串口收发，最终进入 initramfs Shell。离线布局与 QEMU 测试各自只能说明对应输入和模拟器上的结果。客户机直通支持唯一的监管者 PLIC 或 APLIC 域。多域请求在安装前被拒绝，双 PLIC 宿主投递与单控制器客户机直通须分别验收。参见[直通中断的完成权](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/irq-control.md#4-risc-v-直通中断的完成权)。
 
 ### 2.2 处理器接口
 

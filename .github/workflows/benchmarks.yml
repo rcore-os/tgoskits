@@ -218,24 +218,18 @@ jobs:
           merge-multiple: true
 
       - name: Download AxVisor performance reports
-        if: needs.axvisor_performance.result == 'success'
         uses: actions/download-artifact@v8
         with:
           pattern: axvisor-nightly-performance-*
           path: ${{ runner.temp }}/axvisor-performance-reports
           merge-multiple: true
-        continue-on-error: true
 
       - name: Download Starry performance reports
-        if: >-
-          needs.starry_performance.result == 'success' &&
-          needs.starry_board_performance.result == 'success'
         uses: actions/download-artifact@v8
         with:
           pattern: starry-apps-nightly-performance-*
           path: ${{ runner.temp }}/starry-performance-reports
           merge-multiple: true
-        continue-on-error: true
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
@@ -248,8 +242,10 @@ jobs:
           ARCEOS_REPORTS: ${{ runner.temp }}/arceos-performance-reports
           AXVISOR_REPORTS: ${{ runner.temp }}/axvisor-performance-reports
           STARRY_REPORTS: ${{ runner.temp }}/starry-performance-reports
-          INCLUDE_AXVISOR: ${{ needs.axvisor_performance.result == 'success' }}
-          INCLUDE_STARRY: ${{ needs.starry_performance.result == 'success' && needs.starry_board_performance.result == 'success' }}
+          ARCEOS_PERFORMANCE_MATRIX: ${{ needs.plan.outputs.arceos_performance_matrix }}
+          AXVISOR_PERFORMANCE_MATRIX: ${{ needs.plan.outputs.axvisor_performance_matrix }}
+          STARRY_PERFORMANCE_MATRIX: ${{ needs.plan.outputs.starry_performance_matrix }}
+          STARRY_BOARD_PERFORMANCE_MATRIX: ${{ needs.plan.outputs.starry_board_performance_matrix }}
         run: |
           set -euo pipefail
           output="${RUNNER_TEMP}/benchmark-updates"
@@ -258,15 +254,17 @@ jobs:
           args=(
             --output-dir "${output}"
             --source "arceos=${ARCEOS_REPORTS}"
+            --source "axvisor=${AXVISOR_REPORTS}"
+            --source "starry=${STARRY_REPORTS}"
+            --expected-matrix "arceos=${ARCEOS_PERFORMANCE_MATRIX}"
+            --expected-matrix "axvisor=${AXVISOR_PERFORMANCE_MATRIX}"
+            --expected-matrix "starry=${STARRY_PERFORMANCE_MATRIX}"
+            --expected-matrix "starry=${STARRY_BOARD_PERFORMANCE_MATRIX}"
           )
-          if [ "${INCLUDE_AXVISOR}" = "true" ]; then
-            args+=(--source "axvisor=${AXVISOR_REPORTS}")
-          fi
-          if [ "${INCLUDE_STARRY}" = "true" ]; then
-            args+=(--source "starry=${STARRY_REPORTS}")
-          fi
           uv run --python 3.13 --no-project python3 tools/ci/ci_perf_updates.py "${args[@]}"
-          test -s "${output}/arceos.json"
+          for source in arceos axvisor starry; do
+            test -s "${output}/${source}.json"
+          done
 
       - name: Upload benchmark updates
         if: steps.updates.outputs.has_updates == 'true'

@@ -326,6 +326,12 @@ pub fn sys_futex(
                         crate::task::yield_now()
                     }
                     Err(FutexWaitError::Access(FutexAccessError::Operation(error))) => {
+                        // Mirror Linux FUTEX_WAIT / FUTEX_WAIT_BITSET signal semantics:
+                        // timed waits suppress SA_RESTART and return -EINTR, while
+                        // untimed waits remain restartable (ERESTARTSYS).
+                        if error == crate::Errno::EINTR && deadline.is_some() {
+                            return Err(crate::StarryError::InterruptedNoRestart);
+                        }
                         return Err(error.into());
                     }
                 }

@@ -30,6 +30,8 @@ mod capabilities;
 mod console;
 pub(crate) use console::ConsoleBuffers;
 pub(crate) mod fdt;
+#[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
+mod hardware_guest;
 mod hsm;
 mod ipi;
 mod irq;

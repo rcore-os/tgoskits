@@ -42,15 +42,16 @@ impl<N, const BYTES: usize> InlineBackend<N, BYTES> {
         );
     }
 
+    #[cfg(any(feature = "spin", feature = "rwlock"))]
     pub(crate) unsafe fn native(&self) -> &N {
         // SAFETY: the native provider never replaces the const-initialized value.
         unsafe { &(*self.value.get()).native }
     }
 
     #[cfg(feature = "mutex")]
-    pub(crate) unsafe fn native_mut(&mut self) -> &mut N {
-        // SAFETY: the native value is still initialized and this borrow is exclusive.
-        unsafe { &mut self.value.get_mut().native }
+    pub(crate) fn zeroed_backend_ptr<R: Send + Sync + 'static>(&self) -> *mut R {
+        const { Self::check_layout::<R>() };
+        self.value.get().cast()
     }
 
     pub(crate) unsafe fn init<R: Send + Sync + 'static>(&mut self, make: impl FnOnce() -> R) {

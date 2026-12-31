@@ -7,7 +7,7 @@ mod args;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use args::{DeviceArg, DriveArg, QemuOptions};
 use clap::ValueEnum;
 use ostool::run::qemu::QemuConfig;
@@ -208,6 +208,52 @@ pub(crate) fn drive_file_paths(qemu: &QemuConfig) -> Vec<PathBuf> {
                 .flatten()
         })
         .collect()
+}
+
+/// Verifies that the prepared rootfs is attached to the only NVMe device and
+/// uses a temporary write overlay.
+///
+/// Callers pass a config normalized by [`patch_rootfs`], so `-drive` and
+/// `-device` values use separate arguments.
+pub(crate) fn validate_nvme_rootfs(args: &[String], rootfs: &Path) -> anyhow::Result<()> {
+    let root_drive = drive_argument_indices(args)
+        .map(|index| DriveArg::parse(&args[index]))
+        .find(|drive| {
+            drive.is_file_backed_block_drive()
+                && drive.file().is_some_and(|file| Path::new(file) == rootfs)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "rootfs `{}` must be wired to a file-backed QEMU drive",
+                rootfs.display()
+            )
+        })?;
+    ensure!(
+        root_drive.is_snapshot_on(),
+        "rootfs drive for `{}` must use snapshot=on",
+        rootfs.display()
+    );
+    let drive_id = root_drive
+        .id()
+        .ok_or_else(|| anyhow::anyhow!("rootfs drive for `{}` has no id", rootfs.display()))?;
+
+    let mut nvme_devices = device_argument_indices(args)
+        .map(|index| DeviceArg::parse(&args[index]))
+        .filter(DeviceArg::is_nvme);
+    let nvme = nvme_devices
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("rootfs `{}` must use an NVMe device", rootfs.display()))?;
+    ensure!(
+        nvme.drive() == Some(drive_id),
+        "NVMe device must use rootfs drive `{drive_id}` for `{}`",
+        rootfs.display()
+    );
+    ensure!(
+        nvme_devices.next().is_none(),
+        "rootfs `{}` requires exactly one NVMe device",
+        rootfs.display()
+    );
+    Ok(())
 }
 
 /// Rewrites file-backed block image paths selected by the callback.

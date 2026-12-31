@@ -8,6 +8,8 @@ description = "Unified network stack for TGOSKits (ArceOS, Starry, Axvisor)"
 license.workspace = true
 
 [features]
+# Run-bound RX delivery observation for the ArceOS network test.
+irq-test = []
 host-test = [
     "ax-irq/host-test",
     "ax-time/host-test",

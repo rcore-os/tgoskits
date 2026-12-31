@@ -1,0 +1,27 @@
+# AxVisor guest configuration for the virtualized PMU task-switch profile.
+#
+# Unlike the passthrough GPIO profile, this guest starts with no physical
+# devices and uses allocated guest RAM at the same guest-physical base as the
+# board image. PMU access remains a deployment precondition of the board boot
+# environment, not a reason to pass through a device.
+
+[base]
+id = 1
+name = "task-switch-pmu"
+guest_type = "virtualized"
+cpu_num = 1
+# Host FDT CPU node `/cpus/cpu@400`; the single vCPU stays pinned to this CPU.
+phys_cpu_ids = [0x400]
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
+kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/task-switch.bin"
+dtb_load_addr = 0x4000_0000
+memory_regions = [
+  { gpa = 0x4000_0000, size = 0x4000_0000 },
+]
+
+[devices]
+passthrough = []
+disabled = []

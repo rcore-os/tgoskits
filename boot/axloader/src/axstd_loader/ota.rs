@@ -8,15 +8,20 @@ use std::{
 };
 
 use axloader::{
+    boot_job::operation_error,
     http_control::parse_update_id,
+    http_session::{
+        BodyReadError, BodySource, OtaBackend, OtaUploadError, OtaUploadRequest, hex_encode,
+        read_exact_body,
+    },
     ota::{self, Outcome, Slot, State},
 };
 use axplat_dyn::boot_resources;
-use httpboot_protocol::{LoaderOtaState, OtaOutcome, OtaSource};
+use httpboot_protocol::{DeviceOperationError, LoaderOtaState, OtaOutcome, OtaSource};
 use sha2::{Digest, Sha256};
 use someboot::handoff::ApplicationMetadata;
 
-use super::{FIRMWARE_RESOURCE, handoff, hex, image::LoadedPe};
+use super::{FIRMWARE_RESOURCE, handoff, image::LoadedPe};
 
 const OTA_METADATA_ID: [u8; 16] = *b"AXLOADER-OTA-V1!";
 const OTA_ROOT: &str = "axloader";
@@ -309,7 +314,7 @@ impl LaOta {
         hash.update(self.state.generation.to_le_bytes());
         hash.update(self.state.digest(self.state.active));
         hash.update(digest);
-        let value = hex(&hash.finalize()[..16]);
+        let value = hex_encode(&hash.finalize()[..16]);
         format!(
             "{}-{}-{}-{}-{}",
             &value[..8],
@@ -401,8 +406,8 @@ impl LaOta {
 
     pub(super) fn protocol_state(&self) -> LoaderOtaState {
         LoaderOtaState {
-            active_sha256: hex(self.state.digest(self.state.active)),
-            running_sha256: hex(self.state.digest(self.slot)),
+            active_sha256: hex_encode(self.state.digest(self.state.active)),
+            running_sha256: hex_encode(self.state.digest(self.slot)),
             pending_update_id: self.state.pending.map(|_| {
                 core::str::from_utf8(&self.state.update_id)
                     .unwrap_or("")
@@ -438,6 +443,91 @@ impl LaOta {
             // Remove the long-name temporary path used by the first implementation.
             let _ = fs::remove_file(&format!("{}.new", Self::slot_path(slot)));
         }
+    }
+}
+
+struct ClosureBodySource<'a>(&'a mut dyn FnMut(&mut [u8]) -> Result<usize, BodyReadError>);
+
+impl BodySource for ClosureBodySource<'_> {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, BodyReadError> {
+        (self.0)(buf)
+    }
+}
+
+impl OtaBackend for LaOta {
+    fn trial(&self) -> bool {
+        Self::trial(self)
+    }
+
+    fn protocol_state(&self) -> LoaderOtaState {
+        Self::protocol_state(self)
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        Self::status_json(self)
+    }
+
+    fn confirm(&mut self, update_id: &str, source: OtaSource) -> Result<(), DeviceOperationError> {
+        Self::confirm(self, update_id, source).map_err(|_| {
+            operation_error(
+                "ota_confirmation_conflict",
+                "OTA update ID or source does not match the pending trial",
+            )
+        })
+    }
+
+    fn next_direct_id(&self, digest: &[u8; 32]) -> [u8; 36] {
+        Self::next_direct_id(self, digest)
+    }
+
+    fn upload_image(
+        &mut self,
+        request: &OtaUploadRequest,
+        initial: &[u8],
+        read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize, BodyReadError>,
+    ) -> Result<(), OtaUploadError> {
+        let mut source = ClosureBodySource(read_chunk);
+        let body = read_exact_body(request.length, initial, None, &mut source).map_err(
+            |error| match error {
+                BodyReadError::UnexpectedEof => OtaUploadError::Device(operation_error(
+                    "image_receive_failed",
+                    "OTA upload ended before Content-Length bytes",
+                )),
+                BodyReadError::Overflow => OtaUploadError::Device(operation_error(
+                    "invalid_request",
+                    "request body exceeds Content-Length",
+                )),
+                BodyReadError::OutOfMemory => OtaUploadError::Device(operation_error(
+                    "image_load_failed",
+                    "request body allocation failed",
+                )),
+                BodyReadError::Io(reason) => OtaUploadError::Io(reason),
+            },
+        )?;
+        self.stage_image(
+            &body,
+            request.expected_sha256,
+            request.update_id,
+            request.version.as_deref(),
+            request.source,
+        )
+        .map_err(|error| match error {
+            OtaStageError::InvalidImage => OtaUploadError::Device(operation_error(
+                "invalid_ota_image",
+                "OTA image digest or EFI structure is invalid",
+            )),
+            OtaStageError::Conflict => OtaUploadError::Device(operation_error(
+                "ota_state_conflict",
+                "OTA state cannot accept this image",
+            )),
+            OtaStageError::Storage(reason) => {
+                std::println!("ota_stage_storage_failed: {reason}");
+                OtaUploadError::Device(operation_error(
+                    "ota_storage_failed",
+                    "OTA image storage failed",
+                ))
+            }
+        })
     }
 }
 

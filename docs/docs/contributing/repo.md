@@ -56,6 +56,8 @@ cargo xtask starry build --arch aarch64
 
 ## 4. 维护来源与验证
 
+`dev` 是默认开发分支。日常改动和手动生成的版本 PR 都合入 `dev`。维护者选定已验证的提交后，向 `main` 提 PR。若开发仍在继续，可以用短期 `release/*` 分支固定候选提交。合入 `main` 会自动发布新版本，操作步骤见[软件包发布](../ci/publishing/releases.md)。
+
 整个工作区使用同一份 Git 历史。修改组件时同步提交使用者、声明、测试和说明。目录调整前导入的项目在[组件来源清单](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/component-origins.md)中保留原始地址与分支信息，原有版权和许可证继续保留。
 
 根 `Cargo.toml` 记录成员和共享依赖。静态检查使用 `cargo xtask clippy --package <包名>`。宿主测试、内核测试和系统回归分别验证不同层次的行为，详见[测试指南](../build/test.md)。平台改动要实际确认启动路径、处理器状态和预期输出，不能仅凭镜像生成成功判断板卡可用。

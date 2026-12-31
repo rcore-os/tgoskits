@@ -1061,7 +1061,6 @@ impl BlockIrqRegistrar for TestIrqRegistrar {
         &self,
         _name: String,
         _irq: IrqId,
-        _cpu: usize,
         action: BlockIrqAction,
     ) -> BlockResult<Box<dyn BlockIrqRegistration>> {
         let log = self

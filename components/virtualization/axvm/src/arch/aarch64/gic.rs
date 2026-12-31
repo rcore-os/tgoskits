@@ -7,7 +7,7 @@ use std::{
 
 use arm_gic_driver::v3::Trigger;
 use arm_vgic::{
-    AssignedSpiConfig, CpuInterfaceState, GicV3Backend, GicV3BackendError,
+    AssignedSpiConfig, CpuInterfaceSnapshot, GicV3Backend, GicV3BackendError,
     GicV3HardwareCapabilities, GicV3Native, GicVcpuId, HostGicVersion, IntId,
     PhysicalInterruptBinding, PpiId, VgicBackendCapabilities, VgicError, VgicResult,
 };
@@ -208,20 +208,20 @@ impl GicV3Backend for AxvmVgicBackend {
         );
     }
 
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
-        cpu_interface::load(self.capabilities, vcpu, state)
+        cpu_interface::load_snapshot(self.capabilities, vcpu, state)
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
-        cpu_interface::save(self.capabilities, vcpu, state)
+        cpu_interface::save_snapshot(self.capabilities, vcpu, state)
     }
 
     fn reset_cpu_interface(&self, vcpu: GicVcpuId) -> Result<(), GicV3BackendError> {
@@ -295,6 +295,16 @@ impl GicV3Backend for AxvmVgicBackend {
             expected_trigger,
             target,
         ) {
+            // A route timeout may follow a successful mask or trigger write.
+            // Retain the saved state when restoring it also fails.
+            if let Err(restore) =
+                restore_physical_interrupt(self.capabilities.host_version(), intid, snapshot)
+            {
+                log::error!(
+                    "physical SPI binding failed: {error:?}, restoration failed: {restore:?}"
+                );
+                return Err(restore);
+            }
             self.physical_spis.lock_irqsave()[binding.host().raw() as usize].take();
             return Err(error);
         }
@@ -404,31 +414,32 @@ fn configure_physical_interrupt(
     expected_trigger: Trigger,
     expected_target: PhysicalSpiTarget,
 ) -> Result<(), GicV3BackendError> {
-    try_with_gic("configure assigned physical interrupt", |gic| {
-        match (version, expected_target) {
-            (HostGicVersion::V2, PhysicalSpiTarget::V2(target)) => {
-                gic.typed_mut::<arm_gic_driver::v2::Gic>().map(|gic| {
-                    gic.set_irq_enable(intid, false);
-                    gic.set_cfg(intid, expected_trigger);
-                    gic.route_interrupt_to_cpu(intid, target);
-                })
-            }
-            (HostGicVersion::V3, PhysicalSpiTarget::V3(target)) => {
-                gic.typed_mut::<arm_gic_driver::v3::Gic>().map(|gic| {
-                    gic.set_irq_enable(intid, false);
-                    gic.set_cfg(intid, expected_trigger);
-                    gic.set_target_cpu(intid, target);
-                })
-            }
-            _ => None,
+    const OPERATION: &str = "configure assigned physical interrupt";
+    try_with_gic(OPERATION, |gic| match (version, expected_target) {
+        (HostGicVersion::V2, PhysicalSpiTarget::V2(target)) => {
+            gic.typed_mut::<arm_gic_driver::v2::Gic>().map(|gic| {
+                gic.set_irq_enable(intid, false);
+                gic.set_cfg(intid, expected_trigger);
+                gic.route_interrupt_to_cpu(intid, target);
+                Ok(())
+            })
         }
+        (HostGicVersion::V3, PhysicalSpiTarget::V3(target)) => {
+            gic.typed_mut::<arm_gic_driver::v3::Gic>().map(|gic| {
+                gic.set_irq_enable(intid, false);
+                gic.set_cfg(intid, expected_trigger);
+                gic.set_target_cpu(intid, target)
+            })
+        }
+        _ => None,
     })?
     .ok_or_else(|| {
         GicV3BackendError::new(
-            "configure assigned physical interrupt",
+            OPERATION,
             "the registered interrupt controller does not match the selected GIC version",
         )
-    })
+    })?
+    .map_err(|reason| GicV3BackendError::new(OPERATION, reason))
 }
 
 fn physical_spi_target(
@@ -469,31 +480,33 @@ fn restore_physical_interrupt(
     intid: arm_gic_driver::IntId,
     snapshot: PhysicalSpiSnapshot,
 ) -> Result<(), GicV3BackendError> {
-    try_with_gic("restore assigned physical interrupt", |gic| {
-        match (version, snapshot.target) {
-            (HostGicVersion::V2, PhysicalSpiRegisterTarget::V2(target)) => {
-                gic.typed_mut::<arm_gic_driver::v2::Gic>().map(|gic| {
-                    gic.set_cfg(intid, snapshot.trigger);
-                    gic.set_target_cpu(intid, target);
-                    gic.set_irq_enable(intid, snapshot.enabled);
-                })
-            }
-            (HostGicVersion::V3, PhysicalSpiRegisterTarget::V3(target)) => {
-                gic.typed_mut::<arm_gic_driver::v3::Gic>().map(|gic| {
-                    gic.set_cfg(intid, snapshot.trigger);
-                    gic.set_target_cpu(intid, target);
-                    gic.set_irq_enable(intid, snapshot.enabled);
-                })
-            }
-            _ => None,
+    const OPERATION: &str = "restore assigned physical interrupt";
+    try_with_gic(OPERATION, |gic| match (version, snapshot.target) {
+        (HostGicVersion::V2, PhysicalSpiRegisterTarget::V2(target)) => {
+            gic.typed_mut::<arm_gic_driver::v2::Gic>().map(|gic| {
+                gic.set_cfg(intid, snapshot.trigger);
+                gic.set_target_cpu(intid, target);
+                gic.set_irq_enable(intid, snapshot.enabled);
+                Ok(())
+            })
         }
+        (HostGicVersion::V3, PhysicalSpiRegisterTarget::V3(target)) => {
+            gic.typed_mut::<arm_gic_driver::v3::Gic>().map(|gic| {
+                gic.set_cfg(intid, snapshot.trigger);
+                gic.set_target_cpu(intid, target)?;
+                gic.set_irq_enable(intid, snapshot.enabled);
+                Ok(())
+            })
+        }
+        _ => None,
     })?
     .ok_or_else(|| {
         GicV3BackendError::new(
-            "restore assigned physical interrupt",
+            OPERATION,
             "the registered interrupt controller does not match the selected GIC version",
         )
-    })
+    })?
+    .map_err(|reason| GicV3BackendError::new(OPERATION, reason))
 }
 
 fn set_physical_enabled(

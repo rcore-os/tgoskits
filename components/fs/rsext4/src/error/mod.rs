@@ -320,23 +320,44 @@ impl Ext4Error {
         Self::new(Ext4ErrorKind::Overflow)
     }
 
-    /// Creates a file-too-large error.
-    /// A fixed-offset disk-format write hit a buffer shorter than the field.
-    pub const fn bad_slice(site: &'static str, need: usize, got: usize) -> Self {
-        Self::corrupted().with_context(ErrorContext::BadSlice { site, need, got })
+    /// Caps a diagnostic byte count at `u32::MAX`. Disk-format records and
+    /// parsed objects never approach 4 GiB, so saturation is unreachable in
+    /// practice; the narrow fields keep `ErrorContext` (and `Ext4Error`) under
+    /// Clippy's `result_large_err` bound.
+    const fn saturate_u32(value: usize) -> u32 {
+        if value > u32::MAX as usize {
+            u32::MAX
+        } else {
+            value as u32
+        }
     }
 
-    /// Corrupted out-of-bounds range: `site` named the field, `start..end`
-    /// exceeded the `len`-byte object being parsed.
-    pub const fn bad_range(site: &'static str, start: usize, end: usize, len: usize) -> Self {
-        Self::corrupted().with_context(ErrorContext::BadRange {
+    /// A fixed-offset disk-format write hit a buffer shorter than the field.
+    /// The counts saturate at `u32::MAX`: disk-format records never approach
+    /// 4 GiB, and the narrow fields keep `ErrorContext` small.
+    pub const fn bad_slice(site: &'static str, need: usize, got: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadSlice {
             site,
-            start,
-            end,
-            len,
+            need: Self::saturate_u32(need),
+            got: Self::saturate_u32(got),
         })
     }
 
+    /// Corrupted out-of-bounds range: `site` named the field, `start..end`
+    /// exceeded the `len`-byte object being parsed. The bounds saturate at
+    /// `u32::MAX`: parsed disk objects never approach 4 GiB, and the narrow
+    /// fields keep `ErrorContext` small.
+    pub const fn bad_range(site: &'static str, start: usize, end: usize, len: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadRange {
+            site,
+            start: Self::saturate_u32(start),
+            end: Self::saturate_u32(end),
+            len: Self::saturate_u32(len),
+        })
+    }
+
+    /// Creates a file-too-large error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn file_too_large() -> Self {
         Self::new(Ext4ErrorKind::FileTooLarge)
     }

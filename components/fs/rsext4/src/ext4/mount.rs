@@ -61,6 +61,19 @@ enum JournalBootstrap {
     CreateDefaultForMkfs,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MountPolicy {
+    Standard,
+    StrictReadOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MountSpec {
+    options: MountOptions,
+    policy: MountPolicy,
+    journal_bootstrap: JournalBootstrap,
+}
+
 impl Ext4FileSystem {
     /// Returns whether the on-disk superblock has the filesystem-error state bit
     /// set.
@@ -179,6 +192,46 @@ impl Ext4FileSystem {
         }
         self.superblock_dirty = !read_only;
         self.reset_runtime_from_superblock(block_dev, block_validity)
+    }
+
+    fn check_strict_read_only_superblock<O: crate::runtime::Observer>(
+        superblock: &Ext4Superblock,
+        observer: &mut O,
+    ) -> Ext4Result<()> {
+        use crate::runtime::{Event, IntegrityEvent, RecoveryEvent};
+
+        if superblock.s_state & Ext4Superblock::EXT4_ERROR_FS != 0 {
+            observer.event(Event::Integrity(IntegrityEvent::CorruptionDetected));
+            return Err(Ext4Error::corrupted().with_operation("mount:error_state"));
+        }
+        if superblock.s_state & Ext4Superblock::EXT4_VALID_FS == 0 {
+            return Err(Ext4Error::corrupted().with_operation("mount:unclean_state"));
+        }
+        if superblock.has_feature_incompat(Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER) {
+            observer.event(Event::Recovery(RecoveryEvent::Required));
+            return Err(Ext4Error::corrupted().with_operation("mount:journal_recovery_required"));
+        }
+        if superblock.s_last_orphan != 0 {
+            return Err(Ext4Error::corrupted().with_operation("mount:live_orphans"));
+        }
+        Ok(())
+    }
+
+    fn check_strict_read_only_journal<O: crate::runtime::Observer>(
+        journal_sb: &JournalSuperBlock,
+        observer: &mut O,
+    ) -> Ext4Result<()> {
+        use crate::runtime::{Event, IntegrityEvent, RecoveryEvent};
+
+        if journal_sb.s_errno != 0 {
+            observer.event(Event::Integrity(IntegrityEvent::CorruptionDetected));
+            return Err(Ext4Error::corrupted().with_operation("mount:journal_error"));
+        }
+        if journal_sb.s_start != 0 {
+            observer.event(Event::Recovery(RecoveryEvent::Required));
+            return Err(Ext4Error::corrupted().with_operation("mount:journal_recovery_required"));
+        }
+        Ok(())
     }
 
     fn check_mount_features<O: crate::runtime::Observer>(
@@ -496,14 +549,44 @@ impl Ext4FileSystem {
         E: crate::runtime::EntropySource,
         W: crate::runtime::Delay,
     {
-        Self::mount_with_services_and_journal_bootstrap(
+        Self::mount_with_services_and_policy(
             block_dev,
-            options,
+            MountSpec {
+                options,
+                policy: MountPolicy::Standard,
+                journal_bootstrap: JournalBootstrap::ExistingOnly,
+            },
             observer,
             entropy,
             delay,
             mmp_identity,
-            JournalBootstrap::ExistingOnly,
+        )
+    }
+
+    pub(crate) fn mount_strict_read_only_with_services<B, O, E, W>(
+        block_dev: &mut Jbd2Dev<B>,
+        observer: &mut O,
+        entropy: &mut E,
+        delay: &mut W,
+        mmp_identity: crate::runtime::MmpIdentity,
+    ) -> Result<Self, Ext4Error>
+    where
+        B: BlockIo,
+        O: crate::runtime::Observer,
+        E: crate::runtime::EntropySource,
+        W: crate::runtime::Delay,
+    {
+        Self::mount_with_services_and_policy(
+            block_dev,
+            MountSpec {
+                options: MountOptions::read_only_no_journal_replay(),
+                policy: MountPolicy::StrictReadOnly,
+                journal_bootstrap: JournalBootstrap::ExistingOnly,
+            },
+            observer,
+            entropy,
+            delay,
+            mmp_identity,
         )
     }
 
@@ -513,25 +596,27 @@ impl Ext4FileSystem {
         let mut observer = crate::runtime::NoopObserver;
         let mut entropy = ();
         let mut delay = ();
-        Self::mount_with_services_and_journal_bootstrap(
+        Self::mount_with_services_and_policy(
             block_dev,
-            MountOptions::read_write(),
+            MountSpec {
+                options: MountOptions::read_write(),
+                policy: MountPolicy::Standard,
+                journal_bootstrap: JournalBootstrap::CreateDefaultForMkfs,
+            },
             &mut observer,
             &mut entropy,
             &mut delay,
             crate::runtime::MmpIdentity::default(),
-            JournalBootstrap::CreateDefaultForMkfs,
         )
     }
 
-    fn mount_with_services_and_journal_bootstrap<B, O, E, W>(
+    fn mount_with_services_and_policy<B, O, E, W>(
         block_dev: &mut Jbd2Dev<B>,
-        options: MountOptions,
+        spec: MountSpec,
         observer: &mut O,
         entropy: &mut E,
         delay: &mut W,
         mmp_identity: crate::runtime::MmpIdentity,
-        journal_bootstrap: JournalBootstrap,
     ) -> Result<Self, Ext4Error>
     where
         B: BlockIo,
@@ -542,15 +627,7 @@ impl Ext4FileSystem {
         use crate::runtime::{Event, MountEvent};
 
         observer.event(Event::Mount(MountEvent::Started));
-        match Self::mount_inner(
-            block_dev,
-            options,
-            observer,
-            entropy,
-            delay,
-            mmp_identity,
-            journal_bootstrap,
-        ) {
+        match Self::mount_inner(block_dev, spec, observer, entropy, delay, mmp_identity) {
             Ok(fs) => {
                 observer.event(Event::Mount(MountEvent::Succeeded));
                 Ok(fs)
@@ -564,12 +641,11 @@ impl Ext4FileSystem {
 
     fn mount_inner<B, O, E, W>(
         block_dev: &mut Jbd2Dev<B>,
-        options: MountOptions,
+        spec: MountSpec,
         observer: &mut O,
         entropy: &mut E,
         delay: &mut W,
         mmp_identity: crate::runtime::MmpIdentity,
-        journal_bootstrap: JournalBootstrap,
     ) -> Result<Self, Ext4Error>
     where
         B: BlockIo,
@@ -578,6 +654,12 @@ impl Ext4FileSystem {
         W: crate::runtime::Delay,
     {
         use crate::runtime::{Event, IntegrityEvent, JournalEvent, RecoveryEvent, RepairEvent};
+
+        let MountSpec {
+            options,
+            policy,
+            journal_bootstrap,
+        } = spec;
 
         // Mount flow:
         // 1. read and verify the superblock,
@@ -596,9 +678,9 @@ impl Ext4FileSystem {
         Self::validate_journal_source(&superblock)?;
         Self::initialize_directory_hash_policy(&mut superblock, options.readonly);
 
-        // Continue mounting even for an error-state filesystem so higher layers
-        // can inspect or attempt repair.
-        if superblock.s_state & Ext4Superblock::EXT4_ERROR_FS != 0 {
+        if policy == MountPolicy::StrictReadOnly {
+            Self::check_strict_read_only_superblock(&superblock, observer)?;
+        } else if superblock.s_state & Ext4Superblock::EXT4_ERROR_FS != 0 {
             observer.event(Event::Integrity(IntegrityEvent::CorruptionDetected));
         }
 
@@ -720,6 +802,22 @@ impl Ext4FileSystem {
                 if needs_recovery && options.replay_journal && !fs.superblock.has_journal() {
                     observer.event(Event::Recovery(RecoveryEvent::JournalMissing));
                     return Err(Ext4Error::corrupted());
+                }
+                if policy == MountPolicy::StrictReadOnly && fs.superblock.has_journal() {
+                    let (_, journal_blocks) = journal_mapping
+                        .as_ref()
+                        .ok_or_else(|| Ext4Error::corrupted().with_operation("journal:mapping"))?;
+                    let journal_first_block = journal_blocks
+                        .first()
+                        .copied()
+                        .ok_or_else(Ext4Error::corrupted)?;
+                    let journal_data = fs
+                        .datablock_cache
+                        .get_or_load(block_dev, journal_first_block)?
+                        .data
+                        .clone();
+                    let journal_sb = JournalSuperBlock::decode_checked(&journal_data)?;
+                    Self::check_strict_read_only_journal(&journal_sb, observer)?;
                 }
                 if (block_dev.is_use_journal() || (needs_recovery && options.replay_journal))
                     && fs.superblock.has_journal()
@@ -849,7 +947,13 @@ impl Ext4FileSystem {
             }
 
             if fs.superblock.has_journal() {
-                fs.transfer_recorded_journal_error(block_dev, observer)?;
+                if options.readonly && !options.replay_journal {
+                    if block_dev.has_recorded_journal_error() {
+                        observer.event(Event::Integrity(IntegrityEvent::CorruptionDetected));
+                    }
+                } else {
+                    fs.transfer_recorded_journal_error(block_dev, observer)?;
+                }
             }
 
             // Classic orphan-list recovery must observe metadata after JBD2 replay

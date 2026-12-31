@@ -30,7 +30,7 @@
 | `console_device_id`、`ConsoleDeviceIdError` | 从 crate 根导出控制台解析结果：解析 `console=`、ACPI SPCR 和 FDT `stdout-path` 后返回 `ConsoleSelection`，携带设备 ID 或显式 ttyS 编号 |
 | `cache`、`rtc`、`timer` | 暴露 DMA 缓存维护、固件时钟和体系结构定时能力 |
 
-`irq::begin_irq(raw)` 返回的 `ActiveIrq` 必须在中断分发期间保持存活；其析构负责架构相关的结束操作。调用方不应自行复制控制器 EOI 或重新推导固件中断号。
+`irq::handle_irq(raw, dispatch)` 负责硬件认领、解析最终线路、调用分发并完成原中断。回调只借用 `ActiveIrq`。RISC-V 直通经 `forward_external` 移交 PLIC 或 APLIC 的唯一硬件认领。平台为已绑定的来源签发令牌，客户机拒收后由平台在本地完成，未绑定的宿主中断继续正常分发。调用方不应自行复制控制器 EOI 或重新推导固件中断号。
 
 ### 1.2 支持范围
 

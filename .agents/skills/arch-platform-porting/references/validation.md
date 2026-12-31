@@ -51,7 +51,7 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 5. 顺序不确定时，先搜索本地 Linux 源码树，再检查匹配 `arch/<linux-arch>` 的内存管理单元、陷阱、对称多处理和缓存或地址转换缓存屏障；不得假设固定路径。
 6. 一次性定时器平台必须先确认当前定时中断，再进入会重新编程下一事件的代码。LoongArch 定时处理器不能在 `_handle_irq()` 或 `dispatch_irq()` 后清除 `TICLR`，否则时钟滴答路径刚设置的近截止事件可能被迟到确认清除，使定时休眠挂起。
    LoongArch EIOINTC 的锁存事件也必须在设备派发前确认：`EioIntcCpuInterface::claim()` 已清除返回的 pending 位，平台的 `ActiveIrq` 不得在处理结束后再次清除，否则会覆盖处理期间同来源的新事件。LIOINTC 的电平来源和其他控制器的完成协议独立，不能套用 EIO 的规则。
-7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前取得全部监管者上下文所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。
+7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前检查 `CPU_ENDPOINTS` 已发布且本核有端点。空槽次核保持外部中断关闭。对已绑定的监管者上下文取得所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。
 8. 可行时把根因转化为回归测试或定向 QEMU 用例。
 
 当前 `.vscode` 的 AArch64 调试路径按 axbuild 后端区分：ArceOS 与 Axvisor 的 `std` PIE ELF 位于 `target/aarch64-unknown-linux-musl/debug/`，Starry 的 bare ELF 位于 `target/aarch64-unknown-none-softfloat/debug/starry`。Axvisor 调试固定使用 `--preset qemu-aarch64`（`vm_configs = []`）和 `platforms/axplat-dyn/boards/qemu-aarch64/axvisor/qemu-aarch64.toml`，不依赖可变的默认文件或旧快照。

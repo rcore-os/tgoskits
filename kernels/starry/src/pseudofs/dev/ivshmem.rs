@@ -28,9 +28,19 @@ use crate::{
     device::{DeviceDriver, DeviceNode},
     mm::{SharedMapping, VmMutPtr, VmPtr, vm_write_slice},
     pseudofs::{DirSchema, SimpleFs},
-    sync::Mutex,
     task::future::IrqNotify,
 };
+
+cfg_select! {
+    // Host threads have no scheduler task for the kernel sleeping mutex.
+    all(test, not(axtest)) => {
+        use ax_sync::host::Mutex;
+    }
+    _ => {
+        use crate::sync::Mutex;
+    }
+}
+
 const IVSHMEM_MANAGER_MINOR: u32 = 240;
 const IVSHMEM_PEER_MINOR_BASE: u32 = 273;
 const IVSHMEM_PEER_NODE_COUNT: u32 = IVSHMEM_LANE_MAX_PEERS;
@@ -95,10 +105,15 @@ struct IvshmemRegistry {
     ivshmem_event_status: AtomicU32,
     ivshmem_doorbell_sources: [AtomicU32; DOORBELL_SOURCE_BITMAP_WORDS],
     ivshmem_attachment: Mutex<IvshmemAttachmentState>,
+    #[cfg(all(test, not(axtest)))]
+    test_device: Option<tests::TestDevice>,
 }
 
 enum IvshmemAttachmentState {
     Unattempted,
+    // The topology is available as soon as probe consumes the endpoint.
+    // Keep its IRQ masked until a session needs it.
+    PendingIrq(Arc<IvshmemAttachment>),
     Ready(Arc<IvshmemAttachment>),
     Failed,
 }
@@ -161,16 +176,170 @@ impl IvshmemRegistry {
             ivshmem_irq_handle: OnceLock::new(),
             deferred_notify: Arc::new(IrqNotify::new()),
             notify_service_started: AtomicBool::new(false),
-
             ivshmem_event_logged: AtomicBool::new(false),
-
             ivshmem_event_status: AtomicU32::new(0),
-
             ivshmem_doorbell_sources: [const { AtomicU32::new(0) }; DOORBELL_SOURCE_BITMAP_WORDS],
-
             ivshmem_attachment: Mutex::new(IvshmemAttachmentState::Unattempted),
+            #[cfg(all(test, not(axtest)))]
+            test_device: None,
         }
     }
+
+    fn peer_list(&self) -> VfsResult<(u32, u32)> {
+        let attachment = self.ensure_probed().map_err(|error| match error {
+            VfsError::NoSuchDevice | VfsError::InvalidInput => VfsError::OperationNotSupported,
+            error => error,
+        })?;
+        Ok((attachment.peer_id(), attachment.max_peers()))
+    }
+
+    fn provision(
+        self: &Arc<Self>,
+        generation: u64,
+        peer_id: Option<u32>,
+    ) -> VfsResult<AutoChannel> {
+        let attachment = self.ensure_probed()?;
+        let target_peer = match (attachment.is_multi_peer(), peer_id) {
+            (true, Some(peer)) if peer < attachment.max_peers() && peer != attachment.peer_id() => {
+                peer
+            }
+            (false, None) => attachment.peer_id() ^ 1,
+            (false, Some(_)) => return Err(VfsError::OperationNotSupported),
+            _ => return Err(VfsError::InvalidInput),
+        };
+        self.ensure_irq_ready()?;
+        let mut inner = self.inner.lock();
+        let slot = inner
+            .get_mut(target_peer as usize)
+            .ok_or(VfsError::InvalidInput)?;
+        if slot.is_some() {
+            return Err(VfsError::ResourceBusy);
+        }
+        let peer_epoch = attachment.target_epoch(target_peer)?;
+        if peer_id.is_none() && peer_epoch.is_none() {
+            return Err(VfsError::NoSuchDevice);
+        }
+        let session = IvshmemChannelState::attach_with_epoch(
+            Arc::clone(&attachment),
+            target_peer,
+            peer_epoch,
+        )?;
+        let lease = Arc::new(AutoPayloadLease {
+            attachment,
+            generation,
+            target_peer,
+            peer_epoch,
+        });
+        *slot = Some(Box::new(session));
+        Ok(AutoChannel { lease })
+    }
+
+    fn ensure_probed(&self) -> VfsResult<Arc<IvshmemAttachment>> {
+        use IvshmemAttachmentState::{Failed, PendingIrq, Ready, Unattempted};
+
+        let mut state = self.ivshmem_attachment.lock();
+        match &*state {
+            PendingIrq(attachment) | Ready(attachment) => Ok(Arc::clone(attachment)),
+            Failed => Err(VfsError::NoSuchDevice),
+            Unattempted => {
+                *state = Failed;
+                let attachment = Arc::new(self.probe_ivshmem()?);
+                *state = PendingIrq(Arc::clone(&attachment));
+                Ok(attachment)
+            }
+        }
+    }
+
+    fn ensure_irq_ready(self: &Arc<Self>) -> VfsResult<()> {
+        use IvshmemAttachmentState::{Failed, PendingIrq, Ready, Unattempted};
+
+        // Concurrent opens share the probed endpoint. Only the first valid
+        // opener needs to arm it, after checking the immutable topology.
+        let mut state = self.ivshmem_attachment.lock();
+        let attachment = match &*state {
+            Ready(_) => return Ok(()),
+            PendingIrq(attachment) => attachment,
+            Unattempted | Failed => return Err(VfsError::NoSuchDevice),
+        };
+        if let Err(error) = self.arm_ivshmem_irq(attachment) {
+            // A busy descriptor leaves the same endpoint masked for retry.
+            if error != VfsError::ResourceBusy {
+                *state = Failed;
+            }
+            return Err(error);
+        }
+        *state = Ready(Arc::clone(attachment));
+        Ok(())
+    }
+
+    fn probe_ivshmem(&self) -> VfsResult<IvshmemAttachment> {
+        #[cfg(all(test, not(axtest)))]
+        if let Some(device) = &self.test_device {
+            return device.probe();
+        }
+        IvshmemAttachment::probe()
+    }
+
+    fn arm_ivshmem_irq(self: &Arc<Self>, attachment: &IvshmemAttachment) -> VfsResult<()> {
+        #[cfg(all(test, not(axtest)))]
+        if let Some(device) = &self.test_device {
+            return device.arm(attachment);
+        }
+        let irq = attachment.irq_binding().and_then(|binding| {
+            ax_runtime::irq::resolve_binding_irq(binding).map_err(|error| {
+                warn!("ivshmem: failed to resolve ivshmem MSI-X IRQ: {error:?}");
+                VfsError::NoSuchDevice
+            })
+        })?;
+
+        let irq_registers = attachment.irq_registers();
+        let notify = Arc::clone(&self.deferred_notify);
+        let registry = Arc::downgrade(self);
+        let request = IrqRequest::new(move |_| {
+            let events = match irq_registers.take_events() {
+                Ok(events) if !events.is_empty() => events,
+                Ok(_) | Err(_) => return IrqReturn::Unhandled,
+            };
+            // Record which peers signalled before waking the service, so it can
+            // skip lanes that reported no event instead of rescanning them all.
+            if let Some(registry) = registry.upgrade() {
+                registry.record_ivshmem_events(events);
+            }
+            notify.notify_irq();
+            IrqReturn::Wake
+        })
+        .share_mode(ShareMode::Shared)
+        .auto_enable(AutoEnable::No);
+        let handle = ax_irq::request_irq(irq, request).map_err(|error| {
+            if error == ax_irq::IrqError::Busy {
+                return VfsError::ResourceBusy;
+            }
+            warn!("ivshmem: failed to register ivshmem MSI-X IRQ {irq:?}: {error:?}");
+            VfsError::NoSuchDevice
+        })?;
+        if !self.start_notify_service() {
+            let _ = ax_irq::retire_irq(handle);
+            return Err(VfsError::NoMemory);
+        }
+        if let Err(error) = ax_irq::enable_irq(handle) {
+            warn!("ivshmem: failed to enable ivshmem MSI-X IRQ {irq:?}: {error:?}");
+            let _ = ax_irq::retire_irq(handle);
+            return Err(VfsError::NoSuchDevice);
+        }
+
+        // The lease stays masked until the handler and its deferred
+        // service are active. Only then may the endpoint inject MSI-X.
+        attachment.enable_irq();
+        if let Err(error) = attachment.enable_interrupts() {
+            attachment.disable_irq();
+            let _ = ax_irq::disable_irq(handle);
+            let _ = ax_irq::retire_irq(handle);
+            return Err(error);
+        }
+        self.ivshmem_irq_handle.call_once(|| handle);
+        Ok(())
+    }
+
     fn start_notify_service(self: &Arc<Self>) -> bool {
         if self
             .notify_service_started
@@ -203,104 +372,6 @@ impl IvshmemRegistry {
                 false
             }
         }
-    }
-
-    #[cfg(all(test, not(axtest)))]
-    fn handle_notify_irq(&self) -> IrqReturn {
-        // The notify IRQ reports peer progress but does not carry a channel id.
-        // Hard IRQ only publishes a coalesced event. The fixed service thread
-        // performs PollSet fan-out in task context, where wakers may run.
-        self.deferred_notify.notify_irq();
-        IrqReturn::Wake
-    }
-
-    fn ivshmem_attachment(self: &Arc<Self>) -> VfsResult<Arc<IvshmemAttachment>> {
-        let mut slot = self.ivshmem_attachment.lock();
-        match &*slot {
-            IvshmemAttachmentState::Ready(attachment) => return Ok(Arc::clone(attachment)),
-            IvshmemAttachmentState::Failed => return Err(VfsError::NoSuchDevice),
-            IvshmemAttachmentState::Unattempted => {}
-        }
-
-        let attachment = match IvshmemAttachment::probe() {
-            Ok(attachment) => Arc::new(attachment),
-            Err(error) => {
-                *slot = IvshmemAttachmentState::Failed;
-                return Err(error);
-            }
-        };
-        if !self.start_notify_service() {
-            *slot = IvshmemAttachmentState::Failed;
-            return Err(VfsError::NoMemory);
-        }
-        let irq = match attachment.irq_binding().and_then(|binding| {
-            ax_runtime::irq::resolve_binding_irq(binding).map_err(|error| {
-                warn!("ivshmem: failed to resolve ivshmem MSI-X IRQ: {error:?}");
-                VfsError::NoSuchDevice
-            })
-        }) {
-            Ok(irq) => irq,
-            Err(error) => {
-                *slot = IvshmemAttachmentState::Failed;
-                return Err(error);
-            }
-        };
-
-        let irq_registers = attachment.irq_registers();
-        let notify = Arc::clone(&self.deferred_notify);
-        let registry = Arc::downgrade(self);
-        let request = IrqRequest::new(move |_| {
-            let events = match irq_registers.take_events() {
-                Ok(events) if !events.is_empty() => events,
-                Ok(_) | Err(_) => return IrqReturn::Unhandled,
-            };
-            // Record which peers signalled before waking the service, so it can
-            // skip lanes that reported no event instead of rescanning them all.
-            if let Some(registry) = registry.upgrade() {
-                registry.record_ivshmem_events(events);
-            }
-            notify.notify_irq();
-            IrqReturn::Wake
-        })
-        .share_mode(ShareMode::Shared)
-        .auto_enable(AutoEnable::No);
-        let handle = match ax_irq::request_irq(irq, request) {
-            Ok(handle) => handle,
-            Err(error) => {
-                warn!("ivshmem: failed to register ivshmem MSI-X IRQ {irq:?}: {error:?}");
-                *slot = IvshmemAttachmentState::Failed;
-                return Err(VfsError::NoSuchDevice);
-            }
-        };
-        if let Err(error) = ax_irq::enable_irq(handle) {
-            warn!("ivshmem: failed to enable ivshmem MSI-X IRQ {irq:?}: {error:?}");
-            let _ = ax_irq::free_irq(handle);
-            *slot = IvshmemAttachmentState::Failed;
-            return Err(VfsError::NoSuchDevice);
-        }
-
-        // The lease stays masked until the hard handler and its deferred
-        // service are active. Only then may the endpoint inject MSI-X.
-        attachment.enable_irq();
-        if let Err(error) = attachment.enable_interrupts() {
-            attachment.disable_irq();
-            let _ = ax_irq::disable_irq(handle);
-            let _ = ax_irq::free_irq(handle);
-            *slot = IvshmemAttachmentState::Failed;
-            return Err(error);
-        }
-
-        self.ivshmem_irq_handle.call_once(|| handle);
-        *slot = IvshmemAttachmentState::Ready(Arc::clone(&attachment));
-        Ok(attachment)
-    }
-
-    fn peer_list(self: &Arc<Self>) -> VfsResult<(u32, u32)> {
-        let attachment = self.ivshmem_attachment().map_err(|error| match error {
-            VfsError::NoSuchDevice | VfsError::InvalidInput => VfsError::OperationNotSupported,
-            error => error,
-        })?;
-        Ok((attachment.peer_id(), attachment.max_peers()))
     }
 
     /// Accumulates BAR0 events observed in hard-IRQ context.
@@ -367,46 +438,6 @@ impl IvshmemRegistry {
             .sum()
     }
 
-    fn provision(
-        self: &Arc<Self>,
-        generation: u64,
-        peer_id: Option<u32>,
-    ) -> VfsResult<AutoChannel> {
-        let attachment = self.ivshmem_attachment()?;
-        let target_peer = match (attachment.is_multi_peer(), peer_id) {
-            (true, Some(peer)) if peer < attachment.max_peers() && peer != attachment.peer_id() => {
-                peer
-            }
-            (false, None) => attachment.peer_id() ^ 1,
-            (false, Some(_)) => return Err(VfsError::OperationNotSupported),
-            _ => return Err(VfsError::InvalidInput),
-        };
-        let mut inner = self.inner.lock();
-        let slot = inner
-            .get_mut(target_peer as usize)
-            .ok_or(VfsError::InvalidInput)?;
-        if slot.is_some() {
-            return Err(VfsError::ResourceBusy);
-        }
-        let peer_epoch = attachment.target_epoch(target_peer)?;
-        if peer_id.is_none() && peer_epoch.is_none() {
-            return Err(VfsError::NoSuchDevice);
-        }
-        let session = IvshmemChannelState::attach_with_epoch(
-            Arc::clone(&attachment),
-            target_peer,
-            peer_epoch,
-        )?;
-        let lease = Arc::new(AutoPayloadLease {
-            attachment,
-            generation,
-            target_peer,
-            peer_epoch,
-        });
-        *slot = Some(Box::new(session));
-        Ok(AutoChannel { lease })
-    }
-
     fn release_auto(&self, channel: &AutoChannel) -> VfsResult<()> {
         let index = channel.lease.target_peer as usize;
         let mut inner = self.inner.lock();
@@ -430,9 +461,10 @@ impl IvshmemRegistry {
         valid
     }
 }
+
 impl Drop for IvshmemRegistry {
     fn drop(&mut self) {
-        if let IvshmemAttachmentState::Ready(attachment) = &*self.ivshmem_attachment.lock() {
+        if let IvshmemAttachmentState::Ready(attachment) = self.ivshmem_attachment.get_mut() {
             if let Err(error) = attachment.disable_interrupts() {
                 warn!("ivshmem: failed to disable ivshmem interrupts during teardown: {error:?}");
             }
@@ -440,15 +472,20 @@ impl Drop for IvshmemRegistry {
         }
         if let Some(handle) = self.ivshmem_irq_handle.get().copied() {
             let _ = ax_irq::disable_irq(handle);
-            let _ = ax_irq::free_irq(handle);
+            let _ = ax_irq::retire_irq(handle);
         }
         // The service owns only a Weak registry reference. Wake it once so it
         // can observe that the final registry owner is gone and exit.
         self.deferred_notify.notify();
     }
 }
+
 pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
     let registry = Arc::new(IvshmemRegistry::new(IVSHMEM_LANE_MAX_PEERS as usize));
+    add_devices(root, fs, &registry);
+}
+
+fn add_devices(root: &mut DirSchema, fs: Arc<SimpleFs>, registry: &Arc<IvshmemRegistry>) {
     root.add(
         "ivshmem",
         DeviceNode::new(
@@ -481,7 +518,7 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
         .into_ops(),
     );
 
-    for peer_id in ivshmem_peer_nodes(&registry) {
+    for peer_id in ivshmem_peer_nodes(registry) {
         root.add(
             format!("ivshmem-peer{peer_id}"),
             DeviceNode::new(
@@ -505,14 +542,10 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
 
 /// Returns the remote peer IDs this link exposes as `/dev/ivshmem-peer<N>`.
 ///
-/// PCI probing completes before the pseudofs mounts, so the lane profile is
-/// already known here and the node set follows the device instead of the
-/// protocol limit: a pair profile or an absent device exposes no peer node, and
-/// a message-lane profile exposes exactly its own remote peers. The registry
-/// still validates every open, so an impossible peer ID is rejected even when a
-/// node exists.
-fn ivshmem_peer_nodes(registry: &Arc<IvshmemRegistry>) -> Vec<u32> {
-    let Ok(attachment) = registry.ivshmem_attachment() else {
+/// The directory is built once per mount. Only the probed topology may
+/// determine its entries, even if IRQ registration will need a retry.
+fn ivshmem_peer_nodes(registry: &IvshmemRegistry) -> Vec<u32> {
+    let Ok(attachment) = registry.ensure_probed() else {
         return Vec::new();
     };
     if !attachment.is_multi_peer() {
@@ -909,9 +942,199 @@ mod tests {
         task::{Wake, Waker},
     };
 
+    use axfs_ng_vfs::{Location, Mountpoint, VfsDomain};
     use axpoll::{PollRegistrar, SharedObserver};
 
     use super::*;
+    use crate::{
+        device::{DeviceOpen, driver_at},
+        pseudofs::SimpleDir,
+    };
+
+    #[test]
+    fn busy_irq_preserves_peer_nodes_and_retries_the_same_endpoint() {
+        let mount = TestMount::new(Some(3), Some(VfsError::ResourceBusy));
+        assert_eq!(mount.peers(), [0, 2]);
+        assert_eq!(mount.registry.peer_list(), Ok((1, 3)));
+        assert_eq!(mount.counts(), (1, 0));
+
+        let invalid = mount.open("ivshmem0").err();
+        assert_eq!(
+            (invalid, mount.counts()),
+            (Some(VfsError::InvalidInput), (1, 0))
+        );
+        assert!(mount.sessions().is_empty());
+
+        assert!(matches!(
+            mount.open("ivshmem-peer0"),
+            Err(VfsError::ResourceBusy)
+        ));
+        assert!(mount.sessions().is_empty());
+        assert_eq!(mount.registry.peer_list(), Ok((1, 3)));
+        assert_eq!(mount.counts(), (1, 1));
+        assert_eq!(mount.peers(), [0, 2]);
+        let pending = mount.registry.ensure_probed().unwrap();
+        assert!(!pending.notifications_enabled());
+
+        let peer0 = mount.open("ivshmem-peer0").unwrap();
+        assert_eq!(mount.sessions(), [0]);
+        let peer2 = mount.open("ivshmem-peer2").unwrap();
+        assert_eq!(mount.sessions(), [0, 2]);
+        assert!(Arc::ptr_eq(
+            &pending,
+            &mount.registry.ensure_probed().unwrap()
+        ));
+        assert!(pending.notifications_enabled());
+        assert_eq!(mount.counts(), (1, 2));
+        assert_eq!(mount.peers(), [0, 2]);
+        drop((peer0, peer2));
+        assert!(mount.sessions().is_empty());
+    }
+
+    #[test]
+    fn simultaneous_peer_opens_share_one_irq_registration() {
+        let mount = TestMount::new(Some(3), None);
+        assert_eq!(mount.counts(), (1, 0));
+        let start = std::sync::Barrier::new(2);
+        let opened = std::thread::scope(|scope| {
+            let peer0 = scope.spawn(|| {
+                start.wait();
+                mount.open("ivshmem-peer0").unwrap()
+            });
+            start.wait();
+            let peer2 = mount.open("ivshmem-peer2").unwrap();
+            (peer0.join().unwrap(), peer2)
+        });
+        assert_eq!(mount.sessions(), [0, 2]);
+        assert_eq!(mount.counts(), (1, 1));
+        drop(opened);
+        assert!(mount.sessions().is_empty());
+    }
+
+    #[test]
+    fn paired_and_absent_devices_do_not_publish_peer_nodes() {
+        let pair = TestMount::new(Some(2), None);
+        assert!(pair.peers().is_empty());
+        assert_eq!(pair.registry.peer_list(), Ok((1, 2)));
+        assert_eq!(pair.counts(), (1, 0));
+        let channel = pair.open("ivshmem0").unwrap();
+        assert_eq!(pair.sessions(), [0]);
+        assert_eq!(pair.counts(), (1, 1));
+        drop(channel);
+
+        let absent = TestMount::new(None, None);
+        assert!(absent.peers().is_empty());
+        assert_eq!(
+            absent.registry.peer_list(),
+            Err(VfsError::OperationNotSupported)
+        );
+        assert!(matches!(
+            absent.open("ivshmem0"),
+            Err(VfsError::NoSuchDevice)
+        ));
+        assert_eq!(absent.counts(), (1, 0));
+    }
+
+    impl IvshmemRegistry {
+        fn handle_notify_irq(&self) -> IrqReturn {
+            // The notify IRQ reports peer progress but does not carry a channel id.
+            // Hard IRQ only publishes a coalesced event. The fixed service thread
+            // performs PollSet fan-out in task context, where wakers may run.
+            self.deferred_notify.notify_irq();
+            IrqReturn::Wake
+        }
+    }
+
+    struct TestMount {
+        registry: Arc<IvshmemRegistry>,
+        root: Location,
+    }
+
+    impl TestMount {
+        fn new(max_peers: Option<u32>, first_error: Option<VfsError>) -> Self {
+            let mut registry = IvshmemRegistry::new(3);
+            registry.test_device = Some(TestDevice {
+                max_peers,
+                first_error,
+                probes: AtomicUsize::new(0),
+                arms: AtomicUsize::new(0),
+            });
+            let registry = Arc::new(registry);
+            let fs = SimpleFs::new_with(&VfsDomain::new(), "ivshmem".into(), 0, |fs| {
+                let mut root = DirSchema::new();
+                add_devices(&mut root, fs.clone(), &registry);
+                SimpleDir::new_maker(fs, Arc::new(root))
+            });
+            Self {
+                registry,
+                root: Mountpoint::new_root(&fs).root_location(),
+            }
+        }
+
+        fn peers(&self) -> Vec<u32> {
+            let read = self.root.mountpoint().domain().read_namespace();
+            (0..IVSHMEM_PEER_NODE_COUNT)
+                .filter(|peer| {
+                    let name = format!("ivshmem-peer{peer}");
+                    match self.root.lookup_no_follow_in(read.access(), &name) {
+                        Ok(_) => true,
+                        Err(VfsError::NotFound) => false,
+                        Err(error) => panic!("lookup {name}: {error:?}"),
+                    }
+                })
+                .collect()
+        }
+
+        fn open(&self, name: &str) -> VfsResult<Arc<DeviceOpen>> {
+            let read = self.root.mountpoint().domain().read_namespace();
+            let node = self.root.lookup_no_follow_in(read.access(), name)?;
+            drop(read);
+            DeviceOpen::new(driver_at(&node)?, false)
+        }
+
+        fn sessions(&self) -> Vec<u32> {
+            self.registry
+                .inner
+                .lock()
+                .iter()
+                .flatten()
+                .map(|s| s.target_peer())
+                .collect()
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            let device = self.registry.test_device.as_ref().unwrap();
+            (
+                device.probes.load(Ordering::SeqCst),
+                device.arms.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    pub(super) struct TestDevice {
+        max_peers: Option<u32>,
+        first_error: Option<VfsError>,
+        probes: AtomicUsize,
+        arms: AtomicUsize,
+    }
+
+    impl TestDevice {
+        pub(super) fn probe(&self) -> VfsResult<IvshmemAttachment> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            self.max_peers
+                .map(IvshmemAttachment::memory_backed)
+                .ok_or(VfsError::NoSuchDevice)
+        }
+
+        pub(super) fn arm(&self, attachment: &IvshmemAttachment) -> VfsResult<()> {
+            if self.arms.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(error) = self.first_error
+            {
+                return Err(error);
+            }
+            attachment.enable_interrupts()
+        }
+    }
 
     struct Counter(AtomicUsize);
 

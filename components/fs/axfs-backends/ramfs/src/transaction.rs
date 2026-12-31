@@ -83,8 +83,10 @@ impl NamespaceDirMutOps for MemoryNode {
                 return Err(VfsError::OperationNotSupported);
             }
             let destination = target.directory().downcast::<Self>()?;
-            self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
+            let moved =
+                self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
             self.record_directory_change(Some(&destination));
+            self.advance_inode_ctime(moved);
             Ok(())
         };
         match rename() {
@@ -120,6 +122,17 @@ impl Drop for PreparedInode {
 }
 
 impl MemoryNode {
+    /// Advances the `ctime` of the inode moved by a successful rename.
+    ///
+    /// Linux marks the renamed inode's status-change time on rename while
+    /// leaving its `mtime` untouched; the parent directories are handled by
+    /// [`Self::record_directory_change`].
+    fn advance_inode_ctime(&self, ino: u64) {
+        let inode = self.fs.get(ino);
+        let mut metadata = inode.metadata.lock_irqsave();
+        self.fs.record_inode_change(&mut metadata);
+    }
+
     fn record_directory_change(&self, destination: Option<&Self>) {
         let Some(now) = self.fs.current_file_time() else {
             return;

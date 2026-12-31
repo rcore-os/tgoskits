@@ -10,6 +10,8 @@ version = "0.13.5"
 [features]
 # Runtime policy only. The final platform selects its firmware backend.
 host-firmware = []
+# Opt in to reserving additional logical CPUs at boot.
+boot-cpu-partition = ["dep:ax-fs-ng"]
 default = []
 
 ext-ld = []
@@ -31,7 +33,7 @@ irq-time-accounting = []
 rt-trace = []
 scheduler-tick-pause = ["ax-task/current-thread-exit-hook"]
 ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
-# Scheduler-only users still share ax-irq's typed, coalescible physical edge;
+# Scheduler wakes and IRQ handoffs share the same coalescible physical edge.
 # logical pending state remains in ax-task.
 wake-ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
 qperf-metrics = ["ax-task/qperf-metrics"]

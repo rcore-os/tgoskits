@@ -6,7 +6,7 @@
 
 ### 1.1 固定晚到字节
 
-宿主 `SerialRxFixture` 为 QEMU 建立独占 TCP 串口与 GDB 连接。`Debugger::inject_after_empty()` 使用 QEMU 的 MMIO 读观察点计数 `UARTDR` 读取，在前 63 字节读完、`read_rx_sample()` 已判断 `RXFE` 后，停在读取 `UARTRSR` 的指令前。此时宿主发送第 64 字节 `?`，确认 `UARTMIS.RX` 已置位，再移除观察点并恢复执行。寄存器地址来自本次启动的 PL011 映射日志；不依赖固定内核装载地址、DWARF 行号或生产测试钩子。
+宿主 `QemuChecks` 为本次运行建立临时 Unix 串口和 QMP 连接，`serial_steps` 声明两批输入。只有带 `pl011_late_byte` 的步骤使用回环 TCP 调试连接。`Debugger::inject_after_empty()` 使用 QEMU 的 MMIO 读观察点计数 `UARTDR` 读取，在前 63 字节读完、`read_rx_sample()` 已判断 `RXFE` 后，停在读取 `UARTRSR` 的指令前。此时宿主发送第 64 字节 `?`，确认 `UARTMIS.RX` 已置位，再移除观察点并恢复执行。寄存器地址来自本次启动的 PL011 映射日志；不依赖固定内核装载地址、DWARF 行号或生产测试钩子。
 
 63 字节超过 QEMU PL011 的 16 字节 FIFO，同时小于 `IRQ_RX_BATCH_CAPACITY = 64`，使此次排空进入空 FIFO 分支。旧处理器在返回该分支后清 RX 状态，晚到字节仍留在 FIFO 却失去中断；修复后它经后续 IRQ、生产 worker、订阅队列和阻塞读取到达消费者。不能用任意长串或重复运行代替这个受控窗口。
 
@@ -29,7 +29,7 @@
 
 ## 2. 执行条件
 
-用例通过 Rust suite 的 feature、runner 和 axbuild 发现器接入，独立于 `all` 内核运行，仅列入 aarch64 矩阵。复用 suite 的 aarch64 build 配置，并通过本目录 `qemu-aarch64.toml` 选择 PL011 virt 机器。宿主目前需要 Linux，以便 QEMU chardev 的 `/dev/stdout` 日志沿现有成功、失败匹配链路传播；无需安装 GDB 客户端。
+用例通过 Rust suite 的 feature、runner 和 axbuild 发现器接入，独立于 `general` 批次运行，仅列入 aarch64 矩阵。复用 suite 的 aarch64 build 配置，并通过本目录 `qemu-aarch64.toml` 选择 PL011 virt 机器。宿主需要支持 Unix 域套接字。串口监视器沿用全局失败匹配和本次启动的截止时间。PL011 后端直接处理 GDB 远程协议，无需安装 GDB 客户端。
 
 ### 2.1 项目入口
 

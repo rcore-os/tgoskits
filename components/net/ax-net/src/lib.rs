@@ -58,6 +58,9 @@ pub mod options;
 mod orphan;
 mod poll_runtime;
 mod queue_runtime;
+#[cfg(feature = "irq-test")]
+#[doc(hidden)]
+pub use queue_runtime::irq_probe::QueueIrqProbe;
 /// Raw socket implementation.
 pub mod raw;
 mod readiness;

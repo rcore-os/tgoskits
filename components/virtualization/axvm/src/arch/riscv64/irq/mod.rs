@@ -24,6 +24,7 @@ use std::{
     vec::Vec,
 };
 
+use ax_irq::riscv64_hv::{ExternalClaimToken, GuestIrqUse};
 use ax_std::os::arceos::sync::RawSpinLock;
 use ax_sync::Mutex;
 use axdevice::*;
@@ -40,6 +41,8 @@ use crate::{
     services::{RunSignals, SignalError},
 };
 
+#[cfg(all(feature = "fault-injection", not(feature = "host-test")))]
+mod hardware_tests;
 mod physical;
 
 /// Run-bound vCPU wake target captured for one execution period.
@@ -185,7 +188,7 @@ pub(crate) struct RiscvPlicRuntime {
     /// ingress and never acquire this sleepable mutex.
     inputs: Mutex<BTreeMap<usize, (InterruptTriggerMode, WiredIrqInput)>>,
     kick: Arc<RunKickBinding>,
-    physical: Arc<physical::PhysicalIrqBridge>,
+    physical: physical::PhysicalIrqBridge,
     vcpu_count: usize,
     /// True only while the physical bridge is admitted to publish this run.
     run_active: AtomicBool,
@@ -198,7 +201,7 @@ impl RiscvPlicRuntime {
         vm_id: usize,
         vcpu_count: usize,
         vplic: Arc<VPlicGlobal>,
-        physical_irqs: &[crate::config::PassthroughInterrupt],
+        physical_irqs: physical::Mappings,
         physical_target_cpu: usize,
     ) -> AxVmResult<Arc<Self>> {
         if vcpu_count == 0 {
@@ -223,7 +226,7 @@ impl RiscvPlicRuntime {
             vcpu_count,
             physical_irqs,
             physical_target_cpu,
-        )?;
+        );
         Ok(Arc::new_cyclic(|runtime| Self {
             vplic,
             ingress: ingress.clone(),
@@ -360,6 +363,15 @@ impl RiscvPlicRuntime {
                 std::format!("RISC-V vPLIC source {source_id} is outside 1..{PLIC_NUM_SOURCES}")
             );
         }
+        // Physical inputs are reachable only through a live claim slot.
+        // A virtual producer or a copyable software EOI cannot stand in for
+        // the real gateway request or the guest's MMIO completion.
+        if self.physical.owns_source(source_id) {
+            return Err(AxVmError::resource_conflict(
+                "RISC-V vPLIC input",
+                std::format!("source {source_id} belongs to a physical device"),
+            ));
+        }
         Ok(source_id)
     }
 }
@@ -407,14 +419,9 @@ impl VplicDeliveryPort {
 
 impl Drop for RiscvPlicRuntime {
     fn drop(&mut self) {
-        if let Err(error) = self.physical.stop() {
-            error!("retaining failed physical IRQ bridge until reset: {error}");
-            std::mem::forget(self.physical.clone());
-            return;
+        if let Err(error) = self.deactivate() {
+            error!("dropping RISC-V vPLIC with outstanding physical IRQ resources: {error}");
         }
-        self.run_active.store(false, Ordering::Release);
-        self.ingress.clear();
-        self.kick.clear();
     }
 }
 
@@ -439,6 +446,17 @@ impl VirtualInterruptController for RiscvPlicRuntime {
                 detail: std::format!(
                     "source {source} is outside the valid range 1..{PLIC_NUM_SOURCES}"
                 ),
+            });
+        }
+
+        if self.physical.owns_source(source) {
+            return Err(IrqError::InvalidInput {
+                endpoint: InterruptEndpoint::Wired {
+                    controller: <Self as VirtualInterruptController>::id(self),
+                    input,
+                },
+                operation: "open RISC-V vPLIC input",
+                detail: std::format!("source {source} belongs to a physical device"),
             });
         }
 
@@ -503,6 +521,9 @@ impl InterruptControllerEndpoint for RiscvPlicRuntime {
                 expected: epoch.run(),
                 current: Some(current.run()),
             });
+        }
+        if let SourceEvent::Pulse { source, .. } | SourceEvent::Level { source, .. } = event {
+            self.validate_source(source)?;
         }
         match self
             .kick
@@ -737,7 +758,7 @@ struct RiscvPlicFactory {
     base: usize,
     length: usize,
     contexts_num: usize,
-    physical_irqs: Vec<crate::config::PassthroughInterrupt>,
+    physical_irqs: physical::Mappings,
     physical_target_cpu: usize,
 }
 
@@ -792,7 +813,10 @@ impl Device for RiscvPlicDevice {
             self.runtime
                 .physical
                 .complete_source(completion.source())
-                .map_err(|_| DeviceError::Internal)?;
+                .map_err(|error| DeviceError::Backend {
+                    operation: "complete physical PLIC claim",
+                    detail: std::format!("{error}"),
+                })?;
         }
         Ok(())
     }
@@ -850,7 +874,7 @@ impl DeviceModel for RiscvPlicFactory {
             self.vm_id,
             self.vcpu_count,
             vplic,
-            &self.physical_irqs,
+            self.physical_irqs.clone(),
             self.physical_target_cpu,
         )
         .map_err(|error| DeviceManagerError::InvalidConfig {
@@ -903,6 +927,7 @@ pub(crate) fn model(
     length: usize,
     physical_irqs: &[crate::config::PassthroughInterrupt],
     physical_target_cpu: usize,
+    usage: GuestIrqUse,
 ) -> AxVmResult<Arc<dyn DeviceModel>> {
     let expected_contexts = vcpu_count
         .checked_mul(2)
@@ -914,7 +939,7 @@ pub(crate) fn model(
         base,
         length,
         contexts_num: expected_contexts,
-        physical_irqs: physical_irqs.to_vec(),
+        physical_irqs: physical::resolve_mappings(physical_irqs, usage)?,
         physical_target_cpu,
     }))
 }
@@ -922,9 +947,11 @@ pub(crate) fn model(
 struct RiscvPhysicalExternalIngress;
 
 #[ax_plat::impl_extern_trait]
-impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalExternalIngress {
-    fn publish_physical_external_claim(source: u32) -> bool {
-        physical::publish_physical_claim_from_irq(source)
+impl ax_irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalExternalIngress {
+    fn publish_physical_external_claim(
+        token: ExternalClaimToken,
+    ) -> Result<(), ExternalClaimToken> {
+        physical::publish_physical_claim_from_irq(token)
     }
 }
 
@@ -939,7 +966,14 @@ mod tests {
         let vplic = Arc::new(
             VPlicGlobal::new(GuestPhysAddr::from(0x0c00_0000), Some(0x60_0000), 4).unwrap(),
         );
-        RiscvPlicRuntime::new(7, 2, vplic, &[], 0).unwrap()
+        RiscvPlicRuntime::new(
+            7,
+            2,
+            vplic,
+            physical::resolve_mappings(&[], GuestIrqUse::InterruptOnly).unwrap(),
+            0,
+        )
+        .unwrap()
     }
 
     #[test]

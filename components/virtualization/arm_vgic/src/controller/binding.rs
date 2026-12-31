@@ -7,8 +7,9 @@ use super::{
     state::{LoadPathFailure, RetirementBatch},
 };
 use crate::{
-    CpuInterfaceState, GicVcpuId, HostGicVersion, IntId, InterruptState, ListRegisterBacking,
-    ListRegisterState, PhysicalIrqId, PpiId, VgicError, VgicResult, backend_result,
+    CpuInterfaceSnapshot, CpuInterfaceState, GicVcpuId, HostGicVersion, IntId, InterruptState,
+    ListRegisterBacking, ListRegisterState, PhysicalIrqId, PpiId, VgicError, VgicResult,
+    backend_result,
 };
 
 /// Proof that one platform entry holds its CPU pin and local IRQ mask.
@@ -274,7 +275,7 @@ impl VcpuInterruptBinding {
             self.controller
                 .inner
                 .backend
-                .load_cpu_interface(self.vcpu, &state),
+                .load_cpu_interface_snapshot(self.vcpu, &state),
         ) {
             let rollback =
                 backend_result(self.controller.inner.backend.reset_cpu_interface(self.vcpu))
@@ -322,7 +323,7 @@ impl VcpuInterruptBinding {
             .delivery(self.vcpu, "save CPU interface")
             .and_then(|delivery| {
                 if delivery.state.phase == CpuInterfacePhase::Loaded {
-                    Ok(delivery.state.cpu_interface().clone())
+                    Ok(delivery.state.cpu_interface().snapshot())
                 } else {
                     Err(LoadPathFailure::NativeState {
                         vcpu: self.vcpu.raw(),
@@ -340,7 +341,7 @@ impl VcpuInterruptBinding {
             self.controller
                 .inner
                 .backend
-                .save_cpu_interface(self.vcpu, &mut saved),
+                .save_cpu_interface_snapshot(self.vcpu, &mut saved),
         );
         if let Err(error) = save_result {
             let reset =
@@ -364,7 +365,7 @@ impl VcpuInterruptBinding {
                 .controller
                 .delivery(self.vcpu, "fold CPU interface")
                 .map_err(LoadPathFailure::into_vgic_error)?;
-            let fold = delivery.fold(saved, levels, &mut retirements);
+            let fold = delivery.fold_snapshot(&mut saved, levels, &mut retirements);
             let retiring = !retirements.is_empty();
             delivery.state.phase = if fold.is_err() {
                 CpuInterfacePhase::Faulted
@@ -398,29 +399,33 @@ impl VcpuInterruptBinding {
     #[cfg(any(test, feature = "host-test"))]
     /// Harvests completed LRs, refills software pending work, and reloads ICH state.
     pub fn synchronize(&self) -> VgicResult {
-        let mut saved = self.cpu_interface_snapshot()?;
+        let mut saved = self
+            .controller
+            .local_state(self.vcpu, "snapshot CPU interface")?
+            .cpu_interface()
+            .snapshot();
         backend_result(
             self.controller
                 .inner
                 .backend
-                .save_cpu_interface(self.vcpu, &mut saved),
+                .save_cpu_interface_snapshot(self.vcpu, &mut saved),
         )?;
         let mut retirements = RetirementBatch::new();
         self.controller
             .delivery(self.vcpu, "synchronize CPU interface")
-            .and_then(|mut delivery| delivery.merge(saved, &mut retirements))
+            .and_then(|mut delivery| delivery.merge_snapshot(&mut saved, &mut retirements))
             .map_err(LoadPathFailure::into_vgic_error)?;
         self.apply_retirements(&mut retirements)?;
         let state = self
             .controller
             .delivery(self.vcpu, "refill CPU interface")
-            .and_then(|mut delivery| delivery.refill())
+            .and_then(|mut delivery| delivery.refill_snapshot())
             .map_err(LoadPathFailure::into_vgic_error)?;
         backend_result(
             self.controller
                 .inner
                 .backend
-                .load_cpu_interface(self.vcpu, &state),
+                .load_cpu_interface_snapshot(self.vcpu, &state),
         )?;
         Ok(())
     }
@@ -437,7 +442,7 @@ impl VcpuInterruptBinding {
             .delivery(self.vcpu, "deactivate virtual interrupt")
             .and_then(|delivery| {
                 if delivery.state.phase == CpuInterfacePhase::Loaded {
-                    Ok(delivery.state.cpu_interface().clone())
+                    Ok(delivery.state.cpu_interface().snapshot())
                 } else {
                     Err(LoadPathFailure::CpuInterfaceNotLoaded {
                         vcpu: self.vcpu,
@@ -455,14 +460,14 @@ impl VcpuInterruptBinding {
             self.controller
                 .inner
                 .backend
-                .save_cpu_interface(self.vcpu, &mut saved),
+                .save_cpu_interface_snapshot(self.vcpu, &mut saved),
         )?;
         let mut retirements = RetirementBatch::new();
         let result = self
             .controller
             .delivery(self.vcpu, "deactivate virtual interrupt")
             .and_then(|mut delivery| {
-                delivery.merge(saved, &mut retirements)?;
+                delivery.merge_snapshot(&mut saved, &mut retirements)?;
                 if let Some(retired) = delivery.deactivate(intid)? {
                     retirements.push(retired);
                 }
@@ -473,13 +478,13 @@ impl VcpuInterruptBinding {
         let state = self
             .controller
             .delivery(self.vcpu, "refill CPU interface")
-            .and_then(|mut delivery| delivery.refill())
+            .and_then(|mut delivery| delivery.refill_snapshot())
             .map_err(LoadPathFailure::into_vgic_error)?;
         backend_result(
             self.controller
                 .inner
                 .backend
-                .load_cpu_interface(self.vcpu, &state),
+                .load_cpu_interface_snapshot(self.vcpu, &state),
         )?;
         Ok(())
     }
@@ -589,7 +594,11 @@ impl VcpuInterruptBinding {
     }
 }
 
-fn map_local_ppi(state: &mut CpuInterfaceState, guest: PpiId, host: PpiId) -> Option<LocalMapping> {
+fn map_local_ppi(
+    state: &mut CpuInterfaceSnapshot,
+    guest: PpiId,
+    host: PpiId,
+) -> Option<LocalMapping> {
     // Split deactivation requires the trapped DIR path. Keep it software
     // backed, as well as pending work already folded into an active LR.
     if state.icc_control() != 0 {

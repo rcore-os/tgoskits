@@ -459,6 +459,10 @@ fn staging_a_bad_second_range_preserves_the_live_root_and_retires_backing_in_ord
     assert_ne!(space.page_table_root(), first_root);
     assert_eq!(space.linear_mappings().unwrap(), [replacement]);
     assert!(old.upgrade().is_some());
-    drop(previous);
+    let before = DEALLOC_COUNT.load(Ordering::SeqCst);
+    let retired = previous.into_owner();
+    assert!(DEALLOC_COUNT.load(Ordering::SeqCst) > before);
+    assert!(old.upgrade().is_some());
+    drop(retired);
     assert!(old.upgrade().is_none());
 }
