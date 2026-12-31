@@ -12,7 +12,7 @@ use core::num::NonZeroU64;
 
 use derive_more::{Debug, Display};
 
-use crate::{DmaAddr, DmaConstraints, DmaError, check_dma_align, check_dma_range};
+use crate::{DmaAddr, DmaConstraints, DmaError, check_dma_align, dma_alignment};
 
 /// Physical address inside a direct DMA window.
 ///
@@ -273,8 +273,9 @@ impl DirectWindows {
         let size =
             usize::try_from(length).map_err(|_| DmaError::DirectLengthTooLarge { len: length })?;
         let dma_addr = DmaAddr::from(dma_start);
-        check_dma_range(dma_addr, size, constraints)?;
-        check_dma_align(dma_addr, constraints.align)?;
+        let align = dma_alignment(constraints.align, 1)?;
+        constraints.validate_range(dma_addr, size)?;
+        check_dma_align(dma_addr, align)?;
         Ok(dma_addr)
     }
 

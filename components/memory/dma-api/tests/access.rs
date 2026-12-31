@@ -13,8 +13,9 @@ use std::{
 
 use dma_api::{
     CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaAccessPool, DmaAccessState,
-    DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId, DmaError,
-    DmaMapHandle, DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaOp, DmaSegment,
+    DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+    DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaMapping, DmaMappingBacking,
+    DmaMemoryAccess, DmaSegment, DmaStreaming,
 };
 
 struct CountingAllocator;
@@ -734,25 +735,39 @@ fn import_view(
 
 struct ZeroOp;
 
-impl DmaOp for ZeroOp {
+// SAFETY: Test stub never returns live allocations.
+unsafe impl DmaAllocation for ZeroOp {
     fn page_size(&self) -> usize {
         4096
     }
 
-    unsafe fn alloc_contiguous(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-        None
+    unsafe fn alloc_contiguous(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::NoMemory)
     }
 
-    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) {}
+    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 
-    unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-        None
+    unsafe fn alloc_coherent(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::NoMemory)
     }
 
     unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
         Ok(())
     }
+}
 
+// SAFETY: Test stub never creates streaming mappings.
+unsafe impl DmaStreaming for ZeroOp {
     unsafe fn map_streaming(
         &self,
         _: DmaConstraints,
@@ -763,8 +778,14 @@ impl DmaOp for ZeroOp {
         Err(DmaError::MappingFailed)
     }
 
-    unsafe fn unmap_streaming(&self, _: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 }
+
+impl DmaBinding for ZeroOp {}
+
+impl DmaCache for ZeroOp {}
 
 struct CountingStorage {
     _bytes: Vec<u8>,

@@ -3,8 +3,9 @@ use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use super::*;
 use crate::{
-    CpuAccessModel, CpuMemoryType, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-    DmaDomainId, DmaMapHandle, DmaMemoryAccess, DmaOp,
+    CpuAccessModel, CpuMemoryType, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
+    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapHandle, DmaMemoryAccess,
+    DmaStreaming,
 };
 
 #[test]
@@ -272,25 +273,39 @@ fn make_mapping(pool: &DmaAccessPool, len: usize) -> DmaMapping {
 
 struct DummyOp;
 
-impl DmaOp for DummyOp {
+// SAFETY: Test stub never returns live allocations.
+unsafe impl DmaAllocation for DummyOp {
     fn page_size(&self) -> usize {
         4096
     }
 
-    unsafe fn alloc_contiguous(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-        None
+    unsafe fn alloc_contiguous(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::NoMemory)
     }
 
-    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) {}
+    unsafe fn dealloc_contiguous(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 
-    unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-        None
+    unsafe fn alloc_coherent(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        Err(DmaError::NoMemory)
     }
 
     unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
         Ok(())
     }
+}
 
+// SAFETY: Test stub never creates streaming mappings.
+unsafe impl DmaStreaming for DummyOp {
     unsafe fn map_streaming(
         &self,
         _: DmaConstraints,
@@ -301,8 +316,14 @@ impl DmaOp for DummyOp {
         Err(DmaError::MappingFailed)
     }
 
-    unsafe fn unmap_streaming(&self, _: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 }
+
+impl DmaBinding for DummyOp {}
+
+impl DmaCache for DummyOp {}
 
 struct DummyBacking {
     device: DeviceDma,

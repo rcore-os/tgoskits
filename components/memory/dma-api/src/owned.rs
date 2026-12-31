@@ -258,10 +258,9 @@ impl PreparedDma {
         }
 
         let info = device.info();
-        let effective = crate::narrow_constraints(
-            info.constraints(),
-            DmaConstraints::new(u64::MAX).with_max_segments(max_segments),
-        );
+        let effective = info
+            .constraints()
+            .intersect(DmaConstraints::new(u64::MAX).with_max_segments(max_segments));
         let total_len = match validate_scatter_buffers(device, direction, &buffers, effective) {
             Ok(len) => len,
             Err(error) => return Err(PrepareScatterError::new(error, buffers)),
@@ -759,7 +758,7 @@ fn validate_scatter_buffers(
                 requested: direction,
             });
         }
-        crate::check_dma_range(buffer.dma_addr(), buffer.len().get(), reachability)?;
+        reachability.validate_range(buffer.dma_addr(), buffer.len().get())?;
         total = total
             .checked_add(buffer.len().get())
             .ok_or(DmaAccessError::LengthOverflow)?;

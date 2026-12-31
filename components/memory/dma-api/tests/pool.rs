@@ -16,9 +16,10 @@ use core::{
 };
 
 use dma_api::{
-    BufferHandoffState, ContiguousBufferPool, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle,
-    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
-    DmaOp, DmaSegment, PoolGrowthPolicy,
+    BufferHandoffState, CacheOps, ContiguousBufferPool, DeviceDma, DmaAccessError, DmaAddr,
+    DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+    DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaSegment, DmaStreaming,
+    PoolGrowthPolicy,
 };
 
 #[derive(Default)]
@@ -53,7 +54,19 @@ impl CountingDmaOp {
     }
 }
 
-impl DmaOp for CountingDmaOp {
+struct HostTestCacheOps;
+
+static HOST_TEST_CACHE_OPS: HostTestCacheOps = HostTestCacheOps;
+
+impl CacheOps for HostTestCacheOps {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+}
+
+// SAFETY: Host test allocations remain unique and live until release consumes
+// the handle and its exact layout.
+unsafe impl DmaAllocation for CountingDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -62,38 +75,40 @@ impl DmaOp for CountingDmaOp {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         let count = self.alloc_contiguous.fetch_add(1, Ordering::SeqCst);
         if self.fail_enabled.load(Ordering::SeqCst)
             && count >= self.fail_after_allocs.load(Ordering::SeqCst)
         {
             self.alloc_contiguous.fetch_sub(1, Ordering::SeqCst);
-            return None;
+            return Err(DmaError::NoMemory);
         }
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         self.dealloc_contiguous.fetch_add(1, Ordering::SeqCst);
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { self.alloc_contiguous(constraints, layout) }
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        unsafe { self.dealloc_contiguous(handle) };
-        Ok(())
+        unsafe { self.dealloc_contiguous(handle) }
     }
+}
 
+// SAFETY: Host test streaming mappings preserve the caller buffer without
+// exposing addresses to real hardware.
+unsafe impl DmaStreaming for CountingDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -103,16 +118,24 @@ impl DmaOp for CountingDmaOp {
     ) -> Result<DmaMapHandle, DmaError> {
         self.map_streaming.fetch_add(1, Ordering::SeqCst);
         let layout = Layout::from_size_align(size.get(), 1)?;
-        Ok(
-            unsafe {
-                DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
-            },
-        )
+        Ok(unsafe {
+            DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+        })
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
 
-    fn sync_alloc_for_device(
+impl DmaBinding for CountingDmaOp {}
+
+impl DmaCache for CountingDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(&HOST_TEST_CACHE_OPS)
+    }
+
+    unsafe fn sync_alloc_for_device(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,
@@ -123,7 +146,7 @@ impl DmaOp for CountingDmaOp {
         self.sync_for_device_bytes.fetch_add(size, Ordering::SeqCst);
     }
 
-    fn sync_alloc_for_cpu(
+    unsafe fn sync_alloc_for_cpu(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,

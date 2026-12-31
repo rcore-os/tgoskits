@@ -339,7 +339,7 @@ impl DeviceDma {
 
     fn bind_shared_direct(&self, pages: SharedPages) -> Result<SharedBinding, DmaAccessError> {
         let (windows, backend) = self.direct_placement(pages.len)?;
-        let effective = crate::narrow_constraints(self.info().constraints(), backend);
+        let effective = self.info().constraints().intersect(backend);
         // Prove reachability for every physical run before joining adjacent
         // device addresses. Alignment and descriptor limits apply to the
         // resulting segments, not to the exporter's choice of run boundaries.

@@ -14,8 +14,8 @@ impl DmaConstraints {
             self.align.max(other.align).max(1)
         };
         let boundary = match (self.boundary, other.boundary) {
-            (Some(self), Some(other)) => Some(common_boundary(self.max(1), other.max(1))),
-            (self, other) => self.or(other),
+            (Some(base), Some(requested)) => Some(common_boundary(base.max(1), requested.max(1))),
+            (base, requested) => base.or(requested),
         };
         Self {
             max_dma_addr: self.max_dma_addr.min(other.max_dma_addr),
@@ -35,22 +35,29 @@ impl DmaConstraints {
     /// Validates one DMA segment against address, alignment, size and boundary
     /// constraints.
     pub fn validate_segment(&self, segment: DmaSegment) -> Result<(), DmaError> {
+        let align = dma_alignment(self.align, 1)?;
         self.validate_range(segment.addr, segment.len.get())?;
-        check_dma_align(segment.addr, self.align)
+        check_dma_align(segment.addr, align)
     }
 }
 
-/// Validates both alignments before taking the stricter one.
-///
-/// Taking the numerical maximum alone could turn an invalid alignment into a
-/// legal one that is not a multiple of the original. Zero adds no constraint.
-pub(crate) fn dma_alignment(base: usize, requested: usize) -> Result<usize, DmaError> {
-    let base = Layout::from_size_align(0, base.max(1))?.align();
-    let requested = Layout::from_size_align(0, requested.max(1))?.align();
-    Ok(base.max(requested))
+fn common_boundary(mut a: usize, mut b: usize) -> usize {
+    // A divisor of both periods cannot allow a segment to cross either
+    // original boundary. For nested periods this is the shorter one.
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
-pub(crate) fn check_dma_range(
+pub(crate) fn narrower_limit<T: Ord>(base: Option<T>, requested: Option<T>) -> Option<T> {
+    match (base, requested) {
+        (Some(base), Some(requested)) => Some(base.min(requested)),
+        (base, requested) => base.or(requested),
+    }
+}
+
+fn check_dma_range(
     addr: DmaAddr,
     size: usize,
     constraints: DmaConstraints,
@@ -100,13 +107,14 @@ pub(crate) fn check_dma_range(
     Ok(())
 }
 
-fn common_boundary(mut a: usize, mut b: usize) -> usize {
-    // A divisor of both periods cannot allow a segment to cross either
-    // original boundary. For nested periods this is the shorter one.
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
+/// Validates both alignments before taking the stricter one.
+///
+/// Taking the numerical maximum alone could turn an invalid alignment into a
+/// legal one that is not a multiple of the original. Zero adds no constraint.
+pub(crate) fn dma_alignment(base: usize, requested: usize) -> Result<usize, DmaError> {
+    let base = Layout::from_size_align(0, base.max(1))?.align();
+    let requested = Layout::from_size_align(0, requested.max(1))?.align();
+    Ok(base.max(requested))
 }
 
 pub(crate) fn check_dma_align(addr: DmaAddr, align: usize) -> Result<(), DmaError> {
@@ -118,11 +126,4 @@ pub(crate) fn check_dma_align(addr: DmaAddr, align: usize) -> Result<(), DmaErro
         });
     }
     Ok(())
-}
-
-pub(crate) fn narrower_limit<T: Ord>(base: Option<T>, requested: Option<T>) -> Option<T> {
-    match (base, requested) {
-        (Some(base), Some(requested)) => Some(base.min(requested)),
-        (base, requested) => base.or(requested),
-    }
 }

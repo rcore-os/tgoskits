@@ -213,19 +213,149 @@ impl TrackingDmaOp {
         &self,
         constraints: DmaConstraints,
         layout: core::alloc::Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         let ptr = unsafe { alloc_zeroed(layout) };
-        let cpu_addr = NonNull::new(ptr)?;
+        let cpu_addr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
         let dma_addr = self.alloc_dma_addr(layout, constraints);
-        Some(unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, dma_addr.into(), layout) })
+        Ok(unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, dma_addr.into(), layout) })
     }
 }
 
-impl DmaOp for TrackingDmaOp {
+struct HostTestCacheOps;
+
+static HOST_TEST_CACHE_OPS: HostTestCacheOps = HostTestCacheOps;
+
+impl CacheOps for HostTestCacheOps {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+}
+
+// SAFETY: Host test allocations remain unique and live until release consumes
+// the handle and its exact layout.
+unsafe impl DmaAllocation for TrackingDmaOp {
     fn page_size(&self) -> usize {
         0x1000
     }
 
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::AllocContiguous {
+                size: layout.size(),
+                align: layout.align(),
+                mask: constraints.max_dma_addr,
+            });
+        unsafe { self.alloc_handle(constraints, layout) }
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::DeallocContiguous {
+                size: handle.size(),
+            });
+        unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::AllocCoherent {
+                size: layout.size(),
+                align: layout.align(),
+                mask: constraints.max_dma_addr,
+            });
+        unsafe { self.alloc_handle(constraints, layout) }
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::DeallocCoherent {
+                size: handle.size(),
+            });
+        if self.fail_coherent_release.load(Ordering::SeqCst) {
+            return Err(DmaError::CoherentReleaseFailed);
+        }
+        unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
+    }
+}
+
+// SAFETY: Host test bounce buffers are disjoint from the caller range and stay
+// live until unmap_streaming releases them.
+unsafe impl DmaStreaming for TrackingDmaOp {
+    unsafe fn map_streaming(
+        &self,
+        constraints: DmaConstraints,
+        addr: NonNull<u8>,
+        size: NonZeroUsize,
+        direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        let align = constraints.align.max(1);
+        let layout = core::alloc::Layout::from_size_align(size.get(), align)?;
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::MapStreaming {
+                virt_addr: addr.as_ptr() as usize,
+                size: size.get(),
+                align,
+                direction,
+                mask: constraints.max_dma_addr,
+            });
+
+        let dma_addr = self.alloc_dma_addr(layout, constraints);
+        let bounce_ptr = if dma_addr != addr.as_ptr() as u64 {
+            let ptr = unsafe { alloc_zeroed(layout) };
+            let ptr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
+            self.map_allocations
+                .lock()
+                .unwrap()
+                .insert(ptr.as_ptr() as usize, layout);
+            Some(ptr)
+        } else {
+            None
+        };
+
+        Ok(unsafe { DmaMapHandle::new(addr, dma_addr.into(), layout, bounce_ptr) })
+    }
+
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::UnmapStreaming {
+                size: handle.size(),
+            });
+        if let Some(ptr) = handle.bounce_ptr()
+            && let Some(layout) = self
+                .map_allocations
+                .lock()
+                .unwrap()
+                .remove(&(ptr.as_ptr() as usize))
+        {
+            unsafe { dealloc(ptr.as_ptr(), layout) };
+        }
+        Ok(())
+    }
+}
+
+impl DmaBinding for TrackingDmaOp {
     fn domain_id(&self) -> DmaDomainId {
         self.domain
     }
@@ -277,118 +407,14 @@ impl DmaOp for TrackingDmaOp {
     fn shared_phys_limit(&self) -> Option<u64> {
         self.shared_view.and_then(|(limit, _)| limit)
     }
+}
 
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: core::alloc::Layout,
-    ) -> Option<DmaAllocHandle> {
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::AllocContiguous {
-                size: layout.size(),
-                align: layout.align(),
-                mask: constraints.addr_mask,
-            });
-        unsafe { self.alloc_handle(constraints, layout) }
+impl DmaCache for TrackingDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(&HOST_TEST_CACHE_OPS)
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::DeallocContiguous {
-                size: handle.size(),
-            });
-        unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: core::alloc::Layout,
-    ) -> Option<DmaAllocHandle> {
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::AllocCoherent {
-                size: layout.size(),
-                align: layout.align(),
-                mask: constraints.addr_mask,
-            });
-        unsafe { self.alloc_handle(constraints, layout) }
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::DeallocCoherent {
-                size: handle.size(),
-            });
-        if self.fail_coherent_release.load(Ordering::SeqCst) {
-            return Err(DmaError::CoherentReleaseFailed);
-        }
-        unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-        Ok(())
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        constraints: DmaConstraints,
-        addr: NonNull<u8>,
-        size: NonZeroUsize,
-        direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        let align = constraints.align.max(1);
-        let layout = core::alloc::Layout::from_size_align(size.get(), align)?;
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::MapStreaming {
-                virt_addr: addr.as_ptr() as usize,
-                size: size.get(),
-                align,
-                direction,
-                mask: constraints.addr_mask,
-            });
-
-        let dma_addr = self.alloc_dma_addr(layout, constraints);
-        let bounce_ptr = if dma_addr != addr.as_ptr() as u64 {
-            let ptr = unsafe { alloc_zeroed(layout) };
-            let ptr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
-            self.map_allocations
-                .lock()
-                .unwrap()
-                .insert(ptr.as_ptr() as usize, layout);
-            Some(ptr)
-        } else {
-            None
-        };
-
-        Ok(unsafe { DmaMapHandle::new(addr, dma_addr.into(), layout, bounce_ptr) })
-    }
-
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
-        self.operations
-            .lock()
-            .unwrap()
-            .push(DmaOperation::UnmapStreaming {
-                size: handle.size(),
-            });
-        if let Some(ptr) = handle.bounce_ptr()
-            && let Some(layout) = self
-                .map_allocations
-                .lock()
-                .unwrap()
-                .remove(&(ptr.as_ptr() as usize))
-        {
-            unsafe { dealloc(ptr.as_ptr(), layout) };
-        }
-    }
-
-    fn sync_alloc_for_device(
+    unsafe fn sync_alloc_for_device(
         &self,
         handle: &DmaAllocHandle,
         offset: usize,
@@ -405,7 +431,7 @@ impl DmaOp for TrackingDmaOp {
             });
     }
 
-    fn sync_alloc_for_cpu(
+    unsafe fn sync_alloc_for_cpu(
         &self,
         handle: &DmaAllocHandle,
         offset: usize,
@@ -422,7 +448,7 @@ impl DmaOp for TrackingDmaOp {
             });
     }
 
-    fn sync_map_for_device(
+    unsafe fn sync_map_for_device(
         &self,
         handle: &DmaMapHandle,
         offset: usize,
@@ -448,7 +474,7 @@ impl DmaOp for TrackingDmaOp {
         }
     }
 
-    fn sync_map_for_cpu(
+    unsafe fn sync_map_for_cpu(
         &self,
         handle: &DmaMapHandle,
         offset: usize,
