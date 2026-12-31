@@ -928,11 +928,15 @@ struct TtyOutputGuard<'a> {
 impl Drop for TtyOutputGuard<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
+        // Full fence pairs with `try_lock_tty_output` and `write_room` so
+        // releasing `tty_output_lock` cannot be reordered past consuming
+        // `tty_output_contended` on weak-memory architectures.
+        core::sync::atomic::fence(Ordering::SeqCst);
         let wake = self.always_wake
             || self
                 .shared
                 .tty_output_contended
-                .swap(false, Ordering::SeqCst);
+                .swap(false, Ordering::AcqRel);
         if wake && self.shared.ingress.write_room() > 0 {
             // SAFETY: `tty_output_lock` has been released and queue room is
             // visible before waking task-context TX waiters.
@@ -965,11 +969,13 @@ impl SerialTaskOutput {
                 always_wake: false,
             });
         }
-        // Publish contention before a final retry so a holder releasing
-        // `tty_output_lock` concurrently cannot miss waking `tx_source`.
+        // Publish contention and fence before a final retry so a holder
+        // releasing `tty_output_lock` concurrently cannot miss waking
+        // `tx_source`.
         self.shared
             .tty_output_contended
-            .store(true, Ordering::SeqCst);
+            .store(true, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         self.shared
             .tty_output_lock
             .try_lock()
@@ -989,8 +995,21 @@ impl SerialTaskOutput {
     /// in bytes (`0` while stopped, faulted, or while another task owns the
     /// exclusive output lock).
     pub fn write_room(&self) -> usize {
-        if !self.shared.started() || self.shared.tty_output_lock.is_locked() {
+        if !self.shared.started() {
             return 0;
+        }
+        if self.shared.tty_output_lock.is_locked() {
+            // Follow the same contention-publication protocol as
+            // `try_lock_tty_output` so pure POLLOUT observers cannot sleep
+            // indefinitely after a `try_lock` guard drops, without clearing
+            // another waiter's contention flag.
+            self.shared
+                .tty_output_contended
+                .store(true, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.shared.tty_output_lock.is_locked() {
+                return 0;
+            }
         }
         self.shared.ingress.write_room()
     }

@@ -635,3 +635,33 @@ fn task_output_try_lock_contention_arms_wakeup_on_release() {
     );
     assert!(output.write_room() > 0);
 }
+
+#[test]
+fn task_output_write_room_only_poll_arms_wakeup_on_release() {
+    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+
+    let (handle, _worker, _wire) = fixture();
+    let output = handle.task_output();
+    let source = output.poll_source();
+
+    assert!(output.write_room() > 0);
+
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = core::task::Waker::from(obs.clone());
+    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
+    unsafe { reg.register(source.as_ref(), IoEvents::OUT) };
+
+    assert_eq!(output.write_room(), 0);
+    assert!(
+        !obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        obs.0.load(Ordering::Acquire),
+        "releasing tty_output_lock must wake pure POLLOUT observers"
+    );
+    assert!(output.write_room() > 0);
+}
