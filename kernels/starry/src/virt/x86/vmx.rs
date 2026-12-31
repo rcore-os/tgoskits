@@ -395,6 +395,12 @@ impl Cpu {
             }
             Ok(VmxExitReason::IoInstruction) => {
                 let io = c.io_exit_info().map_err(device_error)?;
+                if io.is_string && io.is_repeat && !io.is_in && io.access_size == 1 {
+                    return Ok(Exit::Arch(X86Exit::RepOutsb {
+                        port: io.port,
+                        next_rip: next,
+                    }));
+                }
                 if io.is_string || io.is_repeat || !matches!(io.access_size, 1 | 2 | 4) {
                     return Err(Errno::EOPNOTSUPP.into());
                 }

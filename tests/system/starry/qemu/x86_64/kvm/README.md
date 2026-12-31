@@ -38,6 +38,7 @@ bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh
 | --- | --- |
 | 设备和权限 | 检查版本、能力、描述符标志和 MSR 列表。降权或进入子用户命名空间后，继承系统 fd 也不能创建 VM |
 | TSS 地址上界 | `check_guest` 确认三页预留区恰好止于 4 GiB 时可用，越界一页返回 `EINVAL` |
+| 实模式 REP OUTSB | 正向、反向和零次输出。检查同页合并、SI 回绕、SI/CX 的高位保留、跨页前缀、无效同步掩码、立即退出和缺页恢复。额外段前缀与普通 OUTSB 仍拒绝 |
 | 退出与恢复 | 端口输入只完成一次，中断在恢复后投递。信号打断关闭中断的循环后还能继续执行 |
 | 异常投递 | `check_resume` 核对非法 MSR 触发的 `#GP` 和 `UD2` 触发的 `#UD`。后者必须从栈中读出故障地址 `0x120d`，在处理程序停机后得到 `RIP=0x1302` |
 | 中断状态 | `check_mmio` 在首次进入前通过共享页置位 IF 并立即退出。`check_mmio_fragments` 在两次写分片之间通过 `KVM_SET_REGS` 清除 IF。两次都核对 `if_flag` 和 `ready_for_interrupt_injection` |

@@ -15,12 +15,15 @@ use crate::{
     virt::x86::{Pages, State},
 };
 
+// Bound a single copy and the work before interrupt delivery is checked again.
+pub(super) const PIO_BATCH: usize = 16;
 const PIO: usize = abi::KVM_PIO_PAGE_OFFSET * PAGE;
 const PAYLOAD: usize = offset_of!(KvmRun, exit_payload);
 const SYNC: usize = offset_of!(KvmRun, sync_regs) + offset_of!(KvmSyncRegs, regs);
 // Reserve the standard x86 coalesced page but do not advertise that feature.
 pub(super) const RUN_SIZE: usize = (abi::KVM_COALESCED_MMIO_PAGE_OFFSET + 1) * PAGE;
-const _: () = assert!(size_of::<KvmRun>() <= PAGE && PIO + 4 <= RUN_SIZE);
+const _: () = assert!(size_of::<u64>() <= PIO_BATCH);
+const _: () = assert!(size_of::<KvmRun>() <= PAGE && PIO_BATCH <= PAGE && PIO + PIO_BATCH <= RUN_SIZE);
 
 pub(super) struct RunArea(Pages);
 pub(super) struct Request {
@@ -123,10 +126,13 @@ impl RunArea {
         self.reason(reason);
     }
 
-    pub(super) fn port(&self, port: u16, len: usize, output: Option<u64>) {
-        if let Some(value) = output {
-            self.put(PIO, &value.to_le_bytes()[..len]);
-        }
+    pub(super) fn port(&self, port: u16, width: usize, output: Option<&[u8]>) {
+        let count = if let Some(bytes) = output {
+            self.put(PIO, bytes);
+            bytes.len() / width
+        } else {
+            1
+        };
         self.payload(
             abi::KVM_EXIT_IO,
             &abi::KvmExitIo {
@@ -135,9 +141,9 @@ impl RunArea {
                 } else {
                     abi::KVM_EXIT_IO_IN
                 },
-                size: len as u8,
+                size: width as u8,
                 port,
-                count: 1,
+                count: count as u32,
                 data_offset: PIO as u64,
             },
         );
