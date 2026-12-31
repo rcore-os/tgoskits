@@ -91,6 +91,11 @@ pub struct TcpSocket {
     /// Linux's `SOCK_BINDPORT_LOCK` keeps such a port after a failed active
     /// connect; a port assigned automatically by `connect()` is released.
     bind_port_locked: AtomicBool,
+    /// Whether a failed active open released its automatic local port.
+    ///
+    /// smoltcp can keep the old local endpoint cached after such a failure,
+    /// so `local_addr` must not fall back to it once the port is released.
+    connect_port_released: AtomicBool,
     /// Connected peer endpoint once established.
     peer_endpoint: RawSpinLock<Option<IpEndpoint>>,
     /// Currently registered egress IP_TOS policy for this TCP socket.
@@ -145,6 +150,7 @@ impl TcpSocket {
             handle,
             bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
             bind_port_locked: AtomicBool::new(false),
+            connect_port_released: AtomicBool::new(false),
             peer_endpoint: RawSpinLock::new_initialized(None),
             tos_key: RawSpinLock::new_initialized(None),
             registered_bound_endpoint: RawSpinLock::new_initialized(None),
@@ -668,11 +674,15 @@ impl SocketOps for TcpSocket {
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
         let endpoint = self.with_smol_socket(|socket| {
-            if self.state.get() == State::Closed {
-                // A failed connect releases the port through
-                // `release_bound_endpoint`; ignore smoltcp's stale local
-                // endpoint and report the binding this socket still owns.
-                return *self.bound_endpoint.lock();
+            let bound = *self.bound_endpoint.lock();
+            if bound.port != 0 {
+                return bound;
+            }
+            if self.connect_port_released.load(Ordering::Acquire) {
+                // A failed connect released the automatic port. smoltcp keeps
+                // its old local endpoint cached, which must not leak through
+                // getsockname() or the IPV6_V6ONLY lock check.
+                return empty_endpoint();
             }
             socket
                 .local_endpoint()
@@ -680,7 +690,7 @@ impl SocketOps for TcpSocket {
                     addr: Some(endpoint.addr),
                     port: endpoint.port,
                 })
-                .unwrap_or_else(|| *self.bound_endpoint.lock())
+                .unwrap_or_else(empty_endpoint)
         });
         Ok(SocketAddrEx::Ip(SocketAddr::new(
             endpoint
@@ -839,6 +849,7 @@ impl TcpSocket {
         if release_auto_port {
             // A failed active open only releases the ephemeral port assigned
             // by connect(); an explicit non-zero bind keeps its reservation.
+            self.connect_port_released.store(true, Ordering::Release);
             self.release_bound_endpoint();
         }
         events
@@ -868,6 +879,7 @@ impl TcpSocket {
             handle,
             bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
             bind_port_locked: AtomicBool::new(false),
+            connect_port_released: AtomicBool::new(false),
             peer_endpoint: RawSpinLock::new_initialized(Some(accepted.remote_endpoint)),
             tos_key: RawSpinLock::new_initialized(None),
             registered_bound_endpoint: RawSpinLock::new_initialized(None),
