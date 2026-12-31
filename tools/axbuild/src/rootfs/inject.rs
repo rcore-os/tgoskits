@@ -51,26 +51,46 @@ pub(crate) fn read_binary_file(
         "guest path must be absolute: `{guest_path}`"
     );
 
+    read_debugfs(rootfs_img, "cat", &debugfs_argument(guest_path)?)
+}
+
+// debugfs can exit zero after a failed lookup. Keep cat and stat on the
+// same diagnostic contract, including for a successful zero-byte read.
+fn read_debugfs(
+    rootfs_img: &Path,
+    operation: &str,
+    quoted_guest_path: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let output = Command::new("debugfs")
         .env("LC_ALL", "C")
         .arg("-R")
-        .arg(format!("cat {}", debugfs_argument(guest_path)?))
+        .arg(format!("{operation} {quoted_guest_path}"))
         .arg(rootfs_img)
         .output()
         .with_context(|| format!("failed to spawn debugfs for {}", rootfs_img.display()))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
-        bail!(
-            "failed to read {guest_path} from {}: {}",
+    ensure!(
+        output.status.success(),
+        "debugfs {operation} {quoted_guest_path} failed in {} ({}): {}",
+        rootfs_img.display(),
+        output.status,
+        stderr.trim()
+    );
+    if output.stdout.is_empty() {
+        if stderr
+            .trim_end()
+            .ends_with(": File not found by ext2_lookup")
+        {
+            return Ok(None);
+        }
+        // Only cat can legitimately return no bytes with just the version banner.
+        ensure!(
+            operation == "cat" && stderr.lines().all(|line| line.starts_with("debugfs ")),
+            "failed to {operation} {quoted_guest_path} in {}: {}",
             rootfs_img.display(),
             stderr.trim()
         );
     }
-    if output.stdout.is_empty() && stderr.contains("File not found") {
-        return Ok(None);
-    }
-
     Ok(Some(output.stdout))
 }
 
@@ -182,31 +202,11 @@ fn read_inode_metadata(
     rootfs_img: &Path,
     quoted_guest_path: &str,
 ) -> anyhow::Result<Option<InodeMetadata>> {
-    let output = Command::new("debugfs")
-        .env("LC_ALL", "C")
-        .arg("-R")
-        .arg(format!("stat {quoted_guest_path}"))
-        .arg(rootfs_img)
-        .output()
-        .with_context(|| format!("failed to spawn debugfs for {}", rootfs_img.display()))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // A failed lookup can still exit zero. Only a missing path permits mkdir.
-    if output.status.success()
-        && output.stdout.is_empty()
-        && stderr
-            .trim_end()
-            .ends_with(": File not found by ext2_lookup")
-    {
+    let Some(contents) = read_debugfs(rootfs_img, "stat", quoted_guest_path)? else {
         return Ok(None);
-    }
-    ensure!(
-        output.status.success() && !output.stdout.is_empty(),
-        "failed to stat {quoted_guest_path} in {}: {}",
-        rootfs_img.display(),
-        stderr.trim()
-    );
+    };
 
-    let stdout = String::from_utf8(output.stdout).with_context(|| {
+    let stdout = String::from_utf8(contents).with_context(|| {
         format!(
             "debugfs stat output for {quoted_guest_path} in {} is not UTF-8",
             rootfs_img.display()
@@ -821,9 +821,9 @@ fn verify_overlay_files_and_dirs(
         if file_type.is_symlink() {
             continue;
         }
-        verified_child = true;
         if file_type.is_dir() {
             verify_overlay_files_and_dirs(rootfs_img, overlay_dir, &relative_path)?;
+            verified_child = true;
             continue;
         }
 
@@ -841,10 +841,20 @@ fn verify_overlay_files_and_dirs(
             "overlay injection content mismatch for {guest_path} in {}",
             rootfs_img.display()
         );
+        // Empty stdout alone cannot prove that the requested file exists.
+        if host_contents.is_empty() {
+            ensure!(
+                read_inode_metadata(rootfs_img, &debugfs_argument(&guest_path)?)?
+                    .is_some_and(|metadata| metadata.file_type == "regular"),
+                "overlay injection did not create regular file {guest_path} in {}",
+                rootfs_img.display()
+            );
+        }
+        verified_child = true;
     }
 
     // Empty and symlink-only directories have no child readback to expose a failed mkdir.
-    if !verified_child {
+    if !relative_dir.as_os_str().is_empty() && !verified_child {
         let guest_path = debugfs_guest_path_argument(relative_dir)?;
         ensure!(
             read_inode_metadata(rootfs_img, &guest_path)?
@@ -985,6 +995,7 @@ mod tests {
             let overlay_dir = root.path().join("overlay source");
             let subdir = overlay_dir.join("guest dir");
             fs::create_dir_all(subdir.join("empty")).unwrap();
+            fs::write(subdir.join("zero"), b"").unwrap();
             for payload in ["injected payload", "replacement"] {
                 fs::write(subdir.join("payload file.bin"), payload).unwrap();
                 inject_overlay(&rootfs_img, &overlay_dir).unwrap();
@@ -993,6 +1004,11 @@ mod tests {
                     Some(payload.as_bytes().to_vec())
                 );
             }
+
+            assert_eq!(
+                read_binary_file(&rootfs_img, "/guest dir/zero").unwrap(),
+                Some(Vec::new())
+            );
 
             // Reading back the replacement alone cannot detect orphaned directory inodes.
             let status = Command::new("e2fsck")
@@ -1003,6 +1019,16 @@ mod tests {
             assert!(status.success(), "inconsistent overlay image: {status}");
 
             // The filesystem has only 16 inodes in total, some already in use.
+            // A symlink-only directory has no regular file to expose a failed mkdir.
+            let links = root.path().join("links");
+            for i in 0..16 {
+                let dir = links.join(format!("sbin-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink("/bin/busybox", dir.join("init")).unwrap();
+            }
+            let error = inject_overlay(&rootfs_img, &links).unwrap_err();
+            assert!(error.to_string().contains("/sbin-"), "{error:#}");
+
             let overflow = root.path().join("empty directories");
             for i in 0..16 {
                 fs::create_dir_all(overflow.join(format!("level-{i}"))).unwrap();
@@ -1016,13 +1042,6 @@ mod tests {
             fs::write(files.join("empty-file"), b"").unwrap();
             let error = inject_overlay(&rootfs_img, &files).unwrap_err();
             assert!(error.to_string().contains("/empty-file"), "{error:#}");
-
-            // Symlinks are skipped during readback, so check their parent directly.
-            let links = root.path().join("links");
-            fs::create_dir_all(links.join("sbin")).unwrap();
-            std::os::unix::fs::symlink("/bin/busybox", links.join("sbin/init")).unwrap();
-            let error = inject_overlay(&rootfs_img, &links).unwrap_err();
-            assert!(error.to_string().contains("/sbin"), "{error:#}");
         }
 
         #[test]
