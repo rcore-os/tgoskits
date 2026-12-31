@@ -17,7 +17,9 @@ use core::{ffi::c_int, mem::size_of};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
-use dma_api::{DeviceDma, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch};
+use dma_api::{
+    DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch,
+};
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
@@ -276,13 +278,15 @@ fn run_decode(
         running,
         &mut command,
         &fd_mappings,
-        |dma, regs, readback| {
+        |dma, regs, readback, before_start| {
             // SAFETY: `submit_resolved_decode` strictly resolved all five
-            // required DMA address slots from the active `engine.pending`
-            // batch scoped to `dma`, with full allocation length and matching
-            // access directions, and retains the batch until terminal return
-            // or `confirm_stop` succeeds.
-            unsafe { jpeg::run_raw(dma, regs, readback, DECODE_TIMEOUT_NS) }
+            // required DMA address slots from the prepared batch scoped to
+            // `dma`, with full allocation length and matching access
+            // directions. `jpeg::run_raw` calls `before_start` to publish the
+            // batch into `running.pending` only after locking and verifying the
+            // device, immediately before launch, and retains the batch until
+            // terminal return or `confirm_stop` succeeds.
+            unsafe { jpeg::run_raw(dma, regs, readback, DECODE_TIMEOUT_NS, before_start) }
         },
     )?;
     if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
@@ -352,6 +356,7 @@ where
         &dma_api::DeviceDma,
         &[u32; registers::REG_COUNT],
         &mut [u32; registers::REG_COUNT],
+        &mut dyn FnMut() -> Result<(), jpeg::Error>,
     ) -> Result<(), jpeg::Error>,
 {
     if fd_mappings.is_empty() {
@@ -387,9 +392,34 @@ where
             log::debug!("mpp: JPEG submission rejected: {error}");
             VfsError::InvalidInput
         })?;
-    engine.pending = Some(prepared.publish().map_err(map_access_error)?);
+    let mut prepared = Some(prepared);
+    let mut publish_error = None;
+    let pending = &mut engine.pending;
     let mut readback = [0u32; registers::REG_COUNT];
-    let result = submit(&engine.dma, command.regs(), &mut readback);
+    let result = {
+        let mut publish = || -> Result<(), jpeg::Error> {
+            let Some(batch) = prepared.take() else {
+                publish_error = Some(DmaAccessError::InvalidArgument("batch already published"));
+                return Err(jpeg::Error::Busy);
+            };
+            match batch.publish() {
+                Ok(published) => {
+                    *pending = Some(published);
+                    Ok(())
+                }
+                Err(error) => {
+                    publish_error = Some(error);
+                    Err(jpeg::Error::Busy)
+                }
+            }
+        };
+        submit(&engine.dma, command.regs(), &mut readback, &mut publish)
+    };
+    // Any batch not handed to hardware rolls back as unpublished without CPU sync.
+    drop(prepared);
+    if let Some(error) = publish_error {
+        return Err(map_access_error(error));
+    }
     Ok((result, readback))
 }
 
@@ -411,11 +441,193 @@ fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use core::num::{NonZeroU64, NonZeroUsize};
+    use alloc::vec;
+    use core::{
+        num::{NonZeroU64, NonZeroUsize},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
-    use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaOp};
+    use dma_api::{
+        CpuAccessModel, CpuMemoryType, DmaAddr, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+        DmaDomainId, DmaMappingBacking, DmaMemoryAccess, DmaOp, DmaSegment,
+    };
 
     use super::*;
+
+    #[test]
+    fn empty_address_submission_never_invokes_hardware() {
+        let mut engine = new_test_engine();
+        let mut command = mpp::MppSession::new();
+        command.set_reg_write(&[0u32; registers::REG_COUNT]);
+        let mut called = false;
+        let outcome = submit_resolved_decode(&mut engine, &mut command, &[], |_, _, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(outcome, Err(VfsError::InvalidInput));
+        assert!(!called);
+        assert!(engine.pending.is_none());
+    }
+
+    #[test]
+    fn busy_device_leaves_batch_unpublished_and_rolls_back() {
+        let mut engine = new_test_engine();
+        let storage = TestStorage::new(4096, 0x1000_0000);
+        let mapping = import_test_mapping(&engine, &storage);
+        let fd_mappings = [(5u32, mapping, 4096, DmaDirection::Bidirectional)];
+        let mut command = valid_session(5);
+
+        let outcome = submit_resolved_decode(
+            &mut engine,
+            &mut command,
+            &fd_mappings,
+            |_, _, _, _before_start| Err(jpeg::Error::Busy),
+        );
+        assert_eq!(
+            outcome,
+            Ok((Err(jpeg::Error::Busy), [0u32; registers::REG_COUNT]))
+        );
+        assert!(engine.pending.is_none());
+        let stats = engine.pool.stats();
+        assert_eq!(stats.published_batches, 0);
+        assert_eq!(stats.retired_batches, 0);
+        assert_eq!(stats.cancelled_batches, 1);
+        assert_eq!(stats.active_batches, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(stats.cancelled_leases, 1);
+        assert_eq!(stats.retired_leases, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+    }
+
+    #[test]
+    fn cross_pool_quarantine_before_start_rejects_launch_and_rolls_back() {
+        let mut engine = new_test_engine();
+        let storage = TestStorage::new(4096, 0x1000_0000);
+        let mapping = import_test_mapping(&engine, &storage);
+        let quarantine = mapping.quarantine_handle();
+        let fd_mappings = [(5u32, mapping, 4096, DmaDirection::Bidirectional)];
+        let mut command = valid_session(5);
+        let mut launched = false;
+
+        let outcome = submit_resolved_decode(
+            &mut engine,
+            &mut command,
+            &fd_mappings,
+            |_, _, _, before_start| {
+                quarantine.quarantine();
+                before_start()?;
+                launched = true;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, Err(VfsError::Io));
+        assert!(!launched);
+        assert!(engine.pending.is_none());
+        let stats = engine.pool.stats();
+        assert_eq!(stats.published_batches, 0);
+        assert_eq!(stats.retired_batches, 0);
+        assert_eq!(stats.cancelled_batches, 1);
+        assert_eq!(stats.active_batches, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(stats.cancelled_leases, 1);
+        assert_eq!(stats.retired_leases, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+    }
+
+    fn new_test_engine() -> DeviceEngine {
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u32::MAX as u64),
+        );
+        let dma = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();
+        let pool = DmaAccessPool::new(dma.clone(), NonZeroUsize::new(5).unwrap()).unwrap();
+        DeviceEngine {
+            dma,
+            pool,
+            pending: None,
+            quarantined: false,
+        }
+    }
+
+    fn import_test_mapping(engine: &DeviceEngine, storage: &Arc<TestStorage>) -> DmaMapping {
+        let backing = alloc::boxed::Box::new(TestBacking {
+            device: engine.dma.clone(),
+            storage: Arc::clone(storage),
+        });
+        // SAFETY: `TestBacking` retains a stable backing allocation scoped to `engine.dma`.
+        unsafe { engine.pool.import_mapping(backing) }.unwrap()
+    }
+
+    fn valid_session(fd: u32) -> mpp::MppSession {
+        let mut command = mpp::MppSession::new();
+        let mut words = [0u32; registers::REG_COUNT];
+        words[registers::REG_PIC_SIZE] = 15 | (15 << 16);
+        words[registers::REG_PIC_FMT] = registers::JPEG_MODE_420;
+        words[registers::REG_HOR_VIRSTRIDE] = 1 | (1 << 16);
+        words[registers::REG_Y_VIRSTRIDE] = 16 << 4;
+        words[registers::REG_TABLE_LEN] = 0;
+        words[registers::REG_STRM_LEN] = 16;
+        for &idx in registers::ADDR_REG_INDICES {
+            words[idx] = fd;
+        }
+        command.set_reg_write(&words);
+        command
+    }
+
+    struct TestStorage {
+        _bytes: alloc::vec::Vec<u8>,
+        segment: DmaSegment,
+        gate: Arc<DmaMemoryAccess>,
+        to_cpu: AtomicUsize,
+    }
+
+    impl TestStorage {
+        fn new(len: usize, addr: u64) -> Arc<Self> {
+            Arc::new(Self {
+                _bytes: vec![0u8; len],
+                segment: DmaSegment::new(DmaAddr::new(addr), NonZeroUsize::new(len).unwrap()),
+                gate: Arc::new(DmaMemoryAccess::default()),
+                to_cpu: AtomicUsize::new(0),
+            })
+        }
+
+        fn to_cpu_syncs(&self) -> usize {
+            self.to_cpu.load(Ordering::Relaxed)
+        }
+    }
+
+    struct TestBacking {
+        device: DeviceDma,
+        storage: Arc<TestStorage>,
+    }
+
+    // SAFETY: Retains the backing storage and shared gate for the mapping's lifetime
+    // without exposing mutable references to its bytes.
+    unsafe impl DmaMappingBacking for TestBacking {
+        fn device(&self) -> &DeviceDma {
+            &self.device
+        }
+        fn cpu_memory_type(&self) -> CpuMemoryType {
+            CpuMemoryType::WriteBack
+        }
+        fn access_model(&self) -> CpuAccessModel {
+            CpuAccessModel::SharedBytes
+        }
+        fn direction(&self) -> DmaDirection {
+            DmaDirection::Bidirectional
+        }
+        fn segments(&self) -> &[DmaSegment] {
+            core::slice::from_ref(&self.storage.segment)
+        }
+        fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+            &self.storage.gate
+        }
+        unsafe fn sync_for_device(&self, _: DmaDirection) {}
+        unsafe fn sync_for_cpu(&self, _: DmaDirection) {
+            self.storage.to_cpu.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     struct DummyOp;
     impl DmaOp for DummyOp {
@@ -459,32 +671,5 @@ mod tests {
         fn flush(&self, _: core::ptr::NonNull<u8>, _: usize) {}
         fn invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
         fn flush_invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
-    }
-
-    #[test]
-    fn empty_address_submission_never_invokes_hardware() {
-        let info = DmaDeviceInfo::new(
-            DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
-            DmaCoherency::Coherent,
-            DmaConstraints::new(u32::MAX as u64),
-        );
-        let dma = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();
-        let pool = DmaAccessPool::new(dma.clone(), NonZeroUsize::new(5).unwrap()).unwrap();
-        let mut engine = DeviceEngine {
-            dma,
-            pool,
-            pending: None,
-            quarantined: false,
-        };
-        let mut command = mpp::MppSession::new();
-        command.set_reg_write(&[0u32; registers::REG_COUNT]);
-        let mut called = false;
-        let outcome = submit_resolved_decode(&mut engine, &mut command, &[], |_, _, _| {
-            called = true;
-            Ok(())
-        });
-        assert_eq!(outcome, Err(VfsError::InvalidInput));
-        assert!(!called);
-        assert!(engine.pending.is_none());
     }
 }
