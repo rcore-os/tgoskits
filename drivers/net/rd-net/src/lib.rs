@@ -510,15 +510,15 @@ mod tests {
     struct TestDma(AtomicUsize);
 
     impl TestDma {
-        unsafe fn allocate(layout: Layout) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe {
+        unsafe fn allocate(layout: Layout) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe {
                 DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
             })
         }
     }
 
-    impl dma_api::DmaOp for TestDma {
+    unsafe impl dma_api::DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -527,19 +527,20 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             unsafe { Self::allocate(layout) }
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             unsafe { Self::allocate(layout) }
         }
 
@@ -547,7 +548,9 @@ mod tests {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
             Ok(())
         }
+    }
 
+    unsafe impl dma_api::DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -561,9 +564,31 @@ mod tests {
             })
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
 
-        fn sync_alloc_for_cpu(&self, _: &DmaAllocHandle, _: usize, size: usize, _: DmaDirection) {
+    impl dma_api::DmaBinding for TestDma {}
+
+    impl dma_api::CacheOps for TestDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    impl dma_api::DmaCache for TestDma {
+        fn cache_ops(&self) -> Option<&dyn dma_api::CacheOps> {
+            Some(self)
+        }
+
+        unsafe fn sync_alloc_for_cpu(
+            &self,
+            _: &DmaAllocHandle,
+            _: usize,
+            size: usize,
+            _: DmaDirection,
+        ) {
             self.0.fetch_add(size, Ordering::Relaxed);
         }
     }

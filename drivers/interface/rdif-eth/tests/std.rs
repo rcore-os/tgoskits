@@ -63,8 +63,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    CacheOps, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+    DmaStreaming,
 };
 use rdif_eth::{
     DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
@@ -90,15 +91,15 @@ impl core::error::Error for MockError {}
 struct TestDma;
 
 impl TestDma {
-    unsafe fn allocate(layout: Layout) -> Option<DmaAllocHandle> {
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(unsafe {
+    unsafe fn allocate(layout: Layout) -> Result<DmaAllocHandle, DmaError> {
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+        Ok(unsafe {
             DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
         })
     }
 }
 
-impl DmaOp for TestDma {
+unsafe impl DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         4096
     }
@@ -107,19 +108,20 @@ impl DmaOp for TestDma {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
@@ -127,7 +129,9 @@ impl DmaOp for TestDma {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+unsafe impl DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -143,7 +147,23 @@ impl DmaOp for TestDma {
         )
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
+
+impl DmaBinding for TestDma {}
+
+impl CacheOps for TestDma {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+}
+
+impl DmaCache for TestDma {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(self)
+    }
 }
 
 static TEST_DMA: TestDma = TestDma;
@@ -346,7 +366,7 @@ fn dma_buffer_handoff_validates_scope_and_avoids_duplicate_sync() {
         to_cpu: AtomicUsize,
     }
 
-    impl DmaOp for CountingDma {
+    unsafe impl DmaAllocation for CountingDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -355,30 +375,32 @@ fn dma_buffer_handoff_validates_scope_and_avoids_duplicate_sync() {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe {
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe {
                 DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
             })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             unsafe { self.alloc_contiguous(constraints, layout) }
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            unsafe { self.dealloc_contiguous(handle) };
-            Ok(())
+            unsafe { self.dealloc_contiguous(handle) }
         }
+    }
 
+    unsafe impl DmaStreaming for CountingDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -392,9 +414,25 @@ fn dma_buffer_handoff_validates_scope_and_avoids_duplicate_sync() {
             })
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
 
-        fn sync_alloc_for_device(
+    impl DmaBinding for CountingDma {}
+
+    impl CacheOps for CountingDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    impl DmaCache for CountingDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+
+        unsafe fn sync_alloc_for_device(
             &self,
             _handle: &DmaAllocHandle,
             _offset: usize,
@@ -404,7 +442,7 @@ fn dma_buffer_handoff_validates_scope_and_avoids_duplicate_sync() {
             self.to_device.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn sync_alloc_for_cpu(
+        unsafe fn sync_alloc_for_cpu(
             &self,
             _handle: &DmaAllocHandle,
             _offset: usize,
@@ -532,4 +570,162 @@ fn rdif_eth_dma_buffer_hot_path_performs_zero_heap_allocations() {
         assert_eq!(stats.local_returns, 17);
         assert_eq!(stats.checked_out_slots, 0);
     }
+}
+
+#[test]
+fn prepare_and_mark_in_flight_rolls_back_and_retains_errors() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::RefCell;
+
+    std::thread_local! {
+        static QUARANTINE_ON_PREPARE: RefCell<Option<dma_api::ContiguousBufferPool>> =
+            const { RefCell::new(None) };
+    }
+
+    struct HookedDma {
+        to_device: AtomicUsize,
+        to_cpu: AtomicUsize,
+    }
+
+    unsafe impl DmaAllocation for HookedDma {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            unsafe { TestDma::allocate(layout) }
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            unsafe { self.alloc_contiguous(constraints, layout) }
+        }
+
+        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe { self.dealloc_contiguous(handle) }
+        }
+    }
+
+    unsafe impl DmaStreaming for HookedDma {
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            addr: NonNull<u8>,
+            size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            let layout = Layout::from_size_align(size.get(), 1)?;
+            Ok(unsafe {
+                DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+            })
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for HookedDma {}
+
+    impl CacheOps for HookedDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    impl DmaCache for HookedDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+
+        unsafe fn sync_alloc_for_device(
+            &self,
+            _handle: &DmaAllocHandle,
+            _offset: usize,
+            _size: usize,
+            _direction: DmaDirection,
+        ) {
+            self.to_device.fetch_add(1, Ordering::SeqCst);
+            QUARANTINE_ON_PREPARE.with(|slot| {
+                if let Some(pool) = slot.borrow_mut().take() {
+                    pool.quarantine();
+                }
+            });
+        }
+
+        unsafe fn sync_alloc_for_cpu(
+            &self,
+            _handle: &DmaAllocHandle,
+            _offset: usize,
+            _size: usize,
+            _direction: DmaDirection,
+        ) {
+            self.to_cpu.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    static DMA: HookedDma = HookedDma {
+        to_device: AtomicUsize::new(0),
+        to_cpu: AtomicUsize::new(0),
+    };
+    let dev = DeviceDma::new(
+        DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::NonCoherent,
+            DmaConstraints::new(u64::MAX).with_align(64),
+        ),
+        &DMA,
+    );
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dev,
+        Layout::from_size_align(256, 64).unwrap(),
+        DmaDirection::FromDevice,
+        1,
+    )
+    .unwrap();
+
+    // Successful handoff prepares once; unpublished rollback skips CPU invalidation.
+    let buf = DmaBuffer::new(pool.alloc().unwrap(), 128).unwrap();
+    buf.prepare_and_mark_in_flight().unwrap();
+    assert_eq!(buf.handoff_state(), dma_api::BufferHandoffState::InFlight);
+    assert_eq!(DMA.to_device.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        buf.prepare_and_mark_in_flight(),
+        Err(NetError::Retry)
+    ));
+    assert_eq!(DMA.to_device.load(Ordering::SeqCst), 1);
+    // SAFETY: the test never publishes this token to hardware.
+    unsafe { buf.rollback_unpublished_to_cpu() };
+    assert_eq!(buf.handoff_state(), dma_api::BufferHandoffState::CpuOwned);
+    assert_eq!(DMA.to_cpu.load(Ordering::SeqCst), 0);
+
+    // Quarantine racing between prepare and mark_in_flight makes both handoff and
+    // rollback fail; the returned error must retain both causes.
+    QUARANTINE_ON_PREPARE.with(|slot| *slot.borrow_mut() = Some(pool.clone()));
+    let error = buf.prepare_and_mark_in_flight().unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("DMA handoff failed"), "{message}");
+    assert!(
+        message.contains("restoring CPU ownership also failed"),
+        "{message}"
+    );
+    assert_eq!(
+        buf.handoff_state(),
+        dma_api::BufferHandoffState::Quarantined
+    );
+    buf.quarantine();
+    drop(buf);
+    assert_eq!(pool.stats().leaked_in_flight_drops, 0);
 }

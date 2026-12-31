@@ -1167,12 +1167,12 @@ mod tests {
         use core::{alloc::Layout, ptr::NonNull};
 
         use dma_api::{
-            DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapHandle,
-            DmaOp,
+            DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+            DmaDeviceInfo, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
         };
 
         struct HostDma;
-        impl DmaOp for HostDma {
+        unsafe impl DmaAllocation for HostDma {
             fn page_size(&self) -> usize {
                 4096
             }
@@ -1180,43 +1180,47 @@ mod tests {
                 &self,
                 _: DmaConstraints,
                 layout: Layout,
-            ) -> Option<DmaAllocHandle> {
-                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
-                Some(unsafe {
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                    .ok_or(DmaError::NoMemory)?;
+                Ok(unsafe {
                     DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
                 })
             }
-            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
                 unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
             }
             unsafe fn alloc_coherent(
                 &self,
                 c: DmaConstraints,
                 layout: Layout,
-            ) -> Option<DmaAllocHandle> {
+            ) -> Result<DmaAllocHandle, DmaError> {
                 unsafe { self.alloc_contiguous(c, layout) }
             }
-            unsafe fn dealloc_coherent(
-                &self,
-                handle: DmaAllocHandle,
-            ) -> Result<(), dma_api::DmaError> {
-                unsafe { self.dealloc_contiguous(handle) };
-                Ok(())
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { self.dealloc_contiguous(handle) }
             }
+        }
+        unsafe impl DmaStreaming for HostDma {
             unsafe fn map_streaming(
                 &self,
                 _: DmaConstraints,
                 addr: NonNull<u8>,
                 size: NonZeroUsize,
                 _: DmaDirection,
-            ) -> Result<DmaMapHandle, dma_api::DmaError> {
+            ) -> Result<DmaMapHandle, DmaError> {
                 let layout = Layout::from_size_align(size.get(), 1)?;
                 Ok(unsafe {
                     DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
                 })
             }
-            unsafe fn unmap_streaming(&self, _: DmaMapHandle) {}
+            unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
         }
+        impl DmaBinding for HostDma {}
+        impl DmaCache for HostDma {}
 
         static DMA: HostDma = HostDma;
         let dma = DeviceDma::new(
@@ -1253,12 +1257,12 @@ mod tests {
         use core::{alloc::Layout, ptr::NonNull};
 
         use dma_api::{
-            BufferHandoffState, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-            DmaDomainId, DmaMapHandle, DmaOp,
+            BufferHandoffState, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+            DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
         };
 
         struct HostDma;
-        impl DmaOp for HostDma {
+        unsafe impl DmaAllocation for HostDma {
             fn page_size(&self) -> usize {
                 4096
             }
@@ -1266,40 +1270,44 @@ mod tests {
                 &self,
                 _: DmaConstraints,
                 layout: Layout,
-            ) -> Option<DmaAllocHandle> {
-                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
-                Some(unsafe {
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                    .ok_or(DmaError::NoMemory)?;
+                Ok(unsafe {
                     DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
                 })
             }
-            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
                 unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
             }
             unsafe fn alloc_coherent(
                 &self,
                 _: DmaConstraints,
                 layout: Layout,
-            ) -> Option<DmaAllocHandle> {
+            ) -> Result<DmaAllocHandle, DmaError> {
                 unsafe { self.alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
             }
-            unsafe fn dealloc_coherent(
-                &self,
-                handle: DmaAllocHandle,
-            ) -> Result<(), dma_api::DmaError> {
-                unsafe { self.dealloc_contiguous(handle) };
-                Ok(())
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { self.dealloc_contiguous(handle) }
             }
+        }
+        unsafe impl DmaStreaming for HostDma {
             unsafe fn map_streaming(
                 &self,
                 _: DmaConstraints,
                 _: NonNull<u8>,
                 _: NonZeroUsize,
                 _: dma_api::DmaDirection,
-            ) -> Result<DmaMapHandle, dma_api::DmaError> {
-                Err(dma_api::DmaError::NoMemory)
+            ) -> Result<DmaMapHandle, DmaError> {
+                Err(DmaError::NoMemory)
             }
-            unsafe fn unmap_streaming(&self, _: DmaMapHandle) {}
+            unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
         }
+        impl DmaBinding for HostDma {}
+        impl DmaCache for HostDma {}
 
         static DMA: HostDma = HostDma;
         let dev = DeviceDma::new(
