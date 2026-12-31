@@ -520,7 +520,14 @@ impl FileLike for File {
     }
 
     fn file_mmap(&self) -> StarryResult<(FileBackend, FileFlags)> {
-        Ok((self.inner().backend()?.clone(), self.inner().flags()))
+        // O_DIRECT selects the data transfer path. Both shared faults and
+        // private COW faults still belong to the inode's page cache. Preserve
+        // the original open flags and any device-specific mapping policy.
+        let backend = match self.inner().backend()? {
+            FileBackend::DirectRegular(cache) => FileBackend::Cached(cache.clone()),
+            backend => backend.clone(),
+        };
+        Ok((backend, self.inner().flags()))
     }
 
     fn set_nonblocking(&self, flag: bool) -> StarryResult {

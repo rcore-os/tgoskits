@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,6 +47,8 @@ static void check_direct_alias(void)
      * on images with an in-memory /tmp, and use block-aligned direct I/O. */
     char path[] = "/ext4-alias-XXXXXX";
     static _Alignas(4096) unsigned char page[4096];
+    unsigned char *mapping = MAP_FAILED;
+    unsigned char *private = MAP_FAILED;
     int buffered = mkstemp(path);
     if (buffered < 0) {
         fail("create buffered alias on root disk");
@@ -70,6 +73,30 @@ static void check_direct_alias(void)
     if (!check_page(direct, page, "direct read must see dirty buffered data"))
         goto out;
 
+    /* Direct I/O is a transfer policy, not a separate mmap object. */
+    mapping = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, direct, 0);
+    if (mapping == MAP_FAILED) {
+        fail("map the shared inode through the direct description");
+        goto out;
+    }
+    if (memcmp(mapping, page, sizeof(page)) != 0) {
+        fail("mapped bytes must match the buffered write");
+        goto out;
+    }
+    mapping[31] = page[31] = 0x46;
+    private = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_PRIVATE, direct, 0);
+    if (private == MAP_FAILED) {
+        fail("map a private page through the direct description");
+        goto out;
+    }
+    if (memcmp(private, page, sizeof(page)) != 0) {
+        fail("private fault must start from the same dirty page");
+        goto out;
+    }
+    private[31] = 0x57;
+    if (!check_page(direct, page, "direct read must see dirty mapped bytes"))
+        goto out;
+
     memset(page, 0x67, sizeof(page));
     if (pwrite(direct, page, sizeof(page), 0) != sizeof(page)) {
         fail("overwrite through direct alias");
@@ -77,6 +104,11 @@ static void check_direct_alias(void)
     }
     if (!check_page(buffered, page, "buffered read must see direct overwrite"))
         goto out;
+
+    if (memcmp(mapping, page, sizeof(page)) != 0) {
+        fail("direct overwrite must invalidate mapped bytes");
+        goto out;
+    }
 
     if (fallocate(direct, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                   0, sizeof(page)) != 0) {
@@ -86,6 +118,11 @@ static void check_direct_alias(void)
     memset(page, 0, sizeof(page));
     if (!check_page(buffered, page, "old cached bytes survived hole punch"))
         goto out;
+
+    if (memcmp(mapping, page, sizeof(page)) != 0) {
+        fail("mapped bytes must read zero after hole punch");
+        goto out;
+    }
 
     memset(page, 0x79, sizeof(page));
     if (pwrite(buffered, page, sizeof(page), 0) != sizeof(page) ||
@@ -98,6 +135,10 @@ static void check_direct_alias(void)
     pass("unlinked direct and buffered descriptions share data and EOF");
 
 out:
+    if (private != MAP_FAILED && munmap(private, sizeof(page)) != 0)
+        fail("unmap private copy");
+    if (mapping != MAP_FAILED && munmap(mapping, sizeof(page)) != 0)
+        fail("unmap aliased inode");
     if (direct >= 0 && close(direct) != 0)
         fail("close direct alias");
     if (close(buffered) != 0)
