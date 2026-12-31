@@ -1,0 +1,63 @@
+{
+  "id": "kimi-code",
+  "display_name": "Kimi Code CLI",
+  "version": "2.9.1",
+  "protocol": "anthropic",
+  "launch": {
+    "mode": "exec",
+    "cmd": [
+      "{cli_dir}/kimi",
+      "-p",
+      "{prompt}"
+    ],
+    "env": {
+      "KIMI_CODE_HOME": "{home}/kimi-home",
+      "SHELL": "/bin/bash"
+    }
+  },
+  "config_files": [
+    {
+      "path": "{home}/kimi-home/config.toml",
+      "template": "config.toml.tmpl"
+    }
+  ],
+  "tools": {
+    "write": {
+      "name": "Write",
+      "input_template": "{\"path\":\"{path}\",\"content\":\"{content}\"}"
+    },
+    "read": {
+      "name": "Read",
+      "input_template": "{\"path\":\"{path}\"}"
+    },
+    "edit": {
+      "name": "Edit",
+      "input_template": "{\"path\":\"{path}\",\"old_string\":\"{old}\",\"new_string\":\"{new}\"}"
+    },
+    "shell": {
+      "name": "Bash",
+      "input_template": "{\"command\":\"{command}\"}"
+    },
+    "search": null,
+    "git": null,
+    "fetch": null
+  },
+  "tool_result": {
+    "extract_after": "seconds\n"
+  },
+  "caps": [
+    "D1_FS",
+    "D2_SHELL",
+    "D3_SEARCH",
+    "D4_GIT",
+    "D5_NET"
+  ],
+  "markers": {
+    "success": [],
+    "exit_code": 0
+  },
+  "timeouts": {
+    "default_ms": 180000,
+    "d6_ms": 120000
+  }
+}

@@ -1,0 +1,10 @@
+[mock] req#0 request tools=23 tool_results=0
+[mock] req#0 reply tools=1
+[mock] req#0 tool_call name=Write id=d2-1 input="{\"path\":\"hello.c\",\"content\":\"#include <stdio.h>\\nint main(void){printf(\\\"HELLO\\\\n\\\");return 0;}\\n\"}"
+[mock] req#1 request tools=23 tool_results=1
+[mock] req#1 tool_result id=d2-1 error=false content="Wrote 63 bytes to hello.c<system>The change is applied; there is no need to Read the file back to check it.</system>"
+[mock] req#1 reply tools=1
+[mock] req#1 tool_call name=Bash id=d2-2 input="{\"command\":\"gcc -Wall -Wextra -Werror -o hello hello.c && ./hello\"}"
+[mock] req#2 request tools=23 tool_results=1
+[mock] req#2 tool_result id=d2-2 error=false content="Wall time: 0.505 seconds\nHELLO\n"
+[mock] req#2 reply text

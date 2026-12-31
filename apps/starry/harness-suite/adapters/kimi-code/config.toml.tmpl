@@ -1,0 +1,17 @@
+# Kimi Code CLI 2.9.1 wire verdict (probe 2026-12-31): default provider talks
+# OpenAI chat/completions (POST {base}/chat/completions, Authorization: Bearer);
+# provider type "anthropic" talks Anthropic Messages (POST /v1/messages,
+# x-api-key). We drive the anthropic shape so the suite reuses its anthropic
+# plugin with zero engine changes. Both shapes confirmed by wire capture.
+telemetry = false
+default_model = "mm"
+
+[providers.mock]
+type = "anthropic"
+base_url = "{mock_url}"
+api_key = "{mock_key}"
+
+[models.mm]
+provider = "mock"
+model = "mock-model"
+max_context_size = 200000

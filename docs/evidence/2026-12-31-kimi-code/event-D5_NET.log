@@ -1,0 +1,10 @@
+[mock] req#0 request tools=23 tool_results=0
+[mock] req#0 reply tools=1
+[mock] req#0 tool_call name=Bash id=d5-1 input="{\"command\":\"curl -fsS --noproxy '*' http://127.0.0.1:45879/health\"}"
+[mock] req#1 request tools=23 tool_results=1
+[mock] req#1 tool_result id=d5-1 error=false content="Wall time: 0.032 seconds\nok"
+[mock] req#1 reply tools=1
+[mock] req#1 tool_call name=Bash id=d5-2 input="{\"command\":\"curl -fsS --noproxy '*' -X POST -H 'X-Harness: d5' --data 'payload' http://127.0.0.1:45879/echo\"}"
+[mock] req#2 request tools=23 tool_results=1
+[mock] req#2 tool_result id=d5-2 error=false content="Wall time: 0.016 seconds\npayload"
+[mock] req#2 reply text

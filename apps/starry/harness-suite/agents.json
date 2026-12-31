@@ -7,8 +7,17 @@
       "tier": "required",
       "status": "merged",
       "owner": "harness-suite",
-      "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
     },
     {
       "id": "claude-code",
@@ -17,8 +26,17 @@
       "tier": "required",
       "status": "open-pr",
       "owner": "harness-suite",
-      "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
     },
     {
       "id": "codex-cli",
@@ -27,8 +45,35 @@
       "tier": "required",
       "status": "open-pr",
       "owner": "harness-suite",
-      "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
+    },
+    {
+      "id": "kimi-code",
+      "adapter": "adapters/kimi-code/adapter.json",
+      "protocol": "anthropic",
+      "tier": "required",
+      "status": "open-pr",
+      "owner": "harness-suite",
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET"
+      ]
     }
   ]
 }
