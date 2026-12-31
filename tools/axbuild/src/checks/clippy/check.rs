@@ -11,6 +11,7 @@ pub(super) struct ClippyCargoInvocation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum ClippyCheckKind {
+    Integration,
     Base,
     Feature(String),
     Configuration {
@@ -35,6 +36,7 @@ impl ClippyCheck {
 
     fn cargo_args_for_target(&self, target: Option<&str>) -> Vec<String> {
         let mut args = match &self.kind {
+            ClippyCheckKind::Integration => vec!["check".into(), "-p".into(), self.package.clone()],
             ClippyCheckKind::Base => vec![
                 "clippy".into(),
                 "--no-deps".into(),
@@ -87,6 +89,9 @@ impl ClippyCheck {
         if let Some(target) = target {
             args.extend(["--target".into(), target.to_string()]);
         }
+        if self.kind == ClippyCheckKind::Integration {
+            return args;
+        }
         args.push("--".into());
         if let ClippyCheckKind::Configuration { rustflags, .. } = &self.kind {
             args.extend(rustflags.clone());
@@ -114,7 +119,7 @@ impl ClippyCheck {
         let rustc_args_index = args
             .iter()
             .position(|arg| arg == "--")
-            .expect("clippy arguments must delimit rustc flags");
+            .unwrap_or(args.len());
         let crate_flags = args.split_off(rustc_args_index);
         args.extend(target.cargo_args);
         let mut cargo = Cargo {
@@ -144,6 +149,7 @@ impl ClippyCheck {
 
     pub(super) fn label(&self) -> String {
         let base = match &self.kind {
+            ClippyCheckKind::Integration => format!("{} (cargo check", self.package),
             ClippyCheckKind::Base => format!("{} (base", self.package),
             ClippyCheckKind::Feature(feature) => {
                 format!("{} (feature: {}", self.package, feature)

@@ -9,7 +9,7 @@ use ax_alloc::{PageRequest, Placement, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_mm::{CpuSync, MmError, SharedBuffer};
 use axfs_ng_vfs::VfsError;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use dma_api::{
     ByteRange, CpuMemoryType, DeviceDma, DmaAccessError, DmaCpuAccess, DmaDirection, DmaError,
     DmaMapping,
@@ -301,6 +301,7 @@ impl DmaBufBacking {
 }
 
 pub struct DmaBufFile {
+    epoll_links: crate::file::EpollLinks,
     backing: Arc<DmaBufBacking>,
     access: u32,
     /// Per-open-file CPU access session pairing `Begin` and `End` across
@@ -324,6 +325,7 @@ impl DmaBufFile {
     /// sharing the given underlying backing.
     pub(crate) fn from_backing(backing: Arc<DmaBufBacking>, access: u32) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             backing,
             access,
             cpu_access: Mutex::new(CpuAccessState::Idle),
@@ -469,22 +471,17 @@ pub fn resolve_contiguous_dmabuf(fd: c_int) -> Option<Arc<DmaBufFile>> {
     file.downcast_arc::<DmaBufFile>().ok()
 }
 
-impl Pollable for DmaBufFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for DmaBufFile {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    /// # Safety
-    /// Implementation is a no-op; caller must provide a valid sink reference.
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 
 impl FileLike for DmaBufFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn ioctl(
         &self,
         current: &crate::task::UserTaskRef,

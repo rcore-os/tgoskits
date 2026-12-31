@@ -34,7 +34,7 @@ mod inheritance_lifecycle;
 pub mod kprobe;
 #[cfg(target_arch = "aarch64")]
 mod nofault;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", all(test, not(axtest))))]
 mod output;
 #[cfg(target_arch = "aarch64")]
 pub mod percpu;
@@ -99,7 +99,7 @@ use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use ax_mm::paging::MappingFlags;
 #[cfg(target_arch = "aarch64")]
 use axplat_arch::pmu;
-use axpoll::{ExclusiveRegistrationSink, Pollable, SharedRegistrationSink};
+use axpoll::Readiness;
 pub use bpf::BpfPerfEventWrapper;
 use hashbrown::HashMap;
 use kbpf_basic::{
@@ -180,7 +180,7 @@ pub enum PerfGroupBackend {
 /// (kprobe / tracepoint / software-bpf / uprobe / hardware-PMU) provides a
 /// `Box<dyn PerfEventOps>` that `PerfEvent` then drives through the file
 /// layer (`ioctl`, `mmap`, `read`, etc.).
-pub trait PerfEventOps: Pollable + Send + Sync + Debug {
+pub trait PerfEventOps: Readiness + Send + Sync + Debug {
     /// Completes post-id initialization before the fd is published.
     fn finish_open(&mut self) -> crate::StarryResult<()> {
         Ok(())
@@ -329,6 +329,7 @@ pub struct PerfReadValues {
 /// Software BPF output has a separate non-sleeping capability containing only
 /// the bounded ring-write state needed by trace/IRQ producers.
 pub struct PerfEvent {
+    epoll_links: crate::file::EpollLinks,
     event: Mutex<Box<dyn PerfEventOps>>,
     /// Sleepable control plane, kept separate from IRQ/BPF output access.
     control: Option<Arc<dyn PerfControl>>,
@@ -396,6 +397,7 @@ impl PerfEvent {
             .downcast_mut::<BpfPerfEventWrapper>()
             .map(|event| event.poll_handle());
         Ok(PerfEvent {
+            epoll_links: crate::file::EpollLinks::new(),
             event: Mutex::new(event),
             control,
             irq_output,
@@ -681,43 +683,23 @@ impl Drop for PerfEvent {
     }
 }
 
-impl Pollable for PerfEvent {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for PerfEvent {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         if let Some(control) = &self.control {
-            control.poll()
+            control.poll_ready(q)
         } else if let Some(poll) = &self.bpf_poll {
-            poll.poll()
+            poll.poll_ready(q)
         } else {
-            self.event.lock().poll()
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn SharedRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        if let Some(control) = &self.control {
-            unsafe { control.register_shared(sink, events) };
-        } else if let Some(poll) = &self.bpf_poll {
-            unsafe { poll.register_shared(sink, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        if let Some(control) = &self.control {
-            unsafe { control.register_exclusive(sink, events) };
-        } else if let Some(poll) = &self.bpf_poll {
-            unsafe { poll.register_exclusive(sink, events) };
+            self.event.lock().poll_ready(q)
         }
     }
 }
 
 impl FileLike for PerfEvent {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
@@ -1173,34 +1155,6 @@ pub fn perf_event_open(
 /// fires a BPF program on the same CPU.
 static PERF_FILE: LazyInit<RawSpinLock<HashMap<usize, bpf::BpfPerfOutput>>> = LazyInit::new();
 
-/// Insert and remove a private table entry for the ownership axtest.
-///
-/// This hook is compiled only into the kernel axtest binary. It bypasses the
-/// userspace fd setup while keeping the real `PERF_FILE` and helper lookup
-/// path; production builds have no test-only table operation.
-#[cfg(all(test, axtest))]
-fn install_perf_output_for_test(fd: usize, event: &Arc<PerfEvent>) {
-    let output = event
-        .irq_output
-        .as_ref()
-        .expect("BPF test event must have an output endpoint")
-        .clone();
-    PERF_FILE.call_once(|| RawSpinLock::new(HashMap::new()));
-    let table = PERF_FILE
-        .get()
-        .expect("perf test table must be initialized");
-    assert!(table.lock_irqsave().insert(fd, output).is_none());
-}
-
-#[cfg(all(test, axtest))]
-fn remove_perf_output_for_test(fd: usize) {
-    let table = PERF_FILE
-        .get()
-        .expect("perf test table must be initialized");
-    let removed = table.lock_irqsave().remove(&fd);
-    drop(removed);
-}
-
 /// Initialize the perf-event runtime: build the fd→event lookup table.
 pub fn perf_event_init() {
     PERF_FILE.init_once(RawSpinLock::new(HashMap::new()));
@@ -1227,62 +1181,6 @@ pub fn perf_event_output(
     let table = PERF_FILE.get().ok_or(StarryError::NotFound)?;
     let map = table.lock_irqsave();
     map.get(&fd).ok_or(StarryError::NotFound)?.write_event(data)
-}
-
-#[cfg(all(test, axtest))]
-fn control_callback_runs_preemptible_for_test() -> bool {
-    #[derive(Debug)]
-    struct YieldingControl {
-        preemptible: Arc<AtomicBool>,
-    }
-
-    impl Pollable for YieldingControl {
-        fn poll(&self) -> axpoll::IoEvents {
-            axpoll::IoEvents::empty()
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: axpoll::IoEvents,
-        ) {
-        }
-    }
-
-    impl PerfEventOps for YieldingControl {
-        fn enable(&mut self) -> crate::StarryResult<()> {
-            self.preemptible.store(
-                ax_runtime::task::thread::current::yield_current_cpu().is_ok(),
-                Ordering::Release,
-            );
-            Ok(())
-        }
-
-        fn disable(&mut self) -> StarryResult<()> {
-            Ok(())
-        }
-
-        fn as_any_mut(&mut self) -> &mut dyn Any {
-            self
-        }
-    }
-
-    let preemptible = Arc::new(AtomicBool::new(false));
-    let event = PerfEvent::new(
-        Box::new(YieldingControl {
-            preemptible: Arc::clone(&preemptible),
-        }),
-        None,
-        false,
-        false,
-    )
-    .expect("failed to create perf control test event");
-    event
-        .event
-        .lock()
-        .enable()
-        .expect("failed to enable perf control test event");
-    preemptible.load(Ordering::Acquire)
 }
 
 /// Executable kernel mapping used by rbpf JIT programs on x86_64.
@@ -1347,19 +1245,12 @@ mod tests {
 
     use super::EbpfKernelAuxiliary;
 
-    #[cfg(all(test, axtest))]
     #[axtest::axtest]
-    fn control_callback_runs_preemptible() {
-        assert!(super::control_callback_runs_preemptible_for_test());
-    }
-
-    #[axtest::axtest]
-    fn helper_does_not_acquire_perf_event_reference() {
+    fn bpf_control_can_yield_while_irq_output_borrows_the_endpoint() {
         const TEST_FD: usize = usize::MAX;
 
         // Build the same BPF-output backend used by perf_event_open, without
-        // entering the userspace fd-table path. The private table hook below
-        // still exercises the real PERF_FILE lookup and helper.
+        // entering the userspace fd-table path.
         // SAFETY: perf_event_attr contains only integer fields and unions.
         let mut attr: perf_event_attr = unsafe { core::mem::zeroed() };
         attr.type_ = PerfTypeId::PERF_TYPE_SOFTWARE as u32;
@@ -1377,27 +1268,48 @@ mod tests {
             .expect("BPF output test event must be constructible"),
         );
 
+        // Keep the real event lock across a scheduling point and the IRQ
+        // helper call. Control can sleep; the helper cannot take this lock.
+        let mut control = event.event.lock();
+        control.enable().expect("BPF output must enable");
+        ax_runtime::task::thread::current::yield_current_cpu()
+            .expect("perf control must run with preemption enabled");
+
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
         let event_weak = Arc::downgrade(&event);
-        event
+        let output = event
             .irq_output
             .as_ref()
-            .expect("BPF output test event must expose an endpoint")
-            .observe_strong_count_for_test(event_weak.clone(), Arc::clone(&observed));
+            .expect("BPF output test event must expose an endpoint");
+        output.observe_strong_count_for_test(event_weak.clone(), Arc::clone(&observed));
 
         // The test owns the only file reference, just as an open fd would.
         // The old helper upgrades its weak entry and must report two at the
         // write site, even though the count returns to one after the call.
-        super::install_perf_output_for_test(TEST_FD, &event);
+        super::PERF_FILE.call_once(|| crate::sync::RawSpinLock::new(hashbrown::HashMap::new()));
+        let table = super::PERF_FILE
+            .get()
+            .expect("perf output table must be initialized");
         assert_eq!(Arc::strong_count(&event), 1);
+        {
+            let mut entries = table.lock_irqsave();
+            let hashbrown::hash_map::Entry::Vacant(slot) = entries.entry(TEST_FD) else {
+                panic!("private perf test slot already occupied");
+            };
+            slot.insert(output.clone());
+        }
 
         let result = {
             let _guard = crate::sync::PreemptIrqSaveGuard::new();
             super::perf_event_output(core::ptr::null_mut(), TEST_FD, 0, &[])
         };
         let after = Arc::strong_count(&event);
-        super::remove_perf_output_for_test(TEST_FD);
+        drop(control);
         drop(event);
+        assert!(
+            !table.lock_irqsave().contains_key(&TEST_FD),
+            "event close must retire its endpoint"
+        );
 
         result.expect("helper must reach the published BPF output endpoint");
         assert_eq!(

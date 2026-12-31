@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Readiness};
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -30,21 +30,13 @@ struct SyncobjFile {
     nonblocking: AtomicBool,
 }
 
-impl Pollable for SyncobjFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for SyncobjFile {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(&self, _sink: &mut dyn SharedRegistrationSink, _events: IoEvents) {
-        // Only sync_file descriptors expose changes in fence readiness.
     }
 }
 
 impl FileLike for SyncobjFile {
-    fn supports_epoll(&self) -> bool {
-        false
-    }
-
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::from(Errno::EBADF))
     }

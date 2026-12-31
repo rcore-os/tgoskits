@@ -7,6 +7,7 @@ use axfs_ng_vfs::{
     FileRangeOperation, FileTime, Location, Metadata, NodePermission, NodeType, PinnedLocation,
     PreallocationMode, TimeUpdate, VfsError, VfsResult,
 };
+use axpoll::{IoEvents, Query, Readiness};
 
 use crate::{
     fs_core::ReadDir,
@@ -219,6 +220,12 @@ impl OpenOptions {
 /// An opened file with a cursor for sequential I/O.
 pub struct File {
     inner: CoreFile,
+}
+
+impl Readiness for File {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.inner.poll_ready(q)
+    }
 }
 
 impl File {

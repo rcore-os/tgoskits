@@ -356,7 +356,7 @@ impl DeviceDriver for Random {
         Ok(crate::random::random_ioctl(current, cmd, arg)?)
     }
 
-    fn as_pollable(&self) -> Option<&dyn axpoll::Pollable> {
+    fn as_readiness(&self) -> Option<&dyn axpoll::Readiness> {
         Some(&crate::random::RandomReady)
     }
 

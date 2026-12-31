@@ -15,7 +15,7 @@ use core::{
 };
 
 use axfs_ng_vfs::DeviceId;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use linux_raw_sys::general::{ANON_INODE_FS_MAGIC, DMA_BUF_MAGIC, O_CLOEXEC, O_NONBLOCK};
 
 use super::card0::linux_poll_events;
@@ -184,6 +184,7 @@ pub(crate) unsafe extern "C" fn fget(fd: c_int) -> *mut AnonymousFile {
 }
 
 struct DrmFileDescription {
+    epoll_links: crate::file::EpollLinks,
     raw: *mut AnonymousFile,
     flags: AtomicU32,
 }
@@ -197,6 +198,7 @@ unsafe impl Sync for DrmFileDescription {}
 impl DrmFileDescription {
     fn pending() -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             raw: ptr::null_mut(),
             flags: AtomicU32::new(0),
         }
@@ -230,6 +232,10 @@ impl Drop for DrmFileDescription {
 }
 
 impl FileLike for DrmFileDescription {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         let raw = self.raw;
         if raw.is_null() {
@@ -406,8 +412,13 @@ impl FileLike for DrmFileDescription {
     }
 }
 
-impl Pollable for DrmFileDescription {
-    fn poll(&self) -> IoEvents {
+impl Readiness for DrmFileDescription {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        if q.is_registering()
+            && let Some(source) = self.events()
+        {
+            q.watch(super::drm_poll::subscribe(source), IoEvents::all());
+        }
         let raw = self.raw;
         if raw.is_null() {
             return IoEvents::ERR | IoEvents::HUP;
@@ -418,31 +429,5 @@ impl Pollable for DrmFileDescription {
         };
         // SAFETY: The wrapper retains the payload until the final release.
         linux_poll_events(unsafe { (poll.readiness)(raw) })
-    }
-
-    /// # Safety
-    /// Must be called in task or deferred context. The caller must guarantee `&self`
-    /// remains valid for the duration of the registration on `sink`.
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let Some(source) = self.events() else { return };
-        // SAFETY: Registration runs in task context and the file retains the source.
-        unsafe { sink.register_shared(super::drm_poll::subscribe(source), events) };
-    }
-
-    /// # Safety
-    /// Must be called in task or deferred context. The caller must guarantee `&self`
-    /// remains valid for the duration of the registration on `sink`.
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        let Some(source) = self.events() else { return };
-        // SAFETY: Registration runs in task context and the file retains the source.
-        unsafe { sink.register_exclusive(super::drm_poll::subscribe(source), events) };
     }
 }

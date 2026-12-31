@@ -1969,11 +1969,14 @@ mod tests {
         ));
         // Taking and abandoning a repair token must not silently discard it.
         drop(take_repair_candidates(usize::MAX));
+        let target_id = inner.id;
         drop(inner);
         assert!(weak.upgrade().is_some());
         for candidate in take_repair_candidates(usize::MAX) {
-            if candidate.0.id == weak.upgrade().unwrap().id {
+            if candidate.0.id == target_id {
                 candidate.retry().unwrap();
+            } else {
+                drop(candidate);
             }
         }
         let _ = reap_retired(usize::MAX);

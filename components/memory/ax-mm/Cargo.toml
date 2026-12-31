@@ -10,6 +10,9 @@ license.workspace = true
 [features]
 copy = ["page-table-generic/copy-from"]
 ipi = ["ax-irq/ipi"]
+# Test-only fault-injection hooks for kernel paging regressions (e.g. `arceos-cpu-tests`);
+# disabled in default production builds.
+fault-injection = []
 
 [dependencies]
 axklib.workspace = true

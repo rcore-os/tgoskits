@@ -7,7 +7,7 @@ use ax_driver::rknpu::{
 };
 use ax_mm::CpuSync;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use bytemuck::{AnyBitPattern, NoUninit};
 use dma_api::{ByteRange, CpuMemoryType};
 use linux_raw_sys::general::O_CLOEXEC;
@@ -177,6 +177,7 @@ fn open_card1_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dy
 }
 
 struct Card1File {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     owner: GemOwner,
     handles: Mutex<GemHandles>,
@@ -207,6 +208,7 @@ const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CO
 impl Card1File {
     fn new(base: KernelFile) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             owner: GemOwner::default(),
             handles: Mutex::new(GemHandles {
@@ -219,6 +221,10 @@ impl Card1File {
 }
 
 impl FileLike for Card1File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }
@@ -318,17 +324,10 @@ impl FileLike for Card1File {
     }
 }
 
-impl Pollable for Card1File {
+impl Readiness for Card1File {
     /// The engine is driven synchronously inside `ioctl`, so the fd is always ready.
-    fn poll(&self) -> IoEvents {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 
