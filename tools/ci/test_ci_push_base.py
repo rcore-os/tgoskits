@@ -142,7 +142,7 @@ class PushBaseTests(unittest.TestCase):
             (binaries / "gh").write_text(
                 '#!/bin/sh\ncase "$*" in\n'
                 '  *"/pulls"*) cat "$PR_FIXTURE" ;;\n'
-                '  *"/compare/"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf "%s\\n" "$COMPARE_BASE" ;;\n'
+                '  *"/compare/$COMPARE_TARGET...$HEAD_SHA"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf "%s\\n" "$COMPARE_BASE" ;;\n'
                 "  *) exit 1 ;;\nesac\n",
                 encoding="utf-8",
             )
@@ -171,6 +171,9 @@ class PushBaseTests(unittest.TestCase):
                 if name == "early":
                     previous_push = git("rev-parse", "HEAD")
             head = git("rev-parse", "HEAD")
+            git("switch", "dev")
+            git("commit", "--allow-empty", "-m", "advance dev")
+            advanced = git("rev-parse", "HEAD")
             request = {
                 "state": "open",
                 "head": {
@@ -182,7 +185,10 @@ class PushBaseTests(unittest.TestCase):
             }
             fixture = root / "pulls.json"
             for depth, request_state, compare_ok, before in (
-                (3, "current", True, previous_push),
+                (3, "current", False, previous_push),
+                (3, "advanced", True, previous_push),
+                (3, "advanced", False, previous_push),
+                (2, "advanced", True, previous_push),
                 (3, "none", True, "0" * 40),
                 (2, "none", True, previous_push),
                 (3, "none", False, previous_push),
@@ -206,6 +212,8 @@ class PushBaseTests(unittest.TestCase):
                     helper.parent.mkdir(parents=True)
                     shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
                     record = copy.deepcopy(request)
+                    if request_state == "advanced":
+                        record["base"]["sha"] = advanced
                     if request_state == "stale":
                         record["head"]["sha"] = previous_push
                     fixture.write_text(
@@ -227,6 +235,7 @@ class PushBaseTests(unittest.TestCase):
                         SINCE_SHA="",
                         PR_FIXTURE=str(fixture),
                         COMPARE_OK="1" if compare_ok else "0",
+                        COMPARE_TARGET="dev" if request_state == "none" else advanced,
                         COMPARE_BASE=base,
                         GITHUB_OUTPUT=str(output),
                     )
@@ -243,7 +252,7 @@ class PushBaseTests(unittest.TestCase):
                     self.assertEqual(outputs["save_cache"], "false")
                     since = outputs["since_ref"]
                     if request_state == "stale" or (
-                        request_state == "none" and (depth < 3 or not compare_ok)
+                        request_state in {"none", "advanced"} and (depth < 3 or not compare_ok)
                     ):
                         self.assertEqual(since, "")
                         impact = ci_impact.analyze_pull_request(checkout, since)

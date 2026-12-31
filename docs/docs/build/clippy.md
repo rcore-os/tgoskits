@@ -9,7 +9,7 @@ sidebar_label: "Clippy 检查"
 
 ## 1. 执行架构
 
-Clippy 先从 workspace metadata 选择 package，再将 package 的 target 与 feature 展开为独立 check；每个 check 最终以 `-D warnings` 执行。下图描述 `run_workspace_clippy_command()` 到进程执行器的调用关系。
+Clippy 先从 workspace metadata 选择 package，再将 package 的 target 与 feature 展开为独立 check。Clippy 检查使用 `-D warnings`，仅间接受影响的 OS 根包执行默认配置的 `cargo check`。下图描述 `run_workspace_clippy_command()` 到进程执行器的调用关系。
 
 ```mermaid
 flowchart TB
@@ -74,9 +74,13 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 |------|----------|------|
 | 全量 | `--all` 或不带任何参数 | 对全部 workspace 成员执行完整检查矩阵 |
 | 显式 | `--package <name>`（可多次） | 仅指定包，未知包名直接报错 |
-| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std`、`starry` 和 `starry` |
+| 增量 | `--since <git-ref>` | 直接变更包执行完整 Clippy，间接受影响的 `ax-std`、`starry` 和 `axplat-dyn-starry` 执行 `cargo check` |
 
-`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。Git 差异读取失败或遇到全局输入时，选择器按回退规则打印原因并全量检查。
+`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。`incremental_clippy_selections` 优先保留直接变更包的完整 Clippy 矩阵，即使该包也是受影响的 OS 根包。
+
+对仅间接受影响的根包，`expand_clippy_checks` 按 `docs.rs` 声明的目标逐个执行默认配置的 `cargo check`，未声明目标时按 Cargo 默认目标执行一次。这样可以发现默认配置下的接口不兼容。仅在其他 feature 或命名配置下出现的问题需要用 `--package` 或 `--all` 检查。
+
+遇到全局输入，或在启用 `--fallback-full` 时无法读取 Git 差异，选择器会打印原因并执行全量 Clippy。
 
 Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。CI 直接执行 `cargo xtask clippy --since "$SINCE_REF" --fallback-full` 在当前检出中验证基线及其与 `HEAD` 的共同祖先；历史超出范围或 force-push 断开历史时，记录原因并自动回退为全 workspace Clippy。
 
@@ -90,7 +94,7 @@ Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。CI 直
 
 ## 4. 检查展开
 
-`expand_clippy_checks` 对每个选中的 workspace package 按 (target × feature) 笛卡尔积展开：
+`expand_clippy_checks` 对需要完整 Clippy 的包按 (target × feature) 笛卡尔积展开：
 
 1. **target** 来自 `docs_rs_targets(package)`，从 docs.rs metadata 读取包声明支持的 target；为空时取单个 `None`（host target）。
 2. **feature** 取包 `Cargo.toml` 中除 `default` 外的全部 feature；`ax-std` 额外注入一个名为 `default` 的特殊 feature。
@@ -152,9 +156,9 @@ targets = ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-none-elf"]
 - Feature check：`clippy --no-deps -p <pkg> --no-default-features --features <feature>`；当 feature 为 `host-test` 时额外传入 `--tests`
 - Named configuration check：`clippy --no-deps -p <pkg> --features <feature-a>,<feature-b> --target <target>`，并注入配置声明的环境变量
 - `ax-std` default 特判：替换为 `--features std-compat,fs,net`
-- 所有 check 都带 `--no-deps`，避免依赖 crate 的告警污染结果
+- Integration 使用 `check -p <pkg>`，保留目标平台的构建参数
 - 有 target：追加 `--target <target>`
-- 固定尾部：`-- -D warnings`（任何告警即失败）
+- 只有 Clippy 命令使用 `--no-deps` 和 `-- -D warnings`
 
 `ProcessCargoRunner::run_clippy` 调用 `support::process::run_cargo_status_with_env`，把 `check.env` 中的环境变量传入子进程。
 
