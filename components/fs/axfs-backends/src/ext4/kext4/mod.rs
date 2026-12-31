@@ -122,6 +122,7 @@ impl ReadyVolume {
                 cached_writes: Default::default(),
                 this: weak.clone(),
                 root_flags,
+                mounts: Mutex::new_initialized(Weak::new()),
                 root: Mutex::new_initialized(None),
                 identities: Mutex::new_initialized(BTreeMap::new()),
             });
@@ -210,6 +211,7 @@ struct Ext4Filesystem {
     readonly: bool,
     this: Weak<Self>,
     root_flags: u32,
+    mounts: Mutex<Weak<lifecycle::MountLease>>,
     root: Mutex<Option<WeakDirEntry>>,
     identities: Mutex<BTreeMap<u32, Weak<Identity>>>,
 }
@@ -297,6 +299,10 @@ impl axfs_ng_vfs::CachedWriteAdmission for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn mount_lease(&self) -> Option<Arc<dyn axfs_ng_vfs::FilesystemMountLease>> {
+        Some(lifecycle::MountLease::acquire(self))
+    }
+
     fn cached_write_admission(&self) -> Option<&dyn axfs_ng_vfs::CachedWriteAdmission> {
         Some(self)
     }

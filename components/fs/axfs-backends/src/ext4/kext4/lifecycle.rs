@@ -12,7 +12,56 @@ use core::{
 use ::kext4::access::LiveTickets;
 use atomic_waker::AtomicWaker;
 use ax_block::os::sync::Mutex;
-use axfs_ng_vfs::{VfsError, VfsResult};
+use axfs_ng_vfs::{FilesystemMountLease, VfsError, VfsResult};
+
+use super::{Ext4Filesystem, wait};
+
+// VFS drops the final directory cache before this lease. The writeback
+// registry can still own dirty pages, and therefore the backing device.
+pub(super) struct MountLease(Arc<Ext4Filesystem>);
+
+impl MountLease {
+    pub(super) fn acquire(fs: &Ext4Filesystem) -> Arc<Self> {
+        let mut slot = fs.mounts.lock();
+        if let Some(current) = slot.upgrade() {
+            return current;
+        }
+        let lease = Arc::new(Self(fs.this.upgrade().expect("live filesystem owner")));
+        *slot = Arc::downgrade(&lease);
+        lease
+    }
+}
+
+impl core::fmt::Debug for MountLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MountLease").field(&self.0.id).finish()
+    }
+}
+
+impl FilesystemMountLease for MountLease {}
+
+impl Drop for MountLease {
+    fn drop(&mut self) {
+        let fs = &self.0;
+        // Serialize only with mount acquisition. A replacement generation
+        // installed before this destructor owns the still-live registry.
+        let slot = fs.mounts.lock();
+        if !core::ptr::eq(slot.as_ptr(), self) {
+            return;
+        }
+        if let Err(error) = fs.cache.retire_filesystem(fs.id) {
+            log::error!("kext4: final cache writeback failed: {error:?}");
+        }
+        // A full shutdown closes admission permanently. A detached filesystem
+        // may be mounted again, so drain earlier work without closing it.
+        if !fs.readonly
+            && let Err(error) = wait(fs.run_async(::kext4::Operation::Sync))
+            && error != VfsError::BadState
+        {
+            log::error!("kext4: final mount sync failed: {error:?}");
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
