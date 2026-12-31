@@ -144,7 +144,13 @@ pub(crate) fn kernel_aspace_initialized() -> bool {
     KERNEL_ASPACE.is_inited()
 }
 
-fn kernel_page_table_root() -> PhysAddr {
+/// Returns the physical root address of the permanent global kernel address space.
+///
+/// Unlike hardware register readers such as `ax_cpu::mmu::read_kernel_page_table()`,
+/// which return the calling CPU's active translation base (including any borrowed
+/// user MM on unified-root architectures like `x86_64` and `riscv64`), this always
+/// returns the permanent root owned by [`kernel_aspace`].
+pub fn kernel_page_table_root() -> PhysAddr {
     KERNEL_ASPACE.lock_irqsave().page_table_root()
 }
 
