@@ -9,19 +9,81 @@ use super::{
 };
 use crate::{BlockFilesystemType, fs};
 
+pub(super) enum Automount {
+    All,
+    RootOnly,
+    Only(String),
+}
+
+impl Automount {
+    pub(super) fn from_bootargs(args: Option<&str>) -> Self {
+        let mut policy = Self::All;
+        for arg in crate::bootargs::tokens(args.unwrap_or_default()) {
+            match arg.as_str() {
+                "--" => break,
+                "axfs.root_only" => return Self::RootOnly,
+                _ => {
+                    if let Some(path) = arg.strip_prefix("axfs.automount=") {
+                        policy = Self::Only(String::from(path));
+                    }
+                }
+            }
+        }
+        policy
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::RootOnly => false,
+            Self::Only(allowed) => path == allowed,
+        }
+    }
+}
+
 pub(super) fn mount_additional_partitions(
     root: &Location,
     disk: &DiscoveredDisk,
     root_partition_index: Option<usize>,
     automatic: AutomaticFilesystems,
+    policy: &Automount,
     owners: &mut Vec<Filesystem>,
 ) {
-    if disk.partitions.is_empty() {
+    mount_partitions(
+        root,
+        (disk.disk_index, &disk.partitions),
+        root_partition_index,
+        automatic,
+        policy,
+        owners,
+        |partition, kind| {
+            let descriptor = disk
+                .layout
+                .subregion(partition.info.region)
+                .map_err(crate::block_error_to_vfs_error)?;
+            let device = disk.identity.device_id(Some(partition.info.index))?;
+            fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind)?
+                .with_device(device)
+        },
+    );
+}
+
+fn mount_partitions(
+    root: &Location,
+    (disk_index, partitions): (usize, &[DetectedPartition]),
+    root_partition_index: Option<usize>,
+    automatic: AutomaticFilesystems,
+    policy: &Automount,
+    owners: &mut Vec<Filesystem>,
+    mut open: impl FnMut(&DetectedPartition, BlockFilesystemType) -> axfs_ng_vfs::VfsResult<Filesystem>,
+) {
+    if partitions.is_empty() || matches!(policy, Automount::RootOnly) {
         return;
     }
-
-    ensure_mountpoint_dir(root, "/boot");
-    for partition in &disk.partitions {
+    if policy.allows("/boot") {
+        ensure_mountpoint_dir(root, "/boot");
+    }
+    for partition in partitions {
         if Some(partition.info.index) == root_partition_index {
             continue;
         }
@@ -31,52 +93,26 @@ pub(super) fn mount_additional_partitions(
         else {
             continue;
         };
-        mount_single_partition(root, disk, partition, kind, owners);
-    }
-}
-
-fn mount_single_partition(
-    root: &Location,
-    disk: &DiscoveredDisk,
-    partition: &DetectedPartition,
-    kind: BlockFilesystemType,
-    owners: &mut Vec<Filesystem>,
-) {
-    let mount_path = mount_path_for_partition(&partition.info);
-    let description = describe_partition(disk.disk_index, partition);
-    let descriptor = match disk.layout.subregion(partition.info.region) {
-        Ok(descriptor) => descriptor,
-        Err(error) => {
-            warn!("failed to describe partition {description}: {error:?}");
-            return;
+        // Opening a writable filesystem can dirty it even without file I/O.
+        let path = mount_path_for_partition(&partition.info);
+        if !policy.allows(&path) {
+            continue;
         }
-    };
-    let filesystem = disk
-        .identity
-        .device_id(Some(partition.info.index))
-        .and_then(|device| {
-            fs::new_from_handle_with_kind(disk.handle.clone(), &descriptor, kind)?
-                .with_device(device)
-        });
-    match filesystem {
-        Ok(fs) => {
-            info!("  mounting partition {} at {}", description, mount_path);
-            let Some(mountpoint) = ensure_mountpoint_dir(root, &mount_path) else {
-                return;
-            };
-            match mountpoint.mount(&fs) {
-                Ok(_) => owners.push(fs),
-                Err(err) => warn!(
-                    "  failed to mount partition {} at {}: {err:?}",
-                    description, mount_path
-                ),
+        let description = describe_partition(disk_index, partition);
+        let fs = match open(partition, kind) {
+            Ok(fs) => fs,
+            Err(err) => {
+                warn!("failed to initialize filesystem for partition {description}: {err:?}");
+                continue;
             }
-        }
-        Err(err) => {
-            warn!(
-                "  failed to initialize filesystem for partition {}: {err:?}",
-                description
-            );
+        };
+        info!("  mounting partition {description} at {path}");
+        let Some(mountpoint) = ensure_mountpoint_dir(root, &path) else {
+            continue;
+        };
+        match mountpoint.mount(&fs) {
+            Ok(_) => owners.push(fs),
+            Err(err) => warn!("  failed to mount partition {description} at {path}: {err:?}"),
         }
     }
 }
@@ -130,7 +166,7 @@ fn create_transient_mountpoint_dir(
         })
 }
 
-pub(super) fn mount_path_for_partition(partition: &PartitionInfo) -> String {
+fn mount_path_for_partition(partition: &PartitionInfo) -> String {
     let name = partition
         .name
         .as_deref()
@@ -140,5 +176,63 @@ pub(super) fn mount_path_for_partition(partition: &PartitionInfo) -> String {
         String::from("/boot")
     } else {
         format!("/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockRegion, root::PartitionTableKind};
+
+    #[test]
+    fn automount_respects_kernel_options_and_preserves_userdata() {
+        let partitions = ["rootfs", "boot", "userdata"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| DetectedPartition {
+                info: PartitionInfo {
+                    index,
+                    table_kind: PartitionTableKind::Gpt,
+                    region: BlockRegion::new(index as u64 * 100, 100),
+                    name: Some(name.into()),
+                    part_uuid: None,
+                    bootable: false,
+                },
+                filesystem: Some(BlockFilesystemType::new("ext4")),
+            })
+            .collect::<Vec<_>>();
+        for (args, expected) in [
+            ("", &["boot", "userdata"][..]),
+            (
+                "-- axfs.root_only axfs.automount=/userdata",
+                &["boot", "userdata"],
+            ),
+            ("axfs.automount=/userdata -- init", &["userdata"]),
+            ("axfs.root_only", &[]),
+            ("axfs.automount=/userdata axfs.root_only", &[]),
+        ] {
+            let root = crate::test_memory::isolated_root();
+            let mut opened = Vec::new();
+            let mut owners = Vec::new();
+            mount_partitions(
+                &root,
+                (0, &partitions),
+                Some(0),
+                AutomaticFilesystems::All,
+                &Automount::from_bootargs(Some(args)),
+                &mut owners,
+                |partition, _| {
+                    opened.push(partition.info.name.clone().unwrap());
+                    Ok(crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+                },
+            );
+            assert_eq!(opened, expected, "{args}");
+            assert_eq!(owners.len(), expected.len(), "{args}");
+            for name in expected.iter().rev() {
+                let mounted = root.lookup_no_follow(name).unwrap();
+                assert!(mounted.is_root_of_mount(), "{args}: {name}");
+                mounted.unmount().unwrap();
+            }
+        }
     }
 }

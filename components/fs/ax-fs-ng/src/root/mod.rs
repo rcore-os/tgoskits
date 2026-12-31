@@ -27,7 +27,7 @@ pub use grow::host_test;
 
 pub use self::cmdline::{RootAction, RootRequest, RootSelector};
 use self::{
-    automount::{ensure_mountpoint_dir_result, mount_additional_partitions},
+    automount::{Automount, ensure_mountpoint_dir_result, mount_additional_partitions},
     cmdline::{root_is_readonly, root_value},
     probe::{collect_disks, collect_root_candidates, partition_info_from_volume},
     selector::select_root_candidate,
@@ -625,15 +625,19 @@ fn prepare_root(
         context.root_dir().mountpoint().set_readonly(true)?;
     }
     let mut owners = alloc::vec![filesystem];
-    mount_additional_partitions(
-        context.root_dir(),
-        &selected,
-        selected_partition,
-        automatic,
-        &mut owners,
-    );
-    for disk in &disks {
-        mount_additional_partitions(context.root_dir(), disk, None, automatic, &mut owners);
+    let policy = Automount::from_bootargs(bootargs);
+    // Only the root disk has an already mounted partition to skip.
+    for (disk, skip) in core::iter::once((&selected, selected_partition))
+        .chain(disks.iter().map(|disk| (disk, None)))
+    {
+        mount_additional_partitions(
+            context.root_dir(),
+            disk,
+            skip,
+            automatic,
+            &policy,
+            &mut owners,
+        );
     }
     Ok(PreparedRoot {
         owners,
@@ -1037,8 +1041,8 @@ mod tests {
     #[cfg(feature = "native-block")]
     use super::probe::{axtest_protected_regions, collect_partitions, read_filesystem_uuid};
     use super::{
-        automount::mount_path_for_partition, cmdline::parse_sd_like,
-        probe::collect_device_root_candidates, selector::select_default_root,
+        cmdline::parse_sd_like, probe::collect_device_root_candidates,
+        selector::select_default_root,
     };
     use crate::block::FsBlockDevice;
     #[cfg(feature = "native-block")]
@@ -1631,17 +1635,6 @@ mod tests {
         }
     }
 
-    fn gpt_partition_info(name: &str) -> PartitionInfo {
-        PartitionInfo {
-            index: 0,
-            table_kind: PartitionTableKind::Gpt,
-            region: BlockRegion::new(0, 100),
-            name: Some(name.to_string()),
-            part_uuid: None,
-            bootable: false,
-        }
-    }
-
     /// Resolves identities through production discovery and candidate building,
     /// isolates bad media/partition reads, and rejects missing/duplicate roots.
     #[cfg(feature = "native-block")]
@@ -1894,18 +1887,6 @@ mod tests {
         assert_eq!(region.start_lba, 2_099_200);
         assert_eq!(region.end_lba, 2_099_456);
         assert_eq!(region.num_blocks(), 256);
-    }
-
-    #[test]
-    fn additional_partition_mount_paths_preserve_userdata_overlay_path() {
-        assert_eq!(
-            mount_path_for_partition(&gpt_partition_info("userdata")),
-            "/userdata"
-        );
-        assert_eq!(
-            mount_path_for_partition(&gpt_partition_info("boot")),
-            "/boot"
-        );
     }
 
     #[test]

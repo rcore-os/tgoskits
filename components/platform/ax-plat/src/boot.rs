@@ -107,6 +107,12 @@ pub trait BootIf {
         None
     }
 
+    /// Returns the raw bytes of the platform's validated flattened device tree,
+    /// if present.
+    fn fdt_bytes() -> Option<&'static [u8]> {
+        None
+    }
+
     /// Returns entropy captured by the platform during boot, if available.
     fn boot_entropy() -> Option<[u8; 32]> {
         None

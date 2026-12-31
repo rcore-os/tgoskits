@@ -303,22 +303,15 @@ impl HandoffPageTable {
         let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
         {
             let mut kernel = kernel_aspace().lock_irqsave();
-            // A flat kernel address space reports [0, usize::MAX), while a
-            // page table only represents the architecture's valid root window.
-            // Copy every root entry through that window instead of asking the
-            // table to walk a range that crosses root-table boundaries.
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
             let width = PageTableRef::valid_bits();
-            let window = if width >= usize::BITS as usize {
-                usize::MAX
-            } else {
-                1usize << width
-            };
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
             table
-                .clone_missing_root_entries_from(
-                    kernel.page_table_mut(),
-                    VirtAddr::from_usize(0),
-                    window,
-                )
+                .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
                 .map_err(|error| match error {
                     PagingError::NoMemory => MmError::NoMemory,
                     _ => MmError::BadState("cannot copy terminal kernel mappings"),

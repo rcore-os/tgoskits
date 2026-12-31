@@ -33,7 +33,7 @@ use alloc::{
 
 #[cfg(feature = "graphics")]
 use ax_graphics::render::{BusIdentity, GpuIdentity, PciIdentity};
-use axfs_ng_vfs::{Filesystem, MetadataUpdate, NodeOps, VfsError, VfsResult};
+use axfs_ng_vfs::{Filesystem, MetadataUpdate, NodeOps, OpenAccess, VfsError, VfsResult};
 
 use crate::{
     namespace::{NetNamespace, NetNamespaceView, ROOT_NET_NS},
@@ -50,7 +50,8 @@ use super::static_dir::{StaticDir, StaticEntry, make_entry, mode};
 #[cfg(any(feature = "graphics", feature = "input"))]
 use crate::pseudofs::SimpleSymlink;
 use crate::pseudofs::{
-    DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFileOps, SimpleFs,
+    DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile,
+    SimpleFileOps, SimpleFs, SpecialFsFile,
 };
 
 macro_rules! sysfs_entry {
@@ -193,6 +194,10 @@ fn builder(fs: Arc<SimpleFs>, view: NetNamespaceView) -> DirMaker {
     // minor) tuple back to a sysfs path.  libinput calls that function
     // when verifying an fd and its udev device refer to the same node.
     root.add("dev", dev_directory(fs.clone(), block.devnum));
+    // /sys/firmware — mirrors Linux drivers/base/firmware.c (`firmware_kobj`).
+    // Always present; `/sys/firmware/fdt` is added only when the platform
+    // supplies a validated boot FDT blob.
+    root.add("firmware", firmware_directory(fs.clone()));
     root.add("kernel", {
         let mut kernel = DirSchema::new();
         kernel.add(
@@ -215,6 +220,55 @@ fn builder(fs: Arc<SimpleFs>, view: NetNamespaceView) -> DirMaker {
         SimpleDir::new_maker(fs.clone(), Arc::new(fs_dir))
     });
     SimpleDir::new_maker(fs.clone(), Arc::new(root))
+}
+
+fn firmware_directory(fs: Arc<SimpleFs>) -> DirMaker {
+    firmware_directory_with(fs, ax_plat::boot::fdt_bytes())
+}
+
+fn firmware_directory_with(fs: Arc<SimpleFs>, fdt: Option<&'static [u8]>) -> DirMaker {
+    let mut firmware = DirSchema::new();
+    if let Some(bytes) = fdt {
+        firmware.add("fdt", sysfs_fdt_file(fs.clone(), bytes));
+    }
+    SimpleDir::new_maker(fs, Arc::new(firmware))
+}
+
+struct SysfsFdtFile {
+    bytes: &'static [u8],
+}
+
+impl DirectRwFsFileOps for SysfsFdtFile {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        // Match Linux kernfs_fop_open(): opening a read-only sysfs binary
+        // attribute for writing fails with EACCES even for CAP_DAC_OVERRIDE.
+        if access.contains(OpenAccess::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(None)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        if offset >= self.bytes.len() as u64 {
+            return Ok(0);
+        }
+        let remaining = &self.bytes[offset as usize..];
+        let read = remaining.len().min(buf.len());
+        buf[..read].copy_from_slice(&remaining[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::PermissionDenied)
+    }
+}
+
+fn sysfs_fdt_file(fs: Arc<SimpleFs>, bytes: &'static [u8]) -> Arc<SpecialFsFile<SysfsFdtFile>> {
+    // Match Linux drivers/of/fdt.c BIN_ATTR_SIMPLE_ADMIN_RO(fdt):
+    // mode 0400, root:root, fixed st_size equal to the DTB totalsize.
+    let file = SpecialFsFile::new_regular_with_perm(fs, SysfsFdtFile { bytes }, mode(0o400));
+    file.set_fixed_size(bytes.len() as u64);
+    file
 }
 
 fn dev_directory(fs: Arc<SimpleFs>, block: DirMaker) -> DirMaker {
@@ -1077,4 +1131,79 @@ fn platform_drm_directory(fs: Arc<SimpleFs>) -> DirMaker {
         entries.add(name, sysfs_link(fs.clone(), move || Ok(target.to_owned())));
     }
     SimpleDir::new_maker(fs, Arc::new(entries))
+}
+
+#[cfg(all(test, not(axtest)))]
+mod host_tests {
+    use alloc::{vec, vec::Vec};
+
+    use axfs_ng_vfs::{Mountpoint, OpenAccess, VfsDomain, VfsError};
+
+    use super::{SimpleFs, firmware_directory_with};
+
+    static SAMPLE_FDT: &[u8] = &[
+        0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x28, // magic + totalsize (40)
+        0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x28, // off_dt_struct + off_dt_strings
+        0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11, // off_mem_rsvmap + version
+        0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, // last_comp_version + boot_cpuid
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // size_dt_strings + size_dt_struct
+    ];
+
+    #[test]
+    fn sysfs_firmware_exposes_admin_readonly_fdt_when_present() {
+        let domain = VfsDomain::new();
+        let fs = SimpleFs::new_with(&domain, "sysfs-fdt".into(), 0x6265_6572, |fs| {
+            firmware_directory_with(fs, Some(SAMPLE_FDT))
+        });
+        let root = Mountpoint::new_root(&fs).root_location();
+        let read = domain.read_namespace();
+        let entry = root.lookup_no_follow_in(read.access(), "fdt").unwrap();
+        let metadata = entry.metadata().unwrap();
+        assert_eq!(metadata.mode.bits(), 0o400);
+        assert_eq!(metadata.uid, 0);
+        assert_eq!(metadata.gid, 0);
+        assert_eq!(metadata.size, SAMPLE_FDT.len() as u64);
+
+        let file = entry.entry().as_file().unwrap();
+        assert_eq!(file.len().unwrap(), SAMPLE_FDT.len() as u64);
+        assert!(matches!(
+            file.open(OpenAccess::WRITE),
+            Err(VfsError::PermissionDenied)
+        ));
+        assert!(matches!(
+            file.open(OpenAccess::READ | OpenAccess::WRITE),
+            Err(VfsError::PermissionDenied)
+        ));
+        assert!(file.open(OpenAccess::READ).unwrap().is_none());
+
+        let mut head = [0u8; 8];
+        assert_eq!(file.read_at(&mut head, 0).unwrap(), 8);
+        assert_eq!(&head, &SAMPLE_FDT[..8]);
+
+        let mut tail = vec![0u8; SAMPLE_FDT.len()];
+        assert_eq!(file.read_at(&mut tail, 8).unwrap(), SAMPLE_FDT.len() - 8);
+        assert_eq!(&tail[..SAMPLE_FDT.len() - 8], &SAMPLE_FDT[8..]);
+        assert_eq!(file.read_at(&mut head, SAMPLE_FDT.len() as u64).unwrap(), 0);
+
+        let mut empty = Vec::new();
+        assert_eq!(file.read_at(&mut empty, 0).unwrap(), 0);
+        assert!(matches!(
+            file.write_at(b"x", 0),
+            Err(VfsError::PermissionDenied)
+        ));
+    }
+
+    #[test]
+    fn sysfs_firmware_omits_fdt_when_platform_has_none() {
+        let domain = VfsDomain::new();
+        let fs = SimpleFs::new_with(&domain, "sysfs-no-fdt".into(), 0x6265_6572, |fs| {
+            firmware_directory_with(fs, None)
+        });
+        let root = Mountpoint::new_root(&fs).root_location();
+        let read = domain.read_namespace();
+        assert!(matches!(
+            root.lookup_no_follow_in(read.access(), "fdt"),
+            Err(VfsError::NotFound)
+        ));
+    }
 }

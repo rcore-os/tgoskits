@@ -39,6 +39,13 @@ impl BootIf for BootResources {
         CACHED_FDT.as_ref()
     }
 
+    fn fdt_bytes() -> Option<&'static [u8]> {
+        static CACHED_FDT_BYTES: LazyLock<Option<&'static [u8]>> =
+            LazyLock::new(somehal::fdt_bytes);
+        BOOTARG.get()?;
+        *CACHED_FDT_BYTES
+    }
+
     fn boot_entropy() -> Option<[u8; 32]> {
         somehal::boot_entropy()
     }
