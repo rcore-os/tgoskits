@@ -27,6 +27,9 @@ mod array;
 mod common;
 mod dbox;
 mod def;
+#[cfg(all(feature = "host-test", not(target_os = "none")))]
+#[doc(hidden)]
+pub mod host;
 mod mapping;
 mod owned;
 #[cfg(feature = "pool")]

@@ -3686,6 +3686,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "dwmac"
 version = "0.1.0"
 dependencies = [
+ "ax-runtime",
  "dma-api",
  "log",
  "mbarrier",
@@ -5938,6 +5939,7 @@ dependencies = [
 name = "motorcomm-yt6801"
 version = "0.1.0"
 dependencies = [
+ "ax-runtime",
  "dma-api",
  "log",
  "mbarrier",
@@ -7657,7 +7659,7 @@ dependencies = [
 name = "realtek-rtl8125"
 version = "0.3.3"
 dependencies = [
- "ax-crate-interface",
+ "ax-runtime",
  "ax-sync",
  "dma-api",
  "log",

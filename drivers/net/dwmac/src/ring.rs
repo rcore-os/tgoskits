@@ -399,6 +399,7 @@ fn ring_range_valid(base: u64, ring_size: usize, desc_bytes: usize, dma_mask: u6
 
 #[cfg(test)]
 mod tests {
+    extern crate ax_runtime as _;
     use super::*;
 
     #[test]
@@ -473,89 +474,10 @@ mod tests {
 
     #[test]
     fn ring_drop_retains_exposed_descriptors_until_stop_is_confirmed() {
-        use alloc::alloc::{alloc_zeroed, dealloc};
-        use core::{
-            alloc::Layout,
-            ptr::NonNull,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
+        use dma_api::host::CountingDma;
 
-        use dma_api::{
-            DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
-            DmaError, DmaMapHandle, DmaOp,
-        };
-
-        struct CountingDma(AtomicUsize);
-
-        impl CountingDma {
-            fn live(&self) -> usize {
-                self.0.load(Ordering::Acquire)
-            }
-        }
-
-        impl DmaOp for CountingDma {
-            fn page_size(&self) -> usize {
-                4096
-            }
-
-            unsafe fn alloc_contiguous(
-                &self,
-                _constraints: DmaConstraints,
-                layout: Layout,
-            ) -> Option<DmaAllocHandle> {
-                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-                Some(unsafe {
-                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-                })
-            }
-
-            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-            }
-
-            unsafe fn alloc_coherent(
-                &self,
-                _constraints: DmaConstraints,
-                layout: Layout,
-            ) -> Option<DmaAllocHandle> {
-                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-                self.0.fetch_add(1, Ordering::AcqRel);
-                Some(unsafe {
-                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-                })
-            }
-
-            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-                Ok(())
-            }
-
-            unsafe fn map_streaming(
-                &self,
-                _constraints: DmaConstraints,
-                addr: NonNull<u8>,
-                size: NonZeroUsize,
-                _direction: DmaDirection,
-            ) -> Result<DmaMapHandle, DmaError> {
-                let layout = Layout::from_size_align(size.get(), 1)?;
-                Ok(unsafe {
-                    DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
-                })
-            }
-
-            unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-        }
-
-        static DMA: CountingDma = CountingDma(AtomicUsize::new(0));
-        let dma = DeviceDma::new(
-            DmaDeviceInfo::new(
-                DmaDomainId::Direct,
-                DmaCoherency::Coherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &DMA,
-        );
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
 
         let before = DMA.live();
 

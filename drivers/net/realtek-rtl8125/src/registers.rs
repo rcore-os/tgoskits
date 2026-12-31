@@ -595,9 +595,23 @@ impl Regs {
     }
 }
 
-pub(crate) const fn chip_cmd_dma_stopped(cmd: u8) -> bool {
+const fn chip_cmd_dma_stopped(cmd: u8) -> bool {
     let busy = CHIP_CMD::RESET::SET.value
         | CHIP_CMD::RX_ENABLE::SET.value
         | CHIP_CMD::TX_ENABLE::SET.value;
     cmd != u8::MAX && cmd & busy == 0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chip_cmd_stop_check_rejects_reset_enable_bits_and_bus_fault() {
+        use super::{CHIP_CMD, chip_cmd_dma_stopped};
+
+        assert!(chip_cmd_dma_stopped(0));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RESET::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::TX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(u8::MAX));
+    }
 }

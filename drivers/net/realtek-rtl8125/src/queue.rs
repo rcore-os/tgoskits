@@ -581,91 +581,18 @@ fn drop_ring<D: dma_api::DmaPod>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        alloc::{alloc_zeroed, dealloc},
-        sync::Arc,
-    };
-    use core::{
-        alloc::Layout,
-        mem::ManuallyDrop,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    extern crate ax_runtime as _;
+    use alloc::sync::Arc;
+    use core::mem::ManuallyDrop;
 
     use ax_sync::RawSpinLock;
-    use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
-    };
+    use dma_api::host::CountingDma;
     use rdif_eth::{QueueStopState, TxNotify};
 
     use super::{
         QUEUE_SIZE, QueueStart, QueueStartState, RingKind, TxNotificationState, drop_ring,
     };
     use crate::descriptor::RxDesc;
-
-    struct CountingDma(AtomicUsize);
-
-    impl CountingDma {
-        fn live(&self) -> usize {
-            self.0.load(Ordering::Acquire)
-        }
-    }
-
-    impl DmaOp for CountingDma {
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        unsafe fn alloc_contiguous(
-            &self,
-            _constraints: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe {
-                DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-            })
-        }
-
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-        }
-
-        unsafe fn alloc_coherent(
-            &self,
-            _constraints: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            self.0.fetch_add(1, Ordering::AcqRel);
-            Some(unsafe {
-                DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-            })
-        }
-
-        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-            Ok(())
-        }
-
-        unsafe fn map_streaming(
-            &self,
-            _constraints: DmaConstraints,
-            addr: NonNull<u8>,
-            size: NonZeroUsize,
-            _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            let layout = Layout::from_size_align(size.get(), 1)?;
-            Ok(unsafe {
-                DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
-            })
-        }
-
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-    }
 
     fn new_queue_start() -> QueueStart {
         Arc::new(RawSpinLock::new(QueueStartState::default()))
@@ -685,15 +612,8 @@ mod tests {
 
     #[test]
     fn drop_ring_frees_prestart_ring_and_clears_staged_base() {
-        static DMA: CountingDma = CountingDma(AtomicUsize::new(0));
-        let dma = DeviceDma::new(
-            DmaDeviceInfo::new(
-                DmaDomainId::Direct,
-                DmaCoherency::Coherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &DMA,
-        );
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
         let before = DMA.live();
         let start = new_queue_start();
         let stop = QueueStopState::new();
@@ -718,15 +638,8 @@ mod tests {
 
     #[test]
     fn drop_ring_retains_started_ring_until_stop_is_confirmed() {
-        static DMA: CountingDma = CountingDma(AtomicUsize::new(0));
-        let dma = DeviceDma::new(
-            DmaDeviceInfo::new(
-                DmaDomainId::Direct,
-                DmaCoherency::Coherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &DMA,
-        );
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
         let before = DMA.live();
 
         // Started ring without stop proof must remain allocated.
