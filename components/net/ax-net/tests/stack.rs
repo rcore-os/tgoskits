@@ -157,6 +157,36 @@ fn loopback(stack: &mut Stack) {
 
 #[cfg(feature = "tcp")]
 #[test]
+fn passive_open_copies_listener_options_on_the_final_ack() {
+    let mut stack = Stack::new(Config::default());
+    let listener = stack.open(Kind::Tcp, false).unwrap();
+    let local = stack.bind(listener, SocketAddr::new(LOCAL, 8080)).unwrap();
+    stack.listen(listener, 1).unwrap();
+    let client = stack.open(Kind::Tcp, false).unwrap();
+    stack.connect(client, LOCAL, local).unwrap();
+    for _ in 0..2 {
+        let packet = stack.pop_packet().unwrap();
+        stack.ingress(&packet).unwrap();
+    }
+    assert_eq!(stack.accept(listener), Err(Error::WouldBlock));
+    let mut opts = *stack.options(listener).unwrap();
+    opts.ttl = 37;
+    opts.keep_idle_ms = 30_000;
+    stack.set_options(listener, opts).unwrap();
+    let ack = stack.pop_packet().unwrap();
+    stack.ingress(&ack).unwrap();
+    opts.ttl = 42;
+    opts.keep_idle_ms = 60_000;
+    stack.set_options(listener, opts).unwrap();
+    let child = stack.accept(listener).unwrap();
+    let inherited = stack.options(child).unwrap();
+    assert_eq!(inherited.ttl, 37);
+    assert_eq!(inherited.keep_idle_ms, 30_000);
+    assert!(!inherited.keepalive);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
 fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     use std::sync::Arc;
 
@@ -812,4 +842,68 @@ fn tcp_ack_clock_pairs_stream_segments_and_cancels_on_reply() {
     loopback(&mut s);
     assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
     assert_eq!(s.next_deadline(), None);
+}
+
+#[cfg(all(feature = "ipv6", feature = "icmp", feature = "raw"))]
+#[test]
+fn unknown_protocol_reports_the_offending_field_unless_consumed_by_raw() {
+    use etherparse::{IpNumber, Ipv4Header, Ipv6Header};
+
+    let mut v4 = Ipv4Header::new(3, 64, IpNumber(253), [192, 0, 2, 1], [192, 0, 2, 2]).unwrap();
+    v4.header_checksum = v4.calc_header_checksum();
+    let mut v6 = Ipv6Header {
+        source: "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+        destination: "2001:db8::2"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+        next_header: IpNumber(253),
+        hop_limit: 64,
+        payload_length: 3,
+        ..Default::default()
+    };
+    let plain = v6.to_bytes().to_vec();
+    v6.next_header = IpNumber(60);
+    v6.payload_length += 8;
+    let mut extended = v6.to_bytes().to_vec();
+    extended.extend([253, 0, 0, 0, 0, 0, 0, 0]);
+
+    for (mut packet, header, code, pointer) in [
+        (v4.to_bytes().to_vec(), 20, [3, 2], 0u32),
+        (plain, 40, [4, 1], 6),
+        (extended, 40, [4, 1], 40),
+    ] {
+        packet.extend(b"abc");
+        let mut stack = Stack::new(Config::default());
+        assert_eq!(stack.ingress(&packet), Err(Error::Unsupported));
+        let reply = stack.pop_packet().unwrap();
+        assert_eq!(&reply[header..header + 2], &code);
+        assert_eq!(&reply[header + 4..header + 8], &pointer.to_be_bytes());
+        assert_eq!(&reply[header + 8..], packet);
+
+        let raw = stack.open(Kind::Raw(253), header == 40).unwrap();
+        stack.ingress(&packet).unwrap();
+        let mut buf = [0; 64];
+        let len = stack.peek(raw, &mut buf).unwrap().len;
+        assert_eq!(&buf[..len], if header == 40 { b"abc" } else { &packet[..] });
+        assert!(stack.pop_packet().is_none());
+    }
+
+    let mut stack = Stack::new(Config::default());
+    v6.next_header = IpNumber(59);
+    v6.payload_length = 0;
+    stack.ingress(&v6.to_bytes()).unwrap();
+    assert!(stack.pop_packet().is_none());
+    v6.next_header = IpNumber(255);
+    assert_eq!(stack.ingress(&v6.to_bytes()), Err(Error::Unsupported));
+    let reply = stack.pop_packet().unwrap();
+    assert_eq!(&reply[40..42], &[4, 1]);
+    assert_eq!(&reply[44..48], &6u32.to_be_bytes());
+    v6.destination[0] = 0xff;
+    v6.next_header = IpNumber(253);
+    assert_eq!(stack.ingress(&v6.to_bytes()), Err(Error::Unsupported));
+    assert!(stack.pop_packet().is_none());
 }

@@ -19,6 +19,8 @@ sidebar_label: "测试与限制"
 
 裸机最小配置可用 `cargo check -p ax-net --target thumbv7em-none-eabi --no-default-features --features ipv4,udp` 检查。目标程序仍需提供分配器。编译通过不能证明峰值堆占用或真实中断时延。
 
+`stack.rs` 在 SYN 到达后和最终 ACK 到达后分别修改监听选项，用两个不同的值检查子连接继承的时机。原始套接字测试还会发送带扩展首部的 IPv6 包，核对未知协议错误指向的字段偏移。匹配的原始套接字接管未知协议时，协议核不再回复该错误。IPv4 交付完整 IP 包，IPv6 从上层协议首部开始交付。
+
 ### 1.2 Starry 系统测试
 
 执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/linux-net`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下十一个程序各自的执行结果。
@@ -44,6 +46,7 @@ sidebar_label: "测试与限制"
 | `host-network/src/main.c` 的 `stream`、`local_record_buffers` 和 `peer_reset` | 双栈握手前后读取快速确认模式，设置 0、1 和 2。Unix 数据报和有序分组检验单条发送边界、窥读期间的背压、读后恢复和错误只取一次 | 确认包的发送时机另用 `ax-net` 的虚拟时钟验证 |
 | `host-network/src/datagram.c` | 未连接 UDP 关闭的错误和就绪位、半关闭前后到达的数据报、空队列阻塞与非阻塞差异。子网络空间修改回环 MTU，核对极值、地址移除与恢复、父空间原值 | MTU 的收发断言使用 IPv4 |
 | `host-network/src/linger.c` | 选项长度、开关和秒数回读，零秒复位、已关闭写端时的 EOF、正值下阻塞和非阻塞连接的 EOF | 未测量等待超时，也未模拟进程退出时的最后释放 |
+| `host-network/src/main.c` 的 `stream` 和 `ipv6_control` | 双栈监听端在连接入队后修改选项，分别用 `accept`、`accept4` 检查两个子连接的独立状态。原始套接字和 UDP 端点同时接收一份 IPv6 数据报 | 握手中的选项变更由协议核测试控制时序 |
 | `host-network/src/splice.c` | 空管道非阻塞错误、UDP 跨页追加与剩余长度，改写管道后 TCP 和 UDP 对端仍收到旧数据 | 字节内容不能证明页引用身份。后者由 `pipe.rs` 中的 `splice_shares_only_the_accepted_prefix_and_keeps_it_immutable` 检查 |
 | `host-network/src/snmp.c` | 对比两片重组前后计数，关闭 UDP 端口后核对 ICMP 和 `NoPorts` 的增量 | 正常收包时 `MemErrors` 不变。分配失败由 `ax-net/src/snmp.rs` 中的测试构造 |
 | `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |

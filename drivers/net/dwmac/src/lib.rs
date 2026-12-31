@@ -640,7 +640,10 @@ mod tests {
                 regs.write(DMA_BUS_MODE, 0);
             });
         };
-        assert_eq!(control.poll_shutdown(0).unwrap(), core::task::Poll::Ready(()));
+        assert_eq!(
+            control.poll_shutdown(0).unwrap(),
+            core::task::Poll::Ready(())
+        );
         assert_eq!(regs.read_mac_addr0(), mac);
         assert_eq!(regs.read(DMA_CHAN0_INTR_ENA), 0);
         assert_eq!(regs.read(DMA_CHAN0_TX_CONTROL) & DMA_CONTROL_ST, 0);

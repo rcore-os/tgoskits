@@ -31,6 +31,8 @@ pub(super) struct Frame<'a> {
     pub src: IpAddr,
     pub dst: IpAddr,
     pub proto: u8,
+    /// Offset of the field naming the upper-layer protocol, including extension headers.
+    pub protocol_offset: usize,
     pub body: &'a [u8],
     pub packet: &'a [u8],
     pub(super) fragment: Option<(u32, usize, bool, usize)>,
@@ -83,6 +85,7 @@ fn parse_ip(p: &[u8], quoted: bool) -> R<Frame<'_>> {
                 src,
                 dst,
                 proto: p[9],
+                protocol_offset: 9,
                 body: &p[n..end],
                 packet: &p[..end],
                 fragment: (flags & 0x3fff != 0).then_some((
@@ -116,6 +119,7 @@ fn parse_ip(p: &[u8], quoted: bool) -> R<Frame<'_>> {
                         bits & 1 != 0,
                         prev,
                     ));
+                    prev = n;
                     proto = ext[0];
                     n += 8;
                     break;
@@ -131,6 +135,7 @@ fn parse_ip(p: &[u8], quoted: bool) -> R<Frame<'_>> {
                 src: h.source().into(),
                 dst: h.destination().into(),
                 proto,
+                protocol_offset: prev,
                 packet,
                 body: packet.get(n..).ok_or(Error::Invalid)?,
                 fragment,

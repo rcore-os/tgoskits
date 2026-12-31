@@ -114,6 +114,26 @@ pub enum Congestion {
     Cubic,
 }
 
+/// Additional endpoint policy for hosts with a sockets API. These values
+/// travel with a passive open, without requiring a waiter or an OS clock.
+#[cfg(feature = "socket")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketPolicy {
+    pub send_timeout: core::time::Duration,
+    pub receive_timeout: core::time::Duration,
+    pub bound_interface: Option<route::InterfaceId>,
+    pub broadcast: bool,
+    pub linger: bool,
+    pub linger_secs: u32,
+    pub ipv4_packet_info: bool,
+    pub ipv4_ttl: bool,
+    pub ipv4_tos: bool,
+    pub ipv6_packet_info: bool,
+    pub ipv6_hop_limit: bool,
+    pub ipv6_traffic_class: bool,
+    pub timestamp: bool,
+}
+
 #[derive(Clone, Debug, Copy)]
 pub struct Options {
     pub v6_only: bool,
@@ -126,10 +146,14 @@ pub struct Options {
     pub pmtudisc: u8,
     pub recv_errors: bool,
     pub recv_errors_v6: bool,
+    #[cfg(feature = "socket")]
+    pub socket: SocketPolicy,
     pub recv_buf: usize,
     pub send_buf: usize,
     #[cfg(feature = "tcp")]
-    pub keepalive_ms: Option<u64>,
+    pub keepalive: bool,
+    #[cfg(feature = "tcp")]
+    pub keep_idle_ms: u64,
     #[cfg(feature = "tcp")]
     pub congestion: Congestion,
     #[cfg(feature = "tcp")]
@@ -153,10 +177,14 @@ impl Default for Options {
             pmtudisc: 0,
             recv_errors: false,
             recv_errors_v6: false,
+            #[cfg(feature = "socket")]
+            socket: SocketPolicy::default(),
             recv_buf: 262144,
             send_buf: 262144,
             #[cfg(feature = "tcp")]
-            keepalive_ms: None,
+            keepalive: false,
+            #[cfg(feature = "tcp")]
+            keep_idle_ms: 7_200_000,
             #[cfg(feature = "tcp")]
             congestion: Congestion::Cubic,
             #[cfg(feature = "tcp")]
@@ -635,7 +663,7 @@ impl Stack {
             return Err(Error::Invalid);
         }
         #[cfg(feature = "tcp")]
-        if opts.keepalive_ms == Some(0) || opts.keep_interval_ms == 0 || opts.keep_probes == 0 {
+        if opts.keep_idle_ms == 0 || opts.keep_interval_ms == 0 || opts.keep_probes == 0 {
             return Err(Error::Invalid);
         }
         #[cfg(feature = "tcp")]
@@ -645,8 +673,10 @@ impl Stack {
             return Err(Error::Invalid);
         }
         #[cfg(feature = "tcp")]
-        if opts.keepalive_ms != s.opts.keepalive_ms {
-            s.tcp.keep = opts.keepalive_ms.map(|ms| now.saturating_add(ms));
+        if opts.keepalive != s.opts.keepalive || opts.keep_idle_ms != s.opts.keep_idle_ms {
+            s.tcp.keep = opts
+                .keepalive
+                .then(|| now.saturating_add(opts.keep_idle_ms));
         }
         #[cfg(feature = "tcp")]
         s.tcp.timeout(opts.user_timeout_ms);
@@ -1021,7 +1051,7 @@ impl Stack {
                     f,
                     SocketAddr::new(f.src, 0),
                     SocketAddr::new(f.dst, 0),
-                    f.packet,
+                    if s.v6 { f.body } else { f.packet },
                 )
                 .is_ok()
                 {
@@ -1253,8 +1283,14 @@ impl Stack {
                 }
                 Ok(())
             }
+            59 if f.src.is_ipv6() => Ok(()), // No Next Header
             _ if raw => Ok(()),
-            _ => Err(Error::Unsupported),
+            _ => {
+                if cfg!(feature = "icmp") && !broadcast && !f.dst.is_multicast() {
+                    self.unknown_protocol(f)?;
+                }
+                Err(Error::Unsupported)
+            }
         }
     }
 

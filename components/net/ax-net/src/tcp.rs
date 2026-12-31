@@ -1338,6 +1338,27 @@ impl Stack {
                 t.ts_updated = now;
             }
         }
+        // A half-open flow uses the listener's SYN settings for negotiation.
+        // Freeze its independent options on the final, validated ACK, before
+        // processing any data carried on that segment.
+        let s = if t.state == SynReceived {
+            let parent = t.parent.ok_or(Error::Invalid)?;
+            let inherited = self.get(parent)?.opts;
+            let child = self.get_mut(id)?;
+            // The ingress device was selected by the original request.
+            #[cfg(feature = "socket")]
+            let interface = child.opts.socket.bound_interface;
+            child.opts = inherited;
+            #[cfg(feature = "socket")]
+            {
+                child.opts.socket.bound_interface = interface;
+            }
+            child.tcp.timeout(inherited.user_timeout_ms);
+            child
+        } else {
+            s
+        };
+        let t = &mut s.tcp;
         let previous = t.window;
         let advertised = window << if active_open { 0 } else { t.scale.unwrap_or(0) };
         if !before(ack, t.una)
@@ -1352,7 +1373,10 @@ impl Stack {
         if t.flight.is_empty() && t.window != 0 {
             t.stalled_since = None;
         }
-        t.keep = s.opts.keepalive_ms.map(|ms| now.saturating_add(ms));
+        t.keep = s
+            .opts
+            .keepalive
+            .then(|| now.saturating_add(s.opts.keep_idle_ms));
         t.keep_count = 0;
         let mut accepted = None;
         let mut fast = None;

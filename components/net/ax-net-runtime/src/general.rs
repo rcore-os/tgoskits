@@ -10,7 +10,7 @@
 //! Blocking, timeout, and signal semantics belong to the consuming OS.
 
 use core::{
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -24,14 +24,6 @@ use crate::{
 };
 
 const SO_PRIORITY_UNPRIVILEGED_MAX: i32 = 6;
-const IP_TOS_ECN_MASK: u8 = 0x03;
-
-/// Linux IP_PMTUDISC_WANT: use per-route path-MTU discovery. Default for a fresh
-/// socket, echoed back by getsockopt(IP_MTU_DISCOVER).
-const IP_PMTUDISC_WANT: u8 = 1;
-/// Highest valid IP_PMTUDISC_* mode Linux accepts (IP_PMTUDISC_OMIT).
-const IP_PMTUDISC_MAX: u8 = 5;
-
 /// General options for all sockets.
 pub(crate) struct GeneralOptions {
     /// Whether the socket is non-blocking.
@@ -56,17 +48,6 @@ pub(crate) struct GeneralOptions {
     /// Bound interface id encoded as zero for "not bound".
     bound_if: AtomicU32,
 
-    /// IP_TOS value used by protocol sockets when marking outgoing packets.
-    ip_tos: AtomicU8,
-    /// IP_MTU_DISCOVER mode (IP_PMTUDISC_*). Stored for Linux ABI compatibility;
-    /// applied to outgoing IPv4 packets.
-    ip_mtu_discover: AtomicU8,
-    /// Whether recvmsg should report IPv4 TOS as IP_TOS ancillary data.
-    recv_tos: AtomicBool,
-    /// Whether IPv4 destination/interface ancillary data is collected and reported.
-    recv_packet_info: AtomicBool,
-    /// Whether recvmsg should report IPv6 traffic class as IPV6_TCLASS ancillary data.
-    recv_traffic_class: AtomicBool,
     /// SO_PRIORITY value. ax-net stores it for Linux compatibility; packet
     /// queue scheduling is not modeled yet.
     priority: AtomicI32,
@@ -97,11 +78,6 @@ impl GeneralOptions {
 
             bound_if: AtomicU32::new(0),
 
-            ip_tos: AtomicU8::new(0),
-            ip_mtu_discover: AtomicU8::new(IP_PMTUDISC_WANT),
-            recv_tos: AtomicBool::new(false),
-            recv_packet_info: AtomicBool::new(false),
-            recv_traffic_class: AtomicBool::new(false),
             priority: AtomicI32::new(0),
 
             socket_type: AtomicI32::new(socket_type),
@@ -146,61 +122,6 @@ impl GeneralOptions {
         }
     }
 
-    /// Returns the IPv4 TOS / IPv6 traffic-class byte configured on this socket.
-    pub fn ip_tos(&self) -> u8 {
-        self.ip_tos.load(Ordering::Relaxed)
-    }
-
-    /// Updates the IPv4 TOS / IPv6 traffic-class byte configured on this socket.
-    pub fn set_ip_tos(&self, tos: u8) {
-        self.ip_tos.store(tos & !IP_TOS_ECN_MASK, Ordering::Relaxed);
-    }
-
-    /// Returns the IP_MTU_DISCOVER (IP_PMTUDISC_*) mode configured on this socket.
-    pub fn ip_mtu_discover(&self) -> u8 {
-        self.ip_mtu_discover.load(Ordering::Relaxed)
-    }
-
-    /// Updates the IP_MTU_DISCOVER mode. Rejects modes Linux does not define so a
-    /// probing client sees the same EINVAL, then stores the mode for readback.
-    pub fn set_ip_mtu_discover(&self, mode: u8) -> NetResult<()> {
-        if mode > IP_PMTUDISC_MAX {
-            return Err(NetError::InvalidInput);
-        }
-        self.ip_mtu_discover.store(mode, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Returns whether IPv4 TOS ancillary data is enabled for receive calls.
-    pub fn recv_tos(&self) -> bool {
-        self.recv_tos.load(Ordering::Relaxed)
-    }
-
-    /// Updates whether IPv4 TOS ancillary data is enabled for receive calls.
-    pub fn set_recv_tos(&self, enabled: bool) {
-        self.recv_tos.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Returns whether IPv4 packet-information ancillary data is enabled.
-    pub fn recv_packet_info(&self) -> bool {
-        self.recv_packet_info.load(Ordering::Relaxed)
-    }
-
-    /// Updates the socket's IPv4 packet-information receive policy.
-    pub fn set_recv_packet_info(&self, enabled: bool) {
-        self.recv_packet_info.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Returns whether IPv6 traffic-class ancillary data is enabled for receive calls.
-    pub fn recv_traffic_class(&self) -> bool {
-        self.recv_traffic_class.load(Ordering::Relaxed)
-    }
-
-    /// Updates whether IPv6 traffic-class ancillary data is enabled for receive calls.
-    pub fn set_recv_traffic_class(&self, enabled: bool) {
-        self.recv_traffic_class.store(enabled, Ordering::Relaxed);
-    }
-
     pub(crate) fn send_buffer(&self) -> usize {
         self.send_buffer.load(Ordering::Relaxed) as usize
     }
@@ -242,21 +163,6 @@ impl Configurable for GeneralOptions {
             }
             O::ReceiveTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.recv_timeout_nanos.load(Ordering::Relaxed));
-            }
-            O::IpTos(tos) => {
-                **tos = self.ip_tos.load(Ordering::Relaxed);
-            }
-            O::IpMtuDiscover(mode) => {
-                **mode = self.ip_mtu_discover();
-            }
-            O::RecvTos(enabled) => {
-                **enabled = self.recv_tos();
-            }
-            O::RecvPacketInfo(enabled) => {
-                **enabled = self.recv_packet_info();
-            }
-            O::RecvTrafficClass(enabled) => {
-                **enabled = self.recv_traffic_class();
             }
             O::Priority(priority) => {
                 **priority = self.priority();
@@ -319,21 +225,6 @@ impl Configurable for GeneralOptions {
                 self.set_device_binding(DeviceBinding {
                     bound_if: *interface_id,
                 });
-            }
-            O::IpTos(tos) => {
-                self.set_ip_tos(*tos);
-            }
-            O::IpMtuDiscover(mode) => {
-                self.set_ip_mtu_discover(*mode)?;
-            }
-            O::RecvTos(enabled) => {
-                self.set_recv_tos(*enabled);
-            }
-            O::RecvPacketInfo(enabled) => {
-                self.set_recv_packet_info(*enabled);
-            }
-            O::RecvTrafficClass(enabled) => {
-                self.set_recv_traffic_class(*enabled);
             }
             O::Priority(priority) => {
                 self.set_priority(*priority)?;

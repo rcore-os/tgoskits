@@ -55,7 +55,8 @@ fn aggregation_preserves_tcp_stream_and_raw_wire_images() {
                 for wire in [first, last] {
                     let mut buf = vec![0; wire.len() + 1];
                     let len = stack.peek(raw, &mut buf).unwrap().len;
-                    assert_eq!(buf[..len], wire);
+                    let start = if local.is_ipv6() { 40 } else { 0 };
+                    assert_eq!(buf[..len], wire[start..]);
                     stack.consume(raw, len).unwrap();
                 }
             }

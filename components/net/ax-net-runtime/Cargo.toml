@@ -43,7 +43,7 @@ ringbuf = { workspace = true, features = ["alloc"] }
 smallvec.workspace = true
 thiserror.workspace = true
 
-ax-net.workspace = true
+ax-net = { workspace = true, features = ["socket"] }
 ax-net-buffer.workspace = true
 ax-operation.workspace = true
 etherparse.workspace = true

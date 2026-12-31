@@ -224,13 +224,32 @@ impl Stack {
     }
 
     pub(super) fn port_unreachable(&mut self, frame: Frame<'_>) -> R<()> {
-        if frame.src.is_unspecified() || frame.src == Ipv4Addr::BROADCAST {
+        if frame.src.is_ipv4() {
+            self.emit_icmp_error(frame, 3, 3, 0)
+        } else {
+            self.emit_icmp_error(frame, 1, 4, 0)
+        }
+    }
+
+    pub(super) fn unknown_protocol(&mut self, frame: Frame<'_>) -> R<()> {
+        if frame.src.is_ipv4() {
+            self.emit_icmp_error(frame, 3, 2, 0)
+        } else {
+            self.emit_icmp_error(frame, 4, 1, frame.protocol_offset as u32)
+        }
+    }
+
+    fn emit_icmp_error(&mut self, frame: Frame<'_>, kind: u8, code: u8, info: u32) -> R<()> {
+        if frame.src.is_unspecified()
+            || frame.src.is_multicast()
+            || frame.src == Ipv4Addr::BROADCAST
+        {
             return Ok(());
         }
-        let (proto, kind, code, bound) = if frame.src.is_ipv4() {
-            (1, 3, 3, 576)
+        let (proto, bound) = if frame.src.is_ipv4() {
+            (1, 576)
         } else {
-            (58, 1, 4, 1280)
+            (58, 1280)
         };
         let header = if proto == 1 { 20 } else { 40 };
         let count = frame.packet.len().min(
@@ -238,10 +257,13 @@ impl Stack {
                 .min(self.link_mtu(frame.src))
                 .saturating_sub(header + 8),
         );
-        if count < frame.packet.len() - frame.body.len() + 8 {
+        let ip_header_len = frame.packet.len() - frame.body.len();
+        if count < ip_header_len + frame.body.len().min(8) {
             return Ok(());
         }
-        let mut body = vec![kind, code, 0, 0, 0, 0, 0, 0];
+        let mut body = Vec::with_capacity(8 + count);
+        body.extend([kind, code, 0, 0]);
+        body.extend(info.to_be_bytes());
         body.extend(&frame.packet[..count]);
         let checksum = sum(frame.dst, frame.src, proto, &body);
         body[2..4].copy_from_slice(&checksum.to_be_bytes());

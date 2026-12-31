@@ -19,6 +19,11 @@ use crate::{
     *,
 };
 
+// Fresh IP sockets use per-route path MTU discovery. The last defined
+// mode is IP_PMTUDISC_OMIT.
+const IP_PMTUDISC_WANT: u8 = 1;
+const IP_PMTUDISC_MAX: u8 = 5;
+
 /// TCP stream socket.
 pub type TcpSocket = Inet<6>;
 /// UDP datagram socket.
@@ -82,20 +87,17 @@ struct State {
     udp_port: Option<u16>,
     datagram_read_closed: bool,
     datagram_write_closed: bool,
-    recv_ipv6_pktinfo: bool,
-    recv_ipv6_hops: bool,
     sticky_ipv6: Option<Ipv6PacketInfo>,
-    ttl: bool,
-    timestamp: bool,
-    linger: [i32; 2],
-    keep_idle: u32,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             binding: None,
             connect: None,
-            opts: Options::default(),
+            opts: Options {
+                pmtudisc: IP_PMTUDISC_WANT,
+                ..Options::default()
+            },
             initial_quickack: true,
             replicas: Vec::new(),
             backlog: None,
@@ -103,13 +105,7 @@ impl Default for State {
             udp_port: None,
             datagram_read_closed: false,
             datagram_write_closed: false,
-            recv_ipv6_pktinfo: false,
-            recv_ipv6_hops: false,
             sticky_ipv6: None,
-            ttl: false,
-            timestamp: false,
-            linger: [0; 2],
-            keep_idle: 7200,
         }
     }
 }
@@ -133,9 +129,9 @@ impl TcpSocket {
     /// Skip the final close wait during process teardown. Zero linger still
     /// requests an abortive close, which needs no wait.
     pub fn suppress_linger_wait(&mut self) {
-        let linger = &mut self.state.get_mut().linger;
-        if linger[1] != 0 {
-            linger[0] = 0;
+        let policy = &mut self.state.get_mut().opts.socket;
+        if policy.linger_secs != 0 {
+            policy.linger = false;
         }
     }
 
@@ -287,15 +283,6 @@ impl<const P: u8> Inet<P> {
         let version = self.readiness_version();
         let events = self.poll();
         (poll_state(events, version), events)
-    }
-    /// Restricts route lookup to one interface in this namespace.
-    pub fn bind_device(&self, id: InterfaceId) -> NetResult {
-        if self.ns.interface_by_id(id).is_none() {
-            return Err(NetError::NoSuchDevice);
-        }
-        self.general
-            .set_device_binding(DeviceBinding { bound_if: Some(id) });
-        Ok(())
     }
     fn wildcard(&self) -> SocketAddr {
         let ip = if self.version.is_ipv6() {
@@ -485,21 +472,27 @@ impl<const P: u8> Inet<P> {
             None => self.attach(&mut state, self.wildcard()),
         }
     }
-    fn addresses(&self) -> NetResult<(Option<SocketAddr>, Option<SocketAddr>)> {
-        let state = self.state.lock();
+    fn addresses(&self, state: &State) -> NetResult<(Option<SocketAddr>, Option<SocketAddr>)> {
         let Some(b) = state.binding else {
             return Ok((None, None));
         };
         Ok(self.ns.shards[b.shard].lock().stack.addresses(b.id)?)
     }
-    fn source(&self, peer: SocketAddr, info: Option<Ipv4SendPacketInfo>) -> NetResult<IpAddr> {
+    fn source(
+        &self,
+        state: &State,
+        peer: SocketAddr,
+        info: Option<Ipv4SendPacketInfo>,
+    ) -> NetResult<IpAddr> {
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-        let binding = self.general.device_binding();
+        let binding = DeviceBinding {
+            bound_if: state.opts.socket.bound_interface,
+        };
         if let (IpAddr::V4(dst), Some(info)) = (peer.ip(), info) {
             return self
                 .ns
                 .control
-                .ipv4_datagram_source(dst, binding, info, self.general.broadcast())
+                .ipv4_datagram_source(dst, binding, info, state.opts.socket.broadcast)
                 .map(|v| v.0.into());
         }
         let route = self
@@ -507,16 +500,23 @@ impl<const P: u8> Inet<P> {
             .control
             .select_route_with_binding(&peer.ip(), binding)?;
         if P != 6
-            && !self.general.broadcast()
+            && !state.opts.socket.broadcast
             && self.ns.control.is_broadcast_destination(&peer.ip(), &route)
         {
             return Err(NetError::PermissionDenied);
         }
         Ok(route.source)
     }
-    fn ipv6_source(&self, peer: SocketAddr, info: Option<Ipv6PacketInfo>) -> NetResult<IpAddr> {
-        let sticky = self.state.lock().sticky_ipv6;
-        let mut binding = self.general.device_binding();
+    fn ipv6_source(
+        &self,
+        state: &State,
+        peer: SocketAddr,
+        info: Option<Ipv6PacketInfo>,
+    ) -> NetResult<IpAddr> {
+        let sticky = state.sticky_ipv6;
+        let mut binding = DeviceBinding {
+            bound_if: state.opts.socket.bound_interface,
+        };
         // Linux uses the sticky output device when no device was bound.
         // A per-message source address never changes the bound endpoint.
         binding.bound_if = binding.bound_if.or(sticky.and_then(|pkt| pkt.interface));
@@ -558,7 +558,7 @@ impl<const P: u8> Inet<P> {
             }
             return Ok(ip.into());
         }
-        if let Some(local) = self.addresses()?.0
+        if let Some(local) = self.addresses(state)?.0
             && !local.ip().is_unspecified()
         {
             return Ok(local.ip());
@@ -567,8 +567,9 @@ impl<const P: u8> Inet<P> {
     }
 
     fn send_flow(&self, options: &SendOptions) -> NetResult<(SocketAddr, IpAddr)> {
+        let state = self.state.lock();
         let peer = match (P, options.to.as_ref()) {
-            (6, _) | (_, None) => self.addresses()?.1.ok_or(if P == 6 {
+            (6, _) | (_, None) => self.addresses(&state)?.1.ok_or(if P == 6 {
                 NetError::NotConnected
             } else {
                 NetError::DestAddrRequired
@@ -576,9 +577,12 @@ impl<const P: u8> Inet<P> {
             (_, Some(addr)) => addr.clone().into_ip()?,
         };
         if P != 6 && peer.ip().to_canonical().is_ipv6() {
-            return Ok((peer, self.ipv6_source(peer, options.ipv6_packet_info)?));
+            return Ok((
+                peer,
+                self.ipv6_source(&state, peer, options.ipv6_packet_info)?,
+            ));
         }
-        Ok((peer, self.source(peer, options.ipv4_packet_info)?))
+        Ok((peer, self.source(&state, peer, options.ipv4_packet_info)?))
     }
     pub(crate) fn try_send_packet(
         &self,
@@ -715,7 +719,7 @@ impl<const P: u8> Inet<P> {
         let (local, peer) = local.zip(peer).ok_or(NetError::NotConnected)?;
         let mut src = local.ip().to_canonical();
         if src.is_unspecified() {
-            src = self.source(peer, None)?.to_canonical();
+            src = self.source(state, peer, None)?.to_canonical();
         }
         Ok(self.ns.shards[b.shard]
             .lock()
@@ -735,7 +739,10 @@ impl<const P: u8> Inet<P> {
         }
         let (b, timestamp) = {
             let state = self.state.lock();
-            (state.binding.ok_or(NetError::WouldBlock)?, state.timestamp)
+            (
+                state.binding.ok_or(NetError::WouldBlock)?,
+                state.opts.socket.timestamp,
+            )
         };
         let record = self.with(b, |stack, id| stack.pop_error(id))?;
         let present = |ip| match ip {
@@ -839,8 +846,8 @@ impl<const P: u8> SocketOps for Inet<P> {
                 Ipv4Addr::LOCALHOST.into()
             });
         }
-        let src = self.source(peer, None)?;
         let mut state = self.state.lock();
+        let src = self.source(&state, peer, None)?;
         let b = match state.binding {
             Some(b) => b,
             None => self.attach(&mut state, self.wildcard())?,
@@ -977,18 +984,10 @@ impl<const P: u8> SocketOps for Inet<P> {
             listener.cursor = (index + 1) % listener.replicas.len();
             break;
         }
-        let linger = listener.linger;
         drop(listener);
         let (binding, opts) = accepted.ok_or(NetError::WouldBlock)?;
-        child
-            .general
-            .set_device_binding(self.general.device_binding());
         let mut state = child.state.lock();
         state.binding = Some(binding);
-        state.linger = linger;
-        if let Some(ms) = opts.keepalive_ms {
-            state.keep_idle = (ms / 1000) as u32;
-        }
         state.opts = opts;
         drop(state);
         Ok(child.into())
@@ -1118,9 +1117,9 @@ impl<const P: u8> SocketOps for Inet<P> {
             *trunc = P != 6 && n < actual;
         }
         if let Some(cmsg) = options.cmsg.as_deref_mut() {
-            let state = self.state.lock();
+            let metadata = self.state.lock().opts.socket;
             if P != 6
-                && state.recv_ipv6_pktinfo
+                && metadata.ipv6_packet_info
                 && let IpAddr::V6(address) = meta.dst.ip()
             {
                 cmsg.push(Box::new(IpCmsg::Ipv6PacketInfo(Ipv6PacketInfo {
@@ -1129,7 +1128,7 @@ impl<const P: u8> SocketOps for Inet<P> {
                 })));
             }
             if let IpAddr::V4(dst) = meta.dst.ip().to_canonical() {
-                if self.general.recv_packet_info() {
+                if metadata.ipv4_packet_info {
                     let interface = InterfaceId::from_linux_ifindex(meta.interface as i32);
                     let local_address = interface
                         .and_then(|id| self.ns.interface_by_id(id))
@@ -1147,21 +1146,21 @@ impl<const P: u8> SocketOps for Inet<P> {
                         destination: dst,
                     }));
                 }
-                if self.general.recv_tos() {
+                if metadata.ipv4_tos {
                     cmsg.push(Box::new(IpCmsg::Ipv4Tos(meta.tos)))
                 }
-                if state.ttl {
+                if metadata.ipv4_ttl {
                     cmsg.push(Box::new(IpCmsg::Ipv4Ttl(meta.ttl)))
                 }
             } else {
-                if P != 6 && state.recv_ipv6_hops {
+                if P != 6 && metadata.ipv6_hop_limit {
                     cmsg.push(Box::new(IpCmsg::Ipv6HopLimit(meta.ttl)));
                 }
-                if self.general.recv_traffic_class() {
+                if metadata.ipv6_traffic_class {
                     cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(meta.tos)))
                 }
             }
-            if state.timestamp {
+            if metadata.timestamp {
                 cmsg.push(Box::new(SocketCmsg::Timestamp(Duration::from_nanos(
                     ax_time::wall_time_nanos(),
                 ))))
@@ -1186,12 +1185,16 @@ impl<const P: u8> SocketOps for Inet<P> {
     }
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
         Ok(SocketAddrEx::Ip(
-            self.addresses()?.0.unwrap_or_else(|| self.wildcard()),
+            self.addresses(&self.state.lock())?
+                .0
+                .unwrap_or_else(|| self.wildcard()),
         ))
     }
     fn peer_addr(&self) -> NetResult<SocketAddrEx> {
         Ok(SocketAddrEx::Ip(
-            self.addresses()?.1.ok_or(NetError::NotConnected)?,
+            self.addresses(&self.state.lock())?
+                .1
+                .ok_or(NetError::NotConnected)?,
         ))
     }
     fn shutdown(&self, how: Shutdown) -> NetResult {
@@ -1254,14 +1257,25 @@ impl<const P: u8> Configurable for Inet<P> {
             }
             O::SendBuffer(v) => **v = s.opts.send_buf,
             O::ReceiveBuffer(v) => **v = s.opts.recv_buf,
+            O::ReuseAddress(v) => **v = s.opts.reuse_addr,
+            O::ReusePort(v) => **v = s.opts.reuse_port,
+            O::IpTos(v) => **v = s.opts.tos,
+            O::IpMtuDiscover(v) => **v = s.opts.pmtudisc,
+            O::RecvTos(v) => **v = s.opts.socket.ipv4_tos,
+            O::RecvPacketInfo(v) => **v = s.opts.socket.ipv4_packet_info,
+            O::RecvTrafficClass(v) if self.version.is_ipv6() => {
+                **v = s.opts.socket.ipv6_traffic_class
+            }
             O::Ttl(v) => **v = NonZeroU8::new(s.opts.ttl),
             O::RecvErr(v) => **v = s.opts.recv_errors,
             O::RecvErrV6(v) if self.version.is_ipv6() => **v = s.opts.recv_errors_v6,
             O::PathMtu(v) => **v = self.path_mtu(&s)?,
-            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => **v = s.recv_ipv6_pktinfo,
-            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => **v = s.recv_ipv6_hops,
-            O::RecvTtl(v) => **v = s.ttl,
-            O::ReceiveTimestamp(v) => **v = s.timestamp,
+            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => {
+                **v = s.opts.socket.ipv6_packet_info
+            }
+            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => **v = s.opts.socket.ipv6_hop_limit,
+            O::RecvTtl(v) => **v = s.opts.socket.ipv4_ttl,
+            O::ReceiveTimestamp(v) => **v = s.opts.socket.timestamp,
             O::NoDelay(v) if P == 6 => **v = s.opts.nodelay,
             O::TcpQuickAck(v) if P == 6 => {
                 **v = i32::from(if let Some(b) = s.binding {
@@ -1270,9 +1284,18 @@ impl<const P: u8> Configurable for Inet<P> {
                     s.initial_quickack
                 });
             }
-            O::Linger(v) => **v = s.linger,
-            O::KeepAlive(v) => **v = s.opts.keepalive_ms.is_some(),
-            O::TcpKeepIdle(v) if P == 6 => **v = s.keep_idle,
+            O::BindToDevice(v) => **v = s.opts.socket.bound_interface,
+            O::Broadcast(v) => **v = s.opts.socket.broadcast,
+            O::SendTimeout(v) => **v = s.opts.socket.send_timeout,
+            O::ReceiveTimeout(v) => **v = s.opts.socket.receive_timeout,
+            O::Linger(v) => {
+                **v = [
+                    i32::from(s.opts.socket.linger),
+                    s.opts.socket.linger_secs as i32,
+                ]
+            }
+            O::KeepAlive(v) => **v = s.opts.keepalive,
+            O::TcpKeepIdle(v) if P == 6 => **v = (s.opts.keep_idle_ms / 1000) as u32,
             O::TcpKeepInterval(v) if P == 6 => **v = (s.opts.keep_interval_ms / 1000) as u32,
             O::TcpKeepCount(v) if P == 6 => **v = u32::from(s.opts.keep_probes),
             O::TcpUserTimeout(v) if P == 6 => **v = s.opts.user_timeout_ms,
@@ -1293,12 +1316,16 @@ impl<const P: u8> Configurable for Inet<P> {
         let mut s = self.state.lock();
         match option {
             O::BindToDevice(id) => {
-                if let Some(id) = *id {
-                    self.bind_device(id)?
-                } else {
-                    self.general.set_device_binding(DeviceBinding::default());
+                if let Some(id) = *id
+                    && self.ns.interface_by_id(id).is_none()
+                {
+                    return Err(NetError::NoSuchDevice);
                 }
+                s.opts.socket.bound_interface = *id;
             }
+            O::Broadcast(v) => s.opts.socket.broadcast = *v,
+            O::SendTimeout(v) => s.opts.socket.send_timeout = *v,
+            O::ReceiveTimeout(v) => s.opts.socket.receive_timeout = *v,
             O::SendBuffer(v) | O::SendBufferForce(v) => {
                 s.opts.send_buf =
                     crate::options::send_buffer_size(*v, matches!(option, O::SendBufferForce(_)));
@@ -1309,22 +1336,37 @@ impl<const P: u8> Configurable for Inet<P> {
                     matches!(option, O::ReceiveBufferForce(_)),
                 );
             }
+            O::ReuseAddress(v) => s.opts.reuse_addr = *v,
+            O::ReusePort(v) => s.opts.reuse_port = *v,
+            O::IpTos(v) => s.opts.tos = *v,
+            O::IpMtuDiscover(v) => {
+                if *v > IP_PMTUDISC_MAX {
+                    return Err(NetError::InvalidInput);
+                }
+                s.opts.pmtudisc = *v;
+            }
+            O::RecvTos(v) => s.opts.socket.ipv4_tos = *v,
+            O::RecvPacketInfo(v) => s.opts.socket.ipv4_packet_info = *v,
+            O::RecvTrafficClass(v) if self.version.is_ipv6() => {
+                s.opts.socket.ipv6_traffic_class = *v
+            }
             O::Ttl(v) => s.opts.ttl = v.map_or(DEFAULT_IP_TTL, NonZeroU8::get),
             O::RecvErr(v) => s.opts.recv_errors = *v,
             O::RecvErrV6(v) if self.version.is_ipv6() => s.opts.recv_errors_v6 = *v,
-            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => s.recv_ipv6_pktinfo = *v,
-            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => s.recv_ipv6_hops = *v,
+            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => {
+                s.opts.socket.ipv6_packet_info = *v
+            }
+            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => s.opts.socket.ipv6_hop_limit = *v,
             O::Ipv6PacketInfo(pkt) if self.version.is_ipv6() => {
-                if let (Some(bound), Some(id)) =
-                    (self.general.device_binding().bound_if, pkt.interface)
+                if let (Some(bound), Some(id)) = (s.opts.socket.bound_interface, pkt.interface)
                     && bound != id
                 {
                     return Err(NetError::InvalidInput);
                 }
                 s.sticky_ipv6 = Some(*pkt);
             }
-            O::RecvTtl(v) => s.ttl = *v,
-            O::ReceiveTimestamp(v) => s.timestamp = *v,
+            O::RecvTtl(v) => s.opts.socket.ipv4_ttl = *v,
+            O::ReceiveTimestamp(v) => s.opts.socket.timestamp = *v,
             O::NoDelay(v) if P == 6 => s.opts.nodelay = *v,
             O::TcpQuickAck(v) if P == 6 => {
                 if s.binding.is_none() {
@@ -1332,21 +1374,17 @@ impl<const P: u8> Configurable for Inet<P> {
                 }
             }
             O::Linger([enabled, seconds]) => {
-                s.linger[0] = i32::from(*enabled != 0);
-                if *enabled != 0 {
-                    s.linger[1] = *seconds;
+                s.opts.socket.linger = *enabled != 0;
+                if s.opts.socket.linger {
+                    s.opts.socket.linger_secs = *seconds as u32;
                 }
-                return Ok(true);
             }
-            O::KeepAlive(v) => s.opts.keepalive_ms = v.then_some(u64::from(s.keep_idle) * 1000),
+            O::KeepAlive(v) => s.opts.keepalive = *v,
             O::TcpKeepIdle(v) if P == 6 => {
                 if !(1..=32767).contains(v) {
                     return Err(NetError::InvalidInput);
                 }
-                s.keep_idle = *v;
-                if s.opts.keepalive_ms.is_some() {
-                    s.opts.keepalive_ms = Some(u64::from(*v) * 1000)
-                }
+                s.opts.keep_idle_ms = u64::from(*v) * 1000;
             }
             O::TcpKeepInterval(v) if P == 6 => {
                 if !(1..=32767).contains(v) {
@@ -1367,16 +1405,8 @@ impl<const P: u8> Configurable for Inet<P> {
                     TcpCongestionControl::Reno => ax_net::Congestion::Reno,
                 }
             }
-            _ => {
-                if !self.general.set_option_inner(option)? {
-                    return Ok(false);
-                }
-            }
+            _ => return self.general.set_option_inner(option),
         }
-        s.opts.reuse_addr = self.general.reuse_address();
-        s.opts.reuse_port = self.general.reuse_port();
-        s.opts.tos = self.general.ip_tos();
-        s.opts.pmtudisc = self.general.ip_mtu_discover();
         if let Some(b) = s.binding {
             let update = |b| {
                 self.with(b, |stack, id| match option {
@@ -1463,8 +1493,8 @@ impl<const P: u8> Drop for Inet<P> {
             for other in state.replicas.drain(..) {
                 self.release(other);
             }
-        } else if P == 6 && state.linger[0] != 0 {
-            let seconds = state.linger[1] as u32;
+        } else if P == 6 && state.opts.socket.linger {
+            let seconds = state.opts.socket.linger_secs;
             drop(state);
             if seconds == 0 {
                 let mut engine = self.ns.shards[b.shard].lock();

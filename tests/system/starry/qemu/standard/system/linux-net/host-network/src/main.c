@@ -22,6 +22,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "../../include/cmsg_next.h"
@@ -54,12 +55,72 @@ static void close_fd(int fd)
     }
 }
 
-static int quickack(int fd)
+static int int_option(int fd, int level, int option)
 {
     int value = -1;
     socklen_t len = sizeof(value);
-    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &value, &len) == 0 && len == sizeof(value));
+    CHECK(getsockopt(fd, level, option, &value, &len) == 0 && len == sizeof(value));
     return value;
+}
+
+static int quickack(int fd)
+{
+    return int_option(fd, IPPROTO_TCP, TCP_QUICKACK);
+}
+
+static void set_stream_options(int fd, int family, int enabled, int tos)
+{
+    struct timeval timeout = {.tv_sec = tos};
+    struct linger linger = {.l_onoff = enabled, .l_linger = 1};
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0);
+    CHECK(setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &tos, sizeof(tos)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &enabled, sizeof(enabled)) == 0);
+    if (family == AF_INET) {
+        CHECK(setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IP, IP_RECVTOS, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IP, IP_TTL, &tos, sizeof(tos)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos)) == 0);
+    } else {
+        CHECK(setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &enabled, sizeof(enabled)) == 0);
+        CHECK(setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos)) == 0);
+    }
+}
+
+static void check_stream_options(int fd, int family, int enabled, int tos)
+{
+    struct linger linger;
+    socklen_t len = sizeof(linger);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && len == sizeof(linger));
+    CHECK(linger.l_onoff == enabled && linger.l_linger == 1);
+    const int timeout_opts[] = {SO_RCVTIMEO, SO_SNDTIMEO};
+    for (size_t i = 0; i < 2; ++i) {
+        struct timeval timeout;
+        len = sizeof(timeout);
+        CHECK(getsockopt(fd, SOL_SOCKET, timeout_opts[i], &timeout, &len) == 0);
+        CHECK(len == sizeof(timeout) && timeout.tv_sec == tos && timeout.tv_usec == 0);
+    }
+    CHECK(int_option(fd, SOL_SOCKET, SO_REUSEADDR) == enabled);
+    CHECK(int_option(fd, IPPROTO_TCP, TCP_KEEPIDLE) == tos);
+    CHECK(int_option(fd, SOL_SOCKET, SO_KEEPALIVE) == 0);
+    CHECK(int_option(fd, SOL_SOCKET, SO_TIMESTAMP) == enabled);
+    if (family == AF_INET) {
+        CHECK(int_option(fd, IPPROTO_IP, IP_PKTINFO) == enabled);
+        CHECK(int_option(fd, IPPROTO_IP, IP_RECVTTL) == enabled);
+        CHECK(int_option(fd, IPPROTO_IP, IP_RECVTOS) == enabled);
+        CHECK(int_option(fd, IPPROTO_IP, IP_TTL) == tos);
+        CHECK(int_option(fd, IPPROTO_IP, IP_TOS) == tos);
+    } else {
+        CHECK(int_option(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO) == enabled);
+        CHECK(int_option(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT) == enabled);
+        CHECK(int_option(fd, IPPROTO_IPV6, IPV6_RECVTCLASS) == enabled);
+        CHECK(int_option(fd, IPPROTO_IPV6, IPV6_TCLASS) == tos);
+    }
 }
 
 static void stream(int family)
@@ -77,13 +138,32 @@ static void stream(int family)
     CHECK(quickack(client) == 0);
     CHECK(bind(listener, addr, len) == 0 && listen(listener, 4) == 0);
     CHECK(getsockname(listener, addr, &len) == 0);
+    set_stream_options(listener, family, 1, 40);
+    check_stream_options(listener, family, 1, 40);
     CHECK(connect(client, addr, len) == 0);
     CHECK(quickack(client) == 1);
     mode = 1;
     CHECK(setsockopt(client, IPPROTO_TCP, TCP_QUICKACK, &mode, sizeof(mode)) == 0);
     ready(listener);
+    // The first child is already queued. Only future handshakes see the change.
+    set_stream_options(listener, family, 0, 44);
     int server = accept(listener, NULL, NULL);
     CHECK(server >= 0);
+    check_stream_options(server, family, 1, 40);
+    check_stream_options(listener, family, 0, 44);
+    int next = socket(family, SOCK_STREAM, 0);
+    CHECK(next >= 0 && connect(next, addr, len) == 0);
+    ready(listener);
+    int child = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(child >= 0);
+    check_stream_options(child, family, 0, 44);
+    set_stream_options(server, family, 0, 48);
+    set_stream_options(child, family, 1, 52);
+    check_stream_options(server, family, 0, 48);
+    check_stream_options(child, family, 1, 52);
+    check_stream_options(listener, family, 0, 44);
+    close_fd(child);
+    close_fd(next);
     mode = 2;
     CHECK(setsockopt(server, IPPROTO_TCP, TCP_QUICKACK, &mode, sizeof(mode)) == 0);
     CHECK(quickack(server) == 1);
@@ -380,10 +460,20 @@ static void ipv6_control(void)
 
     CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVPKTINFO, &off, sizeof(off)) == 0);
     CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &off, sizeof(off)) == 0);
+    int raw = socket(AF_INET6, SOCK_RAW, IPPROTO_UDP);
+    struct sockaddr_in6 observer = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    CHECK(raw >= 0 && bind(raw, (void *)&observer, sizeof(observer)) == 0);
     CHECK(write(tx, "x", 1) == 1);
     ready(rx);
     msg.msg_controllen = CAP;
     CHECK(recvmsg(rx, &msg, 0) == 1 && data[0] == 'x' && msg.msg_controllen == 0 && msg.msg_flags == 0);
+    // An IPv6 raw reader sees the transport header and payload, without the IPv6 header.
+    ready(raw);
+    unsigned char packet[64];
+    CHECK(recvfrom(raw, packet, sizeof(packet), 0, NULL, NULL) == 9);
+    CHECK(!memcmp(packet + 2, &peer.sin6_port, 2));
+    CHECK(packet[4] == 0 && packet[5] == 9 && packet[8] == 'x');
+    close_fd(raw);
     close_fd(tx);
     close_fd(rx);
 }
@@ -697,9 +787,9 @@ int main(void)
     check_snmp(0, 1, 0);
     stream(AF_INET);
     stream(AF_INET6);
-    check_snmp(0, 1, 2);
+    check_snmp(0, 1, 4);
     CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));
-    check_snmp(1, 1, 2);
+    check_snmp(1, 1, 4);
     test_snmp();
     check_pipe_splice();
     test_linger();
