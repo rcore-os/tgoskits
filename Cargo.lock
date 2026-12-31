@@ -3603,13 +3603,10 @@ dependencies = [
 name = "dma-api"
 version = "0.11.0"
 dependencies = [
- "aarch64-cpu-ext",
  "ax-crate-interface",
  "ax-sync",
- "cfg-if",
  "derive_more",
  "log",
- "mbarrier",
  "thiserror 2.0.21",
 ]
 
