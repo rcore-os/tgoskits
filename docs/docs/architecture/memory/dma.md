@@ -106,17 +106,19 @@ let dma = DeviceDma::new(info, axklib::dma::op());
 
 它不是由处理器种类单独决定的。同一种处理器上，不同设备也可能具有不同属性。这个值应来自设备树、固件表、总线信息或明确的平台配置。
 
+`DeviceDma::cache_support()` 把设备属性与后端能力放在一起判断。硬件一致时返回 `HardwareCoherent`，需要且能做缓存维护时返回 `Explicit`。若返回 `Unavailable`，写回缓冲区分配和临时映射会在进入后端前返回 `DmaError::Unsupported`。平台已证明的非缓存映射仍可用。即使硬件一致，使用反弹缓冲区时仍须复制数据。
+
 ### 4.3 地址限制必须检查整个范围
 
 `DmaConstraints` 包含：
 
-- `addr_mask`：设备能表示的地址范围。
+- `max_dma_addr`：设备可以访问的最后一个字节地址，包含该字节。
 - `align`：设备地址起点必须满足的对齐。
 - `boundary`：一个连续段不能跨过的边界。
 - `max_segment_size`：单个连续段的最大长度。
 - `max_segments`：一次映射允许的设备段数；提交时还要满足硬件队列的段数上限。
 
-检查必须覆盖最后一个字节。只检查起始地址会漏掉“开头在范围内、末尾已经越界”的情况。平台分配返回不合规地址时，`DeviceDma` 会先收回该分配，再向驱动返回明确错误。
+`DmaConstraints::intersect` 取两个上限中较小的一个，不能按位与。例如上限 `0x2fff` 允许访问 `0x1000..=0x11ff`。`validate_range` 检查末地址溢出、越界、段长度和边界，`validate_segment` 还检查起点对齐。平台返回不合规地址时，`DeviceDma` 会先请求撤销，再向驱动返回错误；撤销失败的资源不能重新分配。
 
 ## 5. 内存所有权怎样切换
 
@@ -261,7 +263,10 @@ stateDiagram-v2
 | 文件 | 作用 |
 | --- | --- |
 | `components/memory/dma-api/src/def.rs` | 设备描述、地址空间、限制和错误类型 |
-| `components/memory/dma-api/src/lib.rs` | 设备能力入口和统一检查 |
+| `components/memory/dma-api/src/capability.rs` | 设备能力、身份与缓存能力检查 |
+| `components/memory/dma-api/src/constraints.rs` | 约束交集、地址范围与分段校验 |
+| `components/memory/dma-api/src/op/mod.rs` | 将分配、流式映射、共享绑定和缓存维护组合为 `DmaOp` |
+| `components/memory/dma-api/src/access/batch.rs` | 发布前回滚、批次归还与拒绝时的令牌恢复 |
 | `components/memory/dma-api/src/array.rs` | 数组缓冲区及范围所有权转换 |
 | `components/memory/dma-api/src/dbox.rs` | 固定大小缓冲区 |
 | `components/memory/dma-api/src/streaming.rs` | 已有内存的临时映射 |
