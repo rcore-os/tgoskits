@@ -237,15 +237,13 @@ impl Sdhci {
         if !self.supports_adma2() {
             return Err(Error::UnsupportedCommand);
         }
-        let hardware_mask = if self.supports_64bit_system_addressing() {
-            dma.info().constraints().max_dma_addr
+        let address_limit = if self.supports_64bit_system_addressing() {
+            u64::MAX
         } else {
-            dma.info().constraints().max_dma_addr.min(u32::MAX as u64)
+            u32::MAX as u64
         };
-        let mut constraints = dma.info().constraints();
-        constraints.max_dma_addr = hardware_mask;
-        constraints.align = constraints.align.max(4);
-        let dma = dma.with_constraints(constraints);
+        let dma = dma.with_constraints(DmaConstraints::new(address_limit).with_align(4));
+        let hardware_mask = dma.info().constraints().max_dma_addr;
         let use_64bit = hardware_mask > u32::MAX as u64 && self.supports_64bit_system_addressing();
         let table = Adma2DescriptorTable::allocate(&dma, use_64bit)?;
         self.dma_mask = hardware_mask;

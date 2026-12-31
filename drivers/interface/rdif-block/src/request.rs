@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, collections::VecDeque};
 use core::num::NonZeroUsize;
 
-use dma_api::{CompletedDma, DeviceDma, DmaDirection, PreparedDma};
+use dma_api::{CompletedDma, DeviceDma, DmaDirection, DmaSegment, PreparedDma};
 
 use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 
@@ -377,22 +377,14 @@ pub fn validate_owned_request_shape(
             let data = request.data.as_ref().ok_or(BlkError::InvalidRequest)?;
             let segments = data.segments();
             let dma = limits.dma;
-            let constraints = dma.constraints();
             let max_segments = effective_max_segments(limits);
             if segments.is_empty()
                 || segments.len() > max_segments
                 || data.domain_id() != dma.domain()
                 || data.coherency() != dma.coherency()
-                || segments.iter().any(|segment| {
-                    constraints
-                        .max_segment_size
-                        .is_some_and(|max| segment.len.get() > max)
-                        || !dma_segment_matches_limits(
-                            segment.addr.as_u64(),
-                            segment.len.get(),
-                            limits,
-                        )
-                })
+                || segments
+                    .iter()
+                    .any(|segment| !dma_segment_matches_limits(*segment, limits))
             {
                 return Err(BlkError::InvalidRequest);
             }
@@ -434,35 +426,18 @@ pub fn validate_owned_request_shape(
     Ok(())
 }
 
-fn dma_segment_matches_limits(bus: u64, len: usize, limits: QueueLimits) -> bool {
+fn dma_segment_matches_limits(segment: DmaSegment, limits: QueueLimits) -> bool {
     let constraints = limits.dma.constraints();
-    let Some(last) = u64::try_from(len)
-        .ok()
-        .and_then(|len| len.checked_sub(1))
-        .and_then(|last| bus.checked_add(last))
-    else {
-        return false;
-    };
-    if bus & !constraints.addr_mask != 0 || last & !constraints.addr_mask != 0 {
-        return false;
-    }
-
     if constraints.align == 0
         || limits.dma_length_alignment == 0
-        || !bus.is_multiple_of(constraints.align as u64)
-        || !len.is_multiple_of(limits.dma_length_alignment)
+        || !segment.len.get().is_multiple_of(limits.dma_length_alignment)
+        || constraints
+            .boundary
+            .is_some_and(|boundary| !boundary.is_power_of_two())
     {
         return false;
     }
-
-    match constraints.boundary {
-        None => true,
-        Some(boundary) if boundary.is_power_of_two() => {
-            let boundary_mask = !(boundary as u64 - 1);
-            bus & boundary_mask == last & boundary_mask
-        }
-        Some(_) => false,
-    }
+    constraints.validate_segment(segment).is_ok()
 }
 
 fn validate_request_flags(info: QueueInfo, flags: RequestFlags) -> Result<(), BlkError> {
@@ -509,8 +484,8 @@ mod tests {
     use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-        PreparedDma,
+        CacheOps, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints,
+        DmaDirection, DmaError, DmaMapHandle, DmaStreaming, PreparedDma,
     };
 
     use super::*;
@@ -538,7 +513,7 @@ mod tests {
         addr: u64,
     }
 
-    impl DmaOp for TestDma {
+    unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -547,40 +522,59 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(self.addr), layout) })
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(self.addr), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe {
                 dealloc(handle.as_ptr().as_ptr(), handle.layout());
             }
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
             _addr: NonNull<u8>,
             _size: NonZeroUsize,
             _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, dma_api::DmaError> {
-            Err(dma_api::DmaError::NoMemory)
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for TestDma {}
+
+    impl DmaCache for TestDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for TestDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
     }
 
     fn prepared(addr: u64, len: usize) -> PreparedDma {
@@ -929,7 +923,7 @@ mod tests {
         next: core::sync::atomic::AtomicUsize,
     }
 
-    impl DmaOp for MultiAddrDma {
+    unsafe impl DmaAllocation for MultiAddrDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -938,31 +932,34 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             let idx = self
                 .next
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let addr = *self.addrs.get(idx)?;
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
+            let addr = *self.addrs.get(idx).ok_or(DmaError::NoMemory)?;
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for MultiAddrDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -973,7 +970,23 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for MultiAddrDma {}
+
+    impl DmaCache for MultiAddrDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for MultiAddrDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
     }
 
     #[test]

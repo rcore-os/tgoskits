@@ -395,6 +395,11 @@ fn narrowed_constraints(
     Ok(capability.intersect(declared))
 }
 
+/// Reports whether an optional allocation period is usable on its own.
+fn is_allocation_period(period: Option<usize>) -> bool {
+    period.is_none_or(usize::is_power_of_two)
+}
+
 #[cfg(test)]
 mod tests {
     use core::{
@@ -406,8 +411,9 @@ mod tests {
     use std::alloc::{alloc_zeroed, dealloc};
 
     use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        CacheOps, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
     };
     use rdif_block::{BlkError, QueueLimits, RequestFlags};
 
@@ -417,7 +423,7 @@ mod tests {
         next: AtomicUsize,
     }
 
-    impl DmaOp for BumpTestDmaOp {
+    unsafe impl DmaAllocation for BumpTestDmaOp {
         fn page_size(&self) -> usize {
             4096
         }
@@ -426,29 +432,31 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let cpu = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let cpu = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             let addr = self.next.fetch_add(layout.size(), Ordering::Relaxed) as u64;
-            Some(unsafe { DmaAllocHandle::new(cpu, cpu, addr.into(), layout) })
+            Ok(unsafe { DmaAllocHandle::new(cpu, cpu, addr.into(), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             unsafe { self.alloc_contiguous(constraints, layout) }
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            unsafe { self.dealloc_contiguous(handle) };
-            Ok(())
+            unsafe { self.dealloc_contiguous(handle) }
         }
+    }
 
+    unsafe impl DmaStreaming for BumpTestDmaOp {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -460,13 +468,29 @@ mod tests {
             Ok(unsafe { DmaMapHandle::new(addr, (addr.as_ptr() as u64).into(), layout, None) })
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
 
-    fn constraints(addr_mask: u64, align: usize) -> DmaConstraints {
+    impl DmaBinding for BumpTestDmaOp {}
+
+    impl DmaCache for BumpTestDmaOp {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for BumpTestDmaOp {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    fn constraints(max_dma_addr: u64, align: usize) -> DmaConstraints {
         DmaConstraints {
             align,
-            ..DmaConstraints::new(addr_mask)
+            ..DmaConstraints::new(max_dma_addr)
         }
     }
 
@@ -564,7 +588,7 @@ mod tests {
         let narrowed = narrowed_constraints(capability, declared).unwrap();
 
         assert_eq!(narrowed.align, 1024);
-        assert_eq!(narrowed.addr_mask, 0xffff_ffff);
+        assert_eq!(narrowed.max_dma_addr, 0xffff_ffff);
         assert_eq!(narrowed.boundary, Some(65536));
         assert_eq!(narrowed.max_segment_size, Some(512));
         assert_eq!(narrowed.max_segments, Some(NonZeroUsize::MIN));
@@ -584,7 +608,7 @@ mod tests {
         let narrowed = narrowed_constraints(capability, declared).unwrap();
 
         assert_eq!(narrowed.align, 4096);
-        assert_eq!(narrowed.addr_mask, 0xffff);
+        assert_eq!(narrowed.max_dma_addr, 0xffff);
         assert_eq!(narrowed.boundary, Some(4096));
     }
 

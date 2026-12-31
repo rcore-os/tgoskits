@@ -119,7 +119,7 @@ mod tests {
         let config = phytium_block_config(&dma);
 
         assert_eq!(config.name(), "phytium-mci");
-        assert_eq!(config.limits.dma.constraints().addr_mask, u32::MAX as u64);
+        assert_eq!(config.limits.dma.constraints().max_dma_addr, u32::MAX as u64);
         assert_eq!(config.limits.max_inflight, 1);
         assert_eq!(config.limits.max_submit_batch, 1);
         assert_eq!(config.limits.max_blocks_per_request, IDMAC_MAX_BLOCKS);

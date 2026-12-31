@@ -378,8 +378,9 @@ mod tests {
     };
 
     use dma_api::{
-        CpuDmaBuffer, DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints,
-        DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        CpuDmaBuffer, DeviceDma, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
+        DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError,
+        DmaMapHandle, DmaStreaming,
     };
     use rdif_block::{BlkError, CompletedRequest, RequestId};
 
@@ -509,7 +510,7 @@ mod tests {
         observation: Arc<DropObservation>,
     }
 
-    impl DmaOp for DmaDropProbe {
+    unsafe impl DmaAllocation for DmaDropProbe {
         fn page_size(&self) -> usize {
             4096
         }
@@ -518,18 +519,18 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: `layout` comes from dma-api and describes a nonzero byte
             // allocation that this backend releases with the same layout.
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             // SAFETY: both CPU and allocation addresses name the live
             // allocation above, which remains owned until deallocation.
-            Some(unsafe {
+            Ok(unsafe {
                 DmaAllocHandle::new(ptr, ptr, DmaAddr::from(ptr.as_ptr() as u64), layout)
             })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             let lock_available = self
                 .cell
                 .upgrade()
@@ -543,13 +544,14 @@ mod tests {
             // SAFETY: dma-api returns exactly one handle produced by
             // `alloc_contiguous`, with its original allocation pointer/layout.
             unsafe { dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: this test backend uses the same allocator and ownership
             // contract for coherent and ordinary contiguous allocations.
             unsafe { self.alloc_contiguous(constraints, layout) }
@@ -557,10 +559,11 @@ mod tests {
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             // SAFETY: `handle` came from this backend's coherent allocator.
-            unsafe { self.dealloc_contiguous(handle) };
-            Ok(())
+            unsafe { self.dealloc_contiguous(handle) }
         }
+    }
 
+    unsafe impl DmaStreaming for DmaDropProbe {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -571,8 +574,14 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for DmaDropProbe {}
+
+    impl DmaCache for DmaDropProbe {}
 
     fn pair() -> (CompletionSubscription, CompletionSender) {
         let notification: Arc<dyn BlockNotification> = Arc::new(CountingNotification::default());

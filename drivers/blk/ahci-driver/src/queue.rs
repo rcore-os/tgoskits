@@ -260,17 +260,11 @@ impl AhciQueue {
                     } else {
                         MAX_LBA28_BLOCKS as usize * LOGICAL_BLOCK_SIZE
                     };
-                    self.dma.info().with_constraints(dma_api::DmaConstraints {
-                        align: current.align.max(2),
-                        max_segment_size: Some(
-                            current
-                                .max_segment_size
-                                .map_or(queue_max_segment_size, |max| {
-                                    max.min(queue_max_segment_size)
-                                }),
-                        ),
-                        ..current
-                    })
+                    self.dma.info().with_constraints(current.intersect(
+                        dma_api::DmaConstraints::new(u64::MAX)
+                            .with_align(2)
+                            .with_max_segment_size(queue_max_segment_size),
+                    ))
                 },
                 dma_length_alignment: LOGICAL_BLOCK_SIZE,
                 max_inflight: scheduling_depth,

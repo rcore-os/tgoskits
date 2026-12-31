@@ -52,31 +52,39 @@ impl NoopDmaBuffer {
 struct TestDma;
 static TEST_DMA: TestDma = TestDma;
 
-impl dma_api::DmaOp for TestDma {
+unsafe impl dma_api::DmaAllocation for TestDma {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
     unsafe fn alloc_contiguous(
         &self,
         _constraints: dma_api::DmaConstraints,
         layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr)?;
-        Some(unsafe {
+        let ptr = NonNull::new(ptr).ok_or(dma_api::DmaError::NoMemory)?;
+        Ok(unsafe {
             dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout)
         })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(
+        &self,
+        handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
         unsafe { alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: dma_api::DmaConstraints,
         layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr)?;
-        Some(unsafe {
+        let ptr = NonNull::new(ptr).ok_or(dma_api::DmaError::NoMemory)?;
+        Ok(unsafe {
             dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout)
         })
     }
@@ -88,7 +96,9 @@ impl dma_api::DmaOp for TestDma {
         unsafe { alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+unsafe impl dma_api::DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         constraints: dma_api::DmaConstraints,
@@ -104,14 +114,28 @@ impl dma_api::DmaOp for TestDma {
         )
     }
 
-    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
-
-    fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
-    fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
-    fn flush_invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
-    fn page_size(&self) -> usize {
-        4096
+    unsafe fn unmap_streaming(
+        &self,
+        _handle: dma_api::DmaMapHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
     }
+}
+
+impl dma_api::DmaBinding for TestDma {}
+
+impl dma_api::DmaCache for TestDma {
+    fn cache_ops(&self) -> Option<&dyn dma_api::CacheOps> {
+        Some(self)
+    }
+}
+
+impl dma_api::CacheOps for TestDma {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn flush_invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
 }
 
 const RINTSTS_WORD: usize = 17;

@@ -874,8 +874,8 @@ pub(super) mod test_support {
     };
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+        DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
     };
     use virtio_drivers::{
         Error as VirtIoError,
@@ -909,7 +909,7 @@ pub(super) mod test_support {
         }
     }
 
-    impl DmaOp for ReservedWindowDma {
+    unsafe impl DmaAllocation for ReservedWindowDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -918,33 +918,36 @@ pub(super) mod test_support {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             // The host heap is far above the address space a legacy page frame
             // number can express, and the device side of a real window is a
             // translation rather than the CPU pointer, so the fake publishes its
             // own device range while the bytes stay where the allocator put them.
             let device = self.reserve(layout.size());
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for ReservedWindowDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -955,8 +958,14 @@ pub(super) mod test_support {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for ReservedWindowDma {}
+
+    impl DmaCache for ReservedWindowDma {}
 
     /// Coherent backend whose device window starts at 1 GiB.
     static TEST_DMA: ReservedWindowDma = ReservedWindowDma::new(0x1000_0000);
