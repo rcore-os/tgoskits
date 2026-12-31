@@ -24,6 +24,16 @@ use riscv::register::{
     stvec::{self, Stvec, TrapMode},
 };
 
+/// RISC-V defines no architectural cache-geometry CSRs.
+pub fn discover_cache_leaves() -> crate::capability::CacheLeaves {
+    crate::capability::CacheLeaves::new()
+}
+
+/// RISC-V relies on firmware tables (FDT `cpu-map` / ACPI PPTT) for topology.
+pub fn discover_cpu_topology() -> crate::capability::CpuTopologySample {
+    crate::capability::CpuTopologySample::default()
+}
+
 /// Probes whether the current supervisor can access the H-extension CSRs.
 ///
 /// The probe temporarily installs a local vector with interrupts disabled.

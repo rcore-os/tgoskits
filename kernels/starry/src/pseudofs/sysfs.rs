@@ -22,14 +22,9 @@
 //!   - Writeable sysfs knobs (`/sys/kernel/*`, `/sys/module/*`).
 //!   - ALSA `sound/` subsystem (separate submission).
 
-use alloc::{
-    borrow::{Cow, ToOwned},
-    boxed::Box,
-    format,
-    string::String,
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
+#[cfg(any(feature = "graphics", feature = "input"))]
+use alloc::{borrow::ToOwned, string::String};
 
 #[cfg(feature = "graphics")]
 use ax_graphics::render::{BusIdentity, GpuIdentity, PciIdentity};
@@ -41,6 +36,7 @@ use crate::{
 };
 
 mod block;
+mod cpu;
 #[cfg(feature = "input")]
 mod input;
 mod network;
@@ -716,88 +712,7 @@ const CPU_PMU_ATTRIBUTES: &[StaticEntry<Arc<SimpleFs>>] = &[sysfs_entry!("cpuid"
     .into()
 ))];
 
-fn system_directory(fs: Arc<SimpleFs>) -> DirMaker {
-    let mut entries = DirSchema::new();
-    entries.add(
-        "cpu",
-        SimpleDir::new_maker(fs.clone(), Arc::new(SystemCpuDir { fs: fs.clone() })),
-    );
-    SimpleDir::new_maker(fs, Arc::new(entries))
-}
-
-/// `/sys/devices/system/cpu/` — enough CPU topology for userspace to size pools.
-struct SystemCpuDir {
-    fs: Arc<SimpleFs>,
-}
-
-impl SimpleDirOps for SystemCpuDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let mut names: Vec<Cow<'a, str>> = alloc::vec![
-            Cow::Borrowed("online"),
-            Cow::Borrowed("possible"),
-            Cow::Borrowed("present"),
-        ];
-        names.extend((0..ax_percpu::cpu_num()).map(|cpu| Cow::Owned(format!("cpu{cpu}"))));
-        Box::new(names.into_iter())
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(match name {
-            "online" | "possible" | "present" => {
-                sysfs_file(fs, || Ok(format!("{}\n", cpu_range_string()))).into()
-            }
-            _ => {
-                let cpu = name
-                    .strip_prefix("cpu")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or(VfsError::NotFound)?;
-                if cpu >= ax_percpu::cpu_num() {
-                    return Err(VfsError::NotFound);
-                }
-                NodeOpsMux::Dir(cpu_directory(fs, cpu))
-            }
-        })
-    }
-}
-
-fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
-    let mut entries = DirSchema::new();
-    entries.add(
-        "online",
-        sysfs_file(fs.clone(), move || {
-            Ok(if cpu < ax_percpu::cpu_num() {
-                "1\n"
-            } else {
-                "0\n"
-            })
-        }),
-    );
-    let mut identification = DirSchema::new();
-    identification.add(
-        "midr_el1",
-        sysfs_file(fs.clone(), move || {
-            let midr = crate::perf::cpu_midr(cpu);
-            Ok(format!("{midr:016x}\n"))
-        }),
-    );
-    let mut regs = DirSchema::new();
-    regs.add(
-        "identification",
-        SimpleDir::new_maker(fs.clone(), Arc::new(identification)),
-    );
-    entries.add("regs", SimpleDir::new_maker(fs.clone(), Arc::new(regs)));
-    SimpleDir::new_maker(fs, Arc::new(entries))
-}
-
-fn cpu_range_string() -> String {
-    let cpu_num = ax_percpu::cpu_num();
-    if cpu_num <= 1 {
-        "0\n".to_owned()
-    } else {
-        format!("0-{}\n", cpu_num - 1)
-    }
-}
+use self::cpu::system_directory;
 
 /// `/sys/devices/virtual/` — one subdirectory per subsystem hosting
 /// "virtual" (non-bus) devices.

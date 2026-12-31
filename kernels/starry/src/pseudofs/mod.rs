@@ -35,6 +35,16 @@ pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable +
     poll_source(&backing)
 }
 
+pub(super) fn allocator_used_bytes(usages: &ax_alloc::Usages) -> usize {
+    usages.get(ax_alloc::UsageKind::RustHeap)
+        + usages.get(ax_alloc::UsageKind::VirtMem)
+        + usages.get(ax_alloc::UsageKind::PageCache)
+        + usages.get(ax_alloc::UsageKind::PageTable)
+        + usages.get(ax_alloc::UsageKind::TaskStack)
+        + usages.get(ax_alloc::UsageKind::Dma)
+        + usages.get(ax_alloc::UsageKind::Global)
+}
+
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);
 
 fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()> {
@@ -89,6 +99,7 @@ pub fn mount_all() -> StarryResult<()> {
         proc::new_procfs(crate::task::ROOT_PID_NS.clone()),
     )?;
 
+    crate::cpu_topology::init();
     let sysfs = sysfs::new_sysfs();
     mount_at(&fs, "/sys", sysfs.clone())?;
 

@@ -31,6 +31,7 @@ mod cgroup;
 mod compat;
 mod config;
 mod cpu_capabilities;
+mod cpu_topology;
 mod device;
 mod ebpf;
 mod error;

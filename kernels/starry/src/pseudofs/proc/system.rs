@@ -110,14 +110,7 @@ fn iomem_region_label(region: &PhysMemRegion) -> &'static str {
 pub(super) fn render_meminfo() -> String {
     let total = ax_plat::mem::total_ram_size();
     let usages = ax_alloc::global_allocator().usages();
-    // Sum all allocator categories to estimate kernel-consumed memory.
-    let used = usages.get(ax_alloc::UsageKind::RustHeap)
-        + usages.get(ax_alloc::UsageKind::VirtMem)
-        + usages.get(ax_alloc::UsageKind::PageCache)
-        + usages.get(ax_alloc::UsageKind::PageTable)
-        + usages.get(ax_alloc::UsageKind::TaskStack)
-        + usages.get(ax_alloc::UsageKind::Dma)
-        + usages.get(ax_alloc::UsageKind::Global);
+    let used = super::super::allocator_used_bytes(&usages);
     let cached = usages.get(ax_alloc::UsageKind::PageCache);
     let page_tables = usages.get(ax_alloc::UsageKind::PageTable);
     let anon_pages = usages.get(ax_alloc::UsageKind::VirtMem);
@@ -180,13 +173,7 @@ pub(super) fn render_vmstat() -> String {
     // static stub.
     let total = ax_plat::mem::total_ram_size();
     let usages = ax_alloc::global_allocator().usages();
-    let used = usages.get(ax_alloc::UsageKind::RustHeap)
-        + usages.get(ax_alloc::UsageKind::VirtMem)
-        + usages.get(ax_alloc::UsageKind::PageCache)
-        + usages.get(ax_alloc::UsageKind::PageTable)
-        + usages.get(ax_alloc::UsageKind::TaskStack)
-        + usages.get(ax_alloc::UsageKind::Dma)
-        + usages.get(ax_alloc::UsageKind::Global);
+    let used = super::super::allocator_used_bytes(&usages);
     let free_pages = total.saturating_sub(used) / 4096;
     let pgfault = crate::mm::PAGE_FAULT_COUNT.load(Ordering::Relaxed);
     let (_, _, pswpin, pswpout) = crate::mm::swap_usage();

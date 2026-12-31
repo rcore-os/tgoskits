@@ -248,6 +248,9 @@ impl ax_plat::cpu::CpuTopologyIf for DummyInit {
     fn resolve_cpu_index(id: usize) -> Option<usize> {
         (id == 0).then_some(0)
     }
+    fn hardware_cpu_id(id: usize) -> Option<usize> {
+        (id == 0).then_some(0)
+    }
     fn cpu_capacity(id: usize) -> Option<u16> {
         (id == 0).then_some(1024)
     }
