@@ -122,6 +122,13 @@ pub fn new_user_task(
                 }
 
                 crate::syscall::ptrace_setup_singlestep(&thr.proc_data, tid, &mut uctx);
+            } else {
+                #[cfg(any(
+                    target_arch = "riscv64",
+                    target_arch = "aarch64",
+                    target_arch = "loongarch64"
+                ))]
+                crate::syscall::ptrace_cancel_singlestep_breakpoint(&thr.proc_data, thr.tid());
             }
 
             let reason = uctx

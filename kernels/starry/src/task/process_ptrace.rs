@@ -546,8 +546,10 @@ pub(crate) struct PtraceThreadRelation {
 /// Strict lock order across all methods:
 /// `traced_threads` -> `stops` -> leaf per-TID maps (`resume_signo`,
 /// `resume_signal_bypass`, `pending_events`, `ss_saved_insn`,
-/// `stop_fp_data`). All wakes, signals, notifications, and blocking waits run
-/// strictly after releasing every lock.
+/// `stop_fp_data`). Software single-step breakpoint acquisition and release
+/// lock `aspace` -> `ss_saved_insn` and never acquire `aspace` while holding
+/// `traced_threads` or `stops`. All wakes, signals, notifications, and
+/// blocking waits run strictly after releasing every lock.
 pub(super) struct ProcessPtraceState {
     /// Lock-free fast-path gate indicating whether any thread in this process
     /// currently belongs to an authorized ptrace relationship.
@@ -563,6 +565,7 @@ pub(super) struct ProcessPtraceState {
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
     pending_events: PtracePendingEvents,
+    ss_saved_insn_present: AtomicBool,
     ss_saved_insn: Mutex<BTreeMap<TidNumber, (usize, usize)>>,
     stop_fp_data: Mutex<BTreeMap<TidNumber, PtraceStopFpData>>,
 }
@@ -582,6 +585,7 @@ impl ProcessPtraceState {
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
             pending_events: PtracePendingEvents::new(),
+            ss_saved_insn_present: AtomicBool::new(false),
             ss_saved_insn: Mutex::new(BTreeMap::new()),
             stop_fp_data: Mutex::new(BTreeMap::new()),
         }
@@ -611,7 +615,6 @@ impl ProcessPtraceState {
         self.resume_signo.lock().remove(&tid);
         self.resume_signal_bypass.lock().remove(&tid);
         self.pending_events.remove(tid);
-        self.ss_saved_insn.lock().remove(&tid);
         self.stop_fp_data.lock().remove(&tid);
         removed_stop
     }
@@ -1713,6 +1716,9 @@ impl ProcessData {
             true
         };
         if resumed {
+            if !matches!(mode, PtraceResumeMode::Singlestep) {
+                self.cancel_ptrace_singlestep_breakpoint_for(tid);
+            }
             // Ptrace stop state is updated before waking waiters.
             unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
         }
@@ -1721,7 +1727,8 @@ impl ProcessData {
 
     /// Detaches one exact stopped thread traced by `tracer`, completing all
     /// per-TID state cleanup and stop release inside `traced_threads -> stops`
-    /// before removing the relation and waking `stop_event` outside locks.
+    /// before cancelling any software single-step breakpoint and waking
+    /// `stop_event` outside ptrace locks.
     pub(crate) fn detach_ptrace_thread(
         &self,
         target: &Arc<PidIdentity>,
@@ -1749,7 +1756,6 @@ impl ProcessData {
                 return false;
             }
             self.ptrace.pending_events.remove(tid);
-            self.ptrace.ss_saved_insn.lock().remove(&tid);
             self.ptrace.resume_signo.lock().insert(tid, signo);
             stop.signo = None;
             stop.siginfo = None;
@@ -1766,6 +1772,7 @@ impl ProcessData {
             true
         };
         if detached {
+            self.cancel_ptrace_singlestep_breakpoint_for(tid);
             // Ptrace relation and stop state are updated before waking waiters.
             unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
         }
@@ -1778,11 +1785,12 @@ impl ProcessData {
     pub(crate) fn remove_ptraced_thread(&self, target: &Arc<PidIdentity>) {
         if !self.ptrace.traced_present.load(Ordering::Acquire)
             && !self.ptrace.stops_present.load(Ordering::Acquire)
+            && !self.ptrace.ss_saved_insn_present.load(Ordering::Acquire)
         {
             return;
         }
         let tid = TidNumber::from(target.root_number());
-        let woke = {
+        let (woke, cancel_ss) = {
             let mut traced = self.ptrace.traced_threads.lock();
             let removed_rel = traced
                 .get(&tid)
@@ -1794,11 +1802,14 @@ impl ProcessData {
                 }
             }
             if removed_rel || !traced.contains_key(&tid) {
-                self.ptrace.clear_tid_runtime_state(tid)
+                (self.ptrace.clear_tid_runtime_state(tid), true)
             } else {
-                false
+                (false, false)
             }
         };
+        if cancel_ss {
+            self.cancel_ptrace_singlestep_breakpoint_for(tid);
+        }
         if woke {
             // Ptrace stop state is cleared before waking waiters.
             unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
@@ -1807,28 +1818,29 @@ impl ProcessData {
 
     /// Detaches every thread in this process currently traced by `tracer`
     /// (called on tracer exit), completing all per-TID stop/runtime cleanup
-    /// inside `traced_threads -> stops` before allowing any re-attach on those
-    /// TIDs and waking waiters strictly outside locks.
+    /// inside `traced_threads -> stops` before releasing any software
+    /// single-step breakpoints and waking waiters strictly outside locks.
     pub(crate) fn detach_all_ptraced_threads_of(&self, tracer: &Arc<PidIdentity>) {
         if !self.ptrace.traced_present.load(Ordering::Acquire) {
             return;
         }
-        let woke_any = {
+        let (woke_any, tids) = {
             let mut traced = self.ptrace.traced_threads.lock();
             let tids: Vec<TidNumber> = traced
                 .iter()
                 .filter_map(|(tid, entry)| Arc::ptr_eq(&entry.tracer, tracer).then_some(*tid))
                 .collect();
             let mut woke = false;
-            for tid in tids {
+            for &tid in &tids {
                 woke |= self.ptrace.clear_tid_runtime_state(tid);
                 traced.remove(&tid);
             }
             if traced.is_empty() {
                 self.ptrace.traced_present.store(false, Ordering::Release);
             }
-            woke
+            (woke, tids)
         };
+        self.cancel_ptrace_singlestep_breakpoints_for(&tids);
         if woke_any {
             // Ptrace stop state is cleared before waking waiters.
             unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
@@ -1842,7 +1854,7 @@ impl ProcessData {
         tid: TidNumber,
         expected_relation: PtraceRelationToken,
     ) {
-        let woke = {
+        let (woke, cancel_ss) = {
             let mut traced = self.ptrace.traced_threads.lock();
             let matches_rel = self
                 .ptrace
@@ -1856,11 +1868,14 @@ impl ProcessData {
                 {
                     rel.trace_mode = PtraceThreadTraceMode::None;
                 }
-                self.ptrace.clear_tid_runtime_state(tid)
+                (self.ptrace.clear_tid_runtime_state(tid), true)
             } else {
-                false
+                (false, false)
             }
         };
+        if cancel_ss {
+            self.cancel_ptrace_singlestep_breakpoint_for(tid);
+        }
         if woke {
             // Ptrace stop state is cleared before waking waiters.
             unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
@@ -2168,9 +2183,9 @@ impl ProcessData {
             self.ptrace.resume_signo.lock().clear();
             self.ptrace.resume_signal_bypass.lock().clear();
             self.ptrace.pending_events.clear();
-            self.ptrace.ss_saved_insn.lock().clear();
             self.ptrace.stop_fp_data.lock().clear();
         }
+        self.cancel_all_ptrace_singlestep_breakpoints();
         // Ptrace stop state is cleared before waking waiters.
         unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
     }
@@ -2276,22 +2291,70 @@ impl ProcessData {
         target_arch = "aarch64",
         target_arch = "loongarch64"
     ))]
-    pub fn set_ptrace_ss_saved_insn_for(&self, tid: TidNumber, saved: Option<(usize, usize)>) {
-        let mut saved_insns = self.ptrace.ss_saved_insn.lock();
-        if let Some(saved) = saved {
-            saved_insns.insert(tid, saved);
-        } else {
-            saved_insns.remove(&tid);
-        }
+    pub(crate) fn has_any_ptrace_ss_saved_insn(&self) -> bool {
+        self.ptrace.ss_saved_insn_present.load(Ordering::Acquire)
     }
 
+    /// Runs `f` with exclusive access to `ss_saved_insn`, keeping
+    /// `ss_saved_insn_present` synchronized with map emptiness.
+    ///
+    /// Callers modifying instruction memory MUST already hold the process
+    /// `aspace` lock so lock order stays strictly `aspace -> ss_saved_insn`
+    /// and never hold `ss_saved_insn` across `aspace` I/O.
     #[cfg(any(
         target_arch = "riscv64",
         target_arch = "aarch64",
         target_arch = "loongarch64"
     ))]
-    pub fn take_ptrace_ss_saved_insn_for(&self, tid: TidNumber) -> Option<(usize, usize)> {
-        self.ptrace.ss_saved_insn.lock().remove(&tid)
+    pub(crate) fn with_ptrace_ss_saved_insns<R>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<TidNumber, (usize, usize)>) -> R,
+    ) -> R {
+        let mut saved_insns = self.ptrace.ss_saved_insn.lock();
+        let result = f(&mut saved_insns);
+        self.ptrace
+            .ss_saved_insn_present
+            .store(!saved_insns.is_empty(), Ordering::Release);
+        result
+    }
+
+    fn cancel_ptrace_singlestep_breakpoint_for(&self, tid: TidNumber) {
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        crate::syscall::ptrace_cancel_singlestep_breakpoint(self, tid);
+        #[cfg(not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        )))]
+        let _ = tid;
+    }
+
+    fn cancel_ptrace_singlestep_breakpoints_for(&self, tids: &[TidNumber]) {
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        crate::syscall::ptrace_cancel_singlestep_breakpoints(self, tids);
+        #[cfg(not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        )))]
+        let _ = tids;
+    }
+
+    fn cancel_all_ptrace_singlestep_breakpoints(&self) {
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        crate::syscall::ptrace_cancel_all_singlestep_breakpoints(self);
     }
 
     #[cfg(axtest)]
@@ -2558,10 +2621,15 @@ mod tests {
         let state = ProcessPtraceState::new();
         let tid = TidNumber::try_from(7).unwrap();
         // Taking `pending_events.events` panics without an initialized ax-task
-        // runtime, so these assertions prove both inactive gates stay lock-free.
+        // runtime, so these assertions prove inactive gates stay lock-free.
         assert!(!state.pending_events.present());
         assert!(!state.has_pending_event_for(tid));
         assert!(!state.has_pending_syscall_event_for(tid));
+        assert!(
+            !state
+                .ss_saved_insn_present
+                .load(core::sync::atomic::Ordering::Acquire)
+        );
     }
 }
 
@@ -3567,6 +3635,19 @@ mod axtests {
             None
         );
 
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        assert_shared_singlestep_breakpoints_on_mapped_code(
+            &data,
+            &leader_id,
+            &worker_id,
+            &tracer_id,
+            &uctx,
+        );
+
         // Order 2 (swapped): resume B then A with SINGLESTEP; complete B first -> A stays active.
         let (ss_rel_a2, ss_rel_b2) = stop_both(&data);
         assert!(data.resume_ptrace_thread(
@@ -3644,6 +3725,333 @@ mod axtests {
         tracer_tgid.release();
         other_tracer_id.mark_task_exited().complete();
         other_tracer_tgid.release();
+    }
+
+    #[cfg(any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
+    fn assert_shared_singlestep_breakpoints_on_mapped_code(
+        data: &ProcessData,
+        leader_id: &Arc<PidIdentity>,
+        worker_id: &Arc<PidIdentity>,
+        tracer_id: &Arc<PidIdentity>,
+        base_uctx: &UserContext,
+    ) {
+        use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+        use ax_mm::paging::MappingFlags;
+
+        use crate::{
+            mm::{MappingOperation, MappingPermissions},
+            syscall::ptrace::{
+                SINGLESTEP_BREAKPOINT_INSN, ptrace_complete_singlestep_breakpoint_if_at_ip,
+                ptrace_setup_singlestep,
+            },
+            task::PtraceResumeMode,
+        };
+
+        #[cfg(target_arch = "aarch64")]
+        const STEP_INSN: u32 = 0xd503_201f; // NOP (next PC = pc + 4)
+        #[cfg(target_arch = "aarch64")]
+        const ORIG_TARGET_INSN: u32 = 0xd280_0020; // MOVZ X0, #1
+        #[cfg(target_arch = "aarch64")]
+        const ORIG_SLOT: usize = ORIG_TARGET_INSN as usize;
+
+        #[cfg(target_arch = "riscv64")]
+        const STEP_INSN: u32 = 0x0000_0013; // 4-byte NOP (next PC = pc + 4)
+        #[cfg(target_arch = "riscv64")]
+        const ORIG_TARGET_INSN: u32 = 0x0010_0513; // ADDI a0, x0, 1
+        #[cfg(target_arch = "riscv64")]
+        const ORIG_SLOT: usize = (ORIG_TARGET_INSN as u16) as usize;
+
+        #[cfg(target_arch = "loongarch64")]
+        const STEP_INSN: u32 = 0x0340_0000; // NOP (next PC = pc + 4)
+        #[cfg(target_arch = "loongarch64")]
+        const ORIG_TARGET_INSN: u32 = 0x0280_0404; // ADDI.W r4, r0, 1
+        #[cfg(target_arch = "loongarch64")]
+        const ORIG_SLOT: usize = ORIG_TARGET_INSN as usize;
+
+        let leader_tid = TidNumber::from(leader_id.root_number());
+        let worker_tid = TidNumber::from(worker_id.root_number());
+
+        let flags =
+            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE | MappingFlags::USER;
+        let perms = MappingPermissions {
+            current: flags,
+            reported: flags,
+            maximum: flags,
+        };
+
+        let code_va = {
+            let aspace = data.pin_aspace().expect("test process must have aspace");
+            let mut aspace = aspace.lock();
+            let va = aspace
+                .find_free_area(
+                    aspace.base(),
+                    PAGE_SIZE_4K,
+                    VirtAddrRange::new(aspace.base(), aspace.end()),
+                    PAGE_SIZE_4K,
+                )
+                .expect("allocate user code page");
+            aspace
+                .map_with_permissions(
+                    va,
+                    PAGE_SIZE_4K,
+                    perms,
+                    true,
+                    MappingOperation::new_alloc(va, PAGE_SIZE_4K, "[ptrace-ss-test]"),
+                )
+                .expect("map user code page");
+            va
+        };
+
+        let pc = code_va.as_usize();
+        let target_x = pc + 4;
+        let native_pc = pc + 0x20;
+        let native_x = native_pc + 4;
+
+        let write_u32 = |addr: usize, word: u32| {
+            let aspace = data.pin_aspace().expect("test aspace");
+            let mut aspace = aspace.lock();
+            aspace
+                .write(VirtAddr::from_usize(addr), &word.to_ne_bytes())
+                .expect("write instruction word");
+        };
+        let write_slot = |addr: usize, slot: usize| {
+            let aspace = data.pin_aspace().expect("test aspace");
+            let mut aspace = aspace.lock();
+            #[cfg(target_arch = "riscv64")]
+            aspace
+                .write(VirtAddr::from_usize(addr), &(slot as u16).to_ne_bytes())
+                .expect("write 16-bit slot");
+            #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+            aspace
+                .write(VirtAddr::from_usize(addr), &(slot as u32).to_ne_bytes())
+                .expect("write 32-bit slot");
+        };
+        let read_slot = |addr: usize| -> usize {
+            let aspace = data.pin_aspace().expect("test aspace");
+            let aspace = aspace.lock();
+            #[cfg(target_arch = "riscv64")]
+            {
+                let mut bytes = [0u8; core::mem::size_of::<u16>()];
+                aspace
+                    .read(VirtAddr::from_usize(addr), &mut bytes)
+                    .expect("read 16-bit slot");
+                usize::from(u16::from_ne_bytes(bytes))
+            }
+            #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+            {
+                let mut bytes = [0u8; core::mem::size_of::<u32>()];
+                aspace
+                    .read(VirtAddr::from_usize(addr), &mut bytes)
+                    .expect("read 32-bit slot");
+                u32::from_ne_bytes(bytes) as usize
+            }
+        };
+
+        write_u32(pc, STEP_INSN);
+        write_u32(target_x, ORIG_TARGET_INSN);
+        write_u32(native_pc, STEP_INSN);
+        write_slot(native_x, SINGLESTEP_BREAKPOINT_INSN);
+
+        let resume_with = |target: &Arc<PidIdentity>, mode: PtraceResumeMode| {
+            let tid = TidNumber::from(target.root_number());
+            let rel = data.prepare_ptrace_stop_for(target).unwrap();
+            assert!(matches!(
+                data.commit_ptrace_stop_for(
+                    target,
+                    rel,
+                    Signo::SIGTRAP,
+                    base_uctx,
+                    PtraceStopKind::Signal,
+                    None,
+                ),
+                PtraceStopCommit::Committed(_)
+            ));
+            assert!(data.resume_ptrace_thread(target, tracer_id, mode, 0));
+            assert!(data.take_ptrace_stop_resume_state_for(tid, rel).is_some());
+        };
+
+        // Order AB: both A and B occupy target_x; A completes first -> BRK stays;
+        // B completes second -> original instruction restored.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        let mut uctx_a = *base_uctx;
+        let mut uctx_b = *base_uctx;
+        uctx_a.set_ip(pc);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        // Re-setup on A while B shares target_x must preserve the planted breakpoint.
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_a.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_a,
+        ));
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            Some(worker_tid)
+        );
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+
+        uctx_b.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            worker_id,
+            &mut uctx_b,
+        ));
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            None
+        );
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        // Order BA: both A and B occupy target_x; B completes first -> BRK stays;
+        // A completes second -> original instruction restored.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_a.set_ip(pc);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_b.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            worker_id,
+            &mut uctx_b,
+        ));
+        assert_eq!(
+            data.singlestep_if_active(|| (worker_tid, worker_id.clone())),
+            None
+        );
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+
+        uctx_a.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_a,
+        ));
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        // Cancellation path: resuming B with Syscall drops only B's occupancy
+        // while keeping BRK for A; resuming A with Cont restores original insn.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_a.set_ip(pc);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        resume_with(worker_id, PtraceResumeMode::Syscall);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+
+        resume_with(leader_id, PtraceResumeMode::Cont);
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        // Control: native BRK with no internal holder must neither acquire an
+        // internal occupancy nor be overwritten on breakpoint arrival.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        let mut uctx_native = *base_uctx;
+        uctx_native.set_ip(native_pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_native);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(read_slot(native_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_native.set_ip(native_x);
+        assert!(!ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_native,
+        ));
+        assert_eq!(read_slot(native_x), SINGLESTEP_BREAKPOINT_INSN);
+        data.clear_ptrace_singlestep_for(leader_id);
+
+        // Restore failure: unmapping the target page preserves a retryable
+        // record until restoration succeeds.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        let mut uctx_retry = *base_uctx;
+        uctx_retry.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_retry);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        {
+            let aspace = data.pin_aspace().expect("test aspace");
+            aspace
+                .lock()
+                .unmap(code_va, PAGE_SIZE_4K)
+                .expect("unmap code page to force restore failure");
+        }
+        uctx_retry.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_retry,
+        ));
+        assert!(data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+        {
+            let aspace = data.pin_aspace().expect("test aspace");
+            aspace
+                .lock()
+                .map_with_permissions(
+                    code_va,
+                    PAGE_SIZE_4K,
+                    perms,
+                    true,
+                    MappingOperation::new_alloc(code_va, PAGE_SIZE_4K, "[ptrace-ss-retry]"),
+                )
+                .expect("remap code page for restore retry");
+        }
+        write_slot(target_x, SINGLESTEP_BREAKPOINT_INSN);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_retry,
+        ));
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+
+        let aspace = data.pin_aspace().expect("test aspace");
+        aspace
+            .lock()
+            .unmap(code_va, PAGE_SIZE_4K)
+            .expect("unmap test code page");
     }
 
     #[axtest::axtest]
