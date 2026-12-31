@@ -281,20 +281,17 @@ impl Location {
             if slot.entry.is_some() {
                 return Err(VfsError::AlreadyExists);
             }
-            if let Installation::Link(source) = &install {
-                if !Arc::ptr_eq(self.mountpoint(), source.mountpoint()) {
-                    return Err(VfsError::CrossesDevices);
+            let lease = match install {
+                Installation::Create(spec, _) => self.admit_create(spec, policy)?,
+                Installation::Link(source) => {
+                    let lease = self.admit_link(source, policy)?;
+                    if source.is_dir() {
+                        return Err(VfsError::OperationNotPermitted);
+                    }
+                    lease
                 }
-                if source.is_dir() {
-                    return Err(VfsError::OperationNotPermitted);
-                }
-                policy.check_hard_link(source)?;
-            }
-            policy.check_access(self, NodePermission::OTHER_WRITE)?;
-            (
-                self.mountpoint().reserve_namespace_write()?,
-                Commit::begin(&slot, None, &txn)?,
-            )
+            };
+            (lease, Commit::begin(&slot, None, &txn)?)
         };
         let mut outcome = match install {
             Installation::Create(spec, attr) => ops.create_async(&slot, spec, attr).await,
@@ -437,15 +434,11 @@ impl Location {
             let read = domain.read_if_epoch(epoch)?;
             self.validate_namespace_origin_in(read.access())?;
             other.validate_namespace_origin_in(read.access())?;
-            policy.check_access(self, NodePermission::OTHER_WRITE)?;
-            policy.check_access(other, NodePermission::OTHER_WRITE)?;
-            let lease = self.mountpoint().reserve_namespace_write()?;
+            // Selection holds the namespace gate. The writer rechecks this
+            // epoch after any asynchronous directory read, before submission.
+            let lease = self.admit_rename(from, other, to, options, no_op, policy)?;
             if no_op {
                 return Ok(());
-            }
-            policy.check_sticky_delete(self, &self.wrap(from.clone()))?;
-            if let Some(to) = to {
-                policy.check_sticky_delete(other, &other.wrap(to.clone()))?;
             }
             lease
         };

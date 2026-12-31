@@ -2202,6 +2202,275 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
 }
 
 #[test]
+fn axfs_ng_vfs_policy_create_link_and_rename_hooks_guard_mutations() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use axfs_ng_vfs::{
+        AccessPolicy, Location, Mountpoint, NodePermission, NodeType, RenameOptions, VfsError,
+        VfsResult,
+    };
+
+    struct Policy {
+        deny_create: bool,
+        deny_same_dir_link: bool,
+        deny_replace_rename: bool,
+        deny_exchange: bool,
+        saw_none_parent: AtomicBool,
+        saw_link_source_regular: AtomicBool,
+        saw_replace_target_regular: AtomicBool,
+        saw_exchange_dir_target: AtomicBool,
+    }
+    impl Policy {
+        fn new() -> Self {
+            Self {
+                deny_create: false,
+                deny_same_dir_link: false,
+                deny_replace_rename: false,
+                deny_exchange: false,
+                saw_none_parent: AtomicBool::new(false),
+                saw_link_source_regular: AtomicBool::new(false),
+                saw_replace_target_regular: AtomicBool::new(false),
+                saw_exchange_dir_target: AtomicBool::new(false),
+            }
+        }
+    }
+    impl AccessPolicy for Policy {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_create(&self, _: &Location, _: CreateSpec<'_>) -> VfsResult<()> {
+            if self.deny_create {
+                Err(VfsError::PermissionDenied)
+            } else {
+                Ok(())
+            }
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_link(&self, source: &Location, destination_dir: &Location) -> VfsResult<()> {
+            if source.node_type() == NodeType::RegularFile {
+                self.saw_link_source_regular.store(true, Ordering::Relaxed);
+            }
+            let Some(source_parent) = source.parent() else {
+                self.saw_none_parent.store(true, Ordering::Relaxed);
+                return Err(VfsError::CrossesDevices);
+            };
+            if !source_parent.ptr_eq(destination_dir) {
+                return Err(VfsError::CrossesDevices);
+            }
+            if self.deny_same_dir_link {
+                return Err(VfsError::PermissionDenied);
+            }
+            Ok(())
+        }
+        fn check_rename(
+            &self,
+            source_dir: &Location,
+            _source: &Location,
+            target_dir: &Location,
+            target: Option<&Location>,
+            options: RenameOptions,
+        ) -> VfsResult<()> {
+            if !source_dir.ptr_eq(target_dir) {
+                return Err(VfsError::CrossesDevices);
+            }
+            if options.exchange() {
+                if target.is_some_and(|loc| loc.node_type() == NodeType::Directory) {
+                    self.saw_exchange_dir_target.store(true, Ordering::Relaxed);
+                }
+                if self.deny_exchange {
+                    return Err(VfsError::PermissionDenied);
+                }
+            } else if let Some(target) = target {
+                if target.node_type() == NodeType::RegularFile {
+                    self.saw_replace_target_regular
+                        .store(true, Ordering::Relaxed);
+                }
+                if self.deny_replace_rename {
+                    return Err(VfsError::PermissionDenied);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let fs = new_more_fs(&domain, "policy-root", false, 1800, &["src", "dst"], &[]);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let src = root.lookup_no_follow("src").unwrap();
+    let dst = root.lookup_no_follow("dst").unwrap();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let item = src.create("item", CreateSpec::Regular, attr).unwrap();
+    let existing_target = src.create("victim", CreateSpec::Regular, attr).unwrap();
+    let exchange_dir = src.create("swapdir", CreateSpec::Directory, attr).unwrap();
+
+    let mut deny_create = Policy::new();
+    deny_create.deny_create = true;
+    {
+        let mut txn = domain.write_namespace();
+        let outcome = src
+            .create_checked_in(&mut txn, "blocked", CreateSpec::Regular, attr, &deny_create)
+            .unwrap();
+        assert_eq!(outcome.status, Err(VfsError::PermissionDenied));
+        assert!(matches!(
+            src.lookup_no_follow_in(txn.access(), "blocked"),
+            Err(VfsError::NotFound)
+        ));
+    }
+
+    // Same-directory link denial leaves the destination slot absent.
+    let mut deny_link = Policy::new();
+    deny_link.deny_same_dir_link = true;
+    {
+        let mut txn = domain.write_namespace();
+        assert_eq!(
+            src.link_checked_in(&mut txn, "blocked-link", &item, &deny_link)
+                .unwrap()
+                .status,
+            Err(VfsError::PermissionDenied)
+        );
+        assert!(deny_link.saw_link_source_regular.load(Ordering::Relaxed));
+        assert!(matches!(
+            src.lookup_no_follow_in(txn.access(), "blocked-link"),
+            Err(VfsError::NotFound)
+        ));
+    }
+
+    // Same-directory overwrite rename and RENAME_EXCHANGE pass target + options,
+    // and rejections leave both bindings untouched.
+    let mut deny_replace = Policy::new();
+    deny_replace.deny_replace_rename = true;
+    let mut deny_exchange = Policy::new();
+    deny_exchange.deny_exchange = true;
+    {
+        let mut txn = domain.write_namespace();
+        assert_eq!(
+            src.rename_checked_in(
+                &mut txn,
+                "item",
+                (&src, "victim"),
+                RenameOptions::REPLACE,
+                &deny_replace,
+            )
+            .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert!(
+            deny_replace
+                .saw_replace_target_regular
+                .load(Ordering::Relaxed)
+        );
+        assert!(
+            src.lookup_no_follow_in(txn.access(), "item")
+                .unwrap()
+                .ptr_eq(&item)
+        );
+        assert!(
+            src.lookup_no_follow_in(txn.access(), "victim")
+                .unwrap()
+                .ptr_eq(&existing_target)
+        );
+
+        assert_eq!(
+            src.rename_checked_in(
+                &mut txn,
+                "item",
+                (&src, "swapdir"),
+                RenameOptions::EXCHANGE,
+                &deny_exchange,
+            )
+            .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert!(
+            deny_exchange
+                .saw_exchange_dir_target
+                .load(Ordering::Relaxed)
+        );
+        assert!(
+            src.lookup_no_follow_in(txn.access(), "item")
+                .unwrap()
+                .ptr_eq(&item)
+        );
+        assert!(
+            src.lookup_no_follow_in(txn.access(), "swapdir")
+                .unwrap()
+                .ptr_eq(&exchange_dir)
+        );
+    }
+
+    let allow_same_dir = Policy::new();
+    {
+        let mut txn = domain.write_namespace();
+        src.rename_checked_in(
+            &mut txn,
+            "item",
+            (&src, "renamed"),
+            RenameOptions::REPLACE,
+            &allow_same_dir,
+        )
+        .unwrap()
+        .status
+        .unwrap();
+        let renamed = src.lookup_no_follow_in(txn.access(), "renamed").unwrap();
+        src.link_checked_in(&mut txn, "linked", &renamed, &allow_same_dir)
+            .unwrap()
+            .status
+            .unwrap();
+
+        // Cross-directory rename and link reject without mutating either directory.
+        assert_eq!(
+            src.rename_checked_in(
+                &mut txn,
+                "renamed",
+                (&dst, "moved"),
+                RenameOptions::REPLACE,
+                &allow_same_dir,
+            )
+            .unwrap_err(),
+            VfsError::CrossesDevices
+        );
+        assert!(
+            src.lookup_no_follow_in(txn.access(), "renamed")
+                .unwrap()
+                .ptr_eq(&renamed)
+        );
+        assert!(matches!(
+            dst.lookup_no_follow_in(txn.access(), "moved"),
+            Err(VfsError::NotFound)
+        ));
+        assert_eq!(
+            dst.link_checked_in(&mut txn, "cross-link", &renamed, &allow_same_dir)
+                .unwrap()
+                .status,
+            Err(VfsError::CrossesDevices)
+        );
+        assert!(matches!(
+            dst.lookup_no_follow_in(txn.access(), "cross-link"),
+            Err(VfsError::NotFound)
+        ));
+
+        // Linking a parentless (anonymous) object exposes source.parent() == None.
+        let anon_entry = axfs_ng_vfs::DirEntry::new_file(
+            item.entry().as_file().unwrap().clone(),
+            axfs_ng_vfs::Reference::new(None, String::from("anon")),
+        );
+        let anon = Location::new(root.mountpoint().clone(), anon_entry);
+        assert_eq!(
+            dst.link_checked_in(&mut txn, "reattach", &anon, &allow_same_dir)
+                .unwrap()
+                .status,
+            Err(VfsError::CrossesDevices)
+        );
+        assert!(allow_same_dir.saw_none_parent.load(Ordering::Relaxed));
+    }
+}
+
+#[test]
 fn declared_tree_agrees_on_lookup_and_directory_entries() {
     use axfs_ng_vfs::{
         DirectoryCursor, NodeType, VfsDomain, VfsError,

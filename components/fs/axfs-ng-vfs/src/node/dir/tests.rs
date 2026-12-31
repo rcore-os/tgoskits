@@ -584,6 +584,70 @@ impl NamespaceDirMutOps for ScriptedDirectory {
 }
 
 #[test]
+fn async_namespace_checks_selected_bindings_before_submission() {
+    use core::task::{Context, Poll, Waker};
+
+    struct Reject;
+    impl AccessPolicy for Reject {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_create(&self, _: &Location, _: CreateSpec<'_>) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied)
+        }
+        fn check_link(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied)
+        }
+        fn check_rename(
+            &self,
+            _: &Location,
+            _: &Location,
+            _: &Location,
+            target: Option<&Location>,
+            _: RenameOptions,
+        ) -> VfsResult<()> {
+            assert!(target.is_some());
+            Err(VfsError::PermissionDenied)
+        }
+    }
+    fn rejected<T>(op: impl Future<Output = VfsResult<T>>) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            core::pin::pin!(op).poll(&mut cx),
+            Poll::Ready(Err(VfsError::PermissionDenied))
+        ));
+    }
+
+    let fs = scripted_transaction_fs(&VfsDomain::new());
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let held = root.create("source", CreateSpec::Regular, attr).unwrap();
+    let target = root.create("target", CreateSpec::Regular, attr).unwrap();
+    rejected(root.create_checked_async("missing", CreateSpec::Regular, attr, &Reject));
+    rejected(root.link_checked_async("missing", &held, &Reject));
+    for name in ["source", "target"] {
+        rejected(root.rename_checked_async(
+            "source",
+            (&root, name),
+            RenameOptions::REPLACE,
+            &Reject,
+        ));
+    }
+    assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&held));
+    assert!(root.lookup_no_follow("target").unwrap().ptr_eq(&target));
+    assert!(matches!(
+        root.lookup_no_follow("missing"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[test]
 fn async_removal_releases_the_gate_and_retires_cancelled_bindings() {
     use core::task::{Context, Poll, Waker};
 
