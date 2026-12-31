@@ -536,11 +536,21 @@ impl Cpu {
     }
 
     fn classify_exit(&mut self, exit: SvmExitInfo, pending: Option<u8>) -> StarryResult<Exit> {
-        if self.cpu.svm_controls().is_none() {
-            return Err(StarryError::BadState);
-        }
-        let (classified, advanced_rip) =
-            classify_exit_state(&mut self.state, &mut self.pending_exception, exit, pending)?;
+        let raw_exit = self
+            .cpu
+            .svm_controls()
+            .ok_or(StarryError::BadState)?
+            .image()
+            .control
+            .exit_code
+            .get();
+        let (classified, advanced_rip) = classify_exit_state(
+            &mut self.state,
+            &mut self.pending_exception,
+            exit,
+            raw_exit,
+            pending,
+        )?;
         if let Some(next_rip) = advanced_rip {
             let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
             let img = svm.image_mut();
@@ -600,6 +610,7 @@ fn classify_exit_state(
     state: &mut State,
     pending_exception: &mut Option<SvmException>,
     exit: SvmExitInfo,
+    raw_exit: u64,
     pending: Option<u8>,
 ) -> StarryResult<(Exit, Option<u64>)> {
     let ip_16bit = is_16bit_code(state);
@@ -703,7 +714,7 @@ fn classify_exit_state(
             (Exit::Interrupt, None)
         }
         SvmExitCode::Shutdown => (Exit::Shutdown, None),
-        other => (Exit::Arch(X86Exit::Unknown(raw_exit_code(other))), None),
+        _ => (Exit::Arch(X86Exit::Unknown(raw_exit)), None),
     })
 }
 
@@ -1015,76 +1026,6 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
     Ok(())
 }
 
-const fn raw_exit_code(code: SvmExitCode) -> u64 {
-    match code {
-        SvmExitCode::CrRead(n) => n as u64,
-        SvmExitCode::CrWrite(n) => 0x10 + n as u64,
-        SvmExitCode::DrRead(n) => 0x20 + n as u64,
-        SvmExitCode::DrWrite(n) => 0x30 + n as u64,
-        SvmExitCode::Excp(n) => 0x40 + n as u64,
-        SvmExitCode::Intr => 0x60,
-        SvmExitCode::Nmi => 0x61,
-        SvmExitCode::Smi => 0x62,
-        SvmExitCode::Init => 0x63,
-        SvmExitCode::Vintr => 0x64,
-        SvmExitCode::Cr0SelWrite => 0x65,
-        SvmExitCode::IdtrRead => 0x66,
-        SvmExitCode::GdtrRead => 0x67,
-        SvmExitCode::LdtrRead => 0x68,
-        SvmExitCode::TrRead => 0x69,
-        SvmExitCode::IdtrWrite => 0x6a,
-        SvmExitCode::GdtrWrite => 0x6b,
-        SvmExitCode::LdtrWrite => 0x6c,
-        SvmExitCode::TrWrite => 0x6d,
-        SvmExitCode::Rdtsc => 0x6e,
-        SvmExitCode::Rdpmc => 0x6f,
-        SvmExitCode::Pushf => 0x70,
-        SvmExitCode::Popf => 0x71,
-        SvmExitCode::Cpuid => 0x72,
-        SvmExitCode::Rsm => 0x73,
-        SvmExitCode::Iret => 0x74,
-        SvmExitCode::Swint => 0x75,
-        SvmExitCode::Invd => 0x76,
-        SvmExitCode::Pause => 0x77,
-        SvmExitCode::Hlt => 0x78,
-        SvmExitCode::Invlpg => 0x79,
-        SvmExitCode::Invlpga => 0x7a,
-        SvmExitCode::Ioio => 0x7b,
-        SvmExitCode::Msr => 0x7c,
-        SvmExitCode::TaskSwitch => 0x7d,
-        SvmExitCode::FerrFreeze => 0x7e,
-        SvmExitCode::Shutdown => 0x7f,
-        SvmExitCode::Vmrun => 0x80,
-        SvmExitCode::Vmmcall => 0x81,
-        SvmExitCode::Vmload => 0x82,
-        SvmExitCode::Vmsave => 0x83,
-        SvmExitCode::Stgi => 0x84,
-        SvmExitCode::Clgi => 0x85,
-        SvmExitCode::Skinit => 0x86,
-        SvmExitCode::Rdtscp => 0x87,
-        SvmExitCode::Icebp => 0x88,
-        SvmExitCode::Wbinvd => 0x89,
-        SvmExitCode::Monitor => 0x8a,
-        SvmExitCode::Mwait => 0x8b,
-        SvmExitCode::MwaitConditional => 0x8c,
-        SvmExitCode::Xsetbv => 0x8d,
-        SvmExitCode::Rdpru => 0x8e,
-        SvmExitCode::EferWriteTrap => 0x8f,
-        SvmExitCode::CrWriteTrap(n) => 0x90 + n as u64,
-        SvmExitCode::Invlpgb => 0xa0,
-        SvmExitCode::InvlpgbIllegal => 0xa1,
-        SvmExitCode::Invpcid => 0xa2,
-        SvmExitCode::Mcommit => 0xa3,
-        SvmExitCode::Tlbsync => 0xa4,
-        SvmExitCode::Npf => 0x400,
-        SvmExitCode::AvicIncompleteIpi => 0x401,
-        SvmExitCode::AvicNoaccel => 0x402,
-        SvmExitCode::Vmgexit => 0x403,
-        SvmExitCode::Invalid => u64::MAX,
-        SvmExitCode::Busy => u64::MAX - 1,
-    }
-}
-
 #[cfg(all(test, axtest))]
 mod tests {
     use ax_memory_addr::VirtAddr;
@@ -1234,15 +1175,6 @@ mod tests {
         );
 
         verify_svm_admission_and_exit_atomicity();
-
-        let mut decoded_count = 0usize;
-        for raw in (0u64..=0x410).chain([u64::MAX - 1, u64::MAX]) {
-            if let Ok(code) = SvmExitCode::try_from(raw) {
-                assert_eq!(raw_exit_code(code), raw);
-                decoded_count += 1;
-            }
-        }
-        assert_eq!(decoded_count, 171);
 
         if available() {
             verify_live_svm_machine_roundtrip();
@@ -1511,7 +1443,7 @@ mod tests {
         vcpu.state().regs.rip = CR4_PROBE_IP;
         match next_exit(&mut session, &mut vcpu) {
             Exit::Arch(X86Exit::Unknown(code)) => {
-                assert_eq!(code, raw_exit_code(SvmExitCode::CrWrite(4)));
+                assert_eq!(code, 0x14);
                 assert_eq!(vcpu.state().regs.rip, CR4_PROBE_IP + 6);
                 assert_eq!(vcpu.state().sregs.cr4, 0);
                 let roundtrip_sregs = vcpu.state().sregs;
@@ -1582,24 +1514,45 @@ mod tests {
         };
         let mut pending_excp = None;
 
-        // Missing or bogus `guest_next_rip` on CPUID, MSR (read & write), HLT,
-        // and WBINVD must fail with `EIO` and zero partial writeback to `regs`,
-        // `model`, `interrupt_shadow`, or `pending_exception`.
+        let exit_from_raw =
+            |raw: u64, exit_info_1: u64, exit_info_2: u64, guest_rip: u64, guest_next_rip: u64| {
+                SvmExitInfo {
+                    exit_code: SvmExitCode::try_from(raw),
+                    exit_info_1,
+                    exit_info_2,
+                    guest_rip,
+                    guest_next_rip,
+                }
+            };
+
+        assert_eq!(
+            entry_failure_reason(&exit_from_raw(u64::MAX, 0, 0, 0x1000, 0)),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            entry_failure_reason(&exit_from_raw(u64::MAX - 1, 0, 0, 0x1000, 0)),
+            Some(u64::MAX - 1)
+        );
+
+        // Missing or bogus `guest_next_rip` on CPUID (0x72), MSR (0x7c, read &
+        // write), HLT (0x78), INVD (0x76), and WBINVD (0x89) must fail with
+        // `EIO` and zero partial writeback to `regs`, `model`,
+        // `interrupt_shadow`, or `pending_exception`.
         for bad_next_rip in [0u64, 0x1000, 0x1010, 0x0fff] {
-            for (code, info1, rcx, rax, rdx) in [
-                (SvmExitCode::Cpuid, 0, 0, 0, 0),
+            for (raw, info1, rcx, rax, rdx) in [
+                (0x72u64, 0, 0, 0, 0),
                 (
-                    SvmExitCode::Msr,
+                    0x7c,
                     1,
                     0x277,
                     valid_new_pat & 0xffff_ffff,
                     valid_new_pat >> 32,
                 ),
-                (SvmExitCode::Msr, 0, 0x277, 0x9999, 0x8888),
-                (SvmExitCode::Msr, 0, 0xdead, 0x9999, 0x8888),
-                (SvmExitCode::Hlt, 0, 0, 0, 0),
-                (SvmExitCode::Invd, 0, 0, 0, 0),
-                (SvmExitCode::Wbinvd, 0, 0, 0, 0),
+                (0x7c, 0, 0x277, 0x9999, 0x8888),
+                (0x7c, 0, 0xdead, 0x9999, 0x8888),
+                (0x78, 0, 0, 0, 0),
+                (0x76, 0, 0, 0, 0),
+                (0x89, 0, 0, 0, 0),
             ] {
                 state.regs.rcx = rcx;
                 state.regs.rax = rax;
@@ -1608,13 +1561,8 @@ mod tests {
                 let err = classify_exit_state(
                     &mut state,
                     &mut pending_excp,
-                    SvmExitInfo {
-                        exit_code: Ok(code),
-                        exit_info_1: info1,
-                        exit_info_2: 0,
-                        guest_rip: 0x1000,
-                        guest_next_rip: bad_next_rip,
-                    },
+                    exit_from_raw(raw, info1, 0, 0x1000, bad_next_rip),
+                    raw,
                     None,
                 )
                 .unwrap_err();
@@ -1630,6 +1578,28 @@ mod tests {
             }
         }
 
+        // Known-but-unemulated exits (`CR4_WRITE = 0x14`) and unrecognized
+        // hardware exit codes (`0x4ff`) pass their original raw `u64` straight
+        // through `X86Exit::Unknown` without advancing `RIP` or clearing
+        // `interrupt_shadow`.
+        assert_eq!(SvmExitCode::try_from(0x14), Ok(SvmExitCode::CrWrite(4)));
+        assert_eq!(SvmExitCode::try_from(0x4ff), Err(0x4ff));
+        for raw in [0x14u64, 0x4ff] {
+            let (exit, advanced) = classify_exit_state(
+                &mut state,
+                &mut pending_excp,
+                exit_from_raw(raw, 0, 0, 0x1000, 0x1003),
+                raw,
+                None,
+            )
+            .unwrap();
+            assert!(matches!(exit, Exit::Arch(X86Exit::Unknown(code)) if code == raw));
+            assert_eq!(advanced, None);
+            assert_eq!(state.regs.rip, 0x1000);
+            assert!(state.interrupt_shadow);
+            assert_eq!(pending_excp, None);
+        }
+
         // Prefixed 3-byte `66 0f a2` CPUID advances `RIP` to `0x1003`, writes
         // leaf-0 registers, and lifts `interrupt_shadow`.
         state.regs.rax = 0;
@@ -1637,13 +1607,8 @@ mod tests {
         let (exit, advanced) = classify_exit_state(
             &mut state,
             &mut pending_excp,
-            SvmExitInfo {
-                exit_code: Ok(SvmExitCode::Cpuid),
-                exit_info_1: 0,
-                exit_info_2: 0,
-                guest_rip: 0x1000,
-                guest_next_rip: 0x1003,
-            },
+            exit_from_raw(0x72, 0, 0, 0x1000, 0x1003),
+            0x72,
             None,
         )
         .unwrap();
@@ -1668,13 +1633,8 @@ mod tests {
         let (exit, advanced) = classify_exit_state(
             &mut state,
             &mut pending_excp,
-            SvmExitInfo {
-                exit_code: Ok(SvmExitCode::Msr),
-                exit_info_1: 0,
-                exit_info_2: 0,
-                guest_rip: 0x1003,
-                guest_next_rip: 0x1005,
-            },
+            exit_from_raw(0x7c, 0, 0, 0x1003, 0x1005),
+            0x7c,
             None,
         )
         .unwrap();
@@ -1692,13 +1652,8 @@ mod tests {
         let (io_exit, advanced) = classify_exit_state(
             &mut state,
             &mut pending_excp,
-            SvmExitInfo {
-                exit_code: Ok(SvmExitCode::Ioio),
-                exit_info_1: io_info1,
-                exit_info_2: 0x1005,
-                guest_rip: 0x1003,
-                guest_next_rip: 0,
-            },
+            exit_from_raw(0x7b, io_info1, 0x1005, 0x1003, 0),
+            0x7b,
             None,
         )
         .unwrap();
@@ -1714,13 +1669,8 @@ mod tests {
             classify_exit_state(
                 &mut state,
                 &mut pending_excp,
-                SvmExitInfo {
-                    exit_code: Ok(SvmExitCode::Ioio),
-                    exit_info_1: io_info1,
-                    exit_info_2: 0,
-                    guest_rip: 0x1003,
-                    guest_next_rip: 0,
-                },
+                exit_from_raw(0x7b, io_info1, 0, 0x1003, 0),
+                0x7b,
                 None,
             ),
             Err(e) if e.linux_errno() == Errno::EIO
@@ -1729,13 +1679,8 @@ mod tests {
             classify_exit_state(
                 &mut state,
                 &mut pending_excp,
-                SvmExitInfo {
-                    exit_code: Ok(SvmExitCode::Ioio),
-                    exit_info_1: io_info1,
-                    exit_info_2: 0x1005,
-                    guest_rip: 0x1003,
-                    guest_next_rip: 0x1020,
-                },
+                exit_from_raw(0x7b, io_info1, 0x1005, 0x1003, 0x1020),
+                0x7b,
                 None,
             ),
             Err(e) if e.linux_errno() == Errno::EIO
@@ -1756,13 +1701,8 @@ mod tests {
             classify_exit_state(
                 &mut state,
                 &mut pending_excp,
-                SvmExitInfo {
-                    exit_code: Ok(SvmExitCode::Cpuid),
-                    exit_info_1: 0,
-                    exit_info_2: 0,
-                    guest_rip: 0xffff,
-                    guest_next_rip: 0x0002,
-                },
+                exit_from_raw(0x72, 0, 0, 0xffff, 0x0002),
+                0x72,
                 None,
             ),
             Err(e) if e.linux_errno() == Errno::EIO

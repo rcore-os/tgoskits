@@ -1,19 +1,12 @@
-//! Adapter for MM-authorized 4 KiB grants on AMD 4-level Nested Page Tables.
+//! AMD 4-level NPT adapter for MM-authorized 4 KiB grants.
 //! The NPT format and root owner come from `axaddrspace`.
 
 use core::arch::x86_64::__cpuid;
 
-use ax_memory_addr::{PAGE_SIZE_4K as PAGE, PhysAddr, VirtAddr};
-use ax_mm::paging::PagingAllocator;
-use ax_plat::mem::phys_to_virt;
-use axaddrspace::{
-    AddrSpaceError, AddrSpaceResult, MappingFlags, NestedPageTableOps, NptPageTableMetadata,
-    PageSize,
-};
-use axvm_types::GuestPhysAddr;
-use page_table_generic::PageTable;
+use axaddrspace::NptPageTableMetadata;
 
-use crate::{Errno, StarryError, StarryResult, virt::GuestTable};
+use super::nested::{FOUR_LEVEL_GPA_LIMIT, NestedPageTable};
+use crate::{StarryResult, virt::GuestTable};
 
 const CPUID_EXT_MAX: u32 = 0x8000_0000;
 const CPUID_ADDR_SIZES: u32 = 0x8000_0008;
@@ -54,51 +47,20 @@ pub(super) fn max_guest_physical_end() -> usize {
         0
     };
     let bits = decode_npt_gpa_bits(ext_max_eax, addr_sizes_eax);
-    1usize << u32::from(bits)
+    (1usize << u32::from(bits)).min(FOUR_LEVEL_GPA_LIMIT)
 }
 
-/// 4-level AMD Nested Page Table implementing [`GuestTable`] for Starry's MM
-/// revocation protocol.
-pub(super) struct Npt {
-    gpa_limit: usize,
-    inner: PageTable<NptPageTableMetadata, PagingAllocator>,
-}
-
-impl Npt {
-    pub(super) fn with_gpa_limit(gpa_limit: usize) -> StarryResult<Self> {
-        if gpa_limit == 0 || !gpa_limit.is_multiple_of(PAGE) || gpa_limit > (1usize << 48) {
-            return Err(Errno::EINVAL.into());
-        }
-        let inner = PageTable::new(PagingAllocator).map_err(|_| StarryError::NoMemory)?;
-        Ok(Self { gpa_limit, inner })
-    }
-
-    fn check_gpa_range(&self, start: GuestPhysAddr, size: usize) -> AddrSpaceResult {
-        let base = start.as_usize();
-        let end = base
-            .checked_add(size)
-            .ok_or(AddrSpaceError::AddressOverflow { start: base, size })?;
-        if size == 0 || end > self.gpa_limit {
-            return Err(AddrSpaceError::OutOfRange {
-                start,
-                size,
-                space_start: GuestPhysAddr::from(0),
-                space_end: GuestPhysAddr::from(self.gpa_limit),
-            });
-        }
-        Ok(())
-    }
-}
+pub(super) type Npt = NestedPageTable<NptPageTableMetadata>;
 
 // SAFETY:
 // 1. `Npt::empty` allocates a fresh, zeroed root page-table frame via
-//    `PageTable::new(PagingAllocator)` that remains private until
-//    `Stage2Root::prepare` finishes.
+//    `PageTable::new(PagingAllocator)` that remains private and inactive
+//    until `Stage2Root::prepare` finishes.
 // 2. `NptPageTableMetadata` encodes exact R/W/X/U permissions (keeping `USER`
 //    set for guest RAM via `axaddrspace::guest_ram_flags`) and sets
-//    `STRICT_ADDRESS_WIDTH = true`; `check_gpa_range` rejects any GPA above
-//    `min(2^GuestPhysAddrSize, 2^48)` (falling back to `MAXPHYADDR` when
-//    `GuestPhysAddrSize == 0`) without silent truncation.
+//    `STRICT_ADDRESS_WIDTH = true`; `NestedPageTable` rejects any GPA at or
+//    above `min(2^GuestPhysAddrSize, 2^48)` (falling back to `PhysAddrSize`
+//    when `GuestPhysAddrSize == 0`) without silent truncation.
 // 3. `PageTable::drop` frees only intermediate page-table frames allocated
 //    from `PagingAllocator` and never frees borrowed user RAM frames.
 // 4. Only 4 KiB leaves are installed, so unmapping never splits huge leaves,
@@ -110,127 +72,29 @@ unsafe impl GuestTable for Npt {
     }
 }
 
-fn address(gpa: GuestPhysAddr) -> VirtAddr {
-    VirtAddr::from_usize(gpa.as_usize())
-}
-
-impl NestedPageTableOps for Npt {
-    fn root_paddr(&self) -> PhysAddr {
-        self.inner.root_paddr()
-    }
-
-    fn levels(&self) -> usize {
-        4
-    }
-
-    // Guest frames must be borrowed from MM. Only intermediate tables
-    // allocate frames, via the page table's own PagingAllocator.
-    fn alloc_frame(&self) -> Option<PhysAddr> {
-        None
-    }
-
-    fn dealloc_frame(&self, _: PhysAddr) {
-        unreachable!("NPT never allocates guest RAM")
-    }
-
-    fn phys_to_virt(&self, paddr: PhysAddr) -> VirtAddr {
-        phys_to_virt(paddr)
-    }
-
-    fn map(
-        &mut self,
-        guest: GuestPhysAddr,
-        frame: PhysAddr,
-        size: PageSize,
-        flags: MappingFlags,
-    ) -> AddrSpaceResult {
-        if size != PageSize::Size4K {
-            return Err(AddrSpaceError::MappingState);
-        }
-        self.check_gpa_range(guest, PAGE)?;
-        self.inner
-            .map_page(address(guest), frame, PAGE, flags)
-            .map_err(|_| AddrSpaceError::MappingState)
-    }
-
-    fn map_linear(
-        &mut self,
-        guest: GuestPhysAddr,
-        frame: PhysAddr,
-        len: usize,
-        flags: MappingFlags,
-        _: bool,
-    ) -> AddrSpaceResult {
-        self.check_gpa_range(guest, len)?;
-        self.inner
-            .map_linear_pages(address(guest), frame, len, flags, false)
-            .map_err(|_| AddrSpaceError::MappingState)
-    }
-
-    fn unmap(
-        &mut self,
-        guest: GuestPhysAddr,
-    ) -> AddrSpaceResult<(PhysAddr, MappingFlags, PageSize)> {
-        self.check_gpa_range(guest, PAGE)?;
-        let (frame, flags, _) = self
-            .inner
-            .unmap_page(address(guest))
-            .map_err(|_| AddrSpaceError::Unmapped { address: guest })?;
-        Ok((frame, flags, PageSize::Size4K))
-    }
-
-    fn unmap_region(&mut self, guest: GuestPhysAddr, len: usize) -> AddrSpaceResult {
-        self.check_gpa_range(guest, len)?;
-        self.inner
-            .unmap(address(guest), len)
-            .map_err(|_| AddrSpaceError::MappingState)
-    }
-
-    fn remap(&mut self, guest: GuestPhysAddr, frame: PhysAddr, flags: MappingFlags) -> bool {
-        self.check_gpa_range(guest, PAGE).is_ok()
-            && self.inner.remap_page(address(guest), frame, flags).is_ok()
-    }
-
-    fn protect_region(&mut self, guest: GuestPhysAddr, len: usize, flags: MappingFlags) -> bool {
-        let start = guest.as_usize();
-        let Some(end) = start.checked_add(len) else {
-            return false;
-        };
-        self.check_gpa_range(guest, len).is_ok()
-            && (start | len).is_multiple_of(PAGE)
-            && (start..end).step_by(PAGE).all(|page| {
-                self.inner
-                    .protect_page(VirtAddr::from_usize(page), flags)
-                    .is_ok()
-            })
-    }
-
-    fn query(&self, guest: GuestPhysAddr) -> AddrSpaceResult<(PhysAddr, MappingFlags, PageSize)> {
-        if guest.as_usize() >= self.gpa_limit {
-            return Err(AddrSpaceError::Unmapped { address: guest });
-        }
-        let (frame, flags, _) = self
-            .inner
-            .query(address(guest))
-            .map_err(|_| AddrSpaceError::Unmapped { address: guest })?;
-        Ok((frame, flags, PageSize::Size4K))
-    }
-}
-
 #[cfg(all(test, axtest))]
 mod tests {
     use alloc::sync::Arc;
 
-    use ax_mm::paging::MappingFlags as UserFlags;
+    use ax_memory_addr::{PAGE_SIZE_4K as PAGE, PhysAddr, VirtAddr};
+    use ax_mm::paging::{MappingFlags as UserFlags, PagingAllocator};
+    use axaddrspace::{
+        AddrSpaceError, EptPageTableMetadata, MappingFlags, NestedPageTableOps,
+        NptPageTableMetadata, PageSize, guest_ram_flags,
+    };
     use axvm_execution::{Backend, CpuSet, RetirementFailure, VcpuRunResult, VmExit};
-    use page_table_generic::PageTableRef;
+    use axvm_types::GuestPhysAddr;
+    use page_table_generic::{PageTableEntry, PageTableRef, TableMeta};
 
     use super::*;
     use crate::{
-        MmHandle,
+        Errno, MmHandle, StarryError,
         mm::{AddrSpace, MappingOperation},
         sync::Mutex,
-        virt::{HostVm, UserRegion},
+        virt::{
+            HostVm, UserRegion,
+            x86::{ept::Ept, nested::address},
+        },
     };
 
     #[derive(Default)]
@@ -252,40 +116,151 @@ mod tests {
         }
     }
 
-    #[axtest::axtest]
-    fn npt_enforces_user_aliases_gpa_bounds_and_mm_revocation() {
-        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES - 1, 0x0000_3030), 36);
-        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0000_3028), 40);
-        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0028_3030), 40);
-        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0030_3028), 48);
-        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0034_3934), 48);
+    fn verify_common_nested_table_contracts<M>(expected_ro: MappingFlags)
+    where
+        M: TableMeta,
+        M::P: PageTableEntry<PteConfig = MappingFlags>,
+    {
+        for bad_limit in [0, PAGE + 1, FOUR_LEVEL_GPA_LIMIT + PAGE] {
+            assert!(matches!(
+                NestedPageTable::<M>::with_gpa_limit(bad_limit),
+                Err(e) if e.linux_errno() == Errno::EINVAL
+            ));
+        }
 
-        let mut bounded = Npt::with_gpa_limit(4 * PAGE).unwrap();
+        let mut bounded = NestedPageTable::<M>::with_gpa_limit(4 * PAGE).unwrap();
         let sample_frame = PhysAddr::from_usize(0x1000);
-        let user_ram = MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER;
+        let alt_frame = PhysAddr::from_usize(0x5000);
+        let ro_input = guest_ram_flags(false);
+        let rw_input = guest_ram_flags(true);
+        let expected_rw = expected_ro | MappingFlags::WRITE;
+
+        assert!(matches!(
+            bounded.map(
+                GuestPhysAddr::from(0),
+                sample_frame,
+                PageSize::Size2M,
+                ro_input
+            ),
+            Err(AddrSpaceError::MappingState)
+        ));
+
         bounded
             .map(
                 GuestPhysAddr::from(3 * PAGE),
                 sample_frame,
                 PageSize::Size4K,
-                user_ram,
+                ro_input,
             )
             .unwrap();
+        assert_eq!(
+            bounded
+                .query(GuestPhysAddr::from(3 * PAGE + 0x123))
+                .unwrap(),
+            (sample_frame + 0x123, expected_ro, PageSize::Size4K)
+        );
         assert!(matches!(
             bounded.map(
                 GuestPhysAddr::from(4 * PAGE),
                 sample_frame,
                 PageSize::Size4K,
-                user_ram
+                ro_input
             ),
             Err(AddrSpaceError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            bounded.map_linear(
+                GuestPhysAddr::from(usize::MAX - PAGE + 1),
+                sample_frame,
+                2 * PAGE,
+                ro_input,
+                false
+            ),
+            Err(AddrSpaceError::AddressOverflow { .. })
+        ));
+        assert!(matches!(
+            bounded.query(GuestPhysAddr::from(0)),
+            Err(AddrSpaceError::Unmapped { .. })
         ));
         assert!(matches!(
             bounded.query(GuestPhysAddr::from(4 * PAGE)),
             Err(AddrSpaceError::Unmapped { .. })
         ));
-        drop(bounded);
 
+        // `map_linear` ignores `allow_huge = true` and installs 4 KiB leaves.
+        bounded
+            .map_linear(
+                GuestPhysAddr::from(0),
+                sample_frame,
+                2 * PAGE,
+                rw_input,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(0)).unwrap(),
+            (sample_frame, expected_rw, PageSize::Size4K)
+        );
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(PAGE)).unwrap(),
+            (sample_frame + PAGE, expected_rw, PageSize::Size4K)
+        );
+
+        assert!(!bounded.protect_region(GuestPhysAddr::from(1), PAGE, ro_input));
+        assert!(!bounded.protect_region(GuestPhysAddr::from(3 * PAGE), 2 * PAGE, ro_input));
+        assert!(!bounded.protect_region(
+            GuestPhysAddr::from(usize::MAX - PAGE + 1),
+            2 * PAGE,
+            ro_input
+        ));
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(3 * PAGE)).unwrap().1,
+            expected_ro
+        );
+        assert!(bounded.protect_region(GuestPhysAddr::from(0), 2 * PAGE, ro_input));
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(0)).unwrap().1,
+            expected_ro
+        );
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(PAGE)).unwrap().1,
+            expected_ro
+        );
+
+        assert!(!bounded.remap(GuestPhysAddr::from(4 * PAGE), alt_frame, rw_input));
+        assert!(bounded.remap(GuestPhysAddr::from(PAGE), alt_frame, rw_input));
+        assert_eq!(
+            bounded.query(GuestPhysAddr::from(PAGE)).unwrap(),
+            (alt_frame, expected_rw, PageSize::Size4K)
+        );
+
+        assert_eq!(
+            bounded.unmap(GuestPhysAddr::from(3 * PAGE)).unwrap(),
+            (sample_frame, expected_ro, PageSize::Size4K)
+        );
+        assert!(matches!(
+            bounded.query(GuestPhysAddr::from(3 * PAGE)),
+            Err(AddrSpaceError::Unmapped { .. })
+        ));
+        bounded
+            .unmap_region(GuestPhysAddr::from(0), 2 * PAGE)
+            .unwrap();
+        assert!(matches!(
+            bounded.query(GuestPhysAddr::from(0)),
+            Err(AddrSpaceError::Unmapped { .. })
+        ));
+        assert!(matches!(
+            bounded.query(GuestPhysAddr::from(PAGE)),
+            Err(AddrSpaceError::Unmapped { .. })
+        ));
+    }
+
+    fn verify_host_vm_aliases_and_mm_revocation<T, M>(expected_ro: MappingFlags)
+    where
+        T: GuestTable,
+        M: TableMeta,
+        M::P: PageTableEntry<PteConfig = MappingFlags>,
+    {
         let user = VirtAddr::from_usize(0x7300_0000);
         let mut mm = AddrSpace::new_empty(user, PAGE).unwrap();
         mm.map(
@@ -293,7 +268,7 @@ mod tests {
             PAGE,
             UserFlags::USER | UserFlags::READ | UserFlags::WRITE,
             true,
-            MappingOperation::new_alloc(user, PAGE, "[npt-alias-ram]"),
+            MappingOperation::new_alloc(user, PAGE, "[nested-alias-ram]"),
         )
         .unwrap();
         let host_frame = mm.secondary_page(user, true).unwrap().physical();
@@ -304,7 +279,7 @@ mod tests {
         for id in 0..ax_percpu::cpu_num() {
             cpus.mark_enabled(id);
         }
-        let vm = HostVm::<Npt>::new(&pin, cpus, 4 * PAGE).unwrap();
+        let vm = HostVm::<T>::new(&pin, cpus, 4 * PAGE).unwrap();
         let writable_alias = UserRegion {
             guest: GuestPhysAddr::from(0),
             user,
@@ -324,13 +299,10 @@ mod tests {
         let mut soft_cpu = SoftCpu;
         let exit = runner
             .run_once(&mut soft_cpu, |_, root, _| {
-                // SAFETY: `root` is the live 4-level NPT root retained by
+                // SAFETY: `root` is the live 4-level stage-2 root retained by
                 // `Runner::run_once`'s `SecondaryInterval` until unload.
                 let walker = unsafe {
-                    PageTableRef::<NptPageTableMetadata, PagingAllocator>::from_paddr(
-                        root,
-                        PagingAllocator,
-                    )
+                    PageTableRef::<M, PagingAllocator>::from_paddr(root, PagingAllocator)
                 };
                 let (pa_rw, flags_rw, sz_rw) = walker.query(address(writable_alias.guest)).unwrap();
                 let (pa_ro, flags_ro, sz_ro) = walker.query(address(readonly_alias.guest)).unwrap();
@@ -338,9 +310,8 @@ mod tests {
                 assert_eq!(pa_ro, host_frame);
                 assert_eq!(sz_rw, PAGE);
                 assert_eq!(sz_ro, PAGE);
-                // AMD64 APM Vol. 2 §15.25.4 checks U/S on every guest access.
-                assert_eq!(flags_rw, user_ram | MappingFlags::WRITE);
-                assert_eq!(flags_ro, user_ram);
+                assert_eq!(flags_rw, expected_ro | MappingFlags::WRITE);
+                assert_eq!(flags_ro, expected_ro);
                 Ok(VmExit::<()>::Halt)
             })
             .unwrap();
@@ -369,5 +340,24 @@ mod tests {
         handle.release_user_ref().unwrap().reclaim().unwrap();
         assert_eq!(handle.state(), crate::MmState::Freed);
         assert!(lease.upgrade().is_none());
+    }
+
+    #[axtest::axtest]
+    fn npt_enforces_user_aliases_gpa_bounds_and_mm_revocation() {
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES - 1, 0x0000_3030), 36);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0000_3028), 40);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0028_3030), 40);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0030_3028), 48);
+        assert_eq!(decode_npt_gpa_bits(CPUID_ADDR_SIZES, 0x0034_3934), 48);
+
+        let ept_ro = MappingFlags::READ | MappingFlags::EXECUTE;
+        // AMD64 APM Vol. 2 §15.25.4 checks U/S on every guest access.
+        let npt_ro = ept_ro | MappingFlags::USER;
+
+        verify_common_nested_table_contracts::<EptPageTableMetadata>(ept_ro);
+        verify_common_nested_table_contracts::<NptPageTableMetadata>(npt_ro);
+
+        verify_host_vm_aliases_and_mm_revocation::<Ept, EptPageTableMetadata>(ept_ro);
+        verify_host_vm_aliases_and_mm_revocation::<Npt, NptPageTableMetadata>(npt_ro);
     }
 }

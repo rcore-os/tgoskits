@@ -3,6 +3,7 @@
 
 mod ept;
 mod model;
+mod nested;
 mod npt;
 mod pages;
 mod state;
@@ -116,7 +117,7 @@ pub(crate) struct Machine {
 impl Machine {
     pub(crate) fn new(pin: &MmPin, cpus: Arc<CpuSet>) -> StarryResult<Self> {
         let engine = match detect_backend().ok_or(Errno::ENODEV)? {
-            BackendKind::Vmx => Engine::Vmx(HostVm::new(pin, cpus, 1usize << 48)?),
+            BackendKind::Vmx => Engine::Vmx(HostVm::new(pin, cpus, nested::FOUR_LEVEL_GPA_LIMIT)?),
             BackendKind::Svm => Engine::Svm(HostVm::new(pin, cpus, npt::max_guest_physical_end())?),
         };
         Ok(Self {

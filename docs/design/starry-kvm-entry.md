@@ -28,7 +28,7 @@ flowchart TD
 
 - [A #3596](https://github.com/rcore-os/tgoskits/pull/3596) 提供唯一的 Linux 编号和布局。用类型和字段偏移访问共享页，去掉原来内核里的 abi.rs。A 不依赖 Starry。
 - [C #3627](https://github.com/rcore-os/tgoskits/pull/3627) 持有独占会话、每核租约、退出和卸载顺序。[D #3668](https://github.com/rcore-os/tgoskits/pull/3668) 处理地址空间、授权、固定 CPU 和撤销。沿用 D 的整表撤销，首版以回收可证明为先。
-- E 管文件、slot、运行页、用户参数、errno 和设备策略。`virt::x86::Machine` 在创建 VM 时通过 `detect_backend` 确定 `Engine::Vmx` 或 `Engine::Svm`，vCPU 只能由该 VM 创建。F 沿用同一份设备、`Pending` 待完成记录和测试，在 `virt/x86/npt.rs` 与 `virt/x86/svm.rs` 中要求宿主同时提供嵌套分页（`NP`）与下一条指令地址保存（`NRIPS`），补充四级 NPT、VMCB 12 位段属性、非零客户机 ASID、`PerCpu` 的 `EFER.SVME` 与 `VM_HSAVE_PA` 生命周期以及 `exit_int_info` 事件重注入。
+- E 管文件、slot、运行页、用户参数、errno 和设备策略。`virt::x86::Machine` 在创建 VM 时通过 `detect_backend` 确定 `Engine::Vmx` 或 `Engine::Svm`，vCPU 只能由该 VM 创建。F 沿用同一份设备、`Pending` 待完成记录和测试，在 `virt/x86/nested.rs` 中由 EPT 与 NPT 共用 4 KiB 二阶段页表适配，并在 `virt/x86/npt.rs` 与 `virt/x86/svm.rs` 中要求宿主同时提供嵌套分页（`NP`）与下一条指令地址保存（`NRIPS`），补充四级 NPT 客户机物理地址宽度上界、VMCB 12 位段属性、非零客户机 ASID、`PerCpu` 的 `EFER.SVME` 与 `VM_HSAVE_PA` 生命周期以及 `exit_int_info` 事件重注入。
 
 ### 1.2 取舍与权限
 
@@ -90,7 +90,7 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 在 IF 为 0 时执行 `STI; HLT`，处理器拦截 HLT 时，STI 对下一条指令的中断屏蔽还在。内核模拟完成 HLT 后，这段屏蔽就应结束。此时若用户态排入中断，客户机恢复时应先处理中断，再执行 HLT 后的第一条普通指令。
 
-[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
+[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、INVD/WBINVD、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
 
 I/O 补全后可能立即退出，此时 VMCS 或 VMCB 尚未绑定。写回运行页以及 VMX 与 SVM 注入中断都检查最新的 IF、临时屏蔽和待投递异常。写回 `ready_for_interrupt_injection` 还要求中断槽为空。下次进入前，VMX 与 SVM 先将已解除的指令级中断阴影同步回硬件控制块，再决定是否注入。
 
