@@ -384,6 +384,13 @@ impl SymlinkOps for SquashNode {
         };
         String::from_utf8(target.to_vec()).map_err(|_| VfsError::FilesystemCorrupted)
     }
+
+    fn read_link_cached(&self) -> Option<String> {
+        let InodeData::Symlink(target) = &self.inode.data else {
+            return None;
+        };
+        String::from_utf8(target.to_vec()).ok()
+    }
 }
 
 impl RegularFileOps for SquashNode {

@@ -410,6 +410,12 @@ impl OpenOptions {
         if (self.create || self.create_new) && self.directory && !self.path {
             return Err(VfsError::InvalidInput);
         }
+        if flags.contains(ResolveFlags::CACHED)
+            && !self.path
+            && (self.create || self.create_new || self.truncate)
+        {
+            return Err(VfsError::WouldBlock);
+        }
         let path = path.as_ref();
         let admitted = retry_walk(flags, |mode| {
             let prepared =
@@ -515,6 +521,13 @@ impl OpenOptions {
             return Err(VfsError::AlreadyExists.into());
         }
         if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
+            if prepared.flags.contains(ResolveFlags::CACHED)
+                && !prepared
+                    .epoch
+                    .is_some_and(|epoch| prepared.start.mountpoint().domain().confirms_epoch(epoch))
+            {
+                return Err(WalkError::Changed(ChangeReason::EpochChanged));
+            }
             return Err(VfsError::FilesystemLoop.into());
         }
         let flags = self.to_flags()?;
@@ -529,6 +542,25 @@ impl OpenOptions {
         } else {
             None
         };
+        if prepared.flags.contains(ResolveFlags::CACHED) {
+            let epoch = prepared.epoch.ok_or(VfsError::WouldBlock)?;
+            if let Some(error) = type_error {
+                prepared.validate_cached(domain, epoch)?;
+                return Err(error.into());
+            }
+            if let Err(err) = self.check_open_access(location, &flags, credentials) {
+                if !domain.confirms_epoch(epoch) {
+                    return Err(WalkError::Changed(ChangeReason::EpochChanged));
+                }
+                return Err(err.into());
+            }
+            prepared.validate_cached(domain, epoch)?;
+            let pin = PinnedLocation::try_new_at_epoch(location.clone(), epoch)?;
+            return Ok(ControlFlow::Continue(AdmittedPath {
+                pin,
+                newly_created: false,
+            }));
+        }
         if let Some(error) = type_error {
             let read = Self::acquire_read(domain, prepared.epoch)?;
             prepared.validate_origins_in(read.access())?;

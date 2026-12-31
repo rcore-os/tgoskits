@@ -876,6 +876,13 @@ impl SymlinkOps for MemoryNode {
     fn has_immutable_target(&self) -> bool {
         true
     }
+
+    fn read_link_cached(&self) -> Option<String> {
+        match &self.inode.content {
+            NodeContent::Symlink(target) => Some(target.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl RegularFileOps for MemoryNode {

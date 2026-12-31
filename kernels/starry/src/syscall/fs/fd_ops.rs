@@ -537,19 +537,6 @@ pub fn sys_openat2(
     if how_value.flags & !OPENAT2_VALID_FLAGS != 0 {
         return Err(StarryError::InvalidInput);
     }
-    // Unlike openat, openat2 rejects flags incompatible with O_PATH instead
-    // of silently discarding them, including when resolve is zero.
-    if how_value.flags & O_PATH as u64 != 0
-        && how_value.flags & !((O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW) as u64) != 0
-    {
-        return Err(StarryError::InvalidInput);
-    }
-    if how_value.mode & !0o7777 != 0 {
-        return Err(StarryError::InvalidInput);
-    }
-    if how_value.mode != 0 && how_value.flags & ((O_CREAT | O_TMPFILE) as u64) == 0 {
-        return Err(StarryError::InvalidInput);
-    }
     if how_value.resolve & !OPENAT2_VALID_RESOLVE != 0 {
         return Err(StarryError::InvalidInput);
     }
@@ -558,8 +545,35 @@ pub fn sys_openat2(
     {
         return Err(StarryError::InvalidInput);
     }
-    if how_value.resolve & RESOLVE_CACHED as u64 != 0 {
-        // The walker has no cache-only mode; never perform blocking lookup.
+    // Match Linux build_open_flags() check order: mode, O_DIRECTORY|O_CREAT,
+    // __O_TMPFILE, and O_PATH flag compatibility precede RESOLVE_CACHED EAGAIN.
+    let will_create = how_value.flags & ((O_CREAT | __O_TMPFILE) as u64) != 0;
+    if will_create {
+        if how_value.mode & !0o7777 != 0 {
+            return Err(StarryError::InvalidInput);
+        }
+    } else if how_value.mode != 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    if how_value.flags & ((O_DIRECTORY | O_CREAT) as u64) == (O_DIRECTORY | O_CREAT) as u64 {
+        return Err(StarryError::InvalidInput);
+    }
+    if how_value.flags & (__O_TMPFILE as u64) != 0
+        && (how_value.flags & (O_DIRECTORY as u64) == 0
+            || (how_value.flags as u32) & O_ACCMODE == O_RDONLY)
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    // Unlike openat, openat2 rejects flags incompatible with O_PATH instead
+    // of silently discarding them, including when resolve is zero.
+    if how_value.flags & O_PATH as u64 != 0
+        && how_value.flags & !((O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW) as u64) != 0
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    if how_value.resolve & RESOLVE_CACHED as u64 != 0
+        && how_value.flags & ((O_TRUNC | O_CREAT | __O_TMPFILE) as u64) != 0
+    {
         return Err(StarryError::WouldBlock);
     }
     let resolve =

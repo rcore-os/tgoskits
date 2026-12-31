@@ -122,6 +122,20 @@ impl Location {
         domain.confirms_epoch(epoch).then_some(child)
     }
 
+    /// Resolves `..` using local locks only in an unchanged even epoch.
+    ///
+    /// Returns `None` if a namespace writer is active, `epoch` has changed,
+    /// or the resulting parent does not have a stable cached origin.
+    pub fn lookup_parent_cached_at(&self, epoch: u64) -> Option<Self> {
+        let domain = self.mountpoint.domain();
+        if epoch & 1 != 0 || domain.namespace_epoch() != epoch {
+            return None;
+        }
+        self.entry.validate_binding().ok()?;
+        let parent = self.parent().unwrap_or_else(|| self.clone());
+        parent.has_stable_origin(domain, epoch).then_some(parent)
+    }
+
     /// Resolves a child without following symlinks or reacquiring the namespace.
     /// As with `lookup_no_follow`, covering mounts are followed.
     ///
