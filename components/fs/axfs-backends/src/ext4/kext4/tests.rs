@@ -115,15 +115,26 @@ fn journaled_mount_open_unlink_and_reopen() {
         .unwrap();
         assert_eq!(context.read("/work/value").unwrap(), b"new");
         image.cancel_publishing_unlink(&fs, &context);
+        // A detached description can dirty the last page after all namespace
+        // aliases disappear. Closing it must release the device without shutdown.
+        let held = wait(
+            OpenOptions::new()
+                .write(true)
+                .open_async(&context, "/work/value"),
+        )
+        .unwrap()
+        .into_file()
+        .unwrap();
         drop(context);
-        fs.shutdown().unwrap();
         drop(fs);
+        assert_eq!(wait(held.write_at_async(b"end", 0)).unwrap(), 3);
+        drop(held);
         image.wait_released();
         let (fs, context) = image.mount();
         let clock = context.resolve("/work/clock").unwrap().metadata().unwrap();
         assert_eq!((clock.atime, clock.mtime, clock.ctime), explicit_times());
         assert_eq!(context.read("/work/clock").unwrap(), b"yesterday");
-        assert_eq!(context.read("/work/value").unwrap(), b"new");
+        assert_eq!(context.read("/work/value").unwrap(), b"end");
         assert!(matches!(
             context.resolve("/work/kept"),
             Err(VfsError::NotFound)
