@@ -23,58 +23,72 @@ pub(super) fn pattern_byte(index: usize) -> u8 {
 // ---------------------------------------------------------------------------
 // Post-mark observation
 //
-// A short lock guards the target candidate and the one-shot result. The
-// observation function claims the target, releases the lock, runs a real
-// background retry, then records the report. No lock is held across the
-// actual retirement.
+// One short state lock protects the post-mark observation. The hook transitions
+// Armed -> Running, releases the lock for a real background retry, then records
+// Done. The synchronous observer's guard returns the state to Idle on drop.
 // ---------------------------------------------------------------------------
 
-static OBSERVE_TARGET: RawSpinLock<Option<KernelVirtualRetireCandidate>> = RawSpinLock::new(None);
-static OBSERVE_RESULT: RawSpinLock<Option<KernelVirtualQuarantineRetry>> = RawSpinLock::new(None);
-
-/// Arms the post-mark observation for exactly one candidate. The observation
-/// fires once when [`run_after_mark_retiring_hook`] is called with a matching
-/// candidate after `mark_retiring` releases the address-space lock.
-pub(super) fn arm_post_mark_observation(candidate: KernelVirtualRetireCandidate) {
-    *OBSERVE_TARGET.lock() = Some(candidate);
+#[derive(Clone, Copy)]
+enum PostMarkObservation {
+    Idle,
+    Armed(KernelVirtualRetireCandidate),
+    Running,
+    Done(KernelVirtualQuarantineRetry),
 }
 
-/// Clears any armed post-mark observation without consuming it.
-pub(super) fn clear_post_mark_observation() {
-    *OBSERVE_TARGET.lock() = None;
-}
+static POST_MARK_OBSERVATION: RawSpinLock<PostMarkObservation> =
+    RawSpinLock::new(PostMarkObservation::Idle);
 
-/// Called from `release()` after `mark_retiring` unlocks and before
-/// `retire_one`. If `candidate` matches the armed target, claims it (one-shot),
-/// runs `retry_kernel_virtual_quarantines(16)` outside the observation lock,
-/// and records the resulting report.
-pub(super) fn run_after_mark_retiring_hook(candidate: KernelVirtualRetireCandidate) {
-    let claimed = {
-        let mut target = OBSERVE_TARGET.lock();
-        if *target == Some(candidate) {
-            *target = None;
-            true
-        } else {
-            false
-        }
-    };
-    if claimed {
-        let report = retry_kernel_virtual_quarantines(16);
-        *OBSERVE_RESULT.lock() = Some(report);
+struct PostMarkObservationGuard;
+
+impl Drop for PostMarkObservationGuard {
+    fn drop(&mut self) {
+        *POST_MARK_OBSERVATION.lock() = PostMarkObservation::Idle;
     }
 }
 
-/// Takes the recorded observation result, if any.
-pub(super) fn take_observation_result() -> Option<KernelVirtualQuarantineRetry> {
-    OBSERVE_RESULT.lock().take()
+/// Runs `release` while observing one matching post-mark retry, then returns its report.
+pub(super) fn observe_release(
+    allocation: KernelVirtualAllocation,
+) -> (
+    Result<(), KernelVirtualReleaseError>,
+    Option<KernelVirtualQuarantineRetry>,
+) {
+    let candidate = allocation.candidate();
+    {
+        let mut state = POST_MARK_OBSERVATION.lock();
+        assert!(matches!(*state, PostMarkObservation::Idle));
+        *state = PostMarkObservation::Armed(candidate);
+    }
+    let _guard = PostMarkObservationGuard;
+    let release = allocation.release();
+    let report = match *POST_MARK_OBSERVATION.lock() {
+        PostMarkObservation::Done(report) => Some(report),
+        _ => None,
+    };
+    (release, report)
+}
+
+/// Only the observed token triggers a retry after publication. Neither the
+/// address-space lock nor the observation lock may span the retry.
+pub(super) fn run_after_mark_retiring_hook(candidate: KernelVirtualRetireCandidate) {
+    {
+        let mut state = POST_MARK_OBSERVATION.lock();
+        if !matches!(*state, PostMarkObservation::Armed(target) if target == candidate) {
+            return;
+        }
+        *state = PostMarkObservation::Running;
+    }
+    let report = retry_kernel_virtual_quarantines(16);
+    *POST_MARK_OBSERVATION.lock() = PostMarkObservation::Done(report);
 }
 
 // ---------------------------------------------------------------------------
 // Retire fault injection (one-shot, exact candidate match)
 // ---------------------------------------------------------------------------
 
-static RETIRE_FAULT: RawSpinLock<Option<(RetireFaultStage, KernelVirtualRetireCandidate)>> =
-    RawSpinLock::new(None);
+static RETIRE_FAULT: RawSpinLock<OneShot<(RetireFaultStage, KernelVirtualRetireCandidate)>> =
+    RawSpinLock::new(OneShot::Idle);
 
 /// Stage at which a scoped one-shot fault is injected into a target candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,32 +103,14 @@ pub(crate) enum RetireFaultStage {
     BeforeRetireRemoval,
 }
 
-/// Scoped one-shot fault restricted to a single candidate `(id, start, size)`.
-pub(super) struct ScopedRetireFault {
-    target: (RetireFaultStage, KernelVirtualRetireCandidate),
-}
-
 /// Arms a one-shot failure for `stage` on the exact target candidate only.
 pub(super) fn arm_retire_fault(
     stage: RetireFaultStage,
     id: KernelVirtualAllocationId,
     start: VirtAddr,
     size: usize,
-) -> ScopedRetireFault {
-    let target = (stage, (id, start, size));
-    let mut fault = RETIRE_FAULT.lock();
-    assert!(fault.is_none(), "another retire fault is already armed");
-    *fault = Some(target);
-    ScopedRetireFault { target }
-}
-
-impl Drop for ScopedRetireFault {
-    fn drop(&mut self) {
-        let mut fault = RETIRE_FAULT.lock();
-        if *fault == Some(self.target) {
-            *fault = None;
-        }
-    }
+) -> impl Drop {
+    arm_one_shot(&RETIRE_FAULT, (stage, (id, start, size)))
 }
 
 pub(super) fn check_tlb_fault(
@@ -147,13 +143,7 @@ pub(crate) fn should_fail_stage(
     start: VirtAddr,
     size: usize,
 ) -> bool {
-    let mut fault = RETIRE_FAULT.lock();
-    if *fault == Some((expected, (id, start, size))) {
-        *fault = None;
-        true
-    } else {
-        false
-    }
+    consume_one_shot(&RETIRE_FAULT, (expected, (id, start, size)))
 }
 
 // ---------------------------------------------------------------------------
@@ -164,33 +154,54 @@ pub(crate) fn should_fail_stage(
 // the fault.
 // ---------------------------------------------------------------------------
 
-static INSTALL_FAULT_TARGET: RawSpinLock<Option<(KernelVirtualAllocationId, usize)>> =
-    RawSpinLock::new(None);
+static INSTALL_FAULT_TARGET: RawSpinLock<OneShot<(KernelVirtualAllocationId, usize)>> =
+    RawSpinLock::new(OneShot::Idle);
 
 /// Arms a one-shot page-installation failure at `fail_at` for the allocation
-/// identified by `id`. Rejects double arming so a forgotten `clear_install_fault`
-/// cannot silently retarget an earlier fault.
-pub(super) fn arm_install_fault(id: KernelVirtualAllocationId, fail_at: usize) {
-    let mut target = INSTALL_FAULT_TARGET.lock();
-    assert!(target.is_none(), "another install fault is already armed");
-    *target = Some((id, fail_at));
-}
-
-/// Clears any armed install fault without consuming it.
-pub(super) fn clear_install_fault() {
-    *INSTALL_FAULT_TARGET.lock() = None;
+/// identified by `id`. The slot stays unavailable until the returned guard drops,
+/// even after the one-shot fault has been consumed.
+pub(super) fn arm_install_fault(id: KernelVirtualAllocationId, fail_at: usize) -> impl Drop {
+    arm_one_shot(&INSTALL_FAULT_TARGET, (id, fail_at))
 }
 
 pub(super) fn should_fail_install_page(id: KernelVirtualAllocationId, index: usize) -> bool {
-    let mut target = INSTALL_FAULT_TARGET.lock();
-    if let Some((target_id, fail_at)) = *target
-        && target_id == id
-        && fail_at == index
-    {
-        *target = None;
-        return true;
+    consume_one_shot(&INSTALL_FAULT_TARGET, (id, index))
+}
+
+// A consumed fault stays reserved until its guard drops. Only that guard
+// can return the slot to Idle, so it cannot clear a later registration.
+#[derive(PartialEq)]
+enum OneShot<T> {
+    Idle,
+    Armed(T),
+    Consumed,
+}
+
+struct ScopedOneShot<T: 'static>(&'static RawSpinLock<OneShot<T>>);
+
+fn arm_one_shot<T>(slot: &'static RawSpinLock<OneShot<T>>, target: T) -> ScopedOneShot<T> {
+    let mut state = slot.lock();
+    assert!(
+        matches!(*state, OneShot::Idle),
+        "another one-shot hook is active"
+    );
+    *state = OneShot::Armed(target);
+    ScopedOneShot(slot)
+}
+
+fn consume_one_shot<T: PartialEq>(slot: &RawSpinLock<OneShot<T>>, target: T) -> bool {
+    let mut state = slot.lock();
+    if *state != OneShot::Armed(target) {
+        return false;
     }
-    false
+    *state = OneShot::Consumed;
+    true
+}
+
+impl<T> Drop for ScopedOneShot<T> {
+    fn drop(&mut self) {
+        *self.0.lock() = OneShot::Idle;
+    }
 }
 
 // ---------------------------------------------------------------------------

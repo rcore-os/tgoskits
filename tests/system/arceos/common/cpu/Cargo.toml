@@ -12,7 +12,7 @@ bench = false
 [features]
 default = []
 # The paging suite calls run_kernel_virtual_paging_tests, gated by ax-mm/fault-injection.
-paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-mm/fault-injection", "ax-std/paging", "ax-std/ipi"]
+paging = ["dep:ax-runtime", "dep:someboot", "ax-mm/fault-injection", "ax-std/paging", "ax-std/ipi"]
 fp-context = ["ax-cpu/fp-simd", "ax-std/fp-simd"]
 pmu = ["ax-cpu/pmu", "ax-std/ipi"]
 kernel-access = ["dep:ax-mm", "ax-cpu/exception-table", "ax-std/paging"]
@@ -37,7 +37,8 @@ expect-svm = []
 stage2-tlb = ["guest-entry", "ax-std/smp", "ax-std/ipi"]
 sstc = ["guest-entry", "ax-cpu/riscv-sstc"]
 expect-no-sstc = ["sstc"]
-boot-trap = ["paging"]
+# Keep runtime paging without pulling in the paging suite's fault injection.
+boot-trap = ["ax-std/paging"]
 
 [dependencies]
 ax-runtime = {workspace = true, optional = true}

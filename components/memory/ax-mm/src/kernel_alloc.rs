@@ -230,10 +230,7 @@ impl KernelVirtualAllocation {
         let lease =
             KernelVirtualRetireLease::try_acquire().ok_or(KernelVirtualReleaseError::Busy)?;
         self.mark_retiring()?;
-        let candidate = self.candidate();
-        #[cfg(all(feature = "fault-injection", not(doc)))]
-        test_support::run_after_mark_retiring_hook(candidate);
-        retire_one(&lease, candidate)
+        retire_one(&lease, self.candidate())
     }
 
     fn candidate(&self) -> KernelVirtualRetireCandidate {
@@ -247,6 +244,11 @@ impl KernelVirtualAllocation {
         // The address-space metadata now owns the frame set. Clear `active`
         // only after the exact match and `Retiring` publish succeed under lock.
         self.active = false;
+        drop(aspace);
+
+        // Observe publication itself, independent of when the caller takes the lease.
+        #[cfg(all(feature = "fault-injection", not(doc)))]
+        test_support::run_after_mark_retiring_hook((id, start, size));
         Ok(())
     }
 }

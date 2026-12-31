@@ -15,10 +15,10 @@ use super::{
     retry_kernel_virtual_quarantines,
     test_support::{
         RetireFaultStage, allocation_for_bad_address_test, allocation_frame_addresses,
-        arm_install_fault, arm_post_mark_observation, arm_retire_fault, assert_frames_and_patterns,
-        clear_install_fault, clear_post_mark_observation, has_pending_kernel_virtual_retire,
-        hold_retire_lease, inspect_allocation_state, is_va_range_occupied, is_va_reusable,
-        pattern_byte, retire_stale_candidate, take_observation_result,
+        arm_install_fault, arm_retire_fault, assert_frames_and_patterns,
+        has_pending_kernel_virtual_retire, hold_retire_lease, inspect_allocation_state,
+        is_va_range_occupied, is_va_reusable, observe_release, pattern_byte,
+        retire_stale_candidate,
     },
 };
 use crate::{
@@ -108,17 +108,14 @@ fn verify_post_mark_preemption_preserves_allocation(baseline_bytes: usize) {
     let allocation = KernelVirtualAllocation::allocate(stack_layout(2)).unwrap();
     let id = allocation.id;
     let reservation = allocation.reservation_range();
-    let candidate = allocation.candidate();
-
-    arm_post_mark_observation(candidate);
+    let (release, report) = observe_release(allocation);
     assert_eq!(
-        allocation.release(),
+        release,
         Ok(()),
         "release must succeed while holding the retire lease"
     );
 
-    let report = take_observation_result()
-        .expect("post-mark observation must fire between mark_retiring and prepare");
+    let report = report.expect("post-mark observation must fire between mark_retiring and prepare");
     assert_eq!(
         report.attempted(),
         0,
@@ -127,8 +124,6 @@ fn verify_post_mark_preemption_preserves_allocation(baseline_bytes: usize) {
     assert_eq!(report.reclaimed(), 0);
     assert_eq!(report.failed(), 0);
     assert_eq!(report.first_error(), None);
-    clear_post_mark_observation();
-
     assert_eq!(
         inspect_allocation_state(id, reservation.start, reservation.size()),
         None,
@@ -459,7 +454,7 @@ fn verify_partial_install_fault_isolation(baseline_bytes: usize) {
         reservation_a.size(),
         (usable_pages + GUARD_PAGES) * PAGE_SIZE_4K
     );
-    arm_install_fault(id_a, fail_after);
+    let install_fault = arm_install_fault(id_a, fail_after);
 
     // B installs fully while A's fault is armed. B must not consume A's fault.
     let (token_b, frames_b) = alloc_stack_with_patterns(usable_pages);
@@ -476,7 +471,7 @@ fn verify_partial_install_fault_isolation(baseline_bytes: usize) {
         Err(MmError::NoMemory),
         "only allocation A must receive the injected NoMemory"
     );
-    clear_install_fault();
+    drop(install_fault);
     drop(token_a);
 
     assert_eq!(
