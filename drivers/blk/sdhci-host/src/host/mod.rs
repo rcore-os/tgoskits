@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use dma_api::DeviceDma;
+use dma_api::{DeviceDma, DmaConstraints};
 use mmio_api::MmioRaw;
 use sdmmc_host::legacy::error::{Error, ErrorContext, Phase};
 
