@@ -42,6 +42,9 @@ struct SeekableDiskState {
     block_size_log2: u8,
 
     read_buffer: Box<[u8]>,
+    // The cursor mutex owns this tag and all writes or scratch reuses invalidate it.
+    // FAT frequently reads many 4-byte entries from one sector during cluster walks.
+    read_buffer_block: Option<u64>,
     write_buffer: Box<[u8]>,
     /// Whether we have unsaved changes in the write buffer.
     ///
@@ -69,6 +72,7 @@ impl SeekableDisk {
                 offset: 0,
                 block_size_log2,
                 read_buffer,
+                read_buffer_block: None,
                 write_buffer,
                 write_buffer_dirty: false,
                 closed: false,
@@ -258,6 +262,7 @@ impl SeekableDiskState {
     fn directory_offset(&mut self) -> FsBlockResult<u64> {
         // The mounted BPB places the fixed root (FAT12/16) or data area
         // (FAT32) immediately after the reserved sectors and all FAT copies.
+        self.read_buffer_block = None;
         self.dev.read_block(0, &mut self.read_buffer)?;
         let boot = self
             .read_buffer
@@ -285,6 +290,7 @@ impl SeekableDiskState {
                 let block = pos >> self.block_size_log2;
                 let offset = pos as usize & (block_size - 1);
                 let n = bytes.len().min(block_size - offset);
+                self.read_buffer_block = None;
                 self.dev.read_block(block, &mut self.read_buffer)?;
                 self.read_buffer[offset..offset + n].copy_from_slice(take(&mut bytes, n));
                 self.dev.write_block(block, &self.read_buffer)?;
@@ -307,8 +313,12 @@ impl SeekableDiskState {
     fn read_partial(&mut self, buf: &mut &mut [u8]) -> FsBlockResult<usize> {
         if self.write_buffer_dirty {
             self.read_buffer.copy_from_slice(&self.write_buffer);
-        } else {
+            self.read_buffer_block = None;
+        } else if self.read_buffer_block != Some(self.block_id) {
+            // A failed or partial device read must not leave a valid cache tag.
+            self.read_buffer_block = None;
             self.dev.read_block(self.block_id, &mut self.read_buffer)?;
+            self.read_buffer_block = Some(self.block_id);
         }
 
         let data = &self.read_buffer[self.offset..];
@@ -378,6 +388,9 @@ impl SeekableDiskState {
         if self.closed {
             return Err(FsBlockError::InvalidState);
         }
+        // Both direct and buffered writes may replace the cached sector.
+        // Invalidate before I/O, including a write that later fails.
+        self.read_buffer_block = None;
         let mut written = 0;
         if self.offset != 0 {
             written += self.write_partial(&mut buf)?;
