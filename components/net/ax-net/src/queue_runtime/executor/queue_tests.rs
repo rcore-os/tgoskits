@@ -9,7 +9,7 @@ use rd_net::{
     NetQueuePairParts, QueueConfig, SubmitError, TxNotify,
     dma_api::{
         DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        DmaAllocation, DmaBinding, DmaCache, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
     },
 };
 
@@ -33,7 +33,7 @@ fn test_identity() -> NetQueueIdentity {
 
 struct FailingDma(AtomicBool);
 
-impl DmaOp for FailingDma {
+unsafe impl DmaAllocation for FailingDma {
     fn page_size(&self) -> usize {
         TEST_DMA.page_size()
     }
@@ -42,15 +42,15 @@ impl DmaOp for FailingDma {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         if self.0.load(Ordering::Relaxed) {
-            return None;
+            return Err(DmaError::NoMemory);
         }
         // SAFETY: forward the caller's allocation contract to the host allocator.
         unsafe { TEST_DMA.alloc_contiguous(constraints, layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: every successful allocation came from TEST_DMA.
         unsafe { TEST_DMA.dealloc_contiguous(handle) }
     }
@@ -59,9 +59,9 @@ impl DmaOp for FailingDma {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         if self.0.load(Ordering::Relaxed) {
-            return None;
+            return Err(DmaError::NoMemory);
         }
         // SAFETY: forward the caller's allocation contract to the host allocator.
         unsafe { TEST_DMA.alloc_coherent(constraints, layout) }
@@ -71,7 +71,9 @@ impl DmaOp for FailingDma {
         // SAFETY: every successful allocation came from TEST_DMA.
         unsafe { TEST_DMA.dealloc_coherent(handle) }
     }
+}
 
+unsafe impl DmaStreaming for FailingDma {
     unsafe fn map_streaming(
         &self,
         constraints: DmaConstraints,
@@ -83,11 +85,15 @@ impl DmaOp for FailingDma {
         unsafe { TEST_DMA.map_streaming(constraints, addr, size, direction) }
     }
 
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
         // SAFETY: this handle was created by the delegated map_streaming.
         unsafe { TEST_DMA.unmap_streaming(handle) }
     }
 }
+
+impl DmaBinding for FailingDma {}
+
+impl DmaCache for FailingDma {}
 
 #[test]
 fn rx_allocation_failure_recovers_without_disabling_tx() {
