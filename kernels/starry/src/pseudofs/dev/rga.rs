@@ -13,7 +13,7 @@ use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 use core::ffi::c_int;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use rdif_blit::{BlitDevice, BlitError, ImageMapping, Submission, SubmitError};
 use rdif_image::RowPadding;
 use rockchip_rga::RockchipRga;
@@ -129,6 +129,7 @@ impl<T> IdTable<T> {
 
 /// Duplicated descriptors share these tables until the final close.
 struct RgaFile {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     handles: Mutex<IdTable<Arc<DmaBufFile>>>,
     requests: Mutex<IdTable<Vec<librga_abi::RgaReq>>>,
@@ -137,6 +138,7 @@ struct RgaFile {
 impl RgaFile {
     fn new(base: KernelFile) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             handles: Mutex::new(IdTable::new()),
             requests: Mutex::new(IdTable::new()),
@@ -409,6 +411,10 @@ impl RgaFile {
 }
 
 impl FileLike for RgaFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }
@@ -477,17 +483,10 @@ impl FileLike for RgaFile {
     }
 }
 
-impl Pollable for RgaFile {
+impl Readiness for RgaFile {
     /// The engine is driven synchronously inside `ioctl`, so the fd is always ready and never
     /// blocks.
-    fn poll(&self) -> IoEvents {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }

@@ -50,7 +50,7 @@ use super::{
 };
 use crate::{
     sync::{PreemptIrqSaveGuard, RawSpinLock},
-    task::{PidNamespaceId, TgidNumber, TidNumber, future::IrqNotify, try_current_user_irq_view},
+    task::{PidNamespaceId, TgidNumber, TidNumber, try_current_user_irq_view},
 };
 
 fn pmu_irq() -> Result<IrqId, ax_irq::IrqError> {
@@ -368,7 +368,6 @@ impl SampleReadEntry {
 #[derive(Clone)]
 pub struct SampleOutput {
     ring: Option<PerfRingOutput>,
-    notify: Option<Arc<IrqNotify>>,
     loss: Arc<LossState>,
 }
 
@@ -382,19 +381,14 @@ impl core::fmt::Debug for SampleOutput {
                     .as_ref()
                     .map(|ring| (ring.ring_vaddr(), ring.ring_len())),
             )
-            .field("notifies", &self.notify.is_some())
             .finish()
     }
 }
 
 impl SampleOutput {
     /// Creates an output whose ring geometry and lifetime are one value.
-    pub fn new(
-        ring: Option<PerfRingOutput>,
-        notify: Option<Arc<IrqNotify>>,
-        loss: Arc<LossState>,
-    ) -> Self {
-        Self { ring, notify, loss }
+    pub fn new(ring: Option<PerfRingOutput>, loss: Arc<LossState>) -> Self {
+        Self { ring, loss }
     }
 }
 
@@ -859,8 +853,8 @@ fn service_overflowed_slots(
         slot.count.rearm(counter, next_period);
         counter.enable();
 
-        if let Some(notify) = &slot.output.notify {
-            notify.notify_irq();
+        if let Some(ring) = &slot.output.ring {
+            ring.notify_irq();
         }
     }
 
@@ -1257,13 +1251,17 @@ fn write_sample(
 /// Same contract as [`ring_write`]: `ring` must keep the initialized mapping
 /// pinned for the duration of the call.
 pub(crate) unsafe fn ring_write_process(ring: &PerfRingOutput, record: &[u8]) {
-    let Some(_writer) = ring.try_begin_write() else {
+    let Some(writer) = ring.try_begin_write() else {
         ring.record_contention_drop();
         return;
     };
     // SAFETY: the caller upholds the mapping contract and the producer lease
     // is the ring's unique kernel writer.
-    let _ = unsafe { ring_write_locked(ring, record) };
+    let published = unsafe { ring_write_locked(ring, record) };
+    drop(writer);
+    if published {
+        ring.notify_irq();
+    }
 }
 
 #[cfg(all(test, axtest))]

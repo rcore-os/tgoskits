@@ -5,8 +5,7 @@ use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use axfs_ng_vfs::{
     Location, MountEventObserver, MountNamespace, NodeFlags, PinnedLocation, VfsError, VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat, StatfsIdentity};
 use crate::{
@@ -19,42 +18,26 @@ const MOUNT_CHANGE_EVENTS: IoEvents = IoEvents::PRI.union(IoEvents::ERR);
 
 struct MountNamespaceEvent {
     generation: AtomicU64,
-    waiters: PollSet,
+    waiters: Source,
 }
 
 impl MountNamespaceEvent {
     const fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            waiters: PollSet::new(),
+            waiters: Source::new(),
         }
     }
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let interests = events & MOUNT_CHANGE_EVENTS;
-        if interests.is_empty() {
-            return;
-        }
-        unsafe { sink.register_shared(&self.waiters, interests) };
-    }
 }
 
 impl MountEventObserver for MountNamespaceEvent {
     fn mount_changed(&self) {
         self.generation.fetch_add(1, Ordering::Release);
-        // SAFETY: VFS observers run in task context after releasing topology
-        // locks. Starry poll wakers schedule the waiting tasks.
-        unsafe {
-            self.waiters.wake(MOUNT_CHANGE_EVENTS);
-        }
+        self.waiters.notify(MOUNT_CHANGE_EVENTS);
     }
 }
 
@@ -122,6 +105,7 @@ impl ax_fs_ng::vfs::OpenedFileIo for OpenedMountTable {
 
 /// One open file description for `/proc/.../{mountinfo,mounts}`.
 pub(crate) struct MountTableFile {
+    epoll_links: crate::file::EpollLinks,
     file: Arc<File>,
     event: Arc<MountNamespaceEvent>,
     observed_generation: AtomicU64,
@@ -160,6 +144,7 @@ impl MountTableFile {
         namespace.observe(&(event.clone() as Arc<dyn MountEventObserver>));
         let observed_generation = AtomicU64::new(event.generation());
         Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             file,
             event,
             observed_generation,
@@ -172,6 +157,10 @@ impl MountTableFile {
 }
 
 impl FileLike for MountTableFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.file.statfs_identity()
     }
@@ -234,8 +223,10 @@ impl FileLike for MountTableFile {
     }
 }
 
-impl Pollable for MountTableFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for MountTableFile {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch_shared(&self.event.waiters, MOUNT_CHANGE_EVENTS);
+        let ready = self.file.poll_ready(q);
         let generation = self.event.generation();
         let observed = self.observed_generation.swap(generation, Ordering::AcqRel);
         let changed = if generation != observed {
@@ -243,28 +234,6 @@ impl Pollable for MountTableFile {
         } else {
             IoEvents::empty()
         };
-        self.file.poll() | changed
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe {
-            self.event.register_shared(sink, events);
-            self.file.register_shared(sink, events);
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe {
-            self.event.register_shared(sink.as_shared(), events);
-            self.file.register_exclusive(sink, events);
-        }
+        ready | changed
     }
 }

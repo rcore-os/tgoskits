@@ -7,8 +7,7 @@ use core::{
 
 use ax_io::prelude::*;
 use ax_net::{InterfaceId, InterfaceInfo, InterfaceKind};
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::{AF_PACKET, sockaddr},
@@ -110,11 +109,12 @@ struct PacketSocketState {
 }
 
 pub struct PacketSocket {
+    epoll_links: crate::file::EpollLinks,
     network: NetNamespaceView,
     inode: u64,
     state: Mutex<PacketSocketState>,
     non_blocking: AtomicBool,
-    poll_rx: PollSet,
+    poll_rx: Source,
 }
 
 impl PacketSocket {
@@ -125,6 +125,7 @@ impl PacketSocket {
         }
         let info = first_ethernet(&network)?;
         Ok(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             network,
             inode: allocate_socket_inode(),
             state: Mutex::new(PacketSocketState {
@@ -133,7 +134,7 @@ impl PacketSocket {
                 broadcast: false,
             }),
             non_blocking: AtomicBool::new(false),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
         })
     }
 
@@ -182,7 +183,7 @@ impl PacketSocket {
                 self.state.lock().pending = Some(reply);
             }
             // Pending packet is stored before waking readers.
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
+            self.poll_rx.notify(IoEvents::IN);
         }
         Ok(read)
     }
@@ -286,6 +287,10 @@ fn read_user_bytes<const N: usize>(
 }
 
 impl FileLike for PacketSocket {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
     }
@@ -341,30 +346,11 @@ impl FileLike for PacketSocket {
     }
 }
 
-impl Pollable for PacketSocket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for PacketSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_rx, IoEvents::IN);
         let mut events = IoEvents::OUT;
         events.set(IoEvents::IN, self.state.lock().pending.is_some());
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
-        }
     }
 }

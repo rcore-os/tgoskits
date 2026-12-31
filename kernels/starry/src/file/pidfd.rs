@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 
 use crate::{
     StarryError, StarryResult,
@@ -17,6 +17,7 @@ pub struct PidFd {
     tid: Option<TidNumber>,
 
     non_blocking: AtomicBool,
+    epoll_links: crate::file::EpollLinks,
 }
 impl PidFd {
     pub(crate) fn new_process(identity: Arc<PidIdentity>) -> Self {
@@ -26,6 +27,7 @@ impl PidFd {
             tid: None,
 
             non_blocking: AtomicBool::new(false),
+            epoll_links: crate::file::EpollLinks::new(),
         }
     }
 
@@ -36,6 +38,7 @@ impl PidFd {
             tid: Some(tid),
 
             non_blocking: AtomicBool::new(false),
+            epoll_links: crate::file::EpollLinks::new(),
         }
     }
 
@@ -50,6 +53,7 @@ impl PidFd {
             identity,
             tid: Some(tid),
             non_blocking: AtomicBool::new(false),
+            epoll_links: crate::file::EpollLinks::new(),
         }
     }
 
@@ -90,6 +94,10 @@ impl PidFd {
     }
 }
 impl FileLike for PidFd {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
     }
@@ -116,31 +124,20 @@ impl FileLike for PidFd {
     }
 }
 
-impl Pollable for PidFd {
-    fn poll(&self) -> IoEvents {
-        // Linux pidfd becomes readable only after the referenced task exits.
-        // Reporting IN while it is still alive makes event loops spin or wait
-        // on the wrong readiness edge.
-        if self.is_thread() {
-            self.identity.thread_pidfd_poll_events()
-        } else {
-            self.identity.process_poll_events()
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let interests = events & (IoEvents::IN | IoEvents::RDNORM | IoEvents::HUP);
-        if !interests.is_empty() {
-            let exit_event = if self.is_thread() {
+impl Readiness for PidFd {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        if q.is_registering() {
+            let source = if self.is_thread() {
                 self.identity.thread_pidfd_exit_event()
             } else {
                 self.identity.process_exit_event()
             };
-            unsafe { sink.register_shared(&exit_event, interests) };
+            q.watch(&source, IoEvents::IN | IoEvents::RDNORM | IoEvents::HUP);
+        }
+        if self.is_thread() {
+            self.identity.thread_pidfd_poll_events()
+        } else {
+            self.identity.process_poll_events()
         }
     }
 }

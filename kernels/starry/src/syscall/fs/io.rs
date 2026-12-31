@@ -6,7 +6,7 @@ use ax_io::{IoBuf, Read, Seek, SeekFrom};
 use axfs_ng_vfs::{
     DirectoryCursor, FileRangeOperation, NodePermission, NodeType, PreallocationMode,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use linux_raw_sys::general::{
     __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
     FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_PATH,
@@ -769,8 +769,10 @@ fn send_offset_out(
 impl SendFileSource<'_> {
     fn has_data(&self) -> bool {
         match self {
-            SendFileSource::Direct(file) => file.poll(),
-            SendFileSource::Implicit(file) | SendFileSource::Offset { file, .. } => file.poll(),
+            SendFileSource::Direct(file) => file.readiness(),
+            SendFileSource::Implicit(file) | SendFileSource::Offset { file, .. } => {
+                file.readiness()
+            }
         }
         .contains(IoEvents::IN)
     }

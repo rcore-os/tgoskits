@@ -1,9 +1,10 @@
 //! Local virtual terminals share the line discipline with serial ports.
 use alloc::{collections::VecDeque, vec::Vec};
+use core::{sync::atomic::AtomicUsize, task::Poll};
 
 use ax_lazyinit::OnceLock;
 use ax_runtime::local_terminal::{Key, Seat};
-use axpoll_set::PollSet;
+use axpoll::Source;
 
 use super::*;
 use crate::{
@@ -20,12 +21,14 @@ struct Consoles {
     seat: Arc<Seat>,
     ttys: Vec<Arc<LocalTty>>,
     change: Mutex<()>,
-    switched: PollSet,
+    switched: Source,
 }
 struct Port {
     index: usize,
+    // Counts open descriptions, not references held by the reader or the seat.
+    opens: AtomicUsize,
     bytes: RawSpinLock<VecDeque<u8>>,
-    ready: Arc<PollSet>,
+    ready: Arc<Source>,
     control: Mutex<Control>,
 }
 
@@ -64,8 +67,9 @@ pub(crate) fn devices() -> Vec<(u32, Arc<dyn DeviceDriver>)> {
             .map(|index| {
                 let port = Arc::new(Port {
                     index,
+                    opens: AtomicUsize::new(0),
                     bytes: RawSpinLock::new(VecDeque::with_capacity(4096)),
-                    ready: Arc::new(PollSet::new()),
+                    ready: Arc::new(Source::new()),
                     control: Mutex::new(Control::default()),
                 });
                 let terminal = Arc::new(Terminal::default());
@@ -93,7 +97,7 @@ pub(crate) fn devices() -> Vec<(u32, Arc<dyn DeviceDriver>)> {
             seat,
             ttys,
             change: Mutex::new(()),
-            switched: PollSet::new(),
+            switched: Source::new(),
         });
     }
     let consoles = CONSOLES.get().unwrap();
@@ -183,15 +187,14 @@ impl Consoles {
         }
         drop(control);
         self.commit(index);
+        drop(_switch);
+        self.switched.notify(IoEvents::IN);
     }
 
     fn commit(&self, index: usize) {
         let mut control = self.port(index).control.lock();
         control.signal(false);
         self.seat.select(index);
-        drop(control);
-        // SAFETY: the global poll set outlives each registered listener.
-        unsafe { self.switched.wake(IoEvents::IN) };
     }
 }
 
@@ -218,11 +221,21 @@ pub(crate) fn input(key: Key) {
     }
     q.extend(bytes);
     drop(q);
-    // SAFETY: port retains the poll source throughout the wake.
-    unsafe { port.ready.wake(IoEvents::IN) };
+    drop(_switch);
+    port.ready.notify(IoEvents::IN);
 }
 
 impl TtyWrite for Writer {
+    fn opened(&self) -> StarryResult<()> {
+        // VT ioctls only sample occupancy; the count publishes no other state.
+        self.0.opens.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn closing(&self) {
+        self.0.opens.fetch_sub(1, Ordering::Relaxed);
+    }
+
     fn write(&self, buf: &[u8]) {
         if let Some(c) = CONSOLES.get() {
             c.seat.write(self.0.index, buf)
@@ -255,7 +268,7 @@ impl TtyWrite for Writer {
                 (arg as *mut u16).vm_write(current, c.seat.active() as u16 + 1)?;
                 let mut opened = 1u16;
                 for (i, tty) in c.ttys.iter().enumerate() {
-                    if tty.open_count.load(Ordering::Acquire) > 0 {
+                    if tty.writer.in_use() {
                         opened |= 2 << i;
                     }
                 }
@@ -267,7 +280,7 @@ impl TtyWrite for Writer {
                 let free = c
                     .ttys
                     .iter()
-                    .position(|t| t.open_count.load(Ordering::Acquire) == 0)
+                    .position(|tty| !tty.writer.in_use())
                     .map_or(-1, |i| i as i32 + 1);
                 (arg as *mut i32).vm_write(current, free)?;
             }
@@ -280,12 +293,19 @@ impl TtyWrite for Writer {
                 } else {
                     block_on_user(
                         current,
-                        crate::task::wait_on_pollset(&c.switched, || {
-                            (c.seat.active() == arg - 1).then_some(())
-                        }),
+                        crate::task::future::try_poll_shared(
+                            || {
+                                if c.seat.active() == arg - 1 {
+                                    Poll::Ready(())
+                                } else {
+                                    Poll::Pending
+                                }
+                            },
+                            |q| q.watch(&c.switched, IoEvents::IN),
+                        ),
                     )
                     .into_result()
-                    .map_err(|_| StarryError::Interrupted)?;
+                    .map_err(|_| StarryError::Interrupted)??;
                 }
             }
             VT_GETMODE => {
@@ -313,6 +333,8 @@ impl TtyWrite for Writer {
                     drop(state);
                     if arg != 0 {
                         c.commit(next);
+                        drop(_switch);
+                        c.switched.notify(IoEvents::IN);
                     }
                 } else if arg != 2 {
                     return Err(StarryError::InvalidInput);
@@ -351,5 +373,11 @@ impl TtyWrite for Writer {
             _ => return Err(StarryError::NotATty),
         }
         Ok(0)
+    }
+}
+
+impl Writer {
+    fn in_use(&self) -> bool {
+        self.0.opens.load(Ordering::Relaxed) != 0
     }
 }

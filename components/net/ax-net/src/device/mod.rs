@@ -17,7 +17,7 @@
 //! Physical devices enter the router only through the IRQ-backed queue runtime;
 //! periodic polling and out-of-band wake fallbacks are not supported. The
 //! in-memory loopback device has no hardware readiness source. The router asks
-//! devices for protocol-side readiness and performs `PollSet` register/wake
+//! devices for protocol-side readiness and performs `Source` register/wake
 //! operations after releasing the concrete device lock.
 
 use alloc::{string::String, vec::Vec};

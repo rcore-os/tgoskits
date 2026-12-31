@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
-use core::ffi::c_int;
+use core::{any::Any, ffi::c_int, ops::Deref};
 
-use ax_io::PollState;
+use axpoll::Readiness;
 use flatten_objects::FlattenObjects;
 use scope_local::scope_local;
 
@@ -13,27 +13,72 @@ use crate::{
 
 pub const AX_FILE_LIMIT: usize = 1024;
 
-pub(crate) struct FileDescriptor {
-    file: Arc<dyn FileLike>,
-    close_on_exec: bool,
+// The allocation, not an fd slot, owns the file and its final-release signal.
+// Type erasure and downcasting only change the view of this same Arc.
+pub(super) struct OpenFile<T> {
+    value: T,
+    #[cfg(feature = "epoll")]
+    close: axpoll::Source,
 }
 
-impl FileDescriptor {
-    fn new(file: Arc<dyn FileLike>, close_on_exec: bool) -> Self {
-        Self {
-            file,
-            close_on_exec,
-        }
+pub(super) trait ErasedFile: Any + Send + Sync {
+    fn file(&self) -> &dyn FileLike;
+
+    #[cfg(feature = "epoll")]
+    fn close_source(&self) -> &axpoll::Source;
+}
+
+impl<T: FileLike> ErasedFile for OpenFile<T> {
+    fn file(&self) -> &dyn FileLike {
+        &self.value
+    }
+
+    #[cfg(feature = "epoll")]
+    fn close_source(&self) -> &axpoll::Source {
+        &self.close
     }
 }
 
+impl Readiness for dyn ErasedFile {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
+        self.file().poll_ready(q)
+    }
+}
+
+impl Deref for dyn ErasedFile {
+    type Target = dyn FileLike;
+
+    fn deref(&self) -> &Self::Target {
+        self.file()
+    }
+}
+
+impl<T> Deref for OpenFile<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+#[cfg(feature = "epoll")]
+impl<T> Drop for OpenFile<T> {
+    fn drop(&mut self) {
+        self.close.notify_all(axpoll::IoEvents::HUP);
+    }
+}
+
+pub(crate) struct FileDescriptor {
+    file: Arc<dyn ErasedFile>,
+    close_on_exec: bool,
+    boot_console: bool,
+}
+
 #[allow(dead_code)]
-pub trait FileLike: Send + Sync {
+pub trait FileLike: Any + Readiness + Send + Sync {
     fn read(&self, buf: &mut [u8]) -> PosixResult<usize>;
     fn write(&self, buf: &[u8]) -> PosixResult<usize>;
     fn stat(&self) -> PosixResult<ctypes::stat>;
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync>;
-    fn poll(&self) -> PosixResult<PollState>;
     fn set_nonblocking(&self, nonblocking: bool) -> PosixResult;
 }
 
@@ -41,28 +86,56 @@ scope_local! {
     pub(crate) static FD_TABLE: Arc<Mutex<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>> = Arc::new(Mutex::new({
         let mut fd_table = flatten_objects::FlattenObjects::new();
         fd_table
-            .add_at(0, FileDescriptor::new(Arc::new(stdin()), false))
+            .add_at(0, FileDescriptor::console(stdin()))
             .unwrap_or_else(|_| panic!()); // stdin
         fd_table
-            .add_at(1, FileDescriptor::new(Arc::new(stdout()), false))
+            .add_at(1, FileDescriptor::console(stdout()))
             .unwrap_or_else(|_| panic!()); // stdout
         fd_table
-            .add_at(2, FileDescriptor::new(Arc::new(stdout()), false))
+            .add_at(2, FileDescriptor::console(stdout()))
             .unwrap_or_else(|_| panic!()); // stderr
         fd_table
     }));
 }
 
-fn current_fd_table() -> Arc<Mutex<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>> {
-    FD_TABLE.clone_current()
+impl FileDescriptor {
+    fn console(file: impl FileLike) -> Self {
+        let mut entry = Self::new(file, false);
+        entry.boot_console = true;
+        entry
+    }
+
+    fn new(inner: impl FileLike, close_on_exec: bool) -> Self {
+        Self {
+            file: Arc::new(OpenFile {
+                value: inner,
+                #[cfg(feature = "epoll")]
+                close: axpoll::Source::new(),
+            }),
+            close_on_exec,
+            boot_console: false,
+        }
+    }
 }
 
-pub fn get_file_like(fd: c_int) -> PosixResult<Arc<dyn FileLike>> {
+#[cfg(any(feature = "net", feature = "fs", feature = "epoll"))]
+impl<T: FileLike> OpenFile<T> {
+    pub(super) fn lookup(fd: c_int, mismatch: PosixError) -> PosixResult<Arc<Self>> {
+        let file: Arc<dyn Any + Send + Sync> = get_file_like(fd)?;
+        file.downcast::<Self>().map_err(|_| mismatch)
+    }
+}
+
+pub(super) fn get_file_like(fd: c_int) -> PosixResult<Arc<dyn ErasedFile>> {
     current_fd_table()
         .lock()
         .get(fd as usize)
         .map(|entry| Arc::clone(&entry.file))
         .ok_or(PosixError::EBADF)
+}
+
+fn current_fd_table() -> Arc<Mutex<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>> {
+    FD_TABLE.clone_current()
 }
 
 #[cfg(any(
@@ -71,23 +144,24 @@ pub fn get_file_like(fd: c_int) -> PosixResult<Arc<dyn FileLike>> {
     feature = "epoll",
     feature = "eventfd"
 ))]
-pub fn add_file_like(f: Arc<dyn FileLike>) -> PosixResult<c_int> {
-    Ok(current_fd_table()
-        .lock()
-        .add(FileDescriptor::new(f, false))
-        .map_err(|_| PosixError::EMFILE)? as c_int)
+pub fn add_file_like(f: impl FileLike) -> PosixResult<c_int> {
+    let entry = FileDescriptor::new(f, false);
+    let result = current_fd_table().lock().add(entry);
+    Ok(result.map_err(|_| PosixError::EMFILE)? as c_int)
 }
 
 /// Installs both endpoints with their descriptor flags under one table lock.
 #[cfg(feature = "pipe")]
 pub(super) fn add_file_like_pair(
-    read_end: Arc<dyn FileLike>,
-    write_end: Arc<dyn FileLike>,
+    read_end: impl FileLike,
+    write_end: impl FileLike,
     close_on_exec: bool,
 ) -> PosixResult<[c_int; 2]> {
+    let read_end = FileDescriptor::new(read_end, close_on_exec);
+    let write_end = FileDescriptor::new(write_end, close_on_exec);
     let table = current_fd_table();
     let mut table = table.lock();
-    let read_fd = match table.add(FileDescriptor::new(read_end, close_on_exec)) {
+    let read_fd = match table.add(read_end) {
         Ok(fd) => fd,
         Err(entry) => {
             drop(table);
@@ -95,7 +169,7 @@ pub(super) fn add_file_like_pair(
             return Err(PosixError::EMFILE);
         }
     };
-    match table.add(FileDescriptor::new(write_end, close_on_exec)) {
+    match table.add(write_end) {
         Ok(write_fd) => Ok([read_fd as c_int, write_fd as c_int]),
         Err(write_entry) => {
             let read_entry = table.remove(read_fd).expect("new pipe endpoint must exist");
@@ -107,38 +181,24 @@ pub(super) fn add_file_like_pair(
     }
 }
 
-pub fn close_file_like(fd: c_int) -> PosixResult {
-    let f = current_fd_table()
-        .lock()
-        .remove(fd as usize)
-        .ok_or(PosixError::EBADF)?;
-    drop(f);
-    Ok(())
-}
-
 /// Close a file by `fd`.
 pub fn sys_close(fd: c_int) -> c_int {
     debug!("sys_close <= {fd}");
-    if (0..=2).contains(&fd) {
-        return 0; // stdin, stdout, stderr
-    }
-    syscall_body!(sys_close, close_file_like(fd).map(|_| 0))
-}
-
-fn dup_fd(old_fd: c_int, minimum: usize, close_on_exec: bool) -> PosixResult<c_int> {
-    let table = current_fd_table();
-    let mut table = table.lock();
-    let file = Arc::clone(&table.get(old_fd as usize).ok_or(PosixError::EBADF)?.file);
-    if minimum >= AX_FILE_LIMIT {
-        return Err(PosixError::EINVAL);
-    }
-    let fd = (minimum..AX_FILE_LIMIT)
-        .find(|fd| table.get(*fd).is_none())
-        .ok_or(PosixError::EMFILE)?;
-    table
-        .add_at(fd, FileDescriptor::new(file, close_on_exec))
-        .unwrap_or_else(|_| panic!("vacant fd must remain free under the table lock"));
-    Ok(fd as c_int)
+    syscall_body!(sys_close, {
+        let table = current_fd_table();
+        let mut table = table.lock();
+        // Preserve the startup console policy only for the original slots.
+        if table
+            .get(fd as usize)
+            .is_some_and(|entry| entry.boot_console)
+        {
+            return Ok(0);
+        }
+        let removed = table.remove(fd as usize).ok_or(PosixError::EBADF)?;
+        drop(table);
+        drop(removed);
+        Ok(0)
+    })
 }
 
 /// Duplicate a file descriptor.
@@ -147,32 +207,56 @@ pub fn sys_dup(old_fd: c_int) -> c_int {
     syscall_body!(sys_dup, dup_fd(old_fd, 0, false))
 }
 
-/// Duplicate a file descriptor, but it uses the file descriptor number specified in `new_fd`.
-///
-/// TODO: `dup2` should forcibly close new_fd if it is already opened.
+fn dup_fd(old_fd: c_int, minimum: usize, close_on_exec: bool) -> PosixResult<c_int> {
+    let table = current_fd_table();
+    let mut table = table.lock();
+    let entry = table.get(old_fd as usize).ok_or(PosixError::EBADF)?;
+    if minimum >= AX_FILE_LIMIT {
+        return Err(PosixError::EINVAL);
+    }
+    let fd = (minimum..AX_FILE_LIMIT)
+        .find(|fd| table.get(*fd).is_none())
+        .ok_or(PosixError::EMFILE)?;
+    let copy = entry.duplicate(close_on_exec);
+    table
+        .add_at(fd, copy)
+        .unwrap_or_else(|_| panic!("vacant fd must remain free under the table lock"));
+    Ok(fd as c_int)
+}
+
+/// Atomically replace `new_fd`, releasing the displaced file after unlock.
 pub fn sys_dup2(old_fd: c_int, new_fd: c_int) -> c_int {
     debug!("sys_dup2 <= old_fd: {old_fd}, new_fd: {new_fd}");
     syscall_body!(sys_dup2, {
+        let table = current_fd_table();
+        let mut table = table.lock();
+        let source = table.get(old_fd as usize).ok_or(PosixError::EBADF)?;
         if old_fd == new_fd {
-            let r = sys_fcntl(old_fd, ctypes::F_GETFD as _, 0);
-            if r >= 0 {
-                return Ok(old_fd);
-            } else {
-                return Ok(r);
-            }
+            return Ok(old_fd);
         }
         if new_fd as usize >= AX_FILE_LIMIT {
             return Err(PosixError::EBADF);
         }
-
-        let f = get_file_like(old_fd)?;
-        current_fd_table()
-            .lock()
-            .add_at(new_fd as usize, FileDescriptor::new(f, false))
-            .map_err(|_| PosixError::EMFILE)?;
-
+        let replacement = source.duplicate(false);
+        let result = table.add_or_replace_at(new_fd as usize, replacement);
+        drop(table);
+        match result {
+            Ok(_) => {}
+            Err(Some(displaced)) => drop(displaced),
+            Err(None) => return Err(PosixError::EBADF),
+        }
         Ok(new_fd)
     })
+}
+
+impl FileDescriptor {
+    fn duplicate(&self, close_on_exec: bool) -> Self {
+        Self {
+            file: self.file.clone(),
+            close_on_exec,
+            boot_console: false,
+        }
+    }
 }
 
 /// Manipulate file descriptor.
@@ -203,9 +287,6 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             ctypes::F_DUPFD => dup_fd(fd, arg, false),
             ctypes::F_DUPFD_CLOEXEC => dup_fd(fd, arg, true),
             ctypes::F_SETFL => {
-                if fd == 0 || fd == 1 || fd == 2 {
-                    return Ok(0);
-                }
                 get_file_like(fd)?.set_nonblocking(arg & (ctypes::O_NONBLOCK as usize) > 0)?;
                 Ok(0)
             }
