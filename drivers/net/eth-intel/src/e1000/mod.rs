@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use dma_api::{CoherentArray, DeviceDma};
+use dma_api::{CoherentArray, DeviceDma, DmaPod};
 use mmio_api::{Mmio, MmioAddr, MmioOp};
 use rdif_eth::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
@@ -109,6 +109,10 @@ impl NetDevice for E1000 {
             .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, 16)
             .map_err(NetError::from)?;
 
+        let rx_desc = dma
+            .coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 16)
+            .map_err(NetError::from)?;
+
         let desc_base = tx_desc.dma_addr().as_u64();
 
         regs.write(TDBAL, desc_base as u32);
@@ -122,21 +126,7 @@ impl NetDevice for E1000 {
         regs.write(TIPG, 10 | (8 << 10) | (6 << 20));
 
         let dma_stopped = Arc::new(AtomicBool::new(false));
-        let tx = E1000TxQueue {
-            regs,
-            desc: ManuallyDrop::new(tx_desc),
-            dma: dma.clone(),
-            dma_mask: dma.info().constraints().addr_mask,
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            dma_stopped: Arc::clone(&dma_stopped),
-            submitted: false,
-        };
-
-        let rx_desc = dma
-            .coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 16)
-            .map_err(NetError::from)?;
+        let tx = E1000Queue::new(regs, tx_desc, &dma, &dma_stopped);
 
         let desc_base = rx_desc.dma_addr().as_u64();
 
@@ -149,17 +139,7 @@ impl NetDevice for E1000 {
         // RCTL.EN + BAM + SECRC (2048-byte buffer mode).
         regs.write(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
 
-        let rx = E1000RxQueue {
-            regs,
-            desc: ManuallyDrop::new(rx_desc),
-            dma_mask: dma.info().constraints().addr_mask,
-            dma,
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            dma_stopped: Arc::clone(&dma_stopped),
-            submitted: false,
-        };
+        let rx = E1000Queue::new(regs, rx_desc, &dma, &dma_stopped);
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new("eth-intel-e1000", mac),
@@ -251,11 +231,10 @@ fn e1000_irq_snapshot(icr: u32) -> NetIrqSnapshot {
     snapshot
 }
 
-struct E1000TxQueue {
+struct E1000Queue<T: DmaPod> {
     regs: Regs,
-    desc: ManuallyDrop<CoherentArray<TxDesc>>,
+    desc: ManuallyDrop<CoherentArray<T>>,
     dma: DeviceDma,
-    dma_mask: u64,
     buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     next_submit: usize,
     next_reclaim: usize,
@@ -263,7 +242,28 @@ struct E1000TxQueue {
     submitted: bool,
 }
 
-impl Drop for E1000TxQueue {
+impl<T: DmaPod> E1000Queue<T> {
+    fn new(
+        regs: Regs,
+        desc: CoherentArray<T>,
+        dma: &DeviceDma,
+        dma_stopped: &Arc<AtomicBool>,
+    ) -> Self {
+        assert_eq!(desc.len(), QUEUE_SIZE);
+        Self {
+            regs,
+            desc: ManuallyDrop::new(desc),
+            dma: dma.clone(),
+            buffers: core::array::from_fn(|_| None),
+            next_submit: 0,
+            next_reclaim: 0,
+            dma_stopped: Arc::clone(dma_stopped),
+            submitted: false,
+        }
+    }
+}
+
+impl<T: DmaPod> Drop for E1000Queue<T> {
     fn drop(&mut self) {
         if self.submitted && !self.dma_stopped.load(Ordering::Acquire) {
             for buffer in self.buffers.iter().flatten() {
@@ -282,14 +282,14 @@ impl Drop for E1000TxQueue {
     }
 }
 
-impl ITxQueue for E1000TxQueue {
+impl ITxQueue for E1000Queue<TxDesc> {
     fn id(&self) -> NetQueueId {
         QUEUE_ID0
     }
 
     fn config(&self) -> QueueConfig {
         QueueConfig {
-            dma_mask: self.dma_mask,
+            dma_mask: self.dma.info().constraints().addr_mask,
             align: 16,
             buf_size: MAX_PACKET,
             ring_size: QUEUE_SIZE,
@@ -297,6 +297,9 @@ impl ITxQueue for E1000TxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
+        if self.dma_stopped.load(Ordering::Acquire) {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         let len = buffer.len();
         if len == 0 || len > MAX_PACKET {
             return Err(SubmitError::new(
@@ -340,59 +343,31 @@ impl ITxQueue for E1000TxQueue {
     fn reclaim(&mut self) -> Option<DmaBuffer> {
         let idx = self.next_reclaim;
         self.buffers[idx].as_ref()?;
-        let desc = self.desc.read_cpu(idx)?;
-        if !desc.is_done() {
+        let desc = self.desc.as_ptr().as_ptr().wrapping_add(idx);
+        // SAFETY: the occupied slot indexes a live, equally sized coherent
+        // ring. Poll only DD; other fields may still be changing until DD.
+        let status = unsafe { (&raw const (*desc).status).read_volatile() };
+        if status & TxDesc::STATUS_DD == 0 {
             return None;
         }
         mbarrier::rmb();
         self.desc.set_cpu(idx, TxDesc::default());
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         let buffer = self.buffers[idx].take()?;
-        // SAFETY: descriptor DD bit was observed set and ordered by `io_rmb()`.
+        // SAFETY: descriptor DD bit was observed set and ordered by `mbarrier::rmb()`.
         unsafe { buffer.complete_tx() };
         Some(buffer)
     }
 }
 
-struct E1000RxQueue {
-    regs: Regs,
-    desc: ManuallyDrop<CoherentArray<RxDesc>>,
-    dma: DeviceDma,
-    dma_mask: u64,
-    buffers: [Option<DmaBuffer>; QUEUE_SIZE],
-    next_submit: usize,
-    next_reclaim: usize,
-    dma_stopped: Arc<AtomicBool>,
-    submitted: bool,
-}
-
-impl Drop for E1000RxQueue {
-    fn drop(&mut self) {
-        if self.submitted && !self.dma_stopped.load(Ordering::Acquire) {
-            for buffer in self.buffers.iter().flatten() {
-                buffer.quarantine();
-            }
-            return;
-        }
-        for buffer in self.buffers.iter_mut().filter_map(Option::take) {
-            // SAFETY: either no descriptor was ever published or `shutdown()`
-            // confirmed the controller reset before releasing queued buffers.
-            unsafe { buffer.complete_from_cpu_after_stop() };
-        }
-        // SAFETY: either no descriptor was ever published or `shutdown()`
-        // confirmed the controller reset before freeing the descriptor ring.
-        unsafe { ManuallyDrop::drop(&mut self.desc) };
-    }
-}
-
-impl IRxQueue for E1000RxQueue {
+impl IRxQueue for E1000Queue<RxDesc> {
     fn id(&self) -> NetQueueId {
         QUEUE_ID0
     }
 
     fn config(&self) -> QueueConfig {
         QueueConfig {
-            dma_mask: self.dma_mask,
+            dma_mask: self.dma.info().constraints().addr_mask,
             align: 16,
             buf_size: MAX_PACKET,
             ring_size: QUEUE_SIZE,
@@ -400,6 +375,9 @@ impl IRxQueue for E1000RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
+        if self.dma_stopped.load(Ordering::Acquire) {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         if buffer.len() < MAX_PACKET {
             return Err(SubmitError::new(
                 buffer,
@@ -441,16 +419,22 @@ impl IRxQueue for E1000RxQueue {
     fn reclaim(&mut self) -> Option<RxCompletion> {
         let idx = self.next_reclaim;
         self.buffers[idx].as_ref()?;
-        let desc = self.desc.read_cpu(idx)?;
-        if !desc.is_done() {
+        let desc = self.desc.as_ptr().as_ptr().wrapping_add(idx);
+        // SAFETY: the occupied slot indexes a live, equally sized coherent
+        // ring. Poll only DD; other fields may still be changing until DD.
+        let status = unsafe { (&raw const (*desc).status).read_volatile() };
+        if status & RxDesc::STATUS_DD == 0 {
             return None;
         }
         mbarrier::rmb();
+        // SAFETY: after DD and the DMA read barrier the device has released
+        // this descriptor, which is not reused until the next submission.
+        let length = unsafe { (&raw const (*desc).length).read_volatile() };
         self.desc.set_cpu(idx, RxDesc::default());
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         self.buffers[idx].take().map(|buffer| {
-            // SAFETY: descriptor DD bit was observed set and ordered by `io_rmb()`.
-            unsafe { RxCompletion::from_dma(buffer, desc.length as usize) }
+            // SAFETY: descriptor DD bit was observed set and ordered by `mbarrier::rmb()`.
+            unsafe { RxCompletion::from_dma(buffer, length as usize) }
         })
     }
 }

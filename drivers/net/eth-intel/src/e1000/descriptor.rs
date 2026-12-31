@@ -28,10 +28,6 @@ impl TxDesc {
             special: 0,
         }
     }
-
-    pub fn is_done(&self) -> bool {
-        self.status & Self::STATUS_DD != 0
-    }
 }
 
 #[repr(C)]
@@ -57,9 +53,5 @@ impl RxDesc {
             errors: 0,
             special: 0,
         }
-    }
-
-    pub fn is_done(&self) -> bool {
-        self.status & Self::STATUS_DD != 0
     }
 }

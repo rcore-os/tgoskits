@@ -283,9 +283,7 @@ impl RxQueue {
                 Ok(()) => submitted += 1,
                 Err(error) => {
                     let (buffer, reason) = error.into_parts();
-                    if let Err(unreturned) = self.local_pool.recycle(buffer) {
-                        drop(unreturned);
-                    }
+                    drop(self.local_pool.recycle(buffer));
                     return Err(reason);
                 }
             }
@@ -374,57 +372,15 @@ pub fn prepare_device_with_options(
     options: NetPrepareOptions,
 ) -> Result<PreparedNetDevice, NetError> {
     let parts = device.into_parts()?;
-    if let Err(error) = validate_parts(&parts) {
-        // `into_parts` may already have exposed descriptor memory to the
-        // device. No owner CPU exists yet, so retain the complete device
-        // backing instead of running lifecycle control from an arbitrary CPU.
-        core::mem::forget(parts);
-        return Err(error);
-    }
-
-    let mut pools = Vec::with_capacity(parts.poll_groups.len());
-    for group in &parts.poll_groups {
-        let tx_config = group.queues.tx.config();
-        let rx_config = group.queues.rx.config();
-        let rx_cap = match rx_pool_capacity(
-            rx_config.ring_size,
-            options.rx_queue_budget,
-            options.rx_extra_reserve,
-        ) {
-            Some(cap) => cap,
-            None => {
-                core::mem::forget(parts);
-                return Err(NetError::InvalidParts);
-            }
-        };
-        let tx_pool = match make_pool(
-            &device_dma,
-            tx_config,
-            DmaDirection::ToDevice,
-            tx_config.ring_size,
-            options.growth,
-        ) {
-            Ok(pool) => pool,
-            Err(error) => {
-                core::mem::forget(parts);
-                return Err(error);
-            }
-        };
-        let rx_pool = match make_pool(
-            &device_dma,
-            rx_config,
-            DmaDirection::FromDevice,
-            rx_cap,
-            options.growth,
-        ) {
-            Ok(pool) => pool,
-            Err(error) => {
-                core::mem::forget(parts);
-                return Err(error);
-            }
-        };
-        pools.push((tx_pool, rx_pool));
-    }
+    let pools = match prepare_pools(&parts, &device_dma, options) {
+        Ok(pools) => pools,
+        Err(error) => {
+            // Descriptor memory may already be visible. Before the owner CPU
+            // exists we cannot run shutdown, but unpublished pools drop normally.
+            core::mem::forget(parts);
+            return Err(error);
+        }
+    };
 
     let NetDeviceParts {
         info,
@@ -452,6 +408,39 @@ pub fn prepare_device_with_options(
         wifi_control,
         poll_groups,
     })
+}
+
+fn prepare_pools(
+    parts: &NetDeviceParts,
+    dma: &DeviceDma,
+    options: NetPrepareOptions,
+) -> Result<Vec<(NetBufferPool, NetBufferPool)>, NetError> {
+    validate_parts(parts)?;
+    let mut pools = Vec::new();
+    pools
+        .try_reserve_exact(parts.poll_groups.len())
+        .map_err(|_| NetError::NoMemory)?;
+    for group in &parts.poll_groups {
+        let tx = group.queues.tx.config();
+        let rx = group.queues.rx.config();
+        let rx_cap = rx_pool_capacity(
+            rx.ring_size,
+            options.rx_queue_budget,
+            options.rx_extra_reserve,
+        )
+        .ok_or(NetError::InvalidParts)?;
+        pools.push((
+            make_pool(
+                dma,
+                tx,
+                DmaDirection::ToDevice,
+                tx.ring_size,
+                options.growth,
+            )?,
+            make_pool(dma, rx, DmaDirection::FromDevice, rx_cap, options.growth)?,
+        ));
+    }
+    Ok(pools)
 }
 
 fn validate_parts(parts: &NetDeviceParts) -> Result<(), NetError> {
@@ -487,13 +476,9 @@ fn make_pool(
     let layout = Layout::from_size_align(config.buf_size, config.align.max(1))
         .map_err(|_| other_error("invalid queue DMA layout"))?;
     let dma = queue_dma(device_dma, config);
-    let growth = match growth {
-        PoolGrowthPolicy::Fixed => PoolGrowthPolicy::Fixed,
-        PoolGrowthPolicy::Growable { max_capacity } if max_capacity < initial_cap => {
-            return Err(NetError::InvalidParts);
-        }
-        PoolGrowthPolicy::Growable { max_capacity } => PoolGrowthPolicy::Growable { max_capacity },
-    };
+    if matches!(growth, PoolGrowthPolicy::Growable { max_capacity } if max_capacity < initial_cap) {
+        return Err(NetError::InvalidParts);
+    }
     let pool = ContiguousBufferPool::new_with_growth(dma, layout, direction, initial_cap, growth)?;
     Ok(NetBufferPool::new(pool, config.buf_size))
 }
