@@ -1,7 +1,7 @@
 #[cfg(feature = "net")]
 use ax_net_runtime::vsock::VsockSocket;
 use ax_net_runtime::{
-    IpProtocol, IpVersion, RawSocket, Shutdown, SocketAddrEx, SocketOps, TcpSocket, UdpSocket,
+    IpVersion, RawSocket, Shutdown, SocketAddrEx, SocketOps, TcpSocket, UdpSocket,
     unix::{DgramTransport, StreamTransport, UnixSocket},
 };
 use linux_raw_sys::{
@@ -128,12 +128,7 @@ pub fn sys_socket(
             if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
                 return Err(Errno::EPERM.into());
             }
-            let protocol = match proto {
-                1 => IpProtocol::Icmp,
-                58 => IpProtocol::Icmpv6,
-                n => IpProtocol::Other(n as u8),
-            };
-            RawSocket::new_in(network.runtime(), version, protocol).into()
+            RawSocket::new_in(network.runtime(), version, proto as u8)?.into()
         }
         (AF_INET | AF_INET6, _) | (AF_UNIX, _) | (AF_NETLINK, _) | (AF_VSOCK, _) => {
             warn!("Unsupported socket type: domain: {domain}, ty: {ty}");

@@ -457,6 +457,15 @@ impl Stack {
     pub fn bind(&mut self, id: SocketId, mut addr: SocketAddr) -> R<SocketAddr> {
         let s = self.get(id)?;
         addr = s.canonical(addr)?;
+        if let Kind::Raw(protocol) = s.kind {
+            if s.peer.is_some() {
+                return Err(Error::Invalid);
+            }
+            // Raw sockets are indexed by IP protocol and never reserve a port.
+            addr.set_port(u16::from(protocol));
+            self.get_mut(id)?.local = Some(addr);
+            return Ok(addr);
+        }
         if s.local.is_some() {
             return Err(Error::Invalid);
         }
@@ -464,22 +473,21 @@ impl Stack {
         let dual = addr.ip() == Ipv6Addr::UNSPECIFIED && s.accepts(false);
         let auto = addr.port() == 0;
         for _ in 0..16384 {
-            if auto && !matches!(kind, Kind::Raw(_)) {
+            if auto {
                 addr.set_port(self.port);
                 self.port = self.port.wrapping_add(1).max(49152);
             }
-            if matches!(kind, Kind::Raw(_))
-                || !self
-                    .ports
-                    .get(&(kind, addr.port()))
-                    .into_iter()
-                    .flatten()
-                    .any(|other| {
-                        let o = &self.sockets[other];
-                        o.overlaps(addr, dual)
-                            && !(opts.reuse_port && o.opts.reuse_port)
-                            && !(opts.reuse_addr && o.opts.reuse_addr && o.can_reuse_addr())
-                    })
+            if !self
+                .ports
+                .get(&(kind, addr.port()))
+                .into_iter()
+                .flatten()
+                .any(|other| {
+                    let o = &self.sockets[other];
+                    o.overlaps(addr, dual)
+                        && !(opts.reuse_port && o.opts.reuse_port)
+                        && !(opts.reuse_addr && o.opts.reuse_addr && o.can_reuse_addr())
+                })
             {
                 self.get_mut(id)?.local = Some(addr);
                 self.ports

@@ -460,9 +460,9 @@ static void ipv6_control(void)
 
     CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVPKTINFO, &off, sizeof(off)) == 0);
     CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &off, sizeof(off)) == 0);
+    // The observer must be active at socket creation, before bind or the first read.
     int raw = socket(AF_INET6, SOCK_RAW, IPPROTO_UDP);
-    struct sockaddr_in6 observer = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-    CHECK(raw >= 0 && bind(raw, (void *)&observer, sizeof(observer)) == 0);
+    CHECK(raw >= 0);
     CHECK(write(tx, "x", 1) == 1);
     ready(rx);
     msg.msg_controllen = CAP;
@@ -473,6 +473,16 @@ static void ipv6_control(void)
     CHECK(recvfrom(raw, packet, sizeof(packet), 0, NULL, NULL) == 9);
     CHECK(!memcmp(packet + 2, &peer.sin6_port, 2));
     CHECK(packet[4] == 0 && packet[5] == 9 && packet[8] == 'x');
+    struct sockaddr_in6 observer = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    CHECK(bind(raw, (void *)&observer, sizeof(observer)) == 0);
+    len = sizeof(observer);
+    CHECK(getsockname(raw, (void *)&observer, &len) == 0 && len == sizeof(observer));
+    CHECK(IN6_IS_ADDR_LOOPBACK(&observer.sin6_addr) && observer.sin6_port == htons(IPPROTO_UDP));
+    CHECK(write(tx, "y", 1) == 1);
+    ready(raw);
+    CHECK(recv(raw, packet, sizeof(packet), 0) == 9 && packet[8] == 'y');
+    ready(rx);
+    CHECK(recv(rx, data, sizeof(data), 0) == 1 && data[0] == 'y');
     close_fd(raw);
     close_fd(tx);
     close_fd(rx);

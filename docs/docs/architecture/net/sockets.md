@@ -7,6 +7,8 @@ sidebar_label: "Socket 系统"
 
 `ax-net-runtime/src/inet.rs` 用 `Inet` 实现 TCP、UDP 和原始 IP 套接字。`new_in` 在创建时保存命名空间和地址族。接受连接的子套接字沿用监听端的地址族。绑定后通过分片编号和 `SocketId` 查找协议状态。
 
+原始 IP 套接字在创建成功前就按协议号登记到分片零。即使应用还没调用 `bind`、`poll` 或 `recv`，符合条件的报文也能入队。后续 `bind` 只改本地地址过滤条件，保留原来的接收队列。用 `getsockname` 查询时，端口字段给出协议号，不占用 TCP 或 UDP 端口。
+
 Starry 从 `socket` 的 `domain` 选择地址族。ArceOS 的 POSIX 入口也接受 `AF_INET` 和 `AF_INET6`，Rust 入口在尝试每个候选地址时分别创建套接字。返回地址时，调用方给出的长度只限制可以复制多少字节，输出长度仍为完整的地址大小。这样，调用方只给出两个字节也能读取地址族并为第二次查询分配空间。
 
 ## 1. 同步请求

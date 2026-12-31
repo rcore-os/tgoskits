@@ -50,14 +50,6 @@ impl From<IpAddr> for IpVersion {
         }
     }
 }
-/// IP payload protocol.
-#[derive(Clone, Copy)]
-pub enum IpProtocol {
-    Icmp,
-    Icmpv6,
-    Other(u8),
-}
-
 #[derive(Clone, Copy)]
 struct Binding {
     shard: usize,
@@ -157,26 +149,12 @@ impl UdpSocket {
     }
 }
 impl RawSocket {
-    /// Opens a raw IP socket.
-    pub fn new(version: IpVersion, protocol: IpProtocol) -> Self {
-        Self::new_in(NetworkNamespace::root(), version, protocol)
-    }
-    /// Opens a raw IP socket in the selected namespace.
-    pub fn new_in(ns: Arc<NetworkNamespace>, version: IpVersion, protocol: IpProtocol) -> Self {
-        let proto = match protocol {
-            IpProtocol::Icmp => 1,
-            IpProtocol::Icmpv6 => 58,
-            IpProtocol::Other(n) => n,
-        };
-        Self::create(ns, Kind::Raw(proto), version)
-    }
-    /// Opens an ICMP datagram socket.
-    pub fn new_ipv4_ping() -> Self {
-        Self::new_ipv4_ping_in(NetworkNamespace::root())
-    }
-    /// Opens an ICMP datagram socket in the selected namespace.
-    pub fn new_ipv4_ping_in(ns: Arc<NetworkNamespace>) -> Self {
-        Self::new_ping_in(ns, IpVersion::Ipv4)
+    /// Registers a protocol observer immediately. Packets may arrive before
+    /// the first bind, poll or receive on the returned socket.
+    pub fn new_in(ns: Arc<NetworkNamespace>, version: IpVersion, protocol: u8) -> NetResult<Self> {
+        let socket = Self::create(ns, Kind::Raw(protocol), version);
+        socket.bound()?;
+        Ok(socket)
     }
     /// Opens a datagram ICMP echo endpoint with a transport-owned identifier.
     pub fn new_ping_in(ns: Arc<NetworkNamespace>, version: IpVersion) -> Self {
@@ -304,11 +282,15 @@ impl<const P: u8> Inet<P> {
         result.map_err(Into::into)
     }
     fn attach(&self, state: &mut State, mut addr: SocketAddr) -> NetResult<Binding> {
-        if state.binding.is_some() {
+        if state.binding.is_some() && !matches!(self.kind, Kind::Raw(_)) {
             return Err(NetError::InvalidInput);
         }
         if addr.is_ipv6() != self.version.is_ipv6() {
             return Err(NetError::AddressFamilyUnsupported);
+        }
+        if matches!(self.kind, Kind::Raw(_)) && addr.is_ipv6() && addr.ip().to_canonical().is_ipv4()
+        {
+            return Err(NetError::AddrNotAvailable);
         }
         if !addr.ip().to_canonical().is_unspecified()
             && !addr.ip().is_multicast()
@@ -316,6 +298,11 @@ impl<const P: u8> Inet<P> {
             && addr.ip() != Ipv4Addr::BROADCAST
         {
             return Err(NetError::AddrNotAvailable);
+        }
+        if let Some(binding) = state.binding {
+            // A raw bind changes the filter on the existing receive queue.
+            self.with(binding, |stack, id| stack.bind(id, addr))?;
+            return Ok(binding);
         }
         let auto = addr.port() == 0 && P != 255;
         for _ in 0..if auto { 16384 } else { 1 } {

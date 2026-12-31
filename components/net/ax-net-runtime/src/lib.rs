@@ -56,7 +56,7 @@ use axpoll::IoEvents;
 use axpoll_set::PollSet;
 pub use dns::{dns_query, dns_query_for, dns_query_timeout};
 pub use error::{NetError, NetResult};
-pub use inet::{IpProtocol, IpVersion, RawSocket, TcpSocket, UdpSocket};
+pub use inet::{IpVersion, RawSocket, TcpSocket, UdpSocket};
 pub use namespace::{FrameSubscription, NetworkNamespace};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
