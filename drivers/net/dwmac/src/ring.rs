@@ -1,11 +1,11 @@
 //! DWMAC 4.xx normal descriptor rings and `rdif-eth` queue endpoints.
 
-use core::{array, num::NonZeroUsize};
+use core::{array, mem::ManuallyDrop, num::NonZeroUsize};
 
 use dma_api::{CoherentArray, DeviceDma};
 use rdif_eth::{
-    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
-    TxNotify, TxSubmitOptions,
+    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, QueueStopState, RxCompletion,
+    SubmitError, TxNotify, TxSubmitOptions,
 };
 
 use crate::registers::{
@@ -42,15 +42,17 @@ const ETH_FCS_LEN: usize = 4;
 /// Owned descriptor ring paired with move-only DMA packet buffers.
 pub(crate) struct Ring {
     dma: DeviceDma,
-    words: CoherentArray<u32>,
+    words: ManuallyDrop<CoherentArray<u32>>,
     buffers: [Option<DmaBuffer>; RING_SIZE],
     next_submit: usize,
     next_reclaim: usize,
     dma_mask: u64,
+    stop: QueueStopState,
+    exposed: bool,
 }
 
 impl Ring {
-    pub(crate) fn new(dma: DeviceDma) -> Result<Self, NetError> {
+    pub(crate) fn new(dma: DeviceDma, stop: QueueStopState) -> Result<Self, NetError> {
         let dma_mask = dma.info().constraints().addr_mask;
         let words = dma
             .coherent_array_zero_with_align(RING_SIZE * DESCRIPTOR_WORDS, DMA_ALIGN)
@@ -61,16 +63,26 @@ impl Ring {
         }
         Ok(Self {
             dma,
-            words,
+            words: ManuallyDrop::new(words),
             buffers: array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
             dma_mask,
+            stop,
+            exposed: false,
         })
     }
 
     pub(crate) fn base(&self) -> u64 {
         self.words.dma_addr().as_u64()
+    }
+
+    pub(crate) fn mark_exposed(&mut self) {
+        self.exposed = true;
+    }
+
+    fn is_running(&self) -> bool {
+        self.stop.is_running()
     }
 
     fn config(&self, rx: bool) -> QueueConfig {
@@ -103,6 +115,7 @@ impl Ring {
         self.words.set_cpu(word + 1, ((addr >> 32) as u32).to_le());
         self.words.set_cpu(word + 2, des2.to_le());
         self.buffers[index] = Some(buffer);
+        self.exposed = true;
         // Publish address, length, and prepared packet bytes before handing OWN to DMA.
         mbarrier::wmb();
         self.words.set_cpu(word + 3, (des3 | TDES3_OWN).to_le());
@@ -139,6 +152,25 @@ impl Ring {
     }
 }
 
+impl Drop for Ring {
+    fn drop(&mut self) {
+        if self.exposed && !self.stop.is_stopped() {
+            for buffer in self.buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            return;
+        }
+        for buffer in self.buffers.iter_mut().filter_map(Option::take) {
+            // SAFETY: either no descriptor was ever published or `shutdown()`
+            // confirmed the controller reset before releasing queued buffers.
+            unsafe { buffer.complete_from_cpu_after_stop() };
+        }
+        // SAFETY: either the ring was never exposed to hardware or
+        // `shutdown()` confirmed the controller reset before freeing it.
+        unsafe { ManuallyDrop::drop(&mut self.words) };
+    }
+}
+
 pub(crate) struct TxQueue {
     regs: Registers,
     ring: Ring,
@@ -155,6 +187,9 @@ impl TxQueue {
     }
 
     fn submit_inner(&mut self, buffer: DmaBuffer, notify: TxNotify) -> Result<(), SubmitError> {
+        if !self.ring.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         let length = buffer.len();
         if length == 0 || length > MAX_TX_FRAME_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
@@ -217,6 +252,10 @@ impl ITxQueue for TxQueue {
     }
 
     fn flush(&mut self) {
+        if !self.ring.is_running() {
+            self.pending_tail = None;
+            return;
+        }
         if let Some(tail) = self.pending_tail.take() {
             self.regs.write(DMA_CHAN0_TX_END_ADDR, tail);
             self.regs.commit();
@@ -258,6 +297,9 @@ impl IRxQueue for RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if !self.ring.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         if buffer.len() < RX_BUFFER_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
@@ -427,5 +469,116 @@ mod tests {
             DESCRIPTOR_BYTES,
             u64::MAX
         ));
+    }
+
+    #[test]
+    fn ring_drop_retains_exposed_descriptors_until_stop_is_confirmed() {
+        use alloc::alloc::{alloc_zeroed, dealloc};
+        use core::{
+            alloc::Layout,
+            ptr::NonNull,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use dma_api::{
+            DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId,
+            DmaError, DmaMapHandle, DmaOp,
+        };
+
+        struct CountingDma(AtomicUsize);
+
+        impl CountingDma {
+            fn live(&self) -> usize {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+
+        impl DmaOp for CountingDma {
+            fn page_size(&self) -> usize {
+                4096
+            }
+
+            unsafe fn alloc_contiguous(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Option<DmaAllocHandle> {
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+                Some(unsafe {
+                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
+                })
+            }
+
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            }
+
+            unsafe fn alloc_coherent(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Option<DmaAllocHandle> {
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Some(unsafe {
+                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
+                })
+            }
+
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+
+            unsafe fn map_streaming(
+                &self,
+                _constraints: DmaConstraints,
+                addr: NonNull<u8>,
+                size: NonZeroUsize,
+                _direction: DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                let layout = Layout::from_size_align(size.get(), 1)?;
+                Ok(unsafe {
+                    DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+                })
+            }
+
+            unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        }
+
+        static DMA: CountingDma = CountingDma(AtomicUsize::new(0));
+        let dma = DeviceDma::new(
+            DmaDeviceInfo::new(
+                DmaDomainId::Direct,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &DMA,
+        );
+
+        let before = DMA.live();
+
+        // Unexposed ring must be released without leaking.
+        let unexposed = Ring::new(dma.clone(), QueueStopState::new()).unwrap();
+        drop(unexposed);
+        assert_eq!(DMA.live(), before);
+
+        // Exposed ring dropped without stop proof must stay allocated.
+        let stop_failed = QueueStopState::new();
+        let mut exposed_unconfirmed = Ring::new(dma.clone(), stop_failed.clone()).unwrap();
+        exposed_unconfirmed.mark_exposed();
+        stop_failed.begin_shutdown();
+        drop(exposed_unconfirmed);
+        assert_eq!(DMA.live(), before + 1);
+
+        // Exposed ring dropped after confirmed shutdown must be released.
+        let stop_ok = QueueStopState::new();
+        let mut exposed_stopped = Ring::new(dma, stop_ok.clone()).unwrap();
+        exposed_stopped.mark_exposed();
+        stop_ok.begin_shutdown();
+        stop_ok.confirm_stopped();
+        drop(exposed_stopped);
+        assert_eq!(DMA.live(), before + 1);
     }
 }

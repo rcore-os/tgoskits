@@ -14,6 +14,7 @@ use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
     NetPollGroupParts, NetPollIrqControl, NetQueuePairParts, NetRearmResult, NetRxMode,
+    QueueStopState,
 };
 use registers::*;
 
@@ -287,9 +288,10 @@ impl NetDevice for Yt6801 {
             mac,
             irq_mask,
         } = *self;
+        let stop = QueueStopState::new();
         // Allocate both rings before publishing either address to hardware.
-        let tx_ring = Ring::new(&dma)?;
-        let rx_ring = Ring::new(&dma)?;
+        let mut tx_ring = Ring::new(&dma, stop.clone())?;
+        let mut rx_ring = Ring::new(&dma, stop.clone())?;
         for (high, low, base) in [
             (TX_BASE_HIGH, TX_BASE_LOW, tx_ring.base()),
             (RX_BASE_HIGH, RX_BASE_LOW, rx_ring.base()),
@@ -303,6 +305,8 @@ impl NetDevice for Yt6801 {
         regs.update(MAC_CONFIG, 0, 3);
         regs.update(TX_CONTROL, 0, 1);
         regs.commit();
+        tx_ring.mark_exposed();
+        rx_ring.mark_exposed();
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(NAME, mac),
             control: Box::new(Control {
@@ -319,6 +323,7 @@ impl NetDevice for Yt6801 {
                 irq_control: Box::new(IrqControl {
                     regs: regs.clone(),
                     irq_mask,
+                    stop,
                 }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
@@ -351,6 +356,7 @@ impl NetControlEndpoint for Control {
 struct IrqControl {
     regs: Registers,
     irq_mask: u32,
+    stop: QueueStopState,
 }
 
 impl NetPollIrqControl for IrqControl {
@@ -362,19 +368,30 @@ impl NetPollIrqControl for IrqControl {
     }
 
     fn shutdown(&mut self) -> Result<(), NetError> {
+        self.stop.begin_shutdown();
         self.quiesce()?;
         self.regs.update(TX_CONTROL, 1, 0);
         self.regs.update(RX_CONTROL, 1, 0);
         self.regs.update(MAC_CONFIG, 3, 0);
         self.regs.write(DMA_MODE, 1);
         self.regs.commit();
+        let mut reset_cleared = false;
         for _ in 0..100_000 {
-            if self.regs.read(DMA_MODE) & 1 == 0 {
-                return Ok(());
+            let mode = self.regs.read(DMA_MODE);
+            if mode != u32::MAX && mode & 1 == 0 {
+                reset_cleared = true;
+                break;
             }
             core::hint::spin_loop();
         }
-        Err(NetError::DmaShutdownUnconfirmed)
+        if !reset_cleared {
+            return Err(NetError::DmaShutdownUnconfirmed);
+        }
+        if !dma_channels_stopped(self.regs.read(TX_CONTROL), self.regs.read(RX_CONTROL)) {
+            return Err(NetError::DmaShutdownUnconfirmed);
+        }
+        self.stop.confirm_stopped();
+        Ok(())
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
@@ -415,6 +432,10 @@ impl NetHardIrqHandler for IrqHandler {
     }
 }
 
+const fn dma_channels_stopped(tx_ctrl: u32, rx_ctrl: u32) -> bool {
+    tx_ctrl != u32::MAX && rx_ctrl != u32::MAX && tx_ctrl & 1 == 0 && rx_ctrl & 1 == 0
+}
+
 fn irq_snapshot(status: u32) -> NetIrqSnapshot {
     if status == u32::MAX {
         return NetIrqSnapshot::empty();
@@ -434,7 +455,7 @@ fn irq_snapshot(status: u32) -> NetIrqSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, decode_mac};
+    use super::{Error, decode_mac, dma_channels_stopped};
 
     #[test]
     fn mac_identity_uses_efuse_network_order_and_rejects_group_addresses() {
@@ -446,5 +467,15 @@ mod tests {
             decode_mac(0x2030_4050, 0x0310),
             Err(Error::InvalidMac)
         ));
+    }
+
+    #[test]
+    fn dma_channels_stopped_rejects_active_bits_and_bus_fault() {
+        assert!(dma_channels_stopped(0, 0));
+        assert!(dma_channels_stopped(1 << 4, 2048 << 1));
+        assert!(!dma_channels_stopped(1, 0));
+        assert!(!dma_channels_stopped(0, 1));
+        assert!(!dma_channels_stopped(u32::MAX, 0));
+        assert!(!dma_channels_stopped(0, u32::MAX));
     }
 }

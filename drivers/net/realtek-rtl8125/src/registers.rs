@@ -260,6 +260,10 @@ impl Regs {
         self.regs().chip_cmd.is_set(CHIP_CMD::RESET)
     }
 
+    pub fn dma_stopped_after_reset(&self) -> bool {
+        chip_cmd_dma_stopped(self.regs().chip_cmd.get())
+    }
+
     pub fn disable_tx_rx(&self) {
         self.regs()
             .chip_cmd
@@ -589,4 +593,11 @@ impl Regs {
                 .write_volatile(value);
         }
     }
+}
+
+pub(crate) const fn chip_cmd_dma_stopped(cmd: u8) -> bool {
+    let busy = CHIP_CMD::RESET::SET.value
+        | CHIP_CMD::RX_ENABLE::SET.value
+        | CHIP_CMD::TX_ENABLE::SET.value;
+    cmd != u8::MAX && cmd & busy == 0
 }

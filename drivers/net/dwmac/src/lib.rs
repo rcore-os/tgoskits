@@ -17,6 +17,7 @@ use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
     NetPollGroupParts, NetPollIrqControl, NetQueuePairParts, NetRearmResult, NetRxMode,
+    QueueStopState,
 };
 use registers::*;
 use ring::{RING_SIZE, RX_BUFFER_SIZE, Ring, RxQueue, TxQueue};
@@ -238,9 +239,10 @@ impl NetDevice for Dwmac {
             delay,
         } = *self;
 
+        let stop = QueueStopState::new();
         // Allocate and validate both descriptor rings before publishing to hardware.
-        let tx_ring = Ring::new(dma.clone())?;
-        let rx_ring = Ring::new(dma)?;
+        let mut tx_ring = Ring::new(dma.clone(), stop.clone())?;
+        let mut rx_ring = Ring::new(dma, stop.clone())?;
         let tx_base = tx_ring.base();
         let rx_base = rx_ring.base();
         let eame = regs.read(DMA_SYS_BUS_MODE) & DMA_SYS_BUS_EAME != 0;
@@ -260,6 +262,8 @@ impl NetDevice for Dwmac {
         regs.update(GMAC_CONFIG, 0, GMAC_CONFIG_TE | GMAC_CONFIG_RE);
         regs.update(DMA_CHAN0_TX_CONTROL, 0, DMA_CONTROL_ST);
         regs.commit();
+        tx_ring.mark_exposed();
+        rx_ring.mark_exposed();
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DRIVER_NAME, mac),
@@ -279,6 +283,7 @@ impl NetDevice for Dwmac {
                     mac,
                     irq_mask,
                     delay,
+                    stop,
                 }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
@@ -318,6 +323,7 @@ struct IrqControl {
     mac: [u8; 6],
     irq_mask: u32,
     delay: fn(Duration),
+    stop: QueueStopState,
 }
 
 impl NetPollIrqControl for IrqControl {
@@ -332,6 +338,7 @@ impl NetPollIrqControl for IrqControl {
     }
 
     fn shutdown(&mut self) -> Result<(), NetError> {
+        self.stop.begin_shutdown();
         self.quiesce()?;
         self.regs.stop_dma_and_mask();
 
@@ -344,8 +351,12 @@ impl NetPollIrqControl for IrqControl {
         if !wait_reset_cleared(&self.regs, self.delay) {
             return Err(NetError::DmaShutdownUnconfirmed);
         }
-        if self.regs.read(DMA_CHAN0_TX_CONTROL) & DMA_CONTROL_ST != 0
-            || self.regs.read(DMA_CHAN0_RX_CONTROL) & DMA_CONTROL_SR != 0
+        let tx_ctrl = self.regs.read(DMA_CHAN0_TX_CONTROL);
+        let rx_ctrl = self.regs.read(DMA_CHAN0_RX_CONTROL);
+        if tx_ctrl == u32::MAX
+            || rx_ctrl == u32::MAX
+            || tx_ctrl & DMA_CONTROL_ST != 0
+            || rx_ctrl & DMA_CONTROL_SR != 0
         {
             return Err(NetError::DmaShutdownUnconfirmed);
         }
@@ -353,6 +364,7 @@ impl NetPollIrqControl for IrqControl {
         // chain-loaded kernel without re-enabling RX, TX, DMA or interrupts.
         self.regs.write_mac_addr0(self.mac);
         self.regs.commit();
+        self.stop.confirm_stopped();
         Ok(())
     }
 
@@ -614,18 +626,39 @@ mod tests {
         }
         let regs = REGS.with(Clone::clone);
         let mac = [2, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let stop = QueueStopState::new();
         let mut control = IrqControl {
             regs: regs.clone(),
             mac,
             irq_mask: 1,
             delay: |_| {},
+            stop: stop.clone(),
         };
-        // A stuck reset must not publish a station address.
+        // A stuck reset must not publish a station address or confirm stop.
         assert!(matches!(
             control.shutdown(),
             Err(NetError::DmaShutdownUnconfirmed)
         ));
         assert_eq!(regs.read_mac_addr0(), [0; 6]);
+        assert!(!stop.is_running());
+        assert!(!stop.is_stopped());
+
+        // Reset clearing while TX_CONTROL.ST remains set must not confirm stop.
+        regs.write(DMA_BUS_MODE, 0);
+        regs.write(DMA_CHAN0_TX_CONTROL, DMA_CONTROL_ST);
+        regs.write(DMA_CHAN0_RX_CONTROL, 0);
+        control.delay = |_| {
+            REGS.with(|regs| {
+                regs.write(DMA_BUS_MODE, 0);
+                regs.write(DMA_CHAN0_TX_CONTROL, DMA_CONTROL_ST);
+            });
+        };
+        assert!(matches!(
+            control.shutdown(),
+            Err(NetError::DmaShutdownUnconfirmed)
+        ));
+        assert!(!stop.is_running());
+        assert!(!stop.is_stopped());
 
         regs.write(DMA_BUS_MODE, 0);
         regs.write_mac_addr0(mac);
@@ -642,6 +675,7 @@ mod tests {
             });
         };
         control.shutdown().unwrap();
+        assert!(stop.is_stopped());
         assert_eq!(regs.read_mac_addr0(), mac);
         assert_eq!(regs.read(DMA_CHAN0_INTR_ENA), 0);
         assert_eq!(regs.read(DMA_CHAN0_TX_CONTROL) & DMA_CONTROL_ST, 0);

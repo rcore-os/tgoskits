@@ -1,10 +1,9 @@
 extern crate alloc;
 
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, vec};
 use core::{
     mem::{ManuallyDrop, size_of},
     num::NonZeroUsize,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use dma_api::{CoherentArray, DeviceDma, DmaPod};
@@ -13,7 +12,7 @@ use rdif_eth::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
     NetIrqSourceId, NetPollGroupId, NetPollGroupParts, NetPollIrqControl, NetQueueId,
-    NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion, SubmitError,
+    NetQueuePairParts, NetRearmResult, QueueConfig, QueueStopState, RxCompletion, SubmitError,
 };
 
 use crate::err::{Error, Result};
@@ -125,8 +124,8 @@ impl NetDevice for E1000 {
         regs.write(TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
         regs.write(TIPG, 10 | (8 << 10) | (6 << 20));
 
-        let dma_stopped = Arc::new(AtomicBool::new(false));
-        let tx = E1000Queue::new(regs, tx_desc, &dma, &dma_stopped);
+        let stop = QueueStopState::new();
+        let tx = E1000Queue::new(regs, tx_desc, &dma, &stop);
 
         let desc_base = rx_desc.dma_addr().as_u64();
 
@@ -139,7 +138,7 @@ impl NetDevice for E1000 {
         // RCTL.EN + BAM + SECRC (2048-byte buffer mode).
         regs.write(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
 
-        let rx = E1000Queue::new(regs, rx_desc, &dma, &dma_stopped);
+        let rx = E1000Queue::new(regs, rx_desc, &dma, &stop);
 
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new("eth-intel-e1000", mac),
@@ -151,11 +150,7 @@ impl NetDevice for E1000 {
                     tx: Box::new(tx),
                     rx: Box::new(rx),
                 },
-                irq_control: Box::new(E1000IrqControl {
-                    regs,
-                    _mmio,
-                    dma_stopped,
-                }),
+                irq_control: Box::new(E1000IrqControl { regs, _mmio, stop }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
                     IRQ_SOURCE0,
@@ -169,7 +164,7 @@ impl NetDevice for E1000 {
 struct E1000IrqControl {
     regs: Regs,
     _mmio: Mmio,
-    dma_stopped: Arc<AtomicBool>,
+    stop: QueueStopState,
 }
 
 impl NetPollIrqControl for E1000IrqControl {
@@ -179,9 +174,10 @@ impl NetPollIrqControl for E1000IrqControl {
     }
 
     fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+        self.stop.begin_shutdown();
         self.regs.disable_all_irq();
         if self.regs.reset() {
-            self.dma_stopped.store(true, Ordering::Release);
+            self.stop.confirm_stopped();
             Ok(())
         } else {
             Err(NetError::DmaShutdownUnconfirmed)
@@ -238,17 +234,12 @@ struct E1000Queue<T: DmaPod> {
     buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     next_submit: usize,
     next_reclaim: usize,
-    dma_stopped: Arc<AtomicBool>,
+    stop: QueueStopState,
     submitted: bool,
 }
 
 impl<T: DmaPod> E1000Queue<T> {
-    fn new(
-        regs: Regs,
-        desc: CoherentArray<T>,
-        dma: &DeviceDma,
-        dma_stopped: &Arc<AtomicBool>,
-    ) -> Self {
+    fn new(regs: Regs, desc: CoherentArray<T>, dma: &DeviceDma, stop: &QueueStopState) -> Self {
         assert_eq!(desc.len(), QUEUE_SIZE);
         Self {
             regs,
@@ -257,7 +248,7 @@ impl<T: DmaPod> E1000Queue<T> {
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
-            dma_stopped: Arc::clone(dma_stopped),
+            stop: stop.clone(),
             submitted: false,
         }
     }
@@ -265,7 +256,7 @@ impl<T: DmaPod> E1000Queue<T> {
 
 impl<T: DmaPod> Drop for E1000Queue<T> {
     fn drop(&mut self) {
-        if self.submitted && !self.dma_stopped.load(Ordering::Acquire) {
+        if self.submitted && !self.stop.is_stopped() {
             for buffer in self.buffers.iter().flatten() {
                 buffer.quarantine();
             }
@@ -297,7 +288,7 @@ impl ITxQueue for E1000Queue<TxDesc> {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
-        if self.dma_stopped.load(Ordering::Acquire) {
+        if !self.stop.is_running() {
             return Err(SubmitError::new(buffer, NetError::Stopped));
         }
         let len = buffer.len();
@@ -375,7 +366,7 @@ impl IRxQueue for E1000Queue<RxDesc> {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
-        if self.dma_stopped.load(Ordering::Acquire) {
+        if !self.stop.is_running() {
             return Err(SubmitError::new(buffer, NetError::Stopped));
         }
         if buffer.len() < MAX_PACKET {

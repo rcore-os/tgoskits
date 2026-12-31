@@ -7,7 +7,10 @@ extern crate alloc;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, num::NonZeroUsize, ptr::NonNull};
 
+mod queue_stop;
+
 pub use dma_api;
+pub use queue_stop::QueueStopState;
 pub use rdif_base::{DriverGeneric, KError, io};
 use zeroize::Zeroize;
 

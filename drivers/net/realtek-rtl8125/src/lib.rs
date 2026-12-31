@@ -9,7 +9,10 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, sync::Arc, vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_sync::RawSpinLock;
 use descriptor::{RING_END, RxDesc, TxDesc};
@@ -21,6 +24,7 @@ use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
     NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, NetRxMode,
+    QueueStopState,
 };
 use registers::*;
 
@@ -425,11 +429,14 @@ impl NetDevice for Rtl8125 {
             start.tx_base = Some(tx_desc.dma_addr().as_u64());
         }
 
+        let stop = QueueStopState::new();
         let tx = Rtl8125TxQueue {
             regs,
-            desc: tx_desc,
+            desc: ManuallyDrop::new(tx_desc),
             dma: dma.clone(),
             dma_mask: dma.info().constraints().addr_mask,
+            start: queue_start.clone(),
+            stop: stop.clone(),
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
@@ -452,10 +459,11 @@ impl NetDevice for Rtl8125 {
 
         let rx = Rtl8125RxQueue {
             regs,
-            desc: rx_desc,
+            desc: ManuallyDrop::new(rx_desc),
             dma_mask: dma.info().constraints().addr_mask,
             dma,
             start: queue_start.clone(),
+            stop: stop.clone(),
             filter: Arc::clone(&rx_filter),
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
@@ -485,6 +493,7 @@ impl NetDevice for Rtl8125 {
                     _mmio,
                     queue_start,
                     link_up: Arc::clone(&link_up),
+                    stop,
                 }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
@@ -522,6 +531,7 @@ struct Rtl8125IrqControl {
     _mmio: Arc<Mmio>,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
+    stop: QueueStopState,
 }
 
 impl NetPollIrqControl for Rtl8125IrqControl {
@@ -532,12 +542,23 @@ impl NetPollIrqControl for Rtl8125IrqControl {
     }
 
     fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+        self.stop.begin_shutdown();
+        {
+            // SAFETY: owner-CPU teardown serializes with `try_start_queues`
+            // through the raw start lock.
+            let mut start = unsafe { self.queue_start.lock_raw() };
+            start.stopped = true;
+            start.tx_base = None;
+            start.rx_base = None;
+            start.rx_ready = false;
+        }
         self.regs.write_interrupt_mask(0);
         self.regs.disable_tx_rx();
         self.regs.commit();
         self.regs.request_reset();
         for _ in 0..100_000 {
-            if !self.regs.reset_pending() {
+            if self.regs.dma_stopped_after_reset() {
+                self.stop.confirm_stopped();
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -904,5 +925,16 @@ mod tests {
         // A start after disabling stays host-only.
         filter_a.program_start();
         assert_eq!(rx_config(regs_a), host_only_a);
+    }
+
+    #[test]
+    fn chip_cmd_stop_check_rejects_reset_enable_bits_and_bus_fault() {
+        use crate::registers::{CHIP_CMD, chip_cmd_dma_stopped};
+
+        assert!(chip_cmd_dma_stopped(0));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RESET::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::TX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(u8::MAX));
     }
 }
