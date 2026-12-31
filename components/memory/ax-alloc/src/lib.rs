@@ -195,6 +195,10 @@ static GLOBAL_ALLOCATOR_AUDIT: alloc_audit::AuditAllocator = alloc_audit::AuditA
 #[cfg(feature = "tracking")]
 pub mod tracking;
 
+/// Fixed-capacity tracing for the buddy-slab backend, which provides the event hooks.
+#[cfg(all(feature = "memory-trace", buddy_slab))]
+pub mod memory_trace;
+
 /// Kinds of memory usage for tracking.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray, IntoStaticStr)]

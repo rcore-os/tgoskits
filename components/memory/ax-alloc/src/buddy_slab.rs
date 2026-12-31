@@ -17,6 +17,8 @@ use buddy_slab_allocator::{
     SlabTrait, buddy::MAX_ORDER, interface::BuddySlabIf,
 };
 
+#[cfg(feature = "memory-trace")]
+use super::memory_trace::{self, TracePath};
 use super::{
     AllocError, AllocResult, UsageKind, Usages,
     page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement},
@@ -230,16 +232,30 @@ impl GlobalAllocator {
             },
             crate::try_page_reclaim,
         );
-        if result.is_ok() {
-            self.usages
-                .lock_irqsave()
-                .alloc(UsageKind::RustHeap, layout.size());
-        }
-        result
+        let ptr = result?;
+        self.usages
+            .lock_irqsave()
+            .alloc(UsageKind::RustHeap, layout.size());
+        #[cfg(feature = "memory-trace")]
+        memory_trace::record_alloc(
+            TracePath::Heap,
+            UsageKind::RustHeap,
+            ptr.as_ptr() as usize,
+            layout.size(),
+        );
+        Ok(ptr)
     }
 
     /// Gives back the allocated region to the byte allocator.
     pub fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
+        // Record releases before the backend can recycle the address on another CPU.
+        #[cfg(feature = "memory-trace")]
+        memory_trace::record_dealloc(
+            TracePath::Heap,
+            UsageKind::RustHeap,
+            pos.as_ptr() as usize,
+            layout.size(),
+        );
         {
             let _heap = self.heap_gate.lock_irqsave();
             unsafe { self.inner.dealloc(pos, layout) };
@@ -377,6 +393,11 @@ impl GlobalAllocator {
         preference: PlacementPreference,
         usage: UsageKind,
     ) -> AllocResult<AllocatedBlock> {
+        #[cfg(feature = "memory-trace")]
+        let path = match &constraints.physical_range {
+            Some(range) if range.end as u64 <= 1u64 << 32 => TracePath::Dma32Pages,
+            _ => TracePath::Pages,
+        };
         // The backend buddy lock owns page metadata. Local context exclusion
         // prevents IRQ re-entry without serializing slab work.
         let block = {
@@ -385,7 +406,10 @@ impl GlobalAllocator {
                 .alloc_block(order, constraints, preference)
                 .map_err(AllocError::from)?
         };
-        self.usages.lock_irqsave().alloc(usage, block_bytes(&block));
+        let bytes = block_bytes(&block);
+        self.usages.lock_irqsave().alloc(usage, bytes);
+        #[cfg(feature = "memory-trace")]
+        memory_trace::record_alloc(path, usage, block.virtual_start(), bytes);
         Ok(block)
     }
 
@@ -393,6 +417,8 @@ impl GlobalAllocator {
     #[inline]
     pub(crate) fn release_block(&self, block: AllocatedBlock, usage: UsageKind) {
         let bytes = block_bytes(&block);
+        #[cfg(feature = "memory-trace")]
+        memory_trace::record_dealloc(TracePath::Pages, usage, block.virtual_start(), bytes);
         {
             let _context = PreemptIrqSaveGuard::new();
             // SAFETY: `block` was acquired from this backend and is moved here
@@ -418,6 +444,13 @@ impl GlobalAllocator {
         let allocated_pages = requested_pages
             .checked_next_power_of_two()
             .expect("raw page segment came from a validated request");
+        #[cfg(feature = "memory-trace")]
+        memory_trace::record_dealloc(
+            TracePath::Pages,
+            usage,
+            segment.virtual_start.as_usize(),
+            allocated_pages * PAGE_SIZE,
+        );
         {
             let _context = PreemptIrqSaveGuard::new();
             // The buddy metadata at this address records the real order, so the

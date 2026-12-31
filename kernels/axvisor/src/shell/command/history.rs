@@ -48,6 +48,13 @@ impl CommandHistory {
         self.current_index = 0;
     }
 
+    /// Current owners only, including the vector's backing storage.
+    #[cfg(feature = "memory-trace")]
+    pub(super) fn allocations(&self) -> impl Iterator<Item = usize> + '_ {
+        core::iter::once(self.history.as_ptr() as usize)
+            .chain(self.history.iter().map(|line| line.as_ptr() as usize))
+    }
+
     /// Iterates over retained commands from oldest to newest.
     pub fn entries(&self) -> impl Iterator<Item = &str> {
         self.history.iter().map(String::as_str)

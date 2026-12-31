@@ -92,6 +92,7 @@ host-xtask = []
 # AArch64 pool QEMU case drives against a real running guest.
 ram-aperture-test = ["axvm", "axvm/ram-aperture-test"]
 sstc = ["axvm", "axvm/sstc"]
+memory-trace = ["axvm", "ax-alloc/memory-trace"]
 rt-trace = ["axvm", "axvm/rt-trace"]
 # Web control plane: HTTP API, browser console, and the optional dashboard.
 web = [
