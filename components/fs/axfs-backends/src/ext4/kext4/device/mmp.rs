@@ -5,7 +5,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{sync::atomic::Ordering, time::Duration};
 
 use ::kext4::{
-    Error, Filesystem,
+    Error, Filesystem, MountPlan,
     disk::mmp::{Config, Lease},
     io::IoOperation,
 };
@@ -27,15 +27,8 @@ pub(super) struct Guard {
 impl Volume {
     /// Recovery and offline growth can re-open the same volume repeatedly.
     /// Only the first open may claim the record.
-    pub(in super::super) async fn open(
-        self: &Arc<Self>,
-        bytes: &[u8],
-        readonly: bool,
-    ) -> VfsResult<Filesystem> {
-        if readonly {
-            // A read-only endpoint cannot claim or renew a writable lease.
-            return Filesystem::open(bytes, self.bytes, true).map_err(vfs_error);
-        }
+    pub(in super::super) async fn open(self: &Arc<Self>, readonly: bool) -> VfsResult<Filesystem> {
+        let plan = self.plan(readonly).await?;
         let existing = self
             .mmp
             .lock()
@@ -43,15 +36,12 @@ impl Volume {
             .map(|guard| guard.lease.lock().clone());
         if let Some(lease) = existing {
             self.check_lease()?;
-            return Filesystem::open_with_mmp(bytes, self.bytes, &lease).map_err(vfs_error);
+            return plan.open(Some(&lease)).map_err(vfs_error);
         }
-        let Some(config) = Config::decode(bytes).map_err(vfs_error)? else {
-            return Filesystem::open(bytes, self.bytes, false).map_err(vfs_error);
+        let Some(config) = plan.required_lease() else {
+            return plan.open(None).map_err(vfs_error);
         };
-        if !self.flush_supported
-            || !time::has_time_provider()
-            || !config.size().is_multiple_of(self.sector)
-        {
+        if !self.flush_supported || !time::has_time_provider() {
             return Err(VfsError::OperationNotSupported);
         }
         let mut random = [0; 4];
@@ -59,11 +49,17 @@ impl Volume {
         let lease = self.claim(config, u32::from_le_bytes(random)).await?;
         // A previously active host may have completed a transaction during
         // the observation interval. Never replay the pre-claim snapshot.
-        let fresh = self.superblock().await?;
-        let fs = Filesystem::open_with_mmp(&fresh, self.bytes, &lease).map_err(vfs_error)?;
+        let fresh = self.plan(readonly).await?;
+        self.check_lease()?;
+        let fs = fresh.open(Some(&lease)).map_err(vfs_error)?;
         let guard = Guard::start(self, lease)?;
         *self.mmp.lock() = Some(guard);
         Ok(fs)
+    }
+
+    async fn plan(&self, readonly: bool) -> VfsResult<MountPlan> {
+        MountPlan::decode(&self.superblock().await?, self.bytes, self.sector, readonly)
+            .map_err(vfs_error)
     }
 
     async fn claim(&self, config: Config, random: u32) -> VfsResult<Lease> {
@@ -80,9 +76,13 @@ impl Volume {
         if claim.delay() != 0 {
             delay(claim.delay()).await?;
         }
-        claim
+        let expires = config.deadline_secs(time::monotonic_time().as_secs());
+        let lease = claim
             .confirm(&self.read_record(config).await?)
-            .map_err(record_error)
+            .map_err(record_error)?;
+        self.deadline.store(expires, Ordering::Release);
+        self.check_lease()?;
+        Ok(lease)
     }
 
     pub(in super::super) fn check_lease(&self) -> VfsResult<()> {
@@ -107,7 +107,9 @@ impl Volume {
             lease
                 .release(&mut bytes, time::wall_time().as_secs())
                 .map_err(record_error)?;
-            self.persist_record(config, bytes).await
+            self.check_lease()?;
+            self.persist_record(config, bytes).await?;
+            self.check_lease()
         })
     }
 
@@ -119,22 +121,15 @@ impl Volume {
             .refresh(&mut bytes, time::wall_time().as_secs())
             .map_err(record_error)?;
         self.check_lease()?;
+        let expires = config.deadline_secs(time::monotonic_time().as_secs());
         self.persist_record(config, bytes).await?;
         self.check_lease()?;
-        self.arm(config);
+        self.deadline.store(expires, Ordering::Release);
         Ok(next)
     }
 
-    fn arm(&self, config: Config) {
-        let window = (config.interval() * 2).clamp(5, 300);
-        self.deadline.store(
-            time::monotonic_time().as_secs().saturating_add(window),
-            Ordering::Release,
-        );
-    }
-
     async fn read_record(&self, config: Config) -> VfsResult<Vec<u8>> {
-        self.transfer(
+        self.raw_transfer(
             config.size(),
             IoOperation::Read {
                 block: config.block(),
@@ -145,7 +140,7 @@ impl Volume {
     }
 
     async fn persist_record(&self, config: Config, data: Vec<u8>) -> VfsResult<()> {
-        self.transfer(
+        self.raw_transfer(
             config.size(),
             IoOperation::Write {
                 block: config.block(),
@@ -153,7 +148,7 @@ impl Volume {
             },
         )
         .await?;
-        self.transfer(config.size(), IoOperation::Flush)
+        self.raw_transfer(config.size(), IoOperation::Flush)
             .await
             .map(|_| ())
     }
@@ -163,8 +158,8 @@ impl Guard {
     fn start(volume: &Arc<Volume>, lease: Lease) -> VfsResult<Self> {
         let runtime = runtime_ops().map_err(block_error_to_vfs_error)?;
         let config = lease.config();
-        let interval = Duration::from_secs(config.interval().min(150));
-        volume.arm(config);
+        let interval = Duration::from_secs(config.renew_after_secs());
+        volume.check_lease()?;
         let weak = Arc::downgrade(volume);
         let lease = Arc::new(Mutex::new_initialized(Arc::new(lease)));
         let current = lease.clone();

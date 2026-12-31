@@ -222,7 +222,12 @@ impl Identity {
             let plan = extent.read_plan(first, count, &engine.journal);
             match plan {
                 ReadPlan::Zero => buf.fill(0),
-                ReadPlan::Device(plan) => engine.volume.read_mapped(size, plan, buf, &hold).await?,
+                ReadPlan::Device(plan) => {
+                    engine
+                        .volume
+                        .read_mapped(engine.core.geometry(), plan, buf, &hold)
+                        .await?
+                }
                 ReadPlan::Transaction => return self.read_transaction(buf, offset, &hold).await,
             }
             return Ok(buf.len());

@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ::kext4::{MapIntent, Operation, Output, WritebackPlan, io::IoOperation};
+use ::kext4::{MapIntent, Operation, Output, WritebackPlan};
 use axfs_ng_vfs::{FileWriteback, VfsError, VfsFuture, VfsResult};
 
 use super::{
@@ -65,7 +65,7 @@ impl Writeback {
                         let len = data.len();
                         let result = engine
                             .volume
-                            .write_mapped(engine.core.block_size(), transfer.segments(), data)
+                            .write_mapped(engine.core.geometry(), transfer.segments(), data)
                             .await;
                         let completed = transfer.complete(
                             &mut engine.journal.state.lock().wb,
@@ -224,7 +224,7 @@ impl Engine {
             .map_err(vfs_error)?;
         if let Some(barrier) = plan.into_barrier() {
             self.volume.check_lease()?;
-            self.volume.transfer(0, IoOperation::Flush).await?;
+            self.volume.flush().await?;
             self.journal.state.lock().wb.flushed(barrier);
         }
         Ok(())

@@ -23,7 +23,7 @@ use axfs_ng_vfs::VfsResult;
 
 use super::{
     Identity,
-    device::{Volume, coalesce},
+    device::Volume,
     lifecycle::{Admission, Lifecycle},
     runtime::{Ticket, Worker},
     vfs_error,
@@ -32,6 +32,7 @@ use super::{
 const SHARDS: usize = 64;
 const CACHE_PER_SHARD: usize = 8;
 const BATCH: usize = 32;
+const RUN_BYTES: usize = 128 * 1024;
 
 mod journal;
 mod mapping;
@@ -584,22 +585,22 @@ impl Engine {
         hold: Option<&IoHold>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
-        let size = self.core.block_size();
+        let geometry = request.geometry();
         // A barrier is a standalone batch. Keep its completion ID and the
         // normal lease and cache checks without constructing a polling queue.
         if misses.len() == 1 {
             let io = misses.pop().ok_or(Error::Invalid)?;
-            let done = self.volume.submit_one(io, size, hold.cloned()).await;
+            let done = self.volume.submit_one(io, geometry, hold.cloned()).await;
             return self.complete_io(request, observed, done);
         }
-        let mut runs = coalesce(misses, size).into_iter().peekable();
+        let mut runs = geometry.coalesce(misses, RUN_BYTES).peekable();
         while let Some(first) = runs.next() {
             // Never poll a barrier alongside the transfers it orders.
             let barrier = first.is_flush();
-            let mut pending = vec![Box::pin(self.volume.submit(first, size, hold.cloned()))];
+            let mut pending = vec![Box::pin(self.volume.submit(first, geometry, hold.cloned()))];
             if !barrier {
                 while let Some(run) = runs.next_if(|run| !run.is_flush()) {
-                    pending.push(Box::pin(self.volume.submit(run, size, hold.cloned())));
+                    pending.push(Box::pin(self.volume.submit(run, geometry, hold.cloned())));
                 }
             }
             while !pending.is_empty() {

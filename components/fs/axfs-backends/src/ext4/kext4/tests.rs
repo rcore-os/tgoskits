@@ -742,62 +742,6 @@ impl BlockDevice for Partition {
 }
 
 #[test]
-fn device_runs_preserve_boundaries_and_completion_ids() {
-    use ::kext4::io::{IoId, IoOperation::*, IoRequest};
-    let batch = [
-        Read {
-            block: 3,
-            bytes: 512,
-        },
-        Read {
-            block: 4,
-            bytes: 512,
-        },
-        Read {
-            block: 6,
-            bytes: 512,
-        },
-        Flush,
-        Write {
-            block: 7,
-            data: alloc::vec![1; 512],
-        },
-        Write {
-            block: 8,
-            data: alloc::vec![2; 512],
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(sequence, operation)| IoRequest {
-        id: IoId {
-            ticket: 2,
-            sequence: sequence as u64,
-        },
-        operation,
-    });
-    let mut runs = device::coalesce(batch, 512).into_iter();
-    let mut bytes = alloc::vec![0; 1024];
-    bytes[512..].fill(1);
-    let reads = runs.next().unwrap().complete(Ok(bytes));
-    assert_eq!(reads.len(), 2);
-    for (offset, done) in reads.into_iter().enumerate() {
-        assert_eq!(done.id.sequence, offset as u64);
-        assert_eq!(done.result.unwrap(), alloc::vec![offset as u8; 512]);
-    }
-    assert!(!runs.next().unwrap().is_flush());
-    assert!(runs.next().unwrap().is_flush());
-    let writes = runs.next().unwrap().complete(Err(VfsError::Io));
-    assert_eq!(writes.len(), 2);
-    assert!(
-        writes
-            .iter()
-            .all(|done| matches!(done.result, Err(Error::Io)))
-    );
-    assert!(runs.next().is_none());
-}
-
-#[test]
 fn shrink_fence_orders_aliases_and_cancelled_waiters_leave() {
     use core::task::{Context, Waker};
     let writes = lifecycle::Lifecycle::new();

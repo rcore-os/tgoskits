@@ -10,7 +10,7 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ::kext4::{Error, Ext4Error, Operation, Output};
+use ::kext4::{Error, Ext4Error, MountProgress, MountStep, Operation, Output};
 use ax_block::{BlockDevice, BlockRegion, VolumePermissions, os::sync::Mutex};
 use ax_fs_ng::block_filesystem::BlockFilesystemAccess;
 use axfs_ng_vfs::{
@@ -145,45 +145,29 @@ fn writeback_policy(flags: u32) -> WritebackPolicy {
 /// Recovery has sole ownership of the device and cannot publish a partial
 /// root. Re-read the superblock after each change to its orphan head.
 async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> {
-    let mut previous = None;
+    let mut progress = MountProgress::default();
     loop {
-        let bytes = volume.superblock().await?;
-        let core = volume.open(&bytes, readonly).await?;
-        volume.check_geometry(core.superblock())?;
-        let dirty = core.superblock().features().needs_recovery();
-        let orphan = (
-            core.superblock().last_orphan(),
-            core.superblock().features().has_orphan_present(),
-        );
+        let core = volume.open(readonly).await?;
         let mut engine = Engine::new(core, volume.clone())?;
-        if !dirty {
-            check_groups(&mut engine).await?;
-        }
-        if !dirty && orphan == (0, false) {
-            return Ok(engine);
-        }
-        if previous == Some((dirty, orphan)) {
-            return Err(VfsError::FilesystemCorrupted);
-        }
-        previous = Some((dirty, orphan));
-        engine
-            .execute((!dirty).then_some(Operation::RecoverOrphans))
-            .await?;
-    }
-}
-
-/// Screen every group before orphan cleanup or publication. At most sixteen
-/// descriptor blocks are retained at a time, even for large volumes.
-async fn check_groups(engine: &mut Arc<Engine>) -> VfsResult<()> {
-    loop {
-        let Output::GroupLayout(window) = engine.execute(Some(Operation::ReadGroupLayout)).await?
-        else {
-            return Err(VfsError::Io);
-        };
-        // No root identity or journal worker can share this mount yet.
-        let core = &mut Arc::get_mut(engine).ok_or(VfsError::BadState)?.core;
-        if core.add_group_layout(window).map_err(vfs_error)? {
-            return Ok(());
+        loop {
+            let request = match progress.next(&engine.core).map_err(vfs_error)? {
+                MountStep::Ready => return Ok(engine),
+                MountStep::ReadLayout => {
+                    let Output::Layout(window) =
+                        engine.execute(Some(Operation::ReadLayout)).await?
+                    else {
+                        return Err(VfsError::InvalidData);
+                    };
+                    // No root identity or journal timer can share this engine yet.
+                    let owner = Arc::get_mut(&mut engine).ok_or(VfsError::BadState)?;
+                    owner.core.accept_layout(window).map_err(vfs_error)?;
+                    continue;
+                }
+                MountStep::Replay => None,
+                MountStep::RecoverOrphans => Some(Operation::RecoverOrphans),
+            };
+            engine.execute(request).await?;
+            break;
         }
     }
 }
