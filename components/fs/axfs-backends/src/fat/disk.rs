@@ -868,4 +868,103 @@ pub(super) mod tests {
         .unwrap();
         (filesystem, storage)
     }
+
+    #[test]
+    fn partial_read_reuses_cached_sector_and_invalidates_on_write_or_error() {
+        use core::sync::atomic::AtomicUsize;
+
+        use fatfs::{Seek, SeekFrom};
+
+        struct CountingBlockDevice {
+            storage: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+            fail_next_read: Arc<AtomicBool>,
+        }
+
+        impl FsBlockDevice for CountingBlockDevice {
+            fn name(&self) -> &str {
+                "counting-memory"
+            }
+            fn num_blocks(&self) -> u64 {
+                (self.storage.len() / 512) as u64
+            }
+            fn block_size(&self) -> usize {
+                512
+            }
+            fn physical_block_size(&self) -> usize {
+                512
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn supports_flush(&self) -> bool {
+                true
+            }
+            fn supports_fua(&self) -> bool {
+                false
+            }
+            fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> FsBlockResult<()> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if self.fail_next_read.swap(false, Ordering::Relaxed) {
+                    return Err(FsBlockError::Io);
+                }
+                let offset = block_id as usize * 512;
+                buf.copy_from_slice(&self.storage[offset..offset + buf.len()]);
+                Ok(())
+            }
+            fn write_block(&mut self, block_id: u64, buf: &[u8]) -> FsBlockResult<()> {
+                let offset = block_id as usize * 512;
+                self.storage[offset..offset + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> FsBlockResult<()> {
+                Err(FsBlockError::Unsupported)
+            }
+            fn flush(&mut self) -> FsBlockResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut storage = vec![0u8; 2048];
+        storage[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        storage[4..8].copy_from_slice(&[5, 6, 7, 8]);
+        storage[512..516].copy_from_slice(&[9, 10, 11, 12]);
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let fail_next_read = Arc::new(AtomicBool::new(false));
+        let dev = CountingBlockDevice {
+            storage,
+            reads: Arc::clone(&reads),
+            fail_next_read: Arc::clone(&fail_next_read),
+        };
+        let mut disk = SeekableDisk::new(Box::new(dev), BlockRegion::from_num_blocks(4));
+
+        // 1. Two 4-byte reads in the same sector issue only one device read.
+        let mut buf = [0u8; 4];
+        assert_eq!(disk.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert_eq!(disk.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf, [5, 6, 7, 8]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        // 2. Writing into the cached sector invalidates the cache tag.
+        disk.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(disk.write(&[0xaa]).unwrap(), 1);
+        disk.flush().unwrap();
+        let reads_after_flush = reads.load(Ordering::Relaxed);
+        disk.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(disk.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf, [0xaa, 2, 3, 4]);
+        assert_eq!(reads.load(Ordering::Relaxed), reads_after_flush + 1);
+
+        // 3. A failed read never leaves a valid tag; retrying reads from device again.
+        let reads_before_err = reads.load(Ordering::Relaxed);
+        fail_next_read.store(true, Ordering::Relaxed);
+        disk.seek(SeekFrom::Start(512)).unwrap();
+        assert!(disk.read(&mut buf).is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), reads_before_err + 1);
+        assert_eq!(disk.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf, [9, 10, 11, 12]);
+        assert_eq!(reads.load(Ordering::Relaxed), reads_before_err + 2);
+    }
 }
