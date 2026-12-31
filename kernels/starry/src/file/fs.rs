@@ -814,3 +814,19 @@ mod tests {
         assert!(super::metadata_to_kstat_conversion_rules_hold_for_test());
     }
 }
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // This is the last reference to the open file description, which is
+        // where Linux releases its flock entry (`locks_remove_file()` from
+        // `__fput()`); a descriptor still queued in an SCM_RIGHTS message keeps
+        // the lock until the receiver closes it.
+        super::release_ofd_flock_on_drop(self);
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

@@ -944,3 +944,9 @@ impl Pollable for Socket {
         unsafe { self.inner.register_exclusive(sink, events) };
     }
 }
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

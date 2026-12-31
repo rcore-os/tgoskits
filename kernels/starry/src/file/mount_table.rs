@@ -268,3 +268,9 @@ impl Pollable for MountTableFile {
         }
     }
 }
+
+impl Drop for MountTableFile {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

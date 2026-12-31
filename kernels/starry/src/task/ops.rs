@@ -670,7 +670,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         // record in FCNTL_LOCKS and block all later acquirers.
         let process_identity_id = process.identity().id();
         crate::syscall::release_pid_locks(process_identity_id);
-        crate::syscall::release_pid_flock_locks(process_identity_id);
 
         // PID namespace init owns the only namespace-shutdown transaction.
         // Global init's last-thread exit was rejected above. Close child publication before SIGKILL is

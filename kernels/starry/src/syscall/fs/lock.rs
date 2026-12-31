@@ -20,9 +20,10 @@
 //!     the calling pid owns on that inode (the well-known POSIX
 //!     "close-eats-locks" rule). Wired through `close(2)`, `close_range(2)`
 //!     and `execve(2)` CLOEXEC — see [`release_inode_posix_locks`].
-//!   * OFD locks are owned by the open file description, so they get
-//!     released automatically when the last reference to that OFD goes
-//!     away (their entries are pruned lazily via `Weak::strong_count`).
+//!   * `fcntl` OFD locks are owned by the open file description, so their
+//!     entries are pruned lazily via `Weak::strong_count` when the last
+//!     reference goes away; `flock(2)` entries are released immediately in
+//!     `Drop` via [`release_ofd_flock`].
 
 use alloc::{
     collections::BTreeMap,
@@ -1356,27 +1357,12 @@ fn try_flock_once(
     (outcome, mutated)
 }
 
-/// Performs close-time flock cleanup, consulting descriptor tables only if
-/// this open file description currently owns a flock record.
-///
-/// The caller supplies the descriptor-liveness query. No lock-index or
-/// per-inode state lock is held while it runs; its fd-table reads would
-/// otherwise invert the close/lock acquisition order.
-pub fn release_flock_lock_on_close(
-    key: InodeKey,
-    file: &Arc<dyn FileLike>,
-    is_still_open: impl FnOnce() -> bool,
-) {
-    let addr = ofd_addr(file);
+/// Drops the entry an open file description held, once that description is
+/// gone for good. Linux does this in `locks_remove_file()` from `__fput()`.
+pub fn release_ofd_flock(key: InodeKey, addr: OfdAddr) {
     let Some(state) = existing_flock_state(key) else {
         return;
     };
-    // The pin keeps this inode's state alive across the external lookup,
-    // but its read guard must be gone before acquiring any descriptor table.
-    let owns_flock = state.read().iter().any(|entry| entry.addr == addr);
-    if !owns_flock || is_still_open() {
-        return;
-    }
     let mutated = {
         let mut entries = state.write();
         let before = entries.len();
@@ -1390,41 +1376,6 @@ pub fn release_flock_lock_on_close(
         changed
     };
     if mutated {
-        wake_flock_waiters(key);
-    }
-}
-
-/// Release every `flock(2)` entry owned by `pid`. Called from the
-/// process-exit hook, analogous to [`release_pid_locks`] for POSIX locks.
-/// A process that exits without explicit `LOCK_UN` must not leave its flock
-/// entries pinned in [`FLOCK_LOCKS`], because those entries would block
-/// future lock attempts by other processes (or by the same pid reused).
-pub fn release_pid_flock_locks(owner: PidIdentityId) {
-    let mut affected: Vec<InodeKey> = Vec::new();
-    {
-        let states: Vec<_> = {
-            let index = FLOCK_LOCKS.read();
-            index
-                .states
-                .keys()
-                .filter_map(|key| index.pin(*key, &FLOCK_LOCKS).map(|pin| (*key, pin)))
-                .collect()
-        };
-        for (inode, state) in states {
-            let mut entries = state.write();
-            let before = entries.len();
-            entries.retain(|entry| entry.owner != owner);
-            if entries.len() != before {
-                affected.push(inode);
-            }
-            let empty = entries.is_empty();
-            drop(entries);
-            if empty {
-                reap_flock_state(inode, &state);
-            }
-        }
-    }
-    for key in affected {
         wake_flock_waiters(key);
     }
 }
@@ -1593,4 +1544,21 @@ mod tests {
         let active = index.read().pin(7, &index).unwrap();
         assert_eq!(active.read().as_slice(), &[42]);
     }
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(crate) fn flock_test_insert_exclusive(key: InodeKey, file: &Arc<dyn FileLike>) {
+    let state = flock_state(key);
+    let mut entries = state.write();
+    entries.push(FlockEntry {
+        addr: ofd_addr(file),
+        weak: Arc::downgrade(file),
+        kind: LockKind::Write,
+        owner: PidIdentityId::try_from(1).unwrap(),
+    });
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(crate) fn flock_test_is_locked(key: InodeKey) -> bool {
+    existing_flock_state(key).is_some_and(|state| !state.read().is_empty())
 }

@@ -1363,3 +1363,9 @@ fn pad_to_align4(out: &mut Vec<u8>) {
     let aligned = (out.len() + 3) & !3;
     out.resize(aligned, 0);
 }
+
+impl Drop for NetlinkSocket {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

@@ -883,6 +883,7 @@ fn anonymous_pipe_path(shared: &Shared) -> Cow<'static, str> {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
         let (wake_writers, wake_readers) = self.shared.update_state(|state| {
             if self.is_read() {
                 debug_assert!(state.readers > 0);
