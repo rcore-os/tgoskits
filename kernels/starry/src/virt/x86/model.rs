@@ -171,9 +171,12 @@ impl State {
                     _ => &mut model.syscall.kernel_gs_base,
                 };
                 if let Some(new) = set {
-                    if (index == FMASK && new >> 32 != 0)
-                        || (!matches!(index, STAR | FMASK) && !state::canonical(new))
-                    {
+                    let valid = match index {
+                        STAR => new as u32 == 0,
+                        FMASK => new >> 32 == 0,
+                        _ => state::canonical(new),
+                    };
+                    if !valid {
                         return None;
                     }
                     *value = new;
@@ -224,7 +227,7 @@ mod tests {
     use ax_cpu::virtualization::CrAccessInfo;
 
     use super::{
-        EFER, PAT, State,
+        EFER, PAT, STAR, State,
         state::{LMA, LME, NXE},
         supported,
     };
@@ -264,7 +267,7 @@ mod tests {
     }
 
     #[axtest::axtest]
-    fn guest_msr_fault_preserves_the_vcpu_pat() {
+    fn invalid_msr_writes_preserve_guest_state() {
         let mut state = State::reset();
         state.regs.rcx = PAT.into();
         state.regs.rdx = 0x0007_0406;
@@ -276,6 +279,16 @@ mod tests {
         assert!(!state.emulate_msr(true));
         assert!(state.emulate_msr(false));
         assert_eq!((state.regs.rdx, state.regs.rax), (0x0007_0406, 0x0604_0700));
+
+        // IA32_STAR stores both segment selectors in the upper half.
+        let selectors = 0x0013_0008_0000_0000;
+        assert_eq!(state.msr(STAR, Some(selectors)), Some(selectors));
+        state.regs.rcx = STAR.into();
+        state.regs.rdx = 0;
+        state.regs.rax = 1;
+        assert!(!state.emulate_msr(true));
+        assert_eq!(state.msr(STAR, Some(1 << 31)), None);
+        assert_eq!(state.msr(STAR, None), Some(selectors));
 
         // A zero-only placeholder accepted on VMM restore is not guest-visible.
         state.regs.rcx = 0x4b56_4d00;
