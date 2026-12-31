@@ -579,22 +579,8 @@ __asm__(
     "str  w9, [sp, #64]\n"
     "mrs  x10, fpsr\n"
     "str  w10, [sp, #68]\n"
-    "ldp  q0, q1, [x0, #0]\n"
-    "ldp  q2, q3, [x0, #32]\n"
-    "ldp  q4, q5, [x0, #64]\n"
-    "ldp  q6, q7, [x0, #96]\n"
-    "ldp  q8, q9, [x0, #128]\n"
-    "ldp  q10, q11, [x0, #160]\n"
-    "ldp  q12, q13, [x0, #192]\n"
-    "ldp  q14, q15, [x0, #224]\n"
-    "ldp  q16, q17, [x0, #256]\n"
-    "ldp  q18, q19, [x0, #288]\n"
-    "ldp  q20, q21, [x0, #320]\n"
-    "ldp  q22, q23, [x0, #352]\n"
-    "ldp  q24, q25, [x0, #384]\n"
-    "ldp  q26, q27, [x0, #416]\n"
-    "ldp  q28, q29, [x0, #448]\n"
-    "ldp  q30, q31, [x0, #480]\n"
+    "mov  x9, x0\n"
+    LOAD_V0_V31
     "mov  w9, w5\n"
     "msr  fpcr, x9\n"
     "isb\n"
@@ -606,29 +592,14 @@ __asm__(
     "mov  x1, x4\n"
     "ldr  x2, [sp, #88]\n"
     "svc  #0\n"
-    "ldr  x1, [sp, #80]\n"
-    "stp  q0, q1, [x1, #0]\n"
-    "stp  q2, q3, [x1, #32]\n"
-    "stp  q4, q5, [x1, #64]\n"
-    "stp  q6, q7, [x1, #96]\n"
-    "stp  q8, q9, [x1, #128]\n"
-    "stp  q10, q11, [x1, #160]\n"
-    "stp  q12, q13, [x1, #192]\n"
-    "stp  q14, q15, [x1, #224]\n"
-    "stp  q16, q17, [x1, #256]\n"
-    "stp  q18, q19, [x1, #288]\n"
-    "stp  q20, q21, [x1, #320]\n"
-    "stp  q22, q23, [x1, #352]\n"
-    "stp  q24, q25, [x1, #384]\n"
-    "stp  q26, q27, [x1, #416]\n"
-    "stp  q28, q29, [x1, #448]\n"
-    "stp  q30, q31, [x1, #480]\n"
-    "mrs  x9, fpcr\n"
-    "str  w9, [x1, #512]\n"
+    "ldr  x9, [sp, #80]\n"
+    STORE_V0_V31
+    "mrs  x10, fpcr\n"
+    "str  w10, [x9, #512]\n"
     "mrs  x10, fpsr\n"
-    "str  w10, [x1, #516]\n"
-    "ldr  w9, [sp, #64]\n"
-    "msr  fpcr, x9\n"
+    "str  w10, [x9, #516]\n"
+    "ldr  w10, [sp, #64]\n"
+    "msr  fpcr, x10\n"
     "isb\n"
     "ldr  w10, [sp, #68]\n"
     "msr  fpsr, x10\n"
@@ -638,36 +609,6 @@ __asm__(
     "ldp  d12, d13, [sp, #32]\n"
     "ldp  d14, d15, [sp, #48]\n"
     "add  sp, sp, #96\n"
-    "ret\n");
-
-/* void fp_read_all(unsigned char *buf) — snapshot V0-V31/FPCR/FPSR.
- * Read-only: it modifies no architectural register, so no save/restore is
- * needed. */
-__asm__(
-    ".text\n"
-    ".balign 4\n"
-    ".global fp_read_all\n"
-    "fp_read_all:\n"
-    "stp  q0, q1, [x0, #0]\n"
-    "stp  q2, q3, [x0, #32]\n"
-    "stp  q4, q5, [x0, #64]\n"
-    "stp  q6, q7, [x0, #96]\n"
-    "stp  q8, q9, [x0, #128]\n"
-    "stp  q10, q11, [x0, #160]\n"
-    "stp  q12, q13, [x0, #192]\n"
-    "stp  q14, q15, [x0, #224]\n"
-    "stp  q16, q17, [x0, #256]\n"
-    "stp  q18, q19, [x0, #288]\n"
-    "stp  q20, q21, [x0, #320]\n"
-    "stp  q22, q23, [x0, #352]\n"
-    "stp  q24, q25, [x0, #384]\n"
-    "stp  q26, q27, [x0, #416]\n"
-    "stp  q28, q29, [x0, #448]\n"
-    "stp  q30, q31, [x0, #480]\n"
-    "mrs  x9, fpcr\n"
-    "str  w9, [x0, #512]\n"
-    "mrs  x10, fpsr\n"
-    "str  w10, [x0, #516]\n"
     "ret\n");
 
 /* External linkage and GOT-indirect addressing: LLVM renames internal-linkage
@@ -682,7 +623,10 @@ volatile sig_atomic_t handler_ran;
  * module-level asm cannot reliably name LLVM-internalized symbols (see the
  * note on pattern_b above). */
 unsigned char exec_seed_pattern[FPBUF_BYTES] __attribute__((aligned(16)));
-unsigned char fp_entry_snapshot[FPBUF_BYTES] __attribute__((aligned(16)));
+/* First byte starts as 0xff: the all-zero check in --fp-init-check only
+ * passes when fp_exec_entry really sampled the entry state, so a link that
+ * fell back to _start cannot silently skip the snapshot. */
+unsigned char fp_entry_snapshot[FPBUF_BYTES] __attribute__((aligned(16))) = { 0xff };
 
 /* fp_exec_entry becomes the ELF entry point (linked with
  * -Wl,-e,fp_exec_entry, static, no interpreter): the kernel transfers
@@ -748,24 +692,9 @@ __asm__(
     "add  w10, w10, #1\n"
     "stlxr w11, w10, [x9]\n"
     "cbnz w11,1b\n"
-    "adrp x0, :got:pattern_b\n"
-    "ldr  x0, [x0, #:got_lo12:pattern_b]\n"
-    "ldp  q0, q1, [x0, #0]\n"
-    "ldp  q2, q3, [x0, #32]\n"
-    "ldp  q4, q5, [x0, #64]\n"
-    "ldp  q6, q7, [x0, #96]\n"
-    "ldp  q8, q9, [x0, #128]\n"
-    "ldp  q10, q11, [x0, #160]\n"
-    "ldp  q12, q13, [x0, #192]\n"
-    "ldp  q14, q15, [x0, #224]\n"
-    "ldp  q16, q17, [x0, #256]\n"
-    "ldp  q18, q19, [x0, #288]\n"
-    "ldp  q20, q21, [x0, #320]\n"
-    "ldp  q22, q23, [x0, #352]\n"
-    "ldp  q24, q25, [x0, #384]\n"
-    "ldp  q26, q27, [x0, #416]\n"
-    "ldp  q28, q29, [x0, #448]\n"
-    "ldp  q30, q31, [x0, #480]\n"
+    "adrp x9, :got:pattern_b\n"
+    "ldr  x9, [x9, #:got_lo12:pattern_b]\n"
+    LOAD_V0_V31
     "mov  x9, #0\n"
     "msr  fpcr, x9\n"
     "isb\n"
@@ -775,7 +704,6 @@ __asm__(
 
 void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post, int sig,
                       int pid, int tid, uint32_t fpcr, uint32_t fpsr);
-void fp_read_all(unsigned char *buf);
 void fp_clobber_handler(int sig);
 long execve_seeded(const char *path, char *const argv[], char *const envp[]);
 
@@ -802,6 +730,39 @@ static const char *self_exe(void)
     return buf;
 }
 
+/* One roundtrip round: fill all 520 expected bytes (vregs + live FPCR/FPSR
+ * tail), deliver SIGUSR1 to this thread, compare the full buffer. Shared by
+ * the sequential and concurrent loops so both assert the identical
+ * post-signal contract; they keep their own iteration counts and labels. */
+static int roundtrip_once(const char *who, long id, int iter,
+                          unsigned char *pre, unsigned char *post,
+                          unsigned char seed)
+{
+    fill_roundtrip_pattern(pre, seed);
+    fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
+                     (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
+    if (memcmp(pre, post, FPBUF_BYTES) == 0)
+        return 0;
+    int diff = -1;
+    for (size_t i = 0; i < FPBUF_BYTES; i++) {
+        if (pre[i] != post[i]) {
+            diff = (int)i;
+            break;
+        }
+    }
+    uint32_t pre_fpcr = 0, post_fpcr = 0, pre_fpsr = 0, post_fpsr = 0;
+    memcpy(&pre_fpcr, pre + 32 * 16, sizeof(pre_fpcr));
+    memcpy(&post_fpcr, post + 32 * 16, sizeof(post_fpcr));
+    memcpy(&pre_fpsr, pre + 32 * 16 + 4, sizeof(pre_fpsr));
+    memcpy(&post_fpsr, post + 32 * 16 + 4, sizeof(post_fpsr));
+    printf("  FAIL | %s tid %ld iter %d: mismatch at byte %d (reg %d) "
+           "pre=%02x post=%02x fpcr=%08x/%08x fpsr=%08x/%08x\n",
+           who, id, iter, diff, diff >= 0 ? diff / 16 : -1,
+           diff >= 0 ? pre[diff] : 0, diff >= 0 ? post[diff] : 0,
+           pre_fpcr, post_fpcr, pre_fpsr, post_fpsr);
+    return 1;
+}
+
 /* Sequential control: the loop without concurrency, to separate
  * iteration-state pollution from a genuine cross-thread race. Success paths
  * are silent; diagnostics print only on failure. */
@@ -809,27 +770,11 @@ static int sequential_roundtrips(void)
 {
     unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
     unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
+    long tid = (long)syscall(SYS_gettid);
     for (int iter = 0; iter < 30; iter++) {
-        fill_roundtrip_pattern(pre, (unsigned char)(0xC0 + iter));
-        fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
-                         (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
-        if (memcmp(pre, post, FPBUF_BYTES) != 0) {
-            int diff = -1;
-            for (size_t i = 0; i < FPBUF_BYTES; i++) {
-                if (pre[i] != post[i]) {
-                    diff = (int)i;
-                    break;
-                }
-            }
-            printf("  FAIL | sequential iter %d: mismatch at byte %d "
-                   "(reg %d) pre=%02x post=%02x post_fpcr=%08x post_fpsr=%08x\n",
-                   iter, diff, diff >= 0 ? diff / 16 : -1,
-                   diff >= 0 && diff < (int)FPBUF_BYTES ? pre[diff] : 0,
-                   diff >= 0 ? post[diff] : 0,
-                   *(uint32_t *)(post + 32 * 16),
-                   *(uint32_t *)(post + 32 * 16 + 4));
+        if (roundtrip_once("sequential", tid, iter, pre, post,
+                           (unsigned char)(0xC0 + iter)))
             return 1;
-        }
     }
     return 0;
 }
@@ -840,29 +785,9 @@ static void *thread_roundtrip(void *arg)
     unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
     unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
     for (int iter = 0; iter < 50; iter++) {
-        fill_roundtrip_pattern(pre, (unsigned char)(0x20 + id * 16 + iter));
-        fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
-                         (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
-        if (memcmp(pre, post, 32 * 16) != 0 ||
-            *(uint32_t *)(post + 32 * 16) != FPCR_PATTERN ||
-            *(uint32_t *)(post + 32 * 16 + 4) != FPSR_PATTERN) {
-            int diff = -1;
-            for (int i = 0; i < FPBUF_BYTES; i++) {
-                if (pre[i] != post[i]) {
-                    diff = i;
-                    break;
-                }
-            }
-            printf("  FAIL | thread %ld iter %d: mismatch at byte %d "
-                   "(reg %d) pre=%02x post=%02x fpcr_pre=%08x fpcr_post=%08x "
-                   "fpsr_pre=%08x fpsr_post=%08x\n",
-                   id, iter, diff, diff >= 0 ? diff / 16 : -1,
-                   diff >= 0 ? pre[diff] : 0, diff >= 0 ? post[diff] : 0,
-                   *(uint32_t *)(pre + 32 * 16), *(uint32_t *)(post + 32 * 16),
-                   *(uint32_t *)(pre + 32 * 16 + 4),
-                   *(uint32_t *)(post + 32 * 16 + 4));
+        if (roundtrip_once("thread", id, iter, pre, post,
+                           (unsigned char)(0x20 + id * 16 + iter)))
             return (void *)1;
-        }
         /* sched_yield only requests preemption; this test asserts per-thread
          * restore correctness under concurrency, not actual cross-CPU
          * migration. */

@@ -4,7 +4,7 @@ use ax_cpu::user::UserContext;
 use linux_raw_sys::general::{SS_DISABLE, SS_ONSTACK};
 use starry::user_abi::{
     SignalActionFlags, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, SignalStack,
-    Signo, UContext, VmIo,
+    Signo, UContext, VmMutPtr,
 };
 
 #[path = "signal/common/mod.rs"]
@@ -226,15 +226,9 @@ fn restore() {
     frame_mask.add(Signo::SIGSTOP);
     frame_mask.add(Signo::SIGUSR1);
     let mask_at = uctx.sp() + core::mem::offset_of!(UContext, sigmask);
-    let mask_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &frame_mask as *const SignalSet as *const u8,
-            core::mem::size_of::<SignalSet>(),
-        )
-    };
-    let mut mock = vm();
-    mock.write(mask_at, mask_bytes).unwrap();
-    drop(mock);
+    (mask_at as *mut SignalSet)
+        .vm_write(&mut vm(), frame_mask)
+        .unwrap();
 
     thr.restore(&mut vm(), &mut uctx).unwrap();
 
