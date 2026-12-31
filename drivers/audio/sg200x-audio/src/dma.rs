@@ -320,6 +320,7 @@ pub(super) fn fifo_address(i2s: &Mmio) -> Result<u64, Error> {
 fn allocation_error(error: DmaError) -> Error {
     match error {
         DmaError::NoMemory | DmaError::NoIova => Error::NoMemory,
+        DmaError::Unsupported(_) => Error::Unsupported,
         _ => Error::Device,
     }
 }

@@ -199,10 +199,8 @@ impl PciDirectDma {
     /// addresses this requester may emit, so the narrower of the two is the only
     /// true one.
     fn capability_with_mask(&self, dma_mask: u64) -> DeviceDma {
-        self.capability.with_constraints(DmaConstraints {
-            addr_mask: self.proven.ceiling().addr_mask & dma_mask,
-            ..self.proven.ceiling()
-        })
+        self.capability
+            .with_constraints(self.proven.ceiling().intersect(DmaConstraints::new(dma_mask)))
     }
 
     /// Rejects a request that describes a different route than this binding.
@@ -297,7 +295,7 @@ fn publish(
             "PCI_DIRECT_DMA_BIND address={} dma_start={dma_start:#012x} \
              host_start={host_start:#012x} len={len:#012x} ceiling={:#018x}",
             info.address,
-            binding.proven.ceiling().addr_mask
+            binding.proven.ceiling().max_dma_addr
         );
     }
     bindings.insert(info.address, binding.clone());
@@ -314,7 +312,7 @@ pub(super) fn published_bindings() -> Vec<super::DirectBindingFacts> {
         .map(|(address, binding)| super::DirectBindingFacts {
             address: *address,
             windows: binding.proven.windows().to_vec(),
-            ceiling: binding.proven.ceiling().addr_mask,
+            ceiling: binding.proven.ceiling().max_dma_addr,
         })
         .collect()
 }
@@ -341,7 +339,7 @@ pub(super) fn require_window_refusal(
         Ok(array) => Err(OnProbeError::other(format!(
             "PCI endpoint {address} served {:#x} though the proven window ends at {:#x}",
             array.dma_addr().as_u64(),
-            binding.proven.ceiling().addr_mask
+            binding.proven.ceiling().max_dma_addr
         ))),
     }
 }

@@ -528,8 +528,8 @@ mod tests {
     };
 
     use dma_api::{
-        DmaAccessPool, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId,
-        DmaError, DmaMapHandle, DmaOp,
+        DmaAccessPool, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
     };
 
     use super::*;
@@ -556,7 +556,7 @@ mod tests {
 
     struct TestDma;
 
-    impl DmaOp for TestDma {
+    unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -565,13 +565,13 @@ mod tests {
             &self,
             _: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: The pool supplies a nonempty layout and keeps this allocation
             // until the last mapping or device access drops.
             unsafe {
-                let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
+                let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout)).ok_or(DmaError::NoMemory)?;
                 // The simulated device uses the allocation's CPU address.
-                Some(DmaAllocHandle::new(
+                Ok(DmaAllocHandle::new(
                     ptr,
                     ptr,
                     (ptr.as_ptr() as u64).into(),
@@ -580,19 +580,26 @@ mod tests {
             }
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             // SAFETY: This handle describes the same live allocation and original layout.
             unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
-        unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
+        unsafe fn alloc_coherent(
+            &self,
+            _: DmaConstraints,
+            _: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
             unreachable!("test device is coherent")
         }
 
         unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
             unreachable!("test device is coherent")
         }
+    }
 
+    unsafe impl DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _: DmaConstraints,
@@ -603,10 +610,14 @@ mod tests {
             Err(DmaError::MappingFailed)
         }
 
-        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
+        unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
             unreachable!("no streaming mappings created")
         }
     }
+
+    impl DmaBinding for TestDma {}
+
+    impl DmaCache for TestDma {}
 
     /// # Safety
     /// The test caller retains the device capability from which `key` was formed.

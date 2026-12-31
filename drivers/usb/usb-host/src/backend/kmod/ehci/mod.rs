@@ -1883,8 +1883,9 @@ mod tests {
     };
 
     use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
     };
     use usb_if::{
         descriptor::EndpointType,
@@ -1912,7 +1913,7 @@ mod tests {
 
     static TEST_DMA_ADDR: AtomicU64 = AtomicU64::new(0x1000);
 
-    impl DmaOp for TestKernel {
+    unsafe impl DmaAllocation for TestKernel {
         fn page_size(&self) -> usize {
             4096
         }
@@ -1921,33 +1922,32 @@ mod tests {
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: The mock coherent allocator below owns the returned test
             // allocation until the matching deallocation call.
             unsafe { self.alloc_coherent(constraints, layout) }
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             // SAFETY: Contiguous handles are created by `alloc_coherent`.
             unsafe { self.dealloc_coherent(handle) }
-                .expect("test coherent DMA release must succeed")
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: Unit tests supply valid layouts. The allocation remains
             // owned by the DMA handle until `dealloc_coherent` consumes it.
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             let align = constraints.align.max(layout.align()).max(1) as u64;
             let size = layout.size().max(1) as u64;
             let current = TEST_DMA_ADDR.fetch_add(size + align, Ordering::Relaxed);
             let dma_addr = (current + align - 1) & !(align - 1);
             // SAFETY: `ptr`, `layout`, and the deterministic fake DMA address
             // describe the test allocation and never reach hardware.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -1956,7 +1956,9 @@ mod tests {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestKernel {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -1970,8 +1972,14 @@ mod tests {
             Ok(unsafe { DmaMapHandle::new(addr, (addr.as_ptr() as u64).into(), layout, None) })
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for TestKernel {}
+
+    impl DmaCache for TestKernel {}
 
     impl KernelOp for TestKernel {
         fn delay(&self, _duration: core::time::Duration) {}
@@ -2009,7 +2017,7 @@ mod tests {
 
         assert_eq!(narrowed.info().domain(), domain);
         assert_eq!(narrowed.info().coherency(), DmaCoherency::Coherent);
-        assert_eq!(narrowed.info().constraints().addr_mask, EHCI_DMA_MASK);
+        assert_eq!(narrowed.info().constraints().max_dma_addr, EHCI_DMA_MASK);
         assert_eq!(narrowed.info().constraints().align, 64);
     }
 

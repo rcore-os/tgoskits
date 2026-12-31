@@ -61,6 +61,7 @@ impl IonHeapManager {
             .coherent_array_zero_with_align(mapped_len, align.max(PAGE_SIZE_4K))
             .map_err(|err| match err {
                 DmaError::LayoutError(_) => IonError::InvalidArg,
+                DmaError::Unsupported(_) => IonError::NotSupported,
                 _ => IonError::NoMemory,
             })?;
         Ok(Arc::new(IonBuffer::new(dma, size)))
@@ -80,7 +81,8 @@ mod tests {
 
     use ax_memory_addr::PAGE_SIZE_4K;
     use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints,
+        DmaDirection, DmaError, DmaMapHandle, DmaStreaming,
     };
 
     use self::std::alloc::{alloc, dealloc};
@@ -91,7 +93,7 @@ mod tests {
     static TEST_DMA: TestDma = TestDma;
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
 
-    impl DmaOp for TestDma {
+    unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -100,24 +102,26 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
+        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: the test backend receives a nonempty validated DMA layout.
-            let ptr = NonNull::new(unsafe { alloc(layout) })?;
+            let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(DmaError::NoMemory)?;
             // SAFETY: the fresh allocation covers the full layout. Dirty bytes
             // make padding initialization observable independently of the host.
             unsafe { ptr.as_ptr().write_bytes(0xa5, layout.size()) };
             // SAFETY: the handle owns the allocation until dealloc_coherent.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x4000_u64.into(), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, 0x4000_u64.into(), layout) })
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -126,7 +130,9 @@ mod tests {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -137,8 +143,14 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for TestDma {}
+
+    impl DmaCache for TestDma {}
 
     #[test]
     fn ion_buffer_preserves_size_address_and_last_arc_release() {

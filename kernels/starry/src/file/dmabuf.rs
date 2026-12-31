@@ -184,6 +184,9 @@ impl DmaBufBacking {
             .attach_with_owner(device.dma(), direction, self.alloc.clone())
             .map_err(|error| match error {
                 dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
+                dma_api::DmaAccessError::Dma(dma_api::DmaError::Unsupported(_)) => {
+                    StarryError::OperationNotSupported
+                }
                 _ => StarryError::InvalidInput,
             })
     }
@@ -789,7 +792,9 @@ pub(crate) fn map_access_error(error: DmaAccessError) -> VfsError {
         | DmaAccessError::RetirementFailed => VfsError::Io,
         DmaAccessError::Busy | DmaAccessError::Full => VfsError::ResourceBusy,
         DmaAccessError::IdExhausted => VfsError::StorageFull,
-        DmaAccessError::Unsupported(_) | DmaAccessError::CpuAccessUnsupported => {
+        DmaAccessError::Unsupported(_)
+        | DmaAccessError::Dma(DmaError::Unsupported(_))
+        | DmaAccessError::CpuAccessUnsupported => {
             VfsError::OperationNotSupported
         }
         _ => VfsError::InvalidInput,

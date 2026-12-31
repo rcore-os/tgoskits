@@ -713,16 +713,11 @@ impl EndpointOp for Endpoint {
         if transfer.buffer_len() > 0 {
             transfer.prepare_for_device();
             data_bus_addr = transfer.dma_addr();
-            let buffer_end = data_bus_addr + transfer.buffer_len() as u64;
-            let dma_mask = self.kernel.info().constraints().addr_mask;
-            if data_bus_addr > dma_mask || buffer_end > dma_mask {
-                return Err(TransferError::Other(anyhow!(
-                    "DMA buffer [{:#x}, {:#x}) exceeds controller DMA mask {:#x}",
-                    data_bus_addr,
-                    buffer_end,
-                    dma_mask
-                )));
-            }
+            self.kernel
+                .info()
+                .constraints()
+                .validate_range(dma_api::DmaAddr::from(data_bus_addr), transfer.buffer_len())
+                .map_err(|err| TransferError::Other(anyhow!("{err}")))?;
         }
 
         let data_len = transfer.buffer_len();
@@ -1093,7 +1088,10 @@ mod tests {
     };
 
     use ax_sync::RawSpinRwLock;
-    use dma_api::{DmaAllocHandle, DmaConstraints, DmaError, DmaMapHandle, DmaOp};
+    use dma_api::{
+        CacheOps, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints, DmaError,
+        DmaMapHandle, DmaStreaming,
+    };
     use usb_if::{endpoint::TransferRequest, err::TransferError};
 
     use super::*;
@@ -1108,7 +1106,7 @@ mod tests {
     static TEST_ENDPOINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static ACTIVE_STREAMING_MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
-    impl DmaOp for TestKernel {
+    unsafe impl DmaAllocation for TestKernel {
         fn page_size(&self) -> usize {
             4096
         }
@@ -1117,33 +1115,32 @@ mod tests {
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: The test kernel models contiguous DMA with the same heap-backed
             // allocation used for coherent DMA below.
             unsafe { self.alloc_coherent(constraints, layout) }
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             // SAFETY: Contiguous handles are allocated by `alloc_coherent` above.
             unsafe { self.dealloc_coherent(handle) }
-                .expect("test coherent DMA release must succeed")
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> Result<DmaAllocHandle, DmaError> {
             // SAFETY: Unit tests pass valid layouts, and the allocation remains owned by
             // the returned DMA handle until `dealloc_coherent` consumes it.
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             let align = constraints.align.max(layout.align()).max(1) as u64;
             let size = layout.size().max(1) as u64;
             let current = TEST_DMA_ADDR.fetch_add(size + align, AtomicOrdering::Relaxed);
             let dma_addr = (current + align - 1) & !(align - 1);
             // SAFETY: `ptr` and `layout` describe the allocation above. The fake bus
             // address is deterministic and never reaches hardware.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -1151,7 +1148,9 @@ mod tests {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestKernel {
         unsafe fn map_streaming(
             &self,
             constraints: DmaConstraints,
@@ -1171,9 +1170,26 @@ mod tests {
             Ok(handle)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
             ACTIVE_STREAMING_MAPPINGS.fetch_sub(1, AtomicOrdering::Relaxed);
+            Ok(())
         }
+    }
+
+    impl DmaBinding for TestKernel {}
+
+    impl DmaCache for TestKernel {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    // Host unit tests model a non-coherent xHCI controller on unified host memory
+    // without issuing hardware DMA, so simulated cache maintenance is a no-op.
+    impl CacheOps for TestKernel {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
     }
 
     impl KernelOp for TestKernel {

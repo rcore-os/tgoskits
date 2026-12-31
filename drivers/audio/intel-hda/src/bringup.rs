@@ -4,7 +4,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering, fence},
 };
 
-use dma_api::{CoherentArray, DmaPod};
+use dma_api::{CoherentArray, DmaConstraints, DmaPod};
 
 use crate::{
     DeviceDma, Error, HdaDevice, HdaIo,
@@ -118,12 +118,16 @@ impl<B: HdaIo> Controller<B> {
         {
             return Err(Error::RegisterRange);
         }
-        let mut constraints = dma.info().constraints();
-        constraints.align = constraints.align.max(DMA_ALIGN);
-        if gcap & 1 == 0 {
-            constraints.addr_mask &= u64::from(u32::MAX);
-        }
-        if constraints.addr_mask == 0 || !constraints.align.is_power_of_two() {
+        let limit = if gcap & 1 == 0 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let constraints = dma
+            .info()
+            .constraints()
+            .intersect(DmaConstraints::new(limit).with_align(DMA_ALIGN));
+        if constraints.max_dma_addr == 0 || !constraints.align.is_power_of_two() {
             return Err(Error::DmaAddress);
         }
         let dma = dma.with_constraints(constraints);
@@ -462,13 +466,14 @@ impl<B: HdaIo> Drop for Controller<B> {
 
 pub(crate) fn coherent<T: DmaPod>(dma: &DeviceDma, len: usize) -> Result<CoherentArray<T>> {
     let buffer = dma.coherent_array_zero_with_align::<T>(len, DMA_ALIGN)?;
-    let addr = buffer.dma_addr().as_u64();
-    let end = addr
-        .checked_add((buffer.bytes_len() - 1) as u64)
-        .ok_or(Error::DmaAddress)?;
-    if addr & 0x7f != 0 || end > dma.info().constraints().addr_mask {
+    let addr = buffer.dma_addr();
+    if addr.as_u64() & 0x7f != 0 {
         return Err(Error::DmaAddress);
     }
+    dma.info()
+        .constraints()
+        .validate_range(addr, buffer.bytes_len())
+        .map_err(|_| Error::DmaAddress)?;
     Ok(buffer)
 }
 

@@ -372,13 +372,16 @@ mod tests {
     use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use crab_usb::{Dwc2HostParams, Dwc2NewParams, USBHost, usb_if::Speed};
-    use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp};
+    use dma_api::{
+        DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints, DmaDirection,
+        DmaError, DmaMapHandle, DmaStreaming,
+    };
 
     use super::*;
 
     struct TestUsbKernel;
 
-    impl DmaOp for TestUsbKernel {
+    unsafe impl DmaAllocation for TestUsbKernel {
         fn page_size(&self) -> usize {
             4096
         }
@@ -387,24 +390,28 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
+        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestUsbKernel {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -415,8 +422,14 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for TestUsbKernel {}
+
+    impl DmaCache for TestUsbKernel {}
 
     impl crab_usb::KernelOp for TestUsbKernel {
         fn delay(&self, _duration: core::time::Duration) {}
