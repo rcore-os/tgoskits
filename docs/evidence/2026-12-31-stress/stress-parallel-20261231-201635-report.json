@@ -1,0 +1,22 @@
+{
+  "workers": [
+    {
+      "worker": 1,
+      "agent": "claude-code",
+      "exit_code": 1,
+      "wall_s": 122,
+      "json": "stress-1.json",
+      "log": "worker-1.log"
+    },
+    {
+      "worker": 2,
+      "agent": "claude-code",
+      "exit_code": 1,
+      "wall_s": 122,
+      "json": "stress-2.json",
+      "log": "worker-2.log"
+    }
+  ],
+  "passed": 0,
+  "failed": 2
+}

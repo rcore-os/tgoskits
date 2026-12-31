@@ -1,0 +1,1 @@
+stress-parallel: workers=4 passed=2 failed=2 report=/home/eightgod/tgoskits-3665/apps/starry/harness-suite/target/harness-suite/stress-parallel-20261231-200628/report.json
