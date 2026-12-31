@@ -461,6 +461,11 @@ impl DmaMapping {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
     }
 
+    /// A transient index key while the mapping is retained, never a lease ID.
+    pub(crate) fn access_gate_key(&self) -> usize {
+        Arc::as_ptr(&self.0.gate).addr()
+    }
+
     /// Whether this handle holds the sole strong reference to the mapping.
     pub fn is_unique(&self) -> bool {
         Arc::strong_count(&self.0) == 1

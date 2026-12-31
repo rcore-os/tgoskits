@@ -224,7 +224,13 @@ fn run_decode(
     if engine.is_none() {
         let capacity = core::num::NonZeroUsize::new(registers::ADDR_REG_INDICES.len())
             .ok_or(VfsError::InvalidInput)?;
-        let pool = DmaAccessPool::new(dma.clone(), capacity).map_err(|_| VfsError::NoMemory)?;
+        let pool = DmaAccessPool::new_with_limits(
+            dma.clone(),
+            capacity,
+            capacity,
+            core::num::NonZeroUsize::MIN,
+        )
+        .map_err(|_| VfsError::NoMemory)?;
         *engine = Some(DeviceEngine {
             dma: dma.clone(),
             pool,
@@ -351,15 +357,13 @@ where
     if fd_mappings.is_empty() {
         return Err(VfsError::InvalidInput);
     }
-    let mut requests = heapless::Vec::<_, { registers::ADDR_REG_INDICES.len() }>::new();
-    for (_, mapping, _, direction) in fd_mappings {
-        requests
-            .push((mapping, *direction))
-            .map_err(|_| VfsError::InvalidInput)?;
-    }
     let prepared = engine
         .pool
-        .prepare_batch(&requests)
+        .prepare_batch_iter(
+            fd_mappings
+                .iter()
+                .map(|(_, mapping, _, direction)| (mapping, *direction)),
+        )
         .map_err(map_access_error)?;
     command
         .resolve_addresses_strict(|fd| {

@@ -127,7 +127,13 @@ impl Session {
         dma: DeviceDma,
         iommu: Option<Arc<RockchipIommuDomain>>,
     ) -> Result<Self, DmaError> {
-        let pool = DmaAccessPool::new(dma.clone(), MAX_REGISTRATIONS)?;
+        // Admission permits a single submission, with one input per registration.
+        let pool = DmaAccessPool::new_with_limits(
+            dma.clone(),
+            MAX_REGISTRATIONS,
+            MAX_REGISTRATIONS,
+            NonZeroUsize::MIN,
+        )?;
         Ok(Self {
             core,
             dma,
@@ -227,14 +233,10 @@ impl Session {
     ) -> Result<(), Error> {
         snapshot_registrations(&mut self.registrations, snapshot)?;
         self.check_iommu()?;
-        let prepared = {
-            let mut requests = Vec::new();
-            requests
-                .try_reserve_exact(snapshot.len())
-                .map_err(|_| Error::NoMemory)?;
-            requests.extend(snapshot.iter().map(|view| (view.mapping(), RAW_ACCESS)));
-            self.pool.prepare_batch(&requests).map_err(access_error)?
-        };
+        let prepared = self
+            .pool
+            .prepare_batch_iter(snapshot.iter().map(|view| (view.mapping(), RAW_ACCESS)))
+            .map_err(access_error)?;
 
         let inflight = &mut self.inflight;
         let stats = &self.stats;
