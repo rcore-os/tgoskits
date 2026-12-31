@@ -6,6 +6,10 @@ repository.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+host-test = []
+
 [dependencies]
 axfs-ng-vfs.workspace = true
 ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
