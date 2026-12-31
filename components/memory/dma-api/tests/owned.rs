@@ -476,10 +476,11 @@ fn scatter_rejects_mask_max_segments_direction_and_leaks_on_quarantine() {
     let prepared =
         PreparedDma::prepare_scatter(&dev, DmaDirection::ToDevice, parts, nz(2)).unwrap();
     let (_, dealloc_before) = op.alloc_dealloc_counts();
-    let quarantined = unsafe { prepared.into_in_flight() }.quarantine();
-    assert_eq!(quarantined.len(), nz(8192));
-    assert_eq!(quarantined.part_count(), 2);
-    assert_eq!(quarantined.segment_count(), 2);
-    drop(quarantined);
+    {
+        let quarantined = unsafe { prepared.into_in_flight() }.quarantine();
+        assert_eq!(quarantined.len(), nz(8192));
+        assert_eq!(quarantined.part_count(), 2);
+        assert_eq!(quarantined.segment_count(), 2);
+    }
     assert_eq!(op.alloc_dealloc_counts().1, dealloc_before);
 }

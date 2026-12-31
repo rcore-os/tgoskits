@@ -495,47 +495,41 @@ fn rdif_eth_dma_buffer_hot_path_performs_zero_heap_allocations() {
         ),
         &TEST_DMA,
     );
-    let pool = dma_api::ContiguousBufferPool::new_fixed(
-        dev,
-        Layout::from_size_align(256, 64).unwrap(),
-        DmaDirection::FromDevice,
-        2,
-    )
-    .unwrap();
-    let mut local = pool.local();
-
-    // Warm up checkout, submit, completion, and local recycle once.
-    {
-        let raw = local.alloc().unwrap();
-        let buf = match DmaBuffer::new(raw, 128) {
-            Ok(buffer) => buffer,
-            Err(_) => panic!("valid length must fit in pool buffer"),
-        };
-        buf.prepare_for_device().unwrap();
-        buf.mark_in_flight().unwrap();
-        // SAFETY: test simulates completed RX DMA before recycling to `local`.
-        let completion = unsafe { RxCompletion::from_dma(buf, 64) };
-        let _ = local.recycle(completion.buffer.into_inner());
-    }
-
-    let ((), allocs) = measure_thread_allocs(|| {
-        for _ in 0..16 {
-            let raw = local.alloc().unwrap();
-            let buf = match DmaBuffer::new(raw, 128) {
-                Ok(buffer) => buffer,
-                Err(_) => panic!("valid length must fit in pool buffer"),
-            };
+    for direction in [DmaDirection::ToDevice, DmaDirection::FromDevice] {
+        let pool = dma_api::ContiguousBufferPool::new_fixed(
+            dev.clone(),
+            Layout::from_size_align(256, 64).unwrap(),
+            direction,
+            2,
+        )
+        .unwrap();
+        let mut local = pool.local();
+        let mut transfer = || {
+            let buf = DmaBuffer::new(local.alloc().unwrap(), 128).unwrap();
+            let address = (buf.as_ptr(), buf.bus_addr());
             buf.prepare_for_device().unwrap();
             buf.mark_in_flight().unwrap();
-            // SAFETY: test simulates completed RX DMA before recycling to `local`.
-            let completion = unsafe { RxCompletion::from_dma(buf, 64) };
-            assert!(local.recycle(completion.buffer.into_inner()).is_ok());
-        }
-    });
-
-    assert_eq!(
-        allocs, 0,
-        "post-warmup DmaBuffer create/submit/reclaim/recycle must not allocate on the heap"
-    );
-    assert_eq!(pool.stats().grow_allocs, 0);
+            let buf = if direction == DmaDirection::FromDevice {
+                // SAFETY: the fixture simulates RX completion without issuing DMA.
+                unsafe { RxCompletion::from_dma(buf, 64) }.buffer
+            } else {
+                // SAFETY: no device can access the test TX buffer.
+                unsafe { buf.complete_tx() };
+                buf
+            };
+            assert_eq!((buf.as_ptr(), buf.bus_addr()), address);
+            assert!(local.recycle(buf.into_inner()).is_ok());
+        };
+        transfer();
+        let ((), allocs) = measure_thread_allocs(|| {
+            for _ in 0..16 {
+                transfer();
+            }
+        });
+        assert_eq!(allocs, 0, "heap allocation on {direction:?} handoff");
+        let stats = pool.stats();
+        assert_eq!(stats.grow_allocs, 0);
+        assert_eq!(stats.local_returns, 17);
+        assert_eq!(stats.checked_out_slots, 0);
+    }
 }

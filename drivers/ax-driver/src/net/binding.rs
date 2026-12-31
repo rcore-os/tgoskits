@@ -161,6 +161,7 @@ pub trait ProbePciNet {
         self,
         name: &'static str,
         dev: T,
+        dma: DeviceDma,
         requirement: PciIrqRequirement,
     ) -> Result<(), OnProbeError>
     where
@@ -173,12 +174,12 @@ impl ProbePciNet for rdrive::probe::pci::ProbePci<'_> {
         self,
         name: &'static str,
         dev: T,
+        dma: DeviceDma,
         requirement: PciIrqRequirement,
     ) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = crate::pci::device_dma(&self, u64::MAX)?;
         let info = binding_info_from_pci(self.info(), requirement)?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }
