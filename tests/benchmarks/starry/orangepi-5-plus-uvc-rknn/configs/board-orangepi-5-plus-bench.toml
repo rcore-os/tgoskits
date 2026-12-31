@@ -1,0 +1,51 @@
+# Select the test shell on the board rootfs instead of its systemd init,
+# which cannot finish booting without kernel uevent netlink support.
+cmdline = 'root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
+board_type = "OrangePi-5-Plus"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)segmentation fault",
+  "(?i)Meet (unsupported|unknown) .*target",
+  "(?i)failed to check rknpu hardware version",
+  "(?m)^uvc-fps: error: .*$",
+  "(?m)^uvc-fps: save error: .*$",
+  "(?m)^rknn_init fail!.*$",
+  "(?m)^read_image fail!.*$",
+  "(?m)^inference_yolov8_model fail!.*$",
+  "(?m)^UVC_RKNN_VALIDATE_FAIL .*$",
+  "(?m)^UVC_RKNN_BENCH_FAILED",
+  "(?m)^UVC_RKNN_STREAM_FAILED",
+  "(?m)^(uvc_init|uvc_open|uvc_start_streaming|uvc_get_device_list) failed: .*$",
+  "(?m)^dlopen libuvc\\.so failed: .*$",
+  "(?i)error while loading shared libraries",
+  "(?i)(uvc-fps|rknn_yolov8_image|rknn_yolov8_stream|rknn_yolov8_bench|sh): .*not found",
+]
+# Boot, the bounded deploy archive download and unpack, the fixed three-image
+# validation and the 60 s capture/inference benchmark must all fit in one board
+# session.
+timeout = 420
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+# The case's CMake pipeline installs the current deploy archive into the board
+# session upload root (`share/uvc-rknn/`), and this step hands `init.sh` the
+# resulting session-file URL. Paired Linux/Starry benchmark runs use this
+# session archive on both sides and reject persistent image-tree fallbacks.
+# UVC_RKNN_IMAGE_DIR is deliberately not exported here; manual non-paired runs
+# may still select an explicit directory.
+shell_cmd = '''
+export UVC_RKNN_DEPLOY_URL='${sessionFile:share/uvc-rknn/rknn-yolov8-deploy.tar.gz}'
+export UVC_RKNN_MODE=bench
+'''
+# The benchmark workload lives in `init.sh` (selected by `UVC_RKNN_MODE`), so
+# this step must not repeat it. `UVC_RKNN_BENCH_PASSED` is the single terminal
+# wrapper verdict: `init.sh` prints it only after the fixed three-image
+# validation marker and the 60 s camera benchmark both succeeded, and prints
+# `UVC_RKNN_BENCH_FAILED` on every failure path. The program's own
+# `UVC_RKNN_BENCH_RESULT` and `UVC_RKNN_BENCH_DONE` lines stay in the log as
+# benchmark evidence but must not be success conditions: `success_regex` is a
+# disjunction, and matching either of them would end the board session before
+# the wrapper reached its verdict.
+success_regex = [
+  "(?m)^UVC_RKNN_BENCH_PASSED\\s*$",
+]

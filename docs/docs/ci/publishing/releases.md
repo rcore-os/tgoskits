@@ -5,87 +5,115 @@ sidebar_label: "软件包发布"
 
 # 软件包发布
 
-`.github/workflows/release-plz.yml` 使用 Release-plz 执行软件包发布和发布 PR 维护。两项工作由不同 job 完成，使用根目录 `release-plz.toml`，不属于主 CI 的 `Preflight` 或测试矩阵。
+日常开发合入 `dev`。准备发布时，维护者手动生成版本 PR，在 `dev` 上审查版本和变更记录。选定的提交通过发布预检并合入 `main` 后，工作流自动向 crates.io 发布新版本，并创建对应的 Git 标签和 GitHub Release。
 
-## 1. 事件与仓库
+## 1. 发布流程
 
-发布工作流会产生外部写入，其事件条件、工具链和权限与一般检查工作流不同。
+项目只长期维护 `dev` 和 `main` 两条分支。版本 PR 决定准备哪些版本，面向 `main` 的 PR 决定何时交付这些版本。两次合并之间可以继续开发。
 
-### 1.1 触发条件
+```mermaid
+flowchart TD
+    feature[日常改动] --> dev[dev]
+    dev -->|手动运行 Prepare release PR| version[审查版本 PR]
+    version -->|合入 dev| snapshot[选定发布提交]
+    snapshot -->|提 PR 到 main| check{Release preflight}
+    check -->|失败| dev
+    check -->|通过并合并| main[main]
+    main --> verify{再次预检实际提交}
+    verify -->|通过| publish[发布 crate、标签和 GitHub Release]
+    verify -->|失败| stop[停止发布并排查]
+```
 
-自动入口为 `dev` 分支 push，没有路径过滤。`workflow_dispatch` 提供手动入口；两个 job 都要求 `github.repository == 'rcore-os/tgoskits'`，因此 fork 不能仅凭继承工作流文件启用主仓发布 job。
+`main` 的每次推送都有发布效果。即使只想修文档，合并也会尝试发布该提交里尚未发布的包。普通改动应提交到 `dev`。
 
-job 条件允许手动事件，或 ref 名称为 `dev`。手动事件并未进一步限制到 `dev`，所以手动运行时的选定引用会影响实际处理内容，不能把它当成无副作用的状态查询。
+### 1.1 准备版本
 
-### 1.2 队列与工具链
+先把发布依赖中的临时 Git 引用换成 crates.io 版本，更新并提交 `Cargo.lock`。在主仓的 Actions 中选择 **Prepare release PR**，指定 `dev` 并运行。也可以执行同一条手动入口。
 
-concurrency group 为 `release-plz-${{ github.ref }}`，配置 `queue: max`。同 ref 的发布工作流按自己的队列运行，不与主 CI 的 concurrency group 共用队列。
+```bash
+gh workflow run release-pr.yml --repo rcore-os/tgoskits --ref dev
+```
 
-`release-plz-release` 设置 `RUSTUP_TOOLCHAIN=stable`，通过 `dtolnay/rust-toolchain@stable` 准备发布工具链。`release-plz-pr` 使用 `rustup show active-toolchain` 安装并选择 `rust-toolchain.toml` 固定的 nightly，再通过 `GITHUB_ENV` 设置 `RUSTUP_TOOLCHAIN`，使仓库外的临时基线构建也使用同一工具链。API 检查会编译依赖，不能统一强制使用 stable；例如 `x86_64` 的 nightly 功能依赖较新的 `Step` 接口。
+`release-pr.yml` 使用仓库固定的 nightly 和 `cargo-semver-checks`，安装宿主检查所需的 `pkg-config`、`libudev-dev`，调用 `release-plz release-pr` 创建或刷新面向 `dev` 的版本 PR。它只有 GitHub 内容和 PR 写权限，不使用 crates.io 发布凭据。普通推送不会刷新版本 PR。若已有待合并的版本 PR，沿用同一入口刷新并检查最新提交。
 
-## 2. 发布任务
+核对每个待发包的版本、依赖版本要求、CHANGELOG 和锁文件。根配置 `dependencies_update = true` 可能更新第三方依赖。若机器人创建的 PR 显示工作流等待批准，由维护者批准运行并核对该提交的检查结果。若准备期间又合入影响发布的代码，重新运行手动入口再审查。
 
-`release-plz-release` 和 `release-plz-pr` 之间没有 `needs`，也没有依赖主 CI 的检查结果。它们可以独立调度、分别成功或失败。
+### 1.2 选定发布提交
 
-### 2.1 实际发布
+版本 PR 合入 `dev` 后，记录其合并提交。若发布期间可以保持 `dev` 不变，直接从 `dev` 向 `main` 提 PR。若开发仍在继续，从该提交建立临时快照。下面的命令假定 `origin` 指向主仓，`VERSION_PR` 为已合并的版本 PR 编号。
 
-`release-plz-release` 以完整 Git 历史 checkout，并设置 `persist-credentials=false`。随后先执行 `cargo publish --workspace --dry-run --no-verify`，再通过 `release-plz/action@v0.5` 运行 `command: release`。
+```bash
+(
+  set -e
+  git fetch origin dev main
+  revision=$(gh pr view "${VERSION_PR:?}" --repo rcore-os/tgoskits \
+    --json baseRefName,mergeCommit --jq 'select(.baseRefName == "dev") | .mergeCommit.oid')
+  git merge-base --is-ancestor "${revision:?}" origin/dev
+  git push origin "$revision:refs/heads/release/$VERSION_PR"
+  gh pr create --repo rcore-os/tgoskits --base main --head "release/$VERSION_PR"
+)
+```
 
-前置命令只做发布预检，不真正上传软件包，也不验证软件包构建。真正的发布由后续 Release-plz 步骤处理；`release_always=false` 要求当前提交关联发布 PR，普通开发提交不会直接触发上传。这样可以先由发布 PR 协调软件包版本和依赖约束，避免新增软件包先于其依赖所需的新接口发布。
+确认 PR 的来源提交、合并结果和发布范围。若直接使用 `dev`，每次新增提交都会改变候选内容，合并前需重新核对。发布阻塞先在 `dev` 修复，再更新候选版本。推荐使用合并提交保留开发历史。确认发布完成后可以删除临时分支，无需把版本改动从 `main` 再合回 `dev`。
 
-### 2.2 发布 PR
+## 2. 发布预检
 
-`release-plz-pr` 复用 checkout，准备仓库固定的 nightly 后执行 `command: release-pr`，用于创建或更新版本及发布相关改动的 PR。该 job 没有实际发布 job 中的 `Preflight workspace packages` 步骤。
+`release-plz.yml` 对所有目标为 `main` 的 PR 执行 **Release preflight**。它检查 GitHub 生成的试合并提交，不复用普通 CI 的分支推送结果，也没有路径过滤。预检只使用 GitHub 读取权限。
 
-发布 PR 创建成功不等于软件包已经上传；实际发布 job 成功也不等于另一个 job 已创建所需 PR。二者的日志、输出和外部状态分别构成结果证据。
+### 2.1 依赖边界
 
-## 3. 配置与权限
+`tools/ci/check_release.py` 使用 `cargo metadata --locked --all-features --format-version 1` 读取锁定的解析结果，从根工作区可发布的成员出发，检查普通依赖和构建依赖。它同时核对声明与解析后的来源，覆盖可选功能、各目标平台、重命名依赖和实际生效的传递补丁。
 
-根目录 `release-plz.toml` 设置 workspace 级选项，并通过 `[[package]]` 为无法使用默认自动 API 检查的软件包定义例外。未显式覆盖的行为由所用 Release-plz 版本解释。
-
-### 3.1 workspace 选项
-
-当前配置包含以下三个字段，它们影响发布准备和实际发布行为。
-
-| 字段 | 当前值 | 作用 |
+| 来源 | 在 dev 开发 | 合入 main 时的发布依赖 |
 | --- | --- | --- |
-| `dependencies_update` | `true` | 在发布准备中启用依赖更新 |
-| `publish_no_verify` | `true` | 发布时不执行 Cargo 的软件包构建验证 |
-| `release_always` | `false` | 仅在当前提交关联发布 PR 时尝试发布 |
+| crates.io | 允许 | 外部版本必须可解析 |
+| Git 的 `rev`、`tag`、`branch` 或 Git 补丁 | 允许，提交锁文件并说明用途 | 禁止，声明了备用版本也要移除 Git 来源 |
+| 仓内相对路径和版本要求 | 允许 | 允许，同批新版本可以互相依赖 |
+| 只有路径的普通依赖或构建依赖 | 可用于联调 | 补充可发布的版本要求 |
+| 仓库外路径、私有注册表 | 不作为共享开发输入 | 禁止 |
 
-Release-plz 通过关联 PR 的分支前缀识别发布 PR，仓库使用默认的 `release-plz-` 前缀。手动触发工作流也不绕过这一条件。配置和预检没有执行主 CI 的 Rust 静态检查、std 测试、QEMU 或板卡测试，不能用发布成功代替这些验证。字段语义见 [Release-plz 官方配置](https://release-plz.dev/docs/config#the-release_always-field)。
+仅供 `publish = false` 的工具、测试或独立示例使用的 Git 来源无需迁移。若某个工具库同时进入发布包的依赖链，该链仍需满足发布要求。独立的 `dev-dependencies` 不参与来源遍历，最终制品仍须通过 Cargo 打包。根工作区依赖必须能在干净环境中解析，`axbuild` 仍须通过独立制品与外部消费者验证。
 
-### 3.2 API 检查边界
+### 2.2 同批发布
 
-其余软件包继续使用默认的自动 semver 检查。`release-plz.toml` 中的包级 `semver_check=false` 只处理已确认的工具或基线限制，不表示这些软件包已经通过兼容性检查。维护者需要核对公开接口，并在有破坏性变化时使用 `release-plz set-version <package>@<version>` 修正版本及依赖约束。
+例如，库 A 的新版本需要同一批次中库 B 的新接口。逐包演练不会真正上传 B，随后单独演练 A 时可能找不到 B。预检将版本排序和整批打包分开验证。
 
-| 例外软件包 | 默认检查无法运行的原因 |
-| --- | --- |
-| `arm-gic-driver` | 历史基线 `0.17.13` 的宿主 rustdoc 仍依赖 AArch64；`0.18.1` 已统一暴露接口并在内部选择目标操作 |
-| `ax-cpu`、`ax-hal`、`axplat-dyn`、`ax-runtime`、`ax-std` | 默认功能并集同时启用互斥的 `tls` 和 `uspace`；应分别检查合法组合 |
-| `x86_vcpu` | 历史基线 `0.6.2` 的递归调试类型超出解析限制；`0.7.1` 已将指令与事件拦截位图改为内部 `bitflags` |
-| `ax-posix-api`、`ax-libc`、`axvm` | 已发布的 `ax-posix-api 0.5.34` 缺少仓库外构建所需的 `src/ctypes_gen.rs` |
-| `axbuild`、`axvisor` | 已发布的 `axbuild 0.5.3` 引用了包外的 review-bench 素材，Axvisor 宿主入口依赖它 |
+1. 依赖检查器从 `release-plz.toml` 派生临时配置，设置 `publish = false`。同版 Release-plz 运行 `release --dry-run`，检查发布顺序、已有标签和待创建的发布记录。它不会修改正式配置或上传软件包。
+2. stable Cargo 执行 `cargo publish --workspace --dry-run --no-verify`，将工作区新版本放在同一批次内解析和打包，验证外部依赖能从 crates.io 获取。
 
-包级覆盖使用 [Release-plz 官方支持的配置](https://release-plz.dev/docs/config#the-semver_check-field)。修复当前代码不会改写已经发布的基线。先发布这批手动递增的版本，再对 registry 基线完成真实比较后删除对应的 `semver_check=false`。`tls` 与 `uspace` 的互斥检查继续保留。
+本地可在干净的仓库根目录使用 Python 3.11 以上版本和工作流指定的 Release-plz 版本复现。Release-plz 查询关联 PR 需要 GitHub 读取权限。
 
-`ax-posix-api 0.6.1` 将 C 头文件统一放在 `os/arceos/api/arceos_posix_api/include`，随 crate 发布；`build.rs` 始终按目标与功能配置，在 `OUT_DIR` 生成 `ax_pthread_mutex.h` 和 `ctypes_gen.rs`。`tm`、`jmp_buf` 也由该生成器统一产出，`ax-libc` 直接使用 `ax_posix_api::ctypes`，不再保留第二套 bindgen 构建脚本。ArceOS C 构建入口 `build_c_app()` 使用同一份头文件，不维护预生成 Rust 绑定的回退副本。这遵循 [Cargo 的构建产物目录约定](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script)。
+```bash
+(
+  set -e
+  plan=$(mktemp --suffix=.toml)
+  trap 'rm -f -- "$plan"' EXIT
+  export RUSTUP_TOOLCHAIN=stable CARGO_REGISTRY_DEFAULT=crates-io
+  python3 tools/ci/check_release.py "$plan"
+  GIT_TOKEN="$(gh auth token)" release-plz release --dry-run \
+    --repo-url https://github.com/rcore-os/tgoskits --config "$plan"
+  cargo publish --workspace --dry-run --no-verify
+)
+```
 
-`axbuild 0.6.1` 的 review-bench 模板是静态输入，保存在包内的 `src/agent_review_bench/assets`。静态输入应随包发布，不依赖构建时从仓库外复制进 `OUT_DIR`。
+预检与正式配置的 `publish_no_verify = true` 保持一致，跳过打包后的编译。程序行为和独立制品编译仍由对应的[功能检查](../testing/execution.md)验证。预检无法证明发布账号对每个 crate 都有上传权限。
 
-预检中的 `python3 scripts/test/check_posix_bindings.py` 按 Cargo 实际打包清单构造独立生成环境，编译真实 `build.rs` 与生成的绑定，并覆盖默认、`smp`、`lockdep`、`smp,lockdep` 四种 pthread mutex 布局，同时检查 `tm` 和目标相关的 `jmp_buf` 布局；`--target` 可指定交叉编译目标。这个检查隔离尚未发布的内核依赖，专门防止生成输入漏包；完整发布依赖图仍由 workspace publish dry-run 检查。
+## 3. 合并与恢复
 
-GIC 的非 AArch64 系统寄存器读取返回零，写入和架构屏障为空操作，仅服务宿主文档与接口检查，不模拟中断控制器。MMIO 对象仍要求合法映射；硬件行为必须另行通过 AArch64 构建和 QEMU 验证。
+`main` 的推送先对实际提交重新执行预检。只有主仓的 `publish` 任务在预检成功后才能使用 `CARGO_REGISTRY_TOKEN` 和 GitHub 内容写权限。相同分支的发布排队执行，后续推送不会取消进行中的发布。
 
-### 3.3 外部写入
+### 3.1 启用合并保护
 
-两个 job 的 GitHub 权限不同。发布使用的 registry token 通过环境传入，不应写入仓库或诊断日志。
+首次切换时，先把工作流合到 `dev`，等待旧的发布任务结束，使用新的手动入口刷新版本 PR。在第一次向 `main` 提 PR 时确认 **Release preflight** 已出现。在此之前不要从旧版 `main` 手动运行旧发布工作流。
 
-| Job | GitHub 权限 | 凭据 | 外部操作 |
-| --- | --- | --- | --- |
-| `release-plz-release` | `contents: write`、`pull-requests: read` | `GITHUB_TOKEN`、`CARGO_REGISTRY_TOKEN` | 发布软件包及 Release-plz 管理的相关发布资产 |
-| `release-plz-pr` | `contents: write`、`pull-requests: write` | `GITHUB_TOKEN`、`CARGO_REGISTRY_TOKEN` | 创建或更新发布分支和 PR |
+维护者可在 GitHub 的 **Settings → Rules → Rulesets → main** 中启用 **Require status checks to pass**，添加 GitHub Actions 提供的 `Release preflight`，保留现有审查要求并保存。用当前 PR 验证预检失败会阻止合并。只在 `main` 上要求这项检查，不要选择合并后才运行的发布任务。工作流文件本身不会修改仓库规则。
 
-工作流没有等待主 CI 成功的 `workflow_run` 或跨工作流门禁，也没有声明发布 environment 审批。仓库保护、凭据权限及组织策略可能施加额外约束，但不能仅从主 CI 和发布工作流同属一个仓库推断它们存在依赖。
+### 3.2 核对结果与重试
 
-修改发布文档不需要运行这些有外部写入的步骤。本地站点构建可以检查文档，不能验证 registry 上传、发布 PR 权限或生产发布状态。
+`release_always = true` 让 Release-plz 在 `main` 的普通合并提交上也尝试发布。若设为 `false`，它只识别关联版本 PR 的提交，而版本 PR 已经合到了 `dev`。具体行为见 [Release-plz 配置说明](https://release-plz.dev/docs/config#the-release_always-field)。
+
+在 Actions 运行摘要里检查实际发布的包名、版本、标签，并和版本 PR、crates.io、GitHub Releases 对照。空列表只表示本次没有发布新包。若预期有新版本，检查是否已存在同名标签或同版本软件包。
+
+- 预检失败时，按错误中的依赖链定位清单、补丁或版本要求，修正后重新提交。网络临时故障可以重跑原任务。
+- 上传中断时，先核对已上传的版本和标签，修复权限或服务问题后重跑原提交的工作流。已上传版本不能覆盖。若只有标签或 GitHub Release 缺失，核实源码提交后单独补齐，不能假定重跑一定会补建。
+- 版本内容有误时，在 `dev` 修复并准备新版本。回退仓库提交不会撤销已上传的软件包。

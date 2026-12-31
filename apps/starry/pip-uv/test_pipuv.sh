@@ -10,7 +10,7 @@ export PIP_BREAK_SYSTEM_PACKAGES=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 # pip cache may live on tmpfs; uv's cache MUST live on a real disk (ext4), NOT tmpfs:
 # uv reads unpacked-wheel METADATA back from its cache via a path that returns garbage
-# ("Metadata field Name not found") when the cache is on StarryOS's RAM-backed /tmp.
+# ("Metadata field Name not found") when the cache is on Starry's RAM-backed /tmp.
 export PIP_CACHE_DIR=/tmp/pipcache
 export UV_CACHE_DIR=/root/.uvcache
 export UV_LINK_MODE=copy
@@ -55,7 +55,7 @@ guard() {
 }
 
 # Online install over real TCP from the harness-served local wheel index.
-# #294 "TLS-RX stall" was a host fake-IP-proxy artifact, NOT StarryOS (a real
+# #294 "TLS-RX stall" was a host fake-IP-proxy artifact, NOT Starry (a real
 # Linux stalls identically through that proxy). SLIRP reaches the host directly
 # at 10.0.2.2, so this exercises the real network install path hermetically: the
 # harness serves the committed wheels (apps/starry/pip-uv/online-index) at
@@ -124,7 +124,7 @@ PY
 next "python-sanity"
 
 # ---------- Stage 2: bootstrap pip 26.1.2 from the bundled wheel (offline, in-process) ----------
-# ensurepip spawns a nested subprocess that currently fails on StarryOS; instead install pip
+# ensurepip spawns a nested subprocess that currently fails on Starry; instead install pip
 # directly from the bundled wheel via zipimport (PYTHONPATH=<wheel>), the proven offline path.
 if ! python3 -m pip --version >/dev/null 2>&1; then
     PIP_WHL="$(ls "$WHEELS"/pip-*.whl /usr/lib/python3.*/ensurepip/_bundled/pip-*.whl 2>/dev/null | head -1)"
@@ -206,7 +206,7 @@ next "pip-invocation-forms"
 
 # ---------- Stage 12: venv (--without-pip) + in-process pip install into the venv ----------
 # `python -m venv` auto-ensurepip does a nested subprocess (python -> ensurepip ->
-# subprocess(python -m pip)) which currently fails on StarryOS; we exercise the venv FEATURE
+# subprocess(python -m pip)) which currently fails on Starry; we exercise the venv FEATURE
 # with --without-pip (works) and install pip into it via the proven in-process direct method.
 rm -rf /root/v
 python3 -m venv --without-pip /root/v || fail "venv create (--without-pip)"

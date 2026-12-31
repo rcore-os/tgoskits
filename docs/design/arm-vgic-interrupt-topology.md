@@ -117,7 +117,11 @@ fold 已保存 LR -> refill -> restore -> guest run -> save -> fold
 
 pause/resume 保存 HCR、VMCR、APR 和使用中的 LR。主线虚拟 timer、maintenance、EOI/DIR 和 LR overflow 实现保持权威，不在本分支复制另一套状态机。
 
-GICv3 热路径沿用这条状态所有权边界。`arm_vgic::CpuInterfaceState` 使用最多 16 个定长 LR 槽位，并以 `list_register_count` 保留实际配置长度；`used_list_registers()` 给出最后一个已占用槽位之后的上界，允许中间有空槽。`ControllerState::merge_cpu_interface()` 使用定长快照完成 fold，避免每次退出为 LR 列表分配内存。`RedistributorState::refill_list_registers()` 在软件队列为空时保留现有 LR，只刷新维护中断配置，无需分配候选列表或重新排序。软件队列和中断身份仍由 `VgicCore` 管理，不把 `ICH_ELRSR_EL2` 复制成第二份权威状态。已装载 vCPU 的 level SPI 降低电平，或 ITS/LPI、GICR 私有中断清除 pending 时，`RedistributorState::withdraw_pending_delivery()` 在规范状态中保留 LR 身份并标记待撤销的 pending；硬件保存之后，`CpuInterfaceState::reconcile_withdrawn_pending()` 持 VGIC 状态锁按最新标记移除 pending，保留已经被客户机激活的 LR。这样也覆盖保存快照与设备操作之间的交错。SPI 在旧 LR 完成后仍需重发时，`ControllerState::spi_target()` 按当前路由选择 Redistributor，目标变化则在锁外唤醒新 vCPU。`GicV3VcpuBinding::save()` 将 CPU interface 从 `Loaded` 转为 `Retiring`，直到锁外 retirement 完成才释放物理 SPI 的拆卸门禁；此时软件排队已按未装载状态处理。
+`arm_vgic::CpuInterfaceState` 持有每个 vCPU 的长期状态。进入和退出客户机时，`VcpuInterruptBinding` 只复制 `CpuInterfaceCore`，通过 `CpuInterfaceSnapshot` 传递 HCR、VMCR、APR、最多 16 个 LR 及 GICv2 配置。GICv2 的活动优先级栈和待撤回标记始终留在原状态内。实现 `GicV3Backend` 的外部后端需将原来的 `load_cpu_interface`、`save_cpu_interface` 迁移到 `load_cpu_interface_snapshot`、`save_cpu_interface_snapshot`。保存时在传入的快照中更新硬件观察值，须保持 LR 数量及同一中断的来源一致。
+
+`VcpuDelivery::refill_snapshot()` 先处理队列和维护中断，再生成快照。`list_register_count` 指定配置的槽位数，`used_list_registers()` 给出最后一个已占用槽位之后的上界，允许中间有空槽。硬件运行期间仍可能发生电平降低、清除 pending 或调整路由。保存后，`merge_snapshot()` 在 vCPU 锁内按最新撤回标记移除 pending，保留已发生的激活。它先检查整组 LR 的来源，再写回快照并对所有驻留中断调用 `fold_resident()`。即使 LR 的位值未变，也要按最新使能状态、路由和优先级决定保留或重新投递。
+
+装载失败时，后端复位与软件回滚都成功才允许重试。保存失败或合并失败时，接口进入 `Faulted`，禁止再次进入客户机。需要回收的中断由 `save_inner()` 在锁外处理，正常回收期间处于 `Retiring`，成功后回到 `Idle`。回调失败时保留未完成的 `RetirementBatch` 并进入 `Faulted`。该机制隔离失败的接口，不保证回滚已执行的外部回调。
 
 硬件寄存器访问只在 AxVM 的 AArch64 `cpu_interface` 适配器内。`HostCpuInterface::V3` 在发现阶段缓存 LR/APR 数量、优先级宽度和 TDIR 能力；每个 host CPU 启用虚拟化时，`gic::enable_current_cpu()` 先核对该 CPU 的能力与基线一致，再调用 `initialize_current_cpu()` 清空 GICv3 的全部 LR，最后启用 maintenance PPI。之后每次成功保存都会清空本次用过的 LR。`load_v3()` 先验证并编码全部 LR，再只写实际使用上界内的槽位。`save_v3()` 每次读取 `ICH_ELRSR_EL2`，即使软件使用上界为零也检查硬件是否仍有活跃 LR；已空 LR 不逐项读取，上界外的活跃 LR 会被清理并报错。保存前置校验失败也清空硬件上下文。这样空闲 vCPU 不逐项访问 LR，且错误路径不会把残留 LR 交给下一个客户机。对应的 KVM 基线是 Linux v7.1 提交 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6` 的 `__vgic_v3_init_lrs()`、`__vgic_v3_save_state()` 和 `__vgic_v3_restore_state()`。GICv2 的 GICH 寄存器协议继续由同一适配器的 v2 分支处理。
 

@@ -5,7 +5,7 @@ sidebar_label: "概述"
 
 # ArceOS
 
-ArceOS 的构建单元是 workspace 中的一个 app package，例如 `arceos-helloworld` 或 `arceos-httpserver`。这与构建固定 `starryos` package 的 StarryOS，以及构建 `axvisor` 并加载 VM 描述的 Axvisor 不同。一次请求必须最终解析出 package；它可以来自 `--package`、Build Config 或 Snapshot。
+ArceOS 的构建单元是 workspace 中的一个 app package，例如 `arceos-helloworld` 或 `arceos-httpserver`。这与构建固定 `starry` package 的 Starry，以及构建 `axvisor` 并加载 VM 描述的 Axvisor 不同。一次请求必须最终解析出 package；它可以来自 `--package`、Build Config 或 Snapshot。
 
 ## 1. 命令边界
 
@@ -38,9 +38,9 @@ cargo xtask arceos qemu
 `arceos/config/presets/` 中的 Rust 配方负责默认能力选择，`ax_config::boards` 保存跨 OS 复用的板卡身份与 target。QEMU TOML 只负责启动细节，两者不应混合维护。
 
 ```text
-scripts/axbuild/src/arceos/config/presets/  # 静态构建配方
-components/ax-config/src/boards/          # 公共板卡身份
-os/arceos/configs/qemu/                   # QEMU 启动 TOML
+tools/axbuild/src/arceos/config/presets/  # 静态构建配方
+components/runtime/ax-config/src/boards/          # 公共板卡身份
+platforms/axplat-dyn/boards/qemu-<arch>/arceos/                   # QEMU 启动 TOML
 ```
 
 `defconfig` 将指定预设展开后原子写入：

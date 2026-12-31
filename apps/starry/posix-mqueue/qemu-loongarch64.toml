@@ -1,4 +1,4 @@
-# posix-mqueue loongarch64 - POSIX message queue (mq_*) carpet on StarryOS.
+# posix-mqueue loongarch64 - POSIX message queue (mq_*) carpet on Starry.
 # Platform: dynamic (axplat-dyn), same as aarch64/riscv64. -machine virt -cpu la464.
 # The dynamic-platform kernel is a PIC/PIE image, so on LoongArch it must be loaded
 # through the UEFI handoff (uefi=true) for relocation; a raw -kernel load leaves it

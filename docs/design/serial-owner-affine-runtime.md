@@ -12,7 +12,7 @@ hard IRQ、日志生产者和 TTY 之间传递数据。但寄存器能力仍只�
 - `TCSETSW`/`TCSETSF` 等待输出、配置硬件和发布软件 termios 时，普通 writer 是否会
   插入，配置失败是否会留下软件/硬件状态不一致。
 
-本设计服务 ArceOS/StarryOS/Axvisor 的 interrupt-driven UART runtime，以及仍需在启动
+本设计服务 ArceOS/Starry/Axvisor 的 interrupt-driven UART runtime，以及仍需在启动
 和 panic 阶段输出诊断的调用方。成功标准是：每个寄存器访问都能归属于一个明确
 endpoint，hard IRQ 工作有固定上限，runtime 接管失败进入确定的关闭状态，TTY 配置失败对用户态返回
 稳定 errno，并由确定性测试覆盖关键并发窗口。
@@ -24,7 +24,7 @@ TX ingress，并使日志背压不再占用 TTY 容量。扩大调度器或通�
 寄存器所有权问题。
 
 `ax-runtime` 对外只提供两类控制台语义：`emergency_console` 是同步、不可睡眠的阻塞直达
-输出，`console` 是普通任务上下文的可睡眠输入输出。后者供 ArceOS、StarryOS 和 Axvisor
+输出，`console` 是普通任务上下文的可睡眠输入输出。后者供 ArceOS、Starry 和 Axvisor
 复用，不引入第二个 active-console 状态，也不承载 TTY ABI：原始 RX 错误、字节输出和完整
 日志记录仍由既有 owner worker 传输；CR/LF、canonical、echo、termios、前台进程组和
 guest 虚拟 UART 语义留在各自 OS。
@@ -69,7 +69,7 @@ worker 重挂载；已经排空的 IRQ 保持 source 开启。
 
 ```text
 control endpoint    owner_cpu 上的唯一维护线程
-IRQ endpoint        固定到 owner_cpu 的注册回调
+IRQ endpoint        同一时刻只在一个可达 CPU 投递的注册回调
 emergency endpoint  panic/FIQ 的同步输出路径
 ```
 
@@ -174,7 +174,7 @@ consumer 释放空间后沿现有 notify 路径唤醒 worker。重新开启 sour
 
 该协议同时关闭清中断、enable 与新字符/新 TX 空间之间的丢事件窗口。任何 mitigation 只操作 UART
 自己的 IER/IMSC，禁止调用 `disable_irq()` 屏蔽 shared controller line；controller handle
-只用于 runtime startup/shutdown 和注册失败回滚。
+用于 runtime startup/shutdown、受控迁移和注册失败回滚。
 
 RX 或 TX 的单次预算耗尽时，worker 保留已有 pending/rearm/notify 状态，并在释放 UART
 register gate 和相关锁后通过 runtime task facade 主动让出一次调度机会，再继续处理本轮另一
@@ -184,9 +184,9 @@ register gate 和相关锁后通过 runtime task facade 主动让出一次调度
 
 ## SMP 与内存顺序
 
-IRQ affinity 和 worker cpumask 都固定到同一 `owner_cpu`，以满足当前 `UartPort` 的本地
-IRQ exclusion 契约，并避免 hard IRQ 跨核等待寄存器 gate。其他 CPU 只能通过现有有界
-TX ingress、控制队列和 RX subscription 访问 runtime，不能访问 UART 寄存器。
+维护线程固定在 `owner_cpu`，串口通过 `serial_irq_request` 提交 `Prefer(owner_cpu)`。控制器没有该核的入口时，IRQ 框架从可达、在线且准入开放的 CPU 中选择一个接收者。启动期只有计划内的次核可达时，控制台先完成设备接管，线路在选定 CPU 上线后启用。`SerialRuntimeHandle::set_irq_cpu` 使用原有注册句柄迁移或恢复首选，迁移先排空旧回调，SPSC 接收环仍然只有一个生产者。
+
+寄存器互斥由 `UartRegisterGate` 负责。维护线程在本核关中断后访问端口，跨核硬中断只尝试一次寄存器门。失败时发布 `register_retry` 并唤醒维护线程。其他任务继续使用有界 TX 入口、控制队列和 RX 订阅，不能直接访问 UART 寄存器。选核、回滚和故障隔离见[全局中断注册与迁移](irq-control.md)。
 
 这些 CPU 间队列运行在 x86_64、AArch64、RISC-V 和 LoongArch 的 coherent SMP 内存上；
 发布 head/state 使用 Release，观察 tail/state 使用 Acquire，合并门铃使用 AcqRel。不需要
@@ -287,7 +287,7 @@ subscription 只是 runtime 输出仲裁的附属 lease，不是第三条物理�
   输出。panic/emergency 不进入该队列，继续尝试 emergency endpoint。
 
 没有探测到匹配 UART driver 时，同一 `TaskConsoleInput`/`TaskConsoleOutput` 类型内部选择
-raw HAL 后端，而不是让 ArceOS、StarryOS 或 Axvisor 再维护 fallback 状态。若 HAL 提供
+raw HAL 后端，而不是让 ArceOS、Starry 或 Axvisor 再维护 fallback 状态。若 HAL 提供
 console IRQ，公共层注册唯一 handler，在 hard IRQ 中把 FIFO 排空到固定容量 SPSC queue，
 再通过 IRQ-safe `WaitQueue` 和 poll source 唤醒唯一 `TaskConsoleInput` reader；软件 queue
 满时保留 overrun 状态。任务态绝不直接轮询硬件，也不靠 `yield_now` 或 CPU affinity
@@ -347,13 +347,13 @@ emergency 永久接管与超过 1 KiB 的 fatal record 流式输出，以及 ter
 递归发布、UTF-8 截断、日志 flood 与 TTY 容量隔离。
 
 mailbox 状态机的 host 确定性测试位于
-`os/arceos/modules/axruntime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
+`components/runtime/ax-runtime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
 回归位于同目录的 `ingress.rs`。真实 SMP 探针由 Starry `axtest_kernel` 调用，只在
 `cfg(axtest)` 下编译：四个固定 CPU 的 producer 同时发布包含 CPU、本核 sequence 和
 checksum 的 record，测试 reader 验证 round-robin、核内 FIFO、完整性、零 gap 与零丢失，
 并确认日志 ring 已占用时独立 TTY ingress 仍可接受完整容量。`axtest_kernel` 的 Cargo
 test target 通过 `required-features` 启用 `smp`，四架构都由 package 目录中的
-`os/StarryOS/kernel/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
+`kernels/starry/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
 
 ```bash
 cargo xtask ktest qemu -p starry-kernel --test axtest_kernel \

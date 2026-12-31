@@ -9,7 +9,7 @@ TGOSKits 的项目自动化包括主 CI、Starry 应用验证、AxVisor nightly�
 
 ## 1. 测试
 
-测试组包含主 CI 与 Starry Apps、AxVisor Nightly、Benchmarks 三条独立日常入口。主 CI 将仓库事件转成检查矩阵，再通过 `cargo xtask` 执行静态检查、宿主测试、QEMU 测试和实体板卡测试：`.github/workflows/ci.yml` 负责事件路由和阶段依赖，`scripts/test/ci_plan.py` 决定检查范围，`reusable-check-matrix.yml` 执行每一行。主 CI 成功不代表镜像、站点或软件包已经发布。
+测试组包含主 CI 与 Starry Apps、AxVisor Nightly、Benchmarks 三条独立日常入口。主 CI 将仓库事件转成检查矩阵，再通过 `cargo xtask` 执行静态检查、宿主测试、QEMU 测试和实体板卡测试：`.github/workflows/ci.yml` 负责事件路由和阶段依赖，`tools/ci/ci_plan.py` 决定检查范围，`reusable-check-matrix.yml` 执行每一行。主 CI 成功不代表镜像、站点或软件包已经发布。
 
 ### 1.1 主 CI 阶段关系
 
@@ -41,7 +41,7 @@ flowchart TD
 | Actions 分组  | 主要输入                      | 验证内容                                   |
 | ------------- | ----------------------------- | ------------------------------------------ |
 | `Plan CI`   | 工作流事件、Git 历史、CI 配置 | 来源限制、push/PR 去重、配置契约、影响分析 |
-| `Preflight` | `static.toml`               | 格式、软件包发布预检、AxVisor 控制面分层、同步检查、文档与安全代码比例 |
+| `Preflight` | `static.toml`               | 格式、AxVisor 控制面分层、同步检查 |
 | `Workspace` | `workspace.toml`、`boot.toml` | Clippy、std 白名单、工具/组件验证、跨 OS AxLoader 启动 |
 | `ArceOS`    | `arceos.toml`、独立测试声明 | QEMU 套件、启动与 SMP 场景、相关内核测试   |
 | `Starry`    | `starry.toml`               | QEMU 套件、内核测试、已注册板卡测试        |
@@ -51,13 +51,13 @@ flowchart TD
 
 ### 1.3 定时应用验证
 
-`starry-apps.yml` 为 Starry 应用提供独立于主 CI 的定时和手动验证。定时入口按 UTC 每日 18:00 运行四架构应用 smoke、NixOS 场景和 linux-perf 下载恢复检查，手动入口可追加完整 Clippy。工作流只读取 `.github/ci/checks/starry-apps.toml`，由 `scripts/test/ci_plan.py` 的 `build_starry_apps_plan()` 规划，再交给 `reusable-check-matrix.yml` 执行；它不使用主 CI 的 PR 变更范围或 push/PR 去重结果，也不再承担性能矩阵。应用检查的结果不能替代主 CI 的系统套件或板卡测试，详见[应用验证](testing/applications.md)。
+`starry-apps.yml` 为 Starry 应用提供独立于主 CI 的定时和手动验证。定时入口按 UTC 每日 18:00 运行四架构应用 smoke、NixOS 场景和 linux-perf 下载恢复检查，手动入口可追加完整 Clippy。工作流只读取 `.github/ci/checks/starry-apps.toml`，由 `tools/ci/ci_plan.py` 的 `build_starry_apps_plan()` 规划，再交给 `reusable-check-matrix.yml` 执行；它不使用主 CI 的 PR 变更范围或 push/PR 去重结果，也不再承担性能矩阵。应用检查的结果不能替代主 CI 的系统套件或板卡测试，详见[应用验证](testing/applications.md)。
 
 ### 1.4 定时 nightly 与性能验证
 
-`axvisor-nightly.yml` 按 UTC 每日 19:20 运行 `axvisor-nightly.toml` 中的非性能 AxVisor 场景，由 `build_axvisor_nightly_plan()` 规划。`benchmarks.yml` 按 UTC 每日 21:40 运行统一 `benchmarks.toml` 中的全部性能 check，由 `build_benchmarks_plan()` 规划：`ArceOS` 组进入 `arceos_performance_matrix`，`AxVisor` 组进入 `axvisor_performance_matrix`，`Starry Apps` 组按运行环境进入 `starry_performance_matrix` 和 `starry_board_performance_matrix`。
+`axvisor-nightly.yml` 按 UTC 每日 19:20 运行 `axvisor-nightly.toml` 中的非性能 AxVisor 场景，由 `build_axvisor_nightly_plan()` 规划。`benchmarks.yml` 按 UTC 每日 21:40 运行统一 `benchmarks.toml` 中的全部性能 check，由 `build_benchmarks_plan()` 规划：`ArceOS` 组进入 `arceos_performance_matrix`，`AxVisor` 组进入 `axvisor_performance_matrix`，`Starry Apps` 组按运行环境进入 `starry_performance_matrix` 和 `starry_board_performance_matrix`。Starry 检查在同一 job 内先运行真实 Linux，再运行 StarryOS，四个矩阵不另拆 Linux 行。
 
-三条日常入口不建立相互等待的 `needs` 门禁。AxVisor Nightly 只产生功能结果；Benchmarks 汇总三组性能结果，定时运行成功后把本次 `arceos`、`axvisor` 与 `starry` 增量作为短生命周期 artifact 交给 docs workflow。docs 的 `Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，由脚本优先合并线上 Pages 历史，只在 Pages 双 404 时一次性只读旧分支完成 bootstrap；bootstrap 不完整时阻止部署，之后 Pages 始终是唯一持久历史。性能检查的名称、运行命令和维护边界详见[基准验证](testing/benchmarks.md)。
+三条日常入口不建立相互等待的 `needs` 门禁。AxVisor Nightly 只产生功能结果；Benchmarks 汇总三组性能结果，定时运行成功后把本次 `arceos`、`axvisor` 与 `starry` 增量作为短生命周期 artifact 交给 docs workflow。docs 的 `Prepare performance dashboard` 步骤只准备环境变量并调用 `tools/ci/ci_perf_pages.py`，由脚本优先合并线上 Pages 历史，只在 Pages 双 404 时一次性只读旧分支完成 bootstrap；bootstrap 不完整时阻止部署，之后 Pages 始终是唯一持久历史。性能检查的名称、运行命令和维护边界详见[基准验证](testing/benchmarks.md)。
 
 ## 2. 发布
 
@@ -73,7 +73,7 @@ flowchart TD
 
 ### 2.3 软件包发布
 
-`release-plz.yml` 在 `dev` 分支 push 或手动触发，使用 stable 工具链按根目录 `release-plz.toml` 运行 Release-plz：`release-plz-release` 执行实际发布，`release-plz-pr` 创建或更新版本发布 PR。两个 job 没有 `needs` 依赖，且仅允许主仓运行，详见[软件包发布](publishing/releases.md)。
+日常开发和版本 PR 都合入 `dev`。维护者手动运行 `release-pr.yml` 更新版本 PR。向 `main` 提 PR 时，`release-plz.yml` 独立检查发布依赖、Release-plz 计划和整批打包。合入 `main` 后对实际提交再次预检，通过后自动发布，详见[软件包发布](publishing/releases.md)。
 
 ## 3. 实现分层
 
@@ -92,9 +92,9 @@ CI 的配置、选择算法和实际执行器分开维护。排查问题时，�
 | `ci_suite.py` 的 `SuiteSelection`    | 将套件变更映射到已注册模板和精确运行命令           |
 | `ci_plan.py` 的 `_build_main_plan()` | 组合静态检查、普通检查及精确套件行，输出分组矩阵   |
 | `reusable-check-matrix.yml` 的 `run` | checkout、环境检查、缓存及 artifact 恢复、命令执行 |
-| `scripts/axbuild/src/test/`            | 测试发现、构建分组、资产准备、运行与结果汇总       |
+| `tools/axbuild/src/test/`            | 测试发现、构建分组、资产准备、运行与结果汇总       |
 
-Python 文件均位于 `scripts/test/`。任务工具和各 OS 的适配层决定具体构建与启动行为；CI 只选择这些已有入口，不另造一套内核测试执行协议。
+Python 文件均位于 `tools/ci/`。任务工具和各 OS 的适配层决定具体构建与启动行为；CI 只选择这些已有入口，不另造一套内核测试执行协议。
 
 ### 3.2 工作流边界
 
@@ -107,6 +107,7 @@ Python 文件均位于 `scripts/test/`。任务工具和各 OS 的适配层决�
 | `axvisor-nightly.yml`   | AxVisor 非性能 nightly：运行 `axvisor-nightly.toml` 的功能场景              | 只复用矩阵执行器，不等待主 CI 成功             |
 | `benchmarks.yml`        | [基准验证](testing/benchmarks.md)：运行统一性能清单并桥接本次历史增量          | 只复用矩阵执行器，不等待主 CI 成功             |
 | `docs.yml`              | [文档发布](publishing/documentation.md)：构建 Docusaurus 并部署 Pages          | 构建成功后才部署，独立于 Rust、QEMU 和板卡检查 |
-| `release-plz.yml`       | [软件包发布](publishing/releases.md)：发布软件包、创建或更新发布 PR            | 主仓专用，没有等待主 CI 成功的工作流依赖       |
+| `release-pr.yml` | 手动创建或刷新面向 `dev` 的版本 PR | 只允许主仓在 `dev` 手动运行 |
+| `release-plz.yml` | [软件包发布](publishing/releases.md) | 独立检查面向 `main` 的 PR，主仓 `main` 推送通过预检后发布 |
 
 工作流的具体命令和权限是自动化行为的事实来源；仓库保护规则、runner group 授权和外部 registry 状态不由这些 YAML 完整表达。测试框架的内部构建与用例协议由[测试基础设施](../build/test_infra.md)维护。

@@ -53,7 +53,7 @@ export function Start({
 }) {
   const { data = [] } = useRuns(),
     launch = useLaunch();
-  const jobs = useJobs(x.preset === "ubuntu-desktop");
+  const jobs = useJobs(x.preset === "ubuntu-desktop" || x.preset === "local-terminal");
   const desktop = jobs.data?.find(
     (j) => j.project.experiment === x.name && j.job.phase === "running",
   );

@@ -18,6 +18,8 @@ use crate::{
     workspace::{Workspace, lock},
 };
 
+const BOARD_ASSET_DIR: &str = "platforms/axplat-dyn/boards";
+
 #[derive(clap::Subcommand)]
 pub enum Action {
     Templates {
@@ -80,8 +82,7 @@ fn query(ws: &Workspace, args: &[&str]) -> Result<Value> {
 }
 fn system(os: &str) -> Result<&str> {
     match os {
-        "arceos" | "axvisor" => Ok(os),
-        "starry" => Ok("StarryOS"),
+        "arceos" | "axvisor" | "starry" => Ok(os),
         _ => bail!("未知系统"),
     }
 }
@@ -167,7 +168,7 @@ fn interactive(dir: &Path, meta: &Value) -> Result<bool> {
 pub(crate) fn has_shell(ws: &Workspace, name: &str) -> Result<bool> {
     let dir = folder(ws, name)?;
     let meta = info(&dir)?;
-    Ok(meta["preset"] != desktop::NAME && interactive(&dir, &meta)?)
+    Ok(!desktop::graphical(&meta) && interactive(&dir, &meta)?)
 }
 
 fn list(ws: &Workspace) -> Result<Value> {
@@ -312,8 +313,14 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
         copy(&dir, &snapshot)?;
     }
     ensure!(info(&snapshot)? == meta, "实验已改变，请重新运行");
-    if meta["os"] == "starry" && meta["preset"] == desktop::NAME && meta["kind"] == "qemu" {
-        return desktop::execute(ws, &snapshot, name, build);
+    if desktop::graphical(&meta) {
+        return desktop::execute(
+            ws,
+            &snapshot,
+            name,
+            build,
+            meta["preset"] == desktop::TERMINAL,
+        );
     }
     let mut cmd = xtask(ws)?;
     if mode == "qemu"
@@ -491,15 +498,19 @@ fn sources(ws: &Workspace, os: &str) -> Result<Value> {
         Ok(())
     }
     let mut out = vec![];
+    let os = system(os)?;
+    let boards = ws.root.join(BOARD_ASSET_DIR);
+    if boards.is_dir() && !boards.is_symlink() {
+        for board in fs::read_dir(boards)? {
+            let board = board?;
+            if board.file_type()?.is_dir() {
+                visit(&ws.root, &board.path().join(os), os, &mut out)?;
+            }
+        }
+    }
     visit(
         &ws.root,
-        &ws.root.join("os").join(system(os)?).join("configs"),
-        os,
-        &mut out,
-    )?;
-    visit(
-        &ws.root,
-        &ws.root.join("test-suit").join(system(os)?.to_lowercase()),
+        &ws.root.join("tests/system").join(os),
         os,
         &mut out,
     )?;

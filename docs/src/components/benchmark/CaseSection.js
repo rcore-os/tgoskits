@@ -31,7 +31,7 @@ export default function CaseSection({
   const someHidden = groups.some((entry) =>
     entry.items.some((item) => hidden.has(item.seriesId)),
   );
-  const shared = {windowBuilds, windowStart, currentId, hidden};
+  const shared = {windowBuilds, windowStart, currentIndex, currentId, hidden};
 
   // Charts of one measurement path belong together: the four percentiles of a
   // wakeup scenario, the four block sizes of one direction. They keep the

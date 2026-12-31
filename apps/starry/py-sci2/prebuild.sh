@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prebuild.sh - provision a CPython 3 environment for the py-sci2 carpet (SciPy / SymPy, with an
-# opt-in Numba source build) and stage the exact-assertion suite for StarryOS.
+# opt-in Numba source build) and stage the exact-assertion suite for Starry.
 #
 # Portable, reproducible model (identical to the merged python-lang / python-net / py-sci apps):
 # extract the base Alpine rootfs to a staging tree, point its apk repositories at Alpine v3.23
@@ -232,7 +232,7 @@ populate_overlay() {
 }
 
 # --- conda (glibc, x86_64/aarch64) bring-up: miniconda + conda-forge sci stack ---
-# Guarded by PYSCI2_CONDA=1. StarryOS runs glibc user-space (gcompat + libc6 closure), so a
+# Guarded by PYSCI2_CONDA=1. Starry runs glibc user-space (gcompat + libc6 closure), so a
 # relocatable Miniforge Python + conda-forge pre-built numba/llvmlite(static LLVM20)/numpy/scipy
 # deliver the full CPU sci stack (and break the numba wall) on the two arches conda ships:
 # x86_64 and aarch64. riscv64/loongarch64 have no conda distribution (upstream missing arch).
@@ -300,7 +300,7 @@ provision_conda() {
         # aarch64 conda: solve/build the prefix on the x86_64 build host with a throwaway host conda
         # (CONDA_SUBDIR=linux-aarch64 + conda create --platform), so no aarch64 emulation is needed -
         # the packages are conda-forge's pre-built linux-aarch64 binaries, which run on Starry, not
-        # the host. StarryOS's staged aarch64 glibc closure (stage_conda_glibc) then runs them.
+        # the host. Starry's staged aarch64 glibc closure (stage_conda_glibc) then runs them.
         local hostc="$CONDA_DL/hostconda-x86_64" xinst="Miniforge3-26.3.2-3-Linux-x86_64.sh"
         miniforge_fetch "$xinst" "$mf_x86_sha" || return 1
         local xcache="$CONDA_DL/$xinst"
@@ -336,7 +336,7 @@ provision_conda() {
     echo "prebuild: conda overlay staged for $arch (probe)"
 }
 
-# Stage the Debian trixie libc6 closure so StarryOS can run the glibc Miniforge Python.
+# Stage the Debian trixie libc6 closure so Starry can run the glibc Miniforge Python.
 stage_conda_glibc() {
     local a ma deb deb_sha deb_id binbdeb binbdeb_sha binbdeb_id
     case "$arch" in
@@ -410,7 +410,7 @@ stage_conda_glibc() {
         [[ -n "$real" ]] && install -Dm0755 "$real" "$overlay_dir/lib/$so"
     done
     rm -rf "$t"
-    # ldconfig (from libc-bin) is needed by ctypes.util.find_library inside StarryOS.
+    # ldconfig (from libc-bin) is needed by ctypes.util.find_library inside Starry.
     # libc-bin runs in the guest, so its SHA256 must be verified just like libc6.
     deb_fetch "$binbdeb" "$binbdeb_sha" "$binbdeb_id" || { echo "prebuild: failed to fetch/verify $binbdeb" >&2; return 1; }
     local t2; t2="$(mktemp -d)"

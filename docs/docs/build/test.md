@@ -18,6 +18,27 @@ TGOSKits workspace 目前包含近 150 个 crate，其中绝大多数是面向�
 
 白名单机制把 host 可测的 crate（算法库、工具库、序列化库等）显式列出，CI 对这一固定集合做全量回归，既保证覆盖又避免噪声。
 
+### 快速测试与手动验证
+
+默认 std 测试用小规模输入验证功能和错误处理。并发用例等到对方确实进入目标状态才继续。超时逻辑可以用可控时钟推进，真实时间上限仅用于防止测试卡住。文件系统测试用内存块设备、分区表和目录数据验证读写、重挂载和失败恢复。
+
+性能测量放在软件包的 `benches/`，从仓库根目录手动运行。
+
+```bash
+cargo bench -p ax-io --features alloc --bench host_io
+cargo bench -p ax-sched --bench remove
+```
+
+需要验证真实镜像兼容性时，在 Linux 主机上手动运行以下命令。准备好 Python 3、`e2fsprogs` 1.47 或更高版本、`dosfstools`、`blkid` 和 `truncate`，并为临时镜像留出空间。
+
+```bash
+cargo xtask test-fs-images
+```
+
+该命令单独启用 `host-image-tests`，覆盖 rsext4 的两种缓存配置、分区与根文件系统扩容、FAT 和 axbuild 镜像操作。各组分别执行，失败或未运行任何用例都会报错。镜像验证和基准测试均不进入主 CI。
+
+`someboot` 的启动产物检查需要跨架构编译、反汇编和链接。CI 在启动检查中单独执行一次，各个 std 配置只验证宿主机上的功能。在装有仓库工具链、交叉编译目标和二进制分析工具的 x86_64 Linux 主机上，可用 `cargo xtask test-boot-artifacts` 复验。
+
 ## 2. 执行架构
 
 标准测试将白名单解析和逐包执行分开，以便在 host 环境稳定验证明确支持的 crate。下图对应 `run_std_test_command()` 的主要数据流。
@@ -31,7 +52,7 @@ flowchart TB
     end
 
     subgraph CSV["白名单加载"]
-        PATH["scripts/test/std_crates.csv"]
+        PATH["tools/ci/std_crates.csv"]
         READ["read_to_string"]
         PARSE["parse_std_crates_csv<br/>逐行解析 + 校验"]
         PACKAGES["Vec<String><br/>有序包名列表"]
@@ -65,7 +86,7 @@ flowchart TB
 
 ## 3. 白名单数据
 
-白名单位于 `scripts/test/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
+白名单位于 `tools/ci/std_crates.csv`，格式极简——每行一个包名，首行为表头 `package`：
 
 ```csv
 package
@@ -101,24 +122,32 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 
 ## 4. 测试执行
 
-`run_std_test_command` 是 CLI 入口（`Commands::Test` → `test::std::run_std_test_command()`）。加载白名单后，`run_std_tests` 对普通 package 执行默认命令；对需要特定正式 host adapter 的 package 执行静态定义的 profile。例如：
+`run_std_test_command` 先选出需要运行的白名单成员。普通包采用默认功能。需要在一次构建中同时覆盖可选功能的包，可在自己的 `Cargo.toml` 里声明 `package.metadata.axbuild.std_test_features`。这些功能与默认功能一起启用。`declared_invocations` 只读取本次选中的包，拒绝空列表、不存在的功能和与既有固定 profile 冲突的声明。
 
 ```text
-cargo test -p starry-kernel
+cargo test -p starry
 cargo test -p ax-fs-ng
-cargo test -p ax-hal --features host-test
+cargo test -p ax-irq --features host-test,ipi
 cargo test -p ax-task --features host-test
 ```
 
-`ax-hal` 等关键 profile 先用同一参数追加 `-- --list`，并把发现到的测试名与静态预期集合
-精确比较。这样 feature 改名或 cfg 漂移导致的“命令成功但实际运行 0 个关键测试”会直接失败。该机制用于确认必需功能实际运行，不是要求为每个测试名、参数或 profile 新增固定断言；清理测试时仍需保持发现和零测试拒绝有效。
+登记的软件包需要在宿主环境中实际运行测试。中断组件的配置包含 `ipi`，因此会同时运行跨核通知相关测试。修改功能开关后要核对实际运行的测试数量。
 
-关键设计决策：
+`someboot` 沿用两组固定配置，分别以 `boot-resources` 和 `boot-resources,x86_64-elf` 验证关闭与开启 x86 ELF 解码的行为。这两组测试条件互斥，必须分别执行并检查用例数。
+
+`page-table-generic` 在一次宿主执行中覆盖默认复制行为和借用根项的所有权边界。该声明只影响测试，作为其他项目的依赖时仍按调用方的功能选择构建。
+
+```toml
+[package.metadata.axbuild]
+std_test_features = ["copy-from"]
+```
+
+`run_std_tests` 使用同一执行器调用 Cargo。每次执行都检查进程退出状态和实际测试数，零测试按失败处理。需要多个互斥组合的软件包仍按原有固定 profile 逐次执行。以下约束适用于两种入口。
 
 | 决策 | 说明 |
 |------|------|
 | **非 fail-fast** | 单包失败不中断后续包，所有包都会跑完，最终汇总全部失败 |
-| **固定 feature profile** | 只运行源码中逐 package 声明的 host profile，不展开任意 feature 矩阵 |
+| **固定 feature profile** | 按包内声明或固定组合选择功能，不展开全部组合 |
 | **无 target 指定** | 使用 host 默认 target，不交叉编译 |
 | **继承进程环境** | `cargo test` 继承当前进程的全部环境变量 |
 
@@ -193,8 +222,8 @@ trait CargoRunner {
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
-| `scripts/test/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
+| `tools/axbuild/src/test/std.rs` | 全部逻辑：CLI 入口 `run_std_test_command`、CSV 解析 `parse_std_crates_csv`、执行器 `run_std_tests` + `CargoRunner` trait、单元测试 |
+| `tools/ci/std_crates.csv` | 白名单数据（包名一行一个，首行表头 `package`） |
 
 ## 9. 命令示例
 
@@ -208,4 +237,4 @@ cargo xtask test
 cargo xtask test --since origin/dev
 ```
 
-要新增或移除白名单条目，编辑 `scripts/test/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。
+要新增或移除白名单条目，编辑 `tools/ci/std_crates.csv`，并按 `update-std-tests` 技能流程验证对应默认命令或固定 profile。

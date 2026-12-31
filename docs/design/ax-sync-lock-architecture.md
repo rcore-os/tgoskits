@@ -10,12 +10,12 @@
 目标调用方分为两类：
 
 - 驱动、文件系统、网络、内存和其他 OS 无关组件需要稳定的 `ax-sync` API；
-- ArceOS、StarryOS、`ax-std` 和 Axvisor 需要使用所属 OS 的原生锁 facade。
+- ArceOS、Starry、`ax-std` 和 Axvisor 需要使用所属 OS 的原生锁 facade。
 
 成功标准是：
 
 1. TGOSKits 原生生产锁算法、执行上下文事务、PI 状态机和 lockdep 只有 `ax-task::sync` 一个实现所有者；
-2. `ax-sync` 不依赖 `ax-task`、`ax-hal`、`ax-runtime` 或其他 OS 组件；
+2. `ax-sync` 不依赖 `ax-task`、`ax-irq`、`ax-runtime` 或其他 OS 组件；
 3. OS 无关组件仍可使用固定布局、稳定 API 的 `ax-sync` 锁；
 4. `ax-runtime` 是 ArceOS 唯一的 `ax-sync` 生产 provider，同时重导 `ax-task` 原生锁；
 5. 本分支已有的 Linux-RT 风格 PI waiter、generation、donation、park/wake 和 handoff
@@ -34,10 +34,10 @@ portable components / drivers / fs / net
                      ^
                      | trait-ffi (Rust ABI)
                      |
-ax-task <-------- ax-runtime --------> ArceOS / StarryOS facade
+ax-task <-------- ax-runtime --------> ArceOS / Starry facade
    ^                 |
    | native API      +-------------> ax-std / axlibc
-   +------ ax-log / ax-display / ax-input
+   +------ ax-log / ax-graphics / ax-input
 
 Axvisor ordinary state ----------> std::sync
 Axvisor special contexts --------> ax_std::os::arceos::sync
@@ -56,9 +56,9 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - ArceOS API、POSIX API、`ax-std` 和 `axlibc` 使用 `ax-runtime::sync`。
 - Axvisor 普通任务状态使用真实 `std::sync`；IRQ、guest-entry 和 no-preempt 路径使用
   `ax_std::os::arceos::sync`。
-- `ax-log`、`ax-display`、`ax-input` 属于 ArceOS 内部基础模块，可直接使用
+- `ax-log`、`ax-graphics`、`ax-input` 属于 ArceOS 内部基础模块，可直接使用
   `ax-task::sync` native API。
-- 为解除真实依赖环，`ax-hal`、`ax-mm`、`ax-ipi` 等比 `ax-task` 更低的模块可使用
+- 为解除真实依赖环，`ax-irq`、`ax-mm` 等比 `ax-task` 更低的模块可使用
   `ax-sync`。新增例外必须以 `cargo metadata` 证明依赖环，并在设计材料中记录理由与
   复核范围。
 - 不允许 `ax-kspin`、`ax-kernel-guard`、`ax-lockdep` 或第一方 crates.io `spin`
@@ -76,11 +76,11 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - `lockdep`：lock class、依赖图、task held-lock stack、trace 与诊断；
 - `bridge`：只供 `ax-runtime` 调用的非泛型 external-layout 事务。
 
-`bridge` 不是第二套实现。native 锁和 external `ax-sync` wrapper 必须调用同一组内部算法。
-native 路径直接使用本 crate 拥有的布局；bridge 路径把 `ax-sync` 的固定原子字段借用为
-external layout view。禁止 bridge 复制 owner、waiter、grant、donation 或 wake 状态。
+原生锁和经 `ax-sync` 绑定的锁调用同一组内部算法。两种互斥锁都使用 `ax-task` 定义的
+`MutexStorage`，其中的 `PiMutexCore` 和等待序号始终一起借用。自旋锁和读写锁仍借用各自的原子锁字。
+禁止 bridge 复制 owner、waiter、grant、donation 或 wake 状态。
 
-`ax-task` 不直接访问 `ax-hal`。IRQ、preempt、current-thread、scheduler entry、硬中断状态
+`ax-task` 不直接访问 `ax-irq`。IRQ、preempt、current-thread、scheduler entry、硬中断状态
 以及 lockdep 紧急诊断输出继续通过 `TaskRuntime` 能力边界取得。这样 native 锁属于调度层，
 但具体 OS/架构实现仍由 runtime 提供，Cargo 依赖方向不反转。
 
@@ -95,7 +95,7 @@ context capability 必须区分两种 IRQ 所有权：raw local-IRQ save/restore
 `ax-sync` 只拥有 OS 无关 wrapper 所必需的表示与 Rust API：
 
 - 泛型数据 `T`；
-- 固定布局的原子锁状态与 lock metadata；
+- 各锁族的内联存储与锁类元数据；
 - `Deref`/`DerefMut`、RAII guard 和 guard 的 `Drop`；
 - provider 返回的固定布局 `ContextState`；其中 preempt token 与 raw local-IRQ state
   分占两个机器字，不能合并、复用或互相充当无效值；
@@ -116,7 +116,7 @@ task-owned 状态，直接调整接口并迁移调用方；不得为兼容保留
 
 ### 4.1 组件声明最低能力，最终程序绑定实现
 
-`components/ax-sync` 默认不启用任何锁族。库按实际调用显式启用并重导出所需接口；
+`components/sync/ax-sync` 默认不启用任何锁族。库按实际调用显式启用并重导出所需接口；
 不得在库内替最终程序绑定实现。相同接口在一次最终链接中只绑定一次。若实现来自
 独立的包，最终程序用 `use provider_crate as _;` 让它参与链接。没有弱默认实现。
 
@@ -156,7 +156,7 @@ Cargo 合并 feature 只扩展可用 API，不改变锁布局、方法表、链�
 
 ### 4.2 锁对象与每次获取的状态
 
-各族的内联存储分别按原生 PI 状态、独占锁字和读写状态字确定容量，不给自旋锁附加等待树。
+互斥锁为后端预留一段不透明的内联空间。自旋锁和读写锁分别只预留独占锁字和读写状态字。
 原生 `const new` 可直接使用。0.5 后端的动态对象用 `new_initialized`，静态对象在发布前
 独占调用 `init_backend`，写入真实的 `INIT` 后才标记就绪。重复预热不得覆盖活对象；
 未预热时 try 失败、查询返回 false、阻塞获取报告错误。销毁时只析构已初始化对象一次。
@@ -235,8 +235,18 @@ try 失败、lockdep 诊断 panic 或部分获取 unwind 时，pending RAII 状�
 7. release、claim、cancel、waiter 注册和 drop 不分配；
 8. drop 只在 waiter tree 为空且没有可达 lock reference 时销毁 external storage。
 
-native mutex 与 `ax-sync` wrapper 的字段可以位于不同对象，但算法、状态转换和顺序必须
-共享同一实现。`ax-sync` 只能承载 external 固定布局，不能重新实现 PI fast path 或 claim。
+使用 `ax_sync::Mutex` 时，锁本身拥有存储的生命周期，`ax-task` 拥有 PI 表示和算法。
+`ax-sync` 保留 8 字节对齐的空间，32 位目标为 48 字节，64 位目标为 72 字节。
+`ax-runtime` 在编译期检查整个 `ax_task::runtime::sync::MutexStorage` 的大小和对齐，
+每次操作都按同一类型借用这段空间。元数据继续使用 `core` 的指针和 32 位原子类型。
+需要宽原子兼容实现的目标只在实际持有 PI 状态的 `ax-task` 选择实现。
+
+全零是这个后端的有效初态。持有者、代次和等待序号均为零，等待树尚未初始化。
+更改字段或原子实现时必须重新核实这一点，容量检查无法证明初值有效。
+静态锁在发布前就满足初态，无需首次加锁时分配或等待初始化。原有的等待树仍在竞争时
+按需构造，由就绪标记的 Release 写入和 Acquire 读取发布。最后一次独占析构通过
+`PiMutexCore::drop` 回收已初始化的等待树。宿主测试绑定只使用一个独立的机器字作为线程标识，
+分配耗尽时拒绝复用。以上绑定都不能与需要显式预热的后端混用。
 
 POSIX pthread 因 C ABI 无法保存 Rust guard，只能经专用 wrapper 泄漏 guard，并调用隐藏
 的 `unsafe force_unlock`；该路径仍须验证当前 task 是 owner。
@@ -323,7 +333,7 @@ provider。未链接 provider 的独立 wrapper 测试只验证布局、RAII 类
 
 - OS 无关组件使用 `ax-sync`；允许阻塞的状态声明 `mutex`，由原生运行时提供 PI，IRQ/短临界区使用明确的
   spin 获取策略。
-- StarryOS 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
+- Starry 常规路径使用 `crate::sync`。第三方探针的私有适配见第 5.4 节。
   DRM 的宿主测试使用 `ax-sync` 的宿主提供方。业务代码不能穿透 `ax-task::sync::bridge`。
 - `ax-std`、ArceOS API 和 POSIX API 只使用 `ax-runtime::sync`。
 - Axvisor 普通路径使用 `std::sync`，特殊路径使用 `ax_std::os::arceos::sync`。
@@ -387,8 +397,8 @@ task identity、runtime capability 和固定 external ABI 仍由本项目边界�
   generation、防丢唤醒、非分配 fast/slow path 与 drop；
 - lockdep 递归、反向锁序、subclass、sleep-in-atomic 和 panic rollback；
 - `cargo fmt`、三 OS 目标 clippy、rustdoc 和 `sync-lint`；
-- `components/ax-task/tests/` 的分层、活跃调度状态和有界 IRQ 契约测试；
-- StarryOS 四架构 QEMU 与 Axvisor 四架构 build/smoke；
+- `components/runtime/ax-task/tests/` 的分层、活跃调度状态和有界 IRQ 契约测试；
+- Starry 四架构 QEMU 与 Axvisor 四架构 build/smoke；
 - 与 `dev` 相同命令的耗时对比，明显变慢视为实现缺陷，不能用 timeout 或轮询兜底。
 
 ## 12. 非目标

@@ -26,6 +26,14 @@ impl DriverGeneric for MockIntc {
 }
 
 impl Interface for MockIntc {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        if hwirq == self.hwirq {
+            Ok(())
+        } else {
+            Err(IrqError::InvalidIrq)
+        }
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         if irq_prop.is_empty() {
             return Err(IrqError::InvalidIrq);
@@ -105,7 +113,12 @@ fn rdif_intc_wrapper_translates_domains_and_configures_matching_routes() {
         Err(IrqError::InvalidIrq)
     );
 
-    intc.set_enabled(HwIrq(5), true).unwrap();
+    let irq = IrqId::new(IrqDomainId(11), HwIrq(5));
+    assert_eq!(
+        intc.set_enabled(IrqId::new(IrqDomainId(12), HwIrq(5)), true),
+        Err(IrqError::InvalidIrq)
+    );
+    intc.set_enabled(irq, true).unwrap();
     assert_eq!(
         intc.typed_ref::<MockIntc>().unwrap().enabled_call,
         Some((HwIrq(5), true))

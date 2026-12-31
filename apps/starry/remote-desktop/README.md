@@ -1,6 +1,6 @@
 # remote-desktop
 
-A headless remote desktop on StarryOS with no GPU device. Xvnc (TigerVNC) is an
+A headless remote desktop on Starry with no GPU device. Xvnc (TigerVNC) is an
 X server whose framebuffer lives in RAM - no `/dev/dri`, no DRM/KMS, no GPU - and
 which speaks VNC directly on its RFB port. A window manager (twm) and terminal
 (xterm) render into that software framebuffer; QEMU forwards a host port to the
@@ -8,7 +8,7 @@ guest's Xvnc, so the whole desktop is reached remotely over the network while
 every pixel is rasterized on the CPU.
 
 Xvnc is used instead of `Xvfb + x11vnc` on purpose: x11vnc connects to the X
-server as a client (`XOpenDisplay`), which fails on StarryOS even though other X
+server as a client (`XOpenDisplay`), which fails on Starry even though other X
 clients (xsetroot) connect fine over the same socket. Xvnc has no such client
 step - it *is* the X server and the VNC server in one process - so the whole
 pipeline is a single software process with no separate display connection.

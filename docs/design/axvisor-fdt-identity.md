@@ -1,6 +1,6 @@
 # Axvisor 宿主与客户机设备树身份
 
-本文定义宿主资源与客户机固件节点的对应规则。实现位于 `virtualization/axvm/src/boot/fdt/core/`，资源归属仍由既有设备图和 VM 配置决定；phandle 转换不新增资源分配权限。本次修改需要在合入前接受虚拟化领域设计审查。
+本文定义宿主资源与客户机固件节点的对应规则。实现位于 `components/virtualization/axvm/src/boot/fdt/core/`，资源归属仍由既有设备图和 VM 配置决定；phandle 转换不新增资源分配权限。本次修改需要在合入前接受虚拟化领域设计审查。
 
 以下带日期、提交号和 `--test-case smoke` 的命令是当时的验证记录，保留原样。当前仓库已迁移选择器：AArch64 的对应双客户机 shell/block 检查为 `qemu/aarch64/general/shell-and-block`，RISC-V 为 `qemu/riscv64/smoke/shell-and-block`；复验应使用这两个完整路径，旧命令不再是当前执行入口。
 
@@ -16,7 +16,7 @@ DTSpec v0.3 的 [phandle 定义](https://devicetree-specification.readthedocs.io
 
 `resolve_projected_passthrough()` 按同一份路径集合计算中断路由与映射。两项校验都成功后才更新虚拟机配置。RISC-V 的 `GuestFdtPolicy` 要求物理 IRQ 和 MMIO 都有宿主 DTB 依据。`PassthroughFirmware::interrupts()` 按设备路径从宿主树解析中断，`decode_external_source()` 根据控制器类型校验说明符。PLIC 只接受一个源号，APLIC 还要求第二个单元指定触发方式。控制器类型与说明符不符时，虚拟机创建失败。
 
-客户机的单单元说明符无法表达 APLIC 的触发方式。`validate_guest_plic_sources()` 要求客户机引用已启用的 PLIC，源号在 `1..=riscv,ndev` 内，且与宿主源号逐项一致。`PassthroughFirmware::mappings()` 还会核对两棵树中对应设备的寄存器和 PCI 窗口，拒绝不一致的物理映射。
+客户机的单单元说明符无法表达 APLIC 的触发方式。`validate_guest_plic_sources()` 要求客户机引用已启用的 PLIC，源号在 `1..=riscv,ndev` 内，且与宿主源号逐项一致。发布前通过 `guest_plic_controller()` 确认客户机只有一个启用的 PLIC，避免不同父节点上的同号来源被合并。`PassthroughFirmware::mappings()` 还会核对两棵树中对应设备的寄存器和 PCI 窗口，拒绝不一致的物理映射。
 
 物理匹配复用 `device::owns_device_resources()` 的资源判定。只有携带非空 `reg`、`ranges`、`interrupts` 或 `interrupts-extended` 的节点才进入该匹配，`/aliases` 等客户机独有描述节点不要求存在宿主同路径。`/cpus` 及其子节点描述客户机执行拓扑，由机器模型处理，不参与物理 IRQ 路径匹配。即使直通选择根节点，超额分配时合成的 CPU 节点也无需对应宿主节点。
 

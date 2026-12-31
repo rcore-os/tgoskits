@@ -5,7 +5,7 @@ sidebar_label: "概述"
 
 # axbuild 概述
 
-`scripts/axbuild` 是 TGOSKits 的统一构建、运行和测试引擎。用户通过 `cargo xtask` 选择 ArceOS、StarryOS 或 Axvisor，axbuild 负责解析请求、装配 Cargo/ostool 配置、准备镜像和测试资产，再调用 ostool 执行 Cargo、QEMU、U-Boot 或远程板卡流程。
+`tools/axbuild` 是 TGOSKits 的统一构建、运行和测试引擎。用户通过 `cargo xtask` 选择 ArceOS、Starry 或 Axvisor，axbuild 负责解析请求、装配 Cargo/ostool 配置、准备镜像和测试资产，再调用 ostool 执行 Cargo、QEMU、U-Boot 或远程板卡流程。
 
 可以把 axbuild 理解成命令和底层工具之间的调度器：它把用户通过 `cargo xtask` 做出的选择整理成 Cargo 和 ostool 能理解的参数，再启动编译、QEMU、U-Boot 或板卡流程。第一次上手可以先分清“构建配置决定编译什么”和“运行配置决定怎样启动”。
 
@@ -22,7 +22,7 @@ flowchart LR
     PARSE --> CONTEXT["AppContext + ResolvedRequest"]
     CONTEXT --> SYSTEM{"系统或工具"}
     SYSTEM --> ARCEOS["ArceOS"]
-    SYSTEM --> STARRY["StarryOS"]
+    SYSTEM --> STARRY["Starry"]
     SYSTEM --> AXVISOR["Axvisor"]
     SYSTEM --> TOOLS["test / ktest / clippy / image / board / axbt"]
     ARCEOS --> OSTOOL["ostool"]
@@ -44,7 +44,7 @@ cargo xtask arceos qemu --target riscv64gc-unknown-none-elf
 3. axbuild 确定应用、目标和启用的特性，准备 Cargo 构建配置并编译出可执行文件；
 4. axbuild 读取该目标的 QEMU 运行配置并调用 ostool 启动 QEMU。
 
-`xtask/src/main.rs` 只负责进入 `axbuild::run()` 并映射退出状态。clap 命令定义和入口分派位于 `scripts/axbuild/src/cli/mod.rs`，三套系统的执行入口分别位于 `arceos/mod.rs`、`starry/mod.rs` 和 `axvisor/mod.rs`。
+`tools/xtask/src/main.rs` 只负责进入 `axbuild::run()` 并映射退出状态。clap 命令定义和入口分派位于 `tools/axbuild/src/cli/mod.rs`，三套系统的执行入口分别位于 `arceos/mod.rs`、`starry/mod.rs` 和 `axvisor/mod.rs`。
 
 ## 2. 配置职责
 
@@ -81,7 +81,7 @@ ArceOS 的 Build Config 可以在根级显式设置 `to_bin = true`。axbuild �
 源码目录按“请求解析、构建装配、系统流程、通用运行基础设施”分层。修改问题时，应先找负责这类行为的模块，而不是在调用方重复补丁。
 
 ```text
-scripts/axbuild/src/
+tools/axbuild/src/
 ├── lib.rs                 # 模块声明与公开入口转发
 ├── cli/                   # CLI 类型、clap 命令定义与分派
 ├── context/               # arch/target、workspace、Snapshot、请求解析
@@ -107,7 +107,7 @@ scripts/axbuild/src/
 - `rootfs/qemu` 处理 QEMU rootfs drive 选择与 `RootfsWritePolicy` 写入策略。
 - `image/storage.rs` 是 managed rootfs 的统一存储和拉取入口。
 
-固件路径由镜像存储、QEMU TOML 或具体设备流程提供；`scripts/axbuild/src/` 中的运行模块只消费这些已解析的路径。
+固件路径由镜像存储、QEMU TOML 或具体设备流程提供；`tools/axbuild/src/` 中的运行模块只消费这些已解析的路径。
 
 ## 4. 系统职责
 
@@ -116,7 +116,7 @@ scripts/axbuild/src/
 | 系统 | 构建单元 | 默认架构 | 专属配置 | 运行资产 |
 | --- | --- | --- | --- | --- |
 | ArceOS | 一个 workspace app；也支持 `app-c` | aarch64 | `package`、可选 `app-c` | 默认 QEMU 使用新建 FAT32 镜像 |
-| StarryOS | `starryos` 内核 | riscv64 | board target、可选 `.its` | managed Alpine rootfs、AXBT map、可选 uImage |
+| Starry | `starry` 内核 | riscv64 | board target、可选 `.its` | managed Alpine rootfs、AXBT map、可选 uImage |
 | Axvisor | `axvisor` 内核 + VM 配置列表（可以为空）| aarch64 | `vm_configs`、x86 `vmx`/`svm` | managed/VM 推导 rootfs、guest 镜像和 firmware |
 
 三者共享命令风格和底层基础设施，但各系统的子命令、参数与配置结构由各自模块定义；使用时应以 `cargo xtask <系统> --help` 和对应系统的文档为准，不能把某一系统的参数直接套到另一系统。

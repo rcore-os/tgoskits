@@ -28,6 +28,7 @@ typedef void (*shared_read_fn)(const void *, size_t, void *);
 typedef int (*write_shared_fn)(struct ivshmem *, uint32_t, uint32_t, int32_t,
                                shared_write_fn, void *);
 typedef int (*read_shared_fn)(struct ivshmem *, int32_t, shared_read_fn, void *);
+typedef int (*set_notify_fn)(struct ivshmem *, int);
 typedef int (*close_fn)(struct ivshmem *);
 
 static const open_fn exported_open = ivshmem_open;
@@ -37,6 +38,7 @@ static const send_fn exported_send = ivshmem_send;
 static const recv_fn exported_recv = ivshmem_recv;
 static const write_shared_fn exported_write_shared = ivshmem_write_shared;
 static const read_shared_fn exported_read_shared = ivshmem_read_shared;
+static const set_notify_fn exported_set_notify = ivshmem_set_notify;
 static const close_fn exported_close = ivshmem_close;
 
 static int expect(int actual, int expected, const char *operation)
@@ -62,6 +64,7 @@ int main(void)
     (void)exported_recv;
     (void)exported_write_shared;
     (void)exported_read_shared;
+    (void)exported_set_notify;
     (void)exported_close;
 
     failed |= expect(ivshmem_open(NULL), -EINVAL, "ivshmem_open(NULL)");
@@ -83,6 +86,8 @@ int main(void)
                      "ivshmem_send(..., timeout=-1)");
     failed |= expect(ivshmem_recv(NULL, &byte, 1, IVSHMEM_MAX_TIMEOUT_MS + 1),
                      -EINVAL, "ivshmem_recv(..., timeout>max)");
+    failed |= expect(ivshmem_set_notify(NULL, 0), -EINVAL,
+                     "ivshmem_set_notify(NULL)");
     failed |= expect(ivshmem_close(NULL), -EINVAL, "ivshmem_close(NULL)");
 
     handle = (struct ivshmem *)(uintptr_t)1;
