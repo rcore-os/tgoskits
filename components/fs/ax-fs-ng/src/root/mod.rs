@@ -139,6 +139,19 @@ pub fn root_block_identity() -> Option<RootBlockIdentity> {
     Some(identity.as_ref().clone())
 }
 
+/// Checks the physical disk behind the published root against the platform's
+/// handoff binding. A memory root or an expired disk handle cannot qualify.
+pub fn block_handoff_supported(device_id: u64) -> bool {
+    let handle = {
+        let stage = ROOT_STAGE.lock_irqsave();
+        let RootStage::Block(root) = &*stage else {
+            return false;
+        };
+        root.handle.upgrade()
+    };
+    handle.is_some_and(|root| BlockRuntime::root_handoff_supported(&root, device_id))
+}
+
 /// Returns the published disk root and that device's own I/O counters.
 pub fn root_block_stats() -> Option<(RootBlockIdentity, crate::BlockIoStats)> {
     let (identity, handle) = {

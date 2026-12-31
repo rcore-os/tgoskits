@@ -37,6 +37,7 @@ qperf = ["net", "ax-driver/nvme", "ax-driver/virtio-net", "ax-driver/virtio-sock
 qperf-metrics = ["starry/qperf-metrics"]
 lockdep = ["starry/lockdep"]
 axtest-coverage = ["starry/axtest-coverage"]
+kexec = ["starry/kexec"]
 
 k230 = [
   "starry/k230-kpu",
@@ -73,12 +74,12 @@ features = ["graphics", "input", "rtc"]
 [[package.metadata.clippy.configurations]]
 name = "aarch64-platform"
 target = "aarch64-unknown-none-softfloat"
-features = ["graphics", "input", "rtc"]
+features = ["graphics", "input", "rtc", "kexec"]
 
 [[package.metadata.clippy.configurations]]
 name = "riscv64gc-platform"
 target = "riscv64gc-unknown-none-elf"
-features = ["graphics", "input", "rtc"]
+features = ["graphics", "input", "rtc", "kexec"]
 
 [[package.metadata.clippy.configurations]]
 name = "loongarch64-platform"

@@ -293,13 +293,19 @@ jobs:
           CHECK_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
+          report="${RUNNER_TEMP}/performance-report/${CHECK_ID}.md"
           python3 tools/ci/ci_perf_report.py \
             --check-id "${CHECK_ID}" \
             --check-name "${CHECK_NAME}" \
             --log "${RUNNER_TEMP}/reusable-command.log" \
-            --output "${RUNNER_TEMP}/performance-report/${CHECK_ID}.md" \
-            --json-output "${RUNNER_TEMP}/performance-report/${CHECK_ID}.json"
-          report="${RUNNER_TEMP}/performance-report/${CHECK_ID}.md"
+            --output "$report" \
+            --json-output "${RUNNER_TEMP}/performance-report/${CHECK_ID}.json" || {
+              # Publication can fail after the diagnostic tables have been written.
+              if [[ -s "$report" ]]; then
+                cat "$report" >> "${GITHUB_STEP_SUMMARY}"
+              fi
+              exit 1
+            }
           if [[ "${STARRY_COMPARISON:-}" == true ]]; then
             tee -a "${GITHUB_STEP_SUMMARY}" < "$report"
           else

@@ -38,6 +38,16 @@ use ax_sync::RawSpinLock;
 pub use self::aspace::RootEntryShare;
 #[cfg(target_arch = "aarch64")]
 pub use self::dma_memory::LoanablePages;
+/// Test-only entrypoint invoked by the ArceOS `paging` kernel test batch.
+///
+/// This item exists solely to let the cross-crate `arceos-cpu-tests` `paging`
+/// suite drive real kernel virtual allocation regressions. It is gated behind
+/// the opt-in `fault-injection` feature and hidden from docs, but enabling that
+/// feature on a normal or `--all-features` build does compile it. Do not rely
+/// on this symbol in production code; it is not part of the supported API.
+#[cfg(all(feature = "fault-injection", not(doc)))]
+#[doc(hidden)]
+pub use self::kernel_alloc::kernel_tests::run_kernel_virtual_paging_tests;
 pub use self::{
     aspace::AddrSpace,
     dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
