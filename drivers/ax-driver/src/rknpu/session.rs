@@ -75,7 +75,139 @@ pub(super) struct Session {
     registrations: Vec<Registration>,
     snapshot_storage: Vec<Arc<RegisteredBuffer>>,
     inflight: Option<InFlight>,
+    binds: BindAdmission,
     stats: Arc<SessionStats>,
+}
+
+/// Binds, registers, and tears down any unaccepted mapping on `Session` without
+/// holding the session lock across binding or external destructors.
+pub(super) fn register_mapping_with(
+    session: &Mutex<Session>,
+    bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>,
+) -> Result<Arc<RegisteredBuffer>, Error> {
+    run_bind_and_register(
+        session,
+        Session::begin_bind,
+        Session::register_bound,
+        Session::finish_bind,
+        bind,
+    )
+}
+
+fn run_bind_and_register<S, V>(
+    session: &Mutex<S>,
+    begin: fn(&mut S) -> Result<DeviceDma, Error>,
+    register: fn(
+        &mut S,
+        &mut Option<DmaMapping>,
+        &mut Vec<Arc<RegisteredBuffer>>,
+    ) -> Result<V, Error>,
+    finish: fn(&mut S, Option<&str>),
+    bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>,
+) -> Result<V, Error> {
+    let dma = begin(&mut *session.try_lock().ok_or(Error::Busy)?)?;
+    // Declare the guard first so unwind always tears down any owned mapping
+    // before releasing the pending-bind exclusion and quarantining the session.
+    let mut guard = BindGuard {
+        session,
+        active: true,
+        quarantine_reason: Some("binding panicked before registration"),
+        finish,
+    };
+    let mut mapping = match bind(&dma) {
+        Ok(mapping) => Some(mapping),
+        Err(error) => {
+            guard.quarantine_reason = matches!(error, DmaAccessError::Dma(DmaError::UnmapFailed))
+                .then_some("binding rollback failed");
+            drop(guard);
+            return Err(access_error(error));
+        }
+    };
+    let mut snapshot = Vec::new();
+    // Only short admission checks, registration, and metadata queries can hold
+    // `session` while `binds.pending > 0`, so blocking here cannot wait on a
+    // hardware submission or re-enter the backing mutex.
+    let register_result = {
+        let mut state = session.lock();
+        let result = register(&mut state, &mut mapping, &mut snapshot);
+        if result.is_ok() && mapping.is_none() {
+            // Publish the new REG_LIVE entry before clearing binds.pending.
+            finish(&mut state, None);
+            guard.active = false;
+        }
+        result
+    };
+    // Drop temporary snapshot references outside the session lock.
+    drop(snapshot);
+    if mapping.is_none() {
+        return register_result;
+    }
+    // Either registration rejected the candidate or reused an existing entry;
+    // tear down the leftover mapping outside the lock while binds.pending still
+    // blocks raw submissions.
+    let gate = mapping.as_ref().map(DmaMapping::quarantine_handle);
+    let was_quarantined = gate.as_ref().is_some_and(BackingQuarantine::is_quarantined);
+    drop(mapping);
+    let newly_quarantined =
+        !was_quarantined && gate.as_ref().is_some_and(BackingQuarantine::is_quarantined);
+    guard.quarantine_reason = newly_quarantined.then_some("rejected binding teardown failed");
+    drop(guard);
+    if newly_quarantined {
+        return Err(Error::Quarantined);
+    }
+    register_result
+}
+
+struct BindGuard<'a, S> {
+    session: &'a Mutex<S>,
+    active: bool,
+    quarantine_reason: Option<&'static str>,
+    finish: fn(&mut S, Option<&str>),
+}
+
+impl<S> Drop for BindGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.active {
+            (self.finish)(&mut *self.session.lock(), self.quarantine_reason);
+        }
+    }
+}
+
+/// Shared admission state excluding raw submission while bindings install,
+/// await registration, or tear down outside the session lock.
+#[derive(Default)]
+struct BindAdmission {
+    pending: usize,
+    quarantined: bool,
+}
+
+impl BindAdmission {
+    fn check_submit(&self) -> Result<(), Error> {
+        if self.quarantined {
+            return Err(Error::Quarantined);
+        }
+        if self.pending != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self) -> Result<(), Error> {
+        if self.quarantined {
+            return Err(Error::Quarantined);
+        }
+        let next = self.pending.checked_add(1).ok_or(Error::Busy)?;
+        self.pending = next;
+        Ok(())
+    }
+
+    fn finish(&mut self, quarantine: bool) {
+        if quarantine {
+            self.quarantined = true;
+        }
+        debug_assert!(self.pending > 0);
+        self.pending = self.pending.saturating_sub(1);
+    }
 }
 
 impl RegisteredBuffer {
@@ -142,12 +274,18 @@ impl Session {
             registrations: Vec::new(),
             snapshot_storage: Vec::new(),
             inflight: None,
+            binds: BindAdmission::default(),
             stats: Arc::try_new(SessionStats::default()).map_err(|_| DmaError::NoMemory)?,
         })
     }
 
+    pub(super) fn check_submit_admission(&mut self) -> Result<(), Error> {
+        self.check_admission()?;
+        self.binds.check_submit()
+    }
+
     pub(super) fn check_admission(&mut self) -> Result<(), Error> {
-        if self.pool.is_closed() {
+        if self.pool.is_closed() || self.binds.quarantined {
             return Err(Error::Quarantined);
         }
         self.check_iommu()?;
@@ -155,6 +293,28 @@ impl Session {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    fn begin_bind(&mut self) -> Result<DeviceDma, Error> {
+        self.check_admission()?;
+        self.binds.begin()?;
+        Ok(self.dma.clone())
+    }
+
+    fn register_bound(
+        &mut self,
+        mapping: &mut Option<DmaMapping>,
+        snapshot: &mut Vec<Arc<RegisteredBuffer>>,
+    ) -> Result<Arc<RegisteredBuffer>, Error> {
+        self.check_admission()?;
+        self.register(mapping, snapshot)
+    }
+
+    fn finish_bind(&mut self, quarantine_reason: Option<&str>) {
+        if let Some(reason) = quarantine_reason {
+            self.quarantine(reason);
+        }
+        self.binds.finish(quarantine_reason.is_some());
     }
 
     pub(super) fn register(
@@ -231,6 +391,7 @@ impl Session {
         tasks: &mut [RknpuTask],
         snapshot: &mut Vec<Arc<RegisteredBuffer>>,
     ) -> Result<(), Error> {
+        self.binds.check_submit()?;
         snapshot_registrations(&mut self.registrations, snapshot)?;
         self.check_iommu()?;
         let prepared = self
@@ -379,6 +540,7 @@ impl Session {
     }
 
     fn quarantine(&mut self, reason: &str) {
+        self.binds.quarantined = true;
         if self.pool.is_closed() {
             return;
         }
@@ -535,7 +697,134 @@ fn submission_error(error: RknpuError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
+
+    #[test]
+    fn bind_and_register_excludes_submit_without_holding_lock() {
+        type RegisterFn = fn(
+            &mut BindAdmission,
+            &mut Option<DmaMapping>,
+            &mut Vec<Arc<RegisteredBuffer>>,
+        ) -> Result<(), Error>;
+        let cases: [(RegisterFn, bool, bool); 3] = [
+            (accept_binding, false, false),
+            (reuse_binding, false, true),
+            (reject_binding, true, true),
+        ];
+        for (register, expect_err, expect_drop) in cases {
+            let binds = Arc::new(Mutex::new_initialized(BindAdmission::default()));
+            let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+            let bind_saw_unlocked = Arc::new(AtomicU8::new(0));
+            let drop_saw_unlocked = Arc::new(AtomicU8::new(0));
+
+            let result = run_bind_and_register(
+                &binds,
+                begin_admission,
+                register,
+                finish_admission,
+                |_dma| {
+                    let state = binds.try_lock().expect("bind must not hold session lock");
+                    assert!(matches!(state.check_submit(), Err(Error::Busy)));
+                    bind_saw_unlocked.store(1, Ordering::Release);
+                    drop(state);
+
+                    let binds_for_drop = binds.clone();
+                    let drop_flag = drop_saw_unlocked.clone();
+                    let mapping = test_mapping_with_drop(&gate, move || {
+                        let state = binds_for_drop
+                            .try_lock()
+                            .expect("rejected mapping teardown must not hold session lock");
+                        assert!(matches!(state.check_submit(), Err(Error::Busy)));
+                        drop_flag.store(1, Ordering::Release);
+                    });
+                    Ok(mapping)
+                },
+            );
+
+            assert_eq!(bind_saw_unlocked.load(Ordering::Acquire), 1);
+            assert_eq!(result.is_err(), expect_err);
+            assert_eq!(
+                drop_saw_unlocked.load(Ordering::Acquire),
+                u8::from(expect_drop)
+            );
+            let state = binds.lock();
+            assert_eq!(state.pending, 0);
+            assert!(!state.quarantined);
+            assert!(state.check_submit().is_ok());
+        }
+    }
+
+    #[test]
+    fn bind_and_register_quarantines_unconfirmed_failures_and_unwind() {
+        let clean_fail = Mutex::new_initialized(BindAdmission::default());
+        let err = run_bind_and_register(
+            &clean_fail,
+            begin_admission,
+            accept_binding,
+            finish_admission,
+            |_| Err(DmaAccessError::Dma(DmaError::NoMemory)),
+        );
+        assert!(matches!(err, Err(Error::NoMemory)));
+        let state = clean_fail.lock();
+        assert_eq!(state.pending, 0);
+        assert!(!state.quarantined);
+        assert!(state.check_submit().is_ok());
+        drop(state);
+
+        let teardown_fail = Mutex::new_initialized(BindAdmission::default());
+        let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let drop_handle = test_quarantine_handle(&gate);
+        let err = run_bind_and_register(
+            &teardown_fail,
+            begin_admission,
+            reject_binding,
+            finish_admission,
+            |_| {
+                Ok(test_mapping_with_drop(&gate, move || {
+                    drop_handle.quarantine();
+                }))
+            },
+        );
+        assert!(matches!(err, Err(Error::Quarantined)));
+        let state = teardown_fail.lock();
+        assert_eq!(state.pending, 0);
+        assert!(state.quarantined);
+        assert!(matches!(state.check_submit(), Err(Error::Quarantined)));
+        drop(state);
+
+        let rollback_fail = Mutex::new_initialized(BindAdmission::default());
+        let err = run_bind_and_register(
+            &rollback_fail,
+            begin_admission,
+            accept_binding,
+            finish_admission,
+            |_| Err(DmaAccessError::Dma(DmaError::UnmapFailed)),
+        );
+        assert!(matches!(err, Err(Error::Quarantined)));
+        let state = rollback_fail.lock();
+        assert_eq!(state.pending, 0);
+        assert!(state.quarantined);
+        drop(state);
+
+        let panicked = Mutex::new_initialized(BindAdmission::default());
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = run_bind_and_register(
+                &panicked,
+                begin_admission,
+                accept_binding,
+                finish_admission,
+                |_| panic!("injected bind panic"),
+            );
+        }));
+        assert!(outcome.is_err());
+        let state = panicked.lock();
+        assert_eq!(state.pending, 0);
+        assert!(state.quarantined);
+    }
 
     #[test]
     fn expired_weak_view_is_not_pruned_before_address_teardown() {
@@ -607,13 +896,111 @@ mod tests {
         assert!(released_gate.try_cpu_access().is_ok());
     }
 
+    fn begin_admission(state: &mut BindAdmission) -> Result<DeviceDma, Error> {
+        state.begin()?;
+        Ok(test_device())
+    }
+
+    fn accept_binding(
+        state: &mut BindAdmission,
+        mapping: &mut Option<DmaMapping>,
+        _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
+    ) -> Result<(), Error> {
+        state.check_submit().or_else(|err| match err {
+            Error::Busy => Ok(()),
+            other => Err(other),
+        })?;
+        let _ = mapping.take();
+        Ok(())
+    }
+
+    fn reuse_binding(
+        _state: &mut BindAdmission,
+        _mapping: &mut Option<DmaMapping>,
+        _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn reject_binding(
+        _state: &mut BindAdmission,
+        _mapping: &mut Option<DmaMapping>,
+        _snapshot: &mut Vec<Arc<RegisteredBuffer>>,
+    ) -> Result<(), Error> {
+        Err(Error::NoMemory)
+    }
+
+    fn finish_admission(state: &mut BindAdmission, quarantine_reason: Option<&str>) {
+        state.finish(quarantine_reason.is_some());
+    }
+
     fn test_quarantine_handle(gate: &Arc<dma_api::DmaMemoryAccess>) -> BackingQuarantine {
+        test_mapping(gate).quarantine_handle()
+    }
+
+    fn test_mapping(gate: &Arc<dma_api::DmaMemoryAccess>) -> DmaMapping {
+        test_mapping_with_drop(gate, || {})
+    }
+
+    fn test_mapping_with_drop(
+        gate: &Arc<dma_api::DmaMemoryAccess>,
+        on_drop: impl FnOnce() + Send + Sync + 'static,
+    ) -> DmaMapping {
+        use dma_api::{CpuAccessModel, CpuMemoryType, DmaMappingBacking};
+        struct Backing {
+            device: DeviceDma,
+            gate: Arc<dma_api::DmaMemoryAccess>,
+            segments: [DmaSegment; 1],
+            on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                if let Some(on_drop) = self.on_drop.take() {
+                    on_drop();
+                }
+            }
+        }
+        // SAFETY: host test model never touches hardware.
+        unsafe impl DmaMappingBacking for Backing {
+            fn device(&self) -> &DeviceDma {
+                &self.device
+            }
+            fn segments(&self) -> &[DmaSegment] {
+                &self.segments
+            }
+            fn direction(&self) -> DmaDirection {
+                RAW_ACCESS
+            }
+            fn cpu_memory_type(&self) -> CpuMemoryType {
+                CpuMemoryType::WriteBack
+            }
+            fn access_model(&self) -> CpuAccessModel {
+                CpuAccessModel::SharedBytes
+            }
+            fn access_gate(&self) -> &Arc<dma_api::DmaMemoryAccess> {
+                &self.gate
+            }
+            unsafe fn sync_for_device(&self, _: DmaDirection) {}
+            unsafe fn sync_for_cpu(&self, _: DmaDirection) {}
+        }
+        let device = test_device();
+        let backing = Box::new(Backing {
+            device: device.clone(),
+            gate: gate.clone(),
+            segments: [DmaSegment::new(
+                DmaAddr::from(0x2000),
+                NonZeroUsize::new(4096).unwrap(),
+            )],
+            on_drop: Some(Box::new(on_drop)),
+        });
+        // SAFETY: host test model never touches hardware.
+        unsafe { DmaMapping::from_backing(&device, backing) }.unwrap()
+    }
+
+    fn test_device() -> DeviceDma {
         use core::num::NonZeroU64;
 
-        use dma_api::{
-            CpuAccessModel, CpuMemoryType, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-            DmaDomainId, DmaMappingBacking, DmaOp,
-        };
+        use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaOp};
         struct DummyOp;
         impl DmaOp for DummyOp {
             fn page_size(&self) -> usize {
@@ -654,51 +1041,11 @@ mod tests {
             fn invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
             fn flush_invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
         }
-        struct Backing {
-            device: DeviceDma,
-            gate: Arc<dma_api::DmaMemoryAccess>,
-            segments: [DmaSegment; 1],
-        }
-        // SAFETY: host test model never touches hardware.
-        unsafe impl DmaMappingBacking for Backing {
-            fn device(&self) -> &DeviceDma {
-                &self.device
-            }
-            fn segments(&self) -> &[DmaSegment] {
-                &self.segments
-            }
-            fn direction(&self) -> DmaDirection {
-                RAW_ACCESS
-            }
-            fn cpu_memory_type(&self) -> CpuMemoryType {
-                CpuMemoryType::WriteBack
-            }
-            fn access_model(&self) -> CpuAccessModel {
-                CpuAccessModel::SharedBytes
-            }
-            fn access_gate(&self) -> &Arc<dma_api::DmaMemoryAccess> {
-                &self.gate
-            }
-            unsafe fn sync_for_device(&self, _: DmaDirection) {}
-            unsafe fn sync_for_cpu(&self, _: DmaDirection) {}
-        }
         let info = DmaDeviceInfo::new(
             DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
             DmaCoherency::Coherent,
             DmaConstraints::new(u32::MAX as u64),
         );
-        let device = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();
-        let backing = Box::new(Backing {
-            device: device.clone(),
-            gate: gate.clone(),
-            segments: [DmaSegment::new(
-                DmaAddr::from(0x2000),
-                NonZeroUsize::new(4096).unwrap(),
-            )],
-        });
-        // SAFETY: host test model never touches hardware.
-        unsafe { DmaMapping::from_backing(&device, backing) }
-            .unwrap()
-            .quarantine_handle()
+        DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap()
     }
 }

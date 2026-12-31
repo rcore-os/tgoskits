@@ -68,12 +68,17 @@ impl DmaBufBacking {
             return Ok((token, NpuRegistration { view, _dma: cached }));
         }
         let dma = Arc::try_new(dma).map_err(|_| VfsError::NoMemory)?;
-        let mapping = self
-            .alloc
-            .buffer
-            .attach_with_owner(&dma, DmaDirection::Bidirectional, self.alloc.clone())
-            .map_err(map_access_error)?;
-        let view = rknpu::register_mapping(mapping).map_err(map_rknpu_error)?;
+        let view = rknpu::register_mapping(|device_dma| {
+            if !equivalent_dma(&dma, device_dma) {
+                return Err(dma_api::DmaAccessError::WrongOwner);
+            }
+            self.alloc.buffer.attach_with_owner(
+                &dma,
+                DmaDirection::Bidirectional,
+                self.alloc.clone(),
+            )
+        })
+        .map_err(map_rknpu_error)?;
         registration.active = Arc::downgrade(&view);
         registration.dma = Arc::downgrade(&dma);
         Ok((token, NpuRegistration { view, _dma: dma }))

@@ -109,15 +109,15 @@ pub fn dma() -> Result<DeviceDma, Error> {
     with_session(|session| Ok(session.dma.clone()))
 }
 
-/// Registers one complete, bidirectional device view. The returned reference
-/// keeps its address registered. Reuse the live registration before binding a
-/// duplicate mapping; a conflicting view is rejected as busy.
-pub fn register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Error> {
-    // Keep temporary references and any rejected mapping outside the session
-    // lock: the last reference can run the backing owner's destructor.
-    let mut mapping = Some(mapping);
-    let mut snapshot = Vec::new();
-    with_session(|session| session.register(&mut mapping, &mut snapshot))
+/// Binds and registers one complete, bidirectional device view while keeping
+/// raw submission admission closed until registration succeeds or any rejected
+/// or reused-candidate mapping finishes tearing down outside the session lock.
+/// The returned reference keeps its address registered.
+pub fn register_mapping(
+    bind: impl FnOnce(&DeviceDma) -> Result<DmaMapping, DmaAccessError>,
+) -> Result<Arc<RegisteredBuffer>, Error> {
+    let session = device_session()?;
+    session::register_mapping_with(&session, bind)
 }
 
 /// Submit a task snapshot for a producer authorized to issue raw DMA commands.
@@ -133,7 +133,7 @@ pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> R
     // Declare before the guard so even unwinding drops the guard first.
     let mut snapshot = Vec::new();
     let mut state = session.try_lock().ok_or(Error::Busy)?;
-    state.check_admission()?;
+    state.check_submit_admission()?;
     state.lend_snapshot_storage(&mut snapshot);
     // SAFETY: the caller authorizes raw access and accounts for unregistered
     // storage; the session retains all registered storage across publication.
