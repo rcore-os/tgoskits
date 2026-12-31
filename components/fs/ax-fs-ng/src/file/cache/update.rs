@@ -10,6 +10,15 @@ pub(super) struct CacheUpdateGuard<'a> {
     io: Option<IoGuard<'a>>,
 }
 
+#[cfg(axtest)]
+impl super::CacheIo {
+    /// Holds the same update exclusion as a cached overwrite while a kernel
+    /// test attempts to publish an already prepared file mapping.
+    pub fn hold_update_for_test(&self) -> impl Drop + '_ {
+        self.shared.lock_for_update()
+    }
+}
+
 impl CacheUpdateGuard<'_> {
     /// Publishes completed bytes before a potentially blocking writeback step.
     /// The caller retains mapping-layout serialization throughout this phase.
