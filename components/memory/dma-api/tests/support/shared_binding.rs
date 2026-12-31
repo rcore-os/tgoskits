@@ -271,8 +271,16 @@ fn failed_shared_release_quarantines_gate_without_clearing_live_leases() {
         pool_b.begin_access(&view, DmaDirection::FromDevice),
         Err(DmaAccessError::Quarantined)
     ));
-    assert!(pool_a.segments(&live_a).is_ok());
-    assert!(pool_b.segments(&live_b).is_ok());
+    assert_eq!(pool_a.stats().active_leases, 1);
+    assert_eq!(pool_b.stats().active_leases, 1);
+    assert!(matches!(
+        pool_a.segments(&live_a),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        pool_b.segments(&live_b),
+        Err(DmaAccessError::Quarantined)
+    ));
 
     // SAFETY: the model performs no hardware DMA.
     unsafe { pool_a.retire_after_stop(&live_a) }.unwrap();
