@@ -997,7 +997,7 @@ fn unpublished_extension_allocation_releases_process() {
         let (reservation, thread) = crate::task::new_test_user_thread(scope_local::Scope::new());
         let retired_process = Arc::downgrade(&thread.proc_data);
         let mm =
-            ax_runtime::thread::TaskAddressSpace::new(ax_cpu::mmu::read_kernel_page_table(), ())
+            ax_runtime::thread::TaskAddressSpace::new(ax_mm::kernel_page_table_root(), ())
                 .unwrap();
         let probe = ThreadAllocationProbe::fail_at(failure).unwrap();
         let result = (|| {

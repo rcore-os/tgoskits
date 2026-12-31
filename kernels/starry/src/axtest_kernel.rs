@@ -27,13 +27,7 @@ fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
     ax_runtime::start_secondary(boot)
 }
 
-static BOOT_KERNEL_ROOT: ax_lazyinit::LazyInit<ax_memory_addr::PhysAddr> =
-    ax_lazyinit::LazyInit::new();
-
 fn init_kernel_test_services() {
-    // Capture the permanent root before any test can leave a user MM
-    // installed on this CPU. A later register read may borrow that MM.
-    BOOT_KERNEL_ROOT.init_once(ax_cpu::mmu::read_kernel_page_table());
     cgroup::init();
     stop_machine::init();
     trap::init_handlers();
