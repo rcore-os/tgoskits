@@ -88,33 +88,14 @@ impl FileLike for EventFd {
             return Err(StarryError::InvalidInput);
         }
 
-        let task = current_user_task();
-        block_on_user(
-            &task,
-            poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                let result = self
-                    .count
-                    .try_update(Ordering::Release, Ordering::Acquire, |count| {
-                        if count > 0 {
-                            let dec = if self.semaphore { 1 } else { count };
-                            Some(count - dec)
-                        } else {
-                            None
-                        }
-                    });
-                match result {
-                    Ok(count) => {
-                        let value = if self.semaphore { 1 } else { count };
-                        // Space is committed even if the userspace copy faults.
-                        self.source.notify(IoEvents::OUT);
-                        dst.write(&value.to_ne_bytes())?;
-                        Ok(size_of::<u64>())
-                    }
-                    Err(_) => Err(crate::StarryError::WouldBlock),
-                }
-            }),
-        )
-        .into_result()?
+        let count = self.update_count(IoEvents::IN, |count| {
+            (count != 0).then(|| if self.semaphore { count - 1 } else { 0 })
+        })?;
+        let value = if self.semaphore { 1 } else { count };
+        // Space is committed even if the userspace copy faults.
+        self.source.notify(IoEvents::OUT);
+        dst.write(&value.to_ne_bytes())?;
+        Ok(size_of::<u64>())
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
@@ -129,23 +110,13 @@ impl FileLike for EventFd {
             return Err(StarryError::InvalidInput);
         }
 
-        let task = current_user_task();
-        block_on_user(
-            &task,
-            poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                // Unlike kernel completions, userspace writes cannot reach
-                // the overflow sentinel. Even a successful zero write emits
-                // the EPOLLIN hint; delivery still rechecks the actual count.
-                self.count
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        count.checked_add(value).filter(|&next| next != u64::MAX)
-                    })
-                    .map_err(|_| StarryError::WouldBlock)?;
-                self.source.notify(IoEvents::IN);
-                Ok(size_of::<u64>())
-            }),
-        )
-        .into_result()?
+        // Unlike kernel completions, userspace writes cannot reach the
+        // overflow sentinel. Even a successful zero write emits EPOLLIN.
+        self.update_count(IoEvents::OUT, |count| {
+            count.checked_add(value).filter(|&next| next != u64::MAX)
+        })?;
+        self.source.notify(IoEvents::IN);
+        Ok(size_of::<u64>())
     }
 
     fn nonblocking(&self) -> bool {
@@ -159,6 +130,29 @@ impl FileLike for EventFd {
 
     fn path(&self) -> Cow<'_, str> {
         "anon_inode:[eventfd]".into()
+    }
+}
+
+impl EventFd {
+    fn update_count(
+        &self,
+        events: IoEvents,
+        update: impl Fn(u64) -> Option<u64>,
+    ) -> StarryResult<u64> {
+        let attempt = || {
+            self.count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, &update)
+                .map_err(|_| StarryError::WouldBlock)
+        };
+        // Only a blocked counter update needs an executor. The wait helper
+        // retries around registration, closing the race with a concurrent I/O.
+        match attempt() {
+            Err(StarryError::WouldBlock) if !self.nonblocking() => {
+                block_on_user(&current_user_task(), poll_io(self, events, false, attempt))
+                    .into_result()?
+            }
+            result => result,
+        }
     }
 }
 

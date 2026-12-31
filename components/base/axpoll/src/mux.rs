@@ -51,6 +51,7 @@ struct Endpoint {
 pub struct Delivery<'a> {
     queue: &'a ReadyQueue,
     id: WatchId,
+    remaining: usize,
     finished: bool,
 }
 
@@ -204,21 +205,12 @@ impl ReadyQueue {
         self.len() == 0
     }
 
-    /// Takes the oldest candidate without holding a lock across revalidation.
+    /// Begin a scan bounded by the current queue length. Each continuation
+    /// completes exactly one candidate before claiming the next one.
     pub fn claim(&self) -> Option<Delivery<'_>> {
         let mut state = self.state.lock();
-        let index = state.head?;
-        state.unlink(index);
-        let slot = &mut state.slots[index];
-        slot.phase = Phase::Claimed { again: false };
-        Some(Delivery {
-            queue: self,
-            id: WatchId {
-                index,
-                generation: slot.generation,
-            },
-            finished: false,
-        })
+        let budget = state.count;
+        state.claim(self, budget)
     }
 
     /// Prepare a direct waiter without allocating until the first pending poll.
@@ -345,30 +337,38 @@ impl ReadyQueue {
     }
 }
 
-impl Delivery<'_> {
+impl<'a> Delivery<'a> {
     /// Identifies the entry to revalidate.
     pub fn id(&self) -> WatchId {
         self.id
     }
 
+    /// Upper bound on further candidates in this scan, excluding this one.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
     /// Completes a successful copy, applying one-shot and trigger policy.
     pub fn commit(mut self) {
-        self.finish(true);
+        let _ = self.finish(true, false);
     }
 
-    /// Rejects a stale snapshot, retaining a racing notification.
-    pub fn discard(mut self) {
-        self.finish(false);
+    /// Commit the copied event and take the next candidate under one lock.
+    pub fn commit_next(mut self) -> Option<Self> {
+        self.finish(true, true)
     }
 
-    fn finish(&mut self, copied: bool) {
+    /// Reject a stale snapshot, retaining a racing notification, and continue.
+    pub fn discard_next(mut self) -> Option<Self> {
+        self.finish(false, true)
+    }
+
+    fn finish(&mut self, copied: bool, advance: bool) -> Option<Delivery<'a>> {
         self.finished = true;
         let mut state = self.queue.state.lock();
-        let Some(slot) = state.lookup(self.id) else {
-            return;
-        };
+        let slot = state.lookup(self.id)?;
         let Phase::Claimed { again } = slot.phase else {
-            return;
+            return None;
         };
         if copied && slot.oneshot {
             slot.phase = Phase::Disabled;
@@ -376,6 +376,11 @@ impl Delivery<'_> {
             state.enqueue(self.id.index, false);
         } else {
             slot.phase = Phase::Idle;
+        }
+        if advance {
+            state.claim(self.queue, self.remaining)
+        } else {
+            None
         }
     }
 }
@@ -423,6 +428,23 @@ impl State {
             self.enqueue(id.index, false);
         }
         wake
+    }
+
+    fn claim<'a>(&mut self, queue: &'a ReadyQueue, budget: usize) -> Option<Delivery<'a>> {
+        let remaining = budget.checked_sub(1)?;
+        let index = self.head?;
+        self.unlink(index);
+        let slot = &mut self.slots[index];
+        slot.phase = Phase::Claimed { again: false };
+        Some(Delivery {
+            queue,
+            id: WatchId {
+                index,
+                generation: slot.generation,
+            },
+            remaining,
+            finished: false,
+        })
     }
 
     fn lookup(&mut self, id: WatchId) -> Option<&mut Slot> {

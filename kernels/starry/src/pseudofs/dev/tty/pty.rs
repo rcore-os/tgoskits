@@ -741,7 +741,7 @@ mod tests {
 
 #[cfg(all(test, axtest))]
 mod lifecycle_tests {
-    use alloc::{sync::Arc, vec::Vec};
+    use alloc::sync::Arc;
     use core::task::Waker;
 
     use axpoll::{IoEvents, Query, Readiness, Role};
@@ -754,7 +754,7 @@ mod lifecycle_tests {
         let master_open = DeviceOpen::new(master.clone(), false).unwrap();
         link.set_slave_locked(false);
         let slave_open = DeviceOpen::new(slave.clone(), false).unwrap();
-        let mut leases = Vec::new();
+        let mut leases = axpoll::Subscriptions::default();
         for _ in 0..2 {
             let mut q = Query::observe(
                 IoEvents::empty(),
@@ -767,7 +767,7 @@ mod lifecycle_tests {
             q.finish().unwrap();
         }
         drop(slave_open);
-        assert_eq!(leases.len(), 2);
+        assert_eq!(leases.iter().count(), 2);
         assert!(leases.iter().all(|lease| lease.was_notified()));
         let input = IoEvents::HUP | IoEvents::IN;
         assert_eq!(master.readiness() & input, IoEvents::HUP);

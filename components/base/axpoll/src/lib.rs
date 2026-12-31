@@ -136,7 +136,7 @@ pub async fn wait_for_ready<T>(
     events: IoEvents,
     mut scan: impl FnMut(&mut Query<'_>) -> Poll<T>,
 ) -> Result<T, ArmError> {
-    let mut subscriptions = Vec::<Subscription>::new();
+    let mut subscriptions = Subscriptions::default();
     let mut owner = None::<Arc<Waker>>;
     poll_fn(move |cx| {
         let mut probe = Query::probe(events);
@@ -246,7 +246,7 @@ pub struct Query<'a> {
     role: Role,
     persistent: bool,
     edge: bool,
-    observer: Option<(Arc<dyn Notify>, &'a mut Vec<Subscription>)>,
+    observer: Option<(Arc<dyn Notify>, &'a mut Subscriptions)>,
     result: Result<(), ArmError>,
 }
 
@@ -270,7 +270,7 @@ impl<'a> Query<'a> {
         role: Role,
         persistent: bool,
         target: Arc<dyn Notify>,
-        subscriptions: &'a mut Vec<Subscription>,
+        subscriptions: &'a mut Subscriptions,
     ) -> Self {
         Self {
             interests,
@@ -344,11 +344,7 @@ impl<'a> Query<'a> {
         if events.is_empty() || self.result.is_err() {
             return;
         }
-        self.result = subscriptions
-            .try_reserve(1)
-            .map_err(|_| ArmError)
-            .and_then(|()| source.subscribe(events, role, target.clone()))
-            .map(|lease| subscriptions.push(lease));
+        self.result = subscriptions.register(|| source.subscribe(events, role, target.clone()));
     }
 
     /// Translate interests for a nested traversal, preserving any arm error.
@@ -372,5 +368,55 @@ impl<'a> Query<'a> {
     /// Check for an allocation failure anywhere in the traversal.
     pub fn finish(self) -> Result<(), ArmError> {
         self.result
+    }
+}
+
+/// Owns the leases collected by a query, keeping the first one inline.
+#[derive(Default)]
+pub struct Subscriptions {
+    first: Option<Subscription>,
+    rest: Vec<Subscription>,
+}
+
+// The inline lease replaces the separate allowance in the epoll watch quota.
+const _: () = assert!(
+    size_of::<Subscriptions>() == size_of::<Vec<Subscription>>() + size_of::<Subscription>()
+);
+
+impl Subscriptions {
+    /// Cancel every lease while retaining overflow capacity for reuse.
+    pub fn clear(&mut self) {
+        self.first = None;
+        self.rest.clear();
+    }
+
+    /// Visit active leases in registration order.
+    pub fn iter(&self) -> impl Iterator<Item = &Subscription> {
+        self.first.iter().chain(&self.rest)
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len == 0 {
+            self.clear();
+        } else {
+            self.rest.truncate(len - 1);
+        }
+    }
+
+    fn register(
+        &mut self,
+        subscribe: impl FnOnce() -> Result<Subscription, ArmError>,
+    ) -> Result<(), ArmError> {
+        if self.first.is_none() {
+            self.first = Some(subscribe()?);
+        } else {
+            self.rest.try_reserve(1).map_err(|_| ArmError)?;
+            self.rest.push(subscribe()?);
+        }
+        Ok(())
     }
 }

@@ -340,7 +340,7 @@ mod tests {
 
 #[cfg(all(test, axtest))]
 mod axtests {
-    use alloc::{sync::Arc, task::Wake, vec::Vec};
+    use alloc::{sync::Arc, task::Wake};
     use core::{
         sync::atomic::{AtomicBool, Ordering},
         task::Waker,
@@ -383,7 +383,7 @@ mod axtests {
 
         let wake = Arc::new(WakeFlag(AtomicBool::new(false)));
         let target = Arc::new(Waker::from(wake.clone()));
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = axpoll::Subscriptions::default();
         let mut arm = |events| {
             subscriptions.clear();
             let mut q = Query::observe(

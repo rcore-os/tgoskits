@@ -10,7 +10,7 @@ use alloc::{
 
 use ax_lazyinit::OnceLock;
 use axpoll::{
-    IoEvents, Query, Role, Subscription,
+    IoEvents, Query, Role, Subscriptions,
     mux::{ReadyQueue, WatchId},
 };
 use bitflags::bitflags;
@@ -75,7 +75,7 @@ struct Watch {
     event: EpollEvent,
     exclusive: bool,
     nested: Option<EpollTopologyLink>,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: Subscriptions,
     _charge: Charge,
 }
 
@@ -131,7 +131,7 @@ impl Epoll {
         }
         let key = (fd, Arc::as_ptr(file).cast::<()>() as usize);
         let mut pins = Pins::default();
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = Subscriptions::default();
         // Declare the rollback owner before both guards. An arm failure
         // must not acquire the accounting mutex during graph teardown.
         let charge;
@@ -170,7 +170,6 @@ impl Epoll {
             links.check_paths(&self.inner, None, &mut pins.nodes)?;
         }
         charge = Charge::new(self.inner.uid)?;
-        let owners = links.reserve_owner()?;
         let mask = event.events | IoEvents::ALWAYS_POLL;
         let edge = flags.contains(EpollFlags::EDGE_TRIGGER);
         let queue = &self.inner.ready;
@@ -189,6 +188,10 @@ impl Epoll {
             .finish()
             .map_err(|_| StarryError::NoMemory)
             .and(snapshot)
+            .and_then(|ready| {
+                links.link(&self.inner, id)?;
+                Ok(ready)
+            })
         {
             Ok(ready) => ready,
             Err(err) => {
@@ -197,9 +200,6 @@ impl Epoll {
             }
         };
 
-        owners
-            .lock()
-            .insert((self.inner.identity(), id), Arc::downgrade(&self.inner));
         if let (Some(child), Some(link)) = (child, &nested) {
             commit_nested_link(&self.inner, &child.inner, link);
         }
@@ -299,7 +299,7 @@ impl Epoll {
         }
         let mut count = 0;
         let mut pins = Pins::default();
-        let result = self.inner.scan(0, &mut pins, |event| {
+        let result = self.inner.scan(0, max_events, &mut pins, |event| {
             match put_event(count, event) {
                 Ok(()) => count += 1,
                 Err(err) if count == 0 => return Err(err),
@@ -400,7 +400,7 @@ impl EpollInner {
     fn probe(&self, q: &mut Query<'_>, depth: u32, pins: &mut Pins) -> StarryResult<IoEvents> {
         self.ready.watch(q);
         let mut result = IoEvents::empty();
-        self.scan(depth, pins, |_| {
+        self.scan(depth, 1, pins, |_| {
             result = IoEvents::IN | IoEvents::RDNORM;
             Ok(Action::Restore)
         })?;
@@ -410,35 +410,25 @@ impl EpollInner {
     fn scan(
         &self,
         depth: u32,
+        max_events: usize,
         pins: &mut Pins,
         mut visit: impl FnMut(epoll_event) -> StarryResult<Action>,
     ) -> StarryResult<()> {
         let control = self.control.nested(depth);
-        for _ in 0..self.ready.len() {
-            let Some(delivery) = self.ready.claim() else {
-                break;
-            };
+        let mut next = self.ready.claim();
+        if max_events > 1 && let Some(first) = &next {
+            // The first file stays inline. The hint is bounded by both the
+            // entry budget and the output size, never by the interest set.
+            // If it doesn't fit, only the per-file reservation is mandatory.
+            let extra = first.remaining().min(max_events - 1);
+            let _ = pins.files.try_reserve_exact(extra);
+        }
+        while let Some(delivery) = next {
             let watch = &control.entries[&delivery.id()];
-            if pins.first.is_some() {
-                pins.files
-                    .try_reserve(1)
-                    .map_err(|_| StarryError::NoMemory)?;
-            }
-            let Some(file) = watch.file.upgrade() else {
-                delivery.discard();
-                continue;
-            };
-            // Pin before descending: child scans may consume all spare capacity.
-            if pins.first.is_none() {
-                pins.first = Some(file.clone());
-            } else {
-                pins.files.push(file.clone());
-            }
             let mask = watch.event.events | IoEvents::ALWAYS_POLL;
-            let events =
-                probe_file(file.as_ref(), &mut Query::probe(mask), depth + 1, pins)? & mask;
+            let events = pins.revalidate(watch, mask, depth + 1)? & mask;
             if events.is_empty() {
-                delivery.discard();
+                next = delivery.discard_next();
                 continue;
             }
             let event = epoll_event {
@@ -447,15 +437,45 @@ impl EpollInner {
             };
             match visit(event)? {
                 Action::Restore => break,
-                Action::Commit { done } => {
+                Action::Commit { done: true } => {
                     delivery.commit();
-                    if done {
-                        break;
-                    }
+                    break;
                 }
+                Action::Commit { done: false } => next = delivery.commit_next(),
             }
         }
         Ok(())
+    }
+}
+
+impl Pins {
+    fn revalidate(&mut self, watch: &Watch, mask: IoEvents, depth: u32) -> StarryResult<IoEvents> {
+        // Reserve before upgrading. On failure no last reference can be
+        // released under the control lock, even on the nested path.
+        if self.first.is_some() {
+            self.files.try_reserve(1).map_err(|_| StarryError::NoMemory)?;
+        }
+        let Some(file) = watch.file.upgrade() else {
+            return Ok(IoEvents::empty());
+        };
+        let mut q = Query::probe(mask);
+        if watch.nested.is_some() {
+            // Child scans can consume the entire spare capacity.
+            self.hold(file.clone());
+            probe_file(file.as_ref(), &mut q, depth, self)
+        } else {
+            let events = file.poll_ready(&mut q);
+            self.hold(file);
+            Ok(events)
+        }
+    }
+
+    fn hold(&mut self, file: Arc<dyn FileLike>) {
+        if self.first.is_none() {
+            self.first = Some(file);
+        } else {
+            self.files.push(file);
+        }
     }
 }
 
@@ -512,17 +532,16 @@ impl EpollLinks {
         }
     }
 
-    // Only ADD allocates a reverse index. The graph transaction serializes
-    // insertions, so a concurrent owner teardown cannot steal this capacity.
-    fn reserve_owner(&self) -> StarryResult<&SleepLock<Owners>> {
+    // ADD pins the target and holds the graph transaction. Publish the
+    // reverse link in a single critical section, never across a file probe.
+    fn link(&self, owner: &Arc<EpollInner>, id: WatchId) -> StarryResult<()> {
         let owners = self.owners.get_or_try_init(|| {
             Box::try_new(SleepLock::new(Owners::new())).map_err(|_| StarryError::NoMemory)
         })?;
-        owners
-            .lock()
-            .try_reserve(1)
-            .map_err(|_| StarryError::NoMemory)?;
-        Ok(owners)
+        let mut owners = owners.lock();
+        owners.try_reserve(1).map_err(|_| StarryError::NoMemory)?;
+        owners.insert((owner.identity(), id), Arc::downgrade(owner));
+        Ok(())
     }
 
     fn unlink(&self, owner: usize, id: WatchId) {
@@ -583,11 +602,16 @@ struct Charge(u32);
 
 impl Charge {
     fn new(uid: u32) -> StarryResult<Self> {
-        // Like Linux EP_ITEM_COST, budget one watch plus one subscription.
-        // This limits the count per creator, not actual allocator bytes.
+        // Like Linux EP_ITEM_COST, budget one watch including its inline
+        // subscription. The physical RAM map is fixed after boot; don't
+        // walk it under graph and instance locks for every insertion.
         #[cfg(not(all(test, not(axtest))))]
-        let limit =
-            ax_plat::mem::total_ram_size() / 25 / (size_of::<Watch>() + size_of::<Subscription>());
+        let limit = {
+            static LIMIT: ax_lazyinit::LazyLock<usize> = ax_lazyinit::LazyLock::new(|| {
+                ax_plat::mem::total_ram_size() / 25 / size_of::<Watch>()
+            });
+            *LIMIT
+        };
         #[cfg(all(test, not(axtest)))]
         let limit = crate::task::NR_OPEN;
         if limit == 0 {
@@ -743,6 +767,16 @@ mod tests {
         }
         drop(file);
         state.publish(E::HUP);
+        // The first two LT commits append their candidates again. Spare
+        // output capacity must not let either run twice in the same scan.
+        let count = ep
+            .wait_events_with(3, |index, item| {
+                let data = item.data;
+                assert_eq!(data, index as u64 + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 2);
         assert_eq!(take(&ep), (1, E::HUP));
         let mut last = Some(alias);
         let count = ep

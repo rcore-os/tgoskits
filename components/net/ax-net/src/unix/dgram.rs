@@ -808,7 +808,7 @@ mod tests {
 
     fn check_close(receiver: DgramTransport, close: impl FnOnce()) {
         let receiver = Arc::new(receiver);
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = axpoll::Subscriptions::default();
         let probes = [IoEvents::IN, IoEvents::RDHUP, IoEvents::HUP].map(|interest| {
             let probe = Arc::new(PeerCloseProbe {
                 receiver: receiver.clone(),

@@ -1179,14 +1179,14 @@ pub(crate) fn ensure_loopback_service_for_test() {
 
 #[cfg(test)]
 mod observations {
-    use alloc::{sync::Arc, vec::Vec};
+    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use axpoll::{IoEvents, Notify, Query, Readiness, Receipt, Role, Source, Subscription};
+    use axpoll::{IoEvents, Notify, Query, Readiness, Receipt, Role, Source, Subscriptions};
 
     pub(crate) struct Observation {
         counter: Arc<Counter>,
-        subscriptions: Vec<Subscription>,
+        subscriptions: Subscriptions,
     }
 
     impl Observation {
@@ -1196,37 +1196,34 @@ mod observations {
     }
 
     pub(crate) fn observe(socket: &impl Readiness, interests: IoEvents) -> Observation {
-        let mut observer = Observation::new(interests);
-        let mut query = Query::observe(
-            interests,
-            Role::Shared,
-            true,
-            observer.counter.clone(),
-            &mut observer.subscriptions,
-        );
-        socket.poll_ready(&mut query);
-        query.finish().unwrap();
-        observer
+        Observation::new(interests, |query| {
+            socket.poll_ready(query);
+        })
     }
 
     pub(crate) fn subscribe(source: &Source, interests: IoEvents) -> Observation {
-        let mut observer = Observation::new(interests);
-        let lease = source
-            .subscribe(interests, Role::Shared, observer.counter.clone())
-            .unwrap();
-        observer.subscriptions.push(lease);
-        observer
+        Observation::new(interests, |query| query.watch(source, interests))
     }
 
     impl Observation {
-        fn new(interests: IoEvents) -> Self {
-            Self {
+        fn new(interests: IoEvents, register: impl FnOnce(&mut Query<'_>)) -> Self {
+            let mut observer = Self {
                 counter: Arc::new(Counter {
                     interests,
                     deliveries: AtomicUsize::new(0),
                 }),
-                subscriptions: Vec::new(),
-            }
+                subscriptions: Subscriptions::default(),
+            };
+            let mut query = Query::observe(
+                interests,
+                Role::Shared,
+                true,
+                observer.counter.clone(),
+                &mut observer.subscriptions,
+            );
+            register(&mut query);
+            query.finish().unwrap();
+            observer
         }
     }
 

@@ -9,7 +9,7 @@ use core::{ffi::c_int, mem::MaybeUninit, time::Duration};
 
 use ax_time::monotonic_time;
 use axpoll::{
-    IoEvents, Notify, Query, Readiness, Receipt, Role, Subscription,
+    IoEvents, Notify, Query, Readiness, Receipt, Role, Subscription, Subscriptions,
     mux::{ReadyQueue, WatchId},
 };
 
@@ -48,7 +48,7 @@ struct WatchedEvent {
     key: Key,
     file: Weak<dyn ErasedFile>,
     event: StoredEvent,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: Subscriptions,
     _close: Subscription,
 }
 
@@ -195,7 +195,7 @@ impl OpenFile<EpollInstance> {
         let mask = normal_events(event_mask(event.events));
         let edge = event.events & ctypes::EPOLLET != 0;
         let oneshot = event.events & ctypes::EPOLLONESHOT != 0;
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = Subscriptions::default();
         let mut watches = self.watches.lock();
         let (id, ready) = if op == ctypes::EPOLL_CTL_ADD {
             if watches.keys.contains_key(&key) {
@@ -258,7 +258,7 @@ impl OpenFile<EpollInstance> {
         self: &Arc<Self>,
         entry: &dyn ErasedFile,
         id: WatchId,
-        subscriptions: &mut Vec<Subscription>,
+        subscriptions: &mut Subscriptions,
         mask: IoEvents,
     ) -> Result<(IoEvents, Subscription), axpoll::ArmError> {
         let mut q = Query::observe(
@@ -287,13 +287,11 @@ impl EpollInstance {
         let mut held = Vec::new();
         let watches = self.watches.lock();
         let mut count = 0;
-        for _ in 0..self.ready.len() {
-            let Some(delivery) = self.ready.claim() else {
-                break;
-            };
+        let mut next = self.ready.claim();
+        while let Some(delivery) = next {
             let watch = &watches.entries[&delivery.id()];
             let Some(file) = watch.file.upgrade() else {
-                delivery.discard();
+                next = delivery.discard_next();
                 continue;
             };
             let mask = event_mask(watch.event.0.events);
@@ -302,7 +300,7 @@ impl EpollInstance {
             // File destruction may signal other endpoints. Defer it until unlock.
             held.push(file);
             if ready.is_empty() {
-                delivery.discard();
+                next = delivery.discard_next();
                 continue;
             }
             let Some(events) = output.as_deref_mut() else {
@@ -314,11 +312,12 @@ impl EpollInstance {
                 events: ready.bits(),
                 data: watch.event.0.data,
             });
-            delivery.commit();
             count += 1;
             if count == events.len() {
+                delivery.commit();
                 break;
             }
+            next = delivery.commit_next();
         }
         drop(watches);
         drop(held);
