@@ -112,6 +112,7 @@ impl NetDevice for E1000 {
             .coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 16)
             .map_err(NetError::from)?;
 
+        let stop = QueueStopState::new();
         let desc_base = tx_desc.dma_addr().as_u64();
 
         regs.write(TDBAL, desc_base as u32);
@@ -124,7 +125,6 @@ impl NetDevice for E1000 {
         regs.write(TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
         regs.write(TIPG, 10 | (8 << 10) | (6 << 20));
 
-        let stop = QueueStopState::new();
         let tx = E1000Queue::new(regs, tx_desc, &dma, &stop);
 
         let desc_base = rx_desc.dma_addr().as_u64();
@@ -235,7 +235,6 @@ struct E1000Queue<T: DmaPod> {
     next_submit: usize,
     next_reclaim: usize,
     stop: QueueStopState,
-    submitted: bool,
 }
 
 impl<T: DmaPod> E1000Queue<T> {
@@ -249,26 +248,25 @@ impl<T: DmaPod> E1000Queue<T> {
             next_submit: 0,
             next_reclaim: 0,
             stop: stop.clone(),
-            submitted: false,
         }
     }
 }
 
 impl<T: DmaPod> Drop for E1000Queue<T> {
     fn drop(&mut self) {
-        if self.submitted && !self.stop.is_stopped() {
+        // The controller sees both ring bases before the first packet.
+        // Even an empty queue needs a reset proof if executor startup fails.
+        if !self.stop.is_stopped() {
             for buffer in self.buffers.iter().flatten() {
                 buffer.quarantine();
             }
             return;
         }
         for buffer in self.buffers.iter_mut().filter_map(Option::take) {
-            // SAFETY: either no descriptor was ever published or `shutdown()`
-            // confirmed the controller reset before releasing queued buffers.
+            // SAFETY: `shutdown()` confirmed reset before buffer release.
             unsafe { buffer.complete_from_cpu_after_stop() };
         }
-        // SAFETY: either no descriptor was ever published or `shutdown()`
-        // confirmed the controller reset before freeing the descriptor ring.
+        // SAFETY: `shutdown()` confirmed reset before ring release.
         unsafe { ManuallyDrop::drop(&mut self.desc) };
     }
 }
@@ -325,7 +323,6 @@ impl ITxQueue for E1000Queue<TxDesc> {
             .set_cpu(idx, TxDesc::new(buffer.bus_addr(), len as u16));
         mbarrier::wmb();
         self.buffers[idx] = Some(buffer);
-        self.submitted = true;
         self.next_submit = next;
         self.regs.write(TDT, next as u32);
         Ok(())
@@ -401,7 +398,6 @@ impl IRxQueue for E1000Queue<RxDesc> {
         self.desc.set_cpu(idx, RxDesc::new(buffer.bus_addr()));
         mbarrier::wmb();
         self.buffers[idx] = Some(buffer);
-        self.submitted = true;
         self.next_submit = next;
         self.regs.write(RDT, next as u32);
         Ok(())
