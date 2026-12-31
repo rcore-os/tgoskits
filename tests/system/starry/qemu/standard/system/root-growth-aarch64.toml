@@ -1,5 +1,10 @@
 # Only the disposable injected copy grows; the source/cache ext4 stays unchanged.
 rootfs_growth_bytes = 268435456
+# Independent reference: resize2fs on a copy of the AArch64 Alpine image,
+# then dumpe2fs -h/-g. At 4 KiB per block the grown layout reserves:
+# 34 groups * (512 inode table + 2 bitmap blocks), 8 superblock copies
+# * (1 super + 1 descriptor + 255 reserved GDT blocks), and a 16384-block journal.
+rootfs_statfs_overhead_bytes = 147111936
 cmdline = "root=/dev/nvme0n1 rw"
 args = [
     "-nographic", "-machine", "virt,gic-version=3,its=on",
