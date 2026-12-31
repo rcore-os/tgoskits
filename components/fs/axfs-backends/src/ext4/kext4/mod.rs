@@ -147,7 +147,8 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
         let core = volume.open(readonly).await?;
         let mut engine = Engine::new(core, volume.clone())?;
         loop {
-            let request = match progress.next(&engine.core).map_err(vfs_error)? {
+            let step = progress.next(&engine.core).map_err(vfs_error)?;
+            let request = match step {
                 MountStep::Ready => return Ok(engine),
                 MountStep::ReadLayout => {
                     let Output::Layout(window) =
@@ -163,7 +164,9 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
                 MountStep::Replay => None,
                 MountStep::RecoverOrphans => Some(Operation::RecoverOrphans),
             };
-            engine.execute(request).await?;
+            engine.execute(request).await.inspect_err(|error| {
+                log::error!("ext4: mount step {step:?} failed: {error:?}");
+            })?;
             break;
         }
     }
@@ -476,7 +479,11 @@ fn vfs_error(error: Error) -> VfsError {
         Error::Unsupported => VfsError::OperationNotSupported,
         Error::Io => VfsError::Io,
         Error::FileTooLarge => VfsError::FileTooLarge,
-        Error::Disk(_) | Error::Corrupt => VfsError::FilesystemCorrupted,
+        Error::Disk(detail) => {
+            log::error!("ext4: on-disk metadata error: {detail:?}");
+            VfsError::FilesystemCorrupted
+        }
+        Error::Corrupt => VfsError::FilesystemCorrupted,
         Error::Pending | Error::Conflict => VfsError::WouldBlock,
         Error::Busy => VfsError::ResourceBusy,
         Error::Invalid => VfsError::InvalidInput,
