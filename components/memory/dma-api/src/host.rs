@@ -16,7 +16,7 @@ impl CountingDma {
         DeviceDma::new(
             DmaDeviceInfo::new(
                 DmaDomainId::Direct,
-                DmaCoherency::Coherent,
+                DmaCoherency::NonCoherent,
                 DmaConstraints::new(u64::MAX),
             ),
             self,
