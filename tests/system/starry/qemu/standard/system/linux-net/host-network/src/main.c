@@ -470,9 +470,17 @@ static void ipv6_control(void)
     // An IPv6 raw reader sees the transport header and payload, without the IPv6 header.
     ready(raw);
     unsigned char packet[64];
+    int available;
+    CHECK(ioctl(raw, FIONREAD, &available) == 0 && available == 9);
+    struct iovec header = {.iov_base = packet, .iov_len = 8};
+    struct mmsghdr peek = {.msg_hdr = {.msg_iov = &header, .msg_iovlen = 1}};
+    CHECK(recvmmsg(raw, &peek, 1, MSG_PEEK | MSG_TRUNC, NULL) == 1);
+    CHECK(peek.msg_len == 9 && (peek.msg_hdr.msg_flags & MSG_TRUNC));
+    CHECK(!memcmp(packet + 2, &peer.sin6_port, 2));
     CHECK(recvfrom(raw, packet, sizeof(packet), 0, NULL, NULL) == 9);
     CHECK(!memcmp(packet + 2, &peer.sin6_port, 2));
     CHECK(packet[4] == 0 && packet[5] == 9 && packet[8] == 'x');
+    CHECK(ioctl(raw, FIONREAD, &available) == 0 && available == 0);
     struct sockaddr_in6 observer = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
     CHECK(bind(raw, (void *)&observer, sizeof(observer)) == 0);
     len = sizeof(observer);
@@ -480,7 +488,7 @@ static void ipv6_control(void)
     CHECK(IN6_IS_ADDR_LOOPBACK(&observer.sin6_addr) && observer.sin6_port == htons(IPPROTO_UDP));
     CHECK(write(tx, "y", 1) == 1);
     ready(raw);
-    CHECK(recv(raw, packet, sizeof(packet), 0) == 9 && packet[8] == 'y');
+    CHECK(read(raw, packet, sizeof(packet)) == 9 && packet[8] == 'y');
     ready(rx);
     CHECK(recv(rx, data, sizeof(data), 0) == 1 && data[0] == 'y');
     close_fd(raw);

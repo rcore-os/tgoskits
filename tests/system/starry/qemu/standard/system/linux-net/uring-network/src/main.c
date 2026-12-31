@@ -385,6 +385,9 @@ static void multishot_accept(void)
     CHECK(getsockname(listener, (struct sockaddr *)&addr, &len) == 0);
     submit((struct sqe){ .op = 13, .fd = listener, .priority = 1, .tag = 20 });
     for (int i = 0; i < 2; ++i) {
+        // One multishot request spans two generations of listener options.
+        int enabled = !i;
+        CHECK(setsockopt(listener, IPPROTO_IP, IP_RECVTTL, &enabled, sizeof(enabled)) == 0);
         int client = socket(AF_INET, SOCK_STREAM, 0);
         CHECK(client >= 0);
         struct cqe accepted;
@@ -400,6 +403,10 @@ static void multishot_accept(void)
             CHECK(connected.tag == 24 && connected.res == 0 && connected.flags == 0);
         }
         CHECK(accepted.tag == 20 && accepted.res >= 0 && (accepted.flags & MORE));
+        int inherited = -1;
+        socklen_t size = sizeof(inherited);
+        CHECK(getsockopt(accepted.res, IPPROTO_IP, IP_RECVTTL, &inherited, &size) == 0);
+        CHECK(size == sizeof(inherited) && inherited == enabled);
         char first[2] = {0}, second[3] = {0};
         struct iovec vectors[] = {{first, sizeof(first)}, {NULL, 0}, {second, sizeof(second)}};
         struct msghdr msg = { .msg_iov = vectors, .msg_iovlen = 3 };
