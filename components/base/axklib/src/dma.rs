@@ -218,16 +218,25 @@ impl DmaCache for KlibDma {
 
 impl CacheOps for KlibDma {
     unsafe fn flush(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
         mb();
         crate::klib::dma_cache_clean(VirtAddr::from_usize(addr.as_ptr() as usize), size);
     }
 
     unsafe fn invalidate(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
         crate::klib::dma_cache_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
         mb();
     }
 
     unsafe fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
+        if size == 0 {
+            return;
+        }
         mb();
         crate::klib::dma_cache_clean_invalidate(VirtAddr::from_usize(addr.as_ptr() as usize), size);
         mb();
