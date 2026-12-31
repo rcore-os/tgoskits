@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::{io::BorrowedBuf, mem::MaybeUninit, slice};
 
-use ax_fs_ng::vfs::FileBackend;
+use ax_fs_ng::{file::CachedFile, vfs::FileBackend};
 use ax_memory_addr::{
     MemoryAddr, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange, align_down_4k,
 };
@@ -265,18 +265,13 @@ impl CowBackend {
         }
     }
 
-    /// Uses the existing shared-file endpoint for private read-only pages.
-    /// Bare exec/fork preparation keeps its bounded copy path until the MM is
-    /// registered; an endpoint must be able to reach every published rmap.
-    fn prepare_read_cache_page(
+    fn private_cached_offset(
         &self,
-        space_id: AddressSpaceId,
-        mm_pin: Option<&MmPin>,
         vaddr: VirtAddr,
         leaf_size: usize,
-        access: MappingFlags,
-    ) -> StarryResult<Option<Arc<PageObject>>> {
-        if self.shared || leaf_size != PAGE_SIZE_4K || access.contains(MappingFlags::WRITE) {
+        flags: MappingFlags,
+    ) -> StarryResult<Option<(&CachedFile, u64, Option<u64>)>> {
+        if self.shared || leaf_size != PAGE_SIZE_4K || flags.contains(MappingFlags::WRITE) {
             return Ok(None);
         }
         let Some((FileBackend::Cached(cache), base, start, end)) = &self.file else {
@@ -288,12 +283,59 @@ impl CowBackend {
         let offset = start
             .checked_add(relative as u64)
             .ok_or(StarryError::InvalidInput)?;
+        Ok(Some((cache, offset, *end)))
+    }
+
+    fn private_cached_leaf_offset(
+        &self,
+        vaddr: VirtAddr,
+        leaf_size: usize,
+        flags: MappingFlags,
+    ) -> StarryResult<Option<(&CachedFile, u64)>> {
+        let Some((cache, offset, end)) = self.private_cached_offset(vaddr, leaf_size, flags)?
+        else {
+            return Ok(None);
+        };
         let limit = offset
             .checked_add(PAGE_SIZE_4K as u64)
             .ok_or(StarryError::InvalidInput)?;
         if !offset.is_multiple_of(PAGE_SIZE_4K as u64) || end.is_some_and(|end| limit > end) {
             return Ok(None);
         }
+        Ok(Some((cache, offset)))
+    }
+
+    fn cached_page_number(offset: u64) -> StarryResult<u32> {
+        u32::try_from(offset / PAGE_SIZE_4K as u64).map_err(|_| StarryError::InvalidInput)
+    }
+
+    fn private_cached_leaf_page(
+        &self,
+        vaddr: VirtAddr,
+        leaf_size: usize,
+        flags: MappingFlags,
+    ) -> StarryResult<Option<u32>> {
+        let Some((_, offset)) = self.private_cached_leaf_offset(vaddr, leaf_size, flags)? else {
+            return Ok(None);
+        };
+        Self::cached_page_number(offset).map(Some)
+    }
+
+    /// Uses the existing shared-file endpoint for private read-only pages.
+    /// Bare exec/fork preparation keeps its bounded copy path until the MM is
+    /// registered; an endpoint must be able to reach every published rmap.
+    fn prepare_read_cache_page(
+        &self,
+        space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
+        vaddr: VirtAddr,
+        leaf_size: usize,
+        access: MappingFlags,
+    ) -> StarryResult<Option<Arc<PageObject>>> {
+        let Some((cache, offset)) = self.private_cached_leaf_offset(vaddr, leaf_size, access)?
+        else {
+            return Ok(None);
+        };
         let _mm_pin = match mm_pin {
             Some(pin) => match pin.check_for_rmap(space_id) {
                 Ok(()) => None,
@@ -306,8 +348,7 @@ impl CowBackend {
                 Err(RmapMmLookupError::Busy) => return Err(StarryError::ResourceBusy),
             },
         };
-        let number =
-            u32::try_from(offset / PAGE_SIZE_4K as u64).map_err(|_| StarryError::InvalidInput)?;
+        let number = Self::cached_page_number(offset)?;
         let registered = self.cache_domain.lock().clone();
         let domain = if let Some(domain) = registered {
             domain
@@ -338,6 +379,10 @@ impl CowBackend {
             return publish().map(Some);
         };
         let Some((FileBackend::Cached(cache), ..)) = &self.file else {
+            warn!(
+                "cached file page {} lost cached backend on mapping {:?}",
+                source.page_number, self.mapping_id
+            );
             return Ok(None);
         };
         cache.with_current_read_backing(
@@ -346,6 +391,22 @@ impl CowBackend {
             &source.backing,
             publish,
         )
+    }
+
+    pub(super) fn can_defer_busy_cached_leaf(
+        &self,
+        vaddr: VirtAddr,
+        page_size: usize,
+        leaf_flags: MappingFlags,
+        page: &PageObject,
+    ) -> bool {
+        // Defensively recheck hardware WRITE even though clone_map strips it from child leaves.
+        let Ok(Some(number)) = self.private_cached_leaf_page(vaddr, page_size, leaf_flags) else {
+            return false;
+        };
+        page.frame()
+            .provider::<CachedFilePage>()
+            .is_some_and(|source| source.page_number == number)
     }
 
     pub(crate) const fn mapping_id(&self) -> MappingId {
@@ -893,16 +954,10 @@ impl CowBackend {
         // Keep bulk copying for unregistered exec preparation, direct files,
         // and unaligned ELF segments. Only a registered MM can be reached by
         // the shared cache endpoint when backing mappings are invalidated.
-        let cache_read_pin = if !self.shared
-            && self.page_size == PAGE_SIZE_4K
-            && !access_flags.contains(MappingFlags::WRITE)
-            && self.file.as_ref().is_some_and(|(file, base, start, _)| {
-                matches!(file, FileBackend::Cached(_))
-                    && run[0]
-                        .checked_sub_addr(*base)
-                        .and_then(|relative| start.checked_add(relative as u64))
-                        .is_some_and(|offset| offset.is_multiple_of(PAGE_SIZE_4K as u64))
-            }) {
+        let cache_read_pin = if matches!(
+            self.private_cached_offset(run[0], self.page_size, access_flags),
+            Ok(Some((_, offset, _))) if offset.is_multiple_of(PAGE_SIZE_4K as u64)
+        ) {
             match pin_mm_for_rmap(space_id) {
                 Ok(pin) => Some(pin),
                 Err(RmapMmLookupError::Gone) => None,
@@ -1873,7 +1928,9 @@ impl MappingExecution for CowBackend {
         let mut materialization = PteMaterialization::with_capacity(capacity)?;
         for (vaddr, page_size, paddr) in leaves {
             // PROT_NONE disables translation while retaining the physical
-            // owner. Fork must preserve that owner and its inaccessible PTE.
+            // owner. Fork preserves private owners and their inaccessible PTEs;
+            // busy cache-backed leaves that remain rebuildable from the file
+            // cache are deferred during child slot publication.
             let page = self
                 .page_object_for_frame(paddr)
                 .ok_or(StarryError::BadState)?;
@@ -3987,9 +4044,27 @@ mod tests {
         let super::super::MappingOperationKind::Cow(backend) = &operation.kind else {
             unreachable!();
         };
+        let prepare_at = |offset, id, mm_pin| {
+            let mut file = backend.clone();
+            file.file = Some((FileBackend::Cached(cache.clone()), start, offset, None));
+            file.prepare_read_cache_page(id, mm_pin, start, PAGE_SIZE_4K, MappingFlags::READ)
+        };
+        let oversized = 1u64 << 44;
+        assert!(matches!(
+            prepare_at(u64::MAX - 1, space_id, Some(&pin)),
+            Err(crate::StarryError::InvalidInput)
+        ));
+        assert!(matches!(
+            prepare_at(oversized, space_id, Some(&pin)),
+            Err(crate::StarryError::InvalidInput)
+        ));
         aspace.lock().unmap(start, size).unwrap();
         drop(owner);
         let before_retiring = rmap_mm_registry_lookup_count_for_test();
+        assert!(matches!(
+            prepare_at(oversized, space_id, Some(&pin)),
+            Err(crate::StarryError::ResourceBusy)
+        ));
         assert!(matches!(
             backend.prepare_read_cache_page(
                 space_id,
@@ -4005,11 +4080,15 @@ mod tests {
             0,
             "retiring-MM check on existing MmPin must not lock MM_REGISTRY"
         );
-        drop(pin);
 
         // An unregistered address space (bare exec/fork preparation) must still
         // fall back to Ok(None) when no MmPin is supplied.
         let unregistered = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        assert!(
+            prepare_at(oversized, unregistered.id, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             backend
                 .prepare_read_cache_page(
@@ -4022,6 +4101,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(pin);
     }
 
     #[cfg(axtest)]

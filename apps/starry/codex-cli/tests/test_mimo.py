@@ -107,21 +107,27 @@ class RelayTest(unittest.TestCase):
 
     def test_sse_and_usage(self):
         data = (b'data: {"type":"response.output_item.done","item":{"type":"function_call"}}\n\n'
-                b'data: {"type":"response.completed","response":{"usage":{"total_tokens":9}}}\n\n')
+                b'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
+                b': keep-alive\r\ndata: "response":{"usage":{"total_tokens":9}}}\r\n\r\n')
         response = io.BytesIO(data)
         response.status = 200
         self.upstream.return_value.getresponse.return_value = response
         self.assertEqual(self.request(), (200, data))
+        self.assertIsNone(self.session.error)
         self.assertEqual(self.session.stats, {'requests': 1, 'completed': 1, 'tokens': 9,
                                               'tool_calls': {'exec': 1}})
 
     def test_incomplete_stream(self):
-        response = io.BytesIO(b'data: {"type":"response.created"}\n\n')
+        # The JSON is complete, but the SSE event lacks its terminating blank line.
+        data = (b'data: {"type":"response.created"}\n\n'
+                b'data: {"type":"response.completed","response":{"usage":{"total_tokens":9}}}\n')
+        response = io.BytesIO(data)
         response.status = 200
         self.upstream.return_value.getresponse.return_value = response
-        self.request()
-        self.assertIn('response.completed', self.session.error)
+        self.assertEqual(self.request(), (200, data))
+        self.assertEqual(self.session.error, 'MiMo stream ended before response.completed')
         self.assertEqual(self.session.stats['completed'], 0)
+        self.assertEqual(self.session.stats['tokens'], 0)
 
     def test_chat_rate_limit_recovery(self):
         def respond(status, event=None):

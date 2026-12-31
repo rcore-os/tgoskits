@@ -20,9 +20,28 @@ const HTTP_REQUEST: &str = "GET / HTTP/1.1\r\nHost: axbuild.local\r\nAccept: */*
 pub fn run() -> crate::TestResult {
     // Finish the controlled receive before TCP teardown can supply unrelated work.
     test_udp_round_trip()?;
+    test_udp_broadcast_permission();
     test_host_http_client();
     check_queue_placement();
     Ok(())
+}
+
+fn test_udp_broadcast_permission() {
+    use ax_std::{StdError, io::Error, net::UdpSocket};
+
+    let socket = UdpSocket::bind("0.0.0.0:0").expect("bind broadcast test socket");
+    let send = || socket.send_to(b"probe", "255.255.255.255:9999");
+    let expect_denied = || {
+        let StdError::Api(error) = send().expect_err("broadcast must be disabled") else {
+            panic!("expected a socket permission error");
+        };
+        assert_eq!(Error::from(error), Error::PermissionDenied);
+    };
+    expect_denied();
+    socket.set_broadcast(true).expect("enable broadcast");
+    assert_eq!(send().expect("send enabled broadcast"), 5);
+    socket.set_broadcast(false).expect("disable broadcast");
+    expect_denied();
 }
 
 fn check_queue_placement() {

@@ -4,8 +4,8 @@ use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, Location, NamespaceOutcome, NamespaceWrite,
-    NodePermission, RemoveEffect, RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult,
-    path::{Path, PathBuf},
+    NodePermission, RemoveReport, RenameEffect, RenameOptions, VfsDomain, VfsError, VfsResult,
+    path::Path,
 };
 
 use super::{
@@ -47,38 +47,26 @@ fn with_writer<S, T>(
 impl FsContext {
     /// Removes a file from the filesystem.
     pub fn remove_file(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
-        self.remove_path(path.as_ref(), false, policy, |_| {})?
+        self.remove_path_with_effect(path.as_ref(), false, policy)?
+            .outcome
             .status
     }
 
     /// Removes a directory from the filesystem.
     pub fn remove_dir(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
-        self.remove_path(path.as_ref(), true, policy, |_| {})?
+        self.remove_path_with_effect(path.as_ref(), true, policy)?
+            .outcome
             .status
     }
 
-    /// Reports the native removal and the name selected for notification,
-    /// even when persistence of that removal reports an error.
+    /// Reports the native removal and pre-removal entry snapshot, even when
+    /// persistence of that removal reports an error.
     pub fn remove_path_with_effect(
         &self,
         path: &Path,
         is_dir: bool,
         policy: &dyn AccessPolicy,
-    ) -> VfsResult<(NamespaceOutcome<RemoveEffect>, Option<PathBuf>)> {
-        let mut spelling = None;
-        let outcome = self.remove_path(path, is_dir, policy, |entry| {
-            spelling = entry.absolute_path().ok();
-        })?;
-        Ok((outcome, spelling))
-    }
-
-    fn remove_path(
-        &self,
-        path: &Path,
-        is_dir: bool,
-        policy: &dyn AccessPolicy,
-        observe: impl FnOnce(&Location),
-    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+    ) -> VfsResult<RemoveReport> {
         let text = path.as_str();
         if text.is_empty() {
             return Err(VfsError::NotFound);
@@ -100,7 +88,7 @@ impl FsContext {
         }
 
         self.with_parent_writer(path, policy, |write, directory, name| {
-            directory.unlink_checked_in(write, name, is_dir, text.ends_with('/'), policy, observe)
+            directory.unlink_checked_in(write, name, is_dir, text.ends_with('/'), policy)
         })
     }
 

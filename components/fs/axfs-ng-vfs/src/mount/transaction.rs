@@ -1,11 +1,41 @@
 //! Mount-aware lookups and mutations in a single namespace version.
 
+use alloc::sync::Arc;
+
 use super::{DOT, DOTDOT, Location};
 use crate::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, InstallEffect,
-    NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType, RemoveEffect,
-    RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
+    InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType,
+    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
 };
+
+/// Generic snapshot of a directory entry selected for removal before mutation.
+#[derive(Clone, Debug)]
+pub struct RemovedEntry {
+    /// Filesystem owning the removed entry.
+    pub filesystem: FilesystemId,
+    /// Inode identity of the removed entry.
+    pub inode: InodeId,
+    /// Node type of the removed entry.
+    pub node_type: NodeType,
+    /// Filesystem owning the parent directory.
+    pub parent_filesystem: FilesystemId,
+    /// Inode identity of the parent directory.
+    pub parent_inode: InodeId,
+    /// Entry name within the parent directory.
+    pub name: Arc<str>,
+}
+
+/// Unified result of a path removal transaction, combining the native effect
+/// with the pre-removal entry snapshot when a target slot was selected.
+#[derive(Debug)]
+#[must_use]
+pub struct RemoveReport {
+    /// Published native removal effect and completion status.
+    pub outcome: NamespaceOutcome<RemoveEffect>,
+    /// Snapshot of the entry selected before mutation, if authorization reached it.
+    pub removed: Option<RemovedEntry>,
+}
 
 impl Location {
     /// Validates a held final object, including a file reached by a typed jump.
@@ -227,12 +257,13 @@ impl Location {
         name: &str,
         is_dir: bool,
     ) -> NamespaceOutcome<RemoveEffect> {
-        self.unlink_checked_in(txn, name, is_dir, false, &AllowAllPolicy, |_| {})
+        self.unlink_checked_in(txn, name, is_dir, false, &AllowAllPolicy)
+            .map(|report| report.outcome)
             .unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
     }
 
     /// Removes the slot selected by this writer after checking permission on
-    /// the actual parent and entry. `observe` must not reenter the namespace.
+    /// the actual parent and entry.
     pub fn unlink_checked_in(
         &self,
         txn: &mut NamespaceWrite<'_>,
@@ -240,21 +271,41 @@ impl Location {
         is_dir: bool,
         trailing_slash: bool,
         policy: &dyn AccessPolicy,
-        observe: impl FnOnce(&Self),
-    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+    ) -> VfsResult<RemoveReport> {
         self.validate_namespace_origin_in(txn.access())?;
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
-        Ok(self
-            .entry
-            .as_dir()?
-            .unlink_authorized_in(txn, name, is_dir, trailing_slash, |entry| {
-                let selected = self.wrap(entry.clone());
-                policy.check_access(self, NodePermission::OTHER_WRITE)?;
-                policy.check_sticky_delete(self, &selected)?;
-                let reservation = self.mountpoint.reserve_namespace_write()?;
-                observe(&selected);
-                Ok(reservation)
-            }))
+        let mut removed = None;
+        let outcome =
+            self.entry
+                .as_dir()?
+                .unlink_authorized_in(txn, name, is_dir, trailing_slash, |entry| {
+                    let selected = self.wrap(entry.clone());
+                    policy.check_access(self, NodePermission::OTHER_WRITE)?;
+                    policy.check_sticky_delete(self, &selected)?;
+                    let reservation = self.mountpoint.reserve_namespace_write()?;
+                    let fs_id = self.mountpoint.filesystem_id();
+                    let entry_name = match entry.position() {
+                        crate::DentryPosition::Linked { name, .. }
+                        | crate::DentryPosition::Disconnected { name, .. }
+                        | crate::DentryPosition::Indeterminate { name, .. }
+                        | crate::DentryPosition::Anonymous { name }
+                            if !name.is_empty() =>
+                        {
+                            name
+                        }
+                        _ => Arc::from(name),
+                    };
+                    removed = Some(RemovedEntry {
+                        filesystem: fs_id,
+                        inode: InodeId::new(entry.inode()),
+                        node_type: entry.node_type(),
+                        parent_filesystem: fs_id,
+                        parent_inode: InodeId::new(self.entry.inode()),
+                        name: entry_name,
+                    });
+                    Ok(reservation)
+                });
+        Ok(RemoveReport { outcome, removed })
     }
 
     /// Renames using one held writer. An outer error is a rejection before

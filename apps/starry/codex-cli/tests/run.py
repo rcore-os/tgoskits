@@ -31,6 +31,36 @@ def message(text):
             'content': [{'type': 'output_text', 'text': text}]}
 
 
+# The pinned CLI emits one adjacent metadata block per tool call: Chunk ID,
+# Wall time, exit status, optional token count and Output. The echoed command
+# may span lines and stdout may quote any of these lines.
+TOOL_STATUS_BLOCK = re.compile(
+    r'^Chunk ID: \S+\n'
+    r'^Wall time: [0-9.]+ seconds\n'
+    r'^Process exited with code (.+)\n'
+    r'(?:^Original token count: \d+\n)?'
+    r'^Output:\n',
+    re.M)
+
+
+def tool_exit_code(value):
+    """Read the real tool exit status, never a match inside echoed text or stdout.
+
+    Text results must contain exactly one complete metadata block. Structured
+    results must carry the status in an integer `exit_code` field. Anything
+    missing, duplicated, ambiguous or of another type is rejected.
+    """
+    if isinstance(value, str):
+        codes = TOOL_STATUS_BLOCK.findall(value)
+        return codes[0] if len(codes) == 1 else None
+    if isinstance(value, dict):
+        code = value.get('exit_code')
+        if isinstance(code, bool) or not isinstance(code, int):
+            return None
+        return str(code)
+    return None
+
+
 class Scenario:
     expected_requests = 7
 
@@ -120,8 +150,8 @@ class Scenario:
                 if (re.findall(r'^Process exited with code (.+)$', status, re.M) != ['27']
                         or output.strip() != f'CODEX_REJECTED_{self.token}'):
                     raise ValueError(f'call-{previous} expected exit 27 and diagnostic: {text}')
-            elif previous != 1 and not re.search(
-                    r'Process exited with code 0\b|"exit_code"\s*:\s*0\b', text):
+            elif previous != 1 and tool_exit_code(value) != '0':
+                # Neither the echoed command nor its output reports the real exit status.
                 raise ValueError(f'call-{previous} did not exit successfully: {text}')
             if previous == 5 and not self.resource_read:
                 raise ValueError('HTTP resource was not fetched')
