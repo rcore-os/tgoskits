@@ -55,11 +55,14 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
                 "failed to map ACPI PCI configuration window: {error}"
             ))
         })?;
+        let mut controller = pcie::PcieController::new(driver);
+        controller.set_segment(region.segment_group);
+        controller.set_bus_range(region.bus_start, region.bus_end);
         super::register_config_controller(
             PlatformDevice {
                 descriptor: plat_dev.descriptor.clone(),
             },
-            pcie::PcieController::new(driver),
+            controller,
             None,
             None,
             dma_coherent,

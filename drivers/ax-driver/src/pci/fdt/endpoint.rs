@@ -231,14 +231,34 @@ fn declares_function(node: NodeType<'_>, address: PciAddress) -> Result<bool, On
     Ok(true)
 }
 
+/// Reports the coherency the firmware declares on one endpoint's DMA chain
+/// after `require_direct_chain_for_route` has already verified any root
+/// `iommu-map` bypass.
+pub(crate) fn declared_coherency_for_route<'a>(
+    start: NodeType<'a>,
+    root_id: NodeId,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<DmaCoherency>, OnProbeError> {
+    declared_coherency_checked(start, Some((root_id, None)), by_phandle)
+}
+
 /// Reports the coherency the firmware declares on one endpoint's DMA chain.
 ///
 /// Only a declaration counts: the nearest one wins, as Linux `of_dma_is_coherent`
 /// walks up the chain, and a node that declares both properties is refused because
 /// the answer would then depend on the order of the walk. `None` reports that no
 /// node on the chain declares anything, which never means coherent.
+#[cfg(test)]
 pub(crate) fn declared_coherency<'a>(
     start: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<DmaCoherency>, OnProbeError> {
+    declared_coherency_checked(start, None, by_phandle)
+}
+
+fn declared_coherency_checked<'a>(
+    start: NodeType<'a>,
+    allow_root_iommu_map: Option<(NodeId, Option<PciAddress>)>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<Option<DmaCoherency>, OnProbeError> {
     let mut node = start;
@@ -265,11 +285,29 @@ pub(crate) fn declared_coherency<'a>(
             (false, true) => return Ok(Some(DmaCoherency::NonCoherent)),
             (false, false) => {}
         }
-        let Some(parent) = chain_parent(node, by_phandle)? else {
+        let Some(parent) = chain_parent_checked(node, allow_root_iommu_map, by_phandle)? else {
             return Ok(None);
         };
         node = parent;
     }
+}
+
+/// Walks one endpoint's whole DMA chain for direct DMA, allowing a host root
+/// `iommu-map` only when its full RID/mask validation proves `address` is
+/// unmatched. Subtree translation declarations and `iommus` remain refused.
+pub(crate) fn require_direct_chain_for_route<'a>(
+    start: NodeType<'a>,
+    root: NodeType<'a>,
+    address: PciAddress,
+    iommu_routed: bool,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<(), OnProbeError> {
+    if iommu_routed {
+        return Err(OnProbeError::other(format!(
+            "PCI endpoint {address} is routed through an IOMMU and cannot use direct DMA"
+        )));
+    }
+    require_direct_chain_checked(start, Some((root.id(), Some(address))), by_phandle)
 }
 
 /// Walks one endpoint's whole DMA chain, refusing a path this reader cannot follow.
@@ -279,8 +317,17 @@ pub(crate) fn declared_coherency<'a>(
 /// a `dma-mem` interconnect whose provider is missing leaves the next hop unknown.
 /// Both are refusals rather than fallbacks, because the structural parent would
 /// then stand in for a link the firmware described differently.
+#[cfg(test)]
 pub(crate) fn require_direct_chain<'a>(
     start: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<(), OnProbeError> {
+    require_direct_chain_checked(start, None, by_phandle)
+}
+
+fn require_direct_chain_checked<'a>(
+    start: NodeType<'a>,
+    allow_root_iommu_map: Option<(NodeId, Option<PciAddress>)>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<(), OnProbeError> {
     let mut node = start;
@@ -293,7 +340,7 @@ pub(crate) fn require_direct_chain<'a>(
             )));
         }
         visited.push(node.id());
-        let Some(parent) = chain_parent(node, by_phandle)? else {
+        let Some(parent) = chain_parent_checked(node, allow_root_iommu_map, by_phandle)? else {
             return Ok(());
         };
         node = parent;
@@ -305,17 +352,38 @@ pub(crate) fn require_direct_chain<'a>(
 /// Only a `dma-mem` interconnect changes the next hop: other interconnect classes
 /// do not carry DMA translation, so the structural parent stays the next hop for
 /// them, exactly as Linux walks it.
-fn chain_parent<'a>(
+fn chain_parent_checked<'a>(
     node: NodeType<'a>,
+    allow_root_iommu_map: Option<(NodeId, Option<PciAddress>)>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<Option<NodeType<'a>>, OnProbeError> {
-    for property in ["iommus", "iommu-map", "iommu-map-mask"] {
-        if node.as_node().get_property(property).is_some() {
-            return Err(OnProbeError::other(format!(
-                "[{}] declares {property}, so its DMA addresses are translated by an IOMMU \
-                 instead of the windows this reader proves",
-                node.path()
-            )));
+    if node.as_node().get_property("iommus").is_some() {
+        return Err(OnProbeError::other(format!(
+            "[{}] declares iommus, so its DMA addresses are translated by an IOMMU instead of \
+             the windows this reader proves",
+            node.path()
+        )));
+    }
+    let has_iommu_map = node.as_node().get_property("iommu-map").is_some()
+        || node.as_node().get_property("iommu-map-mask").is_some();
+    if has_iommu_map {
+        match allow_root_iommu_map {
+            Some((root_id, Some(address))) if node.id() == root_id => {
+                verify_root_iommu_bypass(node, address, by_phandle)?;
+            }
+            Some((root_id, None)) if node.id() == root_id => {}
+            _ => {
+                let property = if node.as_node().get_property("iommu-map").is_some() {
+                    "iommu-map"
+                } else {
+                    "iommu-map-mask"
+                };
+                return Err(OnProbeError::other(format!(
+                    "[{}] declares {property}, so its DMA addresses are translated by an IOMMU \
+                     instead of the windows this reader proves",
+                    node.path()
+                )));
+            }
         }
     }
     let names = node.as_node().get_property("interconnect-names");
@@ -352,6 +420,33 @@ fn chain_parent<'a>(
             "[{}] declares a dma-mem interconnect provider {phandle:#x} that is not in the loaded \
              firmware tree",
             node.path()
+        ))),
+    }
+}
+
+fn verify_root_iommu_bypass<'a>(
+    root: NodeType<'a>,
+    address: PciAddress,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<(), OnProbeError> {
+    let Some(map) = super::parse_root_iommu_map(root, by_phandle)? else {
+        return Ok(());
+    };
+    let rid = (u16::from(address.bus()) << 8)
+        | (u16::from(address.device()) << 3)
+        | u16::from(address.function());
+    match map.route(rid) {
+        Ok(None) => Ok(()),
+        Ok(Some(target)) => Err(OnProbeError::other(format!(
+            "[{}] iommu-map routes PCI endpoint {address} (RID {rid:#06x}) to stream \
+             {:#x}, contradicting direct DMA",
+            root.path(),
+            target.stream_id
+        ))),
+        Err(error) => Err(OnProbeError::other(format!(
+            "[{}] iommu-map route for PCI endpoint {address} (RID {rid:#06x}) is invalid: \
+             {error:?}",
+            root.path()
         ))),
     }
 }
@@ -649,6 +744,108 @@ mod tests {
                 None,
                 Some(DmaCoherency::NonCoherent),
                 true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn root_iommu_map_bypass_allows_unmatched_and_refuses_matched_or_subtree() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let smmu = add(
+            &mut fdt,
+            root,
+            "iommu@0",
+            vec![u32_cells("#iommu-cells", &[1])],
+        );
+        let pci = add(
+            &mut fdt,
+            root,
+            "pci@0",
+            vec![
+                u32_cells("iommu-map", &[0x0100, 7, 0x0100, 1]),
+                u32_cells("iommu-map-mask", &[0xffff]),
+            ],
+        );
+        let pci_node = fdt.all_nodes().find(|n| n.id() == pci).unwrap();
+        let smmu_node = fdt.all_nodes().find(|n| n.id() == smmu).unwrap();
+        let by_phandle = |p: rdrive::probe::fdt::Phandle| {
+            (p == rdrive::probe::fdt::Phandle::from(7)).then_some(smmu_node)
+        };
+        assert!(
+            super::require_direct_chain_for_route(
+                pci_node,
+                pci_node,
+                PciAddress::new(0, 2, 0, 0),
+                false,
+                &by_phandle,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::require_direct_chain_for_route(
+                pci_node,
+                pci_node,
+                PciAddress::new(0, 1, 0, 0),
+                false,
+                &by_phandle,
+            )
+            .is_err()
+        );
+        assert!(
+            super::require_direct_chain_for_route(
+                pci_node,
+                pci_node,
+                PciAddress::new(0, 2, 0, 0),
+                true,
+                &by_phandle,
+            )
+            .is_err()
+        );
+        assert!(
+            super::declared_coherency_for_route(pci_node, pci, &by_phandle).is_ok()
+        );
+
+        let bridge = add(
+            &mut fdt,
+            pci,
+            "bridge@1,0",
+            vec![u32_cells("iommu-map", &[0x0200, 7, 0x0200, 1])],
+        );
+        let pci_node = fdt.all_nodes().find(|n| n.id() == pci).unwrap();
+        let bridge_node = fdt.all_nodes().find(|n| n.id() == bridge).unwrap();
+        let smmu_node = fdt.all_nodes().find(|n| n.id() == smmu).unwrap();
+        let by_phandle = |p: rdrive::probe::fdt::Phandle| {
+            (p == rdrive::probe::fdt::Phandle::from(7)).then_some(smmu_node)
+        };
+        assert!(
+            super::require_direct_chain_for_route(
+                bridge_node,
+                pci_node,
+                PciAddress::new(0, 3, 0, 0),
+                false,
+                &by_phandle,
+            )
+            .is_err()
+        );
+
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let pci = add(
+            &mut fdt,
+            root,
+            "pci@0",
+            vec![u32_cells("iommus", &[7, 0])],
+        );
+        let pci_node = fdt.all_nodes().find(|n| n.id() == pci).unwrap();
+        assert!(
+            super::require_direct_chain_for_route(
+                pci_node,
+                pci_node,
+                PciAddress::new(0, 2, 0, 0),
+                false,
+                &|_| None,
             )
             .is_err()
         );
