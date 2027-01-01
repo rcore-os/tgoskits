@@ -69,6 +69,7 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     }
     #[cfg(feature = "virtio-gpu-base")]
     if device_type == DeviceType::GPU {
+        reject_conflicting_fdt_dma(&info, "virtio-gpu")?;
         let binding = crate::binding_info_from_fdt(&info)?;
         return display::register_transport_with_info(
             platform_device,
@@ -76,6 +77,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
             binding,
             crate::binding_resolver::dma_coherency_from_fdt(&info),
         );
+    }
+    #[cfg(feature = "virtio-input")]
+    if device_type == DeviceType::Input {
+        reject_conflicting_fdt_dma(&info, "virtio-input")?;
     }
     register_static_transport(platform_device, device_type, transport)
 }
@@ -339,6 +344,149 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     }
 }
 
+/// `VIRTIO_F_ACCESS_PLATFORM` (VirtIO 1.2 section 6.1).
+#[cfg(any(
+    feature = "virtio-blk",
+    feature = "virtio-net",
+    feature = "virtio-input",
+    feature = "virtio-socket",
+))]
+pub(super) const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
+
+/// Status reads spent confirming a device reset before checking features.
+#[cfg(any(feature = "virtio-input", feature = "virtio-socket"))]
+const FEATURE_CHECK_RESET_READS: usize = 1024;
+
+/// Rejects PCI endpoints that cannot use direct, coherent guest-physical DMA.
+#[cfg(all(
+    feature = "pci",
+    any(feature = "virtio-input", feature = "virtio-socket")
+))]
+pub(super) fn require_direct_coherent_pci_dma(
+    info: rdrive::probe::pci::PciInfo,
+    name: &str,
+) -> Result<(), rdrive::probe::OnProbeError> {
+    if info.iommu.is_some() {
+        return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+            "{name} requires guest-physical DMA without an IOMMU"
+        )));
+    }
+    if !info.dma_coherent {
+        return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+            "{name} requires coherent PCI DMA"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects modern VirtIO transports that require platform-translated DMA.
+///
+/// The shared `VirtIoHalImpl` publishes raw guest-physical addresses without a
+/// `DeviceDma` capability or cache maintenance, so transports offering
+/// `VIRTIO_F_ACCESS_PLATFORM` must be refused before any queue is created.
+#[cfg(any(feature = "virtio-input", feature = "virtio-socket"))]
+pub(super) fn reject_access_platform(
+    transport: &mut impl Transport,
+) -> Result<(), virtio_drivers::Error> {
+    use virtio_drivers::transport::DeviceStatus;
+
+    if transport.requires_legacy_layout() {
+        return Ok(());
+    }
+    transport.set_status(DeviceStatus::empty());
+    if !confirm_feature_check_reset(transport) {
+        return Err(virtio_drivers::Error::NotReady);
+    }
+    let initial = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
+    transport.set_status(initial);
+    let offered = transport.read_device_features();
+    if offered & FEATURE_ACCESS_PLATFORM != 0 {
+        transport.set_status(initial | DeviceStatus::FAILED);
+        return Err(virtio_drivers::Error::Unsupported);
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "virtio-input", feature = "virtio-socket"))]
+fn confirm_feature_check_reset(transport: &impl Transport) -> bool {
+    for _ in 0..FEATURE_CHECK_RESET_READS {
+        if transport.get_status().is_empty() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Rejects FDT paths that declare IOMMU routing, non-coherent DMA, or
+/// translated `dma-ranges` for VirtIO paths without translation or cache ops.
+#[cfg(any(
+    feature = "virtio-gpu-base",
+    feature = "virtio-input",
+    feature = "virtio-socket"
+))]
+pub(super) fn reject_conflicting_fdt_dma(
+    info: &rdrive::register::FdtInfo<'_>,
+    name: &str,
+) -> Result<(), rdrive::probe::OnProbeError> {
+    let mut visited = alloc::vec::Vec::new();
+    let mut node = info.node;
+    loop {
+        if visited.contains(&node.id()) {
+            return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+                "{name} [{}] DMA path revisits {}",
+                info.node.path(),
+                node.path()
+            )));
+        }
+        visited.push(node.id());
+        for property in ["iommus", "iommu-map", "iommu-map-mask"] {
+            if node.as_node().get_property(property).is_some() {
+                return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+                    "{name} [{}] declares {property} on {}, which requires translated DMA",
+                    info.node.path(),
+                    node.path()
+                )));
+            }
+        }
+        let has_coherent = node.as_node().get_property("dma-coherent").is_some();
+        let has_noncoherent = node.as_node().get_property("dma-noncoherent").is_some();
+        if has_coherent && has_noncoherent {
+            return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+                "{name} [{}] declares both dma-coherent and dma-noncoherent on {}",
+                info.node.path(),
+                node.path()
+            )));
+        }
+        if has_noncoherent {
+            return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+                "{name} [{}] declares dma-noncoherent on {}, which this VirtIO path does not                  support",
+                info.node.path(),
+                node.path()
+            )));
+        }
+        let Some(parent) =
+            crate::binding_resolver::next_dma_parent(&|phandle| info.get_by_phandle(phandle), node)
+        else {
+            break;
+        };
+        node = parent;
+    }
+    if let crate::dma_windows::FdtDmaRanges::Windows(windows) =
+        crate::dma_windows::fdt_dma_ranges(info.node, &|phandle| info.get_by_phandle(phandle))?
+        && windows
+            .windows()
+            .iter()
+            .any(|window| window.phys_start().as_u64() != window.dma_start().as_u64())
+    {
+        return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+            "{name} [{}] declares translated dma-ranges, which this VirtIO path does not support",
+            info.node.path()
+        )));
+    }
+    Ok(())
+}
+
 /// Binds a coherent VirtIO device after it has declined ACCESS_PLATFORM.
 /// Callers must reject conflicting firmware routes and noncoherent devices.
 #[cfg(any(feature = "virtio-net", feature = "virtio-gpu-base"))]
@@ -349,4 +497,126 @@ fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, rdrive::probe::OnPro
     // untranslated access to guest physical RAM. Only bind that RAM.
     unsafe { axklib::dma::bind_direct(windows, dma_api::DmaCoherency::Coherent, constraints) }
         .map_err(|error| rdrive::probe::OnProbeError::other(alloc::format!("{name} DMA: {error}")))
+}
+
+#[cfg(all(test, any(feature = "virtio-input", feature = "virtio-socket")))]
+mod tests {
+    use virtio_drivers::{
+        Error as VirtIoError,
+        transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
+    };
+    use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+    use super::{FEATURE_ACCESS_PLATFORM, reject_access_platform};
+
+    struct FeatureProbeTransport {
+        legacy: bool,
+        offered: u64,
+        status: DeviceStatus,
+        driver_features_written: bool,
+    }
+
+    impl FeatureProbeTransport {
+        fn new(legacy: bool, offered: u64) -> Self {
+            Self {
+                legacy,
+                offered,
+                status: DeviceStatus::empty(),
+                driver_features_written: false,
+            }
+        }
+    }
+
+    impl Transport for FeatureProbeTransport {
+        fn device_type(&self) -> DeviceType {
+            DeviceType::Input
+        }
+
+        fn read_device_features(&mut self) -> u64 {
+            self.offered
+        }
+
+        fn write_driver_features(&mut self, _driver_features: u64) {
+            self.driver_features_written = true;
+        }
+
+        fn max_queue_size(&mut self, _queue: u16) -> u32 {
+            16
+        }
+
+        fn notify(&mut self, _queue: u16) {}
+
+        fn get_status(&self) -> DeviceStatus {
+            self.status
+        }
+
+        fn set_status(&mut self, status: DeviceStatus) {
+            self.status = status;
+        }
+
+        fn set_guest_page_size(&mut self, _size: u32) {}
+
+        fn requires_legacy_layout(&self) -> bool {
+            self.legacy
+        }
+
+        fn queue_set(
+            &mut self,
+            _queue: u16,
+            _size: u32,
+            _descriptors: virtio_drivers::PhysAddr,
+            _driver_area: virtio_drivers::PhysAddr,
+            _device_area: virtio_drivers::PhysAddr,
+        ) {
+        }
+
+        fn queue_unset(&mut self, _queue: u16) {}
+
+        fn queue_used(&mut self, _queue: u16) -> bool {
+            false
+        }
+
+        fn ack_interrupt(&mut self) -> InterruptStatus {
+            InterruptStatus::empty()
+        }
+
+        fn read_config_generation(&self) -> u32 {
+            0
+        }
+
+        fn read_config_space<T: FromBytes + IntoBytes>(
+            &self,
+            _offset: usize,
+        ) -> virtio_drivers::Result<T> {
+            Err(VirtIoError::Unsupported)
+        }
+
+        fn write_config_space<T: IntoBytes + Immutable>(
+            &mut self,
+            _offset: usize,
+            _value: T,
+        ) -> virtio_drivers::Result<()> {
+            Err(VirtIoError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn reject_access_platform_refuses_modern_translated_transport() {
+        let mut transport = FeatureProbeTransport::new(false, (1 << 32) | FEATURE_ACCESS_PLATFORM);
+
+        assert_eq!(
+            reject_access_platform(&mut transport),
+            Err(VirtIoError::Unsupported)
+        );
+        assert!(transport.status.contains(DeviceStatus::FAILED));
+        assert!(!transport.driver_features_written);
+    }
+
+    #[test]
+    fn reject_access_platform_accepts_modern_untranslated_transport() {
+        let mut transport = FeatureProbeTransport::new(false, 1 << 32);
+
+        assert_eq!(reject_access_platform(&mut transport), Ok(()));
+        assert!(!transport.status.contains(DeviceStatus::FAILED));
+    }
 }

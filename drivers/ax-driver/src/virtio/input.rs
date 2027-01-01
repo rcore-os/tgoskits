@@ -26,11 +26,18 @@ crate::model_register!(
 
 #[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
+    if crate::pci::virtio_endpoint_type(probe.endpoint())
+        != Some(virtio_drivers::transport::DeviceType::Input)
+    {
+        return Err(OnProbeError::NotMatch);
+    }
+    let pci_info = probe.info();
+    let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
+    super::require_direct_coherent_pci_dma(pci_info, "virtio-input")?;
     // Linux installs the PCI IRQ action before querying input capabilities and
     // setting DRIVER_OK. VirtIOInput::new completes device initialization here,
     // so keep INTx masked until the OS has installed and enabled its action.
     let (transport, intx) = crate::pci::take_virtio_input_transport(probe.endpoint_mut())?;
-    let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
     let mut dev = VirtIoInputDevice::new(transport).map_err(|err| {
         OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
     })?;
@@ -86,7 +93,8 @@ struct VirtIoInputDevice<T: Transport + 'static> {
 unsafe impl<T: Transport + 'static> Send for VirtIoInputDevice<T> {}
 
 impl<T: Transport + 'static> VirtIoInputDevice<T> {
-    fn new(transport: T) -> Result<Self, VirtIoError> {
+    fn new(mut transport: T) -> Result<Self, VirtIoError> {
+        super::reject_access_platform(&mut transport)?;
         let mut raw = VirtIOInput::new(transport)?;
         let name = raw.name().unwrap_or_else(|_| "<unknown>".to_owned());
         let id = raw.ids()?;
