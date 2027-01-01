@@ -164,7 +164,7 @@ impl VirtIoGpuDevice {
             Err(error) => {
                 self.rollback_render_use(live_before);
                 self.reap_render_completions();
-                Err(super::map_error(error))
+                Err(self.command_error(error))
             }
         }
     }

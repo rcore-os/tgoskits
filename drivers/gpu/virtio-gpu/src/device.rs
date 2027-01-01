@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     hint::spin_loop,
-    mem::size_of,
+    mem::{ManuallyDrop, size_of},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -115,12 +115,13 @@ pub enum DisplayControl {
 /// stream because later commands can depend on it. Blocking queries use
 /// dedicated storage and may complete out of order with rendering.
 pub struct VirtIoGpu {
-    device: Device,
-    dma: DeviceDma,
+    // These owners can be dropped only after a confirmed device stop.
+    device: ManuallyDrop<Device>,
+    dma: ManuallyDrop<DeviceDma>,
     config_pending: Arc<AtomicBool>,
     /// Queue carrying control commands, with the async submission state.
-    pub(crate) ctrl: ControlQueue,
-    cursor: Option<CursorQueue>,
+    pub(crate) ctrl: ManuallyDrop<ControlQueue>,
+    cursor: ManuallyDrop<Option<CursorQueue>>,
     /// Next per-device fence ID for the wire, shared by all control paths.
     next_wire_fence: u64,
     /// Driver-local completion tickets, issued only for accepted render work.
@@ -141,6 +142,23 @@ pub struct VirtIoGpu {
     /// Shared-memory region backing mappable blob resources, when the
     /// OS adapter resolved one from the bus (PCI `SHARED_MEMORY_CFG`).
     hostmem: Option<HostMemRegion>,
+}
+
+impl Drop for VirtIoGpu {
+    fn drop(&mut self) {
+        if let Err(error) = self.try_stop() {
+            log::error!("virtio-gpu: {error}; isolating queues and their DMA binding");
+            return;
+        }
+        // SAFETY: reset is confirmed. These owners are dropped exactly once,
+        // and none is read after its destructor runs.
+        unsafe {
+            ManuallyDrop::drop(&mut self.cursor);
+            ManuallyDrop::drop(&mut self.ctrl);
+            ManuallyDrop::drop(&mut self.dma);
+            ManuallyDrop::drop(&mut self.device);
+        }
+    }
 }
 
 impl VirtIoGpu {
@@ -205,11 +223,11 @@ impl VirtIoGpu {
         );
 
         let mut gpu = Self {
-            device,
-            dma,
+            device: ManuallyDrop::new(device),
+            dma: ManuallyDrop::new(dma),
             config_pending,
-            ctrl,
-            cursor,
+            ctrl: ManuallyDrop::new(ctrl),
+            cursor: ManuallyDrop::new(cursor),
             next_wire_fence: 1,
             next_render_ticket: 1,
             has_virgl,
@@ -221,17 +239,14 @@ impl VirtIoGpu {
             reset_done: false,
             hostmem: None,
         };
-        if let Some(cursor) = &gpu.cursor {
+        if let Some(cursor) = gpu.cursor.as_ref() {
             // SAFETY: the cursor was prepared on this device before either
             // queue was published, and the GPU retains its page until reset.
             unsafe { cursor.publish(&mut gpu.device) };
         }
-        if let Err(error) = gpu.device.finish() {
-            // A published queue cannot be released without stop proof, even
-            // when initialization fails before handing the GPU to a caller.
-            gpu.discard_unpublished();
-            return Err(error.into());
-        }
+        // On error, Drop makes a bounded reset attempt and isolates published
+        // DMA if the device cannot prove that access has stopped.
+        gpu.device.finish()?;
         Ok(gpu)
     }
 
@@ -299,6 +314,11 @@ impl VirtIoGpu {
     #[cfg(feature = "render")]
     pub(crate) fn is_reset(&self) -> bool {
         self.reset_done
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.reset_requested
     }
 
     /// Reads the current connection and preferred rectangle for an output.
@@ -816,24 +836,19 @@ impl VirtIoGpu {
     /// [`VirtIoGpu::attach_hostmem`] — the host does not choose it. Returns
     /// the device-reported `map_info` (`VIRTIO_GPU_MAP_CACHE_*` bits), which
     /// tells userspace whether the mapping may be cached.
+    ///
+    /// An ambiguous result does not release the BAR reservation. The caller
+    /// must retain it until fenced unmap or confirmed reset.
     pub fn map_blob(&mut self, resource_id: u32, offset: u64) -> Result<u32, Error> {
         if !self.has_resource_blob || self.hostmem.is_none() {
             return Err(Error::Unsupported);
         }
-        let resp: RespMapInfo = self
-            .request(CmdResourceMapBlob {
-                header: CtrlHeader::with_type(Command::RESOURCE_MAP_BLOB),
-                resource_id,
-                _padding: 0,
-                offset,
-            })
-            .inspect_err(|error| {
-                // Unlike queries, MAP can expose a caller-owned BAR slot. Do
-                // not return it after an ambiguous response until DMA stops.
-                if matches!(error, Error::DeviceLost) {
-                    self.reset();
-                }
-            })?;
+        let resp: RespMapInfo = self.request(CmdResourceMapBlob {
+            header: CtrlHeader::with_type(Command::RESOURCE_MAP_BLOB),
+            resource_id,
+            _padding: 0,
+            offset,
+        })?;
         resp.header
             .check_type(Command::OK_MAP_INFO)
             .map_err(|_| Error::InvalidResponse)?;
@@ -1021,7 +1036,7 @@ impl VirtIoGpu {
     /// Bounded by the wait timeout: on [`Error::TimedOut`] the host is
     /// unrecoverably stalled and memory released after this error may race a
     /// device that is still (or was never) done — callers that cannot accept
-    /// that race must reset the device instead (see [`VirtIoGpu::reset`]).
+    /// that race must obtain reset proof instead (see [`VirtIoGpu::try_stop`]).
     pub fn wait_idle(&mut self) -> Result<(), Error> {
         self.ctrl.wait_idle()
     }
@@ -1248,30 +1263,6 @@ impl VirtIoGpu {
         Ok(response)
     }
 
-    // No external backing has been attached. If reset fails, isolate the
-    // whole unpublished owner, including its register mapping and both queues.
-    fn discard_unpublished(mut self) {
-        if let Err(error) = self.try_stop() {
-            log::error!("virtio-gpu: {error}; retaining unpublished DMA");
-            core::mem::forget(self);
-        }
-    }
-
-    /// Stops all host DMA before returning to a caller that releases backing.
-    ///
-    /// Legacy callers rely on return as stop proof. This waits indefinitely
-    /// if hardware never acknowledges reset. New owners should use
-    /// [`Self::try_stop`] and retain DMA on failure.
-    pub fn reset(&mut self) {
-        if let Err(error) = self.try_stop() {
-            log::error!("virtio-gpu: {error}; holding DMA until reset completes");
-            while !self.device.reset_complete() {
-                spin_loop();
-            }
-            self.finish_reset();
-        }
-    }
-
     /// Requests whole-device reset and checks for status zero with a bounded
     /// number of reads. Both queues stop accepting work immediately, but a
     /// returned error is not hardware stop proof.
@@ -1281,6 +1272,8 @@ impl VirtIoGpu {
     /// [`Error::DeviceLost`] via [`Self::take_display_result`] even if reset
     /// is unconfirmed. Pending cursor commands are not reported consumed.
     /// This owner cannot restart, including after a successful reset.
+    /// Dropping the owner after failure isolates its internal DMA but cannot
+    /// retain address ranges that an unsafe command borrowed from the caller.
     pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
         self.stop_with(|device| device.reset().is_ok())
     }
@@ -1312,7 +1305,7 @@ impl VirtIoGpu {
     }
 
     fn finish_reset(&mut self) {
-        self.cursor = None;
+        *self.cursor = None;
         self.ctrl.invalidate();
         self.reset_done = true;
     }
@@ -1334,18 +1327,6 @@ impl GpuInterrupt {
             self.config_pending.store(true, Ordering::Release);
         }
         status
-    }
-}
-
-impl Drop for VirtIoGpu {
-    fn drop(&mut self) {
-        // Confirm that the device stopped DMA before dropping queue memory
-        // and any backing retained by the RDIF owner. The reset also
-        // invalidates the control queue, so fire-and-forget commands still in
-        // flight are dropped rather than waited for: a caller that hands
-        // device-accessible memory to async commands must confirm every
-        // relevant command completed before releasing it without reset.
-        self.reset();
     }
 }
 

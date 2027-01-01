@@ -176,7 +176,7 @@ impl VirtIoGpuDevice {
 
     fn reserve_teardown(&mut self, request: &ResourceTeardownRequest) -> Result<(), GpuError> {
         if self.lost || !self.raw.teardown_ready() {
-            return Err(GpuError::DeviceLost);
+            return Err(self.stop_error());
         }
         let key = request.resource.id().get();
         let resource = self.resources.get(&key).ok_or(GpuError::InvalidHandle)?;
@@ -235,8 +235,7 @@ impl VirtIoGpuDevice {
     }
 
     /// Services accepted retirements in task context on an owner without a
-    /// transactional display service loop. Does not sleep, wait for a command,
-    /// or run the legacy blocking reset path.
+    /// transactional display service loop. Does not sleep or wait for a command.
     ///
     /// A failed reset readback leaves all uncertain work retained. Retry from
     /// task context after releasing the device lock, not in a locked loop.

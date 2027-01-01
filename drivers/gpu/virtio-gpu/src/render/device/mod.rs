@@ -6,6 +6,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    mem::{ManuallyDrop, forget, take},
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -95,7 +96,7 @@ fn new_token() -> Result<NonZeroU64, GpuError> {
 /// device-domain DMA backing and serializes mutable access. The transport and
 /// backing remain owned until the device confirms detach/unref or is reset.
 pub struct VirtIoGpuDevice {
-    raw: VirtIoGpu,
+    raw: ManuallyDrop<VirtIoGpu>,
     identity: GpuIdentity,
     next_resource: u32,
     next_context: u32,
@@ -128,13 +129,15 @@ impl GpuIrqEndpoint for GpuInterrupt {
 
 impl Drop for VirtIoGpuDevice {
     fn drop(&mut self) {
-        if self.display_dma.records().len() != 0 || self.render_dma.records().len() != 0 {
-            // Preserve the raw owner's blocking-reset contract on drop.
-            // The task-context stop path can instead retain and retry.
-            self.raw.reset();
-            self.retire_display_dma_after_reset();
-            self.retire_render_dma_after_reset();
+        if let Err(error) = self.raw.try_stop() {
+            log::error!("virtio-gpu: {error}; isolating queues, backing and resource owners");
+            self.isolate_resources();
+            return;
         }
+        self.retire_display_dma_after_reset();
+        self.retire_render_dma_after_reset();
+        // SAFETY: Reset is confirmed; this drops the raw owner exactly once.
+        unsafe { ManuallyDrop::drop(&mut self.raw) };
     }
 }
 
@@ -154,7 +157,7 @@ impl VirtIoGpuDevice {
             identity.description = "VirtIO GPU".to_string();
         }
         Ok(Self {
-            raw,
+            raw: ManuallyDrop::new(raw),
             identity,
             next_resource: 1,
             next_context: 1,
@@ -191,14 +194,16 @@ impl VirtIoGpuDevice {
     }
 
     fn ensure_ready(&mut self) -> Result<(), GpuError> {
-        if self.raw.is_reset() && !self.lost {
-            self.mark_lost();
-        }
         if self.lost {
-            Err(GpuError::DeviceLost)
-        } else {
-            Ok(())
+            if !self.raw.is_reset() {
+                let _ = self.try_stop_dma();
+            }
+            return Err(self.stop_error());
         }
+        if self.raw.stop_requested() {
+            return Err(self.mark_lost());
+        }
+        Ok(())
     }
 
     fn alloc_resource(&mut self) -> Result<(u32, BufferHandle), GpuError> {
@@ -312,11 +317,13 @@ impl VirtIoGpuDevice {
         self.raw.dma()
     }
 
-    fn cleanup_failed_create(&mut self, id: u32) {
+    fn cleanup_failed_create(&mut self, id: u32) -> bool {
         // Creation may already have attached guest pages. A rejected or
         // ambiguous cleanup cannot authorize dropping them.
-        if self.raw.unref_display_resource(id).is_err() {
-            self.mark_lost();
+        if self.raw.unref_display_resource(id).is_ok() {
+            true
+        } else {
+            self.mark_lost() == GpuError::DeviceLost
         }
     }
 
@@ -324,41 +331,90 @@ impl VirtIoGpuDevice {
     /// popped every command — the completion proof teardown callers need
     /// before they release backing the device may still DMA.
     ///
-    /// An unconfirmable drain (timeout, broken queue) resets the device via
-    /// [`Self::mark_lost`]: the reset stops all device DMA, which is what
-    /// makes the caller's imminent backing release safe. The error is
-    /// therefore terminal `DeviceLost`, not a retryable `TimedOut`.
+    /// If the drain fails, only a confirmed reset can authorize backing
+    /// release. An I/O error means the stop request still lacks proof.
     fn confirm_drain(&mut self) -> Result<(), GpuError> {
         self.raw.ctrl_notify();
         if self.raw.wait_idle().is_err() {
-            self.mark_lost();
-            return Err(GpuError::DeviceLost);
+            return Err(self.mark_lost());
         }
         self.reap_render_completions();
         Ok(())
     }
 
-    /// Stops admission and makes one bounded whole-device reset attempt.
+    /// Stops admission and checks whole-device reset readback once.
     /// A failed readback leaves backing and queues owned by this device.
     /// The caller must keep the owner and external mappings alive and retry.
     /// Transactional display users must also service their completion sink.
     pub fn try_stop_dma(&mut self) -> Result<(), crate::ResetUnconfirmed> {
         self.lost = true;
         self.raw.poll_stop()?;
+        self.finish_render_stop();
+        Ok(())
+    }
+
+    fn command_error(&mut self, error: Error) -> GpuError {
+        if matches!(error, Error::DeviceLost | Error::QueueBroken) {
+            if self.lost {
+                self.stop_error()
+            } else {
+                self.mark_lost()
+            }
+        } else {
+            map_error(error)
+        }
+    }
+
+    fn mark_lost(&mut self) -> GpuError {
+        self.lost = true;
+        let stop = if self.raw.stop_requested() {
+            self.raw.poll_stop()
+        } else {
+            self.raw.try_stop()
+        };
+        match stop {
+            Ok(()) => self.finish_render_stop(),
+            Err(error) => log::error!("virtio-gpu: {error}; retaining backing and resources"),
+        }
+        self.stop_error()
+    }
+
+    fn stop_error(&self) -> GpuError {
+        if self.raw.is_reset() {
+            GpuError::DeviceLost
+        } else {
+            GpuError::Io
+        }
+    }
+
+    fn finish_render_stop(&mut self) {
         self.confirm_resource_teardown_stop();
         if self.transactions.is_none() {
             self.clear_render_resources();
         }
-        Ok(())
     }
 
-    fn mark_lost(&mut self) {
-        // Reset stops all DMA before any backing or scanout reference drops.
-        self.raw.reset();
-        self.retire_display_dma_after_reset();
-        self.lost = true;
-        self.confirm_resource_teardown_stop();
-        self.clear_render_resources();
+    fn isolate_resources(&mut self) {
+        self.display_dma.quarantine_backings();
+        self.render_dma.quarantine_backings();
+        for resource in self
+            .resources
+            .values()
+            .chain(self.teardowns.iter().map(|job| &job.resource))
+        {
+            if let Some(backing) = &resource.backing {
+                backing.mapping.quarantine_backing();
+            }
+            if let ResourceKind::Display2d(mapping) = &resource.kind {
+                mapping.quarantine_backing();
+            }
+        }
+        // This owner is being dropped with no way to retry. Keep the ordinary
+        // mappings, any pending display owners, and the BAR reservations in
+        // accepted retirements. Access pools also retain their live leases.
+        forget(take(&mut self.resources));
+        forget(take(&mut self.transactions));
+        forget(take(&mut self.teardowns));
     }
 
     fn clear_render_resources(&mut self) {
@@ -449,7 +505,7 @@ fn backing_entries(segments: &[DmaSegment], size: usize) -> Result<Vec<BlobMemor
 fn map_render_dma_error(error: DmaAccessError) -> GpuError {
     match error {
         DmaAccessError::Busy | DmaAccessError::Full => GpuError::Busy,
-        DmaAccessError::Closed | DmaAccessError::Quarantined => GpuError::DeviceLost,
+        DmaAccessError::Closed | DmaAccessError::Quarantined => GpuError::Io,
         DmaAccessError::Dma(DmaError::NoMemory | DmaError::NoIova)
         | DmaAccessError::IdExhausted => GpuError::OutOfMemory,
         DmaAccessError::Dma(DmaError::Unsupported(_)) => GpuError::Unsupported,
@@ -461,11 +517,6 @@ fn map_error(error: Error) -> GpuError {
     match error {
         Error::Unsupported => GpuError::Unsupported,
         Error::NotReady => GpuError::NotReady,
-        Error::DeviceLost => GpuError::DeviceLost,
-        // The queue was reset or observed a foreign completion: every later
-        // completion is unobservable, which is the definition of losing the
-        // device.
-        Error::QueueBroken => GpuError::DeviceLost,
         // A bounded wait expired on a stalled host; the queue stays usable.
         Error::TimedOut => GpuError::TimedOut,
         Error::InvalidParam | Error::Overflow => GpuError::InvalidArgument,

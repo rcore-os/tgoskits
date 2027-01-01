@@ -70,7 +70,13 @@ Starry 的 GEM 和 framebuffer 释放时把资源句柄交给 `ax_graphics::reti
 
 本入口不处理 MAP 或 CREATE 的未知结果。旧 `CREATE_BLOB` 不交付逐请求结果，不能用本入口推断
 失败 CREATE 的 backing 已安全；后续迁移需要在 CREATE 发布前接受并持有 backing，公开真实
-CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 reset 作为该迁移的回收入口。
+CREATE 结果，并以匹配清理或确认 reset 收回。
+
+驱动停止和析构只执行有界复位检查。复位未确认时，仍存活的 owner 保留队列和资源并允许任务重查；
+必须析构时则隔离队列内存、资源 backing 和已移交的 BAR 保留令牌，不让它们重新被分配。
+渲染层 `GpuError::DeviceLost` 只表示已确认停止，未确认时返回不含停机证明的 `GpuError::Io`，
+异步 fence 继续报告未完成。仍由调用方持有的 BAR 保留令牌或借给裸协议层的 DMA 地址，不能仅凭
+错误或析构就释放，必须等独立的停机或资源退休证明。
 
 ## 事务光标（`render`，#3170）
 

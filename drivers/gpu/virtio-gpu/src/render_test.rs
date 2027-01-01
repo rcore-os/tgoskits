@@ -40,6 +40,10 @@ const HEIGHT: u32 = 32;
 /// Control-queue depth negotiated with the fake device; must match the
 /// driver's `CTRL_QUEUE_SIZE`.
 const QUEUE_SIZE: usize = 64;
+// A synchronous fault and Drop may each spend one transport reset budget.
+// On the next read the fake returns zero so an unbounded implementation
+// terminates and fails the assertions instead of hanging the test harness.
+const MAX_FAULT_RESET_READS: usize = 2 * 1024;
 
 std::thread_local! {
     // Count actual visits (including idle ones if a full scan is restored),
@@ -102,6 +106,7 @@ struct Host {
     device_features: u64,
     reset_readback: bool,
     hold_reset_readback: bool,
+    fault_reset_reads: Option<usize>,
     dma_releases: usize,
     premature_dma_releases: usize,
     commands: Vec<u32>,
@@ -304,6 +309,12 @@ impl Registers for TestRegisters {
     fn status(&self) -> u8 {
         let mut host = self.0.lock().unwrap();
         if host.status == 0 && !host.reset_readback {
+            if let Some(reads) = &mut host.fault_reset_reads {
+                *reads += 1;
+                if *reads <= MAX_FAULT_RESET_READS {
+                    return 4;
+                }
+            }
             if host.hold_reset_readback {
                 return 4; // DRIVER_OK remains visible until reset completes.
             }
@@ -492,7 +503,7 @@ fn drop_releases_queue_only_after_reset_confirmation() {
 /// match the request cannot be attributed to that request, so the device is
 /// reset (stopping all DMA) instead of trusting the response.
 #[test]
-fn sync_response_with_wrong_fence_resets_the_device() {
+fn output_probe_failure_returns_and_requires_reset_proof_to_release_dma() {
     let host = Arc::new(Mutex::new(Host {
         strip_sync_fence: true,
         ..Host::default()
@@ -508,6 +519,35 @@ fn sync_response_with_wrong_fence_resets_the_device() {
     assert_eq!(host.status, 0);
     assert!(host.reset_readback);
     assert_eq!(host.queue.descriptors, 0);
+
+    let stalled = Arc::new(Mutex::new(Host::default()));
+    let observer_host = Arc::clone(&stalled);
+    let raw = VirtIoGpu::new(test_device(&stalled), ticking_clock, false, || {
+        observed_test_dma(move || observer_host.lock().unwrap().dma_releases += 1)
+    })
+    .unwrap();
+    {
+        let mut host = stalled.lock().unwrap();
+        host.stall = true;
+        host.fault_reset_reads = Some(0);
+    }
+    let result = VirtIoGpuDevice::new(raw, VirtIoGpuDevice::virtual_identity());
+    assert!(matches!(result, Err(crate::Error::DeviceLost)));
+    let stalled = stalled.lock().unwrap();
+    assert!(
+        stalled
+            .fault_reset_reads
+            .is_some_and(|reads| reads != 0 && reads <= MAX_FAULT_RESET_READS)
+    );
+    assert!(
+        !stalled.reset_readback,
+        "the probe must return without stop proof"
+    );
+    assert_ne!(stalled.queue.descriptors, 0);
+    assert_eq!(
+        stalled.dma_releases, 0,
+        "the timed-out command still owns DMA"
+    );
 }
 
 #[test]
@@ -628,37 +668,65 @@ fn context_rejects_views_it_cannot_lease_together() {
     }
 }
 
-/// The async model's ambiguity trigger: a teardown drain the stalled host
-/// never confirms must reset the device (stopping all DMA) before the
-/// caller releases the attached backing.
+/// An ambiguous context teardown may release backing only with stop proof.
 #[test]
 fn unconfirmed_context_destroy_resets_before_releasing_backing() {
-    let host = Arc::new(Mutex::new(Host {
-        device_features: 1,
-        ..Host::default()
-    }));
-    let mut device = make_device(&host, ticking_clock);
-    let backing = test_backing(device.test_dma_scope());
-    let resource = device
-        .create_resource_3d(resource_3d(2), Some(backing.clone()))
+    for reset_confirms in [true, false] {
+        let host = Arc::new(Mutex::new(Host {
+            device_features: 1,
+            ..Host::default()
+        }));
+        let observer_host = Arc::clone(&host);
+        let raw = VirtIoGpu::new(test_device(&host), ticking_clock, false, || {
+            observed_test_dma(move || observer_host.lock().unwrap().dma_releases += 1)
+        })
         .unwrap();
-    let context = device.create_context("close", 0).unwrap();
-    device.attach_resource(context, resource).unwrap();
+        let mut device = VirtIoGpuDevice::new(raw, VirtIoGpuDevice::virtual_identity()).unwrap();
+        let backing = test_backing(device.test_dma_scope());
+        let resource = device
+            .create_resource_3d(resource_3d(2), Some(backing.clone()))
+            .unwrap();
+        let context = device.create_context("close", 0).unwrap();
+        device.attach_resource(context, resource).unwrap();
 
-    host.lock().unwrap().stall = true;
-    assert!(matches!(
-        device.submit(context, &[]),
-        Ok(Completion::Pending(_))
-    ));
-    assert!(matches!(
-        backing.with_cpu_bytes(|_| ()),
-        Err(DmaAccessError::Busy)
-    ));
-    assert_eq!(device.destroy_context(context), Err(GpuError::DeviceLost));
-    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
-    let host = host.lock().unwrap();
-    assert_eq!(host.status, 0);
-    assert!(host.reset_readback);
+        let releases_before_fault = {
+            let mut host = host.lock().unwrap();
+            host.stall = true;
+            host.fault_reset_reads = (!reset_confirms).then_some(0);
+            host.dma_releases
+        };
+        assert!(matches!(
+            device.submit(context, &[]),
+            Ok(Completion::Pending(_))
+        ));
+        assert!(matches!(
+            backing.with_cpu_bytes(|_| ()),
+            Err(DmaAccessError::Busy)
+        ));
+
+        let result = device.destroy_context(context);
+        if reset_confirms {
+            assert_eq!(result, Err(GpuError::DeviceLost));
+            assert!(host.lock().unwrap().reset_readback);
+            assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
+        } else {
+            assert_eq!(result, Err(GpuError::Io));
+            assert!(matches!(
+                backing.with_cpu_bytes(|_| ()),
+                Err(DmaAccessError::Busy)
+            ));
+            drop(device);
+            assert!(backing.is_quarantined());
+            let host = host.lock().unwrap();
+            assert!(
+                host.fault_reset_reads
+                    .is_some_and(|reads| reads != 0 && reads <= MAX_FAULT_RESET_READS)
+            );
+            assert!(!host.reset_readback);
+            assert_ne!(host.queue.descriptors, 0);
+            assert_eq!(host.dma_releases, releases_before_fault);
+        }
+    }
 }
 
 #[test]
