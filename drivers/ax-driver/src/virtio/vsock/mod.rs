@@ -43,9 +43,14 @@ crate::model_register!(
 
 #[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
+    if crate::pci::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Socket) {
+        return Err(OnProbeError::NotMatch);
+    }
+    let pci_info = probe.info();
+    let info = binding_info_from_pci(pci_info, PciIrqRequirement::Required)?;
+    super::require_direct_coherent_pci_dma(pci_info, "virtio-socket")?;
     let transport =
         crate::pci::take_virtio_transport_masked(probe.endpoint_mut(), DeviceType::Socket)?;
-    let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Required)?;
     register_transport_with_info(probe.into_platform_device(), transport, info)
 }
 
@@ -63,6 +68,7 @@ pub fn register_fdt_transport<T: Transport + 'static>(
     platform_device: PlatformDevice,
     transport: T,
 ) -> Result<(), OnProbeError> {
+    super::reject_conflicting_fdt_dma(info, "virtio-socket")?;
     register_transport_with_info(platform_device, transport, binding_info_from_fdt(info)?)
 }
 
@@ -96,7 +102,8 @@ struct VirtIoVsock<T: Transport + 'static> {
 unsafe impl<T: Transport + 'static> Send for VirtIoVsock<T> {}
 
 impl<T: Transport + 'static> VirtIoVsock<T> {
-    fn new(transport: T) -> Result<Self, VirtIoError> {
+    fn new(mut transport: T) -> Result<Self, VirtIoError> {
+        super::reject_access_platform(&mut transport)?;
         let (transport, irq_endpoints) = SharedVsockTransport::new(transport);
         let socket = VirtIOSocket::<VirtIoHalImpl, _>::new(transport)?;
         Ok(Self {

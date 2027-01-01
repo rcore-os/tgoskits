@@ -81,8 +81,7 @@ const FEATURE_MAC: u64 = 1 << 5;
 const FEATURE_VERSION_1: u64 = 1 << 32;
 
 /// Use the platform DMA domain when required by the transport.
-const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
-const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM;
+const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | super::FEATURE_ACCESS_PLATFORM;
 
 /// Guest page size the legacy MMIO layout expresses queue addresses in.
 const GUEST_PAGE_SIZE: usize = 0x1000;
@@ -283,7 +282,13 @@ impl<T: Transport> VirtioNet<T> {
             |error| OnProbeError::other(format!("virtio-net initialization: {error:?}"));
         confirm_reset(&mut transport).map_err(init_error)?;
         let features = begin_init_after_confirmed_reset(&mut transport).map_err(init_error)?;
-        let dma = bind(features & FEATURE_ACCESS_PLATFORM != 0)?;
+        let dma = match bind(features & super::FEATURE_ACCESS_PLATFORM != 0) {
+            Ok(dma) => dma,
+            Err(error) => {
+                transport.set_status(transport.get_status() | DeviceStatus::FAILED);
+                return Err(error);
+            }
+        };
         let net = Self::prepare(transport, &dma, features).map_err(init_error)?;
         Ok((net, dma))
     }
