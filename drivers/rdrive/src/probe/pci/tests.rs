@@ -117,7 +117,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use fdt_edit::NodeId;
 
-use super::{PcieEnumterator, ProbePci};
+use super::{BusTopology, PcieEnumterator, ProbePci};
 use crate::{
     Descriptor, DeviceOwner, FdtNodeIdentity,
     probe::OnProbeError,
@@ -248,6 +248,12 @@ fn probe_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         1,
         "the fixture keeps each endpoint behind one root port"
     );
+    let port = probe.info().address.bus();
+    assert_eq!(
+        route.bridges(),
+        &[PciAddress::new(0, 0, port, 0)],
+        "the route must name the root port without the endpoint itself"
+    );
     FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -270,7 +276,14 @@ fn probe_reports_the_enumerating_root_identity() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let endpoints: Vec<_> = enumerate_by_controller_skipping(&mut guard, None, |_| false).collect();
+    let mut topology = BusTopology::new(0);
+    let endpoints: Vec<_> = enumerate_observing_functions(
+        &mut guard,
+        None,
+        |_| false,
+        |function| topology.observe(function),
+    )
+    .collect();
     assert_eq!(
         endpoints.len(),
         2,
@@ -280,8 +293,11 @@ fn probe_reports_the_enumerating_root_identity() {
     // Probing each endpoint separately proves the reported root identity stays
     // the same controller identity across probe attempts.
     for endpoint in endpoints {
+        let bridges = topology
+            .resolve(endpoint.endpoint.address(), endpoint.bridge_depth)
+            .unwrap();
         enumerator
-            .probe_one(endpoint, &FDT_ROOT_REGISTERS, true, false, None)
+            .probe_one(endpoint, &bridges, &FDT_ROOT_REGISTERS, true, false, None)
             .unwrap();
     }
     assert_eq!(FDT_ROOT_PROBES.load(Ordering::Relaxed), 2);
@@ -306,6 +322,10 @@ fn probe_non_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         "an ACPI root must not synthesize a node identity in the route either"
     );
     assert_eq!(route.bridge_depth(), 1);
+    assert_eq!(
+        route.bridges(),
+        &[PciAddress::new(0, 0, probe.info().address.bus(), 0)]
+    );
     NON_FDT_ROOT_PROBES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -326,12 +346,140 @@ fn probe_reports_no_fdt_identity_for_non_fdt_root() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let endpoint = enumerate_by_controller_skipping(&mut guard, None, |_| false)
-        .next()
-        .expect("the fixture exposes at least one endpoint");
+    let mut topology = BusTopology::new(0);
+    let endpoint = enumerate_observing_functions(
+        &mut guard,
+        None,
+        |_| false,
+        |function| topology.observe(function),
+    )
+    .next()
+    .expect("the fixture exposes at least one endpoint");
+    let bridges = topology
+        .resolve(endpoint.endpoint.address(), endpoint.bridge_depth)
+        .unwrap();
 
     enumerator
-        .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, false, None)
+        .probe_one(
+            endpoint,
+            &bridges,
+            &NON_FDT_ROOT_REGISTERS,
+            true,
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(NON_FDT_ROOT_PROBES.load(Ordering::Relaxed), 1);
+}
+
+/// Bus 0 has an empty root port at 00:01.0 and a populated root port at 00:02.0.
+/// The populated port leads to a downstream bridge (0) and a sibling endpoint (1);
+/// the downstream bridge leads to one deeper endpoint.
+#[derive(Default)]
+struct NestedBridges {
+    buses: [u32; 3],
+}
+
+impl DriverGeneric for NestedBridges {
+    fn name(&self) -> &str {
+        "nested-bridge configuration model"
+    }
+}
+
+impl Controller for NestedBridges {
+    fn read(&mut self, address: PciAddress, offset: u16) -> u32 {
+        if address.function() != 0 {
+            return u32::MAX;
+        }
+        let bus_index = match (address.bus(), address.device()) {
+            (0, 1) => Some(0),
+            (0, 2) => Some(1),
+            (bus, 0) if bus != 0 && bus == ((self.buses[1] >> 8) & 0xff) as u8 => Some(2),
+            _ => None,
+        };
+        if let Some(index) = bus_index {
+            return match offset {
+                0 => 0x0002_1234,
+                8 => 0x0604_0000,
+                0x0c => 1 << 16,
+                0x18 => self.buses[index],
+                _ => 0,
+            };
+        }
+        let bus2 = ((self.buses[1] >> 8) & 0xff) as u8;
+        let bus3 = ((self.buses[2] >> 8) & 0xff) as u8;
+        if (bus2 != 0 && address.bus() == bus2 && address.device() == 1)
+            || (bus3 != 0 && address.bus() == bus3 && address.device() == 0)
+        {
+            return match offset {
+                0 => 0x2000_1234,
+                8 => 0x0108_0200,
+                _ => 0,
+            };
+        }
+        u32::MAX
+    }
+
+    fn write(&mut self, address: PciAddress, offset: u16, value: u32) {
+        if address.function() != 0 || offset != 0x18 {
+            return;
+        }
+        match (address.bus(), address.device()) {
+            (0, 1) => self.buses[0] = value,
+            (0, 2) => self.buses[1] = value,
+            (bus, 0) if bus != 0 && bus == ((self.buses[1] >> 8) & 0xff) as u8 => {
+                self.buses[2] = value;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn bridge_path_tracks_multi_hop_and_skips_empty_sibling() {
+    let owner = DeviceOwner::new(Descriptor::new(), PcieController::new(NestedBridges::default()));
+    let mut enumerator = PcieEnumterator {
+        ctrl: owner.weak().unwrap(),
+        probed: BTreeMap::new(),
+        direct: None,
+    };
+    let mut guard = enumerator.ctrl.lock().unwrap();
+    let mut topology = BusTopology::new(0);
+    let endpoints: Vec<_> = enumerate_observing_functions(
+        &mut guard,
+        None,
+        |_| false,
+        |function| topology.observe(function),
+    )
+    .collect();
+    assert_eq!(endpoints.len(), 2);
+    let deep = &endpoints[0];
+    let sibling = &endpoints[1];
+    assert_eq!(deep.endpoint.address(), PciAddress::new(0, 3, 0, 0));
+    assert_eq!(
+        topology
+            .resolve(deep.endpoint.address(), deep.bridge_depth)
+            .unwrap(),
+        [PciAddress::new(0, 0, 2, 0), PciAddress::new(0, 2, 0, 0)]
+    );
+    assert_eq!(sibling.endpoint.address(), PciAddress::new(0, 2, 1, 0));
+    assert_eq!(
+        topology
+            .resolve(sibling.endpoint.address(), sibling.bridge_depth)
+            .unwrap(),
+        [PciAddress::new(0, 0, 2, 0)]
+    );
+    assert!(
+        enumerator
+            .probe_one(
+                endpoints.into_iter().next().unwrap(),
+                &[PciAddress::new(0, 0, 2, 0)],
+                &[],
+                true,
+                false,
+                None,
+            )
+            .is_err(),
+        "mismatched bridge depth and path length must be refused"
+    );
 }
