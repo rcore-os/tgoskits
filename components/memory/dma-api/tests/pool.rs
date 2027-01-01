@@ -22,10 +22,15 @@ use dma_api::{
     PoolGrowthPolicy,
 };
 
+type AllocHook = dyn Fn(usize) -> Option<Result<(), DmaError>> + Send + Sync;
+type DeallocHook = dyn Fn(usize) + Send + Sync;
+
 #[derive(Default)]
 struct CountingDmaOp {
     fail_after_allocs: AtomicUsize,
     fail_enabled: AtomicBool,
+    alloc_hook: std::sync::Mutex<Option<Arc<AllocHook>>>,
+    dealloc_hook: std::sync::Mutex<Option<Arc<DeallocHook>>>,
     alloc_contiguous: AtomicUsize,
     dealloc_contiguous: AtomicUsize,
     sync_for_device: AtomicUsize,
@@ -51,6 +56,14 @@ impl CountingDmaOp {
     fn enable_fail_after(&self, count: usize) {
         self.fail_after_allocs.store(count, Ordering::SeqCst);
         self.fail_enabled.store(true, Ordering::SeqCst);
+    }
+
+    fn set_alloc_hook(&self, hook: Option<Arc<AllocHook>>) {
+        *self.alloc_hook.lock().unwrap() = hook;
+    }
+
+    fn set_dealloc_hook(&self, hook: Option<Arc<DeallocHook>>) {
+        *self.dealloc_hook.lock().unwrap() = hook;
     }
 }
 
@@ -83,12 +96,23 @@ unsafe impl DmaAllocation for CountingDmaOp {
             self.alloc_contiguous.fetch_sub(1, Ordering::SeqCst);
             return Err(DmaError::NoMemory);
         }
+        let hook = self.alloc_hook.lock().unwrap().clone();
+        if let Some(hook) = hook
+            && let Some(Err(err)) = hook(count)
+        {
+            self.alloc_contiguous.fetch_sub(1, Ordering::SeqCst);
+            return Err(err);
+        }
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 
     unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        self.dealloc_contiguous.fetch_add(1, Ordering::SeqCst);
+        let count = self.dealloc_contiguous.fetch_add(1, Ordering::SeqCst);
+        let hook = self.dealloc_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(count);
+        }
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
@@ -434,4 +458,186 @@ fn in_flight_drop_and_pool_quarantine_isolate_without_reuse_or_free() {
 
     // Only the non-quarantined slot may be freed on pool drop.
     assert_eq!(op.dealloc_contiguous.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn local_alloc_propagates_real_backing_error() {
+    let (dev, op) = non_coherent_device();
+    let layout = Layout::from_size_align(128, 64).unwrap();
+    let pool = ContiguousBufferPool::new_with_growth(
+        dev,
+        layout,
+        DmaDirection::ToDevice,
+        0,
+        PoolGrowthPolicy::Growable { max_capacity: 1 },
+    )
+    .unwrap();
+    let mut local = pool.local();
+
+    op.set_alloc_hook(Some(Arc::new(|_| {
+        Some(Err(DmaError::Unsupported("custom backing failure")))
+    })));
+    let err = local.alloc().unwrap_err();
+    assert!(
+        matches!(err, DmaError::Unsupported("custom backing failure")),
+        "expected real backing error, got {err:?}"
+    );
+    assert_eq!(pool.stats().allocated_slots, 0);
+    assert_eq!(pool.stats().grow_allocs, 0);
+}
+
+#[test]
+fn concurrent_growth_allocates_outside_lock_and_reuses_failed_reservation() {
+    use std::{sync::mpsc, time::Duration};
+
+    let (dev, op) = non_coherent_device();
+    let layout = Layout::from_size_align(128, 64).unwrap();
+    let pool = ContiguousBufferPool::new_with_growth(
+        dev,
+        layout,
+        DmaDirection::ToDevice,
+        0,
+        PoolGrowthPolicy::Growable { max_capacity: 2 },
+    )
+    .unwrap();
+
+    let (first_entered_tx, first_entered_rx) = mpsc::channel();
+    let (release_first_tx, release_first_rx) = mpsc::channel();
+    let release_first_rx = std::sync::Mutex::new(release_first_rx);
+    let first_call = AtomicBool::new(false);
+    op.set_alloc_hook(Some(Arc::new(move |_| {
+        if !first_call.swap(true, Ordering::SeqCst) {
+            first_entered_tx.send(()).unwrap();
+            let _ = release_first_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            return Some(Err(DmaError::Unsupported("transient growth failure")));
+        }
+        Some(Ok(()))
+    })));
+
+    let pool_a = pool.clone();
+    let thread_a = std::thread::spawn(move || pool_a.alloc());
+    first_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread A must enter allocate_backing");
+
+    // Thread B must be able to reserve and allocate the second slot while
+    // thread A is paused inside allocate_backing (no grow lock held).
+    let (b_done_tx, b_done_rx) = mpsc::channel();
+    let pool_b = pool.clone();
+    let thread_b = std::thread::spawn(move || {
+        let res = pool_b.try_grow_one();
+        let _ = b_done_tx.send(res);
+    });
+
+    let b_result = b_done_rx.recv_timeout(Duration::from_millis(500));
+    let _ = release_first_tx.send(());
+
+    let a_result = thread_a.join().unwrap();
+    thread_b.join().unwrap();
+    op.set_alloc_hook(None);
+
+    let b_result = b_result.expect("concurrent growth must not block on allocate_backing");
+    assert!(b_result.is_ok(), "thread B growth failed: {b_result:?}");
+    assert!(
+        matches!(
+            a_result,
+            Err(DmaError::Unsupported("transient growth failure"))
+        ),
+        "expected thread A error propagation, got {a_result:?}"
+    );
+
+    // Reusing the failed reservation must allow filling all max_capacity slots
+    // without leaving an index hole.
+    let slot_a = pool.alloc().unwrap();
+    let slot_b = pool.alloc().unwrap();
+    assert!(matches!(pool.alloc(), Err(DmaError::NoMemory)));
+    drop((slot_a, slot_b));
+    let stats = pool.stats();
+    assert_eq!(stats.allocated_slots, 2);
+    assert_eq!(stats.grow_allocs, 2);
+    assert_eq!(stats.available_slots, 2);
+}
+
+#[test]
+fn quarantine_during_growth_aborts_commit_and_drops_outside_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let (dev, op) = non_coherent_device();
+    let layout = Layout::from_size_align(128, 64).unwrap();
+    let pool = ContiguousBufferPool::new_with_growth(
+        dev,
+        layout,
+        DmaDirection::ToDevice,
+        0,
+        PoolGrowthPolicy::Growable { max_capacity: 2 },
+    )
+    .unwrap();
+
+    let pool_in_alloc = pool.clone();
+    op.set_alloc_hook(Some(Arc::new(move |_| {
+        pool_in_alloc.quarantine();
+        Some(Ok(()))
+    })));
+
+    let (dealloc_entered_tx, dealloc_entered_rx) = mpsc::channel();
+    let (release_dealloc_tx, release_dealloc_rx) = mpsc::channel();
+    let release_dealloc_rx = std::sync::Mutex::new(release_dealloc_rx);
+    op.set_dealloc_hook(Some(Arc::new(move |_| {
+        let _ = dealloc_entered_tx.send(());
+        let _ = release_dealloc_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+    })));
+
+    let pool_a = pool.clone();
+    let thread_a = std::thread::spawn(move || pool_a.try_grow_one());
+    let dealloc_entered = dealloc_entered_rx.recv_timeout(Duration::from_millis(500));
+
+    let probe_result = if dealloc_entered.is_ok() {
+        // While backing drop runs, acquiring the grow lock from another thread
+        // must proceed immediately instead of deadlocking.
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let pool_probe = pool.clone();
+        let probe = std::thread::spawn(move || {
+            let _ = probe_tx.send(pool_probe.try_grow_one());
+        });
+        let res = probe_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_dealloc_tx.send(());
+        probe.join().unwrap();
+        Some(res)
+    } else {
+        let _ = release_dealloc_tx.send(());
+        None
+    };
+
+    let grow_result = thread_a.join().unwrap();
+    op.set_alloc_hook(None);
+    op.set_dealloc_hook(None);
+
+    assert!(
+        matches!(grow_result, Err(DmaError::NoMemory)),
+        "growth racing with quarantine must fail closed, got {grow_result:?}"
+    );
+    assert!(
+        dealloc_entered.is_ok(),
+        "aborted growth must free backing immediately instead of committing it"
+    );
+    let probe_result = probe_result
+        .expect("probe must run")
+        .expect("backing drop must not hold grow lock");
+    assert!(
+        matches!(probe_result, Err(DmaError::NoMemory)),
+        "quarantined pool must reject probe growth, got {probe_result:?}"
+    );
+    let stats = pool.stats();
+    assert_eq!(stats.allocated_slots, 0);
+    assert_eq!(stats.grow_allocs, 0);
+    assert_eq!(
+        op.dealloc_contiguous.load(Ordering::SeqCst),
+        op.alloc_contiguous.load(Ordering::SeqCst)
+    );
 }
