@@ -2221,4 +2221,13 @@ mod tests {
         schedule.complete_async_advance();
         assert!(schedule.unlink_completed(boundary));
     }
+
+    #[test]
+    fn ehci_queue_head_overlay_starts_at_hardware_offset_0x10() {
+        assert_eq!(core::mem::offset_of!(QueueHead, horizontal_link), 0x00);
+        assert_eq!(core::mem::offset_of!(QueueHead, endpoint_chars), 0x04);
+        assert_eq!(core::mem::offset_of!(QueueHead, endpoint_caps), 0x08);
+        assert_eq!(core::mem::offset_of!(QueueHead, current_qtd), 0x0c);
+        assert_eq!(core::mem::offset_of!(QueueHead, overlay), 0x10);
+    }
 }
