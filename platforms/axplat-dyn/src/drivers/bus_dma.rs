@@ -23,7 +23,10 @@
 //! - **Rockchip RK3588 / RK3568 / RK3576**: Linux v6.12 `rk3588-base.dtsi`,
 //!   `rk3568.dtsi`, v6.15 `rk3576.dtsi`, and repository DTBs place direct SoC
 //!   masters under `/` with offset 0 and ARM64's default non-coherent policy
-//!   (real `maintain_dcache_to_poc` is present on `aarch64`).
+//!   (real `maintain_dcache_to_poc` is present on `aarch64`). The RK3588
+//!   vendor tree also places `snps,dwc3` below a clock/reset glue node.
+//!   Linux `drivers/usb/dwc3/dwc3-of-simple.c` populates the children of
+//!   this wrapper, which does not itself remap DMA.
 //! - **Cvitek / Sophgo CV181x / SG2002**: Linux v6.12 `cv18xx.dtsi:55` and
 //!   repository DTBs declare `dma-noncoherent` with no `dma-ranges`. Offset 0.
 //! - **Canaan K230**: Linux `master` `k230.dtsi:73-74` declares
@@ -80,7 +83,7 @@ impl BusPolicy {
 struct FdtBusScope<'a> {
     arch: &'a str,
     is_pci_host: bool,
-    on_root_or_simple_bus: bool,
+    on_soc_bus: bool,
     on_ls2k_bus: bool,
     has_fw_cfg_child: bool,
 }
@@ -121,7 +124,7 @@ fn fdt_bus_defaults(
     let root = root_of(node);
     let is_pci_host = pci_addr.is_some();
     let parent = node.parent();
-    let on_root_or_simple_bus = is_pci_host
+    let on_soc_bus = is_pci_host
         || parent.is_none_or(|p| {
             p.id() == root.id()
                 || declares_compatible(p, "simple-bus")
@@ -139,7 +142,7 @@ fn fdt_bus_defaults(
     let scope = FdtBusScope {
         arch: current_target_arch(),
         is_pci_host,
-        on_root_or_simple_bus,
+        on_soc_bus: on_soc_bus || is_rk3588_dwc3_child(root, node),
         on_ls2k_bus,
         has_fw_cfg_child: has_qemu_fw_cfg_child(root),
     };
@@ -155,6 +158,18 @@ fn fdt_bus_defaults(
     })
 }
 
+// The wrapper is not a generic `simple-bus`. Do not extend this default to
+// arbitrary nested masters or infer a DMA window from ordinary `ranges`.
+fn is_rk3588_dwc3_child(root: NodeType<'_>, node: NodeType<'_>) -> bool {
+    declares_compatible(root, "rockchip,rk3588")
+        && declares_compatible(node, "snps,dwc3")
+        && node.parent().is_some_and(|glue| {
+            is_enabled(glue)
+                && declares_compatible(glue, "rockchip,rk3588-dwc3")
+                && glue.parent().is_some_and(|parent| parent.id() == root.id())
+        })
+}
+
 fn has_qemu_fw_cfg_child(root: NodeType<'_>) -> bool {
     child_nodes(root)
         .into_iter()
@@ -167,15 +182,13 @@ fn resolve_fdt_bus_policy(
 ) -> BusPolicy {
     match scope.arch {
         "aarch64" => {
-            if has_root_compatible("linux,dummy-virt")
-                && scope.has_fw_cfg_child
-                && scope.on_root_or_simple_bus
+            if has_root_compatible("linux,dummy-virt") && scope.has_fw_cfg_child && scope.on_soc_bus
             {
                 BusPolicy {
                     identity_ram: true,
                     default_coherency: Some(DmaCoherency::Coherent),
                 }
-            } else if scope.on_root_or_simple_bus
+            } else if scope.on_soc_bus
                 && (has_root_compatible("rockchip,rk3588")
                     || has_root_compatible("rockchip,rk3568")
                     || has_root_compatible("rockchip,rk3576"))
@@ -184,7 +197,7 @@ fn resolve_fdt_bus_policy(
                     identity_ram: true,
                     default_coherency: Some(DmaCoherency::NonCoherent),
                 }
-            } else if scope.on_root_or_simple_bus && has_root_compatible("phytium,pe2204") {
+            } else if scope.on_soc_bus && has_root_compatible("phytium,pe2204") {
                 BusPolicy {
                     identity_ram: true,
                     default_coherency: None,
@@ -194,15 +207,12 @@ fn resolve_fdt_bus_policy(
             }
         }
         "riscv64" => {
-            if has_root_compatible("riscv-virtio")
-                && scope.has_fw_cfg_child
-                && scope.on_root_or_simple_bus
-            {
+            if has_root_compatible("riscv-virtio") && scope.has_fw_cfg_child && scope.on_soc_bus {
                 BusPolicy {
                     identity_ram: true,
                     default_coherency: Some(DmaCoherency::Coherent),
                 }
-            } else if scope.on_root_or_simple_bus
+            } else if scope.on_soc_bus
                 && (has_root_compatible("cvitek,cv181x")
                     || has_root_compatible("sophgo,cv1800b")
                     || has_root_compatible("sophgo,cv18xx")
@@ -319,7 +329,7 @@ mod tests {
         FdtBusScope {
             arch,
             is_pci_host: false,
-            on_root_or_simple_bus: true,
+            on_soc_bus: true,
             on_ls2k_bus: false,
             has_fw_cfg_child: false,
         }
@@ -344,7 +354,7 @@ mod tests {
             }
         );
         let off_bus = FdtBusScope {
-            on_root_or_simple_bus: false,
+            on_soc_bus: false,
             ..with_fw_cfg
         };
         assert_eq!(
@@ -379,6 +389,17 @@ mod tests {
 
     #[test]
     fn soc_defaults_stay_scoped_and_unknown_unproven() {
+        let fdt = rdrive::probe::fdt::Fdt::from_bytes(include_bytes!(
+            "../../boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb"
+        ))
+        .unwrap();
+        let mut active = 0;
+        for node in fdt.all_nodes().filter(|node| is_enabled(*node)) {
+            if is_rk3588_dwc3_child(root_of(node), node) {
+                active += 1;
+            }
+        }
+        assert_eq!(active, 2);
         assert_eq!(
             resolve_fdt_bus_policy(base_scope("aarch64"), |c| c == "bst,a1000b"),
             BusPolicy::UNPROVEN
@@ -393,7 +414,7 @@ mod tests {
         assert_eq!(
             resolve_fdt_bus_policy(
                 FdtBusScope {
-                    on_root_or_simple_bus: false,
+                    on_soc_bus: false,
                     ..base_scope("aarch64")
                 },
                 |c| c == "rockchip,rk3588"
