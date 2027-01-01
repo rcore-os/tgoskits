@@ -126,6 +126,22 @@ Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documenta
 
 验收要检查请求者最终获得的地址、缓存交接和归还。覆盖多级非零偏移、多段、无独立节点及桥后端点、继承、禁用 AML、坏表、缺转换后端、缺缓存能力；区分模拟、真实固件数据和实机运行。回滚须先排空请求或证实停机，再按依赖逆序撤回，禁止新旧令牌混用。
 
+### 旧直连入口的迁移清单
+
+以 `4b6ca3e15` 为基线，`axklib::dma::device()` 共 23 处引用：19 处生产入口见下表，另外 4 处是 Phytium MCI、RK3568 SDHCI（两处）和 Starry DRM 的测试夹具。测试使用独立的能力，不提供可供生产代码调用的兜底构造器。
+
+| 基线入口 | 数量 | 现在如何取得能力 |
+|---|---:|---|
+| `ax-driver` 的 PCI 公共入口 | 1 | `pci::device_dma` 以实际枚举路径取得根桥窗口或已绑定的域；同一请求者只收窄已有能力，不新建地址空间 |
+| MMIO USB 公共入口 | 1 | EHCI、xHCI、DWC2 分别绑定自身；DWC3 按 `linux,sysdev_is_parent` 确定主设备并核对硬件地址宽度 |
+| MMIO AHCI、CV SD、K230 SDHCI、Phytium MCI、Rockchip DWMMC、RK3568 / RK3588 SDHCI、StarFive MMC | 8 | 由 `fdt_device_dma` 绑定实际宿主，协议字段与硬件位宽继续限制地址；控制器与块设备使用同一能力 |
+| AIC8800、FXMAC、Loongson GMAC、RK3568 GMAC | 4 | SDIO 经宿主控制器；其余按网卡节点绑定。控制器、队列和注册使用同一作用域 |
+| FDT / ACPI 网卡注册 | 2 | `register_net` 接收探测时取得的 `DeviceDma`，不在注册时重复解析、创建作用域 |
+| SG2002 音频 | 1 | 跟随 `dmas` 的 phandle 绑定 DMAC，不使用音频外设寄存器推算 DMA 地址 |
+| SG2002 TPU / ION、JPU | 2 | 各自按活动 FDT 的唯一可用节点绑定。ION 向 TPU 提供设备地址，用户映射只接受后备分配提供的连续物理地址凭据 |
+
+VirtIO 还有协议层区分：协商 `ACCESS_PLATFORM` 的网络队列使用平台能力；只会传递客户机物理地址的 HAL 在建队列前检查一致性、恒等换算和完整 RAM 覆盖，不能把 IOVA 当物理地址。硬件允许 64 位不等于全部 64 位地址都可用。
+
 ### 跨内核接入与类型边界
 
 类型化分配、借用和设备写回共用 `DmaPod`，采用 `bytemuck::Pod`。仅 `Copy` 不保证零值有效，也不保证任意写回都可读。设备表示不含引用、非法位模式或隐式填充。保留位显式存储并初始化；驱动按协议核对大小、对齐、字段偏移和字节序。外部对象不能证明布局时，使用本地整数或字节表示并在边界转换，不把原始设备数据直接解释成受限的 Rust 值。

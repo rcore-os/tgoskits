@@ -4,7 +4,11 @@
 
 ## 1. 行为与范围
 
-`virt` 的 PCI root complex 通过 `iommu-map` 将 requester ID 路由到 SMMU StreamID。PCI 适配层根据固件路由选择 `DeviceDma` 的 Direct 或 Translated 后端，NVMe 等驱动只接收设备 DMA 能力。首轮只支持单个 FDT PCI root complex、4 KiB 页、Stage 1、SSID 0 和 QEMU 实现；ACPI、PASID、stall、热换域、实体板卡和其他 IOMMU 后端不在本轮接口承诺内。
+`virt` 的 PCI root complex 通过 `iommu-map` 将 requester ID 路由到 SMMU StreamID。PCI 适配层根据固件路由选择 `DeviceDma` 的 Direct 或 Translated 后端，NVMe 等驱动只接收设备 DMA 能力。首轮运行基准是单个 FDT PCI root complex、4 KiB 页、Stage 1、SSID 0 和 QEMU 实现。PASID、stall、热换域和其他 IOMMU 后端不在本轮承诺内。
+
+DMA 0.11 增加 ACPI 发现入口，复用同一硬件后端，不把固件解析当成实机验收。只接管 IORT 描述的、由 PCI 独占的单个通用 SMMUv3。控制器仍在运行、与非 PCI 设备共享、有保留映射或需型号特例时，不重置控制器。硬件必须支持一致的表遍历；这与端点数据是否一致是两件事。
+
+按段号、实际桥路径和 RID 查表，只有 ITS 路由时不能据此判为地址转换。命中 SMMUv3 时先关闭端点总线主控，检查 `_CCA` 和 IORT 数据一致性是否冲突、是否另需尚不支持的 `_DMA` 窗口组合，再按控制器资源及 StreamID 绑定域。设备地址须同时满足根桥 `MemoryAddressLimit`、后端 IOVA 范围与设备掩码。缺提供者或绑定失败均不得切换到直连。DMAR 可以识别需要 VT-d 的设备，但本轮不提供 VT-d 后端。
 
 ### 1.1 成功标准
 
