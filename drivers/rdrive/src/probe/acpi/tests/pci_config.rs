@@ -99,3 +99,70 @@ fn firmware_selected_pci_access_reads_and_updates_the_real_function() {
         }
     }
 }
+
+#[test]
+fn nonzero_bus_start_and_segment_translate_ecam_and_loongson() {
+    use super::super::{AcpiPciEcam, ConfigSpaceLayout};
+
+    let root = AcpiRoot::identity(0x1000);
+    let ecam_base = 0x3000_0000u64;
+    let ecam = AcpiPciEcam {
+        segment_group: 2,
+        bus_start: 0x10,
+        bus_end: 0x11,
+        base_address: ecam_base,
+        layout: ConfigSpaceLayout::Ecam,
+        dma_coherent: None,
+    };
+    assert_eq!(ecam.mapped_base_address(), Some(0x3100_0000));
+    assert_eq!(ecam.size(), 0x20_0000);
+    let loongson_base = 0x5000_0000u64;
+    let loongson = AcpiPciEcam {
+        segment_group: 3,
+        bus_start: 0x20,
+        bus_end: 0x21,
+        base_address: loongson_base,
+        layout: ConfigSpaceLayout::Loongson,
+        dma_coherent: None,
+    };
+    assert_eq!(loongson.mapped_base_address(), Some(loongson_base));
+    let handler = AcpiHandler::new(root, vec![ecam, loongson]);
+
+    let PciRegisterAccess::Mapped(ptr) =
+        handler.pci_register(PciAddress::new(2, 0x10, 3, 0), 0)
+    else {
+        panic!("ECAM bus_start register is not mapped");
+    };
+    assert_eq!(ptr.as_ptr() as usize, 0x3101_8000);
+    let PciRegisterAccess::Mapped(ptr) =
+        handler.pci_register(PciAddress::new(2, 0x11, 3, 0), 0x104)
+    else {
+        panic!("ECAM secondary register is not mapped");
+    };
+    assert_eq!(ptr.as_ptr() as usize, 0x3111_8104);
+    assert!(matches!(
+        handler.pci_register(PciAddress::new(2, 0x0f, 0, 0), 0),
+        PciRegisterAccess::Legacy
+    ));
+    assert!(matches!(
+        handler.pci_register(PciAddress::new(0, 0x10, 0, 0), 0),
+        PciRegisterAccess::Legacy
+    ));
+
+    let PciRegisterAccess::Mapped(ptr) =
+        handler.pci_register(PciAddress::new(3, 0x20, 3, 0), 0)
+    else {
+        panic!("Loongson bus_start register is not mapped");
+    };
+    assert_eq!(ptr.as_ptr() as usize, 0x5000_1800);
+    let PciRegisterAccess::Mapped(ptr) =
+        handler.pci_register(PciAddress::new(3, 0x21, 3, 0), 0x104)
+    else {
+        panic!("Loongson secondary register is not mapped");
+    };
+    assert_eq!(ptr.as_ptr() as usize, 0x6101_1804);
+    assert!(matches!(
+        handler.pci_register(PciAddress::new(3, 0x20, 9, 1), 0),
+        PciRegisterAccess::Unavailable
+    ));
+}
