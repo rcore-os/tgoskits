@@ -134,21 +134,17 @@ impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
 }
 
 pub trait ProbeAcpiNet {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    /// Retain the same capability used to initialize the device's queues.
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
 impl ProbeAcpiNet for rdrive::probe::acpi::ProbeAcpi<'_> {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            crate::binding_resolver::dma_coherency_from_acpi(self.info())?,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ));
         let info = binding_info_from_acpi(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }

@@ -685,12 +685,7 @@ fn strict_dma_parent<'a>(
     Ok(Some(parent))
 }
 
-#[cfg(feature = "net")]
-pub(crate) fn dma_coherency_from_acpi(info: &AcpiInfo<'_>) -> Result<DmaCoherency, OnProbeError> {
-    dma_coherency_from_acpi_cca(info.dma_coherent())
-}
-
-#[cfg(any(test, feature = "net", feature = "pci"))]
+#[cfg(any(test, feature = "pci"))]
 pub(crate) fn dma_coherency_from_acpi_cca(
     firmware_value: Option<bool>,
 ) -> Result<DmaCoherency, OnProbeError> {

@@ -54,6 +54,7 @@ model_register!(
     probe_kinds: &[],
 );
 
+mod acpi_dma;
 mod binding_info;
 mod binding_resolver;
 
@@ -173,6 +174,7 @@ pub mod virtio;
 
 #[cfg(feature = "pci")]
 pub use binding_info::PciIrqRequirement;
+pub use acpi_dma::acpi_device_dma;
 pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSource, FdtIrqSpec};
 #[cfg(feature = "pci")]
 pub use binding_resolver::binding_info_from_pci;
