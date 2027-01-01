@@ -24,7 +24,7 @@ use dma_api::{
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
-    file::dmabuf::{map_access_error, resolve_contiguous_dmabuf},
+    file::dmabuf::{map_access_error, map_access_error_ref, resolve_contiguous_dmabuf},
     mm::{UserConstPtr, UserPtr},
     sync::Mutex,
 };
@@ -234,7 +234,7 @@ fn run_decode(
             capacity,
             core::num::NonZeroUsize::MIN,
         )
-        .map_err(|_| VfsError::NoMemory)?;
+        .map_err(|error| map_access_error(DmaAccessError::Dma(error)))?;
         *engine = Some(DeviceEngine {
             dma: dma.clone(),
             pool,
@@ -308,7 +308,15 @@ fn run_decode(
         }
         return Err(VfsError::TimedOut);
     }
-    retire_pending(running)?;
+    if let Err(retire_err) = retire_pending(running) {
+        if let Err(hw_err) = &result {
+            log::error!(
+                "mpp: JPEG decode failed ({hw_err:?}) and DMA batch retirement failed \
+                 ({retire_err:?})"
+            );
+        }
+        return Err(retire_err);
+    }
     drop(engine);
     result.map_err(map_jpeg_err)?;
 
@@ -428,7 +436,7 @@ where
 
 fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
     if let Some(error) = &engine.retirement_error {
-        return Err(retirement_errno(error.error()));
+        return Err(map_access_error_ref(error.error()));
     }
     let Some(batch) = engine.pending.take() else {
         return Ok(());
@@ -442,30 +450,11 @@ fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
         log::error!("mpp: JPEG DMA batch retirement failed: {}", error.error());
         // Batch validation rejects ownership or generation, not hardware stop.
         // Preserve the original token and cause rather than claiming release.
-        let errno = retirement_errno(error.error());
+        let errno = map_access_error_ref(error.error());
         engine.retirement_error = Some(error);
         return Err(errno);
     }
     Ok(())
-}
-
-fn retirement_errno(error: &DmaAccessError) -> VfsError {
-    // Keep the Linux errno mapping while borrowing the retained failure cause.
-    match error {
-        DmaAccessError::Dma(dma_api::DmaError::NoMemory) => VfsError::NoMemory,
-        DmaAccessError::Dma(dma_api::DmaError::NoIova) | DmaAccessError::IdExhausted => {
-            VfsError::StorageFull
-        }
-        DmaAccessError::Dma(dma_api::DmaError::MappingFailed | dma_api::DmaError::UnmapFailed)
-        | DmaAccessError::Closed
-        | DmaAccessError::Quarantined
-        | DmaAccessError::RetirementFailed => VfsError::Io,
-        DmaAccessError::Busy | DmaAccessError::Full => VfsError::ResourceBusy,
-        DmaAccessError::Unsupported(_)
-        | DmaAccessError::Dma(dma_api::DmaError::Unsupported(_))
-        | DmaAccessError::CpuAccessUnsupported => VfsError::OperationNotSupported,
-        _ => VfsError::InvalidInput,
-    }
 }
 
 #[cfg(all(test, not(axtest)))]

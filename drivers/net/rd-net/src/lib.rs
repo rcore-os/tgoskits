@@ -12,8 +12,8 @@ use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::{alloc::Layout, num::NonZeroUsize};
 
 use dma_api::{
-    BufferPoolStats, ContiguousBufferLocal, ContiguousBufferPool, DeviceDma, DmaDirection,
-    PoolGrowthPolicy,
+    BufferPoolStats, ContiguousBufferLocal, ContiguousBufferPool, DeviceDma, DmaConstraints,
+    DmaDirection, PoolGrowthPolicy,
 };
 /// Re-exports the portable Ethernet device and queue interfaces used here.
 pub use rdif_eth::*;
@@ -484,8 +484,10 @@ fn make_pool(
 }
 
 fn queue_dma(device_dma: &DeviceDma, config: QueueConfig) -> DeviceDma {
-    let mut constraints = device_dma.info().constraints();
-    constraints.max_dma_addr = constraints.max_dma_addr.min(config.dma_mask);
+    let constraints = device_dma
+        .info()
+        .constraints()
+        .intersect(DmaConstraints::new(config.dma_mask));
     device_dma.with_constraints(constraints)
 }
 

@@ -182,13 +182,7 @@ impl DmaBufBacking {
         self.alloc
             .buffer
             .attach_with_owner(device.dma(), direction, self.alloc.clone())
-            .map_err(|error| match error {
-                dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
-                dma_api::DmaAccessError::Dma(dma_api::DmaError::Unsupported(_)) => {
-                    StarryError::OperationNotSupported
-                }
-                _ => StarryError::InvalidInput,
-            })
+            .map_err(|error| map_access_error(error).into())
     }
 
     /// Return the whole-backing view for the decoder. A later job can reverse
@@ -783,15 +777,20 @@ fn check_begin_sync_allowed(
 }
 
 pub(crate) fn map_access_error(error: DmaAccessError) -> VfsError {
+    map_access_error_ref(&error)
+}
+
+pub(crate) fn map_access_error_ref(error: &DmaAccessError) -> VfsError {
     match error {
         DmaAccessError::Dma(DmaError::NoMemory) => VfsError::NoMemory,
-        DmaAccessError::Dma(DmaError::NoIova) => VfsError::StorageFull,
+        DmaAccessError::Dma(DmaError::NoIova) | DmaAccessError::IdExhausted => {
+            VfsError::StorageFull
+        }
         DmaAccessError::Dma(DmaError::MappingFailed | DmaError::UnmapFailed)
         | DmaAccessError::Closed
         | DmaAccessError::Quarantined
         | DmaAccessError::RetirementFailed => VfsError::Io,
         DmaAccessError::Busy | DmaAccessError::Full => VfsError::ResourceBusy,
-        DmaAccessError::IdExhausted => VfsError::StorageFull,
         DmaAccessError::Unsupported(_)
         | DmaAccessError::Dma(DmaError::Unsupported(_))
         | DmaAccessError::CpuAccessUnsupported => VfsError::OperationNotSupported,
@@ -1132,5 +1131,38 @@ mod tests {
 
         let fd4 = TestOpenFile::new(backing);
         assert!(matches!(fd4.sync(2), Err(StarryError::Vfs(VfsError::Io))));
+    }
+
+    #[test]
+    fn access_error_mapping_preserves_errno_categories_by_value_and_ref() {
+        let cases = [
+            (DmaAccessError::Dma(DmaError::NoMemory), VfsError::NoMemory),
+            (DmaAccessError::Dma(DmaError::NoIova), VfsError::StorageFull),
+            (DmaAccessError::IdExhausted, VfsError::StorageFull),
+            (DmaAccessError::Dma(DmaError::MappingFailed), VfsError::Io),
+            (DmaAccessError::Dma(DmaError::UnmapFailed), VfsError::Io),
+            (DmaAccessError::Closed, VfsError::Io),
+            (DmaAccessError::Quarantined, VfsError::Io),
+            (DmaAccessError::RetirementFailed, VfsError::Io),
+            (DmaAccessError::Busy, VfsError::ResourceBusy),
+            (DmaAccessError::Full, VfsError::ResourceBusy),
+            (
+                DmaAccessError::Unsupported("test"),
+                VfsError::OperationNotSupported,
+            ),
+            (
+                DmaAccessError::Dma(DmaError::Unsupported("test")),
+                VfsError::OperationNotSupported,
+            ),
+            (
+                DmaAccessError::CpuAccessUnsupported,
+                VfsError::OperationNotSupported,
+            ),
+            (DmaAccessError::WrongOwner, VfsError::InvalidInput),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(map_access_error_ref(&error), expected);
+            assert_eq!(map_access_error(error), expected);
+        }
     }
 }
