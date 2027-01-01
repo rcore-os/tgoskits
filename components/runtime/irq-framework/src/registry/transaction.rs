@@ -3,7 +3,8 @@
 //! allocation, callback, destructor or wait.
 
 use alloc::boxed::Box;
-use core::sync::atomic::Ordering;
+
+use ax_atomic::Ordering;
 
 use super::{Registry, placement::Placement};
 use crate::{

@@ -1,6 +1,6 @@
 //! VFS read-only publication and namespace write admission.
 
-use core::sync::atomic::Ordering;
+use ax_atomic::Ordering;
 
 use super::{MountFlags, MountOptions, Mountpoint, TopologyUpdate};
 use crate::{VfsError, VfsResult, fs::FilesystemWritePolicy};

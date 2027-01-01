@@ -23,6 +23,6 @@ pub use runtime::{
 };
 #[cfg(all(feature = "schema", feature = "toml"))]
 pub use schema::input_schema;
-pub use schema::{CommonConfig, LogLevel, RuntimeOptions};
+pub use schema::{CommonConfig, LogLevel, RiscvPrivilege, RuntimeOptions};
 #[cfg(feature = "schema")]
 pub use schemars::{JsonSchema, Schema};

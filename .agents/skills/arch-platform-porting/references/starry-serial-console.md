@@ -16,7 +16,7 @@ systemd v255 的 [getty-generator](https://github.com/systemd/systemd/blob/v255/
 
 ### 1.2 交互与日志
 
-Cargo.lock 中的 Ostool 0.32.0 在 [AsyncTerminal::run_with_output_sender](https://github.com/drivercraft/ostool/blob/75c03a61066812391e42afc6f834e4034a9e029f/ostool/src/sterm/mod.rs#L232) 同时检查宿主 stdin、stdout 是否为 TTY。任一端不是 TTY 就不创建键盘输入源。因此外接 `tee` 或重定向 stdout 可以继续看到日志，却会使这个交互入口不读键盘。
+Cargo.lock 中的 ostool 0.33.1 在 [AsyncTerminal::run_with_output_sender](https://github.com/drivercraft/ostool/blob/a23b95aae9636f4e32350fba48ae8e1d064114ee/ostool/src/sterm/mod.rs#L246) 同时检查宿主 stdin、stdout 是否为 TTY。任一端不是 TTY 就不创建键盘输入源。因此外接 `tee` 或重定向 stdout 可以继续看到日志，却会使这个交互入口不读键盘。
 
 需要同时交互和留存输出时，可用 util-linux [script](https://github.com/util-linux/util-linux/blob/v2.37.2/term-utils/script.c) 为已有启动命令分配伪终端。以下路径由调用方提供；完整保留原启动命令的设备和根盘策略。
 

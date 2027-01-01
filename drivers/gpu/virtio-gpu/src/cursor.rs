@@ -3,9 +3,12 @@
 use core::{
     mem::size_of,
     num::{NonZeroU32, NonZeroU64},
-    sync::atomic::{AtomicU64, Ordering, fence},
+    sync::atomic::fence,
 };
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 use virtio_drivers::{PAGE_SIZE, transport::Transport};
 use zerocopy::{
     Immutable, IntoBytes,

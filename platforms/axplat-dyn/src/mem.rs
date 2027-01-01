@@ -83,7 +83,10 @@ fn runtime_memory_regions() -> Vec<PhysMemRegion, MAX_PHYS_MEMORY_REGIONS> {
     for region in &mut output {
         if region.flags.contains(MemRegionFlags::FREE) {
             let start = region.paddr.as_usize();
-            let end = (start + region.size) & !(ax_plat::mem::PAGE_SIZE_4K - 1);
+            let end = start
+                .checked_add(region.size)
+                .expect("free RAM range overflows")
+                & !(ax_plat::mem::PAGE_SIZE_4K - 1);
             let aligned = start
                 .checked_next_multiple_of(ax_plat::mem::PAGE_SIZE_4K)
                 .expect("RAM alignment overflows");
@@ -109,6 +112,7 @@ impl MemIf for Memory {
         #[cfg(any(
             target_arch = "aarch64",
             target_arch = "loongarch64",
+            target_arch = "riscv32",
             target_arch = "riscv64",
             target_arch = "x86_64"
         ))]
@@ -119,6 +123,8 @@ impl MemIf for Memory {
         #[cfg(not(any(
             target_arch = "aarch64",
             target_arch = "loongarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv32",
             target_arch = "riscv64",
             target_arch = "x86_64"
         )))]

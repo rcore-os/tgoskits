@@ -1,10 +1,14 @@
-#![cfg(any(test, target_arch = "loongarch64", target_arch = "riscv64"))]
+#![cfg(any(
+    test,
+    target_arch = "loongarch64",
+    any(target_arch = "riscv32", target_arch = "riscv64")
+))]
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 use crate::irq::HwIrq;
 #[cfg(any(test, target_arch = "loongarch64"))]
 use crate::irq::IrqDomainId;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 use crate::irq::{
     CPU_LOCAL_IRQ_DOMAIN, IrqSource,
     endpoint::{CpuEndpointBindError, CpuEndpoints, CpuEndpointsBuilder},
@@ -143,7 +147,7 @@ pub(super) const fn external_vector_failure_policy(err: IrqError) -> ExternalVec
 
 /// Install the sole supervisor external backend without starting a conflicting
 /// candidate's register setup. An unsuccessful setup leaves the slot empty.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn publish_riscv_external_backend<T>(
     backend: &ax_lazyinit::OnceLock<T>,
     setup: impl FnOnce() -> Result<T, rdrive::probe::OnProbeError>,
@@ -164,22 +168,22 @@ pub(crate) fn publish_riscv_external_backend<T>(
     Ok(())
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_INTERRUPT_BIT: usize = 1usize << (usize::BITS as usize - 1);
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_S_SOFT_CAUSE: usize = 1;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_S_TIMER_CAUSE: usize = 5;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_S_EXT_CAUSE: usize = 9;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_S_SOFT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_SOFT_CAUSE;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const RISCV_S_TIMER_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_TIMER_CAUSE;
 #[cfg(test)]
 pub(crate) const RISCV_S_EXT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_EXT_CAUSE;
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RiscvTrapIrq {
     Timer,
@@ -189,7 +193,7 @@ pub(crate) enum RiscvTrapIrq {
     BareSource(usize),
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     if raw & RISCV_INTERRUPT_BIT == 0 {
         return RiscvTrapIrq::BareSource(raw);
@@ -203,7 +207,7 @@ pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     }
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     matches!(
         hwirq.0 as usize,
@@ -211,14 +215,14 @@ pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     )
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_cpu_local_irq_from_raw(raw: usize) -> Option<IrqId> {
     let cause = raw & !RISCV_INTERRUPT_BIT;
     let hwirq = HwIrq(u32::try_from(cause).ok()?);
     riscv_cpu_local_hwirq_is_runtime_irq(hwirq).then_some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     if irq.domain != CPU_LOCAL_IRQ_DOMAIN || !riscv_cpu_local_hwirq_is_runtime_irq(irq.hwirq) {
         return Err(IrqError::InvalidIrq);
@@ -226,7 +230,7 @@ pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     Ok(RISCV_INTERRUPT_BIT | irq.hwirq.0 as usize)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn valid_plic_window(
     address: u64,
     size: usize,
@@ -245,7 +249,7 @@ pub(crate) fn valid_plic_window(
         })
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_plic_hwirq_from_source(
     source: usize,
     source_count: usize,
@@ -257,7 +261,7 @@ pub(crate) fn riscv_plic_hwirq_from_source(
     Ok(HwIrq(source))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_source_from_plic_hwirq(
     hwirq: HwIrq,
     source_count: usize,
@@ -269,7 +273,7 @@ pub(crate) fn riscv_source_from_plic_hwirq(
     Ok(source)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
     is_external_domain: impl FnOnce() -> bool,
@@ -289,20 +293,20 @@ pub(crate) fn riscv_resolve_controller_line(
 }
 
 /// RISC-V interrupt cause value selecting the supervisor external interrupt.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const PLIC_SUPERVISOR_EXTERNAL_CAUSE: u32 = 9;
 
 /// Largest source ID representable by the PLIC register layout.
 ///
 /// Source 0 is reserved by the specification; `riscv,ndev` counts implemented
 /// sources starting at source 1.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) const PLIC_SOURCE_ID_MAX: usize = ax_riscv_plic::SOURCE_COUNT - 1;
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) use ax_riscv_plic::PlicContextId;
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlicTopologyError {
     /// `riscv,ndev` is zero or exceeds the represented layout.
@@ -323,7 +327,7 @@ pub(crate) enum PlicTopologyError {
     NoSupervisorContext,
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 impl core::fmt::Display for PlicTopologyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -361,7 +365,7 @@ impl core::fmt::Display for PlicTopologyError {
 /// The property is a flat sequence of 32-bit cells: one phandle followed by one
 /// interrupt specifier word. A trailing cell or a byte count that is not a
 /// multiple of a pair is malformed, not a partial list.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn parse_interrupt_pairs(
     data: &[u8],
 ) -> Result<alloc::vec::Vec<(u32, u32)>, PlicTopologyError> {
@@ -380,11 +384,11 @@ pub(crate) fn parse_interrupt_pairs(
 }
 
 /// Validated `riscv,ndev` value: the largest implemented source ID.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PlicSourceCount(usize);
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 impl PlicSourceCount {
     /// Validates the device-tree `riscv,ndev` count.
     pub(crate) fn new(ndev: u32) -> Result<Self, PlicTopologyError> {
@@ -402,7 +406,7 @@ impl PlicSourceCount {
 }
 
 /// Logical-CPU to PLIC-context mapping derived from `interrupts-extended`.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct PlicContextPlan {
     contexts: CpuEndpoints<PlicContextId>,
@@ -410,7 +414,7 @@ pub(crate) struct PlicContextPlan {
     max_bound_context: Option<PlicContextId>,
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 impl PlicContextPlan {
     /// Returns the per-logical-CPU context slots.
     pub(crate) fn contexts(&self) -> &CpuEndpoints<PlicContextId> {
@@ -432,7 +436,7 @@ impl PlicContextPlan {
     }
 
     /// Transfers the frozen slots to the controller.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     pub(crate) fn into_contexts(self) -> CpuEndpoints<PlicContextId> {
         self.contexts
     }
@@ -445,7 +449,7 @@ impl PlicContextPlan {
 /// interrupt controller whose CPU is not part of this boot's logical CPU set,
 /// and an error for a pair that cannot be interpreted. A controller with no
 /// supervisor external pair at all is rejected.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn plan_plic_contexts(
     pairs: impl IntoIterator<Item = (u32, u32)>,
     cpu_capacity: usize,

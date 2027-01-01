@@ -15,6 +15,7 @@ host-test = ["ax-sync/host-test"]
 lock-api = ["ax-sync/lock-api"]
 
 [dependencies]
+ax-atomic.workspace = true
 atomic-waker.workspace = true
 ax-lazyinit.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "rwlock", "spin"] }

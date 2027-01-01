@@ -6,14 +6,12 @@ mod tick_accounting;
 
 use std::{
     hint,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 use ax_percpu::this_cpu_id;
 use ax_std::{
     os::arceos::{
@@ -392,10 +390,6 @@ pub fn run() -> crate::TestResult {
         comparison::run()?;
     }
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    assert!(
-        cpu_count >= 3,
-        "task-rt-policy requires at least three CPUs"
-    );
     initial_policy_and_affinity(cpu_count);
     priority_change::run(cpu_count);
     tick_accounting::run(cpu_count);

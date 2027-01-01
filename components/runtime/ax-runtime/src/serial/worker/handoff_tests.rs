@@ -1,7 +1,8 @@
 //! Deterministic handoff checks using the real worker and a backpressured UART.
 
-use core::sync::atomic::AtomicUsize;
 use std::collections::VecDeque;
+
+use ax_atomic::AtomicUsize;
 
 use super::{
     super::{log_mailbox::LogRecordMeta, *},

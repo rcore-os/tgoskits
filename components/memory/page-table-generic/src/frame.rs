@@ -782,6 +782,7 @@ where
             return Ok(false);
         }
         if level == 1 || source_entry.huge(true) {
+            source_entry.validate_paddr(level > 1)?;
             self.as_slice_mut()[index] = source_entry;
             return Ok(true);
         }
@@ -790,6 +791,7 @@ where
                 "Non-present intermediate entry is not a leaf",
             ));
         }
+        source_entry.validate_paddr(true)?;
 
         let source_child = Self::from_paddr(source_entry.paddr(true), source.allocator.clone());
         let mut target_child = Self::new(self.allocator.clone())?;
@@ -825,6 +827,7 @@ where
         {
             return Ok(());
         }
+        entry.validate_paddr(level > 1)?;
         let block = entry.huge(level > 1);
         if level == 1 || (block && target.unused() && range == (0..Self::level_size(level))) {
             self.as_slice_mut()[index] = entry;

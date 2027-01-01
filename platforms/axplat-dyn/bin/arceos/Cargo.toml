@@ -16,14 +16,14 @@ required-features = ["app-arceos-helloworld"]
 targets = ["aarch64-unknown-linux-musl"]
 
 [features]
-default = ["app-arceos-helloworld"]
+default = ["app-arceos-helloworld", "smp"]
 app-arceos-helloworld = ["dep:arceos-helloworld", "arceos-helloworld/arceos"]
+smp = ["arceos/smp", "axplat-dyn/smp", "ax-std/smp"]
 
 [dependencies]
-arceos = { workspace = true, features = ["std-compat", "smp", "paging", "tls"] }
-axplat-dyn = { workspace = true, features = ["smp", "tls"] }
-ax-std = { workspace = true, features = ["default", "arceos"] }
-ax-driver.workspace = true
+arceos = { workspace = true, features = ["std-compat", "paging", "tls"] }
+axplat-dyn = { workspace = true, default-features = false, features = ["tls"] }
+ax-std = { workspace = true, features = ["default", "paging", "std-compat"] }
 ax-runtime.workspace = true
 arceos-helloworld = { path = "../../../../apps/arceos/helloworld", optional = true, default-features = false }
 

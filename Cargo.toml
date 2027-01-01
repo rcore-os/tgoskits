@@ -42,6 +42,7 @@ members = [
     "components/arch/ax-cpu",
     "components/arch/cpumask",
     "components/arch/kasm-aarch64",
+    "components/ax-atomic",
     "components/base/ax-lazyinit",
     "components/base/axio",
     "components/base/axklib",
@@ -183,6 +184,7 @@ alsa-pcm-uapi = { version = "0.1", path = "drivers/interface/alsa-pcm-uapi" }
 arm-scmi-rs = { version = "0.1", path = "drivers/firmware/arm-scmi-rs" }
 arm_vgic = { version = "0.6", path = "components/virtualization/arm_vgic" }
 ax-alloc = { version = "0.9", path = "components/memory/ax-alloc", default-features = false }
+ax-atomic = { version = "0.1.0", path = "components/ax-atomic" }
 ax-api = { version = "0.9", path = "components/compat/ax-api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
 cpu-local = { version = "0.4.3", path = "components/sync/cpu-local" }

@@ -65,8 +65,8 @@ page-table-generic = {workspace = true}
 rdif-intc.workspace = true
 rdif-serial.workspace = true
 rdif-msi.workspace = true
-rdrive = {workspace = true}
-someboot = {workspace = true}
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }
 somehal-macros = {workspace = true}
 thiserror = {workspace = true}
 log = {workspace = true}
@@ -75,11 +75,15 @@ mmio-api = {workspace = true}
 tock-registers.workspace = true
 
 
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }
+
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu.workspace = true
 arm-gic-driver = {workspace = true, features = ["rdif"]}
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(any(target_arch = "riscv64", target_arch = "riscv32"))'.dependencies]
 ax-irq.workspace = true
 ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true

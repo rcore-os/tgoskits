@@ -51,8 +51,11 @@ poll = ["ax-posix-api/poll", "fd"]
 epoll = ["ax-posix-api/epoll", "fd"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-driver.workspace = true
 ax-posix-api.workspace = true
 ax-io.workspace = true
 ax-runtime = { workspace = true, features = ["drivers"] }
 syscalls.workspace = true
+
+

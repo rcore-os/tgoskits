@@ -7,8 +7,8 @@
 //! the device directly.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_sync::RawSpinLock;
 use axpoll::{IoEvents, Source};
 use smoltcp::{storage::PacketBuffer, time::Instant, wire::IpAddress};

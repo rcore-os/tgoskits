@@ -67,6 +67,7 @@ use crate::BindingIrq;
 #[cfg(virtio_dev)]
 use crate::virtio::VirtIoHalImpl;
 
+#[cfg(feature = "acpi")]
 mod acpi;
 #[cfg(any(
     feature = "arm-smmu-v3",
@@ -90,7 +91,12 @@ pub mod msi;
 mod smmu;
 #[cfg(feature = "arm-smmu-v3")]
 mod testdev;
+#[cfg(feature = "acpi")]
 pub(crate) use acpi::acpi_irq_for_endpoint;
+#[cfg(not(feature = "acpi"))]
+pub(crate) fn acpi_irq_for_endpoint(_info: PciInfo) -> Result<Option<BindingIrq>, OnProbeError> {
+    Ok(None)
+}
 pub(crate) use fdt::fdt_irq_for_endpoint;
 #[cfg(feature = "iommu-dma-test")]
 pub use iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;

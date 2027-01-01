@@ -1,8 +1,9 @@
 use core::{
     cell::{Cell, UnsafeCell},
     ptr,
-    sync::atomic::AtomicBool,
 };
+
+use ax_atomic::AtomicBool;
 
 use crate::{
     AutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqContext, IrqExecution, IrqPlacement,

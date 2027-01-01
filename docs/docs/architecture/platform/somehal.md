@@ -175,7 +175,7 @@ PCI 先屏蔽 MSI-X，发布路由并安装处理函数后才按需解屏蔽。�
 - **systick**：注册 `arm,armv8-timer` FDT 驱动，捕获 IRQ 向量；从核上运行 `setup_systick_irq()`。
 - **`resolve_irq_source`**：`AcpiGsi(gsi)` 和 `AcpiGsiRoute(route)` 直接映射到 GIC hwirq（ARM 上没有 IOAPIC 间接层）。
 
-### RISC-V (`arch/riscv64/mod.rs`)
+### RISC-V (`arch/riscv/mod.rs`)
 
 `arch/riscv64/plic.rs` 对每个实例解析一次 `interrupts-extended`。序号取自完整列表，跳过机器态项目仍占用原硬件编号。`PlicContextPlan` 给控制面提供该实例的 CPU 到上下文对应关系。所有实例的计划共同生成 `PlicEndpoint` 表，供本核认领使用。控制器可以只覆盖部分 CPU，空槽不补其他实例。单入口无法区分的重叠绑定和启动 CPU 缺少端点都会阻止发布。
 

@@ -126,11 +126,12 @@ rtc = ["ax-runtime/rtc"]
 backtrace = ["axbacktrace/alloc"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-time.workspace = true
 ax-api.workspace = true
 ax-alloc.workspace = true
 axbacktrace.workspace = true
-ax-driver.workspace = true
+ax-driver = { workspace = true, default-features = false }
 ax-io.workspace = true
 ax-lazyinit.workspace = true
 ax-percpu.workspace = true
@@ -139,3 +140,4 @@ ax-runtime = { workspace = true, features = ["drivers"] }
 libc.workspace = true
 syscalls.workspace = true
 thiserror.workspace = true
+

@@ -46,12 +46,17 @@ x86_64 = { version = "0.15", default-features = false, features = [
 aarch64-cpu.workspace = true
 tock-registers.workspace = true
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(any(target_arch = "riscv64", target_arch = "riscv32"))'.dependencies]
 riscv.workspace = true
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 loongArch64 = "0.2.7"
 
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(ax_riscv_privilege, values("s", "m"))',
+] }
 
 [lints.clippy]
 new_without_default = "allow"

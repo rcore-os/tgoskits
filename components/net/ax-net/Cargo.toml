@@ -19,6 +19,7 @@ host-test = [
 vsock = ["dep:rdif-vsock"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-percpu.workspace = true
 ax-plat.workspace = true
 ax-time.workspace = true
@@ -92,3 +93,5 @@ targets = [
     "riscv64gc-unknown-none-elf",
     "loongarch64-unknown-none-softfloat",
 ]
+
+

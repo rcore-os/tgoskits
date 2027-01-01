@@ -1,9 +1,7 @@
-use core::{
-    cmp::min,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::cmp::min;
 use std::{boxed::Box, println, sync::Arc, thread, time::Duration, vec::Vec};
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_irq as irq;
 use ax_irq::{CpuId, IpiTarget, ipi::IpiNotification};
 use ax_percpu as percpu;
@@ -447,7 +445,6 @@ fn verify_fixed_ipi_preserves_local_irq_state(sender_cpu: usize, target_cpu: usi
 
 pub fn run() -> crate::TestResult {
     let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    assert!(cpu_num >= 2, "IPI contract requires SMP >= 2");
 
     // The pinned workers exercise each CPU's clockevent and timer service
     // before testing remote hard-IRQ callbacks independently.

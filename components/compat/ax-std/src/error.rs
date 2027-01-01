@@ -1,6 +1,6 @@
 use ax_api::ApiError;
 use ax_io::IoError;
-#[cfg(all(feature = "std-compat", feature = "fs"))]
+#[cfg(all(feature = "std-compat", feature = "fs", not(target_os = "none")))]
 use syscalls::Errno;
 
 /// Errors owned by the ArceOS standard-library facade.
@@ -38,12 +38,12 @@ pub enum StdError {
 /// A result returned by an ArceOS standard-library facade operation.
 pub type StdResult<T = ()> = Result<T, StdError>;
 
-#[cfg(all(feature = "std-compat", feature = "fs"))]
+#[cfg(all(feature = "std-compat", feature = "fs", not(target_os = "none")))]
 pub(crate) fn api_error_to_errno(error: ApiError) -> Errno {
     io_error_to_errno(error.into())
 }
 
-#[cfg(all(feature = "std-compat", feature = "fs"))]
+#[cfg(all(feature = "std-compat", feature = "fs", not(target_os = "none")))]
 fn io_error_to_errno(error: IoError) -> Errno {
     match error {
         IoError::AddrInUse => Errno::EADDRINUSE,

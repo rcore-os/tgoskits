@@ -594,6 +594,7 @@ dependencies = [
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-cpu",
  "ax-driver",
@@ -979,6 +980,7 @@ dependencies = [
 name = "ax-alloc"
 version = "0.9.2"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-memory-addr",
  "ax-percpu",
@@ -1019,10 +1021,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-atomic"
+version = "0.1.0"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "ax-block"
 version = "0.1.0"
 dependencies = [
  "atomic-waker",
+ "ax-atomic",
  "ax-lazyinit",
  "ax-runtime",
  "ax-sync",
@@ -1218,6 +1228,7 @@ dependencies = [
 name = "ax-fs-ng"
 version = "0.11.2"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-io",
  "ax-lazyinit",
@@ -1243,6 +1254,7 @@ name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-driver",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1286,6 +1298,7 @@ dependencies = [
 name = "ax-irq"
 version = "0.7.0"
 dependencies = [
+ "ax-atomic",
  "ax-lazyinit",
  "ax-linked-list-r4l",
  "ax-percpu",
@@ -1304,6 +1317,7 @@ version = "0.5.1"
 name = "ax-libc"
 version = "0.5.41"
 dependencies = [
+ "ax-atomic",
  "ax-driver",
  "ax-io",
  "ax-posix-api",
@@ -1358,6 +1372,7 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-cpu",
  "ax-irq",
  "ax-lazyinit",
@@ -1379,6 +1394,7 @@ version = "0.13.6"
 dependencies = [
  "async-channel",
  "async-trait",
+ "ax-atomic",
  "ax-io",
  "ax-lazyinit",
  "ax-percpu",
@@ -1414,6 +1430,7 @@ version = "0.1.0"
 name = "ax-percpu"
 version = "0.4.24"
 dependencies = [
+ "ax-atomic",
  "ax-lazyinit",
  "ax-percpu-macros",
  "ax-sync",
@@ -1444,6 +1461,7 @@ dependencies = [
  "rdif-image-core",
  "rdif-intc",
  "rdif-serial",
+ "rdrive",
  "thiserror 2.0.21",
  "trait-ffi",
 ]
@@ -1501,6 +1519,7 @@ name = "ax-runtime"
 version = "0.13.5"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-boot-splash",
  "ax-config",
@@ -1560,6 +1579,7 @@ version = "0.7.5"
 dependencies = [
  "ax-alloc",
  "ax-api",
+ "ax-atomic",
  "ax-driver",
  "ax-io",
  "ax-lazyinit",
@@ -1585,6 +1605,7 @@ dependencies = [
 name = "ax-task"
 version = "0.9.0"
 dependencies = [
+ "ax-atomic",
  "ax-sched",
  "axpanic",
  "intrusive-collections",
@@ -1614,6 +1635,7 @@ dependencies = [
 name = "ax-time"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-lazyinit",
  "ax-percpu",
  "ax-plat",
@@ -1761,6 +1783,7 @@ dependencies = [
 name = "axfs-backends"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-fs-ng",
  "ax-runtime",
@@ -1782,6 +1805,7 @@ dependencies = [
 name = "axfs-ng-vfs"
 version = "0.8.1"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-sync",
  "bitflags 2.13.2",
@@ -1796,6 +1820,7 @@ dependencies = [
 name = "axfs-ramfs"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-sync",
  "axfs-ng-vfs",
  "hashbrown 0.17.2",
@@ -1883,6 +1908,7 @@ dependencies = [
 name = "axplat-dyn"
 version = "0.10.4"
 dependencies = [
+ "ax-atomic",
  "ax-cpu",
  "ax-driver",
  "ax-irq",
@@ -1909,7 +1935,6 @@ version = "0.5.16"
 dependencies = [
  "arceos",
  "arceos-helloworld",
- "ax-driver",
  "ax-runtime",
  "ax-std",
  "axplat-dyn",
@@ -5029,6 +5054,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "ax-atomic",
  "log",
  "thiserror 2.0.21",
 ]
@@ -7450,6 +7476,7 @@ dependencies = [
 name = "rdif-cpufreq"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-sync",
  "rdif-base",
@@ -7606,6 +7633,7 @@ name = "rdrive"
 version = "0.25.0"
 dependencies = [
  "acpi",
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-sync",
@@ -8862,7 +8890,6 @@ dependencies = [
  "arrayvec",
  "ax-cpu",
  "ax-newc",
- "bit_field",
  "byte-unit",
  "byteorder",
  "efi-boot",
@@ -10653,6 +10680,7 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-virtio-queue",
  "bitflags 2.13.2",
  "dma-api",

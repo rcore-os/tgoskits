@@ -14,6 +14,7 @@ host-test = ["ax-sync/host-test"]
 lock-api = ["ax-sync/lock-api"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"] }
 bitflags.workspace = true
 hashbrown.workspace = true
@@ -30,3 +31,5 @@ ax-sync = { workspace = true, default-features = false, features = ["context", "
 name = "std"
 path = "tests/std.rs"
 required-features = ["host-test"]
+
+

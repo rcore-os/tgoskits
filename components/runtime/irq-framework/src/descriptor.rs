@@ -1,7 +1,9 @@
 //! One line, its published action list and the state protected by the registry lock.
 
 use alloc::boxed::Box;
-use core::{ptr, sync::atomic::Ordering};
+use core::ptr;
+
+use ax_atomic::Ordering;
 
 use crate::{
     CpuId, CpuMask, IrqAffinity, IrqError, IrqHandle, IrqId, IrqPlacement, IrqRequest, IrqScope,

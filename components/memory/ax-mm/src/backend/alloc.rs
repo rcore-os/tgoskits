@@ -1,11 +1,10 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    fmt,
-    num::NonZeroUsize,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{fmt, num::NonZeroUsize};
 
 use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PageIter4K, PhysAddr, VirtAddr};
 use ax_plat::mem::phys_to_virt;
 

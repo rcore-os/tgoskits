@@ -16,9 +16,11 @@ categories = ["embedded", "no-std"]
 native-power-protection = []
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["spin"] }
 rdif-base.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
+

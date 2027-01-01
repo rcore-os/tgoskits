@@ -23,7 +23,11 @@
 
 #[cfg(all(feature = "host-test", not(target_os = "none")))]
 extern crate std;
-#[cfg(all(feature = "std-compat", not(feature = "host-test")))]
+#[cfg(all(
+    feature = "std-compat",
+    not(feature = "host-test"),
+    not(target_os = "none")
+))]
 extern crate std;
 
 #[macro_use]
@@ -32,7 +36,7 @@ extern crate ax_log;
 #[cfg(feature = "drivers")]
 extern crate ax_driver as _;
 
-#[cfg(all(target_os = "none", not(feature = "std-compat"), not(test)))]
+#[cfg(all(target_os = "none", not(test)))]
 mod lang_items;
 #[cfg(all(
     feature = "paging",
@@ -197,7 +201,7 @@ impl core::fmt::Write for PlatformConsoleWriter {
     }
 }
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use ax_atomic::{AtomicUsize, Ordering};
 
 /// Number of CPUs that have completed initialization.
 static INITED_CPUS: AtomicUsize = AtomicUsize::new(0);

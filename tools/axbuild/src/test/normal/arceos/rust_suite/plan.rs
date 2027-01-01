@@ -22,9 +22,11 @@ struct SuitePlan {
     target: String,
     logical_tests: usize,
     test_invocations: usize,
+    skipped_tests: usize,
     build_identities: usize,
     planned_boots: usize,
     host_cpu_affinity: Option<String>,
+    skipped: Vec<SkippedTest>,
     runs: Vec<RunPlan>,
 }
 
@@ -49,6 +51,12 @@ struct PlannedTest {
     name: String,
     category: String,
     entry: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SkippedTest {
+    id: String,
+    required_cpus: usize,
 }
 
 pub(crate) fn print_plan(
@@ -79,19 +87,33 @@ pub(crate) fn print_plan(
         .cloned()
         .collect::<Vec<_>>();
     let cases = discover_rust_qemu_cases(arceos, arch, target, selected, false, &catalog)?;
-    let runs = cases
-        .iter()
-        .map(|case| plan_run(case, arch, target, features, &catalog, &axstd_features))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut runs = Vec::new();
+    let mut skipped = Vec::new();
+    for case in &cases {
+        if let Some(run) = plan_run(
+            case,
+            arch,
+            target,
+            features,
+            &catalog,
+            &axstd_features,
+            &mut skipped,
+        )? {
+            runs.push(run);
+        }
+    }
     let (logical_tests, test_invocations, build_identities) = counts(&runs);
+    let skipped_tests = skipped.len();
     let plan = SuitePlan {
         arch: arch.to_owned(),
         target: target.to_owned(),
         logical_tests,
         test_invocations,
+        skipped_tests,
         build_identities,
         planned_boots: runs.len(),
         host_cpu_affinity: host_cpu_affinity(),
+        skipped,
         runs,
     };
     println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -105,7 +127,8 @@ fn plan_run(
     graph: &toml::Value,
     catalog: &SuiteCatalog,
     axstd_features: &[String],
-) -> anyhow::Result<RunPlan> {
+    skipped: &mut Vec<SkippedTest>,
+) -> anyhow::Result<Option<RunPlan>> {
     let profile = case
         .feature
         .as_deref()
@@ -137,10 +160,18 @@ fn plan_run(
         roots.push("default".to_owned());
     }
     let enabled = expand_features(graph, &roots)?;
+    let guest_cpus = build_config.common.max_cpu_num.unwrap_or(1);
+    let skipped_here = catalog.skipped_for_topology(profile, arch, guest_cpus);
+    skipped.extend(skipped_here.iter().map(|test| SkippedTest {
+        id: test.feature.clone(),
+        required_cpus: test.min_cpus,
+    }));
     let tests = catalog
         .tests()
         .filter(|test| {
-            enabled.contains(&test.feature) && catalog.supports_test(&test.feature, arch)
+            enabled.contains(&test.feature)
+                && catalog.supports_test(&test.feature, arch)
+                && test.min_cpus <= guest_cpus
         })
         .map(|test| PlannedTest {
             id: test.feature.clone(),
@@ -150,10 +181,12 @@ fn plan_run(
         })
         .collect::<Vec<_>>();
     if tests.is_empty() {
+        if !skipped_here.is_empty() {
+            return Ok(None);
+        }
         bail!("Rust profile `{profile}` selects no target tests");
     }
     build_config.common.validate()?;
-    let guest_cpus = build_config.common.max_cpu_num.unwrap_or(1);
     let build_identity = serde_json::to_vec(&(
         &case.package,
         target,
@@ -180,7 +213,7 @@ fn plan_run(
     if runtime.get("host_pcm_waveform").is_some() {
         host_fixtures.push("pcm-waveform");
     }
-    Ok(RunPlan {
+    Ok(Some(RunPlan {
         profile: profile.to_owned(),
         build_identity: format!("{:x}", Sha256::digest(&build_identity)),
         build_config: case.build_config_path.display().to_string(),
@@ -192,7 +225,7 @@ fn plan_run(
         host_fixtures,
         guest_cpus,
         tests,
-    })
+    }))
 }
 
 fn read_config(path: &Path) -> anyhow::Result<toml::Value> {
@@ -321,6 +354,7 @@ category='example'
             feature: Some("sample".into()),
             features: vec!["sample".into()],
         };
+        let mut skipped = Vec::new();
         let one = plan_run(
             &case,
             "riscv64",
@@ -328,7 +362,9 @@ category='example'
             &graph,
             &catalog,
             &["smp".into()],
+            &mut skipped,
         )
+        .unwrap()
         .unwrap();
         let two = plan_run(
             &case,
@@ -337,11 +373,93 @@ category='example'
             &graph,
             &catalog,
             &["smp".into()],
+            &mut skipped,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(one.cargo_features, ["ax-std/smp", "sample"]);
         assert_eq!(counts(&[one, two]), (1, 2, 1));
+        assert!(skipped.is_empty());
         assert!(!dir.path().join("does-not-exist.img").exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn plan_lists_topology_skips_without_counting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_config_path = dir.path().join("build.toml");
+        let qemu_config_path = dir.path().join("qemu.toml");
+        fs::write(
+            &build_config_path,
+            "features = []\nmax_cpu_num = 1\nlog = \"Info\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &qemu_config_path,
+            "args = []\nuefi = false\nfail_regex = []\ntimeout = 1\n",
+        )
+        .unwrap();
+        let graph: toml::Value = toml::from_str("single = []\ntriple = []\n").unwrap();
+        let catalog = super::super::catalog::parse_catalog(
+            r#"schema_version=3
+run_order=['batch']
+[batches.batch]
+[[batches.batch.tests]]
+id='single'
+name='single operation'
+entry='crate::example::single'
+category='example'
+[[batches.batch.tests]]
+id='triple'
+name='triple operation'
+entry='crate::example::triple'
+category='example'
+min_cpus=3
+"#,
+        )
+        .unwrap();
+        let case = ArceosQemuCase {
+            case: crate::execution::case::TestQemuCase {
+                name: "batch".into(),
+                display_name: "batch".into(),
+                case_dir: dir.path().into(),
+                qemu_config_path,
+                test_commands: vec![],
+                grouped_command_selection: Default::default(),
+                host_http_server: None,
+                subcases: vec![],
+                grouped_subcase_filter: None,
+                ltp_case_id: None,
+            },
+            build_group: "program".into(),
+            build_config_path,
+            package: "program".into(),
+            feature: Some("batch".into()),
+            features: vec!["single".into()],
+        };
+        let mut skipped = Vec::new();
+        let plan = plan_run(
+            &case,
+            "riscv64",
+            "target",
+            &graph,
+            &catalog,
+            &["smp".into()],
+            &mut skipped,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.guest_cpus, 1);
+        assert_eq!(
+            plan.tests
+                .iter()
+                .map(|test| test.id.as_str())
+                .collect::<Vec<_>>(),
+            ["single"]
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].id, "triple");
+        assert_eq!(skipped[0].required_cpus, 3);
+        assert_eq!(counts(&[plan]), (1, 1, 1));
     }
 }

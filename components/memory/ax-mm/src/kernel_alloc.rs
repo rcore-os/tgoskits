@@ -1,8 +1,7 @@
 //! Typed ownership for virtually contiguous kernel allocations.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use ax_alloc::UsageKind;
+use ax_atomic::{AtomicBool, Ordering};
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
 use crate::{

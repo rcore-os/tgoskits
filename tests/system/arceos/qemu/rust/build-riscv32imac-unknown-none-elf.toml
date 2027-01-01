@@ -1,0 +1,12 @@
+features = []
+log = "Info"
+max_cpu_num = 1
+riscv_privilege = "s"
+
+[runtime]
+task_stack_size = 0x40000
+scheduler_tick_ms = 10
+
+[env]
+BACKTRACE = "y"
+DWARF = "y"

@@ -36,7 +36,7 @@ pub mod platform;
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 mod riscv_plic;
 /// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
@@ -118,8 +118,8 @@ pub mod arch;
 /// Architecture-specific platform implementation.
 pub mod arch;
 
-#[cfg(target_arch = "riscv64")]
-#[path = "arch/riscv64/mod.rs"]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+#[path = "arch/riscv/mod.rs"]
 /// Architecture-specific platform implementation.
 pub mod arch;
 

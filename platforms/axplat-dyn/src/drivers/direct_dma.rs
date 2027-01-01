@@ -235,7 +235,7 @@ const MACHINE: MachineModel = MachineModel {
     transport_count: 32,
 };
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 const MACHINE: MachineModel = MachineModel {
     // QEMU `hw/riscv/virt.c` writes this identity and creates the transports in
     // `create_fdt_virtio`, one per 0x1000-byte slot below the machine's `soc`.
@@ -254,11 +254,19 @@ const MACHINE: MachineModel = MachineModel {
 /// layout report a model; every other platform keeps answering `Ok(None)` rather
 /// than extrapolating a layout from a similar-looking device tree.
 fn machine_model() -> Option<&'static MachineModel> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     {
         Some(&MACHINE)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )))]
     {
         None
     }

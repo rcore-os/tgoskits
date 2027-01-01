@@ -16,9 +16,14 @@ pub(crate) fn with_test_domains(f: impl FnOnce()) {
     f();
     domain::reset_for_test();
 }
-#[cfg(any(test, target_arch = "riscv64", target_arch = "aarch64"))]
+#[cfg(any(
+    test,
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "aarch64"
+))]
 pub(crate) mod endpoint;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) use topology::build_cpu_endpoints;
 
 mod active;

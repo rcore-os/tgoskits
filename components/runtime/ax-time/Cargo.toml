@@ -11,6 +11,7 @@ default = []
 host-test = ["ax-percpu/host-test"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-lazyinit.workspace = true
 ax-percpu.workspace = true
 ax-plat.workspace = true

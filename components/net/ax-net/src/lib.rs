@@ -35,6 +35,7 @@
 
 #![no_std]
 
+use ax_atomic::{AtomicBool, AtomicU8, Ordering};
 #[macro_use]
 extern crate log;
 extern crate alloc;
@@ -87,7 +88,6 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, Ipv4Addr},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     task::Waker,
     time::Duration,
 };

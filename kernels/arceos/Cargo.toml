@@ -28,7 +28,7 @@ host-test = ["ax-runtime/host-test", "ax-std?/host-test"]
 
 [dependencies]
 ax-alloc = { workspace = true, features = ["buddy-slab"] }
-ax-driver = { workspace = true, optional = true }
+ax-driver = { workspace = true, default-features = false, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-graphics = { workspace = true, optional = true }
 ax-input = { workspace = true, optional = true }

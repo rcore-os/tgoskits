@@ -2,11 +2,11 @@
 //! publish and detach. Hardware calls and waits run after releasing the lock.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    mem,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::UnsafeCell, mem};
+
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 
 use crate::{
     CpuId, CpuMask, IrqAffinity, IrqError, IrqExecution, IrqFault, IrqHandle, IrqId, IrqOps,

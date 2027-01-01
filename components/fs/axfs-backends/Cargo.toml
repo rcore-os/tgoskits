@@ -15,9 +15,10 @@ ext4 = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:rsext4"
 squashfs = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log", "dep:lru", "dep:miniz_oxide", "dep:lzokay", "dep:xz4rust"]
 vfs = ["ax-fs-ng?/vfs"]
 host-test = ["fat", "ext4", "memory", "overlay", "axfs-ramfs/host-test", "ax-fs-ng/host-test", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
-overlay = ["dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log"]
+overlay = ["dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log", "dep:ax-atomic"]
 
 [dependencies]
+ax-atomic = { workspace = true, optional = true }
 axfs-ramfs = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-fs-ng = { workspace = true, optional = true }
@@ -32,6 +33,7 @@ rsext4 = { workspace = true, optional = true }
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-block = { workspace = true, features = ["host-test", "write-zeroes"] }
 ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }
+
 
 [dependencies.lru]
 workspace = true

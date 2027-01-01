@@ -14,6 +14,7 @@ native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/mutex", "ax-block/reclaim"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-newc.workspace = true
 ax-block.workspace = true
 axfs-ng-vfs = { workspace = true }
@@ -42,6 +43,7 @@ ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
 
 [[package.metadata.clippy.configurations]]
 name = "prepared-file-image"

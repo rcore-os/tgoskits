@@ -12,11 +12,9 @@
 //! again, exactly like `irq_work_sync()` observing a cleared BUSY bit.
 
 use alloc::sync::Arc;
-use core::{
-    hint::spin_loop,
-    ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
-};
+use core::{hint::spin_loop, ptr};
+
+use ax_atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::thread::ThreadWakeHandle;
 

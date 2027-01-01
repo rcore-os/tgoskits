@@ -81,6 +81,7 @@ net = [
 vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-terminal = { workspace = true, optional = true }
 ax-newc = { workspace = true, optional = true }
 ax-raster = { workspace = true, optional = true }
@@ -90,7 +91,7 @@ axplat-arch = {workspace = true, optional = true}
 ax-crate-interface = {workspace = true}
 ax-ctor-bare = {workspace = true}
 ax-graphics = {workspace = true, optional = true}
-ax-driver = { workspace = true, optional = true, features = ["serial"] }
+ax-driver = { workspace = true, default-features = false, optional = true, features = ["serial"] }
 ax-fs-ng = {workspace = true, optional = true}
 axfs-backends = {workspace = true, optional = true}
 ax-block = { workspace = true, optional = true }
@@ -122,7 +123,7 @@ rdif-cpufreq = { workspace = true, optional = true }
 rdif-intc = { workspace = true, optional = true }
 rdif-serial.workspace = true
 rd-net = { workspace = true, optional = true }
-rdrive = { workspace = true, optional = true }
+rdrive = { workspace = true, default-features = false, optional = true }
 thiserror.workspace = true
 
 [build-dependencies]
@@ -131,3 +132,7 @@ quote = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-driver = { workspace = true, default-features = false, features = ["serial", "acpi"] }
+rdrive = { workspace = true, default-features = false, features = ["acpi"] }

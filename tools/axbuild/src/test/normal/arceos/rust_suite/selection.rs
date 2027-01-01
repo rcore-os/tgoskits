@@ -2,6 +2,30 @@ use anyhow::bail;
 
 use super::catalog::SuiteCatalog;
 
+pub(crate) fn rust_qemu_topology_features(
+    catalog: &SuiteCatalog,
+    id: &str,
+    arch: &str,
+    guest_cpus: usize,
+    explicit_selection: bool,
+) -> anyhow::Result<Vec<String>> {
+    let features = catalog.features_for_topology(id, arch, guest_cpus);
+    if features.is_empty() && explicit_selection {
+        let required = catalog
+            .skipped_for_topology(id, arch, guest_cpus)
+            .iter()
+            .map(|test| test.min_cpus)
+            .min();
+        if let Some(required) = required {
+            bail!(
+                "ArceOS rust test `{id}` requires at least {required} CPUs, but the selected \
+                 configuration provides {guest_cpus}"
+            );
+        }
+    }
+    Ok(features)
+}
+
 pub(crate) fn rust_qemu_features_for_run(
     catalog: &SuiteCatalog,
     selected_case: Option<&str>,
@@ -130,5 +154,51 @@ category='example'
         let selected = rust_qemu_features_for_list(&catalog, Some("second"), false).unwrap();
         assert_eq!(selected, ["second"]);
         assert!(render_listing(&catalog, Some("aarch64"), &selected).contains("isolated [batch:"));
+    }
+
+    #[test]
+    fn topology_selection_skips_unsupported_tests_and_rejects_explicit_selection() {
+        let catalog = parse_catalog(
+            r#"schema_version=3
+run_order=['batch']
+[batches.batch]
+[[batches.batch.tests]]
+id='single'
+name='operation'
+entry='crate::example::run'
+category='example'
+[[batches.batch.tests]]
+id='triple'
+name='operation'
+entry='crate::example::run'
+category='example'
+min_cpus=3
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rust_qemu_topology_features(&catalog, "batch", "riscv64", 1, false).unwrap(),
+            ["single"]
+        );
+        assert!(
+            rust_qemu_topology_features(&catalog, "triple", "riscv64", 1, false)
+                .unwrap()
+                .is_empty()
+        );
+        let error = rust_qemu_topology_features(&catalog, "triple", "riscv64", 1, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("requires at least 3 CPUs") && error.contains("provides 1"),
+            "{error}"
+        );
+        assert_eq!(
+            rust_qemu_topology_features(&catalog, "triple", "riscv64", 3, true).unwrap(),
+            ["triple"]
+        );
+        assert_eq!(
+            rust_qemu_topology_features(&catalog, "batch", "riscv64", 3, true).unwrap(),
+            ["single", "triple"]
+        );
     }
 }

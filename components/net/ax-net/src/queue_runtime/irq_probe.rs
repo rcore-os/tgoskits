@@ -2,8 +2,10 @@
 //! the system test. The IRQ never waits for a task or touches packet memory.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 use rd_net::RxCompletion;
 
 use super::{NetQueueSnapshot, NetQueueStats, PollGroupState, STATE_IDLE};

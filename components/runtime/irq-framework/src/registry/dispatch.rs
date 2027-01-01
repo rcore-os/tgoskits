@@ -1,7 +1,9 @@
 //! Dispatch reservations pin the action chain across controller completion.
 //! Closing admission blocks new generations but never strands a queued one.
 
-use core::{ptr, sync::atomic::Ordering};
+use core::ptr;
+
+use ax_atomic::Ordering;
 
 use super::{Registry, RegistryState};
 use crate::{

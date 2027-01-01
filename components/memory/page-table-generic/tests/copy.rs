@@ -323,6 +323,105 @@ fn cloned_root_entries_preserve_non_present_leaves() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoundedPte(PteImpl);
+
+impl BoundedPte {
+    const MAX_PADDR: usize = 1 << 59;
+}
+
+impl PageTableEntry for BoundedPte {
+    type PteConfig = PteConfig;
+
+    fn new_page(paddr: PhysAddr, config: Self::PteConfig, is_huge: bool) -> Self {
+        Self(PteImpl::new_page(paddr, config, is_huge))
+    }
+
+    fn new_table(paddr: PhysAddr) -> Self {
+        Self(PteImpl::new_table(paddr))
+    }
+
+    fn paddr(&self, is_dir: bool) -> PhysAddr {
+        self.0.paddr(is_dir)
+    }
+
+    fn validate_paddr(&self, is_dir: bool) -> PagingResult {
+        if self.0.paddr(is_dir).as_usize() >= Self::MAX_PADDR {
+            Err(PagingError::address_overflow(
+                "bounded test physical address",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn requires_break_before_make(&self, replacement: &Self, is_dir: bool) -> bool {
+        self.0.requires_break_before_make(&replacement.0, is_dir)
+    }
+
+    fn config(&self, is_dir: bool) -> Self::PteConfig {
+        self.0.config(is_dir)
+    }
+
+    fn present(&self) -> bool {
+        self.0.present()
+    }
+
+    fn huge(&self, is_dir: bool) -> bool {
+        self.0.huge(is_dir)
+    }
+
+    fn unused(&self) -> bool {
+        self.0.unused()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundedMeta;
+
+impl TableMeta for BoundedMeta {
+    type P = BoundedPte;
+
+    const PAGE_SIZE: usize = PAGE_SIZE;
+    const LEVEL_BITS: &[usize] = &[9, 9, 9, 9];
+    const MAX_BLOCK_LEVEL: usize = 3;
+
+    fn flush(_vaddr: Option<VirtAddr>) {}
+}
+
+#[test]
+fn copying_unrepresentable_source_entries_reports_address_overflow() {
+    type Table = PageTable<BoundedMeta, Fram4k>;
+    let bad = PhysAddr::from_usize(BoundedPte::MAX_PADDR);
+
+    let mut leaf_source = Table::new(Fram4k).unwrap();
+    leaf_source
+        .map_page(0.into(), bad, PAGE_SIZE, MappingFlags::READ.into())
+        .unwrap();
+    let mut block_source = Table::new(Fram4k).unwrap();
+    block_source
+        .map_page(
+            0.into(),
+            bad,
+            SV39_ROOT_BLOCK_SIZE,
+            MappingFlags::READ.into(),
+        )
+        .unwrap();
+
+    for source in [&leaf_source, &block_source] {
+        let mut target = Table::new(Fram4k).unwrap();
+        assert!(matches!(
+            target.copy_missing_leaves_from(source, 0.into(), PAGE_SIZE),
+            Err(PagingError::AddressOverflow { .. })
+        ));
+        assert!(target.query(0.into()).is_err());
+    }
+}
+
 #[test]
 fn partial_block_copy_preserves_existing_leaves_and_source() {
     let mut source = PageTable::<T4kL3RootBlocks, Fram4k>::new(Fram4k).unwrap();

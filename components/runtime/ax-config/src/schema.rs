@@ -12,6 +12,9 @@ pub struct CommonConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional target triple or target specification path.
     pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Explicit privilege level for a RISC-V kernel image.
+    pub riscv_privilege: Option<RiscvPrivilege>,
     /// Ordered Cargo feature names to enable.
     pub features: Vec<String>,
     /// Suppress the selected package's default Cargo features.
@@ -68,10 +71,36 @@ pub enum LogLevel {
     Error,
 }
 
+/// Privilege level of a RISC-V kernel image.
+///
+/// The final kernel image selects its runtime privilege level explicitly;
+/// axbuild never infers machine or supervisor mode from the architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum RiscvPrivilege {
+    /// Machine mode.
+    #[serde(rename = "m")]
+    Machine,
+    /// Supervisor mode.
+    #[serde(rename = "s")]
+    Supervisor,
+}
+
+impl RiscvPrivilege {
+    /// Stable configuration spelling for diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machine => "m",
+            Self::Supervisor => "s",
+        }
+    }
+}
+
 impl Default for CommonConfig {
     fn default() -> Self {
         Self {
             target: None,
+            riscv_privilege: None,
             features: Vec::new(),
             no_default_features: false,
             rustflags: Vec::new(),
@@ -96,6 +125,15 @@ impl CommonConfig {
                 "target",
                 target,
                 "a nonempty target name or target description path without NUL",
+            ));
+        }
+        if let (Some(privilege), Some(target)) = (self.riscv_privilege, &self.target)
+            && !target.contains("riscv")
+        {
+            return Err(ConfigError::invalid(
+                "riscv_privilege",
+                privilege.as_str(),
+                "a RISC-V target",
             ));
         }
         for feature in &self.features {

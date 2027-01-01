@@ -9,14 +9,19 @@ board-cpu-tests = ["task-runtime", "dep:cpu-tests"]
 default = []
 # Every kernel test reaches ax-std through this feature, so it owns the ArceOS
 # baseline instead of relying on axbuild to add it for the selected test case.
-ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/arceos"]
+ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/paging", "ax-std/std-compat"]
+smp = ["arceos/smp", "axplat-dyn/smp", "ax-std/smp"]
 efi = ["ax-std", "ax-std/efi", "axplat-dyn/efi"]
 memtest = ["ax-std", "ax-std/alloc"]
+mem-smp = ["ax-std", "ax-std/alloc"]
+sv32-physaddr = ["ax-std"]
 mem-stage1-transition = ["dep:ax-mm", "task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
 task-runtime = ["ax-std"]
 cpu-capacity = ["task-runtime"]
+atomic64 = ["ax-std", "dep:ax-atomic"]
 serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
 task-yield = ["task-runtime", "ax-std/fp-simd"]
+task-yield-contention = ["task-runtime"]
 task-affinity = ["task-runtime"]
 # Kept outside the general batch: device workers have no CPU hotplug park contract.
 task-cpu-lifecycle = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/paging", "dep:ax-mm"]
@@ -24,16 +29,18 @@ task-fair-idle-pull = ["task-runtime", "ax-std/alloc"]
 task-fair-wake-idle-sibling = ["task-runtime"]
 task-wait-queue = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
 task-wait-queue-remote-wake = ["dep:ax-task", "ax-task/fault-injection", "task-runtime", "ax-std/ipi"]
-task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-irq/ipi", "ax-irq/fault-injection"]
+task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-irq/ipi", "ax-irq/fault-injection", "dep:ax-atomic"]
 task-irq = ["task-runtime"]
 task-kernel-timer = ["task-runtime"]
 task-nohz-full = ["task-runtime", "ax-std/ipi"]
 task-executor = ["task-runtime"]
 task-tls = ["task-runtime", "ax-std/tls", "ax-std/alloc"]
-task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection", "dep:ax-sync"]
+task-pi-mutex-runtime = ["task-runtime", "dep:ax-task", "ax-task/fault-injection", "dep:ax-sync", "dep:ax-atomic"]
+task-pi-mutex = ["task-pi-mutex-runtime"]
+task-pi-mutex-single = ["task-pi-mutex-runtime"]
 task-preempt-guard = ["task-runtime"]
 task-priority = ["task-runtime", "ax-std/alloc"]
-task-rt-policy = ["task-runtime", "ax-std/alloc"]
+task-rt-policy = ["task-runtime", "ax-std/alloc", "dep:ax-atomic"]
 task-scheduler-irq-window = ["task-runtime", "ax-std/ipi", "ax-std/qperf-metrics"]
 task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/scheduler-tick-pause"]
 task-sleep = ["task-runtime"]
@@ -137,17 +144,18 @@ lockdep-detect = [
 
 [dependencies]
 ax-net = {workspace = true, optional = true}
-arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
-axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
+arceos = { workspace = true, optional = true, features = ["std-compat"] }
+axplat-dyn = { workspace = true, optional = true, default-features = false, features = ["tls", "fp-simd"] }
 ax-percpu = { workspace = true, optional = true }
 ax-plat = { workspace = true, optional = true }
 ax-time = { workspace = true, optional = true }
 cpu-tests = { package = "arceos-cpu-tests", path = "../cpu", optional = true }
 ax-alloc = { workspace = true, optional = true }
+ax-atomic = { workspace = true, optional = true }
 axklib = { workspace = true, optional = true }
 dma-api = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
-rdrive = { workspace = true, optional = true }
+rdrive = { workspace = true, optional = true, default-features = false }
 someboot = { workspace = true, optional = true }
 somehal = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
@@ -157,7 +165,7 @@ ax-runtime = { workspace = true, optional = true }
 ax-sync = { workspace = true, features = ["mutex"], optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
-ax-driver = { workspace = true, optional = true }
+ax-driver = { workspace = true, optional = true, default-features = false }
 ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }

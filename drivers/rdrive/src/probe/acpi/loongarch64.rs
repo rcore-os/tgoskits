@@ -8,128 +8,9 @@ use acpi::{
     sdt::{SdtHeader, madt::Madt},
 };
 
-use super::{
-    AcpiGsiController, AcpiGsiRoute, AcpiGsiSource, AcpiHandler, AcpiIrqPolarity, AcpiIrqTrigger,
-    AcpiRouting, DriverError,
-};
+use super::{AcpiEioPic, AcpiHandler, AcpiLioPic, AcpiPchPic, AcpiRouting, DriverError};
 
 const LOONGARCH_PCH_PIC_GSI_COUNT: u16 = 256;
-// Linux 7.1's LoongArch ACPI boundary assigns GSI 16..48 to LIO's 32 inputs.
-const LOONGARCH_LIO_GSI_BASE: u32 = 16;
-const LOONGARCH_LIO_INPUTS: u32 = 32;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// LoongArch PCH-PIC interrupt controller described by a MADT BIO_PIC entry.
-pub struct AcpiPchPic {
-    /// Firmware-assigned PCH-PIC identifier.
-    pub id: u16,
-    /// Physical MMIO base address of the controller registers.
-    pub address: u64,
-    /// Size in bytes of the controller's MMIO register window.
-    pub mmio_size: u16,
-    /// Number of Global System Interrupts handled by this controller.
-    pub gsi_count: u16,
-    /// First Global System Interrupt assigned to this controller.
-    pub gsi_base: u32,
-}
-
-impl AcpiPchPic {
-    pub(super) fn gsi_source(self) -> AcpiGsiSource {
-        AcpiGsiSource {
-            controller: AcpiGsiController::PchPic,
-            controller_id: self.id,
-            controller_address: self.address,
-            gsi_base: self.gsi_base,
-            gsi_count: self.gsi_count,
-        }
-    }
-}
-
-/// Firmware LIOPIC wiring. Only version 1 and one instance are supported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AcpiLioPic {
-    /// LIOPIC hardware interface version; only version 1 is supported.
-    pub version: u8,
-    /// Physical MMIO base address of the controller registers.
-    pub address: u64,
-    /// Size in bytes of the controller's MMIO register window.
-    pub mmio_size: u16,
-    /// CPU interrupt cascade lines for the two wired parent inputs.
-    pub cascade: [u8; 2],
-    /// Input bitmaps for the corresponding CPU cascade lines.
-    pub cascade_map: [u32; 2],
-}
-
-impl AcpiLioPic {
-    pub(super) fn route(self, gsi: u32) -> Option<AcpiGsiRoute> {
-        let input = gsi.checked_sub(LOONGARCH_LIO_GSI_BASE)?;
-        if input >= LOONGARCH_LIO_INPUTS {
-            return None;
-        }
-        let Some(parent) = self
-            .cascade_map
-            .iter()
-            .position(|map| map & (1u32 << input) != 0)
-        else {
-            warn!(
-                "ACPI LIOPIC at {:#x} does not route GSI {gsi} (input {input}, cascade maps {:?})",
-                self.address, self.cascade_map
-            );
-            return None;
-        };
-        Some(AcpiGsiRoute {
-            gsi,
-            vector: usize::from(self.cascade[parent]),
-            controller: AcpiGsiController::LioPic,
-            controller_id: 0,
-            controller_address: self.address,
-            controller_input: input as u8,
-            trigger: AcpiIrqTrigger::Level,
-            polarity: AcpiIrqPolarity::ActiveHigh,
-        })
-    }
-}
-
-/// Firmware EIOPIC metadata, retained for CPU cascade conflict checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AcpiEioPic {
-    /// EIOPIC hardware interface version.
-    pub version: u8,
-    /// CPU interrupt cascade line used by the controller.
-    pub cascade: u8,
-    /// NUMA node associated with this EIOPIC.
-    pub node: u8,
-    /// Bitmap of NUMA nodes wired to this EIOPIC.
-    pub node_map: u64,
-}
-
-impl AcpiRouting {
-    /// Adds a PCH-PIC to the LoongArch GSI routing model.
-    pub fn add_pch_pic(&mut self, pch_pic: AcpiPchPic) {
-        self.pch_pics.push(pch_pic);
-    }
-
-    /// Returns all registered PCH-PIC controllers.
-    pub fn pch_pics(&self) -> &[AcpiPchPic] {
-        &self.pch_pics
-    }
-
-    /// Returns all registered LIOPIC controllers.
-    pub fn lio_pics(&self) -> &[AcpiLioPic] {
-        &self.lio_pics
-    }
-
-    /// Returns all registered EIOPIC controllers.
-    pub fn eio_pics(&self) -> &[AcpiEioPic] {
-        &self.eio_pics
-    }
-
-    pub(super) fn lio_pic_for_gsi(&self, gsi: u32) -> Option<&AcpiLioPic> {
-        self.lio_pics.first().filter(|_| {
-            (LOONGARCH_LIO_GSI_BASE..LOONGARCH_LIO_GSI_BASE + LOONGARCH_LIO_INPUTS).contains(&gsi)
-        })
-    }
-}
 
 pub(super) fn uses_loongson_pci_layout(header: &SdtHeader, segment: u16) -> bool {
     header.oem_id == *b"LOONGS"
@@ -337,11 +218,10 @@ pub(super) fn add_test_routing(routing: &mut AcpiRouting) {
 mod tests {
     use alloc::vec::Vec;
 
-    use super::{
-        AcpiEioPic, AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AcpiRouting,
-        RAW_MADT_HEADER_LEN, parse_interrupt_routing,
+    use super::{AcpiEioPic, AcpiRouting, RAW_MADT_HEADER_LEN, parse_interrupt_routing};
+    use crate::probe::acpi::{
+        AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, PCI_INTX_VECTOR_BASE,
     };
-    use crate::probe::acpi::PCI_INTX_VECTOR_BASE;
 
     pub(super) fn loongarch_madt() -> Vec<u8> {
         // Minimal synthetic MADT: LIO + EIO + BIO. Addresses are arbitrary.

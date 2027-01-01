@@ -33,9 +33,10 @@ hv = ["fp-simd", "somehal/hv", "axplat-arch/hv"]
 thead-mae = ["somehal/thead-mae", "ax-cpu/riscv-thead-mae"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-cpu.workspace = true
 cpu-local.workspace = true
-ax-driver.workspace = true
+ax-driver = { workspace = true, default-features = false }
 ax-lazyinit.workspace = true
 axklib = { workspace = true, features = ["buddy-slab"] }
 ax-plat = {workspace = true, features = ["fdt"]}
@@ -46,8 +47,8 @@ log.workspace = true
 mmio-api.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
-rdrive.workspace = true
-someboot.workspace = true
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }
 somehal.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
@@ -59,3 +60,8 @@ platform = "dyn"
 arch = "aarch64"
 crate = "axplat_dyn"
 dynamic = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-driver = { workspace = true, default-features = false }
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }

@@ -71,7 +71,22 @@ pub(crate) trait PlatOp {
 
 #[allow(dead_code)]
 pub fn ioremap(addr: u64, size: usize) -> anyhow::Result<MmioRaw> {
-    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr as usize);
+    let addr = usize::try_from(addr).map_err(|_| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical address exceeds PhysAddr",
+        ))
+    })?;
+    addr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical range overflows",
+        ))
+    })?;
+    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr);
+    paddr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "canonical MMIO physical range overflows",
+        ))
+    })?;
     let mmio = unsafe { mmio_api::ioremap_raw((paddr as u64).into(), size)? };
     Ok(mmio)
 }
@@ -81,9 +96,24 @@ pub fn ioremap(addr: u64, size: usize) -> anyhow::Result<MmioRaw> {
 /// Callers keep the `Mmio` alive for as long as any derived register access
 /// capability exists, so the mapping is released on drop only when the last
 /// user is gone.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub fn ioremap_owned(addr: u64, size: usize) -> anyhow::Result<mmio_api::Mmio> {
-    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr as usize);
+    let addr = usize::try_from(addr).map_err(|_| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical address exceeds PhysAddr",
+        ))
+    })?;
+    addr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical range overflows",
+        ))
+    })?;
+    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr);
+    paddr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "canonical MMIO physical range overflows",
+        ))
+    })?;
     Ok(mmio_api::ioremap((paddr as u64).into(), size)?)
 }
 

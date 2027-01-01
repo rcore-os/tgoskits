@@ -1,22 +1,32 @@
+#[cfg(feature = "task-yield")]
 mod fp;
 
+#[cfg(feature = "task-yield")]
+use std::{format, vec::Vec};
+#[cfg(feature = "task-yield-contention")]
 use std::{
-    format,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    vec::Vec,
 };
 
-use ax_std::os::arceos::{
-    api::{config::TASK_STACK_SIZE, task as api},
-    guard::PreemptIrqSaveGuard,
-    sync::RawSpinLock,
-};
+#[cfg(feature = "task-yield")]
+use ax_std::os::arceos::api::{config::TASK_STACK_SIZE, task as api};
+#[cfg(feature = "task-yield-contention")]
+use ax_std::os::arceos::{guard::PreemptIrqSaveGuard, sync::RawSpinLock};
 
-fn test_spin_lock_contention() {
+#[cfg(feature = "task-yield-contention")]
+pub fn run_contention() -> crate::TestResult {
+    // The raw-lock holder disables preemption and IRQs; on one CPU the
+    // releaser cannot be scheduled.
+    let cpu_num = ax_std::os::arceos::task::sched::cpu_topology_len()
+        .expect("online CPU topology must be published");
+    assert!(
+        cpu_num >= 2,
+        "task-yield-contention requires at least 2 online CPUs, but found {cpu_num}"
+    );
     let lock = Arc::new(RawSpinLock::new(()));
     let held = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -53,8 +63,10 @@ fn test_spin_lock_contention() {
 
     release.store(true, Ordering::Release);
     holder.join().expect("spin-lock holder must exit cleanly");
+    Ok(())
 }
 
+#[cfg(feature = "task-yield")]
 fn test_join_exit_codes() {
     if let Some(configured) = option_env!("AX_TASK_STACK_SIZE") {
         let expected = configured
@@ -89,8 +101,8 @@ fn test_join_exit_codes() {
     }
 }
 
+#[cfg(feature = "task-yield")]
 pub fn run() -> crate::TestResult {
-    test_spin_lock_contention();
     fp::run();
     test_join_exit_codes();
     Ok(())

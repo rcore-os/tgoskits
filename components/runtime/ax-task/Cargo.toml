@@ -17,6 +17,7 @@ lockdep = ["dep:axpanic"]
 smp = []
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sched.workspace = true
 intrusive-collections = { version = "0.9.7", default-features = false, features = ["alloc"] }
 axpanic = { workspace = true, optional = true }
@@ -31,3 +32,4 @@ loom.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+

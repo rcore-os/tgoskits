@@ -15,10 +15,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
 ax-alloc.workspace = true
+ax-atomic.workspace = true
 ax-plat.workspace = true
 ax-time.workspace = true
 simple-display.workspace = true
-ax-driver = { workspace = true, features = ["display"] }
+ax-driver = { workspace = true, default-features = false, features = ["display"] }
 ax-lazyinit.workspace = true
 ax-memory-addr.workspace = true
 ax-mm.workspace = true
@@ -31,3 +32,6 @@ rdif-display.workspace = true
 rdif-image.workspace = true
 virtio-gpu = { workspace = true, features = ["render"] }
 thiserror.workspace = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-driver = { workspace = true, default-features = false, features = ["display", "acpi"] }

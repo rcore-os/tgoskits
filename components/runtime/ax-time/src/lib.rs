@@ -5,8 +5,7 @@
 #[cfg(test)]
 extern crate std;
 
-use core::sync::atomic::{AtomicI64, Ordering};
-
+use ax_atomic::{AtomicI64, Ordering};
 #[cfg(not(any(test, feature = "host-test")))]
 use ax_lazyinit::OnceLock;
 

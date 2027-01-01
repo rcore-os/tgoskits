@@ -48,7 +48,7 @@ impl<T> CpuEndpointsBuilder<T> {
         Ok(())
     }
 
-    #[cfg(any(test, target_arch = "riscv64"))]
+    #[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
     pub(crate) fn is_bound(&self, cpu_idx: usize) -> bool {
         self.entries.get(cpu_idx).is_some_and(Option::is_some)
     }
@@ -80,7 +80,7 @@ impl<T> CpuEndpoints<T> {
     }
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 impl<T> CpuEndpoints<T> {
     /// Converts bound logical indices, never hardware context ordinals.
     pub(crate) fn bound_cpus(&self) -> Result<super::CpuMask, super::IrqError> {

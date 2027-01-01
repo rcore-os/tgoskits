@@ -12,6 +12,9 @@
 #[cfg(feature = "cpu-capacity")]
 mod cpu_capacity;
 
+#[cfg(all(feature = "atomic64", feature = "ax-std"))]
+pub mod atomic64;
+
 #[cfg(feature = "ax-std")]
 use ax_std as _;
 
@@ -38,6 +41,16 @@ mod virtio_plic_routing;
 use cpu_tests as _;
 
 pub type TestResult = Result<(), &'static str>;
+
+#[cfg(feature = "ax-std")]
+pub fn ensure_online_cpus(feature: &str, required: usize) {
+    let online = ax_std::os::arceos::task::sched::cpu_topology_len()
+        .expect("online CPU topology must be published");
+    assert!(
+        online >= required,
+        "test `{feature}` requires at least {required} online CPUs, but found {online}"
+    );
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TestCase {
@@ -84,7 +97,12 @@ pub mod iommu_dma;
 pub mod lockdep;
 #[cfg(all(
     feature = "ax-std",
-    any(feature = "mem-stage1-transition", feature = "memtest")
+    any(
+        feature = "mem-smp",
+        feature = "mem-stage1-transition",
+        feature = "memtest",
+        feature = "sv32-physaddr"
+    )
 ))]
 pub mod mem;
 #[cfg(all(
@@ -118,6 +136,7 @@ pub mod nvme_direct_dma;
         feature = "task-mutex",
         feature = "task-nohz-full",
         feature = "task-pi-mutex",
+        feature = "task-pi-mutex-single",
         feature = "task-preempt-guard",
         feature = "task-priority",
         feature = "task-rt-policy",
@@ -129,6 +148,7 @@ pub mod nvme_direct_dma;
         feature = "task-wait-queue",
         feature = "task-wait-queue-remote-wake",
         feature = "task-yield",
+        feature = "task-yield-contention",
     )
 ))]
 pub mod task;

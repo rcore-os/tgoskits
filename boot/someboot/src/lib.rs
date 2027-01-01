@@ -44,8 +44,8 @@ cfg_select! {
         /// Architecture-specific boot implementation.
         pub mod arch;
 
-        #[cfg(target_arch = "riscv64")]
-        #[path = "arch/riscv64/mod.rs"]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        #[path = "arch/riscv/mod.rs"]
         /// Architecture-specific boot implementation.
         pub mod arch;
 

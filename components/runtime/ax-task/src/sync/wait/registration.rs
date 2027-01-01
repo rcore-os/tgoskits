@@ -1,9 +1,7 @@
 use alloc::sync::{Arc, Weak};
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use core::fmt;
 
+use ax_atomic::{AtomicU64, Ordering::Relaxed};
 use intrusive_collections::{
     LinkedList, LinkedListAtomicLink, RBTreeAtomicLink, intrusive_adapter,
 };

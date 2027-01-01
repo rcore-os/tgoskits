@@ -13,7 +13,7 @@ core::cfg_select! {
         mod loongarch64;
         use loongarch64 as current;
     }
-    target_arch = "riscv64" => {
+    any(target_arch = "riscv32", target_arch = "riscv64") => {
         mod riscv;
         use riscv as current;
     }
@@ -106,7 +106,11 @@ ax_plat::arch::local::kernel_tls_block::impl_trait! {
                 target_arch = "aarch64" => {
                     (ALIGN, 0, image_size.checked_add(ALIGN)?)
                 }
-                any(target_arch = "riscv64", target_arch = "loongarch64") => {
+                any(
+                    target_arch = "riscv32",
+                    target_arch = "riscv64",
+                    target_arch = "loongarch64",
+                ) => {
                     (0, 0, image_size)
                 }
             };

@@ -55,10 +55,17 @@ pub(crate) fn initramfs_from_fdt(
 pub(crate) fn direct_boot_initramfs(
     fdt: &fdt_raw::Fdt<'_>,
 ) -> Result<Option<InitramfsRange>, NoMapError> {
+    for memory in fdt.memory() {
+        for region in memory.regions() {
+            normalize_region(region.address, region.size)?;
+        }
+    }
     initramfs_from_fdt(fdt.clone(), |requested| {
         fdt.memory().any(|memory| {
             memory.regions().any(|region| {
                 normalize_region(region.address, region.size)
+                    .ok()
+                    .flatten()
                     .is_some_and(|ram| ram.start <= requested.start && requested.end <= ram.end)
             })
         })
@@ -68,7 +75,7 @@ pub(crate) fn direct_boot_initramfs(
 fn reserved_node_ranges<'a>(fdt: &fdt_raw::Fdt<'a>) -> impl Iterator<Item = Range<usize>> + 'a {
     fdt.reserved_memory()
         .flat_map(|node| node.reg().into_iter().flatten())
-        .filter_map(|reg| normalize_region(reg.address, reg.size?))
+        .filter_map(|reg| normalize_region(reg.address, reg.size?).ok().flatten())
 }
 
 /// Check the live blob and original reservations at byte granularity.
@@ -79,41 +86,53 @@ pub(crate) fn console_shares_reserved_page(
 ) -> bool {
     // The firmware blob is still live until save_fdt() copies it into boot RAM.
     // Firmware need not list the blob itself in its reservation table.
-    let blob = blob_start..blob_start.saturating_add(fdt.header().totalsize as usize);
-    crate::mem::overlaps(pages, &blob)
+    let blob_overlaps = blob_start
+        .checked_add(fdt.header().totalsize as usize)
+        .is_none_or(|blob_end| crate::mem::overlaps(pages, &(blob_start..blob_end)));
+    blob_overlaps
         || fdt
             .memory_reservations()
-            .filter_map(|reg| normalize_region(reg.address, reg.size))
+            .filter_map(|reg| normalize_region(reg.address, reg.size).ok().flatten())
             .chain(reserved_node_ranges(fdt))
             .any(|range| crate::mem::overlaps(pages, &range))
 }
 
 pub(crate) fn console_overlaps_ram(fdt: &fdt_raw::Fdt<'_>, pages: &Range<usize>) -> bool {
     fdt.memory().any(|memory| {
-        memory.regions().any(|region| {
-            normalize_region(region.address, region.size)
-                .is_some_and(|ram| crate::mem::overlaps(pages, &ram))
-        })
+        memory.regions().any(
+            |region| match normalize_region(region.address, region.size) {
+                Ok(Some(ram)) => crate::mem::overlaps(pages, &ram),
+                Ok(None) => false,
+                Err(_) => true,
+            },
+        )
     })
 }
 
-fn fdt_ram<'tree>(
-    fdt: &'tree fdt_raw::Fdt<'tree>,
-) -> impl Iterator<Item = MemoryDescriptor> + 'tree {
-    fdt.memory().flat_map(|memory| {
-        memory.regions().filter_map(|region| {
-            normalize_region(region.address, region.size)
-                .map(|range| MemoryDescriptor::new_with_range(range, MemoryType::Free))
-        })
-    })
+fn for_each_fdt_ram<E: From<NoMapError>>(
+    fdt: &fdt_raw::Fdt<'_>,
+    mut visit: impl FnMut(MemoryDescriptor) -> Result<(), E>,
+) -> Result<(), E> {
+    for memory in fdt.memory() {
+        for region in memory.regions() {
+            if let Some(range) = normalize_region(region.address, region.size)? {
+                visit(MemoryDescriptor::new_with_range(range, MemoryType::Free))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn append_fdt_ram() {
     if let Some(fdt) = super::fdt_base() {
-        for region in fdt_ram(&fdt) {
-            add_memory_descriptor(region).unwrap_or_else(|error| {
-                crate::entry::abort_boot(format_args!("invalid FDT RAM inventory: {error}"))
-            });
+        let result = for_each_fdt_ram(&fdt, |region| {
+            add_memory_descriptor(region).map_err(|error| match error {
+                ranges_ext::RangeError::Capacity => NoMapError::Capacity,
+                ranges_ext::RangeError::Conflict { .. } => NoMapError::ReservationConflict,
+            })
+        });
+        if let Err(error) = result {
+            crate::entry::abort_boot(format_args!("invalid FDT RAM inventory: {error}"));
         }
     }
 }
@@ -122,11 +141,16 @@ pub(crate) fn reserve_fdt_initramfs(
     map: &mut MemoryMap,
     mut archive: InitramfsRange,
 ) -> Result<InitramfsRange, NoMapError> {
-    let reservation = MemoryDescriptor::new_aligned(
-        archive.start,
-        archive.end - archive.start,
+    if archive.start >= archive.end {
+        return Err(NoMapError::InvalidRange);
+    }
+    let reservation = MemoryDescriptor::new_with_range(
+        (archive.start & !(PAGE_SIZE - 1))
+            ..archive
+                .end
+                .checked_next_multiple_of(PAGE_SIZE)
+                .ok_or(NoMapError::InvalidRange)?,
         MemoryType::Reserved,
-        PAGE_SIZE,
     );
     // Reserve the entire span here. The common archive planner marks only
     // eligible interior pages as ReclaimableInitramfs after platform checks.
@@ -421,25 +445,32 @@ fn append_memory_descriptor(
     map: &mut MemoryMap,
     entry: MemoryDescriptor,
 ) -> Result<(), NoMapError> {
+    let entry_end = entry
+        .physical_start
+        .checked_add(entry.size_in_bytes)
+        .ok_or(NoMapError::InvalidRange)?;
     if let Some(previous) = map.last_mut()
         && previous.mergeable(&entry)
-        && previous.range().end == entry.physical_start
     {
-        previous.size_in_bytes += entry.size_in_bytes;
-        return Ok(());
+        let previous_end = previous
+            .physical_start
+            .checked_add(previous.size_in_bytes)
+            .ok_or(NoMapError::InvalidRange)?;
+        if previous_end == entry.physical_start {
+            previous.size_in_bytes = entry_end
+                .checked_sub(previous.physical_start)
+                .ok_or(NoMapError::InvalidRange)?;
+            return Ok(());
+        }
     }
     map.push(entry).map_err(|_| NoMapError::Capacity)
 }
 
-fn normalize_region(address: u64, size: u64) -> Option<Range<usize>> {
+fn normalize_region(address: u64, size: u64) -> Result<Option<Range<usize>>, NoMapError> {
     if size == 0 {
-        return None;
+        return Ok(None);
     }
-
-    let start = normalize_fdt_address(address as usize);
-    let size = size as usize;
-    let end = start.checked_add(size)?;
-    Some(start..end)
+    checked_region(address, size).map(Some)
 }
 
 fn normalize_fdt_address(address: usize) -> usize {
@@ -459,7 +490,11 @@ mod tests {
             map.extend_from_slice(efi_map)
                 .map_err(|_| NoMapError::Capacity)?;
         } else {
-            map.extend(fdt.into_iter().flat_map(fdt_ram));
+            if let Some(fdt) = fdt {
+                for_each_fdt_ram(fdt, |region| {
+                    map.push(region).map_err(|_| NoMapError::Capacity)
+                })?;
+            }
         }
         if let Some(fdt) = fdt {
             map.sort_unstable_by_key(|entry| entry.physical_start);
@@ -914,6 +949,70 @@ mod tests {
             0x9000,
             &(0x2000..0x3000)
         ));
+    }
+
+    #[test]
+    fn fdt_memory_and_initramfs_ranges_are_checked_before_narrowing() {
+        use fdt_edit::{Fdt, Node, Property};
+
+        assert_eq!(normalize_region(0, 0), Ok(None));
+        assert_eq!(normalize_region(0x1000, 0x1000), Ok(Some(0x1000..0x2000)));
+        assert_eq!(
+            normalize_region(u64::MAX - PAGE_SIZE as u64 + 1, PAGE_SIZE as u64),
+            Err(NoMapError::InvalidRange)
+        );
+        #[cfg(target_pointer_width = "32")]
+        {
+            // A valid u64 address outside the 32-bit address space must not be
+            // truncated to a low physical page.
+            assert_eq!(
+                normalize_region(0x1_0000_0000, 0x1000),
+                Err(NoMapError::InvalidRange)
+            );
+            assert_eq!(
+                normalize_region(0xffff_f000, 0x1000),
+                Err(NoMapError::InvalidRange)
+            );
+        }
+
+        let mut tree = Fdt::new();
+        let root = tree.root_id();
+        for (name, value) in [("#address-cells", 2u32), ("#size-cells", 2u32)] {
+            tree.node_mut(root)
+                .unwrap()
+                .set_property(Property::new(name, value.to_be_bytes().to_vec()));
+        }
+        let memory = tree.add_node(root, Node::new("memory@1000"));
+        let memory = tree.node_mut(memory).unwrap();
+        memory.set_property(Property::new("device_type", b"memory\0".to_vec()));
+        let mut reg = alloc::vec::Vec::new();
+        for word in [0x1000u64, 0x1000, u64::MAX, 1] {
+            reg.extend_from_slice(&word.to_be_bytes());
+        }
+        memory.set_property(Property::new("reg", reg));
+
+        let bytes = tree.encode();
+        let fdt = fdt_raw::Fdt::from_bytes(bytes.as_ref()).unwrap();
+        let mut visits = 0;
+        assert_eq!(
+            for_each_fdt_ram(&fdt, |_| {
+                visits += 1;
+                Ok::<_, NoMapError>(())
+            }),
+            Err(NoMapError::InvalidRange)
+        );
+        assert_eq!(visits, 1);
+
+        let mut map = MemoryMap::new();
+        let archive = InitramfsRange {
+            start: usize::MAX & !(PAGE_SIZE - 1),
+            end: usize::MAX,
+            reclaimable: false,
+        };
+        assert_eq!(
+            reserve_fdt_initramfs(&mut map, archive),
+            Err(NoMapError::InvalidRange)
+        );
     }
 
     #[test]

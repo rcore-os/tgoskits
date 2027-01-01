@@ -1,6 +1,7 @@
 use core::{arch::asm, mem::offset_of};
 
 use aarch64_cpu::asm::wfi;
+#[cfg(target_has_atomic = "64")]
 use acpi::sdt::{
     Signature,
     fadt::{ArmBootArchFlags, Fadt},
@@ -56,6 +57,7 @@ fn fdt_method(fdt: fdt_raw::Fdt<'_>) -> Option<Method> {
     }
 }
 
+#[cfg(target_has_atomic = "64")]
 fn acpi_method() -> Option<Method> {
     let tables = crate::acpi::tables().ok()?;
     let (address, header) = tables
@@ -78,6 +80,11 @@ fn acpi_method() -> Option<Method> {
             Method::Smc
         }
     })
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn acpi_method() -> Option<Method> {
+    None
 }
 
 // Shutdown the system

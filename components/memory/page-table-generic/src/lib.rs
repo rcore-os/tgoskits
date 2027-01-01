@@ -425,6 +425,17 @@ pub trait PageTableEntry: Debug + Sync + Send + Clone + Copy + Sized + 'static {
     /// without exposing those layout rules to the generic walker.
     fn paddr(&self, is_dir: bool) -> PhysAddr;
 
+    /// Validates that this descriptor's physical address is representable
+    /// before it is adopted into another table.
+    ///
+    /// Formats whose encoded physical address is wider than `PhysAddr`
+    /// override this with a recoverable error. Other formats keep the
+    /// infallible [`Self::paddr`] contract.
+    fn validate_paddr(&self, is_dir: bool) -> PagingResult {
+        let _ = self.paddr(is_dir);
+        Ok(())
+    }
+
     /// Whether replacing this leaf needs the old descriptor cleared and
     /// invalidated before the new descriptor is installed.
     ///

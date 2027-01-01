@@ -31,7 +31,9 @@ mod tlb;
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
-use ax_plat::mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt};
+use ax_plat::mem::{
+    IomapAttrs, IomapDecision, IomapError, MemRegionFlags, PhysMemRegion, phys_to_virt,
+};
 use ax_sync::RawSpinLock;
 
 #[cfg(feature = "copy")]
@@ -116,6 +118,27 @@ pub fn new_user_aspace(base: VirtAddr, size: usize) -> MmResult<AddrSpace> {
         unsafe { aspace.share_mappings_from(&kernel_aspace().lock_irqsave())? };
     }
     Ok(aspace)
+}
+
+/// Returns the aligned physical base and mapped length covering a whole region.
+fn kernel_region_mapping(r: PhysMemRegion) -> MmResult<(PhysAddr, usize)> {
+    let start_paddr = r.paddr.align_down_4k();
+    let start = start_paddr.as_usize();
+    if r.size == 0 {
+        return Ok((start_paddr, 0));
+    }
+    let end = r
+        .paddr
+        .as_usize()
+        .checked_add(r.size)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE_4K))
+        .ok_or(MmError::InvalidInput(
+            "kernel physical memory region overflows",
+        ))?;
+    let size = end.checked_sub(start).ok_or(MmError::InvalidInput(
+        "kernel physical memory region is reversed",
+    ))?;
+    Ok((start_paddr, size))
 }
 
 /// Creates a new address space for kernel itself.
@@ -426,6 +449,46 @@ impl KexecIdentityPage {
         visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
     ) -> Result<(), E> {
         self.aspace.visit_table_frames(visit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_region_mapping_covers_unaligned_tail_page() {
+        let region = PhysMemRegion::new_ram(0x1000_0100, 0x1000, "test");
+        let (start, size) = kernel_region_mapping(region).unwrap();
+        assert_eq!(start, PhysAddr::from_usize(0x1000_0000));
+        assert_eq!(start.as_usize() + size, 0x1000_2000);
+        assert!(start.as_usize() + size >= region.paddr.as_usize() + region.size);
+    }
+
+    #[test]
+    fn kernel_region_mapping_keeps_aligned_bounds() {
+        let region = PhysMemRegion::new_ram(0x1000_0000, 0x2000, "test");
+        let (start, size) = kernel_region_mapping(region).unwrap();
+        assert_eq!(start, PhysAddr::from_usize(0x1000_0000));
+        assert_eq!(size, 0x2000);
+    }
+
+    #[test]
+    fn kernel_region_mapping_rejects_overflow() {
+        let add_overflow = PhysMemRegion::new_ram(usize::MAX, 1, "add");
+        assert_eq!(
+            kernel_region_mapping(add_overflow),
+            Err(MmError::InvalidInput(
+                "kernel physical memory region overflows"
+            ))
+        );
+        let align_overflow = PhysMemRegion::new_ram(usize::MAX & !(PAGE_SIZE_4K - 1), 1, "align");
+        assert_eq!(
+            kernel_region_mapping(align_overflow),
+            Err(MmError::InvalidInput(
+                "kernel physical memory region overflows"
+            ))
+        );
     }
 }
 

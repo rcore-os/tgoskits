@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use ax_atomic::{AtomicBool, Ordering};
 
 use crate::IrqOps;
 

@@ -1,7 +1,6 @@
 //! Runtime IRQ registration, publication, and dispatch.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-
+use ax_atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_lazyinit::OnceLock;
 use irq_framework::{
     CpuId, CpuMask, DeferredActivation, IrqAffinity, IrqContext, IrqError, IrqFault, IrqHandle,
@@ -551,11 +550,9 @@ pub fn in_irq_context_on(cpu: CpuId) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use core::{
-        cell::RefCell,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::cell::RefCell;
 
+    use ax_atomic::{AtomicUsize, Ordering};
     use ax_plat::{
         impl_plat_interface,
         irq::{

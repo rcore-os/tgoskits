@@ -41,7 +41,7 @@ pub(super) fn runtime_ready() -> bool {
 
 /// Merge the instance-local routing plans without assigning empty CPU slots
 /// to an arbitrary controller. Only the boot CPU is required to have a port.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn build_cpu_endpoints<T>(
     cpu_count: usize,
     primary_cpu: usize,

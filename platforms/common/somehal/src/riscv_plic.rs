@@ -28,9 +28,13 @@ enum Owner {
     #[default]
     Free,
     Host,
+    #[cfg(any(test, target_arch = "riscv64"))]
     Reserved,
+    #[cfg(any(test, target_arch = "riscv64"))]
     Activating,
+    #[cfg(any(test, target_arch = "riscv64"))]
     Guest(rdif_intc::GuestIrqUse),
+    #[cfg(any(test, target_arch = "riscv64"))]
     Retired,
 }
 
@@ -47,6 +51,7 @@ impl SourceConfig {
     pub(crate) fn check_host(&self) -> Result<(), IrqError> {
         match self.owner {
             Owner::Free | Owner::Host => Ok(()),
+            #[cfg(any(test, target_arch = "riscv64"))]
             _ => Err(IrqError::Busy),
         }
     }
@@ -57,6 +62,7 @@ impl SourceConfig {
         Ok(())
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn check_guest(&self) -> Result<(), IrqError> {
         if self.owner != Owner::Free {
             return Err(IrqError::Busy);
@@ -64,6 +70,7 @@ impl SourceConfig {
         Ok(())
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn reserve_guest<T>(
         &mut self,
         bind: impl FnOnce() -> Result<T, IrqError>,
@@ -74,6 +81,7 @@ impl SourceConfig {
         Ok(slot)
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn check_reserved(&self) -> Result<(), IrqError> {
         if self.owner == Owner::Reserved {
             Ok(())
@@ -82,6 +90,7 @@ impl SourceConfig {
         }
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn release_guest(
         &mut self,
         unbind: impl FnOnce() -> Result<(), IrqError>,
@@ -99,6 +108,7 @@ impl SourceConfig {
     // Do not overwrite the inactive host selection. During the lease the
     // actual receiver is the one reserved by the registry and committed
     // below. A failed write may have reached the device and needs a mask.
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn activate_guest(
         &mut self,
         port: &PlicPort<Gate>,
@@ -111,11 +121,13 @@ impl SourceConfig {
             .map_err(controller_error)
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn commit_guest(&mut self, usage: rdif_intc::GuestIrqUse) {
         debug_assert!(self.owner == Owner::Activating);
         self.owner = Owner::Guest(usage);
     }
 
+    #[cfg(any(test, target_arch = "riscv64"))]
     pub(crate) fn mask_guest(
         &mut self,
         port: &PlicPort<Gate>,

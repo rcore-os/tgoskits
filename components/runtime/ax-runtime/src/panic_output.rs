@@ -6,7 +6,7 @@ use core::fmt::Display;
 ///
 /// Creating the boxed hook is a one-time boot allocation. Invoking the hook is
 /// allocation-free and never enters the task-console or logging locks.
-#[cfg(feature = "std-compat")]
+#[cfg(all(feature = "std-compat", not(target_os = "none")))]
 pub(crate) fn install_std_hook() {
     std::panic::set_hook(std::boxed::Box::new(|info| panic_now(info)));
 }

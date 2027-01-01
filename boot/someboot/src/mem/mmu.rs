@@ -37,14 +37,25 @@ pub struct PteConfig {
     pub cache: MemoryCache,
 }
 
-#[cfg(any(target_arch = "riscv64", test))]
-pub(crate) fn sv39_boot_mapping(
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64", test))]
+fn riscv_boot_mapping(
     virtual_start: usize,
     physical: core::ops::Range<usize>,
     attr: MemoryCache,
+    width: u32,
 ) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
-    let size = physical.len();
-    table_range(virtual_start, size, 39, false)?;
+    let size = physical
+        .end
+        .checked_sub(physical.start)
+        .filter(|&size| size != 0)
+        .ok_or(super::NoMapError::InvalidRange)?;
+    // Sv32 encodes 34-bit physical addresses; Sv39/Sv48/Sv57 encode 56-bit
+    // addresses. Do not accept an endpoint that the format cannot encode.
+    let physical_limit = 1u64 << if width == 32 { 34 } else { 56 };
+    if physical.end as u64 > physical_limit {
+        return Err(super::NoMapError::InvalidRange);
+    }
+    table_range(virtual_start, size, width, false)?;
     Ok(page_table_generic::MapConfig {
         vaddr: virtual_start.into(),
         paddr: physical.start.into(),
@@ -59,6 +70,24 @@ pub(crate) fn sv39_boot_mapping(
         allow_huge: true,
         flush: false,
     })
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn sv39_boot_mapping(
+    virtual_start: usize,
+    physical: core::ops::Range<usize>,
+    attr: MemoryCache,
+) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
+    riscv_boot_mapping(virtual_start, physical, attr, 39)
+}
+
+#[cfg(any(target_arch = "riscv32", test))]
+pub(crate) fn sv32_boot_mapping(
+    virtual_start: usize,
+    physical: core::ops::Range<usize>,
+    attr: MemoryCache,
+) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
+    riscv_boot_mapping(virtual_start, physical, attr, 32)
 }
 
 #[cfg(not(target_arch = "loongarch64"))]
@@ -87,7 +116,11 @@ const MAX_BOOT_MAPPINGS: usize = 2 * super::MEMORY_MAP_CAPACITY + 2 + 2;
 pub(crate) struct MappingInputs<'a> {
     pub(crate) excluded: &'a super::NoMapRegions,
     pub(crate) layout: &'a BootLayout,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     pub(crate) uart: Option<&'a super::MemoryDescriptor>,
     #[cfg(target_arch = "loongarch64")]
     pub(crate) native_stack: Option<Range<usize>>,
@@ -100,9 +133,17 @@ pub(crate) enum MappingPurpose {
     Memory(super::MemoryType),
     #[cfg(target_arch = "loongarch64")]
     FirmwareStack,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     RuntimeDevice,
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     Console,
 }
 
@@ -123,9 +164,13 @@ impl MappingPurpose {
             },
             #[cfg(target_arch = "loongarch64")]
             Self::FirmwareStack => "EFI stack",
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             Self::RuntimeDevice => "EFI runtime MMIO",
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
             Self::Console => "Console",
             #[cfg(target_arch = "aarch64")]
             Self::Console => "Debug serial",
@@ -234,7 +279,11 @@ impl MappingPlan {
             let inputs = MappingInputs {
                 excluded,
                 layout: &layout,
-                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    target_arch = "riscv32",
+                    target_arch = "riscv64"
+                ))]
                 uart: _uart,
                 #[cfg(target_arch = "loongarch64")]
                 native_stack: platform.inputs.native_stack.clone(),
@@ -408,6 +457,8 @@ pub(super) fn boot_table_range(
 ) -> Result<Range<usize>, super::NoMapError> {
     let width = if cfg!(target_arch = "riscv64") {
         39
+    } else if cfg!(target_arch = "riscv32") {
+        32
     } else {
         48
     };
@@ -430,8 +481,18 @@ fn table_range(
         .checked_add(size)
         .filter(|&end| end > start)
         .ok_or(NoMapError::InvalidRange)?;
-    let upper_start = usize::MAX - (1usize << width) + 1;
+    if width >= usize::BITS {
+        return Ok(start..end);
+    }
     let lower_end = 1usize << width;
+    if width == 32 {
+        // Sv32 uses the full 32-bit virtual-address space without sign extension.
+        if start >= lower_end || end > lower_end {
+            return Err(NoMapError::InvalidRange);
+        }
+        return Ok(start..end);
+    }
+    let upper_start = usize::MAX - lower_end + 1;
     let canonical = if shared_root {
         end <= lower_end || start >= upper_start
     } else {
@@ -528,7 +589,11 @@ pub(crate) fn boot_table_addr() -> usize {
 }
 
 /// Checks every page through the address the relocated console will use.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64"
+))]
 pub(crate) fn verify_uart_mapping(
     table: &ArchPageTable<Ram>,
     region: &super::MemoryDescriptor,
@@ -641,6 +706,26 @@ mod tests {
         ] {
             assert!(mapping(start, len).is_err());
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sv32_boot_mappings_check_virtual_and_physical_endpoints() {
+        let page = crate::consts::PAGE_SIZE;
+        let mapping =
+            |va, physical| super::sv32_boot_mapping(va, physical, super::MemoryCache::Normal);
+        let high = 0xffff_f000usize;
+        let valid = mapping(high, high..high + page).unwrap();
+        assert_eq!(valid.vaddr.as_usize(), high);
+        assert_eq!(valid.paddr.as_usize(), high);
+        assert_eq!(valid.size, page);
+        assert!(mapping(0, page..page).is_err());
+        assert!(mapping(0, page..0).is_err());
+        assert!(mapping(usize::MAX - page + 1, 0..page).is_err());
+        assert!(mapping(high, high..high + 2 * page).is_err());
+        let last_pa = 0x3_ffff_f000usize;
+        assert!(mapping(0, last_pa..last_pa + page).is_ok());
+        assert!(mapping(0, last_pa + page..last_pa + 2 * page).is_err());
     }
 
     #[test]

@@ -22,6 +22,12 @@ run_order = [
 [batches.general]
 
 [[batches.general.tests]]
+id = "atomic64"
+name = "64-bit atomic operations under timer preemption"
+entry = "crate::atomic64::run"
+category = "atomic"
+
+[[batches.general.tests]]
 id = "cpu-capacity"
 name = "published CPU capacity across online CPUs"
 entry = "crate::cpu_capacity::run"
@@ -66,15 +72,30 @@ category = "lockdep"
 
 [[batches.general.tests]]
 id = "memtest"
-name = "allocator alignment, failure and cross-CPU ownership"
+name = "allocator alignment and failure handling"
 entry = "crate::mem::test::run"
 category = "mem"
+
+[[batches.general.tests]]
+id = "mem-smp"
+name = "parallel allocation and cross-CPU ownership"
+entry = "crate::mem::test::run_smp"
+category = "mem"
+min_cpus = 2
 
 [[batches.general.tests]]
 id = "mem-stage1-transition"
 name = "SMP kernel stage-1 mapping transition"
 entry = "crate::mem::stage1_transition::run"
 category = "mem"
+min_cpus = 2
+
+[[batches.general.tests]]
+id = "sv32-physaddr"
+name = "Sv32 descriptor physical address validation"
+entry = "crate::mem::sv32_physaddr::run"
+category = "mem"
+arches = ["riscv32"]
 
 [[batches.general.tests]]
 id = "net-http"
@@ -93,18 +114,21 @@ id = "task-fair-idle-pull"
 name = "late Fair backlog kicks an idle CPU"
 entry = "crate::task::fair_idle_pull::run"
 category = "task"
+min_cpus = 2
 
 [[batches.general.tests]]
 id = "task-fair-wake-idle-sibling"
 name = "Fair wake selects an idle sibling"
 entry = "crate::task::fair_wake_idle_sibling::run"
 category = "task"
+min_cpus = 4
 
 [[batches.general.tests]]
 id = "task-ipi"
 name = "IPI wake and hard-call delivery"
 entry = "crate::task::ipi::run"
 category = "task"
+min_cpus = 2
 
 [[batches.general.tests]]
 id = "task-irq"
@@ -132,8 +156,15 @@ category = "task"
 
 [[batches.general.tests]]
 id = "task-pi-mutex"
-name = "PI mutex late wake after waiter exit"
+name = "PI mutex SMP handoff and mixed lock rekey"
 entry = "crate::task::pi_mutex::run"
+category = "task"
+min_cpus = 3
+
+[[batches.general.tests]]
+id = "task-pi-mutex-single"
+name = "PI mutex single-core donation and handoff"
+entry = "crate::task::pi_mutex::run_single"
 category = "task"
 
 [[batches.general.tests]]
@@ -153,12 +184,14 @@ id = "task-rt-policy"
 name = "FIFO bandwidth and non-yielding RR rotation"
 entry = "crate::task::rt_policy::run"
 category = "task"
+min_cpus = 3
 
 [[batches.general.tests]]
 id = "task-scheduler-irq-window"
 name = "IRQ-return scheduler passes reopen local interrupts"
 entry = "crate::task::scheduler_irq_window::run"
 category = "task"
+min_cpus = 2
 
 [[batches.general.tests]]
 id = "task-sleep"
@@ -183,12 +216,20 @@ id = "task-wait-queue-remote-wake"
 name = "remote wait queue wake"
 entry = "crate::task::wait_queue_remote_wake::run"
 category = "task"
+min_cpus = 3
 
 [[batches.general.tests]]
 id = "task-yield"
 name = "task yield scheduling"
 entry = "crate::task::yield_now::run"
 category = "task"
+
+[[batches.general.tests]]
+id = "task-yield-contention"
+name = "raw spin-lock contention across CPUs"
+entry = "crate::task::yield_now::run_contention"
+category = "task"
+min_cpus = 2
 
 [batches.task-nohz-full]
 arches = ["aarch64"]
@@ -198,6 +239,7 @@ id = "task-nohz-full"
 name = "adaptive FIFO ticks, one-shot timers and remote tick restart"
 entry = "crate::task::nohz_full::run"
 category = "task"
+min_cpus = 2
 
 # The scoped pause requires one CPU and conflicts with adaptive ticks.
 [batches.task-scheduler-tick-pause]
@@ -216,6 +258,7 @@ id = "task-cpu-lifecycle"
 name = "CPU offline and activation reservations"
 entry = "crate::task::cpu_lifecycle::run"
 category = "task"
+min_cpus = 3
 
 [batches.iommu-dma]
 arches = ["aarch64"]

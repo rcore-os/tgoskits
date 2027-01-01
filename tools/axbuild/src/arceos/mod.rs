@@ -448,6 +448,14 @@ impl ArceOS {
         // ArceOS currently boots its default QEMU path from a fresh FAT32 image.
         // Keep this distinct from the image-managed rootfs used by Starry and
         // Axvisor until their runtime filesystem contracts are unified.
+        crate::build::validate_qemu_atomic_smp(
+            &request.target,
+            &request.config.common,
+            self.app.workspace_context().metadata(),
+            &cargo,
+            request.smp,
+            crate::execution::qemu::smp_from_qemu_arg(&qemu),
+        )?;
         crate::execution::qemu::apply_smp_qemu_arg(&mut qemu, request.smp);
         if let Some(case_dir) = request.qemu_config.as_deref().and_then(Path::parent) {
             crate::execution::qemu::prepare_host_initramfs(
@@ -562,6 +570,14 @@ impl ArceOS {
             })?;
         let output = self.build_c_app_request(&request, app_dir, app_name)?;
         // See `run_qemu_request_with_cargo`: default ArceOS QEMU keeps a FAT32 rootfs.
+        crate::build::validate_qemu_atomic_smp(
+            &request.target,
+            &request.config.common,
+            self.app.workspace_context().metadata(),
+            &cargo,
+            request.smp,
+            crate::execution::qemu::smp_from_qemu_arg(&qemu),
+        )?;
         crate::execution::qemu::apply_smp_qemu_arg(&mut qemu, request.smp);
         rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
         let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(

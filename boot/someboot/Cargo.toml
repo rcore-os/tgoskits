@@ -82,10 +82,8 @@ log.workspace = true
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
 ax-cpu.workspace = true
 trait-ffi.workspace = true
-acpi.workspace = true
 anyhow = { workspace = true, default-features = false }
 arrayvec = { version = "0.7", default-features = false }
-bit_field.workspace = true
 byte-unit = { workspace = true }
 byteorder = { version = "1", default-features = false }
 heapless = "0.9"
@@ -119,9 +117,14 @@ uefi.workspace = true
 uefi-raw.workspace = true
 x86 = "0.52"
 
+[target.'cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), not(target_os = "uefi")))'.dependencies]
+sbi-rt = { workspace = true, features = ["legacy"] }
+
+[target.'cfg(all(not(target_os = "uefi"), target_has_atomic = "64"))'.dependencies]
+acpi.workspace = true
+
 [target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi")))'.dependencies]
 efi-boot = { workspace = true, optional = true }
-sbi-rt = { workspace = true, features = ["legacy"] }
 uefi = { workspace = true, optional = true }
 uefi-raw = { workspace = true, optional = true }
 

@@ -113,7 +113,8 @@ impl MmioAddr {
 
 impl From<u64> for MmioAddr {
     fn from(value: u64) -> Self {
-        MmioAddr(value as usize)
+        let address = usize::try_from(value).expect("MMIO physical address exceeds PhysAddr");
+        MmioAddr(address)
     }
 }
 

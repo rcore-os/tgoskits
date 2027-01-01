@@ -16,7 +16,7 @@ pub mod kernel_timer;
 pub mod mutex;
 #[cfg(feature = "task-nohz-full")]
 pub mod nohz_full;
-#[cfg(feature = "task-pi-mutex")]
+#[cfg(any(feature = "task-pi-mutex", feature = "task-pi-mutex-single"))]
 pub mod pi_mutex;
 #[cfg(feature = "task-preempt-guard")]
 pub mod preempt_guard;
@@ -38,7 +38,7 @@ pub mod tls;
 pub mod wait_queue;
 #[cfg(feature = "task-wait-queue-remote-wake")]
 pub mod wait_queue_remote_wake;
-#[cfg(feature = "task-yield")]
+#[cfg(any(feature = "task-yield", feature = "task-yield-contention"))]
 pub mod yield_now;
 
 #[cfg(feature = "task-executor")]

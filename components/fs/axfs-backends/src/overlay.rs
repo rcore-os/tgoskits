@@ -52,11 +52,9 @@
 //!   waits, or final `Arc` drops happen while holding any table lock.
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::fmt;
 
+use ax_atomic::{AtomicU64, Ordering};
 use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{

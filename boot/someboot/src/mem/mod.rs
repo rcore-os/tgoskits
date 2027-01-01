@@ -126,10 +126,15 @@ pub(crate) fn setup_entry(
     assert!(start < kernel_end.as_usize(), "invalid kernel image bounds");
     let end = kimage_reservation_end(kernel_end.as_usize());
     // A high-half link address represents a negative displacement from zero.
+    // On 32-bit targets the physical address may exceed the signed range, so
+    // the address-space displacement is the wrapping difference.
+    #[cfg(target_pointer_width = "64")]
     let offset = isize::try_from(start)
         .expect("kernel physical address exceeds the signed address range")
         .checked_sub(kernel_start_link.as_usize() as isize)
         .expect("kernel load offset overflow");
+    #[cfg(target_pointer_width = "32")]
+    let offset = (start as isize).wrapping_sub(kernel_start_link.as_usize() as isize);
 
     // SAFETY: the boot CPU sets these immutable values before starting other CPUs.
     unsafe {
@@ -395,7 +400,11 @@ impl BootPlatform {
         {
             self.inputs.fixed_ram()
         }
-        #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "aarch64"
+        ))]
         {
             None
         }
@@ -500,7 +509,7 @@ fn kimage_reservation_end(end: usize) -> usize {
         .expect("kernel image reservation overflow")
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn kimage_is_initialized() -> bool {
     // SAFETY: primary setup publishes these immutable image bounds before
     // starting other CPUs. The EFI entry can query them before publication.
@@ -538,13 +547,16 @@ pub(crate) fn print_memory_map() {
 
     for desc in memory_map().iter() {
         let fmt = Byte::from(desc.size_in_bytes).get_appropriate_unit(UnitType::Binary);
-        println!(
-            "  {} {:>#016x} - {:>#016x} ({:#.2})",
-            desc.memory_type,
-            desc.physical_start,
-            desc.physical_start + desc.size_in_bytes,
-            fmt
-        );
+        match desc.physical_start.checked_add(desc.size_in_bytes) {
+            Some(end) => println!(
+                "  {} {:>#016x} - {:>#016x} ({:#.2})",
+                desc.memory_type, desc.physical_start, end, fmt
+            ),
+            None => println!(
+                "  {} {:>#016x} - OVERFLOW ({:#.2})",
+                desc.memory_type, desc.physical_start, fmt
+            ),
+        }
     }
 }
 
@@ -655,7 +667,12 @@ pub(super) fn is_mappable_ram(region: &MemoryDescriptor) -> bool {
 }
 
 /// Coalesces temporary RAM aliases after no-map pages have been split out.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    test
+))]
 pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
     map: impl IntoIterator<Item = &'a MemoryDescriptor>,
     mut visit: impl FnMut(Range<usize>, MemoryMapping) -> Result<(), E>,
@@ -671,7 +688,11 @@ pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
             // The early identity mapping can carry executable bootstrap code.
             MemoryType::Reserved.default_mapping()
         };
-        let range = region.range();
+        let end = region
+            .physical_start
+            .checked_add(region.size_in_bytes)
+            .ok_or_else(|| E::from(NoMapError::InvalidRange))?;
+        let range = region.physical_start..end;
         if let Some((previous, previous_policy)) = pending.as_mut()
             && previous.end == range.start
             && *previous_policy == policy
@@ -788,7 +809,10 @@ fn plan_archive(
     let fixed = platform.fixed_ram();
     archive.reclaimable = false;
     if let Some(pages) = complete {
-        let range = pages.start as usize..pages.end().ok_or(NoMapError::InvalidRange)? as usize;
+        let start = usize::try_from(pages.start).map_err(|_| NoMapError::InvalidRange)?;
+        let end = usize::try_from(pages.end().ok_or(NoMapError::InvalidRange)?)
+            .map_err(|_| NoMapError::InvalidRange)?;
+        let range = start..end;
         excluded.ensure_mappable(range.clone())?;
         if !fixed.as_ref().is_some_and(|fixed| overlaps(fixed, &range)) {
             set_archive_ownership(map, range, MemoryType::ReclaimableInitramfs)?;
@@ -856,7 +880,11 @@ fn set_archive_ownership(
 
 /// Validated mapping requests carried across the handoff boundary.
 pub(crate) struct BootMappingMemory {
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     pub(crate) uart: Option<MemoryDescriptor>,
     pub(crate) mappings: mmu::MappingPlan,
 }
@@ -872,7 +900,11 @@ pub(crate) struct PreparedBootMemory {
 impl PreparedBootMemory {
     pub(crate) fn activate_allocations(self) -> BootMappingMemory {
         let memory = BootMappingMemory {
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             uart: None,
             mappings: self.mappings,
         };

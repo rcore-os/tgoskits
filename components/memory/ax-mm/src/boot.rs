@@ -2,13 +2,13 @@
 
 use alloc::vec::Vec;
 
-use ax_memory_addr::{MemoryAddr, PhysAddr, PhysAddrRange, VirtAddrRange};
+use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddrRange};
 use ax_plat::mem::{MemRegionFlags, PhysMemRegion, memory_regions, phys_to_virt};
 use page_table_generic::{FrameAllocator, PageTable, PageTableEntry, PageTableRef, TableMeta};
 
 use crate::{
-    AddrSpace, MmError, MmResult, boot_direct_map_max_leaf_size, checked_align_up_4k,
-    paging::MappingFlags, reg_flag_to_map_flag,
+    AddrSpace, MmError, MmResult, boot_direct_map_max_leaf_size, paging::MappingFlags,
+    reg_flag_to_map_flag,
 };
 
 /// Only these live mappings can be inherited. The physical inventory supplies
@@ -51,15 +51,8 @@ fn excluded_pages() -> MmResult<Vec<PhysAddrRange>> {
 }
 
 fn page_cover(region: PhysMemRegion) -> MmResult<PhysAddrRange> {
-    let end = region
-        .paddr
-        .as_usize()
-        .checked_add(region.size)
-        .ok_or(MmError::InvalidInput("boot physical range overflows"))?;
-    Ok(PhysAddrRange::new(
-        region.paddr.align_down_4k(),
-        checked_align_up_4k(end)?,
-    ))
+    let (start, size) = crate::kernel_region_mapping(region)?;
+    Ok(PhysAddrRange::new(start, start + size))
 }
 
 /// A byte-granular exclusion wins over either neighbour's page rounding.

@@ -49,9 +49,10 @@ enum FeatureResolutionEvent {
 
 fn dependency_for<'a>(package: &'a Package, name: &str) -> Option<&'a cargo_metadata::Dependency> {
     package.dependencies.iter().find(|dependency| {
-        dependency.name == name
-            || dependency.rename.as_deref() == Some(name)
-            || (name == "axlibc" && dependency.name == "ax-libc")
+        dependency.kind == cargo_metadata::DependencyKind::Normal
+            && (dependency.name == name
+                || dependency.rename.as_deref() == Some(name)
+                || (name == "axlibc" && dependency.name == "ax-libc"))
     })
 }
 
@@ -74,11 +75,12 @@ fn dependency_package_name(
     })
 }
 
-fn feature_resolution_has_mmu(
+fn feature_resolution_reaches(
     package: &str,
     metadata: &Metadata,
     requested_features: &[String],
     include_default_features: bool,
+    mut matches: impl FnMut(&str, &str) -> bool,
 ) -> anyhow::Result<bool> {
     let mut events = VecDeque::from([FeatureResolutionEvent::ActivatePackage {
         package: package.to_string(),
@@ -104,11 +106,10 @@ fn feature_resolution_has_mmu(
                             feature: "default".to_string(),
                         });
                     }
-                    for dependency in package_info
-                        .dependencies
-                        .iter()
-                        .filter(|dependency| !dependency.optional)
-                    {
+                    for dependency in package_info.dependencies.iter().filter(|dependency| {
+                        dependency.kind == cargo_metadata::DependencyKind::Normal
+                            && !dependency.optional
+                    }) {
                         events.push_back(FeatureResolutionEvent::EnableDependency {
                             owner: package.clone(),
                             dependency: dependency.name.clone(),
@@ -171,11 +172,11 @@ fn feature_resolution_has_mmu(
                 }
             }
             FeatureResolutionEvent::EnableFeature { package, feature } => {
+                if matches(&package, &feature) {
+                    return Ok(true);
+                }
                 if !visited_features.insert((package.clone(), feature.clone())) {
                     continue;
-                }
-                if package == "ax-runtime" && feature == "paging" {
-                    return Ok(true);
                 }
                 let package_info = workspace_package(metadata, &package)?;
                 let Some(values) = package_info.features.get(&feature) else {
@@ -230,11 +231,33 @@ pub(crate) fn package_enables_mmu_with_defaults(
     requested_features: &[String],
     include_default_features: bool,
 ) -> anyhow::Result<bool> {
-    feature_resolution_has_mmu(
+    package_enables_feature(
         package,
         metadata,
         requested_features,
         include_default_features,
+        "ax-runtime",
+        "paging",
+    )
+}
+
+/// Returns whether the resolved package feature graph enables `package/feature`.
+pub(crate) fn package_enables_feature(
+    package: &str,
+    metadata: &Metadata,
+    requested_features: &[String],
+    include_default_features: bool,
+    target_package: &str,
+    target_feature: &str,
+) -> anyhow::Result<bool> {
+    feature_resolution_reaches(
+        package,
+        metadata,
+        requested_features,
+        include_default_features,
+        |candidate_package, candidate_feature| {
+            candidate_package == target_package && candidate_feature == target_feature
+        },
     )
 }
 
@@ -635,7 +658,7 @@ impl BareKernelLinkMode {
                     "-Crelocation-model=pic".to_string(),
                     "-Clink-args=-pie".to_string(),
                 ];
-                if target.starts_with("riscv64") {
+                if target.starts_with("riscv") {
                     flags.push("-Clink-args=--no-relax".to_string());
                 }
                 flags.extend([
@@ -778,11 +801,12 @@ pub(crate) fn resolve_std_cargo_config(
         runtime,
     } = input;
     normalize_mmu_feature_aliases(&mut config, package, metadata)?;
+    let include_default_features = include_default_features && !config.no_default_features;
     let mmu_enabled = package_mmu_enabled(
         package,
         metadata,
         &config.features,
-        include_default_features && !config.no_default_features,
+        include_default_features,
     )?;
     config.validate()?;
     validate_features(&config)?;
@@ -795,8 +819,20 @@ pub(crate) fn resolve_std_cargo_config(
         std_linker_wrapper_path(axbuild_dir, &std_target.target_name, &fake_lib_dir, files)?;
     // Mark target links in the active rustflags source, even when an
     // environment override supersedes the generated target configuration.
+    validate_manual_atomic_rustflags(&config)?;
     let mut extra_rustflags = std::mem::take(&mut config.rustflags);
     extra_rustflags.insert(0, format!("-Clink-args=-T{ARCEOS_LINKER_SCRIPT}"));
+    apply_atomic_mode_rustflags(
+        &config,
+        package,
+        metadata,
+        target,
+        AtomicBuildScope::ArceosStd {
+            effective_target: &std_target.target_name,
+        },
+        include_default_features,
+        &mut extra_rustflags,
+    )?;
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),
@@ -887,11 +923,12 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
     runtime: RuntimeValues,
 ) -> anyhow::Result<Cargo> {
     normalize_mmu_feature_aliases(&mut config, package, metadata)?;
+    let include_default_features = include_default_features && !config.no_default_features;
     let mmu_enabled = package_mmu_enabled(
         package,
         metadata,
         &config.features,
-        include_default_features && !config.no_default_features,
+        include_default_features,
     )?;
     config.validate()?;
     validate_features(&config)?;
@@ -904,10 +941,20 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let mut rustflags = toolchain_rustflags_for_mmu(&build_env, mmu_enabled);
+    validate_manual_atomic_rustflags(&config)?;
+    let mut extra_rustflags = std::mem::take(&mut config.rustflags);
+    apply_atomic_mode_rustflags(
+        &config,
+        package,
+        metadata,
+        target,
+        AtomicBuildScope::Bare,
+        include_default_features,
+        &mut extra_rustflags,
+    )?;
     rustflags.extend(link_mode.rustflags(target));
     let bare_target = freestanding_build_target_for(target);
     let args = build_cargo_args(target, &rustflags);
-    let extra_rustflags = std::mem::take(&mut config.rustflags);
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),
@@ -928,6 +975,597 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
             .collect::<Vec<_>>(),
     );
     Ok(cargo)
+}
+
+const ATOMIC_MODE_CFG: &str = "ax_atomic_mode";
+const RISCV_PRIVILEGE_CFG: &str = "ax_riscv_privilege";
+const REMOVED_ATOMIC_CFGS: &[&str] = &[
+    "ax_atomic_riscv32_smode",
+    "portable_atomic_unsafe_assume_single_core",
+    "portable_atomic_unsafe_assume_privileged",
+    "portable_atomic_s_mode",
+];
+
+/// Derives the final image's CPU privilege and atomic mode from the explicit
+/// `riscv_privilege` and injects their cfgs.
+///
+/// Native 64-bit atomic targets receive no atomic cfg. Targets without native
+/// 64-bit atomics select hosted fallback or an explicit RISC-V bare/ArceOS
+/// S-mode backend; ambiguous configurations are rejected instead of granting
+/// a single-hart backend by default. Requesting machine mode fails until the
+/// M-mode CPU backend exists.
+fn apply_atomic_mode_rustflags(
+    config: &CommonConfig,
+    package: &str,
+    metadata: &Metadata,
+    capability_target: &str,
+    scope: AtomicBuildScope<'_>,
+    include_default_features: bool,
+    rustflags: &mut Vec<String>,
+) -> anyhow::Result<Option<AtomicMode>> {
+    validate_manual_atomic_rustflags(config)?;
+    let capabilities = target_atomic_capabilities(metadata, capability_target)?;
+    let selection = select_atomic_mode(
+        &capabilities,
+        config,
+        package,
+        metadata,
+        scope,
+        include_default_features,
+    )?;
+    if let Some(privilege) = selection.privilege {
+        rustflags.push("--cfg".to_string());
+        rustflags.push(format!("{RISCV_PRIVILEGE_CFG}=\"{}\"", privilege.as_str()));
+    }
+    if let Some(mode) = selection.atomic_mode {
+        rustflags.push("--cfg".to_string());
+        rustflags.push(format!("{ATOMIC_MODE_CFG}=\"{}\"", mode.cfg_value()));
+    }
+    Ok(selection.atomic_mode)
+}
+
+/// Rejects explicit rustflags that would compete with the selected atomic mode.
+fn validate_manual_atomic_rustflags(config: &CommonConfig) -> anyhow::Result<()> {
+    let mut active = Vec::new();
+    active.extend(config.rustflags.iter().cloned());
+    collect_atomic_rustflags_from_env(&mut active, &config.env);
+    for key in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            push_atomic_rustflags_env(&mut active, key, &value);
+        }
+    }
+    for (key, value) in std::env::vars() {
+        if key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS") {
+            push_atomic_rustflags_env(&mut active, &key, &value);
+        }
+    }
+    for argument in active {
+        for token in argument.split_whitespace() {
+            let token = token
+                .strip_prefix("--cfg=")
+                .or_else(|| token.strip_prefix("--cfg"))
+                .unwrap_or(token)
+                .trim();
+            let name = token.split('=').next().unwrap_or(token);
+            if name == ATOMIC_MODE_CFG || name == RISCV_PRIVILEGE_CFG {
+                bail!(
+                    "rustflags must not set `{name}` manually; axbuild derives the privilege and \
+                     atomic mode from the final image configuration"
+                );
+            }
+            if REMOVED_ATOMIC_CFGS.contains(&name) {
+                bail!(
+                    "rustflags control `{name}` was removed; configure `riscv_privilege`, \
+                     `max_cpu_num` and the target instead"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_atomic_rustflags_from_env(
+    active: &mut Vec<String>,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    for (key, value) in env {
+        if key == "RUSTFLAGS"
+            || key == "CARGO_ENCODED_RUSTFLAGS"
+            || key == "CARGO_BUILD_RUSTFLAGS"
+            || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"))
+        {
+            push_atomic_rustflags_env(active, key, value);
+        }
+    }
+}
+
+fn push_atomic_rustflags_env(active: &mut Vec<String>, key: &str, value: &str) {
+    if key == "CARGO_ENCODED_RUSTFLAGS" {
+        active.extend(value.split('\x1f').map(ToOwned::to_owned));
+    } else {
+        active.extend(value.split_whitespace().map(ToOwned::to_owned));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageModeSelection {
+    privilege: Option<RiscvPrivilege>,
+    atomic_mode: Option<AtomicMode>,
+}
+
+/// Maps an explicit RISC-V privilege to its atomic cfg contract.
+///
+/// This pure mapping stays available so T1 can verify the M-mode atomic
+/// contract independently of full image generation, which rejects M until
+/// #3613 adds the CPU backend.
+pub(super) fn mapped_atomic_mode(
+    privilege: RiscvPrivilege,
+    scope: AtomicBuildScope<'_>,
+) -> Option<AtomicMode> {
+    match (scope, privilege) {
+        (AtomicBuildScope::Bare, RiscvPrivilege::Supervisor) => Some(AtomicMode::BareS),
+        (AtomicBuildScope::Bare, RiscvPrivilege::Machine) => Some(AtomicMode::BareM),
+        (AtomicBuildScope::ArceosStd { .. }, RiscvPrivilege::Supervisor) => {
+            Some(AtomicMode::ArceosRv32MuslS)
+        }
+        (AtomicBuildScope::ArceosStd { .. }, RiscvPrivilege::Machine) => None,
+    }
+}
+
+/// Selects the CPU privilege cfg and atomic mode cfg from target capability,
+/// build environment and explicitly declared RISC-V privilege.
+fn select_atomic_mode(
+    capabilities: &TargetAtomicCapabilities,
+    config: &CommonConfig,
+    package: &str,
+    metadata: &Metadata,
+    scope: AtomicBuildScope<'_>,
+    include_default_features: bool,
+) -> anyhow::Result<ImageModeSelection> {
+    let target = capabilities.target.as_str();
+    let include_default_features = include_default_features && !config.no_default_features;
+    if let Some(privilege) = config.riscv_privilege {
+        // Hosted targets reject kernel privilege before the native-atomic fast path.
+        if capabilities.is_hosted_user() {
+            reject_hosted_privilege(config, target)?;
+        }
+        if !capabilities.is_riscv() {
+            bail!(
+                "target `{target}` is not a RISC-V kernel target; riscv_privilege = \"{}\" only \
+                 selects a RISC-V execution privilege",
+                privilege.as_str()
+            );
+        }
+        if privilege == RiscvPrivilege::Machine {
+            if matches!(scope, AtomicBuildScope::ArceosStd { .. })
+                && capabilities.is_riscv32()
+                && capabilities.is_bare()
+            {
+                bail!(
+                    "target `{target}` builds the riscv32gc-unknown-linux-musl supervisor kernel \
+                     ABI; riscv_privilege = \"m\" cannot select a machine-mode kernel image"
+                );
+            }
+            bail!(
+                "target `{target}` requests riscv_privilege = \"m\", but the RISC-V M-mode CPU \
+                 backend is not provided before #3613; only supervisor kernel images can be \
+                 generated"
+            );
+        }
+    }
+    let privilege = config.riscv_privilege;
+    if capabilities.has_native_atomic_64() {
+        return Ok(ImageModeSelection {
+            privilege,
+            atomic_mode: None,
+        });
+    }
+    if capabilities.is_hosted_user() {
+        return Ok(ImageModeSelection {
+            privilege: None,
+            atomic_mode: None,
+        });
+    }
+    match scope {
+        AtomicBuildScope::ArceosStd { effective_target } => {
+            if !(capabilities.is_bare() && capabilities.is_riscv32()) {
+                return unsupported_bare_atomic_target(capabilities);
+            }
+            if effective_target != "riscv32gc-unknown-linux-musl" {
+                bail!(
+                    "target `{effective_target}` is not the supported ArceOS riscv32 Linux/musl \
+                     ABI"
+                );
+            }
+        }
+        AtomicBuildScope::Bare => {
+            if !capabilities.is_riscv32() || !capabilities.is_bare() {
+                return unsupported_bare_atomic_target(capabilities);
+            }
+        }
+    }
+    validate_single_hart_atomic(
+        config,
+        package,
+        metadata,
+        target,
+        &config.features,
+        include_default_features,
+    )?;
+    let privilege = required_riscv_privilege(config, target)?;
+    let Some(atomic_mode) = mapped_atomic_mode(privilege, scope) else {
+        bail!(
+            "target `{target}` builds the riscv32gc-unknown-linux-musl supervisor ABI; \
+             riscv_privilege = \"{}\" has no matching atomic backend",
+            privilege.as_str()
+        );
+    };
+    Ok(ImageModeSelection {
+        privilege: Some(privilege),
+        atomic_mode: Some(atomic_mode),
+    })
+}
+
+fn reject_hosted_privilege(config: &CommonConfig, target: &str) -> anyhow::Result<()> {
+    if config.riscv_privilege.is_some() {
+        bail!(
+            "target `{target}` is a hosted Linux/Android target; it must not configure \
+             `riscv_privilege` for a kernel image"
+        );
+    }
+    Ok(())
+}
+
+fn unsupported_bare_atomic_target<T>(capabilities: &TargetAtomicCapabilities) -> anyhow::Result<T> {
+    bail!(
+        "target `{}` (arch {}, os {}) lacks native 64-bit atomics and has no supported atomic \
+         backend; this change supports hosted fallback and single-hart RISC-V 32 bare kernels only",
+        capabilities.target,
+        capabilities.arch,
+        capabilities.os
+    )
+}
+
+fn validate_single_hart_atomic(
+    config: &CommonConfig,
+    package: &str,
+    metadata: &Metadata,
+    target: &str,
+    features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<()> {
+    match config.max_cpu_num {
+        Some(1) => {}
+        Some(cpus) => bail!(
+            "target `{target}` lacks native 64-bit atomics and this change supports only \
+             single-hart kernels; max_cpu_num={cpus} requires a multi-hart atomic backend"
+        ),
+        None => bail!(
+            "target `{target}` lacks native 64-bit atomics; set `max_cpu_num = 1` explicitly \
+             instead of relying on a default single-hart configuration"
+        ),
+    }
+    reject_image_smp_features(
+        target,
+        package,
+        metadata,
+        features,
+        include_default_features,
+    )
+}
+
+fn reject_image_smp_features(
+    target: &str,
+    package: &str,
+    metadata: &Metadata,
+    features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<()> {
+    let requests_smp = features
+        .iter()
+        .any(|feature| feature.rsplit('/').next() == Some("smp"))
+        || package_enables_feature(
+            package,
+            metadata,
+            features,
+            include_default_features,
+            "ax-task",
+            "smp",
+        )?;
+    if requests_smp {
+        bail!(
+            "target `{target}` enables the scheduling SMP feature; the single-hart atomic backend \
+             cannot be combined with SMP"
+        );
+    }
+    Ok(())
+}
+
+fn target_uses_single_hart_atomic(metadata: &Metadata, target: &str) -> anyhow::Result<bool> {
+    let capabilities = target_atomic_capabilities(metadata, target)?;
+    Ok(capabilities.is_riscv32() && capabilities.is_bare() && !capabilities.has_native_atomic_64())
+}
+
+fn cargo_includes_default_features(cargo: &Cargo) -> bool {
+    !cargo
+        .args
+        .iter()
+        .any(|argument| argument == "--no-default-features")
+}
+
+/// Applies the target's historical SMP feature defaults to the selected image.
+///
+/// Single-hart RV32 atomic images must not enable SMP. Other targets keep the
+/// platform and scheduler features that their manifests previously forced.
+pub(crate) fn apply_default_smp_features(
+    cargo: &mut Cargo,
+    target: &str,
+    metadata: &Metadata,
+) -> anyhow::Result<()> {
+    if target_uses_single_hart_atomic(metadata, target)? {
+        return Ok(());
+    }
+    let package = workspace_package(metadata, &cargo.package)?;
+    if package.features.contains_key("smp")
+        && !cargo.features.iter().any(|feature| feature == "smp")
+    {
+        cargo.features.push("smp".to_string());
+        cargo.features.sort();
+    }
+    Ok(())
+}
+
+/// Revalidates the single-hart atomic/SMP contract against the final Cargo
+/// package and feature graph, after platform and test feature selection.
+pub(crate) fn validate_final_cargo_atomic_smp(
+    target: &str,
+    config: &CommonConfig,
+    metadata: &Metadata,
+    cargo: &Cargo,
+) -> anyhow::Result<()> {
+    if !target_uses_single_hart_atomic(metadata, target)? {
+        return Ok(());
+    }
+    validate_single_hart_atomic(
+        config,
+        &cargo.package,
+        metadata,
+        target,
+        &cargo.features,
+        cargo_includes_default_features(cargo),
+    )
+}
+
+fn required_riscv_privilege(config: &CommonConfig, target: &str) -> anyhow::Result<RiscvPrivilege> {
+    config.riscv_privilege.ok_or_else(|| {
+        anyhow::anyhow!(
+            "target `{target}` lacks native 64-bit atomics and requires an explicit \
+             `riscv_privilege = \"s\"` declaration; M-mode kernel images are not available in \
+             this change"
+        )
+    })
+}
+
+fn target_atomic_capabilities(
+    metadata: &Metadata,
+    target: &str,
+) -> anyhow::Result<TargetAtomicCapabilities> {
+    if let Some(path) = target_spec_path(metadata, target) {
+        let source = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read target specification {}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&source)
+            .with_context(|| format!("invalid target specification {}", path.display()))?;
+        let arch = json_string(&value, "arch").unwrap_or_else(|| triple_arch(target));
+        let os = json_string(&value, "os").unwrap_or_else(|| "none".to_string());
+        let target_pointer_width = json_u32(&value, "target-pointer-width").unwrap_or(32);
+        let max_atomic_width = json_u32(&value, "max-atomic-width").unwrap_or(target_pointer_width);
+        return Ok(TargetAtomicCapabilities {
+            target: target.to_string(),
+            arch,
+            os,
+            max_atomic_width,
+        });
+    }
+    Ok(TargetAtomicCapabilities::from_triple(target))
+}
+
+fn target_spec_path(metadata: &Metadata, target: &str) -> Option<PathBuf> {
+    let direct = Path::new(target);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let root = metadata.workspace_root.as_std_path();
+    if let Some(spec) = bare_build_target_for(target) {
+        let path = root.join(&spec.target);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    for dir in [STD_TARGET_DIR, "std/pie"] {
+        let path = root
+            .join(TARGET_JSON_ROOT)
+            .join(dir)
+            .join(format!("{target}.json"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn json_u32(value: &serde_json::Value, key: &str) -> Option<u32> {
+    let value = value.get(key)?;
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AtomicBuildScope<'a> {
+    ArceosStd { effective_target: &'a str },
+    Bare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AtomicMode {
+    BareM,
+    BareS,
+    ArceosRv32MuslS,
+}
+
+impl AtomicMode {
+    pub(super) const fn cfg_value(self) -> &'static str {
+        match self {
+            Self::BareM => "bare_m_single",
+            Self::BareS => "bare_s_single",
+            Self::ArceosRv32MuslS => "arceos_rv32_musl_s_single",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetAtomicCapabilities {
+    target: String,
+    arch: String,
+    os: String,
+    max_atomic_width: u32,
+}
+
+impl TargetAtomicCapabilities {
+    fn from_triple(target: &str) -> Self {
+        let arch = triple_arch(target);
+        let parts: Vec<&str> = target.split('-').collect();
+        let os = parts
+            .iter()
+            .copied()
+            .find(|part| {
+                matches!(
+                    *part,
+                    "linux"
+                        | "android"
+                        | "none"
+                        | "uefi"
+                        | "windows"
+                        | "macos"
+                        | "freebsd"
+                        | "wasi"
+                )
+            })
+            .unwrap_or("none")
+            .to_string();
+        let target_pointer_width = if arch.contains("64") { 64 } else { 32 };
+        let max_atomic_width = match arch.as_str() {
+            "riscv32" | "wasm32" | "armv6" | "thumbv6m" | "avr" | "msp430" => 32,
+            _ => target_pointer_width,
+        };
+        Self {
+            target: target.to_string(),
+            arch,
+            os,
+            max_atomic_width,
+        }
+    }
+
+    fn has_native_atomic_64(&self) -> bool {
+        self.max_atomic_width >= 64
+    }
+
+    fn is_riscv(&self) -> bool {
+        matches!(self.arch.as_str(), "riscv32" | "riscv64")
+    }
+
+    fn is_riscv32(&self) -> bool {
+        self.arch == "riscv32"
+    }
+
+    fn is_bare(&self) -> bool {
+        self.os == "none"
+    }
+
+    fn is_hosted_user(&self) -> bool {
+        matches!(self.os.as_str(), "linux" | "android")
+    }
+}
+
+fn triple_arch(target: &str) -> String {
+    target
+        .split('-')
+        .next()
+        .unwrap_or(target)
+        .to_ascii_lowercase()
+}
+
+/// Validates that the configured build and QEMU hart counts match the
+/// single-hart atomic backend selected for a bare RISC-V 32 kernel.
+pub(crate) fn validate_qemu_atomic_smp(
+    target: &str,
+    config: &CommonConfig,
+    metadata: &Metadata,
+    cargo: &Cargo,
+    cli_smp: Option<usize>,
+    qemu_smp: Option<usize>,
+) -> anyhow::Result<()> {
+    validate_manual_atomic_rustflags(config)?;
+    let capabilities = target_atomic_capabilities(metadata, target)?;
+    if capabilities.has_native_atomic_64() || !capabilities.is_riscv32() || !capabilities.is_bare()
+    {
+        return Ok(());
+    }
+    if config.riscv_privilege == Some(RiscvPrivilege::Machine) {
+        bail!(
+            "target `{target}` requests riscv_privilege = \"m\", but the RISC-V M-mode CPU \
+             backend is not provided before #3613"
+        );
+    }
+    required_riscv_privilege(config, target)?;
+    if let Some(cpus) = cli_smp
+        && cpus != 1
+    {
+        bail!("target `{target}` uses the single-hart RV32 atomic backend; --smp {cpus} must be 1");
+    }
+    if let Some(cpus) = config.max_cpu_num
+        && cpus != 1
+    {
+        bail!(
+            "target `{target}` uses the single-hart RV32 atomic backend; max_cpu_num={cpus} must \
+             be 1"
+        );
+    }
+    if cli_smp.is_none() && config.max_cpu_num.is_none() {
+        bail!(
+            "target `{target}` uses the single-hart RV32 atomic backend; pass --smp 1 or set \
+             max_cpu_num = 1"
+        );
+    }
+    // CLI --smp overrides the configured QEMU argument before launch.
+    let effective_qemu = cli_smp.or(qemu_smp);
+    if let Some(qemu_cpus) = effective_qemu
+        && qemu_cpus != 1
+    {
+        bail!(
+            "QEMU -smp {qemu_cpus} conflicts with the single-hart RV32 atomic backend for target \
+             `{target}`; use -smp 1"
+        );
+    }
+    reject_image_smp_features(
+        target,
+        &cargo.package,
+        metadata,
+        &cargo.features,
+        cargo_includes_default_features(cargo),
+    )
 }
 
 fn reject_freestanding_std_compat(config: &CommonConfig) -> anyhow::Result<()> {
@@ -1073,7 +1711,7 @@ fn rustflags_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String>
     args
 }
 fn bare_target_requires_bin(target: &str) -> bool {
-    target.starts_with("aarch64-") || target.starts_with("riscv64")
+    target.starts_with("aarch64-") || target.starts_with("riscv")
 }
 
 /// Resolves features identically for suite planning and real std builds.

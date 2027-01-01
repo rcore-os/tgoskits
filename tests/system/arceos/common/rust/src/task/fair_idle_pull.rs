@@ -105,10 +105,6 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) {
 
 pub fn run() -> crate::TestResult {
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
-    assert!(
-        cpu_count >= 2,
-        "task-fair-idle-pull requires SMP >= 2, got {cpu_count}"
-    );
     assert!(ax_set_current_affinity(AxCpuMask::one_shot(0)).is_ok());
     wait_until(
         || this_cpu_id() == 0,

@@ -11,8 +11,10 @@ default = []
 host-test = []
 
 [dependencies]
+ax-atomic.workspace = true
 axfs-ng-vfs.workspace = true
 ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 hashbrown.workspace = true
 log.workspace = true
 slab.workspace = true
+

@@ -7,14 +7,12 @@
 
 use std::{
     hint,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_std::os::arceos::{
     api::{
         task::{self as api, AxCpuMask, AxWaitQueueHandle},

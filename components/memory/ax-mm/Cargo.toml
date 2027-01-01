@@ -16,6 +16,7 @@ fault-injection = []
 
 [dependencies]
 ax-alloc = { workspace = true }
+ax-atomic.workspace = true
 ax-plat.workspace = true
 ax-percpu.workspace = true
 ax-irq.workspace = true

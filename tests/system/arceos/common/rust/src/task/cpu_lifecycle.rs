@@ -15,10 +15,6 @@ use std::{
 };
 
 pub fn run() -> crate::TestResult {
-    assert!(
-        ax_percpu::cpu_num() >= 3,
-        "CPU lifecycle requires at least three CPUs"
-    );
     let _reaper_affinity = isolate_reaper_from_offline_targets();
     idle_polling_ends_before_task_execution();
     idle_cpu_reservation_round_trip();

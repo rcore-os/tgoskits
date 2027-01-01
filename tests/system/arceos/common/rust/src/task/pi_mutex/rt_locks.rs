@@ -1,19 +1,22 @@
 use super::*;
 
-pub(super) fn run() {
-    pi_boost_checks_current_priority();
+pub(super) fn run_single() {
     rt_spin_lock_remains_preemptible();
-    rt_lock_preserves_outer_timeout();
-    reader_drain_uses_lock_wake();
-    nested_migration_defers_remote_affinity();
     local_lock_serializes_preempting_tasks();
     semaphore_grants_and_cancellation();
     semaphore_hard_irq_release();
     dynamic_wait_order();
-    donation_reorders_blocked_owner();
-    timed_pi_cleanup();
     pi_timeout_preserves_other_donation();
     pi_handoff_wins_over_timeout();
+}
+
+pub(super) fn run_smp() {
+    pi_boost_checks_current_priority();
+    rt_lock_preserves_outer_timeout();
+    reader_drain_uses_lock_wake();
+    nested_migration_defers_remote_affinity();
+    donation_reorders_blocked_owner();
+    timed_pi_cleanup();
 }
 
 fn pi_timeout_preserves_other_donation() {

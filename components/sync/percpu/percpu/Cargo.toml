@@ -16,6 +16,7 @@ smp = []
 host-test = ["cpu-local/host-test", "ax-sync/host-test"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sync = { workspace = true, features = ["context"] }
 cpu-local.workspace = true
 ax-percpu-macros = { workspace = true }
@@ -23,3 +24,4 @@ ax-lazyinit.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+

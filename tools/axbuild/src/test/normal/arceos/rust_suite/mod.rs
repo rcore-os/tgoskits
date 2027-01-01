@@ -8,6 +8,7 @@ mod selection;
 pub(crate) use plan::print_plan;
 pub(crate) use selection::{
     render_listing, rust_qemu_features_for_list, rust_qemu_features_for_run,
+    rust_qemu_topology_features,
 };
 
 use super::{
@@ -24,7 +25,7 @@ pub(crate) async fn test_rust_qemu(
     allow_missing_selected_case: bool,
 ) -> anyhow::Result<()> {
     let catalog = load_catalog(&arceos_rust_test_dir(arceos))?;
-    let cases = discover_rust_qemu_cases(
+    let discovered = discover_rust_qemu_cases(
         arceos,
         arch,
         target,
@@ -32,6 +33,18 @@ pub(crate) async fn test_rust_qemu(
         allow_missing_selected_case,
         &catalog,
     )?;
+    let mut cases = Vec::with_capacity(discovered.len());
+    for case in discovered {
+        if case.features.is_empty() {
+            println!(
+                "skipping arceos rust qemu case `{}`: requires more CPUs than the configured \
+                 topology",
+                case.case.name
+            );
+            continue;
+        }
+        cases.push(case);
+    }
     if cases.is_empty() {
         println!(
             "skipping arceos rust qemu tests for arch: {arch} (target: {target}, no matching \

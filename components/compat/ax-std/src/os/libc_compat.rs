@@ -6,10 +6,10 @@ use core::{
     ffi::{c_char, c_int, c_long, c_uint, c_void},
     mem::{MaybeUninit, align_of, size_of},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_runtime::task::sync::RawSpinLock;
 use syscalls::Errno;
 
@@ -35,7 +35,7 @@ const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 const MAX_PTHREAD_KEYS: usize = 1024;
 const PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
 const PTHREAD_COND_SIZE: usize = 48;
-const PTHREAD_ATTR_SIZE: usize = 56;
+const PTHREAD_ATTR_SIZE: usize = size_of::<libc::pthread_attr_t>();
 const PTHREAD_ATTR_STACK_SIZE_OFFSET: usize = 0;
 const PTHREAD_ATTR_GUARD_SIZE_OFFSET: usize = size_of::<usize>();
 const PTHREAD_ATTR_STACK_ADDR_OFFSET: usize = size_of::<usize>() * 2;
