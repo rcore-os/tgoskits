@@ -58,7 +58,7 @@ Stage 1 的页表 AP 位无法表达仅写权限，因此 doorbell 请求 `WRITE
 
 ## 4. 兼容性与验证
 
-无 `iommu-map` 路由的设备继续使用 Direct DMA；命中路由的设备以实际域能力构造 `DeviceDma`。现有 NVMe、AHCI、网络和 USB 调用方需随 `dma-api` 的错误与生命周期签名修改，不能留下一个返回物理地址却宣称 `Translated` 的入口。VirtIO PCI HAL 仍直接使用物理地址，因此首轮 QEMU 用例不加载该设备；意外发现带绑定域的 VirtIO PCI 设备时拒绝探测。
+无 `iommu-map` 路由的设备仅在主桥和实际请求者的直连窗口、一致性与寻址限制已核实时使用 Direct DMA；命中路由的设备以实际域能力构造 `DeviceDma`。现有 NVMe、AHCI、网络和 USB 调用方需随 `dma-api` 的错误与生命周期签名修改，不能留下一个返回物理地址却宣称 `Translated` 的入口。VirtIO PCI 不得绕过请求者的 DMA 绑定，不能支持的转换路径须拒绝探测。
 
 ### 4.1 可运行证据
 
