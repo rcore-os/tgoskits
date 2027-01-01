@@ -44,7 +44,6 @@ const CR0_ET: u64 = 1 << 4;
 const CR0_NW: u64 = 1 << 29;
 const CR0_CD: u64 = 1 << 30;
 const CR0_PG: u64 = 1 << 31;
-const CR0_CACHE_DISABLE_BITS: u64 = CR0_NW | CR0_CD;
 const CR0_DEFINED_MASK: u64 = 0xe005_003f;
 
 const CR4_32BIT_MASK: u64 = 0x7ff;
@@ -287,6 +286,12 @@ impl Cpu {
 
     pub(super) fn set_sregs(&mut self, sregs: Sregs) -> StarryResult {
         validate_sregs(&sregs)?;
+        // `CR0.ET` is hardwired to 1 on every SVM-capable processor; store the
+        // value the guest will observe so `KVM_GET_SREGS` matches it.
+        let sregs = Sregs {
+            cr0: sregs.cr0 | CR0_ET,
+            ..sregs
+        };
         let svm = self.cpu.svm_controls_mut().ok_or(StarryError::BadState)?;
         write_sregs_to_vmcb(&sregs, self.state.regs.rflags, svm.image_mut());
         self.state.sregs = sregs;
@@ -403,12 +408,6 @@ impl Cpu {
         img.state.sysenter_cs.set(self.state.model.sysenter[0]);
         img.state.sysenter_esp.set(self.state.model.sysenter[1]);
         img.state.sysenter_eip.set(self.state.model.sysenter[2]);
-        // Keep guest RAM backed by coherent WB caching while retaining the
-        // architectural reset CD/NW bits in `self.state.sregs.cr0` for
-        // userspace `KVM_GET_SREGS`.
-        img.state
-            .cr0
-            .set((img.state.cr0.get() & !CR0_CACHE_DISABLE_BITS) | CR0_ET);
         img.state.efer.set(EFER_SVME);
         img.state.cpl.set(effective_cpl(
             self.state.sregs.cr0,
@@ -882,13 +881,35 @@ fn write_segment(seg: Segment, dst: &mut VmcbSegment) {
     dst.attr.set(vmcb_attr(seg));
 }
 
+/// Reads a VMCB segment with KVM semantics.
+///
+/// The SVM specification does not require the processor to observe `attr.G`,
+/// and some AMD processors and nested hypervisors drop it. Like Linux v6.12
+/// `svm_get_segment`, synthesize G from the effective limit so a flat 4 GiB
+/// segment is never reported with byte granularity.
 fn read_segment(src: &VmcbSegment) -> Segment {
-    from_vmcb_segment(
+    let mut segment = from_vmcb_segment(
         src.selector.get(),
         src.base.get(),
         src.limit.get(),
         src.attr.get(),
-    )
+    );
+    segment.g = u8::from(segment.limit > 0x000f_ffff);
+    segment
+}
+
+/// Reads `SS` with KVM semantics: `VMRUN` and `#VMEXIT` carry the privilege
+/// level in `VMCB.state.cpl` rather than `SS.attr.DPL`, so `SS.DPL` reports it
+/// (Linux v6.12 `svm_get_segment`/`svm_set_segment` symmetry) and the
+/// next entry's [`effective_cpl`] never reuses a stale attribute. AMD may leave
+/// `DB` set on an unusable `SS`; clear it as Linux v6.12 `svm_get_segment` does.
+fn read_stack_segment(vmcb: &VmcbImage) -> Segment {
+    let mut ss = read_segment(&vmcb.state.ss);
+    ss.dpl = vmcb.state.cpl.get() & 3;
+    if ss.unusable != 0 {
+        ss.db = 0;
+    }
+    ss
 }
 
 fn write_sregs_to_vmcb(sregs: &Sregs, rflags: u64, vmcb: &mut VmcbImage) {
@@ -907,7 +928,10 @@ fn write_sregs_to_vmcb(sregs: &Sregs, rflags: u64, vmcb: &mut VmcbImage) {
     st.idtr.base.set(sregs.idt.base);
     st.idtr.limit.set(u32::from(sregs.idt.limit));
 
-    st.cr0.set((sregs.cr0 & !CR0_CACHE_DISABLE_BITS) | CR0_ET);
+    // VMCB.cr0 is the sole owner of the guest CR0, including CD/NW: AMD VMCB
+    // has no CR0 read shadow, so clearing bits here would make the guest and
+    // `KVM_GET_SREGS` observe different values.
+    st.cr0.set(sregs.cr0 | CR0_ET);
     st.cr2.set(sregs.cr2);
     st.cr3.set(sregs.cr3);
     st.cr4.set(sregs.cr4);
@@ -925,7 +949,7 @@ fn read_sregs_from_vmcb(vmcb: &VmcbImage, sregs: &mut Sregs) {
     sregs.es = read_segment(&st.es);
     sregs.fs = read_segment(&st.fs);
     sregs.gs = read_segment(&st.gs);
-    sregs.ss = read_segment(&st.ss);
+    sregs.ss = read_stack_segment(vmcb);
     sregs.tr = read_segment(&st.tr);
     sregs.ldt = read_segment(&st.ldtr);
     sregs.gdt = Table {
@@ -938,7 +962,7 @@ fn read_sregs_from_vmcb(vmcb: &VmcbImage, sregs: &mut Sregs) {
         limit: st.idtr.limit.get() as u16,
         padding: [0; 3],
     };
-    sregs.cr0 = (sregs.cr0 & CR0_CACHE_DISABLE_BITS) | (st.cr0.get() & !CR0_CACHE_DISABLE_BITS);
+    sregs.cr0 = st.cr0.get();
     sregs.cr2 = st.cr2.get();
     sregs.cr3 = st.cr3.get();
     sregs.cr4 = st.cr4.get();
@@ -960,8 +984,9 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
     // via validated `KVM_SET_SREGS`, preventing CPL0 guests from enabling
     // host-only extensions (such as `OSXSAVE` or `PKE`) that would expose host
     // `XCR0` or break `KVM_GET_SREGS` -> `KVM_SET_SREGS` round-trips.
-    // `WRITE_CR0` stays unintercepted because AMD VMCB lacks bit-granular CR0
-    // masking and 32-bit guests toggle `CR0.PE`/`CR0.PG` directly.
+    // CR0 accesses stay unintercepted: VMCB.cr0 holds the complete guest value
+    // (CD/NW included), so guest reads, guest writes, and `KVM_GET_SREGS`
+    // observe one value and 32-bit guests toggle `CR0.PE`/`CR0.PG` natively.
     img.control
         .intercept_cr
         .set(VmcbCrIntercept::WRITE_CR4.bits());
@@ -1028,6 +1053,8 @@ fn configure_initial_vmcb(cpu: &mut Vcpu<Pages>, guest_asid: u32, sregs: &Sregs)
 
 #[cfg(all(test, axtest))]
 mod tests {
+    use alloc::boxed::Box;
+
     use ax_memory_addr::VirtAddr;
     use ax_mm::paging::MappingFlags as UserFlags;
     use ax_plat::mem::phys_to_virt;
@@ -1175,6 +1202,7 @@ mod tests {
         );
 
         verify_svm_admission_and_exit_atomicity();
+        verify_vmcb_sregs_readback();
 
         if available() {
             verify_live_svm_machine_roundtrip();
@@ -1211,6 +1239,26 @@ mod tests {
         const ENTRY_IP: u64 = 0x0200;
         const HANDLER_IP: u16 = 0x0300;
         const CR4_PROBE_IP: u64 = 0x0320;
+        // Real-mode CR0 probe at 0x0340: each HLT lets the host compare the
+        // value the guest read with `KVM_GET_SREGS` across reset CD/NW, a guest
+        // write clearing CD/NW, re-entry, a guest PE switch, and a userspace
+        // write restoring CD/NW.
+        const CR0_PROBE_IP: u64 = 0x0340;
+        const CR0_PROBE: &[u8] = &[
+            0x0f, 0x20, 0xc0, // mov eax, cr0
+            0xf4, // hlt
+            0x66, 0x25, 0xff, 0xff, 0xff, 0x9f, // and eax, 0x9fffffff
+            0x0f, 0x22, 0xc0, // mov cr0, eax
+            0x0f, 0x20, 0xc3, // mov ebx, cr0
+            0xf4, // hlt
+            0x0f, 0x20, 0xc1, // mov ecx, cr0
+            0x66, 0x83, 0xc9, 0x01, // or ecx, 1 (CR0.PE)
+            0x0f, 0x22, 0xc1, // mov cr0, ecx
+            0x0f, 0x20, 0xc2, // mov edx, cr0
+            0xf4, // hlt
+            0x0f, 0x20, 0xc6, // mov esi, cr0
+            0xf4, // hlt
+        ];
         const CODE: &[u8] = &[
             0xc6, 0x06, 0x00, 0x01, 0x5a, // mov byte ptr [0x0100], 0x5a
             0xa0, 0x00, 0x11, // mov al, [0x1100]
@@ -1250,6 +1298,11 @@ mod tests {
                 CR4_PROBE.as_ptr(),
                 base.add(CR4_PROBE_IP as usize),
                 CR4_PROBE.len(),
+            );
+            core::ptr::copy_nonoverlapping(
+                CR0_PROBE.as_ptr(),
+                base.add(CR0_PROBE_IP as usize),
+                CR0_PROBE.len(),
             );
         }
 
@@ -1452,12 +1505,92 @@ mod tests {
             other => panic!("expected Unknown(CR4_WRITE) exit, got {other:?}"),
         }
 
+        // Guest-visible CR0 and `KVM_GET_SREGS` must agree at every stop.
+        vcpu.state().regs.rip = CR0_PROBE_IP;
+        let expect_halt = |session: &mut super::super::Session<'_>,
+                               vcpu: &mut X86Vcpu,
+                               read: fn(&Regs) -> u64,
+                               cr0: u64| {
+            match next_exit(session, vcpu) {
+                Exit::Halt => {
+                    assert_eq!(read(&vcpu.state().regs) & 0xffff_ffff, cr0);
+                    assert_eq!(vcpu.state().sregs.cr0, cr0);
+                    assert_eq!(vcpu.state().sregs.ss.dpl, 0);
+                }
+                other => panic!("expected Halt in CR0 probe, got {other:?}"),
+            }
+        };
+        expect_halt(&mut session, &mut vcpu, |r| r.rax, 0x6000_0010);
+        expect_halt(&mut session, &mut vcpu, |r| r.rbx, 0x10);
+        expect_halt(&mut session, &mut vcpu, |r| r.rdx, 0x11);
+        assert_eq!(vcpu.state().regs.rcx & 0xffff_ffff, 0x11);
+        let mut cached = vcpu.state().sregs;
+        cached.cr0 |= CR0_CD | CR0_NW;
+        vcpu.set_sregs(cached).unwrap();
+        expect_halt(&mut session, &mut vcpu, |r| r.rsi, 0x6000_0011);
+
         drop(session);
         drop(vcpu);
         drop(machine);
         drop(pin);
         handle.release_user_ref().unwrap().reclaim().unwrap();
         assert_eq!(handle.state(), crate::MmState::Freed);
+    }
+
+    fn verify_vmcb_sregs_readback() {
+        // SAFETY: `VmcbImage` contains only integer register cells, for which
+        // the all-zero bit pattern is a valid value; the heap image is never
+        // handed to hardware.
+        let mut vmcb: Box<VmcbImage> = unsafe { Box::new_zeroed().assume_init() };
+        let reset = state::reset();
+
+        // VMCB.cr0 keeps the architectural CD/NW bits that userspace set, and
+        // `KVM_GET_SREGS` reports the hardware value after the guest changes
+        // CR0 (clearing CD/NW, or setting PE) between entries.
+        write_sregs_to_vmcb(&reset, RFLAGS_RESERVED_ONE, &mut vmcb);
+        assert_eq!(vmcb.state.cr0.get(), 0x6000_0010);
+        let mut sregs = reset;
+        read_sregs_from_vmcb(&vmcb, &mut sregs);
+        assert_eq!(sregs.cr0, 0x6000_0010);
+        for guest_cr0 in [0x10, 0x11, 0x6000_0011] {
+            vmcb.state.cr0.set(guest_cr0);
+            read_sregs_from_vmcb(&vmcb, &mut sregs);
+            assert_eq!(sregs.cr0, guest_cr0);
+        }
+        write_sregs_to_vmcb(
+            &Sregs {
+                cr0: CR0_PE,
+                ..reset
+            },
+            RFLAGS_RESERVED_ONE,
+            &mut vmcb,
+        );
+        assert_eq!(vmcb.state.cr0.get(), CR0_PE | CR0_ET);
+
+        // A flat 4 GiB code segment whose hardware attribute dropped G
+        // (`0x049b`), and a 64 KiB data segment with a stray G (`0x0893`).
+        vmcb.state.cs.limit.set(0xffff_ffff);
+        vmcb.state.cs.attr.set(0x049b);
+        vmcb.state.ds.limit.set(0xffff);
+        vmcb.state.ds.attr.set(0x0893);
+        // A present DPL0 SS while the VMCB records CPL3.
+        vmcb.state.ss.limit.set(0xffff_ffff);
+        vmcb.state.ss.attr.set(0x0c93);
+        vmcb.state.cpl.set(3);
+        read_sregs_from_vmcb(&vmcb, &mut sregs);
+        assert_eq!((sregs.cs.g, sregs.cs.db, sregs.cs.segment_type), (1, 1, 0xb));
+        assert_eq!((sregs.ds.g, sregs.ds.segment_type), (0, 3));
+        assert_eq!((sregs.ss.dpl, sregs.ss.db, sregs.ss.unusable), (3, 1, 0));
+        assert_eq!(
+            effective_cpl(CR0_PE, RFLAGS_RESERVED_ONE, sregs.ss.dpl),
+            3
+        );
+
+        // An unusable SS (P=0) whose hardware attribute still carries DB.
+        vmcb.state.ss.attr.set(0x0413);
+        vmcb.state.cpl.set(0);
+        read_sregs_from_vmcb(&vmcb, &mut sregs);
+        assert_eq!((sregs.ss.unusable, sregs.ss.db, sregs.ss.dpl), (1, 0, 0));
     }
 
     fn verify_svm_admission_and_exit_atomicity() {
