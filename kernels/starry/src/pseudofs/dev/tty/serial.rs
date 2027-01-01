@@ -80,7 +80,7 @@ impl SerialInput {
         }
     }
 
-    fn poll_source(&self) -> Arc<axpoll_set::PollSet> {
+    fn poll_source(&self) -> Arc<axpoll::Source> {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),

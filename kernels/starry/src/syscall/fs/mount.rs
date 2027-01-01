@@ -5,7 +5,7 @@ use axfs_ng_vfs::{
     AtimePolicy, DetachedMount, Filesystem, Location, MountFlags, MountOptions, MountParameter,
     MountRequest, Mountpoint,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::general::{
     AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
     FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
@@ -228,16 +228,10 @@ impl FileLike for MountContext {
     }
 }
 
-impl Pollable for MountContext {
-    fn poll(&self) -> IoEvents {
-        IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
+impl Readiness for MountContext {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
+        // Linux fscontext_fops has no poll method, so vfs_poll uses DEFAULT_POLLMASK.
+        IoEvents::IN | IoEvents::OUT | IoEvents::RDNORM | IoEvents::WRNORM
     }
 }
 

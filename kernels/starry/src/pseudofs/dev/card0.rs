@@ -12,7 +12,7 @@ use core::{
 
 use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 use crate::{
@@ -114,6 +114,7 @@ impl DeviceDriver for Card0 {
 }
 
 struct Card0File {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     device: Arc<drm::DeviceOwner>,
     session: drm::Client,
@@ -136,6 +137,7 @@ impl Card0File {
     ) -> StarryResult<Arc<Self>> {
         let session = drm::Client::open(index).map_err(errno_from_linux)?;
         Arc::try_new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             device,
             session,
@@ -218,37 +220,23 @@ pub(super) fn linux_poll_events(mask: u32) -> IoEvents {
     events
 }
 
-impl Pollable for Card0File {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Card0File {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        if q.is_registering() {
+            q.watch(
+                super::drm_poll::subscribe(self.session.core.events()),
+                IoEvents::all(),
+            );
+        }
         self.poll_events()
-    }
-
-    /// # Safety
-    /// The caller must ensure that `sink` remains valid for registration and that this registration is properly unregistered before destruction.
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let source = self.session.core.events();
-        // SAFETY: Registration runs in task context and the file retains the source.
-        unsafe { sink.register_shared(super::drm_poll::subscribe(source), events) };
-    }
-
-    /// # Safety
-    /// The caller must ensure that `sink` remains valid for registration and that this registration is properly unregistered before destruction.
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        let source = self.session.core.events();
-        // SAFETY: Registration runs in task context and the file retains the source.
-        unsafe { sink.register_exclusive(super::drm_poll::subscribe(source), events) };
     }
 }
 
 impl FileLike for Card0File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }

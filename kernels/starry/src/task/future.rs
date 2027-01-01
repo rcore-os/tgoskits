@@ -3,7 +3,7 @@
 //! Polling remains local to the calling Starry thread. Wakes use the scheduler's
 //! generation-checked direct wake header, while timeout expiry is fanned out by
 //! one ordinary task-context service thread. IRQ handlers must wake a fixed
-//! service thread instead of invoking `PollSet` callbacks directly.
+//! service thread instead of invoking `Source` callbacks directly.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{
@@ -29,7 +29,7 @@ use ax_std::os::arceos::{
     },
 };
 use ax_time::{TimeValue, monotonic_time};
-use axpoll::{ExclusiveConsumer, IoEvents, PollRegistrar, Pollable, SharedObserver};
+use axpoll::{IoEvents, Query, Readiness};
 
 pub use super::user_wait::{UserWaitError, UserWaitOutcome};
 use super::{UserTaskRef, user_wait::resolve_user_wait};
@@ -165,7 +165,7 @@ fn user_executor(task: &UserTaskRef) -> LocalExecutor {
 ///
 /// IRQ producers only publish an atomic pending bit and use the scheduler's
 /// direct wake header. The registered service thread performs all expensive
-/// work, including `PollSet` fan-out, in ordinary task context.
+/// work, including `Source` fan-out, in ordinary task context.
 ///
 /// Objects exposed through raw IRQ callback pointers must first unregister and
 /// synchronize that callback before dropping the last owner. This is the same
@@ -235,134 +235,41 @@ impl Default for IrqNotify {
     }
 }
 
-async fn poll_with_registrar<M, T>(
-    mut check: impl FnMut() -> Poll<T>,
-    mut register: impl FnMut(&mut PollRegistrar<M>),
-) -> T {
-    let mut registrar = None::<PollRegistrar<M>>;
-    poll_fn(move |context| {
-        if let Some(registrar) = registrar.as_mut() {
-            registrar.reset(context.waker());
-        }
-        if let Poll::Ready(value) = check() {
-            if let Some(registrar) = registrar.as_mut() {
-                registrar.clear();
-            }
-            return Poll::Ready(value);
-        }
-
-        let registrar = registrar.get_or_insert_with(|| PollRegistrar::new(context.waker()));
-        register(registrar);
-        match check() {
-            Poll::Ready(value) => {
-                registrar.clear();
-                Poll::Ready(value)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
-}
-
-/// Waits on shared readiness sources using one owned registration attempt.
-///
-/// `check` is evaluated before and after `register`, closing the readiness
-/// publication race. Cancellation, timeout, and interruption drop the future
-/// and therefore unregister every source owned by its registrar.
-pub async fn poll_shared<T>(
+/// Reports subscription allocation failure to fallible multi-source callers.
+pub async fn try_poll_shared<T>(
     check: impl FnMut() -> Poll<T>,
-    register: impl FnMut(&mut PollRegistrar<SharedObserver>),
-) -> T {
-    poll_with_registrar(check, register).await
+    register: impl FnMut(&mut Query<'_>),
+) -> crate::StarryResult<T> {
+    axpoll::wait_for(IoEvents::all(), check, register)
+        .await
+        .map_err(|_| crate::StarryError::NoMemory)
 }
 
-/// Waits on consumptive readiness sources using exclusive registrations.
-#[cfg(any(feature = "audio", feature = "usb"))]
-pub async fn poll_exclusive<T>(
-    check: impl FnMut() -> Poll<T>,
-    register: impl FnMut(&mut PollRegistrar<ExclusiveConsumer>),
-) -> T {
-    poll_with_registrar(check, register).await
-}
-
-/// Wraps a non-blocking operation in readiness polling.
-///
-/// User interruption belongs to [`block_on_user`], not to this task-neutral
-/// readiness future.
-pub async fn poll_io<P, F, T>(
-    pollable: &P,
+/// Retries a blocking operation on shared readiness changes.
+pub async fn poll_io<P: Readiness + ?Sized, F, T>(
+    source: &P,
     events: IoEvents,
     non_blocking: bool,
     mut operation: F,
 ) -> crate::StarryResult<T>
 where
-    P: Pollable,
     F: FnMut() -> crate::StarryResult<T>,
 {
-    poll_io_with_wake(pollable, events, non_blocking, move |_| operation()).await
-}
-
-/// Identifies whether an exclusive source selected the current I/O attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExclusivePollWake {
-    /// The attempt is an initial or unselected readiness recheck.
-    Unselected,
-    /// An exclusive source selected this attempt and invoked its waker.
-    Notified,
-}
-
-/// Wraps a non-blocking operation and reports exclusive wake ownership.
-///
-/// Consumptive sources use the notification marker to hand remaining
-/// readiness to the next waiter, matching Linux exclusive wait queues.
-pub async fn poll_io_with_wake<P, F, T>(
-    pollable: &P,
-    events: IoEvents,
-    non_blocking: bool,
-    mut operation: F,
-) -> crate::StarryResult<T>
-where
-    P: Pollable,
-    F: FnMut(ExclusivePollWake) -> crate::StarryResult<T>,
-{
-    let mut registrar = None::<PollRegistrar<ExclusiveConsumer>>;
-    poll_fn(move |context| {
-        let wake = if registrar
-            .as_ref()
-            .is_some_and(PollRegistrar::was_exclusively_notified)
-        {
-            ExclusivePollWake::Notified
-        } else {
-            ExclusivePollWake::Unselected
-        };
-        if let Some(registrar) = registrar.as_mut() {
-            registrar.reset(context.waker());
-        }
-        match operation(wake) {
-            Ok(value) => return Poll::Ready(Ok(value)),
-            Err(error) if error.is_would_block() => {}
-            Err(error) => return Poll::Ready(Err(error)),
-        }
-
-        let registrar = registrar.get_or_insert_with(|| PollRegistrar::new(context.waker()));
-        unsafe { pollable.register_exclusive(registrar, events) };
-        match operation(ExclusivePollWake::Unselected) {
-            Ok(value) => {
-                registrar.clear();
-                Poll::Ready(Ok(value))
-            }
-            Err(error) if error.is_would_block() && non_blocking => {
-                registrar.clear();
-                Poll::Ready(Err(error))
-            }
+    if non_blocking {
+        return operation();
+    }
+    axpoll::wait_for(
+        events,
+        || match operation() {
             Err(error) if error.is_would_block() => Poll::Pending,
-            Err(error) => {
-                registrar.clear();
-                Poll::Ready(Err(error))
-            }
-        }
-    })
+            result => Poll::Ready(result),
+        },
+        |q| {
+            source.poll_ready(q);
+        },
+    )
     .await
+    .map_err(|_| crate::StarryError::NoMemory)?
 }
 
 /// Requires a future to complete before an optional monotonic deadline.

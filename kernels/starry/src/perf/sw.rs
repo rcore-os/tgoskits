@@ -16,7 +16,7 @@ use core::{
 };
 
 use ax_lazyinit::LazyInit;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use kbpf_basic::linux_bpf::{perf_event_attr, perf_sw_ids};
 
 use super::{PerfEventOps, PerfReadValues, access::AuthorizedPerfTarget};
@@ -886,16 +886,9 @@ impl PerfEventOps for SwPerfEvent {
     }
 }
 
-impl Pollable for SwPerfEvent {
-    fn poll(&self) -> IoEvents {
+impl Readiness for SwPerfEvent {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 

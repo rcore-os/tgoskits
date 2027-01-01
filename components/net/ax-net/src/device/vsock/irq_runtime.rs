@@ -509,16 +509,13 @@ impl VsockEventWorker {
                         state.set_rx_closed(true);
                         state.set_tx_closed(true);
                     }
-                    connection.wake_rx();
-                    connection.wake_connect();
-                    connection.wake_tx();
+                    connection.wake_closed();
                 }
             }
             VsockEvent::Connected(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
                     connection.lock().set_state(ConnectionState::Connected);
-                    connection.wake_connect();
-                    wake_tx_if_ready(conn_id, &connection);
+                    connection.wake_tx();
                 }
             }
             VsockEvent::CreditUpdate(conn_id) => {

@@ -14,7 +14,7 @@ use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
     PinnedLocation, VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::{
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
     ioctl::{FIONREAD, TIOCSCTTY},
@@ -225,10 +225,11 @@ enum FileOwner {
 
 /// File wrapper for `ax_fs_ng::fops::File`.
 pub struct File {
+    epoll_links: crate::file::EpollLinks,
     inner: ax_fs_ng::File,
     open_flags: u32,
     device: Option<Arc<DeviceOpen>>,
-    poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
+    poll_source: Option<Arc<dyn Readiness + Send + Sync>>,
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
@@ -301,13 +302,14 @@ impl File {
         inner: ax_fs_ng::File,
         open_flags: u32,
         device: Option<Arc<DeviceOpen>>,
-        poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
+        poll_source: Option<Arc<dyn Readiness + Send + Sync>>,
     ) -> VfsResult<Self> {
         let mount_use = match inner.mount_lease() {
             Some(pin) => pin.clone(),
             None => PinnedLocation::new(inner.location().clone())?,
         };
         Ok(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             inner,
             open_flags,
             device,
@@ -433,6 +435,10 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 }
 
 impl FileLike for File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        self.poll_source.as_ref().map(|_| &self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Mounted(self.inner.location()))
     }
@@ -605,35 +611,11 @@ impl FileLike for File {
         Self::from_file_like(&get_file_like(fd)?)
     }
 }
-impl Pollable for File {
-    fn poll(&self) -> IoEvents {
+impl Readiness for File {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
         self.poll_source
             .as_deref()
-            .map_or(IoEvents::IN | IoEvents::OUT, Pollable::poll)
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(source) = &self.poll_source {
-            // SAFETY: the caller is in task or deferred context and the
-            // opened file owns its poll source.
-            unsafe { source.register_shared(sink, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(source) = &self.poll_source {
-            // SAFETY: the caller is in task or deferred context and the
-            // opened file owns its poll source.
-            unsafe { source.register_exclusive(sink, events) };
-        }
+            .map_or(IoEvents::IN | IoEvents::OUT, |source| source.poll_ready(q))
     }
 }
 
@@ -705,10 +687,6 @@ impl FileLike for Directory {
         Some(StatfsIdentity::Mounted(self.inner()))
     }
 
-    fn supports_epoll(&self) -> bool {
-        false
-    }
-
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::BadFileDescriptor)
     }
@@ -759,16 +737,9 @@ impl FileLike for Directory {
             .map_err(|_| StarryError::NotADirectory)
     }
 }
-impl Pollable for Directory {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Directory {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 #[cfg(all(test, not(axtest)))]

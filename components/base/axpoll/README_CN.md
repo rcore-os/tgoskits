@@ -13,88 +13,43 @@
 
 [English](README.md) | 中文
 
-# 介绍
+# 查询与订阅
 
-`axpoll` 是 TGOSKits 使用的纯 `no_std` readiness API。它定义事件位、
-readiness source、拥有所有权的注册 lease，以及类型化的 shared observer
-和 exclusive consumer 注册能力；它不拥有具体 wait queue、调度器、锁实现
-或 hard-IRQ 唤醒路径。
-
-任务/延迟上下文若需要具有 Linux waitqueue 选择语义的通用注册队列，应使用
-[`axpoll-set`](../axpoll-set)。OS runtime 再将队列与任务阻塞、IRQ 到任务的
-投递机制组合；VFS 和设备接口只依赖本 crate 的 readiness 契约。
-
-## 快速开始
-
-### 添加依赖
-
-在 `Cargo.toml` 中加入：
-
-```toml
-[dependencies]
-axpoll = "0.5.4"
-```
-
-### 检查与测试
-
-```bash
-# 进入 crate 目录
-cd components/base/axpoll
-
-# 代码格式化
-cargo fmt --all
-
-# 运行 clippy
-cargo clippy --all-targets --all-features
-
-# 运行测试
-cargo test --all-features
-
-# 生成文档
-cargo doc --no-deps
-```
-
-## 集成方式
-
-### 契约示例
+`axpoll` 使用 `no_std` 和 `alloc`。文件先通过 `Readiness` 登记稳定的源，再读取自己维护的状态。
+`readiness()` 只取快照，`Query::observe` 还会收集订阅。保留订阅直到等待或监听结束，
+检查 `Query::finish`，失败时释放已经登记的部分。通知只表示值得重查，不保证资源仍可用。
 
 ```rust
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness, Source};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-struct ReadableObject;
+struct Input {
+    changed: Source,
+    available: AtomicBool,
+}
 
-impl Pollable for ReadableObject {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN
+impl Readiness for Input {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.changed, IoEvents::IN);
+        if self.available.load(Ordering::Acquire) {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
     }
+}
 
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-        // 有状态 source 在任务/延迟上下文中注册拥有所有权的 lease。
+impl Input {
+    fn publish(&self) {
+        self.available.store(true, Ordering::Release);
+        self.changed.notify(IoEvents::IN);
     }
 }
 ```
 
-### 文档
+`Source` 分别处理共享观察、竞争观察和直接消费，三者不抢同一个名额。
+生产者先发布状态，释放资源锁，再在任务或延后执行的上下文中通知。硬中断不执行订阅回调。
+运行时提供 `ax-sync` 锁后端、线程阻塞和时钟。`mux::ReadyQueue` 存候选身份，
+不存文件引用或可直接返回的事件。
 
-生成并查看 API 文档：
-
-```bash
-cargo doc --no-deps --open
-```
-
-在线文档：[docs.rs/axpoll](https://docs.rs/axpoll)
-
-# 贡献
-
-1. Fork 仓库并创建分支
-2. 在本地运行格式化与检查
-3. 运行与该 crate 相关的测试
-4. 提交 PR 并确保 CI 通过
-
-# 许可证
-
-本项目采用 Apache License 2.0 许可证。详情见 [LICENSE](./LICENSE)。
+详见[设计和迁移说明](../../../docs/design/axpoll-linux-waitqueue.md)。

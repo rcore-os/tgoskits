@@ -124,7 +124,9 @@ impl PtsInstance {
         let mut table = self.table.lock_irqsave();
         let pty_number = table
             .add(Slave {
-                node: device,
+                // Keep a local owner until the table lock is released even
+                // when insertion fails and the rejected slot is dropped.
+                node: device.clone(),
                 hidden: false,
             })
             .map_err(|_| StarryError::TooManyOpenFiles)? as u32;
