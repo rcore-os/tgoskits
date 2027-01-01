@@ -15,6 +15,8 @@ use crate::{
 
 pub(super) const SLOTS: usize = 32;
 const MAX_WRITABLE_BYTES: u64 = 256 << 20;
+// Bound extra pinned host memory while allowing firmware images from the
+// 256 KiB SeaBIOS ROM through 4 MiB.
 const MAX_READONLY_BYTES: u64 = 4 << 20;
 const TSS_BYTES: u64 = 3 * PAGE as u64;
 
@@ -90,6 +92,7 @@ impl Slots {
             }
             *slot = Some(region);
         }
+        validate_region_budget(&next)?;
         Ok(next)
     }
 
@@ -155,57 +158,68 @@ fn overlaps(region: &Region, start: u64, len: u64) -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use super::{
-        Errno, KVM_MEM_READONLY, PAGE, Region, Slots, StarryError, validate_region_budget,
-    };
+    use super::{Errno, KVM_MEM_READONLY, PAGE, Region, Slots, StarryError};
 
-    fn region(memory_size: u64, flags: u32) -> Region {
+    fn region(slot: u32, memory_size: u64, flags: u32) -> Region {
+        let guest_phys_addr = u64::from(slot) << 28;
         Region {
+            slot,
             flags,
             memory_size,
-            ..Region::default()
+            guest_phys_addr,
+            userspace_addr: 0x4000_0000 + guest_phys_addr,
+        }
+    }
+
+    fn assert_over_budget(slots: &Slots, region: Region) {
+        let before = slots.entries;
+        assert!(matches!(
+            slots.next_entries(region),
+            Err(StarryError::NoMemory)
+        ));
+        for (current, previous) in slots.entries.iter().zip(&before) {
+            assert_eq!(
+                current.as_ref().map(bytemuck::bytes_of),
+                previous.as_ref().map(bytemuck::bytes_of),
+            );
         }
     }
 
     #[test]
     fn accepts_full_writable_ram_with_readonly_rom() {
-        let ram = region(256 << 20, 0);
-        let rom = region(256 << 10, KVM_MEM_READONLY);
-        validate_region_budget(&[Some(ram), Some(rom)]).expect("RAM and ROM fit their budgets");
+        let mut slots = Slots::default();
+        slots.entries = slots.next_entries(region(0, 256 << 20, 0)).unwrap();
+        let rom = Region {
+            guest_phys_addr: 0xfffc_0000,
+            ..region(1, 256 << 10, KVM_MEM_READONLY)
+        };
+        slots
+            .next_entries(rom)
+            .expect("RAM and ROM fit their budgets");
     }
 
     #[test]
     fn rejects_writable_slots_over_budget() {
-        let ram = region(256 << 20, 0);
-        let extra = region(PAGE as u64, 0);
-        assert!(matches!(
-            validate_region_budget(&[Some(ram), Some(extra)]),
-            Err(StarryError::NoMemory)
-        ));
+        let mut slots = Slots::default();
+        slots.entries = slots.next_entries(region(0, 256 << 20, 0)).unwrap();
+        assert_over_budget(&slots, region(1, PAGE as u64, 0));
     }
 
     #[test]
     fn rejects_readonly_slots_over_budget() {
-        let readonly = region(4 << 20, KVM_MEM_READONLY);
-        let extra = region(PAGE as u64, KVM_MEM_READONLY);
-        validate_region_budget(&[Some(readonly)]).expect("exact read-only limit fits");
-        assert!(matches!(
-            validate_region_budget(&[Some(readonly), Some(extra)]),
-            Err(StarryError::NoMemory)
-        ));
+        let mut slots = Slots::default();
+        slots.entries = slots
+            .next_entries(region(0, 4 << 20, KVM_MEM_READONLY))
+            .unwrap();
+        assert_over_budget(&slots, region(1, PAGE as u64, KVM_MEM_READONLY));
     }
 
     #[test]
     fn replacement_and_deletion_charge_only_the_candidate_slots() {
-        let ram = Region {
-            userspace_addr: 0x4000_0000,
-            ..region(256 << 20, 0)
-        };
+        let ram = region(0, 256 << 20, 0);
         let rom = Region {
-            slot: 1,
             guest_phys_addr: 0xfffc_0000,
-            userspace_addr: 0x6000_0000,
-            ..region(256 << 10, KVM_MEM_READONLY)
+            ..region(1, 256 << 10, KVM_MEM_READONLY)
         };
         let delete = Region {
             slot: 1,
@@ -221,7 +235,6 @@ mod tests {
             ..rom
         };
         let next = slots.next_entries(moved).unwrap();
-        validate_region_budget(&next).unwrap();
         assert_eq!(next[1].unwrap().guest_phys_addr, moved.guest_phys_addr);
         assert_eq!(
             slots.entries[1].unwrap().guest_phys_addr,
@@ -234,19 +247,15 @@ mod tests {
         );
         slots.entries = slots.next_entries(delete).unwrap();
         assert!(slots.entries[1].is_none());
-        assert!(matches!(
-            validate_region_budget(&slots.next_entries(writable).unwrap()),
-            Err(StarryError::NoMemory)
-        ));
+        assert_over_budget(&slots, writable);
 
         slots.entries = slots.next_entries(Region::default()).unwrap();
         slots.entries = slots.next_entries(writable).unwrap();
-        validate_region_budget(&slots.entries).unwrap();
         assert_eq!(
             slots.next_entries(rom).err().unwrap().linux_errno(),
             Errno::EINVAL
         );
         slots.entries = slots.next_entries(delete).unwrap();
-        validate_region_budget(&slots.next_entries(rom).unwrap()).unwrap();
+        slots.next_entries(rom).unwrap();
     }
 }
