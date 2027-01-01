@@ -110,7 +110,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     }
     let info = probe.info();
     let binding = crate::binding_info_from_pci(info, crate::PciIrqRequirement::Required)?;
-    let transport = crate::pci::take_virtio_transport(probe.endpoint_mut(), DeviceType::Network)?;
+    let transport = crate::pci::take_virtio_net_transport(probe.endpoint_mut())?;
     let (net, dma) = VirtioNet::new(transport, |platform| {
         if platform {
             return crate::pci::device_dma(&probe, u64::MAX);

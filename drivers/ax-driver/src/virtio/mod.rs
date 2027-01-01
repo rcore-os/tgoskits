@@ -462,19 +462,17 @@ fn require_direct_coherent_untranslated(
             "{name} requires coherent DMA"
         )));
     }
-    let (windows, _) = dma
-        .direct_placement(NonZeroUsize::MIN)
-        .map_err(|error| {
-            rdrive::probe::OnProbeError::other(alloc::format!("{name} DMA windows: {error}"))
-        })?;
-    if windows
-        .windows()
-        .iter()
-        .any(|window| window.phys_start().as_u64() != window.dma_start().as_u64())
-    {
-        return Err(rdrive::probe::OnProbeError::other(alloc::format!(
-            "{name} requires untranslated identity DMA windows"
-        )));
+    // This HAL can borrow buffers anywhere in guest RAM. A small identity
+    // aperture is insufficient even if some queue allocations happen to fit.
+    let ram = crate::platform_dma::guest_ram_windows(name)?;
+    for window in ram.windows() {
+        if !dma.translate_direct_range(window.phys_start(), window.len())
+            .is_ok_and(|addr| addr.as_u64() == window.phys_start().as_u64())
+        {
+            return Err(rdrive::probe::OnProbeError::other(alloc::format!(
+                "{name} requires coherent identity DMA covering guest RAM"
+            )));
+        }
     }
     Ok(())
 }

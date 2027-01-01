@@ -5,16 +5,7 @@ use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 use dma_api::DeviceDma;
 #[cfg(feature = "arm-smmu-v3")]
 use dma_api::DmaBinding;
@@ -24,16 +15,7 @@ use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 use rdrive::probe::pci::ProbePci;
 #[cfg(virtio_dev)]
 use rdrive::probe::pci::{Endpoint, EndpointRc};
@@ -59,16 +41,7 @@ use crate::BindingIrq;
 use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 mod endpoint_dma;
 mod fdt;
 #[cfg(feature = "ivshmem-pci")]
@@ -97,16 +70,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 }
 const PCI_INTX_LINES: usize = 4;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
@@ -301,16 +265,7 @@ pub struct DirectBindingFacts {
 
 /// Lists the immutable facts of the PCI requesters bound from their own tagged
 /// root `dma-ranges`.
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
     endpoint_dma::published_bindings()
 }
@@ -321,19 +276,7 @@ pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
 /// names the address it handed out. This is the in-kernel test seam for the window
 /// scope: the request runs inside the owner, the capability is never returned, and
 /// the probe-free caller only learns the verdict.
-#[cfg(all(
-    feature = "pci-direct-dma-test",
-    any(
-        all(feature = "net", feature = "pci"),
-        feature = "ahci",
-        feature = "arm-smmu-v3",
-        feature = "intel-hda",
-        feature = "intel-net",
-        feature = "nvme",
-        feature = "realtek-rtl8125",
-        feature = "xhci-pci",
-    )
-))]
+#[cfg(all(feature = "pci-direct-dma-test", pci_dma))]
 pub fn require_direct_window_refusal(
     address: PciAddress,
     dma_mask: u64,
@@ -385,16 +328,6 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 #[cfg(feature = "arm-smmu-v3")]
 pub use testdev::iommu_testdev_endpoint;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
 #[cfg(feature = "arm-smmu-v3")]
 pub(crate) const fn dma_coherency(info: PciInfo) -> DmaCoherency {
     if info.dma_coherent {
@@ -1579,6 +1512,30 @@ fn take_virtio_transport_with_intx_policy(
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
     let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected)?;
+    open_virtio_transport(bdf, config_access, mask_intx_after_match)
+}
+
+/// Only the network driver constructs its queues from the already attached
+/// requester and negotiates ACCESS_PLATFORM before allocating DMA memory.
+/// VirtIoHalImpl maps the BAR here, but does not allocate the network queues.
+#[cfg(feature = "virtio-net")]
+pub(crate) fn take_virtio_net_transport(
+    endpoint: &mut EndpointRc,
+) -> Result<impl Transport + 'static, OnProbeError> {
+    if virtio_endpoint_type(endpoint) != Some(DeviceType::Network) {
+        return Err(OnProbeError::NotMatch);
+    }
+    let bdf = as_device_function(endpoint.address());
+    let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
+    open_virtio_transport(bdf, config_access, false).map(|(transport, _)| transport)
+}
+
+#[cfg(virtio_dev)]
+fn open_virtio_transport(
+    bdf: DeviceFunction,
+    config_access: EndpointConfigAccess,
+    mask_intx_after_match: bool,
+) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
     config_access.update_command(|mut command| {
         command.insert(
             CommandRegister::IO_ENABLE

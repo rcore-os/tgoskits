@@ -34,16 +34,7 @@ pub fn acpi_device_dma(
     bind_direct_windows(info.path, windows, coherency, constraints)
 }
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 pub(crate) fn pci_windows(
     address: rdrive::probe::pci::PciAddress,
     bridges: &[rdrive::probe::pci::PciAddress],

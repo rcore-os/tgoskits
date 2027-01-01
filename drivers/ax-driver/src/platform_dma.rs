@@ -180,6 +180,9 @@ pub unsafe fn install_guest_ram_windows(
 
 #[cfg(any(
     feature = "virtio-gpu-base",
+    feature = "virtio-input",
+    feature = "virtio-socket",
+    feature = "virtio-snd",
     feature = "virtio-net",
     feature = "virtio-blk"
 ))]
