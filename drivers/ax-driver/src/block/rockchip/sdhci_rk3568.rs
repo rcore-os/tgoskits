@@ -140,7 +140,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         warn!("rockchip-rk3568-sdhci: no core clock found; using SDHCI internal clock divider");
     }
     host.set_reset_hook(RockchipSdhciResetHook);
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
     )?;

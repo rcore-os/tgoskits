@@ -112,7 +112,7 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
         ))
     })?;
     let hardware = FxmacHardwareConfig::new(pclk_hz);
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         probe_info,
         dma_api::DmaConstraints::new(u64::MAX),
     )?;

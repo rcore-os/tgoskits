@@ -1,23 +1,5 @@
 use alloc::{format, vec::Vec};
 
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio"
-))]
 use dma_api::DmaCoherency;
 use rdrive::{
     DeviceId,
@@ -27,22 +9,7 @@ use rdrive::{
 
 use crate::{BindingInfo, BindingIrq};
 
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio"
-))]
+#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
 pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     chain_coherency(info.node, &|phandle| info.get_by_phandle(phandle))
 }
@@ -52,24 +19,6 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
 /// A node that declares a `dma-mem` interconnect resolves it; the structural parent
 /// is the next hop otherwise, which is the Linux fallback for an optional path that
 /// does not parse.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
 pub(crate) fn next_dma_parent<'a>(
     by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
     node: rdrive::probe::fdt::NodeType<'a>,
@@ -96,24 +45,6 @@ pub(crate) fn next_dma_parent<'a>(
 ///
 /// The provider declares how many argument cells its entries carry, so the walk
 /// skips every earlier entry exactly.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
 pub(crate) fn dma_mem_interconnect_phandle<'a>(
     mut names: impl Iterator<Item = &'a str>,
     mut cells: impl Iterator<Item = u32>,
@@ -134,22 +65,7 @@ pub(crate) fn dma_mem_interconnect_phandle<'a>(
 }
 
 /// Reports the cache coherency the architecture assumes for an undeclared path.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
 pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     if cfg!(target_arch = "aarch64") {
         DmaCoherency::NonCoherent
@@ -164,22 +80,7 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
 /// path without any declaration falls back to the architecture default. A caller
 /// that needs a proven coherency compares this with the flag the firmware
 /// description published instead of assuming either of them.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
 pub(crate) fn chain_coherency<'a>(
     start: rdrive::probe::fdt::NodeType<'a>,
     by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
@@ -206,32 +107,6 @@ pub(crate) fn chain_coherency<'a>(
 /// instead of rounding it up to a power-of-two mask. Alignment, boundary,
 /// segment size and segment count stay unconstrained because the device tree
 /// declares no such limit for this requester.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "ahci-fdt",
-    feature = "arm-smmu-v3",
-    feature = "cv181x-sdhci",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "nvme",
-    feature = "phytium-mci",
-    feature = "realtek-rtl8125",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "virtio-gpu-base",
-    feature = "xhci-mmio",
-    feature = "xhci-pci",
-))]
 pub(crate) fn window_constraint_ceiling(
     windows: &dma_api::DirectWindows,
 ) -> dma_api::DmaConstraints {
@@ -253,133 +128,150 @@ pub(crate) fn window_constraint_ceiling(
 /// tagged PCI bus is refused here, because this entry reads the chain of a
 /// transport that carries no PCI requester identity; the PCI requester path reads
 /// that shape through its own entry instead.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) use crate::dma_windows::dma_windows_from_fdt;
 
-/// Binds a checked direct DMA capability for an FDT device, falling back to
-/// the legacy `axklib::dma::device` path only when no conflict, IOMMU route,
-/// window declaration, or platform proof exists.
-#[cfg(any(
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
-pub(crate) fn fdt_direct_dma_or_legacy(
+/// Resolves and binds the proven direct DMA capability for one FDT device.
+///
+/// Validates the requester's DMA parent chain strictly, refusing cycles, IOMMU
+/// routing properties (`iommus`, `iommu-map`, `iommu-map-mask`), contradictory
+/// coherency properties, malformed `dma-mem` interconnects, and malformed or
+/// conflicting `dma-ranges`. Missing windows or coherency may be supplied by
+/// `platform_dma::bus_defaults(DmaBus::Fdt(requester))` or (when no windows are
+/// provided by `dma-ranges` or bus defaults) by `platform_dma::fdt_direct_dma`.
+/// Unproven paths are refused instead of falling back to an unchecked identity
+/// mapping.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if firmware declarations conflict or are invalid,
+/// the device requires an IOMMU, the platform reports a contradiction, or no
+/// proven window set and coherency policy can be established.
+pub fn fdt_device_dma(
     info: &FdtInfo<'_>,
     constraints: dma_api::DmaConstraints,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
-    if let Some(dma) = probe_fdt_direct_dma(info, constraints)? {
-        return Ok(dma);
+    fdt_device_dma_for_node(info, info.node, constraints)
+}
+
+/// Binds the proven direct DMA capability for an explicit requester node.
+///
+/// Used when a wrapper node delegates DMA mastering to another node (for
+/// example, a DWC3 child declaring `linux,sysdev_is_parent`).
+pub(crate) fn fdt_device_dma_for_node(
+    info: &FdtInfo<'_>,
+    requester: rdrive::probe::fdt::NodeType<'_>,
+    constraints: dma_api::DmaConstraints,
+) -> Result<dma_api::DeviceDma, OnProbeError> {
+    let declared = validate_fdt_direct_chain(info, requester)?;
+    let ranges =
+        crate::dma_windows::fdt_dma_ranges(requester, &|phandle| info.get_by_phandle(phandle))?;
+    let needs_defaults =
+        !matches!(ranges, crate::dma_windows::FdtDmaRanges::Windows(_)) || declared.is_none();
+    let defaults = if needs_defaults {
+        crate::platform_dma::bus_defaults(crate::platform_dma::DmaBus::Fdt(requester))?
+    } else {
+        crate::platform_dma::BusDmaDefaults::default()
+    };
+    if let Some((windows, coherency)) =
+        resolve_direct_dma_inputs(&requester.path(), ranges, declared, defaults)?
+    {
+        return bind_direct_windows(requester, windows, coherency, constraints);
     }
-    Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        dma_coherency_from_fdt(info),
-        constraints,
+    if requester.id() == info.node.id()
+        && let Some(dma) = crate::platform_dma::fdt_direct_dma(info)?
+    {
+        if let Some(coherency) = declared
+            && dma.info().coherency() != coherency
+        {
+            return Err(OnProbeError::other(format!(
+                "[{}] platform DMA coherency {:?} conflicts with firmware declaration {:?}",
+                requester.path(),
+                dma.info().coherency(),
+                coherency
+            )));
+        }
+        return Ok(dma.with_constraints(constraints));
+    }
+    Err(OnProbeError::other(format!(
+        "[{}] has no proven direct DMA windows or platform bus defaults",
+        requester.path()
     )))
 }
 
-/// Resolves a proven direct DMA capability for one FDT requester.
+/// Combines explicit FDT DMA declarations with platform bus defaults.
 ///
-/// Refuses IOMMU routes, contradictory or incomplete firmware declarations,
-/// malformed `dma-ranges`, and platform contradictions. Returns `Ok(None)`
-/// only when the chain is direct and clean but neither `dma-ranges` nor a
-/// platform provider supplies proven windows.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
-pub(crate) fn probe_fdt_direct_dma(
-    info: &FdtInfo<'_>,
-    constraints: dma_api::DmaConstraints,
-) -> Result<Option<dma_api::DeviceDma>, OnProbeError> {
-    let declared = validate_fdt_direct_chain(info)?;
-    if let Some(windows) = dma_windows_from_fdt(info)? {
-        let Some(coherency) = declared else {
-            return Err(OnProbeError::other(format!(
-                "[{}] declares dma-ranges without dma-coherent or dma-noncoherent, so its \
-                 coherency is unproven",
-                info.node.path()
-            )));
-        };
-        return bind_direct_windows(info, windows, coherency, constraints).map(Some);
+/// Returns `Ok(None)` only when no `dma-ranges` windows and no default windows
+/// exist, allowing the caller to consult the per-node platform capability
+/// provider before refusing the requester.
+fn resolve_direct_dma_inputs(
+    requester_path: &str,
+    ranges: crate::dma_windows::FdtDmaRanges,
+    declared: Option<DmaCoherency>,
+    defaults: crate::platform_dma::BusDmaDefaults,
+) -> Result<Option<(dma_api::DirectWindows, DmaCoherency)>, OnProbeError> {
+    use crate::dma_windows::FdtDmaRanges;
+
+    match ranges {
+        FdtDmaRanges::Windows(windows) => {
+            let Some(coherency) = declared.or(defaults.coherency) else {
+                return Err(OnProbeError::other(format!(
+                    "[{requester_path}] declares dma-ranges without dma-coherent or \
+                     dma-noncoherent, and platform bus defaults provide no coherency"
+                )));
+            };
+            Ok(Some((windows, coherency)))
+        }
+        FdtDmaRanges::Empty => {
+            let Some(windows) = defaults.windows else {
+                return Ok(None);
+            };
+            if windows
+                .windows()
+                .iter()
+                .any(|window| window.phys_start().as_u64() != window.dma_start().as_u64())
+            {
+                return Err(OnProbeError::other(format!(
+                    "[{requester_path}] declares empty dma-ranges (identity) which conflicts with \
+                     non-identity platform bus defaults"
+                )));
+            }
+            let Some(coherency) = declared.or(defaults.coherency) else {
+                return Err(OnProbeError::other(format!(
+                    "[{requester_path}] has empty dma-ranges without dma-coherent or \
+                     dma-noncoherent, and platform bus defaults provide no coherency"
+                )));
+            };
+            Ok(Some((windows, coherency)))
+        }
+        FdtDmaRanges::Missing => {
+            let Some(windows) = defaults.windows else {
+                return Ok(None);
+            };
+            let Some(coherency) = declared.or(defaults.coherency) else {
+                return Err(OnProbeError::other(format!(
+                    "[{requester_path}] lacks dma-coherent/dma-noncoherent, and platform bus \
+                     defaults provide no coherency"
+                )));
+            };
+            Ok(Some((windows, coherency)))
+        }
     }
-    let Some(dma) = crate::platform_dma::fdt_direct_dma(info)? else {
-        return Ok(None);
-    };
-    if let Some(coherency) = declared
-        && dma.info().coherency() != coherency
-    {
-        return Err(OnProbeError::other(format!(
-            "[{}] platform DMA coherency {:?} conflicts with firmware declaration {:?}",
-            info.node.path(),
-            dma.info().coherency(),
-            coherency
-        )));
-    }
-    Ok(Some(dma.with_constraints(constraints)))
 }
 
 /// Walks an FDT requester's DMA chain strictly without guessing coherency.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
-fn validate_fdt_direct_chain(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>, OnProbeError> {
+fn validate_fdt_direct_chain(
+    info: &FdtInfo<'_>,
+    requester: rdrive::probe::fdt::NodeType<'_>,
+) -> Result<Option<DmaCoherency>, OnProbeError> {
     let mut visited = Vec::new();
     let mut declared = None;
-    let mut node = info.node;
+    let mut node = requester;
     loop {
         if visited.contains(&node.id()) {
             return Err(OnProbeError::other(format!(
                 "[{}] DMA path revisits {}, so its hops cannot be ordered",
-                info.node.path(),
+                requester.path(),
                 node.path()
             )));
         }
@@ -389,7 +281,7 @@ fn validate_fdt_direct_chain(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>,
                 return Err(OnProbeError::other(format!(
                     "[{}] declares {property} on {}, so its DMA addresses are routed through an \
                      IOMMU",
-                    info.node.path(),
+                    requester.path(),
                     node.path()
                 )));
             }
@@ -399,7 +291,7 @@ fn validate_fdt_direct_chain(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>,
         if coherent && non_coherent {
             return Err(OnProbeError::other(format!(
                 "[{}] declares both dma-coherent and dma-noncoherent on {}",
-                info.node.path(),
+                requester.path(),
                 node.path()
             )));
         }
@@ -419,37 +311,21 @@ fn validate_fdt_direct_chain(info: &FdtInfo<'_>) -> Result<Option<DmaCoherency>,
 }
 
 /// Binds a proven window set narrowed by `constraints`.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
 fn bind_direct_windows(
-    info: &FdtInfo<'_>,
+    requester: rdrive::probe::fdt::NodeType<'_>,
     windows: dma_api::DirectWindows,
     coherency: DmaCoherency,
     constraints: dma_api::DmaConstraints,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
     let ceiling = window_constraint_ceiling(&windows).intersect(constraints);
     // SAFETY: This runs during probe of the requester itself. `windows` holds
-    // only proven bus windows or boot RAM, `coherency` is explicitly declared
-    // on the chain, and `ceiling` only narrows those windows.
+    // only proven bus windows or platform-verified RAM windows, `coherency` is
+    // explicitly declared or supplied by the platform bus policy, and `ceiling`
+    // only narrows those windows.
     unsafe { axklib::dma::bind_direct(windows, coherency, ceiling) }.map_err(|error| {
         OnProbeError::other(format!(
             "[{}] direct DMA binding failed: {error}",
-            info.node.path()
+            requester.path()
         ))
     })
 }
@@ -543,7 +419,7 @@ fn bind_windows(
     windows: dma_api::DirectWindows,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
     let constraints = window_constraint_ceiling(&windows);
-    bind_direct_windows(info, windows, DmaCoherency::Coherent, constraints)
+    bind_direct_windows(info.node, windows, DmaCoherency::Coherent, constraints)
 }
 
 /// What the device tree proves about coherency along one DMA path.
@@ -619,23 +495,6 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
 /// this resolver cannot: binding the coherency and windows of a different path
 /// would make every device address it programs wrong, so an unresolvable
 /// declaration and a half-declared one are both refused.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
 fn strict_dma_parent<'a>(
     info: &FdtInfo<'a>,
     node: rdrive::probe::fdt::NodeType<'a>,
@@ -877,6 +736,119 @@ mod dma_coherency_unit_tests {
     }
 
     #[test]
+    fn resolve_direct_dma_inputs_enforces_precedence_and_empty_vs_missing() {
+        use crate::{dma_windows::FdtDmaRanges, platform_dma::BusDmaDefaults};
+
+        let identity = dma_api::DirectWindows::new(alloc::vec![
+            dma_api::DirectWindow::new(
+                dma_api::DmaPhysAddr::new(0x1000),
+                dma_api::DmaAddr::from(0x1000),
+                core::num::NonZeroU64::new(0x1000).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let translated = dma_api::DirectWindows::new(alloc::vec![
+            dma_api::DirectWindow::new(
+                dma_api::DmaPhysAddr::new(0x1000_0000),
+                dma_api::DmaAddr::from(0x0),
+                core::num::NonZeroU64::new(0x1000).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+        // Explicit windows + coherency win over conflicting defaults.
+        let (win, coh) = super::resolve_direct_dma_inputs(
+            "/dev",
+            FdtDmaRanges::Windows(translated.clone()),
+            Some(DmaCoherency::Coherent),
+            BusDmaDefaults {
+                windows: Some(identity.clone()),
+                coherency: Some(DmaCoherency::NonCoherent),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(win.windows()[0].phys_start().as_u64(), 0x1000_0000);
+        assert_eq!(coh, DmaCoherency::Coherent);
+
+        // Windows without firmware coherency accept bus default coherency, and fail without it.
+        let (_, coh) = super::resolve_direct_dma_inputs(
+            "/dev",
+            FdtDmaRanges::Windows(translated.clone()),
+            None,
+            BusDmaDefaults {
+                windows: None,
+                coherency: Some(DmaCoherency::NonCoherent),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(coh, DmaCoherency::NonCoherent);
+        assert!(
+            super::resolve_direct_dma_inputs(
+                "/dev",
+                FdtDmaRanges::Windows(translated.clone()),
+                None,
+                BusDmaDefaults::default(),
+            )
+            .is_err()
+        );
+
+        // Empty `dma-ranges;` conflicts with non-identity bus defaults, but accepts identity.
+        assert!(
+            super::resolve_direct_dma_inputs(
+                "/dev",
+                FdtDmaRanges::Empty,
+                Some(DmaCoherency::Coherent),
+                BusDmaDefaults {
+                    windows: Some(translated.clone()),
+                    coherency: None,
+                },
+            )
+            .is_err()
+        );
+        let (_, coh) = super::resolve_direct_dma_inputs(
+            "/dev",
+            FdtDmaRanges::Empty,
+            None,
+            BusDmaDefaults {
+                windows: Some(identity),
+                coherency: Some(DmaCoherency::NonCoherent),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(coh, DmaCoherency::NonCoherent);
+
+        // Missing `dma-ranges` accepts non-identity defaults, and defers when defaults are absent.
+        let (win, coh) = super::resolve_direct_dma_inputs(
+            "/dev",
+            FdtDmaRanges::Missing,
+            Some(DmaCoherency::Coherent),
+            BusDmaDefaults {
+                windows: Some(translated),
+                coherency: Some(DmaCoherency::NonCoherent),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(win.windows()[0].phys_start().as_u64(), 0x1000_0000);
+        assert_eq!(coh, DmaCoherency::Coherent);
+        assert!(
+            super::resolve_direct_dma_inputs(
+                "/dev",
+                FdtDmaRanges::Missing,
+                None,
+                BusDmaDefaults::default(),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn explicit_acpi_cca_overrides_architecture_default() {
         assert_eq!(
             super::dma_coherency_from_acpi_cca(Some(true)).unwrap(),
@@ -980,12 +952,12 @@ mod dma_coherency_fdt_tests {
     fn capture_direct_probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let info = probe.info();
         let name = String::from(info.node.name());
-        let full = super::probe_fdt_direct_dma(info, dma_api::DmaConstraints::new(u64::MAX))
+        let full = super::fdt_device_dma(info, dma_api::DmaConstraints::new(u64::MAX))
             .map_err(|error| format!("{error}"))
-            .map(|dma| dma.map(|dma| (dma.info().coherency(), dma.info().constraints().max_dma_addr)));
-        let narrowed = super::probe_fdt_direct_dma(info, dma_api::DmaConstraints::new(0x1fff))
+            .map(|dma| Some((dma.info().coherency(), dma.info().constraints().max_dma_addr)));
+        let narrowed = super::fdt_device_dma(info, dma_api::DmaConstraints::new(0x1fff))
             .map_err(|error| format!("{error}"))
-            .map(|dma| dma.map(|dma| dma.info().constraints().max_dma_addr));
+            .map(|dma| Some(dma.info().constraints().max_dma_addr));
         CAPTURED_DIRECT_PROBES
             .lock()
             .unwrap()
@@ -1205,10 +1177,13 @@ mod dma_coherency_fdt_tests {
             find_direct("direct-iommu-dev").1.is_err(),
             "IOMMU declaration must never downgrade to direct DMA"
         );
-        assert_eq!(
-            find_direct("direct-plain-dev").1,
-            Ok(None),
-            "clean unproven path returns Ok(None)"
+        assert!(
+            find_direct("direct-plain-dev").1.is_err(),
+            "unproven path with no defaults must be refused"
+        );
+        assert!(
+            find_direct("direct-empty-dev").1.is_err(),
+            "empty dma-ranges without platform RAM windows must be refused"
         );
         drop(direct_probes);
 
@@ -1531,6 +1506,17 @@ mod dma_coherency_fdt_tests {
         set_cells(fdt, iommu_dev, "iommus", &[1]);
 
         fdt.add_node(root, direct_probe_device("direct-plain-dev"));
+
+        let empty_bus = fdt.add_node(root, Node::new("direct-empty-bus"));
+        set_cells(fdt, empty_bus, "#address-cells", &[2]);
+        set_cells(fdt, empty_bus, "#size-cells", &[2]);
+        fdt.node_mut(empty_bus)
+            .unwrap()
+            .set_property(empty_property("dma-ranges"));
+        fdt.node_mut(empty_bus)
+            .unwrap()
+            .set_property(empty_property("dma-coherent"));
+        fdt.add_node(empty_bus, direct_probe_device("direct-empty-dev"));
     }
 
     fn direct_probe_device(name: &str) -> Node {

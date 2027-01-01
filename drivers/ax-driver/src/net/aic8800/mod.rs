@@ -76,14 +76,19 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     );
     let binding = binding_info_from_fdt(&info)?;
 
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
-        &info,
-        dma_api::DmaConstraints::new(profile.dma_address_mask),
-    )?;
     // SAFETY: every mapping above is exclusive to this controller instance and
     // covers the register windows required by `Cv181xSdio1Mmio`.
     let mut sdio = unsafe { Cv181xSdhci::new_sdio1(sdio1_mmio, profile.host_config) };
     install_host_timer(sdio.inner_mut());
+    let host_limit = if sdio.inner().supports_64bit_system_addressing() {
+        u64::MAX
+    } else {
+        u32::MAX as u64
+    };
+    let dma = crate::fdt_device_dma(
+        &info,
+        dma_api::DmaConstraints::new(profile.dma_address_mask.min(host_limit)).with_align(4),
+    )?;
     sdio.configure_dma(dma.clone()).map_err(|error| {
         OnProbeError::other(alloc::format!("[wifi] configure SDIO DMA failed: {error}"))
     })?;

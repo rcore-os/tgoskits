@@ -134,23 +134,7 @@ use rdrive::probe::{
     OnProbeError,
     fdt::{NodeId, NodeType, Phandle},
 };
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 use rdrive::register::FdtInfo;
 
 use crate::binding_resolver::next_dma_parent;
@@ -457,6 +441,35 @@ impl<'a> TranslationStep<'a> {
     }
 }
 
+/// Outcome of reading non-PCI `dma-ranges` declarations along a requester's chain.
+///
+/// Distinguishes non-empty translation windows, an explicit empty `dma-ranges;`
+/// (identity pass-through with no declared RAM bounds), and complete absence
+/// (not a declaration).
+#[derive(Debug)]
+pub(crate) enum FdtDmaRanges {
+    /// At least one ancestor declared non-empty `dma-ranges`.
+    Windows(DirectWindows),
+    /// At least one crossed bus declared an empty `dma-ranges;` and none
+    /// declared non-empty windows.
+    Empty,
+    /// Neither the requester nor any crossed bus declared `dma-ranges`.
+    Missing,
+}
+
+/// Resolves the non-PCI `dma-ranges` state for one explicit requester node.
+pub(crate) fn fdt_dma_ranges<'a>(
+    requester: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<FdtDmaRanges, OnProbeError> {
+    let (steps, saw_empty) = declared_translation_steps(requester, by_phandle)?;
+    match windows_from_steps(requester, &steps)? {
+        Some(windows) => Ok(FdtDmaRanges::Windows(windows)),
+        None if saw_empty => Ok(FdtDmaRanges::Empty),
+        None => Ok(FdtDmaRanges::Missing),
+    }
+}
+
 /// Resolves the direct DMA windows one FDT device may use.
 ///
 /// The result is built from the non-empty `dma-ranges` declarations of the
@@ -465,31 +478,14 @@ impl<'a> TranslationStep<'a> {
 /// not read as proof of an identity-mapped bus. A tagged PCI bus is refused,
 /// because its child addresses are not plain cells; the PCI requester path reads
 /// that shape through [`endpoint_dma_windows`] instead.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 pub(crate) fn dma_windows_from_fdt(
     info: &FdtInfo<'_>,
 ) -> Result<Option<DirectWindows>, OnProbeError> {
-    let by_phandle = |phandle| info.get_by_phandle(phandle);
-    windows_from_steps(
-        info.node,
-        &declared_translation_steps(info.node, &by_phandle)?,
-    )
+    match fdt_dma_ranges(info.node, &|phandle| info.get_by_phandle(phandle))? {
+        FdtDmaRanges::Windows(windows) => Ok(Some(windows)),
+        FdtDmaRanges::Empty | FdtDmaRanges::Missing => Ok(None),
+    }
 }
 
 /// Reads the tagged PCI root window set of one requester.
@@ -546,30 +542,14 @@ fn windows_from_steps(
 /// tagged PCI bus is never an identity link: a window it declares cannot be read
 /// as plain cells, and a hop that declares none proves nothing about how its
 /// clients reach the CPU.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "xhci-mmio",
-))]
 fn declared_translation_steps<'a>(
     requester: NodeType<'a>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
-) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
+) -> Result<(Vec<TranslationStep<'a>>, bool), OnProbeError> {
     let mut steps = Vec::new();
     let mut visited: Vec<NodeId> = Vec::new();
     let mut tagged_pci_hop: Option<NodeType<'a>> = None;
+    let mut saw_empty = false;
     let mut node = requester;
     loop {
         if visited.contains(&node.id()) {
@@ -582,10 +562,8 @@ fn declared_translation_steps<'a>(
         visited.push(node.id());
 
         let dma_parent = next_dma_parent(by_phandle, node);
-        let declared = node
-            .as_node()
-            .get_property("dma-ranges")
-            .filter(|property| !property.data.is_empty());
+        let property = node.as_node().get_property("dma-ranges");
+        let declared = property.filter(|property| !property.data.is_empty());
         let tagged = is_tagged_pci_bus(node);
         if let Some(property) = declared {
             if tagged {
@@ -604,9 +582,12 @@ fn declared_translation_steps<'a>(
             // The root is not a link: it owns no child address space.
             tagged_pci_hop = Some(node);
         } else if !tagged && node.id() != requester.id() && node.parent().is_some() {
-            // Every other crossed bus is an identity step. The device node is
-            // not one: its cells describe its children, not its own address
-            // space, and the root has no parent side.
+            // Distinguish an explicit empty `dma-ranges;` (identity link) from
+            // an omitted property while keeping both as identity hops when an
+            // ancestor supplies a real translation layer.
+            if property.is_some() {
+                saw_empty = true;
+            }
             steps.push(TranslationStep::Identity { node, dma_parent });
         }
 
@@ -625,7 +606,7 @@ fn declared_translation_steps<'a>(
             hop.path()
         )));
     }
-    Ok(steps)
+    Ok((steps, saw_empty))
 }
 
 /// Collects the steps of one requester under a tagged PCI root.

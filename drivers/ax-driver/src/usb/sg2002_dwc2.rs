@@ -20,7 +20,7 @@ use sg200x_bsp::{
     },
 };
 
-use super::{ProbeFdtUsbHost, usb_device_dma, usb_runtime};
+use super::{ProbeFdtUsbHost, usb_runtime};
 use crate::mmio::iomap;
 
 const DRIVER_NAME: &str = "usb-sg2002-dwc2";
@@ -106,7 +106,8 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let ctrl = map_reg(resources.ctrl, DWC2_MMIO_DEFAULT_SIZE)?;
     let host = USBHost::new_dwc2(Dwc2NewParams {
         mmio: ctrl,
-        dma: usb_device_dma(info)?,
+        // DWC2 hardware DMA descriptors use 32-bit addresses (`DWC2_DMA_MASK_32`).
+        dma: crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?,
         kernel: usb_runtime(),
         params: resources.params,
     })

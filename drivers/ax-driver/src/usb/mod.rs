@@ -1,14 +1,6 @@
 extern crate alloc;
 
 use crab_usb::{EventHandler, USBHost, usb_if::Speed};
-#[cfg(any(
-    test,
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
-))]
-use dma_api::{DeviceDma, DmaConstraints};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
@@ -67,18 +59,6 @@ mod runtime {
     feature = "xhci-pci"
 ))]
 pub(crate) use runtime::usb_runtime;
-
-#[cfg(any(
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
-))]
-pub(crate) fn usb_device_dma(
-    info: &rdrive::register::FdtInfo<'_>,
-) -> Result<DeviceDma, OnProbeError> {
-    crate::binding_resolver::fdt_direct_dma_or_legacy(info, DmaConstraints::new(u64::MAX))
-}
 
 /// Registered USB host controller and its interrupt binding.
 pub struct PlatformUsbHost {
@@ -371,8 +351,9 @@ mod tests {
 
     use crab_usb::{Dwc2HostParams, Dwc2NewParams, USBHost, usb_if::Speed};
     use dma_api::{
-        DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints, DmaDirection,
-        DmaError, DmaMapHandle, DmaStreaming,
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
     };
 
     use super::*;

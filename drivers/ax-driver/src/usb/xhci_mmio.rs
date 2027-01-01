@@ -5,7 +5,7 @@ use alloc::format;
 use log::info;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 
-use super::{ProbeFdtUsbHost, usb_device_dma, usb_runtime};
+use super::{ProbeFdtUsbHost, usb_runtime};
 
 const DRIVER_NAME: &str = "usb-xhci-mmio";
 
@@ -32,7 +32,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mmio_size = base_reg.size.unwrap_or(0x1000) as usize;
     let mmio = crate::mmio::iomap(base_reg.address as usize, mmio_size)?;
 
-    let host = crab_usb::USBHost::new_xhci(mmio, usb_device_dma(probe.info())?, usb_runtime())
+    // `Xhci::new` reads `HCCPARAMS1.AC64` and narrows to 32-bit when required.
+    let dma = crate::fdt_device_dma(probe.info(), dma_api::DmaConstraints::new(u64::MAX))?;
+    let host = crab_usb::USBHost::new_xhci(mmio, dma, usb_runtime())
         .map_err(|err| {
             OnProbeError::other(format!(
                 "failed to create xHCI host for [{}]: {err}",
