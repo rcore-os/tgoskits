@@ -1,5 +1,5 @@
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TxDesc {
     pub addr: u64,
     pub length: u16,
@@ -31,7 +31,7 @@ impl TxDesc {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RxDesc {
     pub addr: u64,
     pub length: u16,
@@ -55,3 +55,25 @@ impl RxDesc {
         }
     }
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<TxDesc>() == 16);
+    assert!(align_of::<TxDesc>() == align_of::<u64>());
+    assert!(offset_of!(TxDesc, addr) == 0);
+    assert!(offset_of!(TxDesc, length) == 8);
+    assert!(offset_of!(TxDesc, cso) == 10);
+    assert!(offset_of!(TxDesc, cmd) == 11);
+    assert!(offset_of!(TxDesc, status) == 12);
+    assert!(offset_of!(TxDesc, css) == 13);
+    assert!(offset_of!(TxDesc, special) == 14);
+
+    assert!(size_of::<RxDesc>() == 16);
+    assert!(align_of::<RxDesc>() == align_of::<u64>());
+    assert!(offset_of!(RxDesc, addr) == 0);
+    assert!(offset_of!(RxDesc, length) == 8);
+    assert!(offset_of!(RxDesc, checksum) == 10);
+    assert!(offset_of!(RxDesc, status) == 12);
+    assert!(offset_of!(RxDesc, errors) == 13);
+    assert!(offset_of!(RxDesc, special) == 14);
+};

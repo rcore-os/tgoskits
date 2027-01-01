@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["spin"] }
+bytemuck = { workspace = true, features = ["derive"] }
 dma-api.workspace = true
 log.workspace = true
 mbarrier = "0.1"
