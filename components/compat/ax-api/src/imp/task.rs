@@ -189,17 +189,47 @@ cfg_task! {
     }
 
     pub fn ax_wait_queue_wake(wq: &AxWaitQueueHandle, count: u32) -> usize {
+        use ax_runtime::task::sync::NotifyOneOutcome;
+
         let mut woken = 0;
+        // A requeued waiter is still queued: retry the one-shot wake before
+        // yielding (the pipe wake pattern) instead of reading the outcome as
+        // an empty queue and stranding the waiter until its deadline.
+        let mut retried = false;
         if count == u32::MAX {
-            while wq.0.notify_one() {
-                woken += 1;
+            loop {
+                match wq.0.notify_one_outcome() {
+                    NotifyOneOutcome::Delivered => {
+                        woken += 1;
+                        retried = false;
+                    }
+                    NotifyOneOutcome::Empty => break,
+                    NotifyOneOutcome::RequeuedUnavailable => {
+                        if retried {
+                            ax_yield_now();
+                        }
+                        retried = true;
+                    }
+                }
             }
         } else {
             for _ in 0..count {
-                if !wq.0.notify_one() {
-                    break;
+                loop {
+                    match wq.0.notify_one_outcome() {
+                        NotifyOneOutcome::Delivered => {
+                            woken += 1;
+                            retried = false;
+                            break;
+                        }
+                        NotifyOneOutcome::Empty => return woken,
+                        NotifyOneOutcome::RequeuedUnavailable => {
+                            if retried {
+                                ax_yield_now();
+                            }
+                            retried = true;
+                        }
+                    }
                 }
-                woken += 1;
             }
         }
         woken

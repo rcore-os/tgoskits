@@ -118,13 +118,27 @@ impl Ext4FileSystem {
         device: &mut Jbd2Dev<B>,
         inode_num: InodeNumber,
     ) -> Ext4Result<()> {
+        self.touch_inode_atime_with(device, inode_num, Ext4TimeSpec::Now)
+    }
+
+    /// Records a read access at `atime` unless the inode opts out with
+    /// `EXT4_NOATIME_FL`. Read access never changes `ctime`.
+    pub(crate) fn touch_inode_atime_with<B: BlockIo>(
+        &mut self,
+        device: &mut Jbd2Dev<B>,
+        inode_num: InodeNumber,
+        atime: Ext4TimeSpec,
+    ) -> Ext4Result<()> {
         let inode = self.get_inode_by_num(device, inode_num)?;
         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
             return Ok(());
         }
 
-        let _ =
-            self.apply_inode_metadata(device, inode_num, Ext4InodeMetadataUpdate::read_access())?;
+        let _ = self.apply_inode_metadata(
+            device,
+            inode_num,
+            Ext4InodeMetadataUpdate::read_access(atime),
+        )?;
         Ok(())
     }
 

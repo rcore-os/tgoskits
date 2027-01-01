@@ -68,7 +68,7 @@ impl FileStorage for ResidentFile {
     }
 
     fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.0.bind(file).read_at(dst, offset)
+        self.0.bind(file).read_at_storage(dst, offset)
     }
 
     fn write(&self, file: FileNode, src: &[u8], offset: u64) -> VfsResult<usize> {

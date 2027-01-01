@@ -4,6 +4,28 @@ use super::*;
 use crate::file::FileBackend;
 
 #[test]
+fn non_empty_cached_reads_record_read_access_on_the_node() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut warm = [0; 8];
+
+        // A cache miss still hands data to the caller and records the read.
+        assert_eq!(cached.read_at(&mut warm[..], 0), Ok(8));
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 1);
+
+        // A warm cache hit never reaches the on-disk reader, but the
+        // buffered read still records the access.
+        assert_eq!(cached.read_at(&mut warm[..], 0), Ok(8));
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 2);
+
+        // An empty read (EOF) records nothing.
+        assert_eq!(cached.read_at(&mut warm[..], PAGE_SIZE as u64), Ok(0));
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 2);
+    });
+}
+
+#[test]
 fn resident_cache_hit_needs_no_scratch_page_or_backing_read() {
     with_test_page_provider(true, |provider| {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));

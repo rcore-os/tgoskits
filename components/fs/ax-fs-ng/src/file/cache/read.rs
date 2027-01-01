@@ -31,11 +31,39 @@ impl CacheIo {
         while reader.current < reader.end {
             total += reader.read_page(dst.reborrow())?;
         }
+        if total > 0 {
+            // A buffered read can be served entirely from cached pages and
+            // never reach the on-disk reader, so record the access here.
+            // Bookkeeping is best-effort and must not fail a completed read
+            // (a read-only mount declines the update by design).
+            let _ = self.file.record_read_access(crate::os::wall_time());
+        }
         Ok(total)
     }
 
     /// Reads data from the file at `offset` into `dst`.
-    pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+    pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        let total = self.read_at_storage(dst, offset)?;
+        if total > 0 {
+            // A buffered read can be served entirely from cached pages and
+            // never reach the on-disk reader, so record the access here.
+            // Bookkeeping is best-effort and must not fail a completed read
+            // (a read-only mount declines the update by design).
+            let _ = self.file.record_read_access(crate::os::wall_time());
+        }
+        Ok(total)
+    }
+
+    /// Reads data without recording read access.
+    ///
+    /// `FileStorage` implementations delegate raw storage I/O through this
+    /// cache. Pure storage I/O must not touch timestamps, so the access record
+    /// belongs to the user-facing `read_at` entry only.
+    pub(crate) fn read_at_storage(
+        &self,
+        mut dst: impl Write + IoBufMut,
+        offset: u64,
+    ) -> VfsResult<usize> {
         let Some(mut reader) = CachedRead::new(self, offset, dst.remaining_mut())? else {
             return Ok(0);
         };

@@ -65,9 +65,10 @@ impl NodeOps for Inode {
         self.finish_metadata_change()
     }
 
-    fn record_read_access(&self, _atime: core::time::Duration) -> VfsResult<()> {
+    fn record_read_access(&self, atime: core::time::Duration) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
-        self.mutate(|ext4| ext4.record_inode_read_access(self.number()))
+        let atime = Self::timestamp(axfs_ng_vfs::FileTime::from_duration_saturating(atime));
+        self.mutate(|ext4| ext4.record_inode_read_access(self.number(), atime))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
     }

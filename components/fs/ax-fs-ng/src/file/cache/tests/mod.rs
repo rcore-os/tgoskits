@@ -112,6 +112,7 @@ struct CacheTestFileState {
     write_calls: usize,
     write_ranges: Vec<(usize, usize)>,
     max_write: usize,
+    read_access_calls: usize,
 }
 
 type BeforeBackingIo = Box<dyn FnOnce() -> VfsResult<()> + Send>;
@@ -152,6 +153,7 @@ impl CacheTestFile {
                 write_calls: 0,
                 write_ranges: Vec::new(),
                 max_write: usize::MAX,
+                read_access_calls: 0,
             }),
             read_observer: std::sync::Mutex::new(None),
             #[cfg(feature = "vfs")]
@@ -221,6 +223,11 @@ impl NodeOps for CacheTestFile {
     }
 
     fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn record_read_access(&self, _atime: core::time::Duration) -> VfsResult<()> {
+        self.state.lock().unwrap().read_access_calls += 1;
         Ok(())
     }
 
