@@ -26,10 +26,13 @@ trap cleanup EXIT
 ensure_host_packages() {
     local missing=()
 
-    command -v npm >/dev/null 2>&1 || missing+=(npm)
-    command -v tar >/dev/null 2>&1 || missing+=(tar)
-    command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
-    command -v install >/dev/null 2>&1 || missing+=(coreutils)
+    if [[ "$1" == download ]]; then
+        command -v npm >/dev/null 2>&1 || missing+=(npm)
+        command -v tar >/dev/null 2>&1 || missing+=(tar)
+    else
+        command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
+        command -v install >/dev/null 2>&1 || missing+=(coreutils)
+    fi
 
     if [[ ${#missing[@]} -eq 0 ]]; then
         return
@@ -86,7 +89,7 @@ workspace_path() {
 }
 
 install_codex_assets() {
-    ensure_host_packages
+    ensure_host_packages overlay
 
     mkdir -p "$asset_dir"
 
@@ -98,6 +101,7 @@ install_codex_assets() {
         return
     fi
 
+    ensure_host_packages download
     echo "Preparing Codex CLI assets from npm package $package"
     local pack_output tarball codex_src rg_src
     tmp_dir="$(mktemp -d "$asset_dir/.prepare.XXXXXX")"
