@@ -312,7 +312,7 @@ impl GmacRegs {
             }
             core::hint::spin_loop();
         }
-        Err(GmacError::DmaResetTimeout)
+        Err(GmacError::ResetTimeout)
     }
 
     fn set_mac_address(self, mac: [u8; 6]) {
@@ -467,23 +467,23 @@ impl LinkState {
 
 #[derive(Debug)]
 enum GmacError {
-    DmaResetTimeout,
-    DmaAlloc { name: &'static str, error: DmaError },
-    DmaAddressTooHigh { name: &'static str, addr: u64 },
+    ResetTimeout,
+    Allocation { name: &'static str, error: DmaError },
+    AddressTooHigh { name: &'static str },
 }
 
 impl core::fmt::Display for GmacError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::DmaResetTimeout => write!(f, "DMA reset timed out"),
-            Self::DmaAlloc { name, error } => {
+            Self::ResetTimeout => write!(f, "DMA reset timed out"),
+            Self::Allocation { name, error } => {
                 write!(
                     f,
                     "failed to allocate coherent DMA memory for {name}: {error}"
                 )
             }
-            Self::DmaAddressTooHigh { name, addr } => {
-                write!(f, "{name} above 32-bit DMA window: {addr:#x}")
+            Self::AddressTooHigh { name } => {
+                write!(f, "{name} outside the 32-bit DMA window")
             }
         }
     }
@@ -770,25 +770,25 @@ impl GmacDmaStorage {
     fn new(dma: &DeviceDma) -> Result<Self, GmacError> {
         let tx_ring = dma
             .coherent_array_zero_with_align::<u32>(RING_SIZE * DESC_WORDS, BUFFER_ALIGN)
-            .map_err(|error| GmacError::DmaAlloc {
+            .map_err(|error| GmacError::Allocation {
                 name: "tx descriptor ring",
                 error,
             })?;
         let rx_ring = dma
             .coherent_array_zero_with_align::<u32>(RING_SIZE * DESC_WORDS, BUFFER_ALIGN)
-            .map_err(|error| GmacError::DmaAlloc {
+            .map_err(|error| GmacError::Allocation {
                 name: "rx descriptor ring",
                 error,
             })?;
         let tx_buffers = dma
             .coherent_array_zero_with_align::<u8>(RING_SIZE * BUFFER_SIZE, BUFFER_ALIGN)
-            .map_err(|error| GmacError::DmaAlloc {
+            .map_err(|error| GmacError::Allocation {
                 name: "tx buffer pool",
                 error,
             })?;
         let rx_buffers = dma
             .coherent_array_zero_with_align::<u8>(RING_SIZE * BUFFER_SIZE, BUFFER_ALIGN)
-            .map_err(|error| GmacError::DmaAlloc {
+            .map_err(|error| GmacError::Allocation {
                 name: "rx buffer pool",
                 error,
             })?;
@@ -1362,10 +1362,7 @@ fn checked_dma_range32(base: u64, bytes: u64, name: &'static str) -> Result<u32,
         .and_then(|offset| base.checked_add(offset))
         .unwrap_or(u64::MAX);
     if base > HW_DMA_MASK_32 || end > HW_DMA_MASK_32 {
-        return Err(GmacError::DmaAddressTooHigh {
-            name,
-            addr: if base > HW_DMA_MASK_32 { base } else { end },
-        });
+        return Err(GmacError::AddressTooHigh { name });
     }
     Ok(base as u32)
 }

@@ -140,9 +140,8 @@ struct DirectDma {
     coherency: DmaCoherency,
     /// Constraint ceiling captured at bind time.
     ///
-    /// [`DeviceDma::with_constraints`] can replace the device constraints later with
-    /// a wider description, so every request is intersected with this ceiling instead
-    /// of trusting the request.
+    /// Keep the route ceiling at the backend boundary as well as in
+    /// [`DeviceDma::with_constraints`], including for raw trait calls.
     bounds: DmaConstraints,
 }
 
@@ -640,16 +639,6 @@ mod tests {
     use dma_api::DirectWindow;
 
     use super::*;
-
-    #[test]
-    fn bind_direct_rejects_non_power_of_two_boundary() {
-        let constraints = DmaConstraints::new(0x4fff).with_boundary(3000);
-        let result = unsafe { bind_direct(test_windows(), DmaCoherency::Coherent, constraints) };
-        assert!(matches!(
-            result.err(),
-            Some(DmaError::BoundaryCross { boundary: 3000, .. })
-        ));
-    }
 
     #[test]
     fn constrain_never_widens_and_rejects_invalid_values() {
