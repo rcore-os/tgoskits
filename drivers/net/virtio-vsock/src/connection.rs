@@ -201,17 +201,18 @@ impl Connections {
         }
     }
 
-    /// Returns pending credit or a peer shutdown that can now be reported.
-    pub fn maintenance(&mut self) -> Option<Action> {
+    /// Local EOF must not wait for TX descriptors or control queue space.
+    pub fn maintenance(&mut self, can_reply: bool) -> Option<Action> {
         let (&id, stream) = self.streams.iter_mut().find(|(_, stream)| {
-            stream.credit_dirty || stream.ready_to_close() || stream.reportable_peer_shutdown() != 0
+            (can_reply && (stream.credit_dirty || stream.ready_to_close()))
+                || stream.reportable_peer_shutdown() != 0
         })?;
-        if stream.ready_to_close() {
+        if can_reply && stream.ready_to_close() {
             // The terminal disconnect reports both directions together.
             return Some(self.reset_stream(id));
         }
         Some(Action {
-            reply: core::mem::take(&mut stream.credit_dirty)
+            reply: (can_reply && core::mem::take(&mut stream.credit_dirty))
                 .then(|| stream.packet(id, Op::CreditUpdate, 0)),
             event: stream.take_peer_shutdown(id),
         })
@@ -422,7 +423,7 @@ mod tests {
             duplicate.event,
             Some(VsockEvent::PeerShutdown { .. })
         ));
-        assert!(connections.maintenance().is_none());
+        assert!(connections.maintenance(true).is_none());
     }
 
     #[test]
@@ -440,20 +441,22 @@ mod tests {
             shutdown.event,
             Some(VsockEvent::PeerShutdown { .. })
         ));
-        assert!(connections.maintenance().is_none());
+        assert!(connections.maintenance(true).is_none());
         let mut first = [0; 1];
         assert_eq!(connections.recv(ID, &mut first).unwrap(), 1);
         assert_eq!(&first, b"a");
-        assert!(connections.maintenance().unwrap().event.is_none());
+        assert!(connections.maintenance(true).unwrap().event.is_none());
         assert!(
-            connections.maintenance().is_none(),
+            connections.maintenance(true).is_none(),
             "waiting for the reader is not work"
         );
 
         let mut rest = [0; 2];
         assert_eq!(connections.recv(ID, &mut rest).unwrap(), 2);
         assert_eq!(&rest, b"bc");
-        let drained = connections.maintenance().unwrap();
+        // Occupy every pending control slot. Local EOF is not a TX operation.
+        let drained = connections.maintenance(false).unwrap();
+        assert!(drained.reply.is_none());
         assert_eq!(
             drained.event,
             Some(VsockEvent::PeerShutdown {
@@ -462,10 +465,13 @@ mod tests {
                 send: true,
             })
         );
-        assert_eq!(drained.reply.unwrap().credit.forwarded, 3);
+        assert!(connections.maintenance(false).is_none());
+        let resumed = connections.maintenance(true).unwrap();
+        assert!(resumed.event.is_none());
+        assert_eq!(resumed.reply.unwrap().credit.forwarded, 3);
         assert_eq!(connections.capacity(ID).unwrap(), 8);
         assert_eq!(connections.data_packet(ID).unwrap().op, Op::Rw);
-        assert!(connections.maintenance().is_none());
+        assert!(connections.maintenance(true).is_none());
     }
 
     #[test]
@@ -484,7 +490,7 @@ mod tests {
         let mut first = [0; 1];
         assert_eq!(connections.recv(ID, &mut first).unwrap(), 1);
         assert_eq!(&first, b"a");
-        let credit = connections.maintenance().unwrap().reply.unwrap();
+        let credit = connections.maintenance(true).unwrap().reply.unwrap();
         assert_eq!(credit.op, Op::CreditUpdate);
         assert_eq!(credit.credit.forwarded, 1);
         let closing = connections.receive(peer(Op::Shutdown, SHUTDOWN_RECEIVE, 8, 0), &[]);
@@ -497,7 +503,7 @@ mod tests {
             })
         );
         assert!(
-            connections.maintenance().is_none(),
+            connections.maintenance(true).is_none(),
             "do not reset before the buffer drains"
         );
         assert!(matches!(
@@ -507,7 +513,7 @@ mod tests {
         let mut bytes = [0; 2];
         assert_eq!(connections.recv(ID, &mut bytes).unwrap(), 2);
         assert_eq!(&bytes, b"bc");
-        let closed = connections.maintenance().unwrap();
+        let closed = connections.maintenance(true).unwrap();
         let reset = closed.reply.unwrap();
         assert_eq!(reset.op, Op::Rst, "both shutdown bits must remain set");
         assert_eq!(

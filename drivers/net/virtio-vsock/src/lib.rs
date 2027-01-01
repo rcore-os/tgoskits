@@ -314,10 +314,8 @@ impl VirtIoVsock {
     fn drive_control(&mut self) -> Result<()> {
         self.flush_control()?;
         for _ in 0..DEPTH {
-            if self.pending_control.len() == MAX_PENDING_CONTROL {
-                break;
-            }
-            let Some(action) = self.connections.maintenance() else {
+            let can_reply = self.pending_control.len() < MAX_PENDING_CONTROL;
+            let Some(action) = self.connections.maintenance(can_reply) else {
                 break;
             };
             self.apply_action(action);

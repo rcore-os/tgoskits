@@ -838,9 +838,10 @@ impl NetInner {
         let mut buffer = backing.rx_inflight.take(token)?;
         // The device writes the header and payload. Finish this handoff
         // before reading the header or moving payload bytes in place.
-        // SAFETY: `reclaim_next` retired the chain and validated the written
-        // prefix against the published RX descriptor length.
-        unsafe { buffer.complete_for_cpu(reported as usize) };
+        // SAFETY: `reclaim_next` retired the chain. A device may have written
+        // more than used.len (VirtIO 1.2 §2.6.8.1); reclaim the entire posted
+        // range, but expose only the checked prefix to the parser below.
+        unsafe { buffer.complete_for_cpu(BUFFER_SIZE) };
         // The runtime expects the payload at offset zero. Only inspect
         // header fields covered by the completion, then strip the header.
         let packet_len = buffer.write_with_cpu(|bytes| {
