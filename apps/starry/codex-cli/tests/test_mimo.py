@@ -109,13 +109,18 @@ class RelayTest(unittest.TestCase):
         data = (b'data: {"type":"response.output_item.done","item":{"type":"function_call"}}\n\n'
                 b'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
                 b': keep-alive\r\ndata: "response":{"usage":{"total_tokens":9}}}\r\n\r\n')
-        response = io.BytesIO(data)
-        response.status = 200
-        self.upstream.return_value.getresponse.return_value = response
-        self.assertEqual(self.request(), (200, data))
-        self.assertIsNone(self.session.error)
-        self.assertEqual(self.session.stats, {'requests': 1, 'completed': 1, 'tokens': 9,
-                                              'tool_calls': {'exec': 1}})
+        # A replay after the terminal event is still forwarded, but only a
+        # new request can contribute another completion and its usage.
+        for count, body in enumerate((data + data, data), 1):
+            response = io.BytesIO(body)
+            response.status = 200
+            self.upstream.return_value.getresponse.return_value = response
+            self.assertEqual(self.request(), (200, body))
+            self.assertIsNone(self.session.error)
+            self.assertEqual(self.session.stats, {
+                'requests': count, 'completed': count, 'tokens': 9 * count,
+                'tool_calls': {'exec': count},
+            })
 
     def test_incomplete_stream(self):
         # The JSON is complete, but the SSE event lacks its terminating blank line.
