@@ -136,6 +136,7 @@ impl ContiguousBufferPool {
 
     /// Returns a recycled token matching the pool's configuration, or
     /// [`DmaError::NoMemory`] when exhausted in `Fixed` mode or quarantined.
+    /// In `Growable` mode, backing allocation errors are propagated directly.
     pub fn alloc(&self) -> Result<ContiguousBuffer, DmaError> {
         let (slot, generation) = self.shared.checkout_shared()?;
         Ok(ContiguousBuffer::from_slot(
@@ -206,26 +207,30 @@ impl ContiguousBufferLocal {
         }
         loop {
             if let Some(slot) = self.free.pop() {
-                if let Some(generation) = self.shared.checkout_prepared_index(slot) {
-                    return Ok(ContiguousBuffer::from_slot(
-                        Arc::clone(&self.shared),
-                        slot,
-                        generation,
-                    ));
+                match self.shared.checkout_prepared_index(slot) {
+                    Ok(Some(generation)) => {
+                        return Ok(ContiguousBuffer::from_slot(
+                            Arc::clone(&self.shared),
+                            slot,
+                            generation,
+                        ));
+                    }
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.free.push(slot);
+                        return Err(err);
+                    }
                 }
-                continue;
             }
             if self.shared.drain_into_local(&mut self.free) > 0 {
                 continue;
             }
-            if let Ok((slot, generation)) = self.shared.checkout_shared() {
-                return Ok(ContiguousBuffer::from_slot(
-                    Arc::clone(&self.shared),
-                    slot,
-                    generation,
-                ));
-            }
-            return Err(DmaError::NoMemory);
+            let (slot, generation) = self.shared.checkout_shared()?;
+            return Ok(ContiguousBuffer::from_slot(
+                Arc::clone(&self.shared),
+                slot,
+                generation,
+            ));
         }
     }
 

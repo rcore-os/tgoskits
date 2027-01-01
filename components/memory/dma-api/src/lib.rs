@@ -6,7 +6,7 @@
 //! and device ownership transfers without depending on an OS-specific DMA
 //! implementation.
 
-#![cfg_attr(target_os = "none", no_std)]
+#![no_std]
 #![doc = include_str!("../README.md")]
 
 extern crate alloc;
@@ -29,6 +29,8 @@ mod owned;
 mod pool;
 mod shared;
 mod streaming;
+#[cfg(feature = "pool")]
+pub mod sync;
 
 pub use access::{
     DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState, DmaAccessStats,
