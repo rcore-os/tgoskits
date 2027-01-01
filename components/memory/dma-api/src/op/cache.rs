@@ -56,16 +56,8 @@ pub trait DmaCache {
         size: usize,
         direction: DmaDirection,
     ) {
-        let ops = admitted_cache(self);
-        // SAFETY: The range is within the owned allocation and the device has
-        // not started. Device-only writes replace the selected CPU bytes.
-        unsafe {
-            let start = handle.as_ptr().add(offset);
-            match direction {
-                DmaDirection::ToDevice | DmaDirection::Bidirectional => ops.flush(start, size),
-                DmaDirection::FromDevice => ops.invalidate(start, size),
-            }
-        }
+        // SAFETY: The checked subrange is still owned by the CPU.
+        unsafe { prepare_write_back(self, handle.as_ptr().add(offset), size, direction) };
     }
 
     /// Return an owned range to the CPU after non-coherent DMA.
@@ -119,18 +111,8 @@ pub trait DmaCache {
             source
         };
         if coherency == DmaCoherency::NonCoherent {
-            let ops = admitted_cache(self);
-            // SAFETY: DMA has not started. Copied data is clean before
-            // publication; the completion path invalidates device writes.
-            unsafe {
-                match direction {
-                    DmaDirection::FromDevice => ops.invalidate(target, size),
-                    DmaDirection::Bidirectional if bounce.is_none() => {
-                        ops.flush_invalidate(target, size);
-                    }
-                    _ => ops.flush(target, size),
-                }
-            }
+            // SAFETY: DMA has not started. Only the device view is published.
+            unsafe { prepare_write_back(self, target, size, direction) };
         }
     }
 
@@ -166,6 +148,32 @@ pub trait DmaCache {
                     .add(offset)
                     .as_ptr()
                     .copy_from_nonoverlapping(device_bytes.as_ptr(), size);
+            }
+        }
+    }
+}
+
+/// Clean before discarding a partial line: a device write need not replace
+/// every dirty byte in that line. Invalidate again after the device stops.
+///
+/// # Safety
+/// The CPU exclusively owns the live range and any affected cache lines.
+unsafe fn prepare_write_back(
+    backend: &(impl DmaCache + ?Sized),
+    start: NonNull<u8>,
+    size: usize,
+    direction: DmaDirection,
+) {
+    if size == 0 {
+        return;
+    }
+    let ops = admitted_cache(backend);
+    // SAFETY: Exclusive ownership lasts through both cache operations.
+    unsafe {
+        match direction {
+            DmaDirection::ToDevice => ops.flush(start, size),
+            DmaDirection::FromDevice | DmaDirection::Bidirectional => {
+                ops.flush_invalidate(start, size)
             }
         }
     }
