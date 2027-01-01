@@ -117,7 +117,7 @@ fn map_mmio(physical: usize, size: usize) -> StarryResult<usize> {
     ax_mm::iomap(PhysAddr::from_usize(physical), size)
         .map(|address| address.as_usize())
         .map_err(|error| {
-            warn!("cvi-jpu: failed to map MMIO at {physical:#x}+{size:#x}: {error:?}");
+            warn!("cvi-jpu: failed to map MMIO ({size:#x} bytes): {error:?}");
             StarryError::Io
         })
 }

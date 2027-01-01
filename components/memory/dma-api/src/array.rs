@@ -1,16 +1,17 @@
 use core::{alloc::Layout, marker::PhantomData, ops::Range, ptr::NonNull};
 
 use crate::{
-    DeviceDma, DmaAddr, DmaCoherency, DmaDirection, DmaDomainId, DmaError, DmaPod,
+    DeviceDma, DmaAddr, DmaCoherency, DmaDirection, DmaDomainId, DmaError, DmaPhysAddr, DmaPod,
     common::{AllocationKind, DmaAllocation},
 };
 
-/// Zero-initialized coherent DMA array that the CPU and device observe through
-/// the same cacheable mapping.
+/// Zero-initialized coherent DMA array observed by CPU and device without
+/// per-transfer cache maintenance.
 ///
-/// Coherent arrays are intended for descriptor rings and other shared control
-/// structures. Coherency does not provide ordering; drivers still issue the
-/// required barriers before device submission and after completion.
+/// Depending on the backend and platform, the backing uses either a
+/// hardware-coherent mapping or a non-cacheable DMA mapping. Coherency does
+/// not provide ordering; drivers still issue the required barriers before
+/// device submission and after completion.
 pub struct CoherentArray<T: DmaPod> {
     data: DmaAllocation,
     _phantom: PhantomData<T>,
@@ -39,6 +40,15 @@ impl<T: DmaPod> CoherentArray<T> {
     /// Returns the device-visible base address of the array.
     pub fn dma_addr(&self) -> DmaAddr {
         self.data.handle().dma_addr()
+    }
+
+    /// Returns the physical base address of the backing allocation when the
+    /// creator proved contiguous system pages.
+    ///
+    /// `DmaDomainId::Direct` does not imply an identity mapping. Callers must
+    /// not reconstruct a missing physical address from [`Self::dma_addr`].
+    pub fn physical_addr(&self) -> Option<DmaPhysAddr> {
+        self.data.handle().physical_addr()
     }
 
     /// Returns the number of `T` elements in the array.
@@ -675,5 +685,110 @@ mod tests {
     #[test]
     fn array_layout_overflow_and_size_align_hold() {
         assert!(array_layout_overflow_and_size_align_hold_for_test());
+    }
+
+    #[test]
+    fn coherent_array_separates_physical_and_dma_addresses() {
+        use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
+
+        use crate::{
+            DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+            DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+            DmaStreaming,
+        };
+
+        struct StubBackend {
+            phys: Option<DmaPhysAddr>,
+            dma: u64,
+        }
+
+        static WITH_OFFSET: StubBackend = StubBackend {
+            phys: Some(DmaPhysAddr::new(0x8000_0000)),
+            dma: 0x4000_0000,
+        };
+        static NO_PHYS: StubBackend = StubBackend {
+            phys: None,
+            dma: 0x4000_0000,
+        };
+
+        unsafe impl DmaAllocation for StubBackend {
+            fn page_size(&self) -> usize {
+                4096
+            }
+
+            unsafe fn alloc_contiguous(
+                &self,
+                _constraints: DmaConstraints,
+                _layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+
+            unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+
+            unsafe fn alloc_coherent(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc::alloc::alloc(layout) })
+                    .ok_or(DmaError::NoMemory)?;
+                // SAFETY: the allocation covers `layout` until `dealloc_coherent`.
+                Ok(match self.phys {
+                    Some(phys) => unsafe {
+                        DmaAllocHandle::new_contiguous_physical(
+                            ptr,
+                            ptr,
+                            phys,
+                            self.dma.into(),
+                            layout,
+                        )
+                    },
+                    None => unsafe { DmaAllocHandle::new(ptr, ptr, self.dma.into(), layout) },
+                })
+            }
+
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                // SAFETY: `handle` retains the exact allocation and layout.
+                unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+        }
+
+        unsafe impl DmaStreaming for StubBackend {
+            unsafe fn map_streaming(
+                &self,
+                _constraints: DmaConstraints,
+                _addr: NonNull<u8>,
+                _size: NonZeroUsize,
+                _direction: DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+
+            unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+        }
+
+        impl DmaBinding for StubBackend {}
+        impl DmaCache for StubBackend {}
+
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::NonCoherent,
+            DmaConstraints::new(u64::MAX),
+        );
+        let offset_dma = DeviceDma::new(info, &WITH_OFFSET);
+        let offset_array = offset_dma.coherent_array_zero::<u8>(64).unwrap();
+        assert_eq!(offset_array.physical_addr(), Some(DmaPhysAddr::new(0x8000_0000)));
+        assert_eq!(offset_array.dma_addr(), DmaAddr::from(0x4000_0000));
+
+        let unknown_dma = DeviceDma::new(info, &NO_PHYS);
+        let unknown_array = unknown_dma.coherent_array_zero::<u8>(64).unwrap();
+        assert_eq!(unknown_array.physical_addr(), None);
+        assert_eq!(unknown_array.dma_addr(), DmaAddr::from(0x4000_0000));
     }
 }

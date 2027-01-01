@@ -94,8 +94,8 @@ impl IonDevice {
         });
 
         info!(
-            "Allocated Ion buffer: fd={}, handle={}, phys_addr=0x{:x}, size={}",
-            fd, handle, phys_addr, alloc_data.len
+            "Allocated Ion buffer: fd={}, handle={}, size={}",
+            fd, handle, alloc_data.len
         );
 
         Ok(0)

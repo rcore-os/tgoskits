@@ -201,8 +201,8 @@ fn map_tpu_mmio(resource: TpuResource) -> Option<(*mut u8, *mut u8)> {
         Ok(vaddr) => vaddr.as_mut_ptr(),
         Err(err) => {
             warn!(
-                "[TPU] failed to map TDMA MMIO at {:#x}+{:#x}: {err:?}",
-                resource.tdma_paddr, resource.tdma_size
+                "[TPU] failed to map TDMA MMIO ({:#x} bytes): {err:?}",
+                resource.tdma_size
             );
             return None;
         }
@@ -211,8 +211,8 @@ fn map_tpu_mmio(resource: TpuResource) -> Option<(*mut u8, *mut u8)> {
         Ok(vaddr) => vaddr.as_mut_ptr(),
         Err(err) => {
             warn!(
-                "[TPU] failed to map TIU MMIO at {:#x}+{:#x}: {err:?}",
-                resource.tiu_paddr, resource.tiu_size
+                "[TPU] failed to map TIU MMIO ({:#x} bytes): {err:?}",
+                resource.tiu_size
             );
             return None;
         }
@@ -374,11 +374,8 @@ impl TpuDevice {
         }
         let irq_registration = register_tpu_irq(resource.irq, &hw);
         info!(
-            "[TPU] resource tdma=[{:#x}, +{:#x}) tiu=[{:#x}, +{:#x}) irq={:?} irq_wait={} \
-             source=fdt",
-            resource.tdma_paddr,
+            "[TPU] resource tdma_size={:#x} tiu_size={:#x} irq={:?} irq_wait={} source=fdt",
             resource.tdma_size,
-            resource.tiu_paddr,
             resource.tiu_size,
             resource.irq,
             irq_registration.is_some(),
@@ -425,10 +422,9 @@ impl TpuDevice {
 
         let buffer = self.lookup_ion_buffer(submit_arg.fd)?;
         debug!(
-            "[TPU] dmabuf info: handle={}, size={}, paddr=0x{:x}",
+            "[TPU] dmabuf info: handle={}, size={}",
             buffer.handle.as_u32(),
-            buffer.size,
-            buffer.dma_addr().as_u64()
+            buffer.size
         );
 
         let task = TpuTask {
@@ -505,17 +501,7 @@ impl TpuDevice {
         current: &crate::task::UserTaskRef,
         arg: usize,
     ) -> Result<usize, TpuError> {
-        // SAFETY: the ioctl record contains only integer fields.
-        let flush_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
-            .map_err(|_| TpuError::InvalidDmabuf)?;
-        if flush_arg.dma_fd < 0 {
-            return Err(TpuError::InvalidDmabuf);
-        }
-        let buffer = self.lookup_ion_buffer(flush_arg.dma_fd)?;
-        self.hw
-            .check_cache_op_range(&buffer, flush_arg.paddr, flush_arg.size)?;
-        self.hw.sync_buffer_for_device(&buffer)?;
-        Ok(0)
+        self.sync_cache_op(current, arg, true)
     }
 
     /// Synchronizes a bound DMA buffer range after device access.
@@ -524,16 +510,40 @@ impl TpuDevice {
         current: &crate::task::UserTaskRef,
         arg: usize,
     ) -> Result<usize, TpuError> {
+        self.sync_cache_op(current, arg, false)
+    }
+
+    /// Resolves and synchronizes a `CviCacheOpArg` range.
+    ///
+    /// Upstream `cvi_tpu_interface.c` ignores `dma_fd` and passes only
+    /// `(paddr, size)`. When `dma_fd < 0`, match the requested range against a
+    /// live registered ION buffer owned by this TPU instead of accepting an
+    /// arbitrary address.
+    fn sync_cache_op(
+        &self,
+        current: &crate::task::UserTaskRef,
+        arg: usize,
+        for_device: bool,
+    ) -> Result<usize, TpuError> {
         // SAFETY: the ioctl record contains only integer fields.
-        let invalidate_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
+        let op_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
             .map_err(|_| TpuError::InvalidDmabuf)?;
-        if invalidate_arg.dma_fd < 0 {
-            return Err(TpuError::InvalidDmabuf);
-        }
-        let buffer = self.lookup_ion_buffer(invalidate_arg.dma_fd)?;
+        let buffer = if op_arg.dma_fd >= 0 {
+            self.lookup_ion_buffer(op_arg.dma_fd)?
+        } else {
+            let buffer = crate::pseudofs::dev::ion::global_ion_buffer_manager()
+                .find_by_dma_range(op_arg.paddr, op_arg.size)
+                .ok_or(TpuError::InvalidDmabuf)?;
+            self.hw.check_buffer(&buffer)?;
+            buffer
+        };
         self.hw
-            .check_cache_op_range(&buffer, invalidate_arg.paddr, invalidate_arg.size)?;
-        self.hw.sync_buffer_for_cpu(&buffer)?;
+            .check_cache_op_range(&buffer, op_arg.paddr, op_arg.size)?;
+        if for_device {
+            self.hw.sync_buffer_for_device(&buffer)?;
+        } else {
+            self.hw.sync_buffer_for_cpu(&buffer)?;
+        }
         Ok(0)
     }
 

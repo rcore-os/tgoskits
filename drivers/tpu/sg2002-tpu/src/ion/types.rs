@@ -5,7 +5,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use dma_api::{CoherentArray, DeviceDma, DmaAddr, DmaCoherency, DmaDomainId};
+use dma_api::{CoherentArray, DeviceDma, DmaAddr, DmaCoherency, DmaDomainId, DmaPhysAddr};
 
 /// Ion 堆类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,26 @@ impl IonBuffer {
     /// The address remains valid while this buffer owns the storage.
     pub fn dma_addr(&self) -> DmaAddr {
         self.dma.dma_addr()
+    }
+
+    /// Returns the proven physical base address of the backing allocation, if
+    /// supplied by the DMA backend.
+    ///
+    /// Callers must not fall back to [`Self::dma_addr`] when this returns `None`.
+    pub fn physical_addr(&self) -> Option<DmaPhysAddr> {
+        self.dma.physical_addr()
+    }
+
+    /// Reports whether `[addr, addr + size)` lies within this buffer's DMA range.
+    pub fn contains_dma_range(&self, addr: u64, size: u64) -> bool {
+        let start = self.dma_addr().as_u64();
+        let Some(buf_end) = start.checked_add(self.mapped_len() as u64) else {
+            return false;
+        };
+        let Some(op_end) = addr.checked_add(size) else {
+            return false;
+        };
+        addr >= start && op_end <= buf_end
     }
 
     /// Includes zeroed padding up to the end of the last mapped page.
