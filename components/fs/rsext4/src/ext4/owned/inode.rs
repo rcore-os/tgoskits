@@ -391,7 +391,9 @@ where
     /// Reads up to `output.len()` bytes from inode `number` at byte `offset`.
     ///
     /// Returns the number of bytes copied, which may be zero at end of file.
-    /// A non-empty read on a writable mount may update the access timestamp.
+    /// A read never changes the access timestamp here: recording user read
+    /// access is the duty of the user-facing VFS read paths, so storage-class
+    /// consumers (image/loop backing, cache fills) stay timestamp-neutral.
     pub fn read_inode(
         &mut self,
         number: InodeNumber,
@@ -407,10 +409,7 @@ where
             offset,
             output,
         )?;
-        if copied != 0 && !self.options.readonly {
-            self.filesystem
-                .touch_inode_atime_if_needed(&mut self.device, number)?;
-        }
+        // Read access is intentionally not recorded here; see the doc above.
         Ok(copied)
     }
 

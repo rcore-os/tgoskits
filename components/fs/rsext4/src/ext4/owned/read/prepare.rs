@@ -92,10 +92,8 @@ where
         if output_capacity < bytes.len() {
             return Err(Ext4Error::buffer_too_small(output_capacity, bytes.len()));
         }
-        if bytes.len() != 0 && !self.options.readonly {
-            self.filesystem
-                .touch_inode_atime_if_needed(&mut self.device, bytes.inode())?;
-        }
+        // Read access is intentionally not recorded here; user-facing VFS
+        // read paths record exactly one read access (review-6 contract).
         Ok(Some(ValidatedInodeRead { bytes }))
     }
 

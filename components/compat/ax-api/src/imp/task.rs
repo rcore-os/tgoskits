@@ -188,83 +188,11 @@ cfg_task! {
         )
     }
 
-    /// Maximum requeue-retry attempts per [`ax_wait_queue_wake`] call. A
-    /// waiter that stays unplaceable beyond the bound remains queued and is
-    /// delivered by a later wake or its own deadline; the bound keeps every
-    /// one-shot producer call terminating while no scheduler-ready CPU is
-    /// reachable.
-    const MAX_REQUEUED_WAKE_RETRIES: u32 = 8;
-
-    /// Shared delivery loop behind [`ax_wait_queue_wake`]: wakes up to `count`
-    /// waiters (or all when `count` is `u32::MAX`) through one-shot `wake_one`
-    /// notifications, retrying a requeued waiter with the pipe wake pattern
-    /// (retry once immediately, then `yield_now` between retries) for at most
-    /// [`MAX_REQUEUED_WAKE_RETRIES`] attempts per call.
-    pub(crate) fn wake_from(
-        count: u32,
-        mut wake_one: impl FnMut() -> ax_runtime::task::sync::NotifyOneOutcome,
-        mut yield_now: impl FnMut(),
-    ) -> usize {
-        use ax_runtime::task::sync::NotifyOneOutcome;
-
-        let mut woken = 0;
-        // A requeued waiter is still queued: retry the one-shot wake before
-        // yielding (the pipe wake pattern) instead of reading the outcome as
-        // an empty queue and stranding the waiter until its deadline.
-        let mut retried = false;
-        let mut retries_left = MAX_REQUEUED_WAKE_RETRIES;
-        if count == u32::MAX {
-            loop {
-                match wake_one() {
-                    NotifyOneOutcome::Delivered => {
-                        woken += 1;
-                        retried = false;
-                    }
-                    NotifyOneOutcome::Empty => break,
-                    NotifyOneOutcome::RequeuedUnavailable => {
-                        if retries_left == 0 {
-                            break;
-                        }
-                        retries_left -= 1;
-                        if retried {
-                            yield_now();
-                        }
-                        retried = true;
-                    }
-                }
-            }
-        } else {
-            for _ in 0..count {
-                loop {
-                    match wake_one() {
-                        NotifyOneOutcome::Delivered => {
-                            woken += 1;
-                            retried = false;
-                            break;
-                        }
-                        NotifyOneOutcome::Empty => return woken,
-                        NotifyOneOutcome::RequeuedUnavailable => {
-                            if retries_left == 0 {
-                                return woken;
-                            }
-                            retries_left -= 1;
-                            if retried {
-                                yield_now();
-                            }
-                            retried = true;
-                        }
-                    }
-                }
-            }
-        }
-        woken
-    }
-
     /// Wakes up to `count` waiters, or all waiters when `count` is `u32::MAX`.
     ///
     /// Returns the number of waiters successfully woken.
     pub fn ax_wait_queue_wake(wq: &AxWaitQueueHandle, count: u32) -> usize {
-        wake_from(count, || wq.0.notify_one_outcome(), ax_yield_now)
+        ax_runtime::task::sync::wake_from(count, || wq.0.notify_one_outcome(), ax_yield_now)
     }
 
     fn task_result<T>(
@@ -302,54 +230,6 @@ cfg_task! {
 
     #[cfg(test)]
     mod tests {
-        #[test]
-        fn wake_from_retries_requeued_outcomes_until_delivery() {
-            use ax_runtime::task::sync::NotifyOneOutcome;
-
-            let scripted = [
-                NotifyOneOutcome::RequeuedUnavailable,
-                NotifyOneOutcome::RequeuedUnavailable,
-                NotifyOneOutcome::Delivered,
-                NotifyOneOutcome::RequeuedUnavailable,
-                NotifyOneOutcome::Delivered,
-            ];
-            let mut calls = 0usize;
-            let mut yields = 0usize;
-            let woken = super::wake_from(
-                2,
-                || {
-                    let outcome = scripted[calls];
-                    calls += 1;
-                    outcome
-                },
-                || yields += 1,
-            );
-            assert_eq!(woken, 2);
-            assert_eq!(calls, 5);
-            assert_eq!(yields, 1);
-        }
-
-        #[test]
-        fn wake_from_bounds_retries_on_persistent_requeue() {
-            use ax_runtime::task::sync::NotifyOneOutcome;
-
-            let mut calls = 0usize;
-            let woken = super::wake_from(
-                u32::MAX,
-                || {
-                    calls += 1;
-                    assert!(
-                        calls <= super::MAX_REQUEUED_WAKE_RETRIES as usize + 2,
-                        "the requeue retry loop must stay bounded"
-                    );
-                    NotifyOneOutcome::RequeuedUnavailable
-                },
-                || {},
-            );
-            assert_eq!(woken, 0);
-            assert!(calls <= super::MAX_REQUEUED_WAKE_RETRIES as usize + 1);
-        }
-
         use super::*;
 
         #[test]

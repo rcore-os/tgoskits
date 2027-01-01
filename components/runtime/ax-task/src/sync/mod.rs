@@ -58,8 +58,9 @@ pub use crate::sync::{
         RawSpinRwLockUnpinnedWriteGuard, RawSpinRwLockWriteGuard,
     },
     wait_queue::{
-        NotifyOneOutcome, WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome,
-        WaitQueueWakeToken, wait_until_registered, wait_until_registered_deadline,
+        MAX_REQUEUED_WAKE_RETRIES, NotifyOneOutcome, WaitQueue, WaitQueueRegistration,
+        WaitQueueWakeOutcome, WaitQueueWakeToken, wait_until_registered,
+        wait_until_registered_deadline, wake_from,
     },
 };
 

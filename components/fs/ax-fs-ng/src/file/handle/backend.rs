@@ -172,13 +172,45 @@ impl FileBackend {
     }
 
     /// Reads data from the file at `offset` into `dst`.
+    ///
+    /// A user read records exactly one read access: the cached provider
+    /// records inside its read entry, every other provider records here.
+    /// Storage-class consumers use [`Self::read_at_storage`], which stays
+    /// silent.
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
-            Self::Direct(location) => Self::read_direct(location, dst, offset),
-            Self::OpenedRegular { operations, .. } => Self::read_direct(operations, dst, offset),
-            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
+            other => {
+                let read = match other {
+                    Self::Direct(location) => Self::read_direct(location, dst, offset),
+                    Self::OpenedRegular { operations, .. } => {
+                        Self::read_direct(operations, dst, offset)
+                    }
+                    Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
+                    Self::Cached(_) => unreachable!(),
+                }?;
+                if read > 0 {
+                    other.record_user_read_access();
+                }
+                Ok(read)
+            }
         }
+    }
+
+    /// Records one user read access on the backend's inode. Best-effort:
+    /// bookkeeping must not fail a completed read (a read-only mount or a
+    /// non-file node declines the update by design).
+    fn record_user_read_access(&self) {
+        if matches!(self, Self::Cached(_)) || self.location().is_readonly() {
+            return;
+        }
+        let _ = self.location().entry().as_file().and_then(|file| {
+            let time = super::metadata_wall_time();
+            file.record_read_access(core::time::Duration::new(
+                time.sec().max(0) as u64,
+                time.nsec(),
+            ))
+        });
     }
 
     /// Reads data at `offset` without recording read access.

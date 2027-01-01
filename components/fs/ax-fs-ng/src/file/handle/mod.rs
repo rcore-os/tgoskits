@@ -439,7 +439,7 @@ std::thread_local! {
         const { core::cell::Cell::new(None) };
 }
 
-fn drop_wall_time() -> axfs_ng_vfs::FileTime {
+fn metadata_wall_time() -> axfs_ng_vfs::FileTime {
     #[cfg(test)]
     if let Some(time) = TEST_DROP_WALL_TIME.with(core::cell::Cell::get) {
         return time;
@@ -462,7 +462,7 @@ impl Drop for File {
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Pure reads update only `atime`; writes update
                 // both `mtime` and `ctime` with the same sample.
-                let now = drop_wall_time();
+                let now = metadata_wall_time();
                 let update = axfs_ng_vfs::MetadataUpdate {
                     atime: read.then_some(now),
                     mtime: written.then_some(now),
@@ -1243,7 +1243,9 @@ mod tests {
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
         drop(file);
 
-        assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
+        // Contract: a user read records atime exactly once, and the close-time
+        // drop then writes its explicit sample: two metadata updates in total.
+        assert_eq!(metadata_updates.load(Ordering::Relaxed), 2);
         assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
     }
 
@@ -1440,7 +1442,8 @@ mod tests {
         }
         let _reset = ResetWallTime;
 
-        // Pure read at t1 -> drop at t2: only atime is updated; ctime is omitted.
+        // Pure read at t1 -> drop at t2: the user read records atime t1 exactly
+        // once (contract), then the drop writes its explicit atime t2 sample.
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
         let reader = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
         let mut buf = [0u8; 2];
@@ -1450,10 +1453,13 @@ mod tests {
 
         {
             let recorded = updates.lock().unwrap();
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].atime, Some(t2));
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].atime, Some(t1));
             assert_eq!(recorded[0].mtime, None);
             assert_eq!(recorded[0].ctime, None);
+            assert_eq!(recorded[1].atime, Some(t2));
+            assert_eq!(recorded[1].mtime, None);
+            assert_eq!(recorded[1].ctime, None);
         }
 
         // Write at t1 -> delayed drop at t2: mtime and ctime share the single t2 sample.
@@ -1464,9 +1470,35 @@ mod tests {
         drop(writer);
 
         let recorded = updates.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[1].mtime, Some(t2));
-        assert_eq!(recorded[1].ctime, Some(t2));
-        assert_eq!(recorded[1].atime, Some(t2));
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[2].mtime, Some(t2));
+        assert_eq!(recorded[2].ctime, Some(t2));
+        assert_eq!(recorded[2].atime, Some(t2));
+    }
+
+    #[test]
+    fn direct_user_reads_record_one_access_and_storage_reads_record_none() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"hi".to_vec())));
+        let updates = node.recorded_updates.clone();
+        let location = node.into_location();
+
+        let backend = FileBackend::new_direct(location);
+        let mut buf = [0u8; 2];
+        // Storage-class reads (loop/image backing, cache fills) record
+        // nothing at all.
+        assert_eq!(backend.read_at_storage(&mut buf[..], 0), Ok(2));
+        assert_eq!(backend.read_at_storage(&mut buf[..], 0), Ok(2));
+        assert!(updates.lock().unwrap().is_empty());
+        // A user read records exactly one read access and nothing else.
+        assert_eq!(backend.read_at(&mut buf[..], 0), Ok(2));
+        let recorded = updates.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].atime.is_some());
+        assert_eq!(recorded[0].mtime, None);
+        assert_eq!(recorded[0].ctime, None);
     }
 }

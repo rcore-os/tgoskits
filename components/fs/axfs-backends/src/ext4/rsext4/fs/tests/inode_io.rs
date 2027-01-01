@@ -177,6 +177,40 @@ fn image_backing_reads_through_data_handle_preserve_timestamps() {
                 CreateAttr::new(NodePermission::default(), 0, 0),
             )
             .unwrap();
+        // Raw storage write: populates no page cache. The seeded old access
+        // time sits in its own second, so a stale-writing implementation
+        // cannot hide behind the same-second read-access dedup.
+        location
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"disk!".as_slice(), 0)
+            .unwrap();
+        location
+            .entry()
+            .as_file()
+            .unwrap()
+            .record_read_access(core::time::Duration::from_secs(1_234_567))
+            .unwrap();
+        let before = location.entry().as_file().unwrap().metadata().unwrap();
+
+        // Direct backing reads reach read_inode on every call: real storage
+        // reads, never page-cache hits.
+        let direct = OpenOptions::new()
+            .read(true)
+            .direct(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let direct_data = FileDataHandle::from_prepared_backing(&direct).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        drop(direct_data);
+
+        // Cached backing reads with a cold cache: the first read is a real
+        // page miss that fills from read_inode.
         let cached = OpenOptions::new()
             .read(true)
             .write(true)
@@ -184,51 +218,22 @@ fn image_backing_reads_through_data_handle_preserve_timestamps() {
             .unwrap()
             .into_file()
             .unwrap();
-        cached.write_at(b"disk!".as_slice(), 0).unwrap();
-        // Seed an old access time so the user-read assertion below is
-        // deterministic under the same-second read-access dedup.
-        cached
-            .location()
-            .entry()
-            .as_file()
-            .unwrap()
-            .record_read_access(core::time::Duration::from_secs(100))
-            .unwrap();
-        let before = cached
-            .location()
-            .entry()
-            .as_file()
-            .unwrap()
-            .metadata()
-            .unwrap();
+        let cached_data = FileDataHandle::from_prepared_backing(&cached).unwrap();
+        assert_eq!(cached_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"disk!");
+        assert_eq!(cached_data.read_at(&mut bytes, 0), Ok(5));
+        drop(cached_data);
 
-        // Loop/image block-device backing reads are pure storage I/O: the
-        // data handle must not record read access on the backing inode.
-        let data = FileDataHandle::from_prepared_backing(&cached).unwrap();
-        let mut bytes = [0; 5];
-        assert_eq!(data.read_at(&mut bytes, 0), Ok(5));
-        assert_eq!(data.read_at(&mut bytes, 0), Ok(5));
-        drop(data);
-        let after_storage = cached
-            .location()
-            .entry()
-            .as_file()
-            .unwrap()
-            .metadata()
-            .unwrap();
+        // Storage-class reads (image/loop backing, cache fills) never change
+        // timestamps, no matter how many real page misses they cause.
+        let after_storage = location.entry().as_file().unwrap().metadata().unwrap();
         assert_eq!(after_storage.atime, before.atime);
         assert_eq!(after_storage.mtime, before.mtime);
         assert_eq!(after_storage.ctime, before.ctime);
 
-        // A user read still records the access through the rsext4 override.
+        // A user read still records exactly the read access.
         assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(5));
-        let after_user = cached
-            .location()
-            .entry()
-            .as_file()
-            .unwrap()
-            .metadata()
-            .unwrap();
+        let after_user = location.entry().as_file().unwrap().metadata().unwrap();
         assert_ne!(after_user.atime, before.atime);
     });
 }

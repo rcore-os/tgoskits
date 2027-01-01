@@ -16,6 +16,7 @@ use crate::mm::{MappingOperation, SharedMemoryObject};
 
 mod fixture;
 mod repark;
+mod wake_retry;
 
 struct PublicationObserver {
     hits: usize,

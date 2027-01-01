@@ -216,10 +216,6 @@ impl PreparedFileRead {
 }
 
 impl CompletedFileRead {
-    pub(crate) fn inode(&self) -> InodeNumber {
-        self.inode
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.valid.len()
     }

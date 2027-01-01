@@ -472,6 +472,75 @@ impl WaitQueue {
 /// Returns whether at least one registered token was selected while this call
 /// waited. Callers may use that result to continue Linux-style exclusive
 /// handoff when the condition remains consumable.
+/// Maximum requeue-retry attempts per one-shot wake consumer call. A waiter
+/// that stays unplaceable beyond the bound remains queued and is delivered by
+/// a later wake or its own deadline; the bound keeps every one-shot producer
+/// call terminating while no scheduler-ready CPU is reachable.
+pub const MAX_REQUEUED_WAKE_RETRIES: u32 = 8;
+
+/// Shared delivery loop for one-shot wait-queue wakes: wakes up to `count`
+/// waiters (or all when `count` is `u32::MAX`) through one-shot `wake_one`
+/// notifications, retrying a requeued waiter with the pipe wake pattern
+/// (retry once immediately, then `yield_now` between retries) for at most
+/// [`MAX_REQUEUED_WAKE_RETRIES`] attempts per call.
+pub fn wake_from(
+    count: u32,
+    mut wake_one: impl FnMut() -> NotifyOneOutcome,
+    mut yield_now: impl FnMut(),
+) -> usize {
+    let mut woken = 0;
+    // A requeued waiter is still queued: retry the one-shot wake before
+    // yielding (the pipe wake pattern) instead of reading the outcome as
+    // an empty queue and stranding the waiter until its deadline.
+    let mut retried = false;
+    let mut retries_left = MAX_REQUEUED_WAKE_RETRIES;
+    if count == u32::MAX {
+        loop {
+            match wake_one() {
+                NotifyOneOutcome::Delivered => {
+                    woken += 1;
+                    retried = false;
+                }
+                NotifyOneOutcome::Empty => break,
+                NotifyOneOutcome::RequeuedUnavailable => {
+                    if retries_left == 0 {
+                        break;
+                    }
+                    retries_left -= 1;
+                    if retried {
+                        yield_now();
+                    }
+                    retried = true;
+                }
+            }
+        }
+    } else {
+        for _ in 0..count {
+            loop {
+                match wake_one() {
+                    NotifyOneOutcome::Delivered => {
+                        woken += 1;
+                        retried = false;
+                        break;
+                    }
+                    NotifyOneOutcome::Empty => return woken,
+                    NotifyOneOutcome::RequeuedUnavailable => {
+                        if retries_left == 0 {
+                            return woken;
+                        }
+                        retries_left -= 1;
+                        if retried {
+                            yield_now();
+                        }
+                        retried = true;
+                    }
+                }
+            }
+        }
+    }
+    woken
+}
+
 #[track_caller]
 pub fn wait_until_registered<F, L, R, G, H>(condition: F, acquire: L, register: R) -> bool
 where
