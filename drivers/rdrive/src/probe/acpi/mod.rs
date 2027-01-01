@@ -50,6 +50,7 @@ use crate::{
 
 mod aarch64;
 mod dma;
+mod dma_remap;
 mod loongarch64;
 mod x86_64;
 
@@ -933,6 +934,7 @@ pub struct System {
     handler: AcpiHandler,
     pci: Option<AcpiPciNamespace>,
     pci_error: Option<String>,
+    dma_remap: Result<dma_remap::AcpiDmaRemap, dma_remap::DmaRemapError>,
     probed_names: RawSpinLock<BTreeSet<&'static str>>,
     populated_paths: RawSpinLock<BTreeMap<String, DeviceId>>,
     populated_resources: RawSpinLock<BTreeMap<AcpiResourceAddress, DeviceId>>,
@@ -982,6 +984,7 @@ impl System {
             unsafe { AcpiTables::from_rsdp(handler.clone(), root.rsdp) }.map_err(acpi_error)?;
         let mut ecam_regions = read_pci_ecam_regions(&tables)?;
         let routing = read_interrupt_routing(&tables)?;
+        let dma_remap = dma_remap::parse_tables(&tables, &handler);
         let namespace_handler = root.handler_with_pci_ecam(ecam_regions.clone());
         let (interpreter, pci, pci_error) = if load_aml {
             let platform =
@@ -1010,6 +1013,7 @@ impl System {
             handler: namespace_handler,
             pci,
             pci_error,
+            dma_remap,
             probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
             populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
             populated_resources: RawSpinLock::new_initialized(BTreeMap::new()),
@@ -2842,6 +2846,7 @@ mod tests {
             handler,
             pci: None,
             pci_error: None,
+            dma_remap: Ok(Default::default()),
             probed_names: RawSpinLock::new_initialized(alloc::collections::BTreeSet::new()),
             populated_paths: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
             populated_resources: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
