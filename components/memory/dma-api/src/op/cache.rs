@@ -176,3 +176,76 @@ fn admitted_cache(backend: &(impl DmaCache + ?Sized)) -> &dyn CacheOps {
         .cache_ops()
         .expect("admitted DMA backend lost cache maintenance")
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{alloc::Layout, cell::RefCell};
+
+    use super::*;
+    use crate::DmaAddr;
+
+    #[test]
+    fn prepare_preserves_dirty_bytes_and_operates_on_the_device_view() {
+        let cache = RecordingCache::default();
+        let mut source = [1u8, 2, 3, 4];
+        let mut bounce = [0u8; 4];
+        let layout = Layout::new::<[u8; 4]>();
+        let cpu = NonNull::from(&mut source).cast::<u8>();
+        let device = NonNull::from(&mut bounce).cast::<u8>();
+        // SAFETY: The arrays stay live and disjoint throughout these simulated
+        // handoffs. No actual device is started, so the CPU can inspect them.
+        let mapping = unsafe {
+            DmaMapHandle::new(cpu, DmaAddr::from(0x1000), layout, Some(device))
+        };
+        // SAFETY: This mock allocation borrows the CPU array only after all
+        // uses of its temporary mapping; the mock owns no release record.
+        unsafe {
+            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::ToDevice, DmaCoherency::NonCoherent);
+            assert_eq!(device.cast::<[u8; 4]>().read(), [0, 2, 3, 0]);
+            cpu.add(1).write(9);
+            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::FromDevice, DmaCoherency::NonCoherent);
+            assert_eq!(device.cast::<[u8; 4]>().read(), [0, 2, 3, 0]);
+            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::Bidirectional, DmaCoherency::Coherent);
+            assert_eq!(device.cast::<[u8; 4]>().read(), [0, 9, 3, 0]);
+            let owned = DmaAllocHandle::new(cpu, cpu, DmaAddr::from(0x2000), layout);
+            cache.sync_alloc_for_device(&owned, 1, 2, DmaDirection::FromDevice);
+            cache.sync_alloc_for_device(&owned, 1, 2, DmaDirection::Bidirectional);
+        }
+        let device = device.as_ptr() as usize + 1;
+        let cpu = cpu.as_ptr() as usize + 1;
+        assert_eq!(
+            *cache.ops.borrow(),
+            alloc::vec![
+                ("flush", device, 2),
+                ("flush_invalidate", device, 2),
+                ("flush_invalidate", cpu, 2),
+                ("flush_invalidate", cpu, 2),
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingCache {
+        ops: RefCell<alloc::vec::Vec<(&'static str, usize, usize)>>,
+    }
+
+    impl DmaCache for RecordingCache {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for RecordingCache {
+        unsafe fn flush(&self, addr: NonNull<u8>, size: usize) {
+            self.ops.borrow_mut().push(("flush", addr.as_ptr() as usize, size));
+        }
+
+        unsafe fn invalidate(&self, addr: NonNull<u8>, size: usize) {
+            self.ops.borrow_mut().push(("invalidate", addr.as_ptr() as usize, size));
+        }
+
+        unsafe fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
+            self.ops.borrow_mut().push(("flush_invalidate", addr.as_ptr() as usize, size));
+        }
+    }
+}
