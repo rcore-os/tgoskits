@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn proven_binding_distinguishes_a_new_host_mapping() {
-        let ceiling = DmaConstraints::new(0x7fff_ffff);
+        let ceiling = DmaConstraints::new(0x5fff_ffff);
         let published = ProvenBinding::new(
             &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
             ceiling,

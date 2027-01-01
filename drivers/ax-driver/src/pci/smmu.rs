@@ -214,7 +214,7 @@ fn probe_smmu_node(
             "Arm SMMUv3 register range is too small",
         ));
     }
-    platform.register(init_controller(reg.address as u64)?);
+    platform.register(init_controller(reg.address)?);
     Ok(())
 }
 
