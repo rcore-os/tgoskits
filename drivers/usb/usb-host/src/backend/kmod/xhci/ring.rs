@@ -22,12 +22,9 @@ const DEFAULT_RING_PAGES: usize = 2;
 pub(crate) struct TrbData([u32; TRB_LEN]);
 
 const _: () = {
-    assert_pod::<TrbData>();
     assert!(core::mem::size_of::<TrbData>() == 16);
     assert!(core::mem::align_of::<TrbData>() == 4);
 };
-
-const fn assert_pod<T: Pod + Zeroable>() {}
 
 impl TrbData {
     pub fn to_raw(self) -> [u32; TRB_LEN] {
@@ -296,7 +293,6 @@ mod tests {
         let cmd_raw = cmd.into_raw();
         let trb = TrbData::from(cmd);
         let bytes = bytemuck::bytes_of(&trb);
-        assert_eq!(bytes.len(), 16);
         let decoded = bytemuck::pod_read_unaligned::<TrbData>(bytes);
         assert_eq!(decoded, trb);
         assert_eq!(decoded.to_raw(), cmd_raw);
