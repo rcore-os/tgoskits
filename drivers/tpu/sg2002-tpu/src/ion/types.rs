@@ -5,7 +5,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use dma_api::{CoherentArray, DmaAddr};
+use dma_api::{CoherentArray, DeviceDma, DmaAddr, DmaCoherency, DmaDomainId};
 
 /// Ion 堆类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,8 @@ impl IonHandle {
 pub struct IonBuffer {
     /// 缓冲区句柄
     pub handle: IonHandle,
+    /// Capability instance that owns `dma`.
+    owner: DeviceDma,
     /// Owned DMA-coherent storage.
     dma: CoherentArray<u8>,
     /// 缓冲区大小
@@ -70,13 +72,14 @@ pub struct IonBuffer {
 }
 
 impl IonBuffer {
-    /// Wraps owned DMA-coherent storage and its logical byte length in a buffer.
+    /// Wraps owned DMA-coherent storage, its owning capability, and logical length.
     ///
     /// The buffer receives a fresh [`IonHandle`]. `size` is stored as supplied;
     /// callers must keep it consistent with the storage they pass in.
-    pub(super) fn new(dma: CoherentArray<u8>, size: usize) -> Self {
+    pub(super) fn new(owner: DeviceDma, dma: CoherentArray<u8>, size: usize) -> Self {
         Self {
             handle: IonHandle::new(),
+            owner,
             dma,
             size,
         }
@@ -92,6 +95,21 @@ impl IonBuffer {
     /// Includes zeroed padding up to the end of the last mapped page.
     pub fn mapped_len(&self) -> usize {
         self.dma.bytes_len()
+    }
+
+    /// Returns whether this buffer was allocated from `device`.
+    pub fn belongs_to(&self, device: &DeviceDma) -> bool {
+        self.owner.same_scope(device)
+    }
+
+    /// Returns the DMA address domain of the owning capability.
+    pub const fn domain_id(&self) -> DmaDomainId {
+        self.owner.info().domain()
+    }
+
+    /// Returns the cache-coherency property of the owning capability.
+    pub fn coherency(&self) -> DmaCoherency {
+        self.owner.info().coherency()
     }
 
     /// Returns a non-null CPU pointer to the buffer's first byte.

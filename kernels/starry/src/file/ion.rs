@@ -4,8 +4,8 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 
-use ax_memory_addr::{PhysAddrRange, VirtAddr};
-use ax_plat::mem::virt_to_phys;
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
+use dma_api::DmaDomainId;
 use axpoll::{IoEvents, Query, Readiness};
 use sg2002_tpu::ion::IonBuffer;
 
@@ -83,20 +83,30 @@ impl FileLike for IonBufferFile {
         if length > self.buffer.mapped_len() as u64 {
             return Err(StarryError::InvalidInput);
         }
-        Ok(Some(ion_mapping(self.buffer.clone())))
+        ion_mapping(self.buffer.clone()).map(Some)
     }
 }
 
-/// Both the fd and the device handle already select the buffer. Keep the
-/// allocation alive independently of the fd and the handle registry.
-pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> SharedMapping {
-    let start = virt_to_phys(VirtAddr::from(buffer.cpu_ptr().as_ptr() as usize));
-    SharedMapping::linear(
-        PhysAddrRange::from_start_size(start, buffer.mapped_len()),
+/// Maps an owned non-cacheable ION buffer into user space.
+///
+/// Uses the allocation's verified direct DMA address (offset 0 on SG2002)
+/// instead of assuming `cpu_ptr` lives in the linear direct map, and keeps
+/// the allocation alive independently of the fd and handle table.
+pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> StarryResult<SharedMapping> {
+    if buffer.domain_id() != DmaDomainId::Direct {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let dma_addr = buffer.dma_addr().as_u64();
+    let start = usize::try_from(dma_addr).map_err(|_| StarryError::InvalidInput)?;
+    if !start.is_multiple_of(PAGE_SIZE_4K) || buffer.mapped_len() == 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(SharedMapping::linear(
+        PhysAddrRange::from_start_size(PhysAddr::from_usize(start), buffer.mapped_len()),
         Some(buffer),
         crate::mm::OffsetMode::Resolved,
         true,
-    )
+    ))
 }
 
 impl Drop for IonBufferFile {

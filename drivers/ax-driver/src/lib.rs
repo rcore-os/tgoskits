@@ -151,7 +151,7 @@ pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSou
 pub use binding_resolver::binding_info_from_pci;
 pub use binding_resolver::{
     binding_info_from_acpi, binding_info_from_acpi_route, binding_info_from_fdt,
-    binding_irq_from_named_fdt_interrupt, fdt_device_dma,
+    binding_irq_from_named_fdt_interrupt, fdt_device_dma, fdt_device_dma_for_active_node,
 };
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;

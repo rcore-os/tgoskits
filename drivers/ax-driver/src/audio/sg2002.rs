@@ -3,7 +3,7 @@
 
 use alloc::{format, vec::Vec};
 
-use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
+use dma_api::DmaConstraints;
 use rdrive::{
     probe::{OnProbeError, fdt::NodeType},
     register::{FdtInfo, ProbeFdt},
@@ -82,11 +82,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         dma: dma_mmio,
         oscillator_hz,
     };
-    let allocator = axklib::dma::device(DmaDeviceInfo::new(
-        DmaDomainId::Direct,
-        DmaCoherency::NonCoherent,
+    // Resolve DMA from the actual DMAC requester referenced by I2S `dmas`.
+    let allocator = crate::binding_resolver::fdt_device_dma_for_node(
+        &info,
+        dma,
         DmaConstraints::new(u32::MAX as u64),
-    ));
+    )?;
     let route = DmaRoute {
         channel: 0,
         request: dma_cells[1] as u8,
