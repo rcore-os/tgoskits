@@ -145,6 +145,7 @@ dependencies = [
 name = "ahci-driver"
 version = "0.2.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mmio-api",
@@ -3018,6 +3019,7 @@ dependencies = [
  "ax-crate-interface",
  "ax-sync",
  "bitflags 2.13.2",
+ "bytemuck",
  "crossbeam",
  "crossbeam-skiplist",
  "dma-api",
@@ -3605,6 +3607,7 @@ version = "0.11.0"
 dependencies = [
  "ax-crate-interface",
  "ax-sync",
+ "bytemuck",
  "derive_more",
  "log",
  "thiserror 2.0.21",
@@ -3684,6 +3687,7 @@ name = "dwmmc-host"
 version = "0.4.2"
 dependencies = [
  "bitfield-struct",
+ "bytemuck",
  "dma-api",
  "embedded-hal",
  "log",
@@ -3874,6 +3878,7 @@ dependencies = [
 name = "eth-intel"
 version = "0.2.4"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -4979,6 +4984,7 @@ dependencies = [
 name = "intel-hda"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "mmio-api",
  "rdif-audio",
@@ -6284,6 +6290,7 @@ dependencies = [
 name = "nvme-driver"
 version = "0.8.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -6777,6 +6784,7 @@ name = "phytium-mci-host"
 version = "0.4.2"
 dependencies = [
  "bitfield-struct",
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -7645,6 +7653,7 @@ version = "0.3.3"
 dependencies = [
  "ax-runtime",
  "ax-sync",
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -8383,6 +8392,7 @@ dependencies = [
 name = "sdhci-host"
 version = "0.5.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mmio-api",
@@ -8607,6 +8617,7 @@ dependencies = [
 name = "sg200x-audio"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "mbarrier",
  "mmio-api",
