@@ -22,7 +22,7 @@ sidebar_label: "事件与调度"
 | 跨仓 `pull_request` | 与同仓拉取请求一致 | 直接按拉取请求差异规划，不查询主仓同名分支的推送 |
 | `workflow_dispatch` | 不受 push/PR 路径过滤限制 | 允许指定 `since_sha`，矩阵仍为完整选择 |
 
-PR 路径是允许列表，不等价于“所有非文档文件”。例如仅修改 Markdown 不会触发主 CI，但显式手动运行仍可执行。命令级增量范围与矩阵选择的区别见[检查规划](planning.md)。
+PR 路径是允许列表，不等价于“所有非文档文件”。例如仅修改 Markdown 不会触发主 CI，但显式手动运行仍可执行。发布工作流和 `release-plz.toml` 的改动纳入 CI 配置回归。面向 `main` 的[发布预检](../publishing/releases.md)独立运行，不受这份路径清单或推送去重影响。命令级增量范围与矩阵选择的区别见[检查规划](planning.md)。
 
 ### 1.2 跨仓拉取请求的执行归属
 

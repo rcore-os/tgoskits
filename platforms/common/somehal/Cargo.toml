@@ -18,6 +18,15 @@ target = "aarch64-unknown-none-softfloat"
 features = ["uspace"]
 
 [[package.metadata.clippy.configurations]]
+name = "riscv64-runtime-bare"
+target = "riscv64gc-unknown-none-elf"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-runtime-hv"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv"]
+
+[[package.metadata.clippy.configurations]]
 name = "loongarch64-runtime"
 target = "loongarch64-unknown-none-softfloat"
 
@@ -71,23 +80,27 @@ aarch64-cpu.workspace = true
 arm-gic-driver = {workspace = true, features = ["rdif"]}
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
-ax-riscv-plic = { workspace = true }
+ax-irq.workspace = true
+ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-loongArch64 = "0.2"
+loongArch64 = "0.2.7"
 loongarch-intc-driver = { workspace = true, features = ["rdif"] }
 
 [target.'cfg(any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "x86_64"))'.dependencies]
 uefi.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+ax-irq.workspace = true
 x86.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
+ax-percpu = { workspace = true, features = ["host-test"] }
+ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../../components/sync/ax-sync", default-features = false, features = ["context", "spin", "host-test"] }

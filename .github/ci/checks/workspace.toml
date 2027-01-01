@@ -68,8 +68,6 @@ runner = "ubuntu-base"
 impact_paths = [
     "tools/axbuild",
     "tests/benchmarks",
-    "apps/arceos/task-switch",
-    "apps/arceos/component-bench",
 ]
 command = '''
 status=0
@@ -83,6 +81,6 @@ cargo test --locked --manifest-path "$manifest" --test board_profiles || status=
 echo "==> ArceOS component benchmark loader host tests"
 cargo test -p arceos-component-bench --no-default-features --lib || status=1
 echo "==> ArceOS component module tests (independent workspace)"
-cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins || status=1
+cargo test --manifest-path tests/benchmarks/arceos/component-bench/module/Cargo.toml --locked --bins || status=1
 exit "$status"
 '''

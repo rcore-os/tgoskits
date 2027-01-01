@@ -1,6 +1,7 @@
-cmdline = "rdinit=/init"
+cmdline = "rdinit=/init ax.exclusive_cpu=2"
 args = [
     "-nographic",
+    "-machine", "virt,gic-version=3,its=on",
     "-m",
     "512M",
     "-cpu",
@@ -10,6 +11,9 @@ args = [
 ]
 uefi = false
 to_bin = true
-shell_check_steps = [{ success_regex = ["STARRY_PID1_PASSED"] }]
+shell_check_steps = [
+    { success_regex = ["(?m)^AFFINITY_PASSED\\s*$"] },
+    { success_regex = ["STARRY_PID1_PASSED"] },
+]
 fail_regex = ["STARRY_PID1_FAILED", "(?i)panic"]
 timeout = 120

@@ -1,72 +1,62 @@
 # Orange Pi task-switch 调度切换基准
 
-本用例在 Orange Pi 5 Plus 上以单个 vCPU 运行 `apps/arceos/task-switch` ArceOS 客户机，测量同优先级 FIFO(80) 两个任务之间 `yield` 往返的调度切换开销，并在每个计时间隔内驱动 GPIO3_C6 引脚，供示波器核对。客户机的任务运行在 EL1，自己完成测量、换算与判定，板卡 runner 只等待既定的成功与失败标记。本用例的客户机配置只适用于固定在 RK3588 `cpu@400`（Cortex-A76）的部署，不能迁移到 Cortex-A55 或当作一般 ARMv8 CPU 配置；AxVisor 宿主保持通用目标，不接收客户机专属 flags。
+本用例在 Orange Pi 5 Plus 上以固定到 RK3588 `cpu@400` 的单个 vCPU 运行 ArceOS 虚拟化客户机，测量 FIFO(80) 两个任务之间 `yield` 往返的 PMU 周期与 `rdtsc` 开销。正式运行执行 500,000 次 `spawn` 与 30 轮、每轮 10,000,000 次切换。客户机在 EL1 完成测量、换算和输出，宿主侧由 `axvm` 的 `task_switch` axtest 验证完整结果。
 
 ## 1. 定位与分工
 
-任务切换基准在不同平台上使用不同的测量通路，本用例只覆盖实体 RK3588 板卡上的 AxVisor 客户机路径。
+本用例只在实体 Orange Pi 5 Plus 的 AxVisor 虚拟化客户机路径上采集 FIFO 切换开销，与 QEMU 快速回归和历史 GPIO 手工诊断分别维护口径。
 
 ### 1.1 与 QEMU 调度延迟基准的关系
 
-`apps/arceos/scheduler-latency-bench` 与 `bench_switch()`/`bench_spawn()` 测量的是同类目标：同为 FIFO(80) 双线程 `yield` 往返与 `spawn` 开销，因此两者在测量对象上重叠，区别在于测量通路与平台责任。QEMU 用例在 x86_64 下用 `std::time::Instant` 取证，依赖宿主时钟，适合快速回归；本用例的计时来源是 AArch64 的 `CNTVCT_EL0` 系统计数器与 PMU 的 `PMCCNTR_EL0` 周期计数，并用 GPIO3_C6 输出提供实体引脚时序旁证，覆盖 QEMU 无法观察的板卡时序。两者互补使用，任一都不能单独替代另一方的证据。
+`tests/benchmarks/arceos/scheduler-latency-bench` 在 x86_64 QEMU 中用 `std::time::Instant` 测量同类 FIFO(80) `yield` 往返与 `spawn` 开销，适合快速回归。本用例在实体 Orange Pi 5 Plus 上使用 PMU 周期和 `rdtsc` 取证，覆盖 QEMU 无法观察的实板路径。两者的证据互补，不能互相替代。
 
 ### 1.2 平台与权限前提
 
-本应用只支持 AArch64 RK3588 ArceOS 板卡客户机：`apps/arceos/task-switch/src/main.rs` 对非 AArch64 目标直接给出 `compile_error!`，不提供任何返回零值的桩实现。该 ArceOS 标准库应用不是用户进程，其任务始终运行在 EL1，直接在 EL1 读取 `PMCCNTR_EL0`、`CNTVCT_EL0`、`CNTFRQ_EL0`；`cycle::enable_cpu_cycle()` 仍会写 `PMUSERENR_EL0` 打开 EL0 授权位，但这是沿用原 Rust-Shyper 的授权序列，本应用的负载并不进入 EL0。
+正式客户机只支持 AArch64 RK3588 `cpu@400`（Cortex-A76）上固定单 vCPU 并绑定物理 CPU `@0x400` 的部署，不能当作通用 ARMv8 配置。`PMCCNTR_EL0` 等 PMU 寄存器能否读取仍取决于板卡启动环境是否放开 MDCR_EL2 的 PMU trap，EL1 客户机无法自行解除 trap，仓库也不写入 MDCR_EL2。运行中触发 PMU trap 会使正式用例失败，不会接受零值或无效读数。
 
-客户机通过 `gpio::init()` 用 `ax_mm::iomap` 映射 RK3588 的 GPIO/IOC 物理窗口并直接读写 GPIO3_C6，这依赖 `task-switch.toml` 中 `guest_type = "passthrough"` 实际声明的设备窗口。PMU 访问是另一条独立前提：`PMCCNTR_EL0` 等寄存器能否在 EL1 读到，由板卡启动环境是否放开 MDCR_EL2 的 `TPM`/`TPMCR` trap 决定；EL1 应用无法自行清除 EL2 的 PMU trap，本仓库也未写入 MDCR_EL2，因此这只是本用例的部署前置条件，而不是 AxVisor 源码保证。运行时若触发 PMU trap，客户机无法继续测量，板卡失败门禁会把本次运行判为失败，而不是接受一个有效读数。
+正式配置不访问 GPIO3_C6，也不启用设备直通，客户机保持虚拟化，VM 生命周期不持有需要确认 DMA 停止的直通设备。
 
-本用例固定单 vCPU、单物理 CPU：`task-switch.toml` 的 `cpu_num = 1` 与 `phys_cpu_ids = [0x400]`，以及 `guest-build.toml` 的 `max_cpu_num = 1` 保证两个切换任务运行在同一物理 CPU 上。PMU 控制寄存器的唯一写入者是单个主任务，peer 任务只切换 GPIO3_C6，因此本用例依赖的 PMU 状态有一个串行的所有者。
+## 2. 正式测量与判定
 
-## 2. 测量与判定
+正式测量保留原有工作量和计时通路，并移除 GPIO 访问。客户机执行 500,000 次 `spawn` 测量，并完成 30 轮、每轮 10,000,000 次 `yield` 往返；每个有效轮次输出包含 `avg_cycles`、`min_cycles` 和 `max_cycles` 的汇总。
 
-测量分为预热、逐轮往返与跨轮聚合三段，只有在完整工作量跑完且每轮都得到非零 PMU 与时间结果后，客户机才输出成功摘要。
+### 2.1 成功条件
 
-### 2.1 测量流程
+正式运行必须处于 `TASK_SWITCH_PROFILE=pmu`，并等待完整宿主 ktest 成功。客户机需输出每轮 `AXVISOR_TASK_SWITCH_GROUP_SUMMARY` 和最终 `TASK_SWITCH_SUMMARY`，宿主 ktest 需完成并输出 `AXTEST_SUITE_OK`。缺少轮次、零值或坏值、超时、客户机提前结束或宿主未完成都视为失败，只有客户机摘要不能代替完整宿主成功。
 
-主任务先用 `cycle::enable_cpu_cycle()` 按 64 位模式使能周期计数器，随后依次运行 `rdtsc`、`spawn` 与 30 轮、每轮 10,000,000 次切换的工作量；轮数常量 `SWITCH_ROUNDS` 与单轮常量 `SWITCHES_PER_ROUND` 固定为 30 与 `10_000_000`。每个计时间隔就是 `bench_switch()` 内循环的一次 `main -> peer`、`peer -> main` 往返，包含两次上下文切换；每轮把 `SWITCHES_PER_ROUND` 作为切换次数，由 `apps/arceos/task-switch/src/convert.rs` 中的 `ticks_to_nanos()`、`cpu_freq_hz()` 与 `div_round()` 换算成每次切换的平均值，而不是每往返一次的平均值。
+### 2.2 指标与历史口径
 
-下面的流程图给出一次完整运行从初始化到判定输出的状态转移，帮助理解失败提前返回的位置。
+每个有效轮次由 `tools/ci/ci_perf_report.py` 记录为 `task-switch-pmu/avg_cycles/index-<n>`，其中 `index` 为 0 到 29。`AXTEST_SUITE_OK` 只证明完整测量完成，不是性能达标；既有平均切换目标仍按 `avg_cycles < 800` 解释，逐轮 `max_cycles` 需要单独报告。旧 GPIO 路径的数据保留在原 `task-switch/avg_cycles/index-<n>` 历史序列，不与 `task-switch-pmu/` 合并，也不能用旧路径结果补齐正式序列。
 
-```mermaid
-flowchart TD
-    A[gpio::init 映射 GPIO3_C6] -->|失败| F[BENCHER_GPIO_FAILED 并返回]
-    A -->|成功| B[enable_cpu_cycle 使能 PMU]
-    B --> C[rdtsc / spawn 预热测量]
-    C --> D[30 轮 x 10000000 次切换]
-    D -->|某轮零值或换算失败| G[BENCHER_MEASUREMENT_FAILED 并返回]
-    D --> E[聚合 avg_ns / avg_cycles]
-    E --> H[TASK_SWITCH_SUMMARY]
-    H --> I[Bencher end]
+## 3. 运行与诊断
+
+正式测量与历史诊断使用不同配置目录。正式入口只使用 `pmu/`；原 root 直通和 `latency/` 仅保留为手工诊断，不能转化为正式指标。
+
+### 3.1 正式入口
+
+从仓库根目录执行统一入口：
+
+```bash
+cargo xtask benchmark --os axvisor --test task-switch
 ```
 
-流程图中 `gpio::init()` 失败与逐轮读数异常都会在主任务内提前返回，因此不会打印后续成功标记；只有聚合后的非零结果才会走完 `TASK_SWITCH_SUMMARY` 与 `Bencher end` 两步。
+该命令固定使用 Orange Pi 5 Plus 板卡配置和 `tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/` 下的 `host.toml`、`run.toml`、`guest-builds.toml`、`guest-build.toml`、`vm.toml`，不接受 `--board-config` 或 `--board-type` 覆盖。它继续由同一个 `axvm` `task_switch` axtest 执行完整宿主 ktest，要求 `TASK_SWITCH_PROFILE=pmu` 且最终输出 `AXTEST_SUITE_OK`，缺少任一条件都不能作为正式结果。
 
-### 2.2 成功与失败标记
+### 3.2 手工诊断
 
-板卡用例现在由 `axvm` 的 `task_switch` axtest 目标驱动：目标按自己的计划创建客户机、连接客户机控制台并断言汇总行，客户机标记是否出现由测试目标判定，板卡运行配置只用一个没有 `shell_cmd` 的被动 `shell_check_steps` 等待内核套件的 `AXTEST_SUITE_OK`。这样既不再需要 `vm console` 之类的人工 shell 步骤，也保留了原来的判定强度：测例要求聚合后的非零结果，缺少汇总行或提前中断都不会出现套件成功标记。
+根目录下的 `board-orangepi-5-plus.toml`、`build-aarch64-unknown-none-softfloat.toml`、`guest-build.toml`、`guest-builds.toml` 与 `task-switch.toml` 是原 GPIO3_C6 设备直通路径，仅保留作手工诊断。该路径使用 `guest_type = "passthrough"` 映射物理设备；客户机完成测量后无法确认直通资源已停止 DMA，宿主销毁必然失败。即使客户机输出成功摘要，也不能算正式有效测量，不得关闭清理门禁或把旧路径表述为通过。旧 GPIO 测量背景见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)，该历史口径不替代本文的正式 PMU 边界。
 
-失败条件由顶层 `fail_regex` 提供，除 panic、客户机初始化失败等通用标记外，额外匹配客户机主动输出的 `BENCHER_GPIO_FAILED reason=...` 与 `BENCHER_MEASUREMENT_FAILED reason=...`。下表列出客户机侧标记与它们对应的触发位置。
+继续排查该路径时可运行底层 `ktest board`：
 
-| 标记 | 触发位置 | 含义 |
-| --- | --- | --- |
-| `BENCHER_GPIO_FAILED reason=<token>` | `main()` 调用 `gpio::init()` 失败 | GPIO3_C6 无法映射或配置，基准停止且不测量 |
-| `BENCHER_MEASUREMENT_FAILED reason=<token>` | `main()` 的换算或逐轮零值检查 | 读数或换算无效，主任务提前返回 |
-| `AXVISOR_TASK_SWITCH_GROUP_SUMMARY index=<n> samples_per_direction=<n> avg_cycles=<n> min_cycles=<n> max_cycles=<n>` | `main()` 每个有效轮次测量完成 | 供 nightly 性能报告采集的逐轮摘要 |
-| `TASK_SWITCH_SUMMARY ...` | `main()` 聚合完成 | 30 轮均得到非零均值 |
-| `Bencher end` | `main()` 末尾 | 基准正常结束 |
+```bash
+cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
+  --config tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
+  --board-config tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml
+```
 
-表中前三项是客户机的过程输出，后两项是测试目标据以判定的证据；`fail_regex` 中的客户机失败标记与被动成功条件共同保证测量恒为零或换算异常时用例无法通过。整次板卡执行仍受 `timeout = 3600` 约束，该超时只是基础设施上限，不是性能门槛。
+该手工路径的 `BENCHER_GPIO_FAILED`、`BENCHER_MEASUREMENT_FAILED` 与 `TASK_SWITCH_SUMMARY` 只用于排查 GPIO 或读数和聚合结果，不能抵消宿主销毁失败。
 
-每个有效轮次结束后，客户机额外打印一行 `AXVISOR_TASK_SWITCH_GROUP_SUMMARY index=<n> samples_per_direction=<n> avg_cycles=<n> min_cycles=<n> max_cycles=<n>`：`index` 是轮次编号，`samples_per_direction` 是单向切换次数（`SWITCHES_PER_ROUND / 2`），`avg_cycles` 是该轮每次切换的平均 PMU 周期数，`min_cycles`/`max_cycles` 是该轮每次切换的最小与最大周期数。这是原 Rust-Shyper 客户机沿用的性能报告标记格式，`tools/ci/ci_perf_report.py` 的 `task-switch/avg_cycles/index-<n>` 指标取自该行，因此字段名与客户机输出保持原样；该行只在有效（非零）轮次后打印，不改变测试目标承担的成功门禁强度。
-
-## 3. 配置与运行入口
-
-本用例的构建与运行都通过仓库固定工具链和 `cargo xtask` 入口完成，不依赖外部脚本或宿主 Python 判定。
-
-### 3.1 构建配置
-
-要在采样窗口暂停客户机周期调度 tick，从仓库根目录复制 `latency/` 配置。后续命令在同一个 shell 中使用 `pause_config`。
+`latency/` 同样保留为手工诊断配置，用于短窗口周期 tick 暂停复现，不进入正式 `benchmark`。先把配置复制到临时目录 `$pause_config`：
 
 ```bash
 bench=tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch
@@ -112,30 +102,27 @@ cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
   --board-config "$pause_config/run.toml"
 ```
 
-检查板卡日志。三轮采样各应输出一行 `TASK_SWITCH_WINDOW_IRQS periodic=0 timer=…`，并最终出现 `AXTEST_SUITE_OK`。`timer` 记录进入调度服务的计时器事件。即使套件通过，缺少任一轮的窗口日志也表示停 tick 版复现失败。
-
-纯算术换算（`convert::ticks_to_nanos()`、`convert::cpu_freq_hz()`、`convert::div_round()`）可以从对应单元测试确定性验证，不需要读取硬件寄存器：
-
-```bash
-cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features
-```
-
-该命令在 AArch64 musl 目标下只编译 `convert` 模块与其单元测试，不构建板卡客户机 `main`；`.github/ci/checks/workspace.toml` 的 `std tests` 检查在持续集成中以同一命令运行它。板卡运行入口要求内核套件最后出现 `AXTEST_SUITE_OK`，该标记只证明完整有效测量完成，不代表性能达标。性能目标是聚合 `avg_cycles < 800`；每轮 `max_cycles` 仍须单独报告，平均目标不承诺最大时延小于 800 周期。测量边界与设计约束见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)。GPIO 信号必须保留；单引脚 GPIO 优化的仪器成本变化与通用 `memcpy` 成本变化分别归因，不得通过删信号或扣除 GPIO 成本改写正式值。
+检查板卡日志，三轮采样各应输出一行 `TASK_SWITCH_WINDOW_IRQS periodic=0 timer=...` 并最终出现 `AXTEST_SUITE_OK`；缺少任一轮窗口日志即表示复现失败。该配置仍引用原 root 直通资产，受同样的 DMA 清理限制，不能转为正式 PMU 指标。纯算术换算可单独用 `cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features` 检查，该命令不运行板测。原 GPIO3_C6 信号与仪器成本只属于手工诊断口径，不得混入 `task-switch-pmu` 或据此改写正式历史。
 
 ## 4. 目录布局与用例发现
 
-性能测例已由已合入的 PR2504 统一到 `benchmarks/` 下。AxVisor 板卡用例发现逻辑除 `tests/system/axvisor/<group>` 与 `apps/axvisor/<group>` 外，还在 `normal` 组下搜索 `tests/benchmarks/axvisor`；`tests/benchmarks/axvisor` 承载真实板卡性能用例，仍留在 `benchmarks/` 而不迁移到 `tests/system` 或 `apps`。本用例因此位于：
+性能测例已由已合入的 PR2504 统一到 `tests/benchmarks/` 下。AxVisor 板卡用例发现逻辑除 `tests/system/axvisor/<group>` 与 `apps/axvisor/<group>` 外，还在 `normal` 组下搜索 `tests/benchmarks/axvisor`；`tests/benchmarks/axvisor` 承载真实板卡性能用例，仍留在 `tests/benchmarks/` 而不迁移到 `tests/system` 或 `apps`。本用例因此位于：
 
 ```text
 tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/
 ├── README.md
-├── board-orangepi-5-plus.toml     # 板卡运行配置与失败护栏
-├── build-aarch64-unknown-none-softfloat.toml  # AxVisor 宿主构建
-├── guest-build.toml                           # 客户机构建
-├── guest-builds.toml                          # 板卡运行前先构建客户机
-└── task-switch.toml                           # AxVisor 客户机描述
+├── pmu/
+│   ├── host.toml
+│   ├── run.toml
+│   ├── guest-builds.toml
+│   ├── guest-build.toml
+│   └── vm.toml
+├── latency/                                  # 手工诊断：周期 tick 暂停
+├── board-orangepi-5-plus.toml                # 手工诊断：root 直通/GPIO
+├── build-aarch64-unknown-none-softfloat.toml # 手工诊断
+├── guest-build.toml                          # 手工诊断
+├── guest-builds.toml                         # 手工诊断
+└── task-switch.toml                          # 手工诊断
 ```
 
-`test board` 的默认 `.` 组搜索 `tests/system/axvisor` 与 `tests/benchmarks/axvisor`，因此 `cargo xtask axvisor test board --board orangepi-5-plus --test-case task-switch` 可按板卡名与用例名选中本用例。`discovery.rs::CaseSource` 将应用与测试分开，`apps/axvisor/` 下的应用通过 `cargo xtask axvisor app board -t <目录>` 运行，目录相对 `apps/axvisor/normal/`；CI 与本地基准则改用上面的 `cargo xtask ktest board` 入口，并在 `.github/ci/checks/benchmarks.toml` 中以 `ktest-board` 登记 `package`、`test`、`board` 与两个配置文件路径，规划器据此校验配置并把改动路由到同一作业。旧 `task-switch-overhead` 用例已由本 PR 删除并替换为本用例；nightly 与性能报告语义由 `benchmarks.toml` 清单统一提供，检查项本身不再写 `nightly_only`/`performance_report`。
-
-与 QEMU `scheduler-latency-bench` 的分工见 1.1：两者测量同类切换开销，本用例提供实体 RK3588 板卡上的 PMU/CNTVCT 计数与 GPIO 引脚证据，QEMU 用例提供宿主时钟下的快速回归，二者互补而不互为替代。
+`test board` 的默认 `.` 组仍搜索 `test-suit/axvisor` 与 `tests/benchmarks/axvisor`，`discovery.rs::CaseSource` 将应用与测试分开。正式性能测量使用 `cargo xtask benchmark --os axvisor --test task-switch` 和 `pmu/` 配置；`.github/ci/checks/benchmarks.toml` 继续以 `ktest-board` 登记 `package`、`test`、`board` 与配置路径，规划器据此校验并路由改动。root 直通 GPIO 与 `latency/` 只保留为手工诊断，不进入正式报告，不能把旧路径成功摘要写成 `task-switch-pmu` 结果。

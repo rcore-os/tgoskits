@@ -48,18 +48,35 @@ pub(super) fn workspace_packages(metadata: &Metadata) -> Vec<Package> {
     packages
 }
 
+pub(super) struct PackageSelection {
+    pub(super) lint: Vec<Package>,
+    pub(super) check: Vec<Package>,
+}
+
 pub(super) fn resolve_requested_packages(
     args: &crate::ClippyArgs,
     workspace_root: &Path,
     metadata: &Metadata,
     all_packages: &[Package],
-) -> anyhow::Result<Vec<Package>> {
+) -> anyhow::Result<PackageSelection> {
     let package_lookup: HashMap<_, _> = all_packages
         .iter()
-        .map(|pkg| (pkg.name.as_str(), pkg.clone()))
+        .map(|pkg| (pkg.name.as_str(), pkg))
         .collect();
     let known_packages: HashSet<_> = all_packages.iter().map(|pkg| pkg.name.as_str()).collect();
 
+    let resolve = |names: Vec<String>| {
+        names
+            .into_iter()
+            .map(|name| {
+                package_lookup
+                    .get(name.as_str())
+                    .map(|&package| package.clone())
+                    .ok_or_else(|| anyhow::anyhow!("workspace package `{name}` not found"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+    };
+    let mut check = Vec::new();
     let selections: Vec<String> = if !args.packages.is_empty() {
         validate_requested_packages(&args.packages, &known_packages)?
     } else if args.all {
@@ -91,15 +108,15 @@ pub(super) fn resolve_requested_packages(
         };
         match selection {
             crate::support::git::IncrementalPackageSelection::Packages { changed, affected } => {
-                let changed_count = changed.iter().collect::<BTreeSet<_>>().len();
-                let selections = incremental_clippy_selections(changed, affected);
+                let (lint, roots) = incremental_clippy_selections(changed, affected);
                 println!(
-                    "incremental clippy since `{since}` selected {} changed package(s) and {} \
-                     affected OS root package(s)",
-                    changed_count,
-                    selections.len() - changed_count
+                    "incremental clippy since `{since}`: lint {} changed package(s), cargo check \
+                     {} affected OS root package(s)",
+                    lint.len(),
+                    roots.len()
                 );
-                selections
+                check = resolve(roots)?;
+                lint
             }
             crate::support::git::IncrementalPackageSelection::Full { reason } => {
                 println!(
@@ -118,40 +135,25 @@ pub(super) fn resolve_requested_packages(
             .collect()
     };
 
-    selections
-        .into_iter()
-        .map(|package| {
-            let package = package_lookup
-                .get(package.as_str())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("workspace package `{package}` not found"))?;
-            Ok(package)
-        })
-        .collect()
+    Ok(PackageSelection {
+        lint: resolve(selections)?,
+        check,
+    })
 }
 
-/// Build the incremental clippy selection from a `--since` diff.
-///
-/// Changed crates and affected OS roots are linted with `--no-deps` and their
-/// full feature/target/configuration matrix. Intermediate reverse dependencies
-/// are intentionally excluded because the selected OS roots cover integration.
+/// Direct changes take precedence even when another change also affects the root.
 pub(super) fn incremental_clippy_selections(
     changed: Vec<String>,
     affected: Vec<String>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let changed = changed.into_iter().collect::<BTreeSet<_>>();
     let affected = affected.into_iter().collect::<BTreeSet<_>>();
-
-    changed
+    let roots = INCREMENTAL_CLIPPY_OS_ROOT_PACKAGES
         .iter()
-        .cloned()
-        .chain(
-            INCREMENTAL_CLIPPY_OS_ROOT_PACKAGES
-                .iter()
-                .filter(|package| affected.contains(**package) && !changed.contains(**package))
-                .map(|package| (*package).to_string()),
-        )
-        .collect()
+        .filter(|package| affected.contains(**package) && !changed.contains(**package))
+        .map(|package| (*package).to_string())
+        .collect();
+    (changed.into_iter().collect(), roots)
 }
 
 pub(super) fn validate_requested_packages(

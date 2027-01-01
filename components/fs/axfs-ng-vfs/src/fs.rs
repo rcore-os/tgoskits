@@ -488,8 +488,22 @@ impl Filesystem {
         domain: &Arc<crate::VfsDomain>,
         build: impl FnOnce(FilesystemId) -> VfsResult<Arc<dyn FilesystemOps>>,
     ) -> VfsResult<Self> {
+        Self::try_new_with_mount_lease(domain, |id| build(id).map(|ops| (ops, None)))
+    }
+
+    /// Constructs a backend with its reserved identity and an optional mount lease
+    /// before publishing a mount.
+    pub fn try_new_with_mount_lease(
+        domain: &Arc<crate::VfsDomain>,
+        build: impl FnOnce(
+            FilesystemId,
+        ) -> VfsResult<(
+            Arc<dyn FilesystemOps>,
+            Option<Arc<dyn FilesystemMountLease>>,
+        )>,
+    ) -> VfsResult<Self> {
         let id = FilesystemId::allocate(domain);
-        let ops = build(id)?;
+        let (ops, lease) = build(id)?;
         if !Arc::ptr_eq(domain, ops.domain()) {
             return Err(VfsError::CrossesDevices);
         }
@@ -497,7 +511,7 @@ impl Filesystem {
             domain,
             id,
             ops.is_readonly(),
-            None,
+            lease,
         ));
         Ok(Self { ops, mount_state })
     }

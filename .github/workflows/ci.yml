@@ -21,6 +21,9 @@ on:
       - ".github/workflows/container-prepare.yml"
       - ".github/actions/load-container/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/release-pr.yml"
+      - ".github/workflows/release-plz.yml"
+      - "release-plz.toml"
       - ".github/workflows/reusable-check-matrix.yml"
       - ".github/workflows/starry-apps.yml"
       - ".github/workflows/axvisor-nightly.yml"
@@ -420,7 +423,7 @@ jobs:
           elif ! merge_base="$(git merge-base "$SINCE_REF" HEAD 2>/dev/null)"; then
             run_ci_tests=true
           elif git diff --name-only "$merge_base" HEAD -- \
-            .github tools/ci tools/axbuild tools/xtask apps tests components/virtualization/axvm/tests/guests/virq \
+            .github release-plz.toml tools/ci tools/axbuild tools/xtask apps tests components/virtualization/axvm/tests/guests/virq \
             | grep -q .; then
             run_ci_tests=true
           fi

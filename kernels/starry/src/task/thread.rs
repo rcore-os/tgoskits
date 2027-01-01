@@ -8,9 +8,9 @@ use core::{
 
 use ax_cpu::user::UserContext;
 use ax_percpu::CpuPin;
-use ax_std::os::arceos::task::thread::ThreadState;
+use ax_std::os::arceos::task::{sync::WaitQueue, thread::ThreadState};
 use ax_time::TimeValue;
-use axpoll_set::PollSet;
+use axpoll::Source;
 use scope_local::{ActiveScope, LocalItem, Scope};
 
 use super::{
@@ -19,12 +19,10 @@ use super::{
     TidNumber, UserTaskRef,
     bounded_stack::BoundedStack,
     futex::ThreadWaitState,
-    future,
     interruption::{InterruptSnapshot, InterruptState},
     scheduler_identity::SchedulerIdentity,
     thread_scheduling::ThreadSchedulingState,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
-    wait_on_pollset,
 };
 use crate::{
     file::{FD_TABLE, FileTable, FileTableScope, PreparedFileTable},
@@ -170,7 +168,7 @@ impl ThreadAccounting {
 
 struct VforkDone {
     done: bool,
-    poll: Arc<PollSet>,
+    completion: Arc<WaitQueue>,
 }
 
 /// Thread-exit, userspace restart, and interruptible-wait state.
@@ -181,7 +179,7 @@ struct ThreadLifecycle {
     interrupted: InterruptState,
     user_memory_access: UserMemoryAccessDepth,
     no_fault_user_read: UserMemoryAccessDepth,
-    exit_event: Arc<PollSet>,
+    exit_event: Arc<Source>,
     vfork_done: RawSpinLock<Option<VforkDone>>,
     exit_request: OneShotFlag,
     deadline_overrun: OneShotFlag,
@@ -211,7 +209,7 @@ impl ThreadLifecycle {
             interrupted: InterruptState::new(),
             user_memory_access: UserMemoryAccessDepth::new(),
             no_fault_user_read: UserMemoryAccessDepth::new(),
-            exit_event: super::allocation::try_arc(PollSet::new())?,
+            exit_event: super::allocation::try_arc(Source::new())?,
             vfork_done: RawSpinLock::new(None),
             exit_request: OneShotFlag::new(),
             deadline_overrun: OneShotFlag::new(),
@@ -221,10 +219,9 @@ impl ThreadLifecycle {
     }
 }
 
-/// Signal queue and signalfd notification state.
+/// Thread-local signal queue state.
 struct ThreadSignals {
     manager: Arc<ThreadSignalManager>,
-    signalfd_waker: PollSet,
     deferred_mask_restore: RawSpinLock<Option<SignalSet>>,
     deferred_mask_restore_pending: AtomicBool,
 }
@@ -237,7 +234,6 @@ impl ThreadSignals {
     ) -> crate::StarryResult<Self> {
         Ok(Self {
             manager: ThreadSignalManager::new_with_blocked(tid, process_signal, signal_mask)?,
-            signalfd_waker: PollSet::new(),
             deferred_mask_restore: RawSpinLock::new(None),
             deferred_mask_restore_pending: AtomicBool::new(false),
         })
@@ -570,71 +566,77 @@ impl Thread {
 
     /// Prepares this unpublished child's MM-release completion.
     pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
-        let poll = super::allocation::try_arc(PollSet::new())?;
+        let queue = super::allocation::try_arc(WaitQueue::new())?;
         let mut completion = self.lifecycle.vfork_done.lock_irqsave();
         assert!(completion.is_none(), "vfork completion installed twice");
-        *completion = Some(VforkDone { done: false, poll });
+        *completion = Some(VforkDone {
+            done: false,
+            completion: queue,
+        });
         Ok(())
     }
 
     /// Waits for MM release, or detaches a killed parent as TASK_KILLABLE does.
     /// Returns whether the child completed the wait (and permits VFORK_DONE).
     pub(crate) fn wait_vfork_done(&self, parent: &UserTaskRef) -> bool {
-        let poll = {
+        let completion = {
             let guard = self.lifecycle.vfork_done.lock_irqsave();
             match guard.as_ref() {
-                Some(vfork) => vfork.poll.clone(),
+                Some(vfork) => vfork.completion.clone(),
                 None => return true,
             }
         };
         let curr_thr = parent.as_thread();
         loop {
-            let result = future::block_on_user(
-                parent,
-                wait_on_pollset(&poll, || {
-                    self.lifecycle
-                        .vfork_done
-                        .lock_irqsave()
-                        .as_ref()
-                        .map(|vfork| vfork.done)
-                        .unwrap_or(true)
-                        .then_some(())
-                }),
-            );
-            match result {
-                future::UserWaitOutcome::Ready(()) => return true,
-                future::UserWaitOutcome::Interrupted
-                    if curr_thr.has_exit_request()
-                        || curr_thr.signal().pending().has(Signo::SIGKILL) =>
-                {
-                    // Linux clears child->vfork_done under task_lock before
-                    // letting a killed parent leave its completion wait. Drop
-                    // the detached poll owner after releasing our IRQ lock.
-                    let detached = self.lifecycle.vfork_done.lock_irqsave().take();
-                    drop(detached);
-                    return false;
-                }
-                future::UserWaitOutcome::Interrupted => continue,
-                future::UserWaitOutcome::TimedOut => {
-                    unreachable!("vfork completion wait has no deadline")
-                }
+            // A task interrupt publishes its reason before the direct wake.
+            // WaitQueue rechecks this predicate after non-queue wakes too.
+            completion.wait_until(|| {
+                self.lifecycle
+                    .vfork_done
+                    .lock_irqsave()
+                    .as_ref()
+                    .is_none_or(|vfork| vfork.done)
+                    || parent.interrupted()
+            });
+            if self
+                .lifecycle
+                .vfork_done
+                .lock_irqsave()
+                .as_ref()
+                .is_none_or(|vfork| vfork.done)
+            {
+                return true;
+            }
+            if parent.take_interrupt()
+                && (curr_thr.has_exit_request() || curr_thr.signal().pending().has(Signo::SIGKILL))
+            {
+                // Serialize detachment with MM release. A completed child wins.
+                let detached = {
+                    let mut guard = self.lifecycle.vfork_done.lock_irqsave();
+                    if guard.as_ref().is_none_or(|vfork| vfork.done) {
+                        return true;
+                    }
+                    guard.take()
+                };
+                drop(detached);
+                return false;
             }
         }
     }
 
     /// Publishes vfork completion before waking the parent.
     pub(crate) fn notify_vfork_done(&self) {
-        let poll = {
+        let completion = {
             let mut guard = self.lifecycle.vfork_done.lock_irqsave();
             match guard.as_mut() {
                 Some(vfork) => {
                     vfork.done = true;
-                    vfork.poll.clone()
+                    vfork.completion.clone()
                 }
                 None => return,
             }
         };
-        unsafe { poll.wake(axpoll::IoEvents::IN) };
+        completion.notify_all();
     }
     /// Creates a new thread state object before the scheduler identity is bound.
     pub fn new(
@@ -978,7 +980,7 @@ impl Thread {
         self.lifecycle.exit.clone()
     }
 
-    pub(crate) fn exit_event(&self) -> Arc<PollSet> {
+    pub(crate) fn exit_event(&self) -> Arc<Source> {
         self.lifecycle.exit_event.clone()
     }
 
@@ -1120,15 +1122,6 @@ impl Thread {
                 .signals
                 .deferred_mask_restore_pending
                 .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn wake_signalfd(&self) {
-        // Pending signal state is published before pollers are woken.
-        unsafe { self.signals.signalfd_waker.wake(axpoll::IoEvents::IN) };
-    }
-
-    pub(crate) fn signalfd_poll_source(&self) -> &PollSet {
-        &self.signals.signalfd_waker
     }
 
     /// Returns the OOM score adjustment value.

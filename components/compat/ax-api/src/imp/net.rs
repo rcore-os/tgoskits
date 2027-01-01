@@ -8,7 +8,7 @@ use ax_net::{
     tcp::TcpSocket,
     udp::UdpSocket,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 
 use crate::{ApiResult, io::AxPollState};
 
@@ -112,7 +112,7 @@ pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> ApiResult<usiz
 }
 
 pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> ApiResult<AxPollState> {
-    Ok(poll_state(socket.0.poll()))
+    Ok(poll_state(socket.0.readiness()))
 }
 
 pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> ApiResult {
@@ -140,6 +140,11 @@ pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> 
     socket
         .0
         .set_option(SetSocketOption::NonBlocking(&nonblocking))?;
+    Ok(())
+}
+
+pub fn ax_udp_set_broadcast(socket: &AxUdpSocketHandle, enabled: bool) -> ApiResult {
+    socket.0.set_option(SetSocketOption::Broadcast(&enabled))?;
     Ok(())
 }
 
@@ -244,7 +249,7 @@ pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult<usiz
 }
 
 pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> ApiResult<AxPollState> {
-    Ok(poll_state(socket.0.poll()))
+    Ok(poll_state(socket.0.readiness()))
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -267,7 +272,7 @@ fn wait_socket_io<P, F, T>(
     mut operation: F,
 ) -> ApiResult<T>
 where
-    P: Pollable + ?Sized,
+    P: Readiness + ?Sized,
     F: FnMut() -> ax_net::NetResult<T>,
 {
     if policy.nonblocking {
@@ -296,7 +301,5 @@ fn poll_state(events: IoEvents) -> AxPollState {
     AxPollState {
         readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
         writable: events.contains(IoEvents::OUT),
-        read_readiness_version: 0,
-        write_readiness_version: 0,
     }
 }

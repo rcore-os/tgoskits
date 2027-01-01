@@ -80,13 +80,12 @@ fn resolve_cases(
                 feature: Some(selection.id.to_owned()),
                 features: selection.features(),
             };
-            let mut resolved = resolve_qemu_case(arceos, target, case)?;
+            let resolved = resolve_qemu_case(arceos, target, case, selection.build_env())?;
             ensure!(
                 resolved.request.arch == batch.arch
                     && resolved.request.config.freestanding == (batch.image == Image::Freestanding),
                 "declared architecture or runtime differs from resolved build configuration"
             );
-            resolved.cargo.env.extend(selection.build_env());
             Ok(resolved)
         })
         .collect()

@@ -5,7 +5,6 @@ use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
-use ax_io::PollState;
 use ax_net::{
     ConnectStatus, NetError, RecvOptions, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     SocketWaitPolicy,
@@ -14,9 +13,9 @@ use ax_net::{
     tcp::TcpSocket,
     udp::UdpSocket,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 
-use super::fd_ops::FileLike;
+use super::fd_ops::{FileLike, OpenFile};
 use crate::{PosixError, PosixResult, ctypes, utils::char_ptr_to_str};
 
 pub enum Socket {
@@ -26,14 +25,11 @@ pub enum Socket {
 
 impl Socket {
     fn add_to_fd_table(self) -> PosixResult<c_int> {
-        super::fd_ops::add_file_like(Arc::new(self))
+        super::fd_ops::add_file_like(self)
     }
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        let f = super::fd_ops::get_file_like(fd)?;
-        f.into_any()
-            .downcast::<Self>()
-            .map_err(|_| PosixError::EINVAL)
+    fn from_fd(fd: c_int) -> PosixResult<Arc<OpenFile<Self>>> {
+        OpenFile::lookup(fd, PosixError::EINVAL)
     }
 
     fn send(&self, buf: &[u8]) -> PosixResult<usize> {
@@ -91,13 +87,6 @@ impl Socket {
                     || socket.try_recv(&mut dst, &mut options),
                 )
             }
-        }
-    }
-
-    pub fn poll(&self) -> PosixResult<PollState> {
-        match self {
-            Socket::Udp(socket) => Ok(poll_state(socket.poll(), socket.readiness_version())),
-            Socket::Tcp(socket) => Ok(poll_state(socket.poll(), socket.readiness_version())),
         }
     }
 
@@ -260,6 +249,15 @@ impl Socket {
     }
 }
 
+impl Readiness for Socket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        match self {
+            Self::Udp(socket) => socket.poll_ready(q),
+            Self::Tcp(socket) => socket.poll_ready(q),
+        }
+    }
+}
+
 impl FileLike for Socket {
     fn read(&self, buf: &mut [u8]) -> PosixResult<usize> {
         self.recv(buf)
@@ -281,14 +279,6 @@ impl FileLike for Socket {
             st_blksize: 4096,
             ..Default::default()
         })
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        self.poll()
     }
 
     fn set_nonblocking(&self, nonblock: bool) -> PosixResult {
@@ -319,15 +309,6 @@ fn into_ip_addr(addr: SocketAddrEx) -> PosixResult<SocketAddr> {
     Ok(addr.into_ip()?)
 }
 
-fn poll_state(events: IoEvents, readiness_version: u64) -> PollState {
-    PollState {
-        readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
-        writable: events.contains(IoEvents::OUT),
-        read_readiness_version: readiness_version,
-        write_readiness_version: readiness_version,
-    }
-}
-
 fn wait_socket_io<P, F, T>(
     pollable: &P,
     events: IoEvents,
@@ -336,7 +317,7 @@ fn wait_socket_io<P, F, T>(
     mut operation: F,
 ) -> PosixResult<T>
 where
-    P: Pollable + ?Sized,
+    P: Readiness + ?Sized,
     F: FnMut() -> ax_net::NetResult<T>,
 {
     if policy.nonblocking {
@@ -837,18 +818,4 @@ pub unsafe fn sys_setsockopt(
             Err(PosixError::ENOPROTOOPT)
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_poll_state_preserves_readiness_generation() {
-        let state = poll_state(IoEvents::IN, 7);
-
-        assert!(state.readable);
-        assert_eq!(state.read_readiness_version, 7);
-        assert_eq!(state.write_readiness_version, 7);
-    }
 }

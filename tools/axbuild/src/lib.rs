@@ -19,7 +19,7 @@ mod test;
 mod tools;
 
 pub(crate) use cli::{ClippyArgs, SyncLintArgs};
-pub use cli::{run, run_from};
+pub use cli::{command, run, run_from};
 
 /// Return the accepted input schema without resolving files or starting a target.
 pub fn input_schema(kind: &str) -> anyhow::Result<serde_json::Value> {

@@ -456,6 +456,9 @@ impl CloneArgs {
             if flags.contains(CloneFlags::VM) {
                 process_init = process_init.with_shared_memory(old_proc_data);
             }
+            if flags.contains(CloneFlags::SIGHAND) {
+                process_init = process_init.with_shared_sighand(old_proc_data);
+            }
             let proc_data = ProcessData::new(
                 proc,
                 identity.clone(),
@@ -530,7 +533,7 @@ impl CloneArgs {
         }
 
         // vfork(2) and clone(CLONE_VFORK) must sleep the parent until the child
-        // execs or exits. Use PollSet so the parent's wait remains
+        // execs or exits. Use a source so the parent's wait remains
         // interruptible by task.interrupt().
         if needs_vfork_block {
             thr.prepare_vfork_done()?;
@@ -864,7 +867,7 @@ mod axtests {
 
     #[axtest::axtest]
     fn failed_clone_publication_releases_prepared_files_with_staged_task_retained() {
-        use axpoll::Pollable;
+        use axpoll::Readiness;
 
         use crate::{
             StarryError,
@@ -971,7 +974,9 @@ mod axtests {
                         );
                         assert_eq!(snapshot.read().count(), 1);
                         assert!(
-                            !sibling_write_end.poll().contains(axpoll::IoEvents::ERR),
+                            !sibling_write_end
+                                .readiness()
+                                .contains(axpoll::IoEvents::ERR),
                             "a shared sibling close must not close the final pipe reader"
                         );
                     },
@@ -999,7 +1004,7 @@ mod axtests {
                     "the parent's table becomes private after its sibling exits"
                 );
                 assert!(
-                    !write_end.poll().contains(axpoll::IoEvents::ERR),
+                    !write_end.readiness().contains(axpoll::IoEvents::ERR),
                     "the parent remains the final open pipe reader"
                 );
 
@@ -1009,7 +1014,7 @@ mod axtests {
                     "the final task's exit hook must detach its fd owner"
                 );
                 assert!(
-                    write_end.poll().contains(axpoll::IoEvents::ERR),
+                    write_end.readiness().contains(axpoll::IoEvents::ERR),
                     "the last owner close must be visible to the pipe writer"
                 );
                 assert_eq!(

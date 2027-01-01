@@ -333,7 +333,9 @@ fn wait_status(status: &AtomicU8) {
 
 fn release_registration(registration: Box<dyn PinnedNetIrqRegistration>) -> bool {
     if registration.disable_and_synchronize().is_ok() {
-        drop(registration);
+        if let Err(error) = registration.unregister() {
+            warn!("vsock IRQ release deferred: {error}");
+        }
         true
     } else {
         warn!("quarantining vsock IRQ registration after synchronization failure");
@@ -507,16 +509,13 @@ impl VsockEventWorker {
                         state.set_rx_closed(true);
                         state.set_tx_closed(true);
                     }
-                    connection.wake_rx();
-                    connection.wake_connect();
-                    connection.wake_tx();
+                    connection.wake_closed();
                 }
             }
             VsockEvent::Connected(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
                     connection.lock().set_state(ConnectionState::Connected);
-                    connection.wake_connect();
-                    wake_tx_if_ready(conn_id, &connection);
+                    connection.wake_tx();
                 }
             }
             VsockEvent::CreditUpdate(conn_id) => {

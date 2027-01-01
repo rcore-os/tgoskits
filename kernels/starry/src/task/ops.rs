@@ -798,7 +798,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
                 let _ = send_signal_to_process_data(&parent_data, Some(sig));
             }
             // Child exit state is published before waking waiters.
-            unsafe { parent_data.child_exit_event().wake(axpoll::IoEvents::IN) };
+            parent_data
+                .child_exit_event()
+                .notify_all(axpoll::IoEvents::IN);
         }
         if let Some(tracer) = ptrace_tracer
             && process
@@ -807,7 +809,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             && let Some(data) = tracer.live_data()
         {
             // Child exit state is published before waking waiters.
-            unsafe { data.child_exit_event().wake(axpoll::IoEvents::IN) };
+            data.child_exit_event().notify_all(axpoll::IoEvents::IN);
         }
         // Send pdeathsig to child processes
         for child in children_snapshot {
@@ -827,18 +829,16 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         }
 
         // Process exit state is published before waking pidfd/wait waiters.
-        unsafe {
-            thr.proc_data
-                .exit_event()
-                .wake(IoEvents::IN | IoEvents::RDNORM);
-        };
+        thr.proc_data
+            .exit_event()
+            .notify_all(IoEvents::IN | IoEvents::RDNORM);
     }
 
     // Every child thread owns its vfork completion, including CLONE_THREAD.
     thr.notify_vfork_done();
     thr.set_exit();
     task_identity.notify_thread_pidfd_exit();
-    unsafe { thr.exit_event().wake(axpoll::IoEvents::IN) };
+    thr.exit_event().notify_all(axpoll::IoEvents::IN);
 
     // The exit path is complete only after zombie publication, parent
     // notification, and relation close. PID namespace shutdown waits on this
@@ -847,7 +847,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     exit_path.complete();
     // Exec observes transfer readiness from the exact retained PID identity.
     // Wake after completing that identity-owned exit path.
-    unsafe { thr.proc_data.thread_exit_event().wake(axpoll::IoEvents::IN) };
+    thr.proc_data.thread_exit_event().notify_all();
 }
 
 /// Request a sibling thread to exit with thread-only semantics.

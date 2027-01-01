@@ -23,10 +23,7 @@ use crate::{
     },
     signal::{SignalInfo, Signo},
     sync::Mutex,
-    task::{
-        ForcedSignalDisposition, TidNumber, UserTaskRef, force_current_signal, future::block_on,
-        zap_thread,
-    },
+    task::{ForcedSignalDisposition, TidNumber, UserTaskRef, force_current_signal, zap_thread},
     user_abi::VmError,
 };
 
@@ -336,20 +333,17 @@ pub(crate) fn do_execve(
             let _ = zap_thread(*tid);
         }
 
-        block_on(crate::task::wait_on_pollset(
-            proc_data.thread_exit_event(),
-            || {
-                let remaining = proc_data
-                    .proc
-                    .threads()
-                    .into_iter()
-                    .filter(|tid| *tid != my_tid)
-                    .count();
-                let leader_exit_complete =
-                    my_tid == leader_tid || proc_data.retired_leader_transfer_ready();
-                (remaining == 0 && leader_exit_complete).then_some(())
-            },
-        ));
+        proc_data.thread_exit_event().wait_until(|| {
+            let remaining = proc_data
+                .proc
+                .threads()
+                .into_iter()
+                .filter(|tid| *tid != my_tid)
+                .count();
+            let leader_exit_complete =
+                my_tid == leader_tid || proc_data.retired_leader_transfer_ready();
+            remaining == 0 && leader_exit_complete
+        });
     }
 
     // ----------------------------------------------------------------

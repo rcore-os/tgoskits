@@ -179,3 +179,19 @@ test('alertHistory walks the last ten builds up to the alerting one', () => {
   // A shorter window ends at the same build.
   assert.deepEqual(alertHistory(alert, 3).map((row) => row.position), [10, 11, 12]);
 });
+
+test('paired Linux measurements never create independent alerts', () => {
+  const starry = builds(3, (index) => [
+    {name: 'demo/elapsed', unit: 'ms', value: index === 2 ? 200 : 100},
+    {name: 'linux/demo/elapsed', unit: 'ms', value: index === 2 ? 900 : 100},
+    {name: 'demo/flat', unit: 'ms', value: 100},
+    {name: 'linux/demo/flat', unit: 'ms', value: index === 2 ? 2000 : 100},
+  ]);
+  const sources = normalizeHistory({starry});
+  const items = collectAlerts(sources, {range: 'all'});
+
+  assert.deepEqual(keys(items), ['starry/demo/elapsed@2026-10-03~rev0002']);
+  assert.equal(sources[0].series.length, 2);
+  assert.equal(sources[0].seriesById.has('linux/demo/elapsed'), false);
+  assert.deepEqual(sources[0].seriesById.get('demo/flat').linux.values, [100, 100, 2000]);
+});

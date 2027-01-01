@@ -27,7 +27,7 @@ use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, MetadataUpdate, NodePerm
 pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
 
-pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
+pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Readiness + Send + Sync>> {
     if let Some(device) = entry.user_data().get::<crate::device::ScopedDriver>() {
         return Some(device);
     }

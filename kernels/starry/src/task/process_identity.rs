@@ -87,11 +87,9 @@ pub(crate) fn reap_process(process: &Arc<Process>) -> Option<ProcessCpuTime> {
     let cpu_time = zombie.cpu_time;
     let tid_lease = zombie.tid_lease;
     let tgid_lease = zombie.tgid_lease;
-    unsafe {
-        identity
-            .process_exit_event()
-            .wake(axpoll::IoEvents::IN | axpoll::IoEvents::RDNORM | axpoll::IoEvents::HUP);
-    }
+    identity
+        .process_exit_event()
+        .notify_all(axpoll::IoEvents::IN | axpoll::IoEvents::RDNORM | axpoll::IoEvents::HUP);
     tid_lease.release();
     tgid_lease.release();
     Some(cpu_time)
@@ -178,7 +176,7 @@ pub(crate) fn traced_zombies_for(tracer: PidIdentityId) -> Vec<Arc<Process>> {
 mod reap_test_support {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use axpoll_set::PollSet;
+    use axpoll::Source;
 
     use super::*;
     #[cfg(axtest)]
@@ -212,7 +210,7 @@ mod reap_test_support {
         let exit_path = identity.mark_task_exited();
         identity.bind_zombie_for_axtest(
             process.clone(),
-            Arc::new(PollSet::new()),
+            Arc::new(Source::new()),
             ZombieSnapshot {
                 cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
@@ -325,7 +323,7 @@ mod reap_test_support {
         let exit_path = child_identity.mark_task_exited();
         child_identity.bind_zombie_for_axtest(
             child.clone(),
-            Arc::new(PollSet::new()),
+            Arc::new(Source::new()),
             ZombieSnapshot {
                 cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
@@ -348,7 +346,7 @@ mod reap_test_support {
 
 #[cfg(all(test, axtest))]
 mod tests {
-    use axpoll_set::PollSet;
+    use axpoll::Source;
 
     use super::*;
     use crate::task::{PidReservation, PidReservationKind, Tid};
@@ -385,7 +383,7 @@ mod tests {
         let exit_path = identity.mark_task_exited();
         identity.bind_zombie_for_axtest(
             process.clone(),
-            Arc::new(PollSet::new()),
+            Arc::new(Source::new()),
             ZombieSnapshot {
                 cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),
@@ -448,7 +446,7 @@ mod tests {
         let exit_path = identity.mark_task_exited();
         identity.bind_zombie_for_axtest(
             process.clone(),
-            Arc::new(PollSet::new()),
+            Arc::new(Source::new()),
             ZombieSnapshot {
                 cgroup: crate::cgroup::MembershipSnapshot::new(crate::cgroup::root()),
                 cred: Arc::new(Cred::default()),

@@ -125,6 +125,7 @@ fn add_to_fd(
                         feature = "audio",
                         feature = "graphics",
                         feature = "input",
+                        all(target_arch = "x86_64", feature = "kvm"),
                         feature = "net",
                         feature = "usb"
                     ))]
@@ -206,16 +207,9 @@ impl OpaquePath {
     }
 }
 
-impl axpoll::Pollable for OpaquePath {
-    fn poll(&self) -> axpoll::IoEvents {
+impl axpoll::Readiness for OpaquePath {
+    fn poll_ready(&self, _: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
     }
 }
 
@@ -502,15 +496,18 @@ fn open_path(
             &mut StarryLinkResolver,
         )?)
     })?;
-    let (fd, created) = match result {
+    let (fd, created_location) = match result {
         ControlFlow::Continue((opened, created)) => {
-            (add_to_fd(current, opened, uflags, &cred)?, created)
+            let created_location = created.then(|| match &opened {
+                OpenResult::File(file) => file.location().clone(),
+                OpenResult::Dir(dir) => dir.location().clone(),
+            });
+            (add_to_fd(current, opened, uflags, &cred)?, created_location)
         }
-        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, false),
+        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, None),
     };
-    if created {
-        let file = get_file_like(fd)?;
-        crate::file::inotify::notify_create_path(file.path().as_ref(), false);
+    if let Some(location) = created_location {
+        crate::file::inotify::notify_create_location(&location, false);
     }
     Ok(fd as isize)
 }

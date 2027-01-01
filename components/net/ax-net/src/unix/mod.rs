@@ -27,8 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ax_io::{IoBuf, Read, Write};
 use ax_lazyinit::LazyLock;
 use ax_sync::{Mutex, RawSpinLock};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use enum_dispatch::enum_dispatch;
 use hashbrown::{HashMap, hash_map::Entry};
 
@@ -63,7 +62,7 @@ pub enum UnixSocketAddr {
 
 /// Abstract transport trait for Unix sockets.
 #[enum_dispatch]
-pub trait TransportOps: Configurable + Pollable + Send + Sync {
+pub trait TransportOps: Configurable + Readiness + Send + Sync {
     /// Bind the transport to the given address.
     fn bind(&self, slot: &BindSlot, local_addr: &UnixSocketAddr) -> NetResult;
     /// Connect the transport to a remote address and return an accept poll set
@@ -72,7 +71,7 @@ pub trait TransportOps: Configurable + Pollable + Send + Sync {
         &self,
         slot: &BindSlot,
         local_addr: &UnixSocketAddr,
-    ) -> NetResult<Option<Arc<PollSet>>>;
+    ) -> NetResult<Option<Arc<Source>>>;
 
     /// Marks a bound connection-oriented transport as accepting connections.
     fn listen(&self) -> NetResult {
@@ -125,42 +124,12 @@ impl Transport {
             Self::Dgram(_) => AbstractSocketKind::Datagram,
         }
     }
-
-    fn finish_connect(&self, accept_poll: Option<Arc<PollSet>>) {
-        if let Some(poll) = accept_poll {
-            // The connection request and both endpoint states are visible, and
-            // no namespace or transport lock is held while wakers run.
-            unsafe { poll.wake(IoEvents::IN) };
-        }
-        match self {
-            Transport::Stream(stream) => stream.wake_connected(),
-            Transport::Dgram(dgram) => dgram.wake_connected(),
-        }
-    }
 }
-impl Pollable for Transport {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Transport {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
         match self {
-            Transport::Stream(stream) => stream.poll(),
-            Transport::Dgram(dgram) => dgram.poll(),
-        }
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        match self {
-            Transport::Stream(stream) => unsafe { stream.register_shared(sink, events) },
-            Transport::Dgram(dgram) => unsafe { dgram.register_shared(sink, events) },
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        match self {
-            Transport::Stream(stream) => unsafe { stream.register_exclusive(sink, events) },
-            Transport::Dgram(dgram) => unsafe { dgram.register_exclusive(sink, events) },
+            Transport::Stream(stream) => stream.poll_ready(q),
+            Transport::Dgram(dgram) => dgram.poll_ready(q),
         }
     }
 }
@@ -406,6 +375,20 @@ impl SocketOps for UnixSocket {
     }
 }
 
+impl Transport {
+    fn finish_connect(&self, accept_poll: Option<Arc<Source>>) {
+        if let Some(poll) = accept_poll {
+            // The connection request and both endpoint states are visible, and
+            // no namespace or transport lock is held while wakers run.
+            poll.notify(IoEvents::IN);
+        }
+        match self {
+            Transport::Stream(stream) => stream.wake_connected(),
+            Transport::Dgram(dgram) => dgram.wake_connected(),
+        }
+    }
+}
+
 impl Drop for UnixSocket {
     fn drop(&mut self) {
         if !self.owns_bind.load(Ordering::Acquire) {
@@ -422,20 +405,8 @@ impl Drop for UnixSocket {
     }
 }
 
-impl Pollable for UnixSocket {
-    fn poll(&self) -> IoEvents {
-        self.transport.poll()
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        unsafe { self.transport.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.transport.register_exclusive(sink, events) };
+impl Readiness for UnixSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.transport.poll_ready(q)
     }
 }

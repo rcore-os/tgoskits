@@ -1,7 +1,6 @@
 use alloc::sync::{Arc, Weak};
 
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 
 use super::RawSpinLock;
 use crate::{
@@ -11,7 +10,7 @@ use crate::{
 
 pub struct JobControl {
     state: RawSpinLock<JobControlState>,
-    poll_fg: PollSet,
+    poll_fg: Source,
 }
 
 struct JobControlState {
@@ -32,7 +31,7 @@ impl JobControl {
                 foreground: Weak::new(),
                 session: Weak::new(),
             }),
-            poll_fg: PollSet::new(),
+            poll_fg: Source::new(),
         }
     }
 
@@ -85,7 +84,7 @@ impl JobControl {
     /// Wakes readers after the complete terminal acquisition has been published.
     pub(in crate::pseudofs::dev::tty) fn notify_foreground(&self) {
         // Callers have released both the job-control and session binding locks.
-        unsafe { self.poll_fg.wake(IoEvents::IN) };
+        self.poll_fg.notify(IoEvents::IN);
     }
 
     pub fn set_session(&self, session: &Arc<Session>) -> StarryResult<()> {
@@ -121,25 +120,16 @@ impl JobControl {
 
         if foreground_cleared {
             // Foreground process-group state is published before waking waiters.
-            unsafe { self.poll_fg.wake(IoEvents::IN) };
+            self.poll_fg.notify(IoEvents::IN);
         }
     }
 }
 
-impl Pollable for JobControl {
-    fn poll(&self) -> IoEvents {
+impl Readiness for JobControl {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch_shared(&self.poll_fg, IoEvents::IN);
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, self.current_in_foreground());
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_fg, IoEvents::IN) };
-        }
     }
 }

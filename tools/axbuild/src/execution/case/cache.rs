@@ -102,17 +102,18 @@ pub(super) fn is_valid_rootfs_cache_image(path: &Path) -> bool {
 /// filesystem supports it so that ~1 GiB rootfs images are duplicated in
 /// near-zero time on btrfs / XFS.
 ///
-/// On Linux this delegates to `cp --reflink=auto` and falls back to a regular
-/// `fs::copy` if that fails (e.g. on ext4 or when `cp` is too old). On other
+/// On Linux this delegates to `cp --reflink=auto --sparse=always`, with a regular
+/// `fs::copy` if that fails (e.g. when `cp` is too old). On other
 /// platforms only `fs::copy` is used.
 pub(crate) fn copy_file_fast(src: &Path, dst: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // `cp --reflink=auto` tries FICLONE ioctl first; if the filesystem
         // does not support it the command falls back to a regular copy, so
-        // this is always safe to try.
+        // skip zero runs even when the source image is fully allocated.
         let status = std::process::Command::new("cp")
             .arg("--reflink=auto")
+            .arg("--sparse=always")
             .arg(src)
             .arg(dst)
             .status();

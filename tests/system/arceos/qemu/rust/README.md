@@ -2,6 +2,14 @@
 
 `arceos-test-suit` 通过真正的 Rust `std` 运行普通功能测试，覆盖标准库到 libc、POSIX 适配层和 ArceOS 的调用链。本目录持有 QEMU 配置及 `suite.toml`，统一登记启动顺序和批次成员的身份、分类、入口与架构。共享测试包位于 [`common/rust`](../../common/rust)：`build.rs` 生成目标函数表，`src/runner.rs` 负责逐项执行、恢复运行器的调度状态和汇总结果，`src/main.rs` 只调用执行器。
 
+RISC-V 的 `dual-plic` 批次共用一次四核双控制器启动。`plic0-uart-rx` 在第一个控制器上依次验证首次注册、同域迁移和不可达目标被拒后的串口接收。每次都要收到指定字节，并在目标 CPU 上看到新的串口中断。如果 READY 输出占用了寄存器，工作线程必须在处理该中断的重试时从硬件读出同一个字节。`virtio-plic-routing` 通过另一个控制器验证块设备完成。两项仍可分别用 `--test-case` 选择，串口用例的通信步骤只在选择它或整批时生效。
+
+串口夹具在 `qemu-*.toml` 中使用有序的 `[[serial_steps]]`。默认情况下，`expect` 匹配去除回车和终端控制符后的完整一行，`send` 原样发送 UTF-8 字节，不追加换行。最后由 `shell_check_steps` 检查整个批次成功。AArch64 的 PL011 首轮另有 `pl011_late_byte`，在调试器确认接收 FIFO 已空时注入最后一个字节。所有步骤共用原超时和失败条件。
+
+配置 `udp_echo_feature` 的步骤只在选中对应测试时生效。`net-http` 在 5555 端口完成两次回显后，再用 8 字节大端序编号登记本轮的 UDP 对端。网卡队列归还旧缓冲、重新启用中断并确认空闲后，客体打印 `NET_IRQ_READY` 和 16 位十六进制编号。宿主读到完整行后，用原回显套接字把 `send` 和该编号的 8 字节发回登记的对端。测试要求本轮硬中断在队列所属 CPU 上调度轮询并发布带编号的帧，随后核对数据报来源和完整内容。普通 HTTP 和 UDP 通信允许由轮询直接完成。
+
+同一批次的 `net-http` 还在同一个 `ax_std::net::UdpSocket` 上检查广播权限。默认和关闭后发送广播均须返回 `PermissionDenied`，开启后须接受完整数据报。Axloader 的 AArch64 QEMU 用例另行捕获广播帧并核对设备身份。
+
 ## 1. 接口边界
 
 接口选择取决于测试要证明的行为。普通功能优先使用标准库；只有标准库无法表达的 Linux ABI 或内核能力才使用更低层入口。
@@ -32,7 +40,7 @@ CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thre
 
 ### 2.1 选择用例
 
-`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记38项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
+`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表登记各项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
 
 `--list` 按 `run_order` 展开批次和成员，标注每批一次启动及测试数量；`--test-case` 可以选择单项或复合批次，默认顺序由 `run_order` 决定。每个功能仍输出独立结果。原Rust批次选择 `--test-case all` 改为 `--test-case general`，没有兼容别名；C套件的all保持原义。单项优先使用自身专用QEMU配置，否则继承批次runtime并回退至通用配置。
 
@@ -44,9 +52,53 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case genera
 cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-mutex
 ```
 
-`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查和宿主辅助设施，不构建镜像或启动目标。默认四架构启动数为RISC-V 8、AArch64 12、x86_64 7、LoongArch64 6；CI另保留RISC-V宿主CPU0绑定的IPI专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
+`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查和宿主辅助设施，不构建镜像或启动目标。以各架构计划输出的 `planned_boots` 为准。CI 另保留 RISC-V 宿主 CPU 0 绑定的 IPI 专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
 
 `task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返。UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
+
+`task-rt-policy` 还验证应用层 `ax_std::thread::Builder::policy` 经 `ax_spawn_with_policy`
+传递创建策略：CPU1 上两个 RR 50 线程使用非默认 10 ms quantum，准备完成后不主动
+yield，必须都取得运行机会，并校验 `base_policy()` 与传入策略一致。已有策略拒绝、
+affinity、FIFO 抢占与 runtime 级 quantum 精确计账和运行中更新实验仍保留。
+
+定向验收使用既有 case，不增加独立启动：
+
+```bash
+cargo xtask arceos test qemu --test-group rust --arch aarch64 --test-case task-rt-policy
+```
+
+通过时应看到 `RR_APP_ROTATION`（`SEEN=3`、`FAILED=false`）、
+`ARCEOS_TEST_END feature=task-rt-policy` 的 `status=pass`、整批成功标记及外层退出码 0。
+这些日志以线程状态断言为前提，不是延迟基准；构建失败、panic 或超时均不能算通过。
+
+同一 case 的 `task/rt_policy/stress.rs` 继续在 CPU1 上运行 FIFO80 周期任务与两名
+RR50、10 ms quantum 的持续竞争者：默认仅运行 20 个 `10 ms` 周期（200 ms 短窗口）以验证
+两名 RR 在干扰下均有进度且重复轮转，不计算或打印分位延迟统计。
+设置编译期开关 `RT_STRESS_STATS=1`（或 `true`）时扩展为 200 个绝对周期 release 采样并输出
+`RT_STRESS_QEMU`（含 `samples`、`p50_ns`/`p95_ns`/`p99_ns`/`max_ns`、响应超过周期的
+`deadline_misses`、`already_due` 补赶计数及 `rr_turns_*`/`rr_blocks_*`）；设置编译期开关
+`RT_STRESS_PRINT_SAMPLES=1`（或 `true`）时隐含启用 200 周期统计并额外输出 200 条
+`RT_STRESS_SAMPLE` 原始样本（`index`、`delay_ns`、`response_ns`、`already_due`）供复算。
+时延与 miss 属于 QEMU 客体时钟观测，不设微秒级通过门槛，也不代表实体板实时性能。
+
+设置编译期开关 `RT_STRESS_COMPARISON=1`（或 `true`）时启用 `task/rt_policy/comparison.rs`
+的 Fair/FIFO 对照实验（同时启用 `stress.rs` 的 200 周期 `RT_STRESS_QEMU` 统计）；它不改变
+`suite.toml` 的批次、成员登记与默认启动数。对照实验额外读取三个独立编译期变量（均不与
+`RT_STRESS_PRINT_SAMPLES` 冲突）：`RT_STRESS_SAMPLES`（每轮样本数，正整数且 `<= 10000`，
+默认 `20`）、`RT_STRESS_REPEATS`（重复轮次，正整数且 `<= 10`，默认 `1`，按奇偶轮交替
+`Fair`/`FIFO` 顺序）、`RT_STRESS_LOADS`（逗号分隔的 CPU1 `Fair` nice 0 背景线程数，每项
+`<= 8`，默认 `0,1,8`）。启用后输出配置行 `RT_STRESS_COMPARISON_CONFIG`、每轮汇总行
+`RT_STRESS_COMPARISON`（`policy`、`load`、`repetition`、`status`、`expected`、`completed`、
+`deadline_misses`、`already_due`、`background_progress`、`p50_ns`/`p95_ns`/`p99_ns`/`max_ns`）
+及逐样本行 `RT_STRESS_COMPARISON_SAMPLE`（`policy`、`load`、`repetition`、`index`、
+`release_ns`、`delay_ns`、`response_ns`、`already_due`）。
+
+启用示例（也可在构建配置的 `[env]` 中设置对应键值）：
+
+```bash
+RT_STRESS_COMPARISON=1 RT_STRESS_SAMPLES=20 RT_STRESS_REPEATS=1 RT_STRESS_LOADS=0,1,8 \
+  cargo xtask arceos test qemu --test-group rust --arch aarch64 --test-case task-rt-policy
+```
 
 ### 2.2 回归证据
 

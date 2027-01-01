@@ -20,11 +20,19 @@
 
 ## 2. 标准入口
 
-CI、单项与手工运行共用标准板卡命令。需要仓库固定 Rust 工具链、AArch64 musl/LLVM 工具及已配置的板卡服务，不需要 Python 性能判定器或预先构建客户机。
+CI、单项与手工运行共用统一性能命令。需要仓库固定 Rust 工具链、AArch64 musl/LLVM 工具、已配置的 AxVisor 板卡服务及可启动 Orange Pi 5 Plus 环境，不需要 Python 性能判定器或预先构建客户机。
 
 ### 2.1 运行命令
 
-从仓库根目录执行一次命令，自动构建客户机与宿主、把资源装入 AxVisor 宿主 initramfs 并运行测试：
+从仓库根目录执行一次统一命令，自动构建客户机与宿主、把资源装入 AxVisor 宿主 initramfs 并在实体板上运行测试：
+
+```bash
+cargo xtask benchmark --os axvisor --test vcpu-perf
+```
+
+统一入口固定沿用基准清单中的 `build-aarch64-unknown-none-softfloat.toml` 与 `performance/board-orangepi-5-plus.toml`，不接受 `--board-config` 或 `--board-type` 覆盖；需要显式指定配置时使用下面的底层 `ktest board` 命令。该用例继续由 `axvm` 的 `vcpu_perf` axtest 内核执行器驱动，因为它在实体板上真实运行单 vCPU ArceOS 客户机与宿主竞争负载，并要求测试目标检查完整输出后才接受 `AXTEST_SUITE_OK`；它不属于普通应用或 Starry/Linux 配对项。
+
+排查内核执行器、U-Boot 或串口协议时，仍可使用底层 `ktest board` 命令；该入口支持显式构建配置、板卡名称及原有连接参数：
 
 ```bash
 cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
@@ -32,7 +40,9 @@ cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
   --board-config tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml
 ```
 
-同型号板卡可通过 `--board-type <注册名称> --server <服务地址> --port <端口>` 覆盖连接参数；`-b` 只用于板卡名称推导与资源分组，真正生效的构建与运行配置由两个显式路径给出。没有新增 U-Boot 入口适配，也没有外部 `run.sh` 或 `suite_preserve_command` 补偿逻辑。
+底层 `ktest board` 仍可用 `-b` 选择板卡名，并通过 `--board-type`、`--server`、`--port` 覆盖连接参数；实际构建与运行配置由两个显式路径给出。
+
+没有新增 U-Boot 入口适配，也没有外部 `run.sh` 或 `suite_preserve_command` 补偿逻辑。无论从哪个入口启动，板卡都必须来自可用板卡服务，且测试不得在缺少完整客户机输出时判定成功。
 
 ### 2.2 构建准备
 

@@ -317,14 +317,17 @@ int inference_yolov8_model_with_thresholds_profile(rknn_app_context_t *app_ctx, 
     dst_img.size = get_image_size(&dst_img);
     if (app_ctx->input_zero_copy && app_ctx->input_mems[0] != NULL) {
         /*
-         * RKNN owns this mapping, but its fd is not guaranteed to be a
-         * dma-heap fd accepted by librga. Leave fd unset here; image_utils
-         * uses the RKNN physical address when available and falls back to its
-         * validated dma-heap staging path otherwise.
+         * An RKNN device address may belong to the NPU's IOMMU domain.
+         * Only Starry explicitly supports passing this address to RGA.
+         * On Linux leave both fd and phys_addr unset so image_utils uses
+         * its DMA-BUF staging buffer and copies into the CPU mapping.
          */
         dst_img.fd = 0;
         dst_img.virt_addr = (unsigned char *)app_ctx->input_mems[0]->virt_addr;
-        dst_img.phys_addr = app_ctx->input_mems[0]->phys_addr;
+        const char *os = getenv("TG_BENCH_OS");
+        if (os && strcmp(os, "starry") == 0) {
+            dst_img.phys_addr = app_ctx->input_mems[0]->phys_addr;
+        }
     } else {
         dst_img.virt_addr = (unsigned char *)malloc(dst_img.size);
         owns_dst_buffer = true;

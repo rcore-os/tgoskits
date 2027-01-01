@@ -1,3 +1,6 @@
+# VT_OPENQRY observes all opens. Run only the serial shell, not Alpine's
+# local-consoles service which starts a login session on every tested VT.
+cmdline = 'init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
 args = [
     "-machine", "q35", "-m", "512M",
     "-vga", "none", "-display", "none", "-serial", "stdio",

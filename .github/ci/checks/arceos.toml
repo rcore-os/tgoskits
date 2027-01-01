@@ -19,11 +19,12 @@ arch = "x86_64"
 [[check]]
 id = "test-arceos-riscv64-qemu"
 impact_targets = ["arceos:riscv64"]
-name = "QEMU riscv64 · Suites + CPU contracts + task IPI"
+name = "QEMU riscv64 · Boot + suites + CPU contracts + task IPI"
 command = '''
 status=0
 # The two former jobs boot independent guests; keep both results.
 bash -e -o pipefail -c '
+cargo xtask arceos test qemu --arch riscv64 --test-group boot
 cargo xtask arceos test qemu --arch riscv64 --test-group rust
 cargo xtask arceos test qemu --arch riscv64 --test-group c
 cargo xtask arceos test qemu --arch riscv64 \
@@ -33,6 +34,11 @@ cargo xtask arceos test qemu --arch riscv64 --test-group cpu || status=1
 cargo xtask arceos test qemu --arch riscv64 --test-group drivers || status=1
 exit "$status"
 '''
+
+[[check.suite]]
+kind = "arceos-qemu"
+arch = "riscv64"
+group = "boot"
 
 [[check.suite]]
 kind = "arceos-qemu"

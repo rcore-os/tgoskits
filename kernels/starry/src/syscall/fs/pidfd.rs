@@ -1,8 +1,4 @@
 use alloc::sync::Arc;
-#[cfg(axtest)]
-use alloc::task::Wake;
-#[cfg(axtest)]
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use bitflags::bitflags;
 use linux_raw_sys::general::{SI_TKILL, SI_USER};
@@ -49,20 +45,6 @@ enum PidFdSignalScope {
 enum PidFdOpenTarget {
     Process(TgidNumber),
     Thread(TidNumber),
-}
-
-#[cfg(axtest)]
-struct PidfdWakeCounter(AtomicUsize);
-
-#[cfg(axtest)]
-impl Wake for PidfdWakeCounter {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, AtomicOrdering::Relaxed);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, AtomicOrdering::Relaxed);
-    }
 }
 
 impl PidFdOpenTarget {
@@ -348,75 +330,100 @@ fn pidfd_flags_and_signal_validation_rules_hold_for_test() -> bool {
     true
 }
 
-#[cfg(axtest)]
-fn pidfd_thread_exit_window_matches_linux_for_test() -> bool {
-    let namespace = crate::task::new_test_pid_namespace();
-    let (process_identity, tgid_lease) = crate::task::new_test_process_identity(&namespace);
-    let exit_flag = Arc::new(core::sync::atomic::AtomicBool::new(false));
-    let (identity, tid_lease) =
-        crate::task::new_test_thread_identity(&namespace, &process_identity, exit_flag.clone());
-    let tid = TidNumber::from(identity.root_number());
-    let exit_path = identity.mark_task_exited().retain_tid(tid_lease);
-    let view = PidView::new(namespace);
-
-    let fd = view
-        .resolve_identity(tid.pid_number())
-        .and_then(|identity| {
-            open_thread_pidfd_with(
-                identity,
-                tid,
-                |identity, task, tid| PidFd::new_thread(identity, task.as_thread(), tid),
-                PidFd::new_detached_thread,
-            )
-        });
-    let Ok(fd) = fd else {
-        return false;
-    };
-    let unreadable_before_exit = !axpoll::Pollable::poll(&fd).contains(axpoll::IoEvents::IN);
-    let wake_counter = Arc::new(PidfdWakeCounter(AtomicUsize::new(0)));
-    let waker = core::task::Waker::from(wake_counter.clone());
-    let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
-    unsafe {
-        axpoll::Pollable::register_shared(
-            &fd,
-            &mut registrar,
-            axpoll::IoEvents::IN | axpoll::IoEvents::HUP,
-        )
-    };
-    exit_flag.store(true, core::sync::atomic::Ordering::Release);
-    identity.notify_thread_pidfd_exit();
-    let readable_after_exit = axpoll::Pollable::poll(&fd).contains(axpoll::IoEvents::IN);
-    let exit_woke_waiter = wake_counter.0.load(AtomicOrdering::Relaxed) > 0;
-
-    let wakes_before_release = wake_counter.0.load(AtomicOrdering::Relaxed);
-    registrar.reset(&waker);
-    unsafe { axpoll::Pollable::register_shared(&fd, &mut registrar, axpoll::IoEvents::HUP) };
-    exit_path.complete();
-    let identity_released = view.resolve_identity(tid.pid_number()).is_err();
-    let released_fd_hangs_up = axpoll::Pollable::poll(&fd).contains(axpoll::IoEvents::HUP);
-    let release_woke_waiter = wake_counter.0.load(AtomicOrdering::Relaxed) > wakes_before_release;
-    process_identity.mark_task_exited().complete();
-    tgid_lease.release();
-
-    unreadable_before_exit
-        && readable_after_exit
-        && exit_woke_waiter
-        && identity_released
-        && released_fd_hangs_up
-        && release_woke_waiter
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
-    #[cfg(not(axtest))]
     #[test]
     fn pidfd_flags_and_signal_validation_rules_hold() {
         assert!(super::pidfd_flags_and_signal_validation_rules_hold_for_test());
     }
+}
 
-    #[cfg(axtest)]
+#[cfg(all(test, axtest))]
+mod axtests {
+    use alloc::{sync::Arc, task::Wake};
+    use core::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::Waker,
+    };
+
+    use axpoll::{IoEvents, Query, Readiness, Role};
+
+    use super::{PidFd, PidView, TidNumber, open_thread_pidfd_with};
+    use crate::task::{
+        new_test_pid_namespace, new_test_process_identity, new_test_thread_identity,
+    };
+
     #[axtest::axtest]
     fn pidfd_thread_exit_window_matches_linux() {
-        assert!(super::pidfd_thread_exit_window_matches_linux_for_test());
+        let namespace = new_test_pid_namespace();
+        let (process, tgid) = new_test_process_identity(&namespace);
+        let exited = Arc::new(AtomicBool::new(false));
+        let (identity, lease) = new_test_thread_identity(&namespace, &process, exited.clone());
+        let tid = TidNumber::from(identity.root_number());
+        let exit = identity.mark_task_exited().retain_tid(lease);
+        let view = PidView::new(namespace);
+
+        // Open after task detachment, while the TID still resolves.
+        let fd = view
+            .resolve_identity(tid.pid_number())
+            .and_then(|identity| {
+                open_thread_pidfd_with(
+                    identity,
+                    tid,
+                    |identity, task, tid| PidFd::new_thread(identity, task.as_thread(), tid),
+                    PidFd::new_detached_thread,
+                )
+            });
+        let Ok(fd) = fd else {
+            exit.complete();
+            process.mark_task_exited().complete();
+            tgid.release();
+            panic!("thread pidfd open failed while the TID was retained");
+        };
+
+        let wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let target = Arc::new(Waker::from(wake.clone()));
+        let mut subscriptions = axpoll::Subscriptions::default();
+        let mut arm = |events| {
+            subscriptions.clear();
+            let mut q = Query::observe(
+                events,
+                Role::Shared,
+                false,
+                target.clone(),
+                &mut subscriptions,
+            );
+            let ready = fd.poll_ready(&mut q);
+            q.finish().map(|()| ready)
+        };
+        let before = arm(IoEvents::IN);
+        wake.0.store(false, Ordering::Release);
+        exited.store(true, Ordering::Release);
+        identity.notify_thread_pidfd_exit();
+        let exit_wake = wake.0.load(Ordering::Acquire);
+        let after_exit = arm(IoEvents::HUP);
+        wake.0.store(false, Ordering::Release);
+        exit.complete();
+        let release_wake = wake.0.load(Ordering::Acquire);
+        let after_release = fd.readiness();
+        let released = view.resolve_identity(tid.pid_number()).is_err();
+        process.mark_task_exited().complete();
+        tgid.release();
+
+        let readable = IoEvents::IN | IoEvents::RDNORM;
+        assert_eq!(before, Ok(IoEvents::empty()));
+        assert!(exit_wake);
+        assert_eq!(after_exit, Ok(readable));
+        assert!(release_wake);
+        assert_eq!(after_release, readable | IoEvents::HUP);
+        assert!(released);
+    }
+
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
     }
 }

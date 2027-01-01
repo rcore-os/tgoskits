@@ -214,6 +214,26 @@ impl X86LocalApic {
         }
     }
 
+    /// Tests the request and in-service bits on this CPU. The caller must
+    /// have stopped the source before using a clear result to recycle a vector.
+    pub fn vector_pending_or_in_service(&self, vector: u8) -> bool {
+        // Intel SDM Vol. 3, Local APIC Register Address Map. Each bitmap
+        // has eight 32-bit banks, 16 bytes apart in MMIO or one MSR apart.
+        let bank = u32::from(vector) / u32::BITS;
+        let bit = 1u32 << (u32::from(vector) % u32::BITS);
+        let mode = self.runtime_mode();
+        let set = |offset: u32, msr: u32| {
+            // SAFETY: bank is 0..8 and both read-only bitmaps belong to
+            // the live local APIC selected at bring-up.
+            let value = unsafe {
+                read_apic_register(self.xapic_mmio_base, mode, offset + 16 * bank, msr + bank)
+            };
+            value & bit != 0
+        };
+        // A delivery can move from IRR to ISR, never in the other direction.
+        set(XAPIC_REG_IRR, X2APIC_IRR) || set(XAPIC_REG_ISR, X2APIC_ISR)
+    }
+
     /// Returns the local APIC id of the current CPU.
     pub fn apic_id(&self) -> u32 {
         let lapic = self.instance();
@@ -494,6 +514,8 @@ const IA32_APIC_BASE_PAGE_MASK: u64 = 0xffff_f000;
 // xAPIC MMIO register offsets (bytes) within the local APIC page.
 const XAPIC_REG_ESR: u32 = 0x280;
 const XAPIC_REG_EOI: u32 = 0x0b0;
+const XAPIC_REG_ISR: u32 = 0x100;
+const XAPIC_REG_IRR: u32 = 0x200;
 const XAPIC_REG_ICR_LOW: u32 = 0x300;
 const XAPIC_REG_ICR_HIGH: u32 = 0x310;
 const XAPIC_REG_LVT_TIMER: u32 = 0x320;
@@ -505,6 +527,8 @@ const XAPIC_REG_TIMER_CURRENT_COUNT: u32 = 0x390;
 // x2APIC MSR addresses.
 const X2APIC_ESR: u32 = 0x828;
 const X2APIC_EOI: u32 = 0x80b;
+const X2APIC_ISR: u32 = 0x810;
+const X2APIC_IRR: u32 = 0x820;
 const X2APIC_ICR: u32 = 0x830;
 const X2APIC_SELF_IPI: u32 = 0x83f;
 const X2APIC_LVT_TIMER: u32 = 0x832;
@@ -677,6 +701,25 @@ mod tests {
     #[test]
     fn the_delivery_status_bit_is_the_twelfth_icr_bit() {
         assert_eq!(ICR_DELIVERY_STATUS, 1 << 12);
+    }
+
+    #[test]
+    fn delivery_stays_busy_from_request_until_eoi() {
+        let mut registers = mock_xapic_registers();
+        let lapic = mock_xapic_local_apic(VirtAddr::new(registers.as_mut_ptr() as usize));
+        // Vector 0x9f is the last bit of bank four. A request in the
+        // adjacent bank must not keep this vector busy.
+        registers[0x250 / 4] = 1;
+        registers[0x240 / 4] = 1 << 31;
+        assert!(lapic.vector_pending_or_in_service(0x9f));
+        registers[0x240 / 4] = 0;
+        registers[0x140 / 4] = 1 << 31;
+        assert!(lapic.vector_pending_or_in_service(0x9f));
+        registers[0x140 / 4] = 0;
+        assert!(!lapic.vector_pending_or_in_service(0x9f));
+        assert!(lapic.vector_pending_or_in_service(0xa0));
+        assert_eq!(registers[0x140 / 4], 0);
+        assert_eq!(registers[0x250 / 4], 1);
     }
 
     #[test]

@@ -23,16 +23,23 @@ mod virtio_snd;
 include!(concat!(env!("OUT_DIR"), "/selected_drivers.rs"));
 
 #[cfg(target_arch = "riscv64")]
+mod guest;
+#[cfg(target_arch = "riscv64")]
+use ax_irq::riscv64_hv::ExternalClaimToken;
+
+#[cfg(target_arch = "riscv64")]
 struct Ingress;
 
 #[cfg(target_arch = "riscv64")]
 #[ax_plat::impl_extern_trait]
-impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for Ingress {
-    fn publish_physical_external_claim(_source: u32) -> bool {
+impl ax_irq::riscv64_hv::RiscvHvIrqSink for Ingress {
+    fn publish_physical_external_claim(
+        token: ExternalClaimToken,
+    ) -> Result<(), ExternalClaimToken> {
         #[cfg(driver_batch = "riscv-aia")]
-        return aplic::publish_physical_external_claim(_source);
-        #[cfg(not(driver_batch = "riscv-aia"))]
-        false
+        return aplic::publish_physical_external_claim(token);
+        #[cfg(driver_batch = "riscv-plic")]
+        guest::accept(token)
     }
 }
 

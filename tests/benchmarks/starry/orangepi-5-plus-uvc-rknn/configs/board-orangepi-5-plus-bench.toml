@@ -27,14 +27,12 @@ timeout = 420
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-# The case's CMake pipeline installs the deploy archive into the board session
-# upload root (`share/uvc-rknn/`), and this step hands `init.sh` the resulting
-# session-file URL. The board network is not guaranteed while `init.sh` retries
-# that download, so it treats the download as optional and falls back to the
-# image tree predeployed in the persistent Linux rootfs at
-# /guest/npu_demo/ci-v2. UVC_RKNN_IMAGE_DIR is deliberately not exported here:
-# the URL stays the default selection, and an explicit directory takes
-# precedence when a manual deployment needs it.
+# The case's CMake pipeline installs the current deploy archive into the board
+# session upload root (`share/uvc-rknn/`), and this step hands `init.sh` the
+# resulting session-file URL. Paired Linux/Starry benchmark runs use this
+# session archive on both sides and reject persistent image-tree fallbacks.
+# UVC_RKNN_IMAGE_DIR is deliberately not exported here; manual non-paired runs
+# may still select an explicit directory.
 shell_cmd = '''
 export UVC_RKNN_DEPLOY_URL='${sessionFile:share/uvc-rknn/rknn-yolov8-deploy.tar.gz}'
 export UVC_RKNN_MODE=bench

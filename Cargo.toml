@@ -46,7 +46,6 @@ members = [
     "components/base/axio",
     "components/base/axklib",
     "components/base/axpoll",
-    "components/base/axpoll-set",
     "components/base/crate_interface",
     "components/base/crate_interface/test_crates/*",
     "components/base/ctor_bare/ctor_bare",
@@ -139,6 +138,7 @@ members = [
     "apps/arceos/*",
     "apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/guest",
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
+    "apps/axvisor/normal/componentized-kernel/vm-startup-time-test/guest",
     "apps/common/ivshmem/demo-protocol",
     "apps/linux/ivshmem/message-peer",
     "apps/starry/claude-code/runner",
@@ -146,6 +146,9 @@ members = [
     "apps/starry/qemu/rust-hello/rust",
     "apps/zephyr/ivshmem/rust",
 
+    "tests/benchmarks/arceos/component-bench",
+    "tests/benchmarks/arceos/scheduler-latency-bench",
+    "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest",
     "tests/benchmarks/arceos/bwbench-client",
     "tests/benchmarks/arceos/runtime-memory/guest",
     "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
@@ -201,6 +204,7 @@ tinybmp = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 resvg = { version = "0.45", default-features = false }
 embedded-graphics = { version = "0.8.2", default-features = false }
+kvm-uapi = { version = "0.1", path = "drivers/interface/kvm-uapi" }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
@@ -223,7 +227,6 @@ ax-log = { version = "0.6", path = "components/diagnostics/ax-log" }
 ax-memory-addr = { version = "0.7", path = "components/memory/memory_addr" }
 ax-memory-set = { version = "0.8", path = "components/memory/memory_set" }
 axpanic = { version = "0.1", path = "components/diagnostics/axpanic" }
-axpoll-set = { version = "0.1", path = "components/base/axpoll-set" }
 ax-mm = { version = "0.8", path = "components/memory/ax-mm" }
 ax-net = { version = "0.13", path = "components/net/ax-net" }
 ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
@@ -251,7 +254,7 @@ axhvc = { version = "0.5", path = "components/virtualization/axhvc" }
 axivshmem = { version = "0.1", path = "components/virtualization/axivshmem" }
 axklib = { version = "0.9", path = "components/base/axklib" }
 axplat-dyn = { version = "0.10.4", path = "platforms/axplat-dyn", default-features = false }
-axpoll = { version = "0.7", path = "components/base/axpoll" }
+axpoll = { version = "0.8", path = "components/base/axpoll" }
 axvirtio-blk = { version = "0.4", path = "components/virtualization/axvirtio-blk" }
 axvirtio-common = { version = "0.2", path = "components/virtualization/axvirtio-common" }
 axvirtio-net = { version = "0.2", path = "components/virtualization/axvirtio-net" }
@@ -265,6 +268,7 @@ cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 define-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-simple-traits" }
 define-weak-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-weak-traits" }
 fatfs = { package = "starry-fatfs", version = "0.5.0", path = "components/fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
+dwmac = { version = "0.1", path = "drivers/net/dwmac" }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
 impl-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-simple-traits" }
 impl-weak-partial = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-weak-partial" }
@@ -342,7 +346,7 @@ smoltcp = { version = "0.13.1", default-features = false }
 starry = { version = "0.12", path = "kernels/starry", default-features = false }
 axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
 arceos = { version = "0.1", path = "kernels/arceos", default-features = false }
-httpboot-protocol = { version = "0.6.0", default-features = false, features = ["alloc", "json"] }
+httpboot-protocol = { version = "0.7.0", default-features = false, features = ["alloc", "json"] }
 x86_vlapic = { version = "0.5", path = "components/virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "components/memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "boot/someboot" }
@@ -424,8 +428,8 @@ lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.33.3"
-ostool-service = "0.1.2"
+ostool = "0.34.0"
+ostool-service = "0.2.0"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

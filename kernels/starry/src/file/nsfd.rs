@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, format, sync::Arc};
 
 use axfs_ng_vfs::MountNamespace;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::general::{
     CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
     CLONE_NEWUTS,
@@ -88,15 +88,8 @@ impl FileLike for NsFd {
     }
 }
 
-impl Pollable for NsFd {
-    fn poll(&self) -> IoEvents {
+impl Readiness for NsFd {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }

@@ -40,6 +40,8 @@
 
 旧`qemu/tty-console-input-burst`选择转到OpenRC/TTY复合case；原TTY脚本仍执行，不另启一次内核。它主要是shell固定字符串/输出检查，不宣称验证真实突发串口输入。
 
+AArch64 的 `exclusive-affinity` 和 `qemu/exclusive-affinity` 选择同一个 `qemu/pid1` 批次。独占处理器仅在该次启动生效，亲和性探针在子进程中运行。其他架构拒绝这两个选择。
+
 ARM的旧`gicv2-boot`、`qemu/gicv2-boot`、`qemu/standard/gicv2-boot`选择运行完整OpenRC复合case，先检查原boot标记，再运行TTY/服务/终端/关机。ARM机器显式为`virt,gic-version=2`、A53、SMP4；这些旧选择在其他架构报错，无架构`--list`只列aarch64。普通OpenRC选择仍适用于四架构。
 
 板测复用父build时保持`exec-cache`等原短ID；运行配置与build同目录时保持原带包装路径的长ID，同时接受新实体路径，不能自行缩短为叶目录名。
@@ -54,11 +56,13 @@ cargo xtask starry test board --board orangepi-5-plus --list
 cargo xtask starry test board --board orangepi-5-plus -c exec-cache,pwm-sysfs --server <host> --port <port>
 ```
 
-当前默认QEMU预算：RISC-V 9、AArch64 15、x86_64 11、LoongArch64 6，共41次；CI另外每架构一次starry ktest，共4次。ARM system包括普通、perf icount、根扩容、重挂载及两次额外FAT根启动，共6次。GICv2 boot已并入ARM OpenRC，不再额外启动。没有把list行数、程序数或构建次数当启动数；失败/重试/条件跳过另计。
+AArch64 默认执行 17 个外层用例，实际启动 QEMU 19 次。其中 `qemu/system` 包括常规测试、使用 `icount` 的性能计数器测试、根文件系统扩容、只读挂载和两次额外的 FAT 根文件系统启动，共 6 次。持续集成还会另行构建并启动一次内核自测程序。
 
-同一架构按完整编译配置复用内核。RISC-V、x86_64、LoongArch64 各构建一次，AArch64 的独占处理器池另需一次构建。四个 PID 1 场景分别加载静态链接的 `/init`，无需磁盘。需要真实文件系统的场景仍使用隔离的磁盘副本。
+同一架构按完整编译配置复用内核。AArch64 的 16 个外层用例共享 `qemu/standard` 内核，独占处理器检查与 PID 1 检查共用一次启动。只有 `qemu/minimal` 需要关闭默认功能来验证缺少相应能力时的行为。四个 PID 1 场景分别加载静态链接的 `/init`，无需磁盘。需要真实文件系统的场景仍使用隔离的磁盘副本。
 
-功能测试保留各架构的完整 LTP 清单。七项并发测试的完整轮次由夜间应用 `stress/system-concurrency` 执行。手动复现使用 `cargo xtask starry app qemu -t stress/system-concurrency --arch riscv64`。性能测量由 `benchmark/` 入口执行。`perf-*` 中的计数器、采样和事件检查继续参加功能验证。
+`kexec-abi`、`kexec-its`、`kexec-unsupported` 和 `kexec-two-hop` 复用标准冷启动内核。前者验证系统调用，中间两项需要不同设备拓扑，最后一项由 PID 1 连续交接两次，因此各自启动一次 QEMU。RISC-V64 没有 ITS，运行其余三项。
+
+功能测试保留各架构的完整 LTP 清单。八项并发测试的完整轮次由夜间应用 `stress/system-concurrency` 执行。手动复现使用 `cargo xtask starry app qemu -t stress/system-concurrency --arch riscv64`。性能测量由 `benchmark/` 入口执行。`perf-*` 中的计数器、采样和事件检查继续参加功能验证。
 
 ## 板端共享启动
 

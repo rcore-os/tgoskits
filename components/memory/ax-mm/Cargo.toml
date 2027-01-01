@@ -10,6 +10,9 @@ license.workspace = true
 [features]
 copy = ["page-table-generic/copy-from"]
 ipi = ["ax-irq/ipi"]
+# Test-only fault-injection hooks for kernel paging regressions (e.g. `arceos-cpu-tests`);
+# disabled in default production builds.
+fault-injection = []
 
 [dependencies]
 ax-alloc = { workspace = true }
@@ -26,5 +29,10 @@ page-table-generic.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-cpu.workspace = true
 ax-plat = {workspace = true, features = ["host-test"]}
 ax-percpu = {workspace = true, features = ["host-test"]}
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+# A versioned test dependency would create a publish cycle through ax-graphics.
+ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }

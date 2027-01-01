@@ -1,3 +1,5 @@
+mod linux;
+
 use std::{
     env,
     ffi::{CStr, c_void},
@@ -38,20 +40,21 @@ struct UvcDeviceHandle {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct TimeVal {
     tv_sec: c_long,
     tv_usec: c_long,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct TimeSpec {
     tv_sec: c_long,
     tv_nsec: c_long,
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct UvcFrame {
     data: *mut c_void,
     data_bytes: usize,
@@ -353,6 +356,10 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if env::var("TG_BENCH_OS").as_deref() == Ok("linux") {
+        return linux::run(&options);
+    }
+
     let mut ctx = ptr::null_mut();
     check_uvc(unsafe { uvc_init(&mut ctx, ptr::null_mut()) }, "uvc_init")?;
     let _ctx_guard = UvcContextGuard(ctx);
@@ -399,6 +406,21 @@ fn run() -> Result<(), String> {
         );
     }
 
+    run_lifecycle(&options, Backend::Libuvc, |counters| {
+        run_streaming_round(devh, &mut ctrl, &options, counters)
+    })
+}
+
+enum Backend {
+    Libuvc,
+    UvcVideo,
+}
+
+fn run_lifecycle(
+    options: &Options,
+    backend: Backend,
+    mut run_round: impl FnMut(&FrameCounters) -> Result<RunSummary, String>,
+) -> Result<(), String> {
     let counters = FrameCounters {
         save: options.save.dir.as_ref().map(|dir| SaveConfig {
             dir: dir.clone(),
@@ -408,15 +430,23 @@ fn run() -> Result<(), String> {
         }),
         ..FrameCounters::default()
     };
+    let (start, stopped, lifecycle) = match backend {
+        Backend::Libuvc => (
+            "active_alt=0->streaming",
+            "active_alt=streaming->0 async_iso_cancel_completion=ok",
+            "active_alt=streaming->0->streaming pause_resume=ok async_iso_cancel_completion=ok",
+        ),
+        Backend::UvcVideo => ("streamon", "streamoff", "backend=uvcvideo pause_resume=ok"),
+    };
     let lifecycle_started = Instant::now();
     let mut total_frames = 0;
     let mut total_bytes = 0;
     for round in 1..=options.restart_rounds {
         println!(
-            "uvc-fps: lifecycle round={round}/{} phase=start active_alt=0->streaming",
+            "uvc-fps: lifecycle round={round}/{} phase=start {start}",
             options.restart_rounds
         );
-        let summary = run_streaming_round(devh, &mut ctrl, &options, &counters)?;
+        let summary = run_round(&counters)?;
         if summary.frames == 0 || summary.bytes == 0 {
             return Err(format!(
                 "lifecycle round {round} completed without receiving a frame"
@@ -425,8 +455,7 @@ fn run() -> Result<(), String> {
         total_frames += summary.frames;
         total_bytes += summary.bytes;
         println!(
-            "uvc-fps: lifecycle round={round}/{} phase=stopped active_alt=streaming->0 \
-             async_iso_cancel_completion=ok frames={} bytes={}",
+            "uvc-fps: lifecycle round={round}/{} phase=stopped {stopped} frames={} bytes={}",
             options.restart_rounds, summary.frames, summary.bytes
         );
         if round < options.restart_rounds {
@@ -443,8 +472,7 @@ fn run() -> Result<(), String> {
         avg_throughput_mib_s: total_bytes as f64 / elapsed_secs / 1024.0 / 1024.0,
     };
     println!(
-        "uvc-fps: lifecycle PASS rounds={} active_alt=streaming->0->streaming pause_resume=ok \
-         async_iso_cancel_completion=ok",
+        "uvc-fps: lifecycle PASS rounds={} {lifecycle}",
         options.restart_rounds
     );
 
@@ -849,8 +877,14 @@ extern "C" fn frame_callback(frame: *mut UvcFrame, user_ptr: *mut c_void) {
         return;
     }
 
-    let counters = unsafe { &*(user_ptr as *const FrameCounters) };
+    // SAFETY: libuvc passes the registered counters and a frame borrowed
+    // for the callback. stop_and_wait completes before the counters drop.
+    let counters = unsafe { &*user_ptr.cast::<FrameCounters>() };
     let frame = unsafe { &*frame };
+    record_frame(counters, frame);
+}
+
+fn record_frame(counters: &FrameCounters, frame: &UvcFrame) {
     let frame_id = counters.frames.fetch_add(1, Ordering::Relaxed) + 1;
     counters
         .bytes

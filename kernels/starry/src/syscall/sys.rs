@@ -76,6 +76,7 @@ const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
 const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
 const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
 struct SyslogState {
     buffer: HeapRb<u8>,
@@ -143,8 +144,19 @@ pub fn sys_reboot(
     cmd: u32,
     _arg: usize,
 ) -> crate::StarryResult<isize> {
-    if !current.as_thread().cred().has_cap_sys_boot() {
-        return Err(crate::StarryError::from(crate::Errno::EPERM));
+    // Linux scopes `reboot(CMD_KEXEC)` to the owner user namespace of the
+    // active PID namespace, not to the caller's current user namespace.
+    let thread = current.as_thread();
+    let capable = if cmd == LINUX_REBOOT_CMD_KEXEC {
+        thread.cred().has_cap_in(
+            thread.active_pid_namespace().user_namespace(),
+            linux_raw_sys::general::CAP_SYS_BOOT,
+        )
+    } else {
+        thread.cred().has_cap_sys_boot()
+    };
+    if !capable {
+        return Err(StarryError::OperationNotPermitted);
     }
 
     if magic != LINUX_REBOOT_MAGIC1
@@ -160,6 +172,8 @@ pub fn sys_reboot(
     }
 
     match cmd {
+        #[cfg(starry_kexec)]
+        LINUX_REBOOT_CMD_KEXEC => crate::kexec::sys_reboot_kexec(current),
         LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
         // Linux's reboot(2) contract does not synchronize or unmount file
         // systems; callers such as systemctl perform sync before entering
@@ -885,6 +899,14 @@ pub fn sys_sysinfo(
     kinfo.mem_unit = 1;
     kinfo.totalswap = (total / 2) as _;
     kinfo.freeswap = crate::mm::swap_free_bytes() as _;
+    // Linux: sysinfo.loads shares avenrun with /proc/loadavg (SI_LOAD_SHIFT=16).
+    for (slot, value) in kinfo
+        .loads
+        .iter_mut()
+        .zip(crate::pseudofs::proc::loadavg_loads_q16())
+    {
+        *slot = value as _;
+    }
 
     write_sysinfo(current, info, kinfo)?;
     Ok(0)

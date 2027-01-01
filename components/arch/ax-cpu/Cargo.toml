@@ -50,7 +50,7 @@ tock-registers.workspace = true
 riscv.workspace = true
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-loongArch64 = "0.2"
+loongArch64 = "0.2.7"
 
 
 [lints.clippy]

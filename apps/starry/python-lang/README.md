@@ -54,6 +54,7 @@ apps/starry/python-lang/
     t25_fcntl.py               # fcntl: FD_CLOEXEC / O_NONBLOCK via F_GETFD/F_SETFD/F_GETFL/F_SETFL
     t26_socket.py              # socket: TCP/UDP loopback, AF_UNIX socketpair, options, timeouts
     t27_pwd_grp.py             # pwd/grp record fields, name/id roundtrips, lookup exceptions, enumeration
+    t28_stdlib_formats.py      # configparser / zipfile / xml.etree / urllib.parse / email behavioral checks
     test_lang.py               # cross-cutting smoke + `python3 -m venv`
 ```
 

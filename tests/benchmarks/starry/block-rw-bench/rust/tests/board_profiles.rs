@@ -163,6 +163,71 @@ fn linux_staged_helper_reports_failure_when_sync_fails() {
 }
 
 #[test]
+fn paired_benchmark_rejects_the_staged_helper_when_the_session_asset_is_missing() {
+    let dir = TestDir::new();
+    let staged = dir.path().join("staged-helper");
+    let staged_probe = dir.path().join("staged-ran");
+    let workdir = dir.path().join("work");
+    fs::write(
+        &staged,
+        concat!(
+            "#!/bin/sh\n",
+            "printf invoked > \"$BLOCK_RW_BENCH_STAGED_PROBE\"\n",
+            "printf '%s\\n' \"$BLOCK_RW_BENCH_SUCCESS_MARKER\"\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = run_init_script(
+        "",
+        &[
+            ("TG_BENCH_OS", Path::new("starry")),
+            ("BLOCK_RW_BENCH_STAGED_PROGRAM", &staged),
+            ("BLOCK_RW_BENCH_STAGED_PROBE", &staged_probe),
+            ("BLOCK_RW_BENCH_WORKDIR", &workdir),
+            ("BLOCK_RW_BENCH_DOWNLOAD_ATTEMPTS", Path::new("0")),
+            ("BLOCK_RW_BENCH_ROOT_DEVICE", Path::new("/dev/test-root")),
+            ("BLOCK_RW_BENCH_CONTROLLER", Path::new("test-controller")),
+            ("BLOCK_RW_BENCH_MAX_TRANSFER_BYTES", Path::new("4096")),
+            ("BLOCK_RW_BENCH_SUCCESS_MARKER", Path::new(SUCCESS_MARKER)),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        !output.status.success() || stdout.lines().any(|line| line == FAILURE_MARKER),
+        "paired benchmark must fail when the session asset is missing: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.lines().any(|line| line == SUCCESS_MARKER),
+        "a paired benchmark must not run an unverified staged helper: {stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("block-rw-bench: root_device=")),
+        "paired mode must leave root_device diagnostics to the Rust helper: {stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("block-rw-bench: io_model=")),
+        "paired mode must leave io_model diagnostics to the Rust helper: {stdout}"
+    );
+    assert!(
+        !staged_probe.exists(),
+        "the staged helper must not execute in paired mode"
+    );
+    assert!(
+        !workdir.exists() || fs::read_dir(&workdir).unwrap().next().is_none(),
+        "paired benchmark left temporary files under {}",
+        workdir.display()
+    );
+}
+
+#[test]
 fn session_http_retries_are_bounded_and_do_not_probe_with_ip() {
     let dir = TestDir::new();
     let staged = dir.path().join("staged-helper");
@@ -238,15 +303,20 @@ curl() {
 }
 
 #[test]
-fn exhausted_session_http_retries_emit_only_the_failure_marker() {
+fn rk3568_rejects_staged_helper_after_session_http_retries() {
     let dir = TestDir::new();
-    let staged = dir.path().join("missing-staged-helper");
+    let staged = dir.path().join("staged-helper");
+    fs::write(&staged, "#!/bin/sh\necho TEST_BLOCK_RW_BENCH_PASSED\n").unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = RK3568_PROFILE
+        .lines()
+        .find(|line| line.starts_with("export BLOCK_RW_BENCH_REQUIRE_SESSION="))
+        .unwrap_or_default();
     let program = dir.path().join("program");
     let workdir = dir.path().join("work");
     let counter = dir.path().join("curl-count");
 
-    let output = run_init_script(
-        r#"
+    let prelude = r#"
 curl() {
   count=0
   if [ -f "$BLOCK_RW_BENCH_CURL_COUNT" ]; then
@@ -259,8 +329,12 @@ curl() {
   fi
   return 1
 }
-"#,
+"#;
+    let output = run_init_script(
+        &format!("{policy}\n{prelude}"),
         &[
+            ("TG_BENCH_OS", Path::new("")),
+            ("BLOCK_RW_BENCH_REQUIRE_SESSION", Path::new("0")),
             ("BLOCK_RW_BENCH_STAGED_PROGRAM", &staged),
             ("BLOCK_RW_BENCH_PROGRAM", &program),
             ("BLOCK_RW_BENCH_WORKDIR", &workdir),
@@ -289,7 +363,7 @@ curl() {
         !stdout
             .lines()
             .any(|line| line == "TEST_BLOCK_RW_BENCH_PASSED"),
-        "a missing helper must never produce the workload success marker"
+        "a stale helper must never produce the workload success marker"
     );
     assert_eq!(fs::read_to_string(counter).unwrap(), "2");
 }

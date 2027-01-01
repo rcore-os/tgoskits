@@ -1,6 +1,6 @@
 # 启动调试参考
 
-核对热入口 ELF 时，检查 `Someboot` note 的名称、机器类型和入口偏移。名称含结尾零字节共 9 字节，不按目标操作系统名识别。
+AArch64 和 RISC-V64 的热入口由 `Someboot` ELF note 声明。核对热入口 ELF 时，检查 `Someboot` note 的名称、机器类型和入口偏移。名称含结尾零字节共 9 字节，不按目标操作系统名识别。关闭 MMU 后先按物理地址校验交接窗口和设备树，再建立内核映射。此时不得使用依赖镜像边界的 `phys_to_virt`。
 接收端的链接基址为 `0xffff_ffff_8000_0000`，与加载端地址无关。RISC-V64 不接受搬迁后的低地址恒等映射镜像，否则目标映射会与原有物理内存直接映射冲突。
 
 ## x86_64 ACPI 热启动入口
@@ -8,6 +8,7 @@
 someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
 `arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
 `arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
+x86_64 和 LoongArch 恢复继承内存图时，先校验镜像边界，再将当前内核实际占用的页登记为 `KImage`，保留分配区两端的填充页。启动布局检查要求镜像范围完整覆盖。
 RDI 为有效 post-EBS v5 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
 record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
 RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
@@ -66,6 +67,23 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 `EFI/AXLOADER/BOOTX64.ORIGINAL.EFI`；全新安装若原来存在启动器则保留
 `BOOTX64.PREVIOUS.EFI`，两种安装都需要外部启动介质。没有同网卡 TCP4
 服务绑定时观察 `ota_direct_unavailable`，服务端启动功能仍可使用。
+
+## axloader AArch64 直接启动与 Rockchip 调试
+
+UEFI 原生（`loader::boot_server::UefiBackend`）、LoongArch `arceos-efi`（`axstd_loader::LoongBackend`）与 AArch64 `arceos-direct`（`axstd_loader::Arm64Backend`）共用 `boot/axloader/src/http_session/` 的 v7 会话策略与 `202` 提交契约，传输与目标准备保持分离。AArch64 采用两段内存启动：第一阶段保持板载 U-Boot 不变，仅由原 U-Boot 选择 `axloader` FIT 与初始板级 DTB 装入 RAM 并设置临时变量（无刷写/持久化、无 U-Boot 菜单、不改 OS 代码、不新增 CI 工作流，也不执行 fsck）；第二阶段单核运行，无 OTA、无 A/B 槽（`ota = None`），不落盘缓存载荷。两块 Rockchip 预设（`orangepi-5-plus`、`roc-rk3568-pc`）均启用 `direct-el2` 并在非 VHE EL2 运行与交接（`entry_el = 2`），`qemu-aarch64` 运行在 EL1（`entry_el = 1`）。
+
+调试前先确认预设、传输模式与证据链一致。构建与测试入口（`cargo xtask axloader build --preset ...`、`test qemu --target aarch64-unknown-none-softfloat`、`test board --board ... --transport session|direct`，以及可选 `--kernel`、`--target-dtb`、`--overlay`、`--initramfs`、`--cmdline`、`--success-regex`，默认 `--wait-secs 300`、`--device-port 2999`）、日志判据与预设文件位置见 [Axloader 构建指南](../../../../docs/docs/build/axloader.md) 与 [axloader README](../../../../boot/axloader/README.md)。磁盘选择器以预设 TOML 为准：`orangepi-5-plus` 为 `PARTLABEL=bootfs`（VFAT，`/orangepiEnv.txt`），`roc-rk3568-pc` 为 `PARTLABEL=boot`（ext4，`/rk3568-firefly-roc-pc-se.dtb`），`qemu-aarch64` 为 `/dev/vda`（ext4，`/etc/hostname`）。
+
+排查重点按启动阶段区分：
+
+- 只读文件探测：`main.rs` 使用 `ax_runtime::RootPolicy::Deferred` 延迟默认根挂载，`storage::inspect()` 调用 `open_readonly_volume()`（`VolumeAccess::ReadOnly`，脏 ext4 卷直接中止、无日志回放、不写盘）打开普通文件并关闭句柄；出现 `axloader_file_error:` 时按磁盘/分区/路径单独定位，诊断可继续执行后续网络步骤，但最终仍须核对 `axloader_file_ok:`。
+- 串口识别分为两步。U-Boot 首次上传依赖板池租约或本地 USB 标识，本地 `serial = "auto"` 只在单个 USB 串口时可用。进入 axloader 后在同一连接查找完整的 `AXLOADER-SERIAL/1` 帧。`session` 必须匹配本轮 `axloader.seed` 才能下发 `AXFETCH`。AArch64 v7 板测按 `serial.serial_id` 匹配并取得 `bound`，同时独立核对 `boot_epoch`。不要把端口名或旧的启动代次当成当前串口身份。QEMU 的 PL011 若无初始速率，核对预设的 `axloader.baud=115200` 和运行时 `reconfigure()` 结果。
+- 传输与能力声明：`test board` 默认 `--transport session` 复用现有 `ostool-server` U-Boot 租约（无需升级服务端），通过临时 `kernel.bin` 及按需声明的同级 `target.dtb`、`initramfs.bin` 会话文件、`axloader.fetch=`（紧凑 `DeviceBootJob` JSON 的 SHA-256）和受管串口 `AXFETCH` 行驱动 `fetch::run_pull()` 发起明文 HTTP/1.1 GET（`sibling_url()` 替换末尾 `/kernel.bin`），核对长度与 SHA-256 后复用 `BootJobStore` 与 `Arm64Backend`（不是 v7 入站事务，也不声称完成了 v7 上传）。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct` 要求宿主可达板卡 IP（支持 `--device-host`），使用类型化 `boot_capabilities`（`dtb`、`max_kernel_bytes`、`entry_el`）、`dtb_received` 与 `PUT /api/v1/boot/jobs/{id}/dtb`（上限 2 MiB）。原生 UEFI 保留 ACPI 并仅在 EBS 前通过 `PreparedHandoff::prepare_with_dtb()` 接受可选 FDT；LoongArch `arceos-efi`（post-EBS）不接受 DTB（`409 dtb_unsupported`）。`network_ready: arch=aarch64 ... epoch=...` 必须与 `GET /api/v1/status` 的 `boot_epoch` 一致。
+- 内核参数与 ARM64 交接契约：内置 `arceos-helloworld` 仅经 `payload_cmdline()` 透传白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不透传 `root=`、`axloader.seed=`、`axloader.fetch=` 或 `irqchip.gicv3_nolpi=1`；自定义 `--kernel` 原样透传可选 `--cmdline`。两块 RK 装载器配置保留 `irqchip.gicv3_nolpi=1`，确保 GICv3 LPI 保持未初始化以避免交接后的悬空引用。`boot/axloader/src/arm64.rs` 与 `arm64_image.rs` 按 [Linux AArch64 启动规范](https://docs.kernel.org/arch/arm64/booting.html) 仅接受未压缩、小端、4 KiB 或未指定页大小且置位 `FLAG_PHYS_PLACEMENT_ANY` 的可重定位 `Image`（上限 128 MiB，拒绝 ELF/gzip），要求 2 MiB + `text_offset`、1 GiB 对齐 32 GiB 共享 initrd 窗口、4 级 4 KiB 分页及 `MAIR` 槽 1 = `0xff`。EL1（QEMU）要求 `CurrentEL == 1`、`TCR_EL1.EPD0 == 0` 并使用 `El1::enter_kernel_via_trampoline()`；非 VHE EL2（两块 RK 板 `direct-el2`）要求 `CurrentEL == 2`、`HCR_EL2.E2H == 0`，通过 `El2::enter_kernel_via_trampoline()` 同时映射切换存根与物理恒等跳板并清除二阶段与陷入。`arm64/dtb.rs` 与 `dtb/parse.rs` 校验显式根单元宽度与板卡 `compatible` 首项，合并 `memreserve`、`/memory`、`/reserved-memory`（跳过空实时占位符，对静态全零长度目标占位符保留 phandle 并仅填入实时 `reg`，拒绝 `no-map` 冲突）与 `/psci`；固件/EL3 须初始化 `CNTFRQ_EL0`、维持 `/psci` 一致性并在 EL1 路径允许按组和路维护缓存。遇到 `ram_probe_failed`、`runtime_handoff_failed`、`arm64_handoff_aborted` 或 `handoff_aborted` 时先核对实际硬件 DTB 保留区、设备停稳结果与缓存同步范围。
+- 在内核入口用裸 Image 探针读回 `CurrentEL`、`DAIF`、`SCTLR_ELx`、`CNTFRQ_EL0`、`x0` 指向的 FDT 魔数及 `x1..x3`。EL2 同时核对 `ICC_SRE_EL2`、`CNTVOFF_EL2`、`CNTHCTL_EL2` 和 `HCR_EL2.VM`。装载器在准备阶段检查 GICv3 系统寄存器接口与活动 LPI。若拒绝交接，检查装载器启动参数和固件遗留状态。Linux 全核上线和入口探针分别取证，EL3 条件由固件保证。
+- QEMU 与板测同时运行时，从 `target/axbuild/axloader/presets/<preset>/` 核对各自 ELF 与 BIN。自定义内核的成功正则只在停稳设备后才生效，后续可复用板卡配置里的 `shell_check_steps` 切换客机串口。
+- 第二内核打印内存映射后卡在主入口时，对照同一 Image 经 U-Boot 直接启动的输出。核对 EL1/EL2 跳板（`components/arch/ax-cpu/src/arch/aarch64/boot.rs`）在关闭数据缓存后是否完整清理并失效了所有数据和统一缓存层（含 `FEAT_CCIDX` 分支），避免旧脏行覆盖目标重用的早期栈和每 CPU 数据区。该路径需要单核独占且上层固件允许按组和路维护缓存。
+- 验收口径：须在同一租约内同时核对 `axloader_file_ok:`、对应传输证明（`session` 为 `axloader_fetch_ready`/`axloader_fetch_ok:`，`direct` 为匹配的 `network_ready:` 与 `epoch`），以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和第二内核输出（内置载荷为带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`，自定义 `--kernel` 为其后匹配的 `--success-regex`）。实际验证结果归入对应拉取请求，不要在文档或调试结论中对未验证目标作已通过结论。
 
 本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、Starry 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
 
@@ -298,6 +316,7 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 
 ## AArch64 Axvisor 异常级 2 检查
 
+- 若主核报告次核未到达 `alive`，先用 `cargo xtask arceos test qemu --arch aarch64 --test-group cpu --test-case arm-el2` 复现。在次核的物理入口跟踪 `init_mmu_secondary`，核对首次异常的 `ELR_EL2`、`FAR_EL2` 和 `SCTLR_EL2.M`。主核已将全局偏移表（GOT）重定位到内核虚拟地址，次核此时仍按物理地址执行。`assert_eq!` 可能让编译器在函数入口插入栈保护检查，导致次核在比较前就解引用 `__stack_chk_guard` 的虚拟地址。分页前用寄存器判断异常级，错误时直接停核，保留全局栈保护。
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
 - `axplat-dyn/hv` 同时启用 `somehal/hv` 和 `axplat-arch/hv`。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。EL1 和 EL2 各用自己的页表项类型。
 - 官方后端在安装主从处理器的本地区域前核对 `CurrentEL`。启用 `hv` 时检查 EL2，其他配置检查 EL1。EL2 启动交接须建立非 VHE 模式。若安装返回 `UnsupportedHostLevel`，先核对平台入口切换的异常级和 `axplat-arch/hv` 设置，再检查运行时向量或页表。
@@ -365,6 +384,37 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 使用动态平台的最终二进制以 `#[platform::export]` 选择板级实现，以 `#[axplat_dyn::primary_cpu]` 和 `#[axplat_dyn::secondary_cpu]` 接入启动入口。核对主次核的 `Kernel<Machine>` 使用相同的已导出装配，检查最终镜像中的 `__someboot_main` 和启用对称多处理时的 `__somehal_secondary` 各有一份。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
 
 主核和从核凭证都绑定到创建凭证的处理器。排查早期停顿时，先核对本地存储与逻辑编号，再检查异常向量和 `InitIf` 早期钩子返回时的计数器读数。运行时此时在本地中断关闭的条件下调用一次 `ax_time::init_scheduler_clock`。平台只负责开启硬件计数器。不要在平台重复初始化调度时钟，或在后期钩子中提前开放中断。
+
+### 从启动页表切换到运行期页表
+
+排查切换后首条指令、栈或逐处理器数据访问失败时，对照
+[someboot 的选定布局](../../../../boot/someboot/src/mem/layout.rs)、
+[动态平台内存图](../../../../platforms/axplat-dyn/src/mem.rs) 和
+[ax-mm 的接管流程](../../../../components/memory/ax-mm/src/boot.rs)。
+`virtual_address_space().kernel()` 只描述页表管理的地址范围，不能据此继承整个内核半区。
+`axplat-dyn` 在原有 `RESERVED` 和权限标志上保留 `KERNEL_IMAGE` 与 `PER_CPU` 用途。
+逐核区包含启动栈和本地数据，默认可读写、不可执行。`mem-stage1-transition` 在换表后逐页核对这些权限，LoongArch 的硬件直映窗口不参与页表检查。
+`phys_to_virt` 根据同一份启动布局选择最终地址。无需另存一份布局或猜测固定偏移。
+
+| 架构 | 接管时核对 | 仍由启动层或硬件维护 |
+| --- | --- | --- |
+| [RISC-V](../../../../boot/someboot/src/arch/riscv64/paging.rs) | 镜像和逐核直映，按实际 RAM 段建表 | 跨越分页切换的低地址别名 |
+| [x86_64](../../../../boot/someboot/src/arch/x86_64/paging.rs) | 高地址镜像、逐核直映和共享根目录 | 次核进入正式页表前的跳板映射 |
+| [AArch64](../../../../boot/someboot/src/arch/aarch64/paging/mod.rs) | 镜像、独立逐核别名以及当前异常级使用的内核范围 | 过渡期的低地址视图 |
+| [LoongArch](../../../../boot/someboot/src/arch/loongarch64/paging.rs) | 通过页表访问的镜像 | DMW 覆盖的 RAM 和逐核区不写入页表 |
+
+主核在旧表上构建私有新表。普通 RAM、设备和 EFI 运行时区域按内存图重建。
+`NO_MAP` 物理区间向外取整到整页，先从重建范围扣除，与关键页相交则终止接管。
+只有内核镜像和页表覆盖的逐核区可以补齐缺页。整根复制要求允许范围覆盖完整根项且目标为空，
+其余情况按区间补叶项。准备共享根目录后，沿两张表中较小的叶项边界逐段核对关键页物理地址，
+并按运行期要求核对新表权限。成功才发布、切根和刷新。失败时保留旧根，释放私有页表帧，
+不释放映射的数据页，不向其他处理器发起新表的解除映射请求。
+
+通用复制接口允许错误前已有部分写入。未挂接子树直接回收，已挂接子树归目标表所有。
+可见改动在成功和错误返回前都按页表元数据的既有契约刷新，不能据此推断远端处理器已确认。
+用 `page-table-generic` 的 `copy` 测试核对分配失败与回收，另启用 `copy-from` 核对借用关系。
+`ax-mm` 宿主测试覆盖跨根、权限和禁区。四架构实际换表沿用 ArceOS Rust 的
+`mem-stage1-transition`，用户地址空间另用 Starry 的 `qemu/host-initramfs`。
 
 ### 早期串口的资源登记与重定位
 

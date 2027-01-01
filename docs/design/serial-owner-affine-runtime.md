@@ -69,7 +69,7 @@ worker 重挂载；已经排空的 IRQ 保持 source 开启。
 
 ```text
 control endpoint    owner_cpu 上的唯一维护线程
-IRQ endpoint        固定到 owner_cpu 的注册回调
+IRQ endpoint        同一时刻只在一个可达 CPU 投递的注册回调
 emergency endpoint  panic/FIQ 的同步输出路径
 ```
 
@@ -174,7 +174,7 @@ consumer 释放空间后沿现有 notify 路径唤醒 worker。重新开启 sour
 
 该协议同时关闭清中断、enable 与新字符/新 TX 空间之间的丢事件窗口。任何 mitigation 只操作 UART
 自己的 IER/IMSC，禁止调用 `disable_irq()` 屏蔽 shared controller line；controller handle
-只用于 runtime startup/shutdown 和注册失败回滚。
+用于 runtime startup/shutdown、受控迁移和注册失败回滚。
 
 RX 或 TX 的单次预算耗尽时，worker 保留已有 pending/rearm/notify 状态，并在释放 UART
 register gate 和相关锁后通过 runtime task facade 主动让出一次调度机会，再继续处理本轮另一
@@ -184,9 +184,9 @@ register gate 和相关锁后通过 runtime task facade 主动让出一次调度
 
 ## SMP 与内存顺序
 
-IRQ affinity 和 worker cpumask 都固定到同一 `owner_cpu`，以满足当前 `UartPort` 的本地
-IRQ exclusion 契约，并避免 hard IRQ 跨核等待寄存器 gate。其他 CPU 只能通过现有有界
-TX ingress、控制队列和 RX subscription 访问 runtime，不能访问 UART 寄存器。
+维护线程固定在 `owner_cpu`，串口通过 `serial_irq_request` 提交 `Prefer(owner_cpu)`。控制器没有该核的入口时，IRQ 框架从可达、在线且准入开放的 CPU 中选择一个接收者。启动期只有计划内的次核可达时，控制台先完成设备接管，线路在选定 CPU 上线后启用。`SerialRuntimeHandle::set_irq_cpu` 使用原有注册句柄迁移或恢复首选，迁移先排空旧回调，SPSC 接收环仍然只有一个生产者。
+
+寄存器互斥由 `UartRegisterGate` 负责。维护线程在本核关中断后访问端口，跨核硬中断只尝试一次寄存器门。失败时发布 `register_retry` 并唤醒维护线程。其他任务继续使用有界 TX 入口、控制队列和 RX 订阅，不能直接访问 UART 寄存器。选核、回滚和故障隔离见[全局中断注册与迁移](irq-control.md)。
 
 这些 CPU 间队列运行在 x86_64、AArch64、RISC-V 和 LoongArch 的 coherent SMP 内存上；
 发布 head/state 使用 Release，观察 tail/state 使用 Acquire，合并门铃使用 AcqRel。不需要

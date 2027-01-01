@@ -1,4 +1,4 @@
-//! Shared socket options and protocol wake registration.
+//! Shared socket options.
 //!
 //! Protocol-specific sockets embed `GeneralOptions` for common POSIX socket
 //! state such as nonblocking mode, reuse-address, timeouts, socket identity, and
@@ -11,7 +11,6 @@
 
 use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    task::Waker,
     time::Duration,
 };
 
@@ -20,7 +19,7 @@ use smoltcp::wire::IpAddress;
 use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
-    get_control, get_service, interface_by_id,
+    get_control, interface_by_id,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
@@ -222,13 +221,6 @@ impl GeneralOptions {
         }
         self.priority.store(priority, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Publishes protocol work and registers any protocol deadline for this
-    /// socket. Queue IRQs independently schedule their exact poll group.
-    pub fn register_waker(&self, waker: &Waker) {
-        get_service().register_waker(self.device_binding(), waker);
-        crate::request_poll();
     }
 }
 impl Configurable for GeneralOptions {

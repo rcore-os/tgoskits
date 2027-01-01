@@ -57,7 +57,7 @@ pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
 pub(crate) use self::process_accounting::PerfSchedulerTickLease;
 pub use self::{
     cred::*, futex::*, job_control::JobStatus, ops::*, posix_timer::PosixTimerTable, process::*,
-    process_image::ProcessImage, process_wait::wait_on_pollset, resources::*, scheduler_task::*,
+    process_image::ProcessImage, process_wait::wait_on_source, resources::*, scheduler_task::*,
     seccomp::*, signal::*, stat::*, thread::Thread, timer::*, user::*,
 };
 pub(crate) use self::{
@@ -119,6 +119,8 @@ pub struct ProcessData {
     wait: ProcessWaitState,
     /// Process signal manager.
     pub signal: Arc<ProcessSignalManager>,
+    /// Shared only by tasks that share signal dispositions.
+    pub(crate) signalfd_event: Arc<axpoll::Source>,
     /// CPU accounting and process-owned timer tables.
     accounting: ProcessAccountingState,
     /// Ptrace stop/resume state and architecture register snapshots.
@@ -132,6 +134,7 @@ pub struct ProcessDataInit {
     image: ProcessImage,
     aspace: MmHandle,
     signal_actions: Arc<RawSpinLock<SignalActions>>,
+    signalfd_event: Option<Arc<axpoll::Source>>,
     nsproxy: NsProxy,
     cgroup: Arc<ax_cgroup::CgroupNode>,
     exit_signal: Option<Signo>,
@@ -154,6 +157,7 @@ impl ProcessDataInit {
             image,
             aspace,
             signal_actions,
+            signalfd_event: None,
             nsproxy,
             cgroup: crate::cgroup::root(),
             exit_signal,
@@ -161,6 +165,12 @@ impl ProcessDataInit {
             shared_memory: None,
             controlling_terminal: None,
         }
+    }
+
+    /// Inherit the wait domain along with CLONE_SIGHAND.
+    pub(crate) fn with_shared_sighand(mut self, parent: &ProcessData) -> Self {
+        self.signalfd_event = Some(parent.signalfd_event.clone());
+        self
     }
 
     /// Makes a non-thread clone share the parent's Linux mm generation.
@@ -194,6 +204,7 @@ impl ProcessData {
             image,
             aspace,
             signal_actions,
+            signalfd_event,
             nsproxy,
             cgroup,
             exit_signal,
@@ -226,6 +237,7 @@ impl ProcessData {
             policy: ProcessPolicyState::new(),
             accounting: ProcessAccountingState::new(),
             signal: Arc::new(signal),
+            signalfd_event: signalfd_event.unwrap_or_default(),
             nsproxy: RawSpinLock::new(Arc::new(nsproxy)),
             namespace_update: Mutex::new(()),
             cgroup: ProcessCgroupState::new(&identity, cgroup),

@@ -4,8 +4,7 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ax_cpu::user::UserContext;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_std::os::arceos::task::sync::WaitQueue;
 
 use super::{
     Cred, PidIdentity, PidIdentityId, PidSnapshot, PidView, ProcessData, SyscallTrapInfo,
@@ -560,7 +559,7 @@ pub(super) struct ProcessPtraceState {
     stops: Mutex<BTreeMap<TidNumber, PtraceStopRecord>>,
     next_stop_id: AtomicU64,
     selected_tid: AtomicU32,
-    stop_event: Arc<PollSet>,
+    stop_event: WaitQueue,
     resume_signo: Mutex<BTreeMap<TidNumber, u32>>,
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
@@ -580,7 +579,7 @@ impl ProcessPtraceState {
             stops: Mutex::new(BTreeMap::new()),
             next_stop_id: AtomicU64::new(1),
             selected_tid: AtomicU32::new(0),
-            stop_event: Arc::default(),
+            stop_event: WaitQueue::new(),
             resume_signo: Mutex::new(BTreeMap::new()),
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
@@ -1181,7 +1180,7 @@ impl ProcessData {
         };
         if woke {
             // Ptrace stop state is cleared before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
     }
 
@@ -1720,7 +1719,7 @@ impl ProcessData {
                 self.cancel_ptrace_singlestep_breakpoint_for(tid);
             }
             // Ptrace stop state is updated before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
         resumed
     }
@@ -1774,7 +1773,7 @@ impl ProcessData {
         if detached {
             self.cancel_ptrace_singlestep_breakpoint_for(tid);
             // Ptrace relation and stop state are updated before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
         detached
     }
@@ -1812,7 +1811,7 @@ impl ProcessData {
         }
         if woke {
             // Ptrace stop state is cleared before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
     }
 
@@ -1843,7 +1842,7 @@ impl ProcessData {
         self.cancel_ptrace_singlestep_breakpoints_for(&tids);
         if woke_any {
             // Ptrace stop state is cleared before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
     }
 
@@ -1878,7 +1877,7 @@ impl ProcessData {
         }
         if woke {
             // Ptrace stop state is cleared before waking waiters.
-            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+            self.ptrace.stop_event.notify_all();
         }
     }
 
@@ -2187,7 +2186,7 @@ impl ProcessData {
         }
         self.cancel_all_ptrace_singlestep_breakpoints();
         // Ptrace stop state is cleared before waking waiters.
-        unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        self.ptrace.stop_event.notify_all();
     }
 
     pub fn set_ptrace_exec_stop_pending(&self, former_tid: PidSnapshot) {
@@ -2199,7 +2198,7 @@ impl ProcessData {
     }
 
     /// Returns the readiness source for ptrace-stop state changes.
-    pub(crate) fn ptrace_stop_event(&self) -> &PollSet {
+    pub(crate) fn ptrace_stop_event(&self) -> &WaitQueue {
         &self.ptrace.stop_event
     }
 

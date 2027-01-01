@@ -2,6 +2,7 @@ target = "aarch64-unknown-none-softfloat"
 features = [
   "ax-driver/rockchip-soc",
   "ax-driver/rockchip-sdhci",
+  "ax-driver/rk3568-gmac",
   "ax-driver/rockchip-dwmmc",
   "ax-driver/phytium-mci",
   "ax-driver/rk3588-pcie",

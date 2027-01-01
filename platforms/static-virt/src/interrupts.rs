@@ -72,6 +72,25 @@ impl IrqIf for GicV2 {
         }
     }
 
+    fn reachable_cpus(irq: IrqId) -> Result<irq::CpuMask, IrqError> {
+        line(irq)?;
+        Ok(irq::CpuMask::from_cpu(CpuId(0)))
+    }
+
+    fn global_state(irq: IrqId) -> Result<irq::IrqLineState, IrqError> {
+        let number = line(irq)?;
+        if number != UART_LINE {
+            return Err(IrqError::InvalidIrq);
+        }
+        // The only SPI is permanently routed to CPU 0. Read its enable bit
+        // from GICD_ISENABLER without changing the controller.
+        let enabled = read(GICD + 0x100 + (number as usize / 32) * 4) & (1 << (number % 32)) != 0;
+        Ok(irq::IrqLineState {
+            affinity: IrqAffinity::Fixed(CpuId(0)),
+            enabled,
+        })
+    }
+
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
         line(irq)?;
         match affinity {

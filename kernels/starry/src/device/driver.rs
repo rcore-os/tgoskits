@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::{Location, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 
 /// How a driver supplies an open file description for a special inode.
 pub enum DeviceOpenAction {
@@ -14,6 +14,7 @@ pub enum DeviceOpenAction {
         feature = "audio",
         feature = "graphics",
         feature = "input",
+        all(target_arch = "x86_64", feature = "kvm"),
         feature = "net",
         feature = "usb"
     ))]
@@ -78,8 +79,8 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
-    /// Casts the device operations to a [`Pollable`].
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    /// Casts the device operations to a [`Readiness`].
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         None
     }
 
@@ -116,32 +117,12 @@ pub trait DeviceDriver: Send + Sync {
     fn close(&self, _exclusive: bool) {}
 }
 
-impl Pollable for dyn DeviceDriver {
-    fn poll(&self) -> IoEvents {
-        if let Some(pollable) = self.as_pollable() {
-            pollable.poll()
+impl Readiness for dyn DeviceDriver {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        if let Some(source) = self.as_readiness() {
+            source.poll_ready(q)
         } else {
             IoEvents::IN | IoEvents::OUT
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(pollable) = self.as_pollable() {
-            unsafe { pollable.register_shared(sink, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(pollable) = self.as_pollable() {
-            unsafe { pollable.register_exclusive(sink, events) };
         }
     }
 }

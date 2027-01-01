@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -34,12 +35,17 @@ class MirroredPayloadTests(unittest.TestCase):
             benchmark.mkdir(parents=True)
             (smoke / "payload.sh").write_text("same\n", encoding="utf-8")
             (benchmark / "payload.sh").write_text("same\n", encoding="utf-8")
+            # Even byte-identical copies can drift. The benchmark owns the file.
+            self.assertTrue(check_mirrored_payload_consistency(root))
+            (smoke / "payload.sh").unlink()
+            (smoke / "payload.sh").symlink_to(os.path.relpath(benchmark / "payload.sh", smoke))
             self.assertEqual(check_mirrored_payload_consistency(root), [])
-            (benchmark / "payload.sh").write_text("changed\n", encoding="utf-8")
+            (benchmark / "payload.sh").unlink()
             errors = check_mirrored_payload_consistency(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("generated-case/payload.sh", errors[0])
 
+            (benchmark / "payload.sh").write_text("changed\n", encoding="utf-8")
             (smoke / "payload.sh").unlink()
             errors = check_mirrored_payload_consistency(root)
             self.assertEqual(len(errors), 1)
@@ -52,9 +58,8 @@ class MirroredPayloadTests(unittest.TestCase):
             benchmark = root / "tests/benchmarks/starry/generated-case"
             smoke.mkdir(parents=True)
             benchmark.mkdir(parents=True)
-            (smoke / "build-x86_64-unknown-none.toml").write_text(
-                "features = []\n", encoding="utf-8"
-            )
+            build = "build-x86_64-unknown-none.toml"
+            (smoke / build).symlink_to(os.path.relpath(benchmark / build, smoke))
             (benchmark / "build-x86_64-unknown-none.toml").write_text(
                 "features = []\n", encoding="utf-8"
             )
@@ -64,7 +69,8 @@ class MirroredPayloadTests(unittest.TestCase):
             )
 
             self.assertEqual(check_mirrored_payload_consistency(root), [])
-            (benchmark / "build-x86_64-unknown-none.toml").write_text(
+            (smoke / build).unlink()
+            (smoke / build).write_text(
                 "features = ['changed']\n", encoding="utf-8"
             )
             errors = check_mirrored_payload_consistency(root)
@@ -262,6 +268,62 @@ class RunnerTrustTests(unittest.TestCase):
                     f"ENV:{xtask_bin}",
                 ],
             )
+
+    def test_comparison_groups_commands_and_propagates_failures(self) -> None:
+        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
+        script = workflow_step_script_in(workflow, "Run command")
+        commands = [
+            f"cargo xtask benchmark --os {os_name} --test uvc" for os_name in ("linux", "starry")
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cargo = root / "cargo"
+            cargo.write_text(
+                """#!/bin/bash
+set -eu
+if [[ "$4" == linux ]]; then
+  test ! -s "$TG_BENCH_BOARD_ID_FILE"
+  echo board-1 > "$TG_BENCH_BOARD_ID_FILE"
+else
+  test "$(cat "$TG_BENCH_BOARD_ID_FILE")" = board-1
+fi
+printf 'output=%s' "$4"
+if [[ "$4" == "$FAIL_OS" ]]; then exit 42; fi
+""",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            for failure in ("linux", "starry", ""):
+                with self.subTest(failure=failure):
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        env=dict(
+                            os.environ,
+                            PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                            RUNNER_TEMP=temporary,
+                            STARRY_COMPARISON="true",
+                            PERFORMANCE_REPORT="true",
+                            REUSABLE_COMMAND="\n".join(commands),
+                            FAIL_OS=failure,
+                            USE_XTASK_BIN="false",
+                            STARRY_QEMU="false",
+                            PREPARED_IMAGE="",
+                        ),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 42 if failure else 0, result)
+                    log = (root / "reusable-command.log").read_text(encoding="utf-8")
+                    expected = commands[:1] if failure == "linux" else commands
+                    self.assertEqual(
+                        [line for line in log.splitlines() if line.startswith("::group::")],
+                        [f"::group::{command}" for command in expected],
+                    )
+                    for command in expected:
+                        self.assertIn(
+                            f"::group::{command}\noutput={command.split()[4]}\n::endgroup::", log
+                        )
+                    self.assertFalse(list(root.glob("bench-board.*")))
 
 
 class NightlyResultPropagationTests(unittest.TestCase):
@@ -506,6 +568,43 @@ class CommandEnvironmentRoutingTests(unittest.TestCase):
                     result.stdout.splitlines(),
                     [expected.get(key, "") for key in tracked] + [wifi, wifi],
                 )
+
+
+class ReleaseRoutingTests(unittest.TestCase):
+    def test_development_does_not_attempt_publication(self):
+        checks = WORKSPACE_ROOT / ".github/ci/checks/static.toml"
+        for check in tomllib.loads(checks.read_text())["check"]:
+            self.assertNotIn("cargo publish", check["command"])
+            self.assertNotIn("release-plz", check["command"])
+
+        prepare = CI_WORKFLOW.with_name("release-pr.yml").read_text()
+        self.assertEqual(mapping_block(prepare, "on", 0).strip(), "workflow_dispatch:")
+        self.assertIn("github.ref == 'refs/heads/dev'", prepare)
+        self.assertIn("github.repository == 'rcore-os/tgoskits'", prepare)
+        self.assertIn("command: release-pr", prepare)
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", prepare)
+
+    def test_main_always_checks_the_merge_and_only_publishes_after_success(self):
+        workflow = CI_WORKFLOW.with_name("release-plz.yml").read_text()
+        events = mapping_block(workflow, "on", 0)
+        for event in ("push", "pull_request"):
+            trigger = mapping_block(events, event, 2)
+            self.assertEqual(list_items_in_order(trigger, "branches", 4), ["main"])
+            self.assertNotIn("paths", trigger)
+        self.assertNotIn("workflow_dispatch", events)
+        check = mapping_block(workflow, "preflight", 2)
+        self.assertIn("tools/ci/check_release.py", check)
+        self.assertIn("cargo publish --workspace --dry-run --no-verify", check)
+        self.assertIn("dry_run: true", check)
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", check)
+        self.assertNotIn(": write", check)
+        publish = mapping_block(workflow, "publish", 2)
+        self.assertIn("needs: preflight", publish)
+        self.assertIn("github.event_name == 'push'", publish)
+        self.assertIn("github.ref == 'refs/heads/main'", publish)
+        self.assertIn("github.repository == 'rcore-os/tgoskits'", publish)
+        self.assertIn("CARGO_REGISTRY_TOKEN", publish)
+        self.assertNotIn("always()", publish)
 
 
 class DuplicateEventRoutingTests(unittest.TestCase):

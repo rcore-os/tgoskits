@@ -305,7 +305,7 @@ impl FileTable {
     }
 
     #[inline]
-    pub(super) fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.storage.capacity()
     }
 
@@ -1035,7 +1035,7 @@ pub(super) mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+    use axpoll::{IoEvents, Query, Readiness};
 
     use super::{
         FileTable, INITIAL_CAPACITY, RANGE_SLOT_BUDGET, RANGE_WORD_BUDGET, clone_file_table,
@@ -1124,16 +1124,9 @@ pub(super) mod tests {
         tag: usize,
     }
 
-    impl Pollable for DummyFile {
-        fn poll(&self) -> IoEvents {
+    impl Readiness for DummyFile {
+        fn poll_ready(&self, _: &mut Query<'_>) -> IoEvents {
             IoEvents::empty()
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 
