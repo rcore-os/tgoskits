@@ -15,13 +15,31 @@ use test_helpers::{
     shared_backing, shared_backing_segments,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Descriptor {
     addr: u64,
     len: u32,
     flags: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Descriptor>() == 16);
+    assert!(align_of::<Descriptor>() == 8);
+    assert!(offset_of!(Descriptor, addr) == 0);
+    assert!(offset_of!(Descriptor, len) == 8);
+    assert!(offset_of!(Descriptor, flags) == 12);
+};
+
+const _: () = {
+    assert_dma_pod::<Descriptor>();
+    assert_dma_pod::<[u8; 3]>();
+    assert_dma_pod::<[u8; 48]>();
+    assert_dma_pod::<[Descriptor; 3]>();
+};
+
+const fn assert_dma_pod<T: dma_api::DmaPod>() {}
 
 fn device(dma_mask: u64, coherency: DmaCoherency, op: &'static dyn DmaOp) -> DeviceDma {
     DeviceDma::new(

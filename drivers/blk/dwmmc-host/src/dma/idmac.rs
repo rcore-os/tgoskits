@@ -53,13 +53,23 @@ pub const IDMAC_MAX_TRANSFER_SIZE: usize = (IDMAC_RING_DESC_COUNT - 1) * IDMAC_D
 pub const IDMAC_MAX_BLOCKS: u32 = (IDMAC_MAX_TRANSFER_SIZE / BLOCK_SIZE) as u32;
 
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IdmacDesc {
     pub(super) des0: u32,
     pub(super) des1: u32,
     pub(super) des2: u32,
     pub(super) des3: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<IdmacDesc>() == 16);
+    assert!(align_of::<IdmacDesc>() == 16);
+    assert!(offset_of!(IdmacDesc, des0) == 0);
+    assert!(offset_of!(IdmacDesc, des1) == 4);
+    assert!(offset_of!(IdmacDesc, des2) == 8);
+    assert!(offset_of!(IdmacDesc, des3) == 12);
+};
 
 pub(crate) struct IdmacRing {
     descriptors: CoherentArray<IdmacDesc>,

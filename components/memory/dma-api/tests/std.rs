@@ -338,13 +338,22 @@ fn device(dma_mask: u64, coherency: DmaCoherency, op: &'static dyn DmaOp) -> Dev
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Descriptor {
     addr: u64,
     len: u32,
     flags: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Descriptor>() == 16);
+    assert!(align_of::<Descriptor>() == 8);
+    assert!(offset_of!(Descriptor, addr) == 0);
+    assert!(offset_of!(Descriptor, len) == 8);
+    assert!(offset_of!(Descriptor, flags) == 12);
+};
 
 #[test]
 fn dma_api_coherent_bounce_copies_without_cache_maintenance() {

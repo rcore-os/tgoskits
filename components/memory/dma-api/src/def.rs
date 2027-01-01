@@ -350,14 +350,12 @@ pub enum DmaError {
 
 /// Marker for plain data that can be safely stored in typed DMA buffers.
 ///
-/// # Safety
-///
-/// Implementors must be `Copy`, have no invalid all-zero bit pattern, and must
-/// not own resources or references whose validity can be broken by raw device
-/// writes.
-pub unsafe trait DmaPod: Copy {}
-
-unsafe impl<T: Copy> DmaPod for T {}
+/// Re-exports [`bytemuck::Pod`] so implementors must have no implicit padding,
+/// allow all-zero initialization, and remain valid for any raw byte pattern
+/// written by a device. `Copy` alone does not prove these properties.
+pub use bytemuck::Pod as DmaPod;
+/// Marker for types whose all-zero byte pattern is a valid value.
+pub use bytemuck::Zeroable;
 
 /// Storage that only the DMA backend which created it may release.
 ///

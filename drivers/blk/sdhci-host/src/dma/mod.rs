@@ -52,7 +52,7 @@ mod request;
 ///   4      address[31:0]
 /// ```
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Adma2Desc32 {
     attr: u16,
     length: u16,
@@ -61,13 +61,29 @@ pub(crate) struct Adma2Desc32 {
 
 /// 96-bit ADMA2 descriptor used for 64-bit system addresses in pre-v4 mode.
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Adma2Desc64 {
     attr: u16,
     length: u16,
     address_low: u32,
     address_high: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Adma2Desc32>() == 8);
+    assert!(align_of::<Adma2Desc32>() == 4);
+    assert!(offset_of!(Adma2Desc32, attr) == 0);
+    assert!(offset_of!(Adma2Desc32, length) == 2);
+    assert!(offset_of!(Adma2Desc32, address) == 4);
+
+    assert!(size_of::<Adma2Desc64>() == 12);
+    assert!(align_of::<Adma2Desc64>() == 4);
+    assert!(offset_of!(Adma2Desc64, attr) == 0);
+    assert!(offset_of!(Adma2Desc64, length) == 2);
+    assert!(offset_of!(Adma2Desc64, address_low) == 4);
+    assert!(offset_of!(Adma2Desc64, address_high) == 8);
+};
 
 /// The controller only reads the table. The depth-one queue permits the CPU
 /// to rewrite it after completion or quiescence, then publish the complete
