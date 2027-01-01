@@ -110,6 +110,8 @@ pub struct PciIommuRoute {
     pub provider: crate::DeviceId,
     /// IOMMU stream ID associated with the endpoint's requester ID.
     pub stream_id: StreamId,
+    /// Inclusive address limit imposed upstream of the translation domain.
+    pub dma_mask: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,7 +453,12 @@ impl PcieEnumterator {
         let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth, &bridges);
 
         let mut endpoint = EndpointRc::new(endpoint);
-        if iommu_map.is_some() {
+        let acpi = if route.root().fdt_node().is_none() {
+            super::acpi::try_system()
+        } else {
+            None
+        };
+        if iommu_map.is_some() || acpi.is_some() {
             // No endpoint may keep firmware-enabled bus mastering while its
             // requester ID is still being resolved or its stream is attached.
             endpoint.update_command(|mut command| {
@@ -459,6 +466,7 @@ impl PcieEnumterator {
                 command
             });
         }
+        let mut dma_coherent = dma_coherent;
         let iommu = match iommu_map {
             Some(map) => {
                 let rid = (u16::from(address.bus()) << 8)
@@ -480,12 +488,22 @@ impl PcieEnumterator {
                     Some(PciIommuRoute {
                         provider,
                         stream_id: StreamId(target.stream_id),
+                        dma_mask: u64::MAX,
                     })
                 } else {
                     None
                 }
             }
-            None => None,
+            None => match acpi {
+                Some(system) => {
+                    let bound = acpi_iommu_route(system, address, &bridges)?;
+                    if let Some((_, coherent)) = bound {
+                        dma_coherent = coherent;
+                    }
+                    bound.map(|(route, _)| route)
+                }
+                None => None,
+            },
         };
 
         if let Some(route) = iommu
@@ -557,6 +575,34 @@ impl PcieEnumterator {
 
         Ok(())
     }
+}
+
+fn acpi_iommu_route(
+    system: &super::acpi::System,
+    address: PciAddress,
+    bridges: &[PciAddress],
+) -> Result<Option<(PciIommuRoute, bool)>, OnProbeError> {
+    let Some(route) = system.pci_smmuv3_route(address, bridges)? else {
+        return Ok(None);
+    };
+    let config = system.pci_dma_config(address, bridges)?;
+    if config.coherent.is_some_and(|cca| cca != route.coherent_dma) {
+        return Err(OnProbeError::other(format!("PCI {address}: _CCA conflicts with IORT coherency")));
+    }
+    if config.ranges.is_some() {
+        return Err(OnProbeError::Unsupported("SMMUv3 does not support composing a separate _DMA window with IOVA mappings"));
+    }
+    let resource = super::acpi::AcpiResourceAddress::memory(route.base_address);
+    let provider = system.resource_address_to_device_id(resource).ok_or_else(|| {
+        OnProbeError::other(format!("PCI {address}: IORT SMMUv3 provider unavailable"))
+    })?;
+    // The parser rejects missing limits and widths outside 1..=64.
+    let route_info = PciIommuRoute {
+        provider,
+        stream_id: StreamId(route.stream_id),
+        dma_mask: u64::MAX >> (64 - route.address_bits),
+    };
+    Ok(Some((route_info, route.coherent_dma)))
 }
 
 fn validate_bridge_path(
