@@ -10,8 +10,8 @@ use intrusive_collections::{
 use super::{WaitOrder, registration::WaitRegistration};
 use crate::thread::SchedulingUrgency;
 
-intrusive_adapter!(Arrival = Arc<WaitRegistration>: WaitRegistration { arrival: LinkedListAtomicLink });
-intrusive_adapter!(Priority = Arc<WaitRegistration>: WaitRegistration { priority: RBTreeAtomicLink });
+intrusive_adapter!(Arrival = Arc<WaitRegistration>: WaitRegistration { arrival => LinkedListAtomicLink });
+intrusive_adapter!(Priority = Arc<WaitRegistration>: WaitRegistration { priority => RBTreeAtomicLink });
 
 type Key = (SchedulingUrgency, u64);
 

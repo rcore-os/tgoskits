@@ -34,15 +34,14 @@ struct HostDma;
 
 static LIVE_DMA: Mutex<BTreeMap<PhysAddr, usize>> = Mutex::new(BTreeMap::new());
 
+fn page_layout(pages: usize) -> Layout {
+    Layout::from_size_align(pages * virtio_drivers::PAGE_SIZE, virtio_drivers::PAGE_SIZE).unwrap()
+}
+
 // SAFETY: Test DMA uses host pointers as bus addresses. Allocations are aligned and
 // zeroed, and the device simulator accesses them synchronously through the ring.
 unsafe impl Hal for HostDma {
-    fn dma_alloc(
-        pages: usize,
-        _: BufferDirection,
-        access_platform: bool,
-    ) -> (PhysAddr, NonNull<u8>) {
-        assert!(!access_platform);
+    fn dma_alloc(pages: usize, _: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         // SAFETY: Each nonzero page count produces a valid host allocation layout.
         let ptr = unsafe { alloc_zeroed(page_layout(pages)) };
         let phys = ptr as PhysAddr;
@@ -50,13 +49,7 @@ unsafe impl Hal for HostDma {
         (phys, NonNull::new(ptr).unwrap())
     }
 
-    unsafe fn dma_dealloc(
-        phys: PhysAddr,
-        ptr: NonNull<u8>,
-        pages: usize,
-        access_platform: bool,
-    ) -> i32 {
-        assert!(!access_platform);
+    unsafe fn dma_dealloc(phys: PhysAddr, ptr: NonNull<u8>, pages: usize) -> i32 {
         assert_eq!(LIVE_DMA.lock().unwrap().remove(&phys), Some(pages));
         // SAFETY: The queue passes the original pointer and page count after reset.
         unsafe { dealloc(ptr.as_ptr(), page_layout(pages)) };
@@ -67,17 +60,13 @@ unsafe impl Hal for HostDma {
         unreachable!("fake transport has no MMIO")
     }
 
-    unsafe fn share(_: NonNull<[u8]>, _: BufferDirection, _: bool) -> PhysAddr {
+    unsafe fn share(_: NonNull<[u8]>, _: BufferDirection) -> PhysAddr {
         unreachable!("coherent queue never shares arbitrary buffers")
     }
 
-    unsafe fn unshare(_: PhysAddr, _: NonNull<[u8]>, _: BufferDirection, _: bool) {
+    unsafe fn unshare(_: PhysAddr, _: NonNull<[u8]>, _: BufferDirection) {
         unreachable!("coherent queue never shares arbitrary buffers")
     }
-}
-
-fn page_layout(pages: usize) -> Layout {
-    Layout::from_size_align(pages * virtio_drivers::PAGE_SIZE, virtio_drivers::PAGE_SIZE).unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -561,7 +550,7 @@ fn dropping_irq_masks_intx_and_unconfirmed_reset_quarantines_all_dma() {
             .expect("DMA escaped quarantine");
         // SAFETY: No real device exists, and the fake will make no more DMA accesses.
         // Reclaim the deliberately quarantined test allocation after observing it.
-        unsafe { HostDma::dma_dealloc(phys, NonNull::new(phys as *mut u8).unwrap(), pages, false) };
+        unsafe { HostDma::dma_dealloc(phys, NonNull::new(phys as *mut u8).unwrap(), pages) };
     }
 }
 

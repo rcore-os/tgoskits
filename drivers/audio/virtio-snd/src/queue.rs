@@ -29,6 +29,43 @@ struct Dma<H: Hal> {
     hal: core::marker::PhantomData<fn() -> H>,
 }
 
+// SAFETY: A DMA allocation is uniquely owned and accessed only by its queue owner and device.
+// Hal deallocation is valid on any CPU to which the queue owner may move.
+unsafe impl<H: Hal> Send for Dma<H> {}
+
+impl<H: Hal> Dma<H> {
+    fn new(pages: usize) -> Result<Self, Error> {
+        let (phys, virt) = H::dma_alloc(pages, BufferDirection::Both);
+        if phys == 0 {
+            return Err(Error::NoMemory);
+        }
+        Ok(Self {
+            phys,
+            virt,
+            pages,
+            hal: core::marker::PhantomData,
+        })
+    }
+
+    fn paddr(&self) -> PhysAddr {
+        self.phys
+    }
+
+    fn vaddr(&self, offset: usize) -> NonNull<u8> {
+        assert!(offset < self.pages * SLOT_BYTES);
+        // SAFETY: The offset lies within the live, non-null DMA allocation.
+        unsafe { self.virt.add(offset) }
+    }
+}
+
+impl<H: Hal> Drop for Dma<H> {
+    fn drop(&mut self) {
+        // SAFETY: This allocation has not been exposed, or device reset was confirmed.
+        // The values are exactly those returned by the corresponding allocation.
+        unsafe { H::dma_dealloc(self.phys, self.virt, self.pages) };
+    }
+}
+
 pub(crate) struct Addresses {
     pub desc: PhysAddr,
     pub avail: PhysAddr,
@@ -251,44 +288,6 @@ impl<H: Hal, L: AudioLocks> Drop for Queue<H, L> {
             // no other owner can access this queue. Drop the allocation exactly once.
             unsafe { ManuallyDrop::drop(&mut self.dma) };
         }
-    }
-}
-
-// SAFETY: A DMA allocation is uniquely owned and accessed only by its queue owner and device.
-// Hal deallocation is valid on any CPU to which the queue owner may move.
-unsafe impl<H: Hal> Send for Dma<H> {}
-
-impl<H: Hal> Dma<H> {
-    fn new(pages: usize) -> Result<Self, Error> {
-        // TaskTransport rejects ACCESS_PLATFORM before any queue is allocated.
-        let (phys, virt) = H::dma_alloc(pages, BufferDirection::Both, false);
-        if phys == 0 {
-            return Err(Error::NoMemory);
-        }
-        Ok(Self {
-            phys,
-            virt,
-            pages,
-            hal: core::marker::PhantomData,
-        })
-    }
-
-    fn paddr(&self) -> PhysAddr {
-        self.phys
-    }
-
-    fn vaddr(&self, offset: usize) -> NonNull<u8> {
-        assert!(offset < self.pages * SLOT_BYTES);
-        // SAFETY: The offset lies within the live, non-null DMA allocation.
-        unsafe { self.virt.add(offset) }
-    }
-}
-
-impl<H: Hal> Drop for Dma<H> {
-    fn drop(&mut self) {
-        // SAFETY: This allocation has not been exposed, or device reset was confirmed.
-        // The values and platform-access mode match the corresponding allocation.
-        unsafe { H::dma_dealloc(self.phys, self.virt, self.pages, false) };
     }
 }
 

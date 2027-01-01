@@ -43,7 +43,7 @@ pub(crate) struct Config {
 /// (`virtgpu_drv.c`).
 pub(crate) const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 
-virtio_drivers::feature_bitflag! {
+bitflags! {
     /// Device feature bits used by this driver.
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub(crate) struct Features: u64 {
@@ -58,6 +58,11 @@ virtio_drivers::feature_bitflag! {
         /// RESOURCE_BLOB): blob sizes and MAP_BLOB offsets must be
         /// multiples of the advertised value.
         const BLOB_ALIGNMENT = 1 << 5;
+
+        const RING_INDIRECT_DESC = 1 << 28;
+        const RING_EVENT_IDX = 1 << 29;
+        const VERSION_1 = 1 << 32;
+        const ACCESS_PLATFORM = 1 << 33;
     }
 }
 

@@ -78,7 +78,7 @@ const HEADER_LEN_MAX: usize = HEADER_LEN_MODERN;
 const FEATURE_MAC: u64 = 1 << 5;
 
 /// `VIRTIO_F_VERSION_1`, the feature a modern transport has to offer.
-const FEATURE_VERSION_1: u64 = virtio_drivers::device::common::Feature::VERSION_1.bits();
+const FEATURE_VERSION_1: u64 = 1 << 32;
 
 /// Use the platform DMA domain when required by the transport.
 const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | super::FEATURE_ACCESS_PLATFORM;
