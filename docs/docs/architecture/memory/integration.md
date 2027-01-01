@@ -70,12 +70,12 @@ runtime page-fault handler 先诊断 kernel stack guard，再把其他 fault 交
 
 ### 2.2 DMA 与驱动
 
-启用相应设备能力时，`ax-runtime` 提供 Klib 回调，`axklib::dma::KlibDma` 把 `DeviceDma` allocation 接到 `ax-alloc`。
+启用相应设备能力时，`ax-runtime` 提供 Klib 回调，`ax-driver` 按请求者绑定 `DeviceDma`。直连后端通过 `axklib::dma::bind_direct` 接入实际窗口和 `ax-alloc`。
 
 | 层 | ArceOS 职责 |
 | --- | --- |
-| `ax-runtime` | mask → 普通/DMA32 页入口、cache/页表项/虚拟地址平台回调 |
-| `axklib` | 实现 `DmaOp`、coherent mapping/cache policy、bounce buffer |
+| `ax-runtime` | 非缓存页分配、缓存维护、页表项和虚拟地址平台回调 |
+| `axklib` | 按窗口规划页分配并管理非缓存映射、缓存操作和中转页 |
 | `dma-api` | 验证 constraints、资源获取即初始化与 ownership transition |
 | driver | 持有 owner、预分配 ring、在正确时机 sync/quiesce |
 
@@ -188,7 +188,7 @@ Starry 和 hypervisor 在同一底座上增加所需策略，不迫使嵌入式�
 | --- | --- | --- |
 | Starry default | Linux 虚拟内存区域、常驻内存集大小、写时复制、proc/sys 展示、注册 page-cache reclaim | allocator 不在锁内回收，重试有界 |
 | Axvisor | `stage2`、`axaddrspace`、显式 Guest RAM | Host allocator 仍为 `ax-alloc` |
-| 混合 Host + device | `dma-api` 与实际 driver | 输入输出内存管理单元未实现时保持 identity/bypass domain |
+| 混合 Host + device | `dma-api` 与实际 driver | 只有证实直连或旁路时才使用直连窗口，必需的转换不可用时拒绝绑定 |
 
 关闭 Starry 或 Stage-2 后，对应代码和静态状态应由编译裁剪，不应通过 always-on registry 保留。尚无消费者的 reserve 和通用 hard-实时 guard 不进入当前实现。
 
@@ -273,14 +273,14 @@ flowchart LR
 
 ### 6.4 设备分配路径
 
-驱动请求 16 KiB coherent buffer时不直接依赖 `ax-alloc`。`DeviceDma` 校验 device约束，`KlibDma` 把地址 mask、两侧对齐和用量描述成一条 `PageRequest` 并切换 cache policy。
+以直连设备申请 16 KiB 一致性缓冲区为例，驱动不直接依赖 `ax-alloc`。`DeviceDma` 校验约束，`DirectPagePlan` 根据窗口偏移、含尾地址上限、边界和两侧对齐生成候选 `PageRequest`。分配后仍要验证整段设备地址。
 
 ```text
 portable driver
   -> DeviceDma::coherent_array_zero_with_align
   -> dma-api DmaAllocation owner
-  -> axklib::dma::KlibDma
-  -> ax-alloc PageRequest(count=4, placement=Within(mask), UsageKind::Dma)
+  -> axklib::dma::DirectPagePlan
+  -> ax-alloc PageRequest(count=4, placement=Within(physical_window), UsageKind::Dma)
   -> ax-alloc OwnedPages + PageSegment（物理与虚拟地址来自同一次分配）
 ```
 

@@ -78,18 +78,15 @@ flowchart LR
 3. 设备地址、对齐、边界、单段长度和段数限制。
 
 ```rust
-let info = DmaDeviceInfo::new(
-    DmaDomainId::Direct,
-    DmaCoherency::NonCoherent,
-    DmaConstraints::new(u32::MAX as u64)
-        .with_align(64)
-        .with_boundary(0x1_0000)
-        .with_max_segment_size(0x4000),
-);
-let dma = DeviceDma::new(info, axklib::dma::op());
+// The controller can encode 32-bit addresses and 16 KiB segments.
+let constraints = DmaConstraints::new(u32::MAX as u64)
+    .with_align(64)
+    .with_boundary(0x1_0000)
+    .with_max_segment_size(0x4000);
+let dma = ax_driver::fdt_device_dma(info, constraints)?;
 ```
 
-`DeviceDma` 只接受完整描述和系统实现，不再接受一组容易错位的零散参数。块设备队列也直接携带同一个 `DmaDeviceInfo`，文件系统不再把设备域、一致性和地址限制重新拼装一遍。
+这里的 `info` 来自实际 DMA 主设备的 FDT 探测回调。ACPI 平台设备使用 `ax_driver::acpi_device_dma`，PCI 设备使用枚举时的主桥、桥路径和端点地址。控制器能力应优先从硬件读取；示例中的限制只用于说明。队列和注册入口共用同一份 `DeviceDma`，只按硬件限制收窄，不分别创建。
 
 ### 4.1 地址空间只有两种明确情况
 
@@ -241,7 +238,7 @@ stateDiagram-v2
 
 - 删除 `DeviceDma::new_legacy`。
 - 删除 `DmaDomainId::legacy_global` 和数字零自动回退。
-- 删除 `axklib::dma::device_with_mask`，改为传入完整设备描述。
+- 删除 `axklib::dma::device_with_mask`、`device` 和 `op`，改为从探测结果绑定。
 - 删除公开的 `sync_for_device`、`sync_for_cpu` 及仅转调的整块别名。
 - `DmaAllocHandle` 只保留一个构造入口，明确给出处理器访问地址、分配器释放地址和设备地址。
 - 块设备队列只保存一个 `DmaDeviceInfo`，不再复制其中字段。
