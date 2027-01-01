@@ -370,6 +370,7 @@ impl LegacyIrq {
 
 #[derive(Clone)]
 struct LegacyIrqRoute {
+    segment: u16,
     bus_start: u8,
     bus_end: u8,
     irqs: ArrayVec<LegacyIrq, PCI_INTX_LINES>,
@@ -381,10 +382,15 @@ impl LegacyIrqRoute {
         for irq in irq_list.iter().take(PCI_INTX_LINES) {
             irqs.push(LegacyIrq::try_legacy(*irq)?).ok()?;
         }
-        Self::from_legacy_irqs(bus_start, bus_end, &irqs)
+        Self::from_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn from_legacy_irqs(bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> Option<Self> {
+    fn from_legacy_irqs(
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> Option<Self> {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
         if irq_count == 0 {
             return None;
@@ -395,6 +401,7 @@ impl LegacyIrqRoute {
             irqs.push(irq.clone()).ok()?;
         }
         Some(Self {
+            segment,
             bus_start,
             bus_end,
             irqs,
@@ -411,19 +418,27 @@ impl LegacyIrqRoute {
                 return false;
             }
         }
-        self.matches_legacy_irqs(bus_start, bus_end, &irqs)
+        self.matches_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn matches_legacy_irqs(&self, bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> bool {
+    fn matches_legacy_irqs(
+        &self,
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> bool {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
-        self.bus_start == bus_start
+        self.segment == segment
+            && self.bus_start == bus_start
             && self.bus_end == bus_end
             && self.irqs.len() == irq_count
             && self.irqs.iter().eq(irq_list[..irq_count].iter())
     }
     fn native_binding_for(&self, info: PciInfo) -> Option<BindingIrq> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -443,7 +458,8 @@ impl LegacyIrqRoute {
 
     fn irq_for(&self, info: PciInfo) -> Option<usize> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -1412,24 +1428,36 @@ pub fn register_native_legacy_irq_route(
     irq: BindingIrq,
     raw_irq: Option<usize>,
 ) {
+    register_segment_legacy_irq_route(0, bus_start, bus_end, irq, raw_irq);
+}
+
+fn register_segment_legacy_irq_route(
+    segment: u16,
+    bus_start: u8,
+    bus_end: u8,
+    irq: BindingIrq,
+    raw_irq: Option<usize>,
+) {
     let irq = LegacyIrq::native(irq, raw_irq);
     let Some(route) =
-        LegacyIrqRoute::from_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq))
+        LegacyIrqRoute::from_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
     else {
         return;
     };
 
     let mut routes = raw_lock(&LEGACY_IRQ_ROUTES);
-    if routes
-        .iter()
-        .any(|route| route.matches_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq)))
-    {
+    if routes.iter().any(|route| {
+        route.matches_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
+    }) {
         return;
     }
     if routes.push(route).is_err() {
         log::warn!("too many PCIe native legacy IRQ routes; dropping IRQ {irq:?}");
     } else {
-        log::info!("PCIe native legacy IRQ route: logical bus {bus_start}..={bus_end} -> {irq:?}");
+        log::info!(
+            "PCIe native legacy IRQ route: segment {segment}, bus {bus_start}..={bus_end} -> \
+             {irq:?}"
+        );
     }
 }
 

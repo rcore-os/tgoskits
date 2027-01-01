@@ -639,6 +639,36 @@ mod tests {
     }
 
     #[test]
+    fn host_lookup_checks_domain_as_well_as_firmware_bus() {
+        use rdrive::probe::pci::PciInfo;
+
+        let fdt = Fdt::from_bytes(include_bytes!(
+            "../../../../../platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.\
+             dtb"
+        ))
+        .unwrap();
+        let lookup = |segment, bus| {
+            super::super::pci_host_for_endpoint(
+                &fdt,
+                PciInfo {
+                    address: PciAddress::new(segment, bus, 0, 0),
+                    interrupt_pin: 1,
+                    interrupt_line: 0,
+                    intx_route: None,
+                    dma_coherent: false,
+                    iommu: None,
+                },
+            )
+        };
+        assert!(lookup(3, 0x31).is_ok());
+        assert!(lookup(4, 0x41).is_ok());
+        // A controller-local bus or the other controller's domain must
+        // never select a different root's DMA / interrupt translation.
+        assert!(lookup(3, 1).is_err());
+        assert!(lookup(4, 0x31).is_err());
+    }
+
+    #[test]
     fn match_route_nodes_handles_bridged_and_nodeless_endpoints() {
         let mut fdt = Fdt::new();
         let root_id = fdt.add_node(fdt.root_id(), Node::new("pcie@0"));

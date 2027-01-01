@@ -56,7 +56,48 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .ok_or_else(|| OnProbeError::other("PCIe controller has no regs"))?;
     let mmio_base = reg.address as usize;
     let mmio_size = reg.size.unwrap_or(0x1000) as usize;
-    let (bus_start, bus_end) = match node.bus_range() {
+    let segment = pci_segment(info.node)?;
+    let (bus_start, bus_end) = pci_bus_range(node.bus_range())?;
+    let driver = pcie::PcieGeneric::new(mmio_base, mmio_size, axklib::mmio::op())
+        .and_then(|driver| driver.with_bus_range(bus_start, bus_end))
+        .map_err(|e| OnProbeError::other(format!("failed to create PCIe controller: {e:?}")))?;
+    let mut drv = PcieController::new(driver);
+    drv.set_segment(segment);
+    drv.set_bus_range(bus_start, bus_end);
+    drv.set_dma_coherent(matches!(
+        dma_coherency_from_fdt(&info)?,
+        dma_api::DmaCoherency::Coherent
+    ));
+    if let Some(map) = pci_iommu_map(&info)? {
+        drv.set_iommu_map(map);
+    }
+
+    for range in node.ranges().unwrap_or_default() {
+        debug!("pcie range {range:?}");
+        set_pcie_mem_range(&mut drv, &range);
+    }
+    register_fdt_legacy_irq(&info, &drv);
+
+    plat_dev.register_pcie(drv);
+
+    Ok(())
+}
+
+fn pci_segment(node: NodeType<'_>) -> Result<u16, OnProbeError> {
+    let Some(property) = node.as_node().get_property("linux,pci-domain") else {
+        return Ok(0);
+    };
+    let bytes: [u8; 4] = property
+        .data
+        .as_slice()
+        .try_into()
+        .map_err(|_| OnProbeError::other("invalid PCI domain length"))?;
+    u16::try_from(u32::from_be_bytes(bytes))
+        .map_err(|_| OnProbeError::other("PCI domain exceeds u16"))
+}
+
+fn pci_bus_range(range: Option<core::ops::Range<u32>>) -> Result<(u8, u8), OnProbeError> {
+    Ok(match range {
         Some(range) => {
             if range.start > range.end {
                 return Err(OnProbeError::other(format!(
@@ -76,34 +117,7 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             (start, end)
         }
         None => (0, u8::MAX),
-    };
-    let driver = pcie::PcieGeneric::new(mmio_base, mmio_size, axklib::mmio::op())
-        .and_then(|driver| driver.with_bus_range(bus_start, bus_end))
-        .map_err(|e| OnProbeError::other(format!("failed to create PCIe controller: {e:?}")))?;
-    let mut drv = PcieController::new(driver);
-    drv.set_bus_range(bus_start, bus_end);
-    drv.set_dma_coherent(matches!(
-        dma_coherency_from_fdt(&info)?,
-        dma_api::DmaCoherency::Coherent
-    ));
-    if let Some(map) = pci_iommu_map(&info)? {
-        drv.set_iommu_map(map);
-    }
-
-    for range in node.ranges().unwrap_or_default() {
-        debug!("pcie range {range:?}");
-        set_pcie_mem_range(&mut drv, &range);
-    }
-    let logical_bus_end = regs
-        .iter()
-        .map(|reg| reg.child_bus_address as u8)
-        .max()
-        .unwrap_or(0);
-    register_fdt_legacy_irq(&info, logical_bus_end);
-
-    plat_dev.register_pcie(drv);
-
-    Ok(())
+    })
 }
 
 fn pci_iommu_map(info: &FdtInfo<'_>) -> Result<Option<PciIommuMap>, OnProbeError> {
@@ -201,7 +215,7 @@ pub(super) fn set_pcie_mem_range(drv: &mut PcieController, range: &PciRange) {
     }
 }
 
-pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
+pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, controller: &PcieController) {
     let Some(interrupt) = info
         .interrupts()
         .into_iter()
@@ -236,9 +250,11 @@ pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
         .translate_fdt(&interrupt.specifier)
         .map(|translation| translation.id)
         .ok();
-    super::register_native_legacy_irq_route(
-        0,
-        logical_bus_end,
+    let (start, end) = controller.bus_range();
+    super::register_segment_legacy_irq_route(
+        controller.segment(),
+        start,
+        end,
         BindingIrq::fdt_interrupt_with_controller(parent, interrupt.specifier),
         irq.and_then(axklib::irq::legacy_irq_raw),
     );
@@ -263,6 +279,9 @@ pub(super) fn pci_host_for_endpoint(
         let NodeType::Pci(pci) = node else {
             continue;
         };
+        if pci_segment(node)? != info.address.segment() {
+            continue;
+        }
         match pci.bus_range() {
             // fdt-edit preserves the two firmware cells as `start..end`, but
             // the DT bus-range upper cell is inclusive. Do not use
