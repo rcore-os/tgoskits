@@ -43,6 +43,14 @@ mod user_wait;
 use alloc::sync::Arc;
 use core::any::Any;
 
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+pub(crate) use process_ptrace::{
+    PtraceSinglestepBreakpoint, PtraceSinglestepMappingId, PtraceSinglestepState,
+};
 pub(crate) use process_ptrace::{
     InitialPtraceStop, PtraceAccessMode, PtraceAttachMode, PtraceRelationToken, PtraceResumeMode,
     PtraceStopCommit, PtraceStopKind, PtraceStopSnapshot,

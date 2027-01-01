@@ -18,7 +18,9 @@ use ax_mm::paging::MappingFlags;
     target_arch = "aarch64",
     target_arch = "loongarch64"
 ))]
-use crate::task::PtraceStopFpData;
+use crate::task::{
+    PtraceSinglestepBreakpoint, PtraceSinglestepMappingId, PtraceSinglestepState, PtraceStopFpData,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::task::PtraceStopFpData;
 use crate::{
@@ -106,17 +108,17 @@ const LOONGARCH_BREAK_INSN: u32 = 0x002a0000;
 #[cfg(target_arch = "riscv64")]
 pub(crate) const SINGLESTEP_BREAKPOINT_INSN: usize = EBREAK_INSN as usize;
 #[cfg(target_arch = "riscv64")]
-const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u16>();
+pub(crate) const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u16>();
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) const SINGLESTEP_BREAKPOINT_INSN: usize = AARCH64_BRK_INSN as usize;
 #[cfg(target_arch = "aarch64")]
-const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u32>();
+pub(crate) const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u32>();
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) const SINGLESTEP_BREAKPOINT_INSN: usize = LOONGARCH_BREAK_INSN as usize;
 #[cfg(target_arch = "loongarch64")]
-const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u32>();
+pub(crate) const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u32>();
 
 #[cfg(target_arch = "riscv64")]
 type ArchUserRegs = RiscvUserRegs;
@@ -1740,12 +1742,153 @@ enum SinglestepReleaseOutcome {
     RestoreFailed,
 }
 
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+fn ptrace_singlestep_mapping_id_unlocked(
+    aspace: &AddrSpace,
+    addr: usize,
+) -> Option<PtraceSinglestepMappingId> {
+    let start = VirtAddr::from_usize(addr);
+    let end_inclusive = VirtAddr::from_usize(addr.checked_add(SINGLESTEP_BREAKPOINT_LEN - 1)?);
+    let vma = aspace.find_area_snapshot(start)?;
+    if !vma.contains(end_inclusive) {
+        return None;
+    }
+    let intra_vma_offset = start.as_usize().checked_sub(vma.range.start.as_usize())?;
+    let source_offset = vma.source_offset.get().checked_add(intra_vma_offset)?;
+    Some(PtraceSinglestepMappingId {
+        space_id: aspace.address_space_id(),
+        mapping_id: vma.group.id,
+        source_offset,
+    })
+}
+
 /// Unified software single-step release path for re-setup, hit completion, and
 /// cancellation.
 ///
-/// Caller MUST hold `aspace` so holder inspection, instruction restoration,
-/// icache synchronization, and `ss_saved_insn` commit all serialize under the
-/// same `aspace -> ss_saved_insn` lock order as `ptrace_setup_singlestep`.
+/// Caller MUST hold `aspace` so mapping validation, holder inspection,
+/// instruction restoration, icache synchronization, and `ss_saved_insn` commit
+/// all serialize under the same `aspace -> ss_saved_insn` lock order as
+/// `ptrace_setup_singlestep`.
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+fn release_singlestep_breakpoint_with(
+    tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    tid: TidNumber,
+    expected_ip: Option<usize>,
+    mut write_insn: impl FnMut(&mut AddrSpace, usize, usize) -> StarryResult,
+    mut sync_text: impl FnMut(&AddrSpace, usize) -> StarryResult,
+) -> SinglestepReleaseOutcome {
+    let Some(record) =
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| saved_insns.get(&tid).copied())
+    else {
+        return SinglestepReleaseOutcome::NotMatched;
+    };
+    if expected_ip.is_some_and(|ip| ip != record.addr) {
+        return SinglestepReleaseOutcome::NotMatched;
+    }
+
+    // Validate the MM mapping identity under the address-space lock so unmap,
+    // MAP_FIXED replacement, mremap, or address-space switch cannot alias a
+    // stale record onto a new mapping at the same virtual address.
+    if ptrace_singlestep_mapping_id_unlocked(aspace, record.addr) != Some(record.mapping) {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            if saved_insns.get(&tid).copied() == Some(record) {
+                saved_insns.remove(&tid);
+            }
+        });
+        return if expected_ip.is_some() {
+            SinglestepReleaseOutcome::NotMatched
+        } else {
+            SinglestepReleaseOutcome::Released
+        };
+    }
+
+    match record.state {
+        PtraceSinglestepState::SyncPending => {
+            if sync_text(aspace, record.addr).is_err() {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+            tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                if saved_insns.get(&tid).copied() == Some(record) {
+                    saved_insns.remove(&tid);
+                }
+            });
+            SinglestepReleaseOutcome::Released
+        }
+        PtraceSinglestepState::Armed => {
+            let Ok(current_insn) = ptrace_read_singlestep_insn_unlocked(aspace, record.addr) else {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            };
+            if current_insn != SINGLESTEP_BREAKPOINT_INSN {
+                // Code within the same mapping was overwritten after the
+                // breakpoint was planted; drop our stale occupancy without
+                // clobbering the modified instruction.
+                tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                    if saved_insns.get(&tid).copied() == Some(record) {
+                        saved_insns.remove(&tid);
+                    }
+                });
+                return if expected_ip.is_some() {
+                    SinglestepReleaseOutcome::NotMatched
+                } else {
+                    SinglestepReleaseOutcome::Released
+                };
+            }
+
+            let shared = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                let shared = saved_insns.iter().any(|(&other_tid, other)| {
+                    other_tid != tid
+                        && other.addr == record.addr
+                        && other.mapping == record.mapping
+                        && other.state == PtraceSinglestepState::Armed
+                });
+                if shared {
+                    if saved_insns.get(&tid).copied() == Some(record) {
+                        saved_insns.remove(&tid);
+                    }
+                    return true;
+                }
+                false
+            });
+            if shared {
+                return SinglestepReleaseOutcome::Released;
+            }
+
+            if write_insn(aspace, record.addr, record.orig_insn).is_err() {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+            if sync_text(aspace, record.addr).is_err() {
+                // The original instruction is already written back; record
+                // `SyncPending` so later retries only retry icache sync and
+                // never overwrite subsequent code modifications.
+                tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                    if let Some(entry) = saved_insns.get_mut(&tid)
+                        && *entry == record
+                    {
+                        entry.state = PtraceSinglestepState::SyncPending;
+                    }
+                });
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+
+            tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                if saved_insns.get(&tid).copied() == Some(record) {
+                    saved_insns.remove(&tid);
+                }
+            });
+            SinglestepReleaseOutcome::Released
+        }
+    }
+}
+
 #[cfg(any(
     target_arch = "riscv64",
     target_arch = "aarch64",
@@ -1757,45 +1900,16 @@ fn release_singlestep_breakpoint_locked(
     tid: TidNumber,
     expected_ip: Option<usize>,
 ) -> SinglestepReleaseOutcome {
-    let restore_target = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
-        let Some(&(addr, orig_insn)) = saved_insns.get(&tid) else {
-            return Ok(SinglestepReleaseOutcome::NotMatched);
-        };
-        if expected_ip.is_some_and(|ip| ip != addr) {
-            return Ok(SinglestepReleaseOutcome::NotMatched);
-        }
-        let shared = saved_insns
-            .iter()
-            .any(|(&other_tid, &(other_addr, _))| other_tid != tid && other_addr == addr);
-        if shared {
-            saved_insns.remove(&tid);
-            return Ok(SinglestepReleaseOutcome::Released);
-        }
-        // Keep `tid`'s record intact until instruction restore and icache sync
-        // both succeed so failure preserves a retryable record.
-        Err((addr, orig_insn))
-    });
-
-    let (addr, orig_insn) = match restore_target {
-        Ok(outcome) => return outcome,
-        Err(target) => target,
-    };
-
-    let restored = ptrace_write_singlestep_insn_unlocked(aspace, addr, orig_insn).is_ok();
-    let synced = restored
-        && aspace
-            .sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
-            .is_ok();
-    if !synced {
-        return SinglestepReleaseOutcome::RestoreFailed;
-    }
-
-    tracee.with_ptrace_ss_saved_insns(|saved_insns| {
-        if saved_insns.get(&tid).copied() == Some((addr, orig_insn)) {
-            saved_insns.remove(&tid);
-        }
-    });
-    SinglestepReleaseOutcome::Released
+    release_singlestep_breakpoint_with(
+        tracee,
+        aspace,
+        tid,
+        expected_ip,
+        ptrace_write_singlestep_insn_unlocked,
+        |aspace, addr| {
+            aspace.sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
+        },
+    )
 }
 
 #[cfg(any(
@@ -1809,6 +1923,9 @@ pub fn ptrace_setup_singlestep(
     uctx: &mut ax_cpu::user::UserContext,
 ) {
     let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
         return;
     };
     let mut aspace = aspace.lock();
@@ -1822,28 +1939,46 @@ pub fn ptrace_setup_singlestep(
     let Some(next_insn_addr) = ptrace_singlestep_next_pc_unlocked(&mut aspace, uctx) else {
         return;
     };
+    let Some(mapping) = ptrace_singlestep_mapping_id_unlocked(&aspace, next_insn_addr) else {
+        return;
+    };
     let Ok(orig_insn) = ptrace_read_singlestep_insn_unlocked(&mut aspace, next_insn_addr) else {
         return;
     };
 
     if orig_insn == SINGLESTEP_BREAKPOINT_INSN {
-        // If another stepping thread in this process already planted this
-        // breakpoint, record our occupancy with the saved original instruction
-        // and reuse it; otherwise leave a native breakpoint untouched.
-        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
-            let existing_orig = saved_insns
-                .iter()
-                .find_map(|(&other_tid, &(other_addr, saved_orig))| {
-                    (other_tid != tid && other_addr == next_insn_addr).then_some(saved_orig)
-                });
+        // Reuse an existing breakpoint only when another stepping thread holds
+        // an Armed record for the exact same `(mapping, addr)`; ignore stale
+        // mappings and `SyncPending` entries, and leave native breakpoints
+        // untouched.
+        let reused = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            let existing_orig = saved_insns.iter().find_map(|(&other_tid, other)| {
+                (other_tid != tid
+                    && other.addr == next_insn_addr
+                    && other.mapping == mapping
+                    && other.state == PtraceSinglestepState::Armed)
+                    .then_some(other.orig_insn)
+            });
             if let Some(saved_orig) = existing_orig {
-                saved_insns.insert(tid, (next_insn_addr, saved_orig));
+                saved_insns.insert(
+                    tid,
+                    PtraceSinglestepBreakpoint {
+                        addr: next_insn_addr,
+                        orig_insn: saved_orig,
+                        mapping,
+                        state: PtraceSinglestepState::Armed,
+                    },
+                );
+                return true;
             }
+            false
         });
-        let _ = aspace.sync_modified_text(
-            VirtAddr::from_usize(next_insn_addr),
-            SINGLESTEP_BREAKPOINT_LEN,
-        );
+        if reused {
+            let _ = aspace.sync_modified_text(
+                VirtAddr::from_usize(next_insn_addr),
+                SINGLESTEP_BREAKPOINT_LEN,
+            );
+        }
         return;
     }
 
@@ -1857,12 +1992,75 @@ pub fn ptrace_setup_singlestep(
         return;
     }
     tracee.with_ptrace_ss_saved_insns(|saved_insns| {
-        saved_insns.insert(tid, (next_insn_addr, orig_insn));
+        // The non-breakpoint instruction we just read proves any prior Armed
+        // occupancy at `(mapping, addr)` was already overwritten; drop those
+        // obsolete records so every Armed holder at this slot agrees on
+        // `orig_insn`.
+        saved_insns.retain(|_, record| {
+            !(record.addr == next_insn_addr
+                && record.mapping == mapping
+                && record.state == PtraceSinglestepState::Armed)
+        });
+        saved_insns.insert(
+            tid,
+            PtraceSinglestepBreakpoint {
+                addr: next_insn_addr,
+                orig_insn,
+                mapping,
+                state: PtraceSinglestepState::Armed,
+            },
+        );
     });
     let _ = aspace.sync_modified_text(
         VirtAddr::from_usize(next_insn_addr),
         SINGLESTEP_BREAKPOINT_LEN,
     );
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+pub(crate) fn ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+    tracee: &ProcessData,
+    target: &Arc<PidIdentity>,
+    uctx: &ax_cpu::user::UserContext,
+    write_insn: impl FnMut(&mut AddrSpace, usize, usize) -> StarryResult,
+    sync_text: impl FnMut(&AddrSpace, usize) -> StarryResult,
+) -> bool {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return false;
+    }
+    let tid = TidNumber::from(target.root_number());
+    let ip = uctx.ip();
+    let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
+        return false;
+    };
+
+    let outcome = {
+        let mut aspace = aspace.lock();
+        release_singlestep_breakpoint_with(
+            tracee,
+            &mut aspace,
+            tid,
+            Some(ip),
+            write_insn,
+            sync_text,
+        )
+    };
+
+    match outcome {
+        SinglestepReleaseOutcome::NotMatched => false,
+        SinglestepReleaseOutcome::Released => {
+            tracee.clear_ptrace_singlestep_for(target);
+            true
+        }
+        SinglestepReleaseOutcome::RestoreFailed => true,
+    }
 }
 
 /// Completes a software single-step when `target` holds a saved breakpoint at
@@ -1877,30 +2075,15 @@ pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
     target: &Arc<PidIdentity>,
     uctx: &mut ax_cpu::user::UserContext,
 ) -> bool {
-    if !tracee.has_any_ptrace_ss_saved_insn() {
-        return false;
-    }
-    let tid = TidNumber::from(target.root_number());
-    let ip = uctx.ip();
-    let Ok(aspace) = tracee.pin_aspace() else {
-        return tracee.with_ptrace_ss_saved_insns(|saved_insns| {
-            saved_insns.get(&tid).is_some_and(|&(addr, _)| addr == ip)
-        });
-    };
-
-    let outcome = {
-        let mut aspace = aspace.lock();
-        release_singlestep_breakpoint_locked(tracee, &mut aspace, tid, Some(ip))
-    };
-
-    match outcome {
-        SinglestepReleaseOutcome::NotMatched => false,
-        SinglestepReleaseOutcome::Released => {
-            tracee.clear_ptrace_singlestep_for(target);
-            true
-        }
-        SinglestepReleaseOutcome::RestoreFailed => true,
-    }
+    ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+        tracee,
+        target,
+        uctx,
+        ptrace_write_singlestep_insn_unlocked,
+        |aspace, addr| {
+            aspace.sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
+        },
+    )
 }
 
 /// Cancels any pending software single-step breakpoint occupied by `tid`.
@@ -1916,6 +2099,9 @@ pub(crate) fn ptrace_cancel_singlestep_breakpoint(tracee: &ProcessData, tid: Tid
         return;
     }
     let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
         return;
     };
     let mut aspace = aspace.lock();
@@ -1936,6 +2122,11 @@ pub(crate) fn ptrace_cancel_singlestep_breakpoints(tracee: &ProcessData, tids: &
         return;
     }
     let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            for &tid in tids {
+                saved_insns.remove(&tid);
+            }
+        });
         return;
     };
     let mut aspace = aspace.lock();
@@ -1957,6 +2148,9 @@ pub(crate) fn ptrace_cancel_all_singlestep_breakpoints(tracee: &ProcessData) {
         return;
     }
     let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.clear();
+        });
         return;
     };
     let mut aspace = aspace.lock();

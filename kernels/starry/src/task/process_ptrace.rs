@@ -10,6 +10,12 @@ use super::{
     Cred, PidIdentity, PidIdentityId, PidSnapshot, PidView, ProcessData, SyscallTrapInfo,
     TidNumber, UserTaskRef, thread::UserTrapSnapshot,
 };
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+use crate::mm::{AddressSpaceId, MappingId};
 use crate::{
     signal::{SignalInfo, Signo},
     sync::Mutex,
@@ -540,6 +546,48 @@ pub(crate) struct PtraceThreadRelation {
     trace_mode: PtraceThreadTraceMode,
 }
 
+/// Stable MM mapping identity for a software single-step breakpoint slot.
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PtraceSinglestepMappingId {
+    pub(crate) space_id: AddressSpaceId,
+    pub(crate) mapping_id: MappingId,
+    pub(crate) source_offset: usize,
+}
+
+/// Lifecycle state of a planted software single-step breakpoint record.
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtraceSinglestepState {
+    /// Software breakpoint is currently planted at `addr` in `mapping`.
+    Armed,
+    /// Original instruction has already been written back at `addr` in
+    /// `mapping`; only instruction-cache synchronization still needs retry.
+    SyncPending,
+}
+
+/// Per-thread software single-step breakpoint occupancy record.
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64"
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PtraceSinglestepBreakpoint {
+    pub(crate) addr: usize,
+    pub(crate) orig_insn: usize,
+    pub(crate) mapping: PtraceSinglestepMappingId,
+    pub(crate) state: PtraceSinglestepState,
+}
+
 /// Ptrace state owned by one process generation.
 ///
 /// Strict lock order across all methods:
@@ -564,8 +612,18 @@ pub(super) struct ProcessPtraceState {
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
     pending_events: PtracePendingEvents,
+    #[cfg(any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
     ss_saved_insn_present: AtomicBool,
-    ss_saved_insn: Mutex<BTreeMap<TidNumber, (usize, usize)>>,
+    #[cfg(any(
+        target_arch = "riscv64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
+    ss_saved_insn: Mutex<BTreeMap<TidNumber, PtraceSinglestepBreakpoint>>,
     stop_fp_data: Mutex<BTreeMap<TidNumber, PtraceStopFpData>>,
 }
 
@@ -584,7 +642,17 @@ impl ProcessPtraceState {
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
             pending_events: PtracePendingEvents::new(),
+            #[cfg(any(
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64"
+            ))]
             ss_saved_insn_present: AtomicBool::new(false),
+            #[cfg(any(
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64"
+            ))]
             ss_saved_insn: Mutex::new(BTreeMap::new()),
             stop_fp_data: Mutex::new(BTreeMap::new()),
         }
@@ -650,6 +718,11 @@ impl ProcessPtraceState {
         if let Some(event) = self.pending_events.remove(old_tid) {
             self.pending_events.insert(new_tid, event);
         }
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
         {
             let mut saved = self.ss_saved_insn.lock();
             if let Some(insn) = saved.remove(&old_tid) {
@@ -1782,9 +1855,21 @@ impl ProcessData {
     /// its per-thread runtime state under `traced_threads -> stops` so a
     /// concurrent attach cannot race with cleanup.
     pub(crate) fn remove_ptraced_thread(&self, target: &Arc<PidIdentity>) {
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        let has_saved_ss = self.ptrace.ss_saved_insn_present.load(Ordering::Acquire);
+        #[cfg(not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        )))]
+        let has_saved_ss = false;
         if !self.ptrace.traced_present.load(Ordering::Acquire)
             && !self.ptrace.stops_present.load(Ordering::Acquire)
-            && !self.ptrace.ss_saved_insn_present.load(Ordering::Acquire)
+            && !has_saved_ss
         {
             return;
         }
@@ -2307,7 +2392,7 @@ impl ProcessData {
     ))]
     pub(crate) fn with_ptrace_ss_saved_insns<R>(
         &self,
-        f: impl FnOnce(&mut BTreeMap<TidNumber, (usize, usize)>) -> R,
+        f: impl FnOnce(&mut BTreeMap<TidNumber, PtraceSinglestepBreakpoint>) -> R,
     ) -> R {
         let mut saved_insns = self.ptrace.ss_saved_insn.lock();
         let result = f(&mut saved_insns);
@@ -2484,6 +2569,11 @@ mod tests {
             assert_pi_mutex(&state.resume_signo);
             assert_pi_mutex(&state.resume_signal_bypass);
             assert_pi_mutex(&state.pending_events.events);
+            #[cfg(any(
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64"
+            ))]
             assert_pi_mutex(&state.ss_saved_insn);
             assert_pi_mutex(&state.stop_fp_data);
         }
@@ -2624,6 +2714,11 @@ mod tests {
         assert!(!state.pending_events.present());
         assert!(!state.has_pending_event_for(tid));
         assert!(!state.has_pending_syscall_event_for(tid));
+        #[cfg(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
         assert!(
             !state
                 .ss_saved_insn_present
@@ -3742,13 +3837,19 @@ mod axtests {
         use ax_mm::paging::MappingFlags;
 
         use crate::{
+            StarryError,
             mm::{MappingOperation, MappingPermissions},
+            sync::Mutex,
             syscall::ptrace::{
-                SINGLESTEP_BREAKPOINT_INSN, ptrace_complete_singlestep_breakpoint_if_at_ip,
-                ptrace_setup_singlestep,
+                SINGLESTEP_BREAKPOINT_INSN, SINGLESTEP_BREAKPOINT_LEN,
+                ptrace_complete_singlestep_breakpoint_if_at_ip,
+                ptrace_complete_singlestep_breakpoint_if_at_ip_with, ptrace_setup_singlestep,
             },
             task::PtraceResumeMode,
         };
+
+        fn assert_pi_mutex<T>(_: &Mutex<T>) {}
+        assert_pi_mutex(&data.ptrace.ss_saved_insn);
 
         #[cfg(target_arch = "aarch64")]
         const STEP_INSN: u32 = 0xd503_201f; // NOP (next PC = pc + 4)
@@ -3756,6 +3857,10 @@ mod axtests {
         const ORIG_TARGET_INSN: u32 = 0xd280_0020; // MOVZ X0, #1
         #[cfg(target_arch = "aarch64")]
         const ORIG_SLOT: usize = ORIG_TARGET_INSN as usize;
+        #[cfg(target_arch = "aarch64")]
+        const ALT_TARGET_INSN: u32 = 0xd280_0040; // MOVZ X0, #2
+        #[cfg(target_arch = "aarch64")]
+        const ALT_SLOT: usize = ALT_TARGET_INSN as usize;
 
         #[cfg(target_arch = "riscv64")]
         const STEP_INSN: u32 = 0x0000_0013; // 4-byte NOP (next PC = pc + 4)
@@ -3763,6 +3868,10 @@ mod axtests {
         const ORIG_TARGET_INSN: u32 = 0x0010_0513; // ADDI a0, x0, 1
         #[cfg(target_arch = "riscv64")]
         const ORIG_SLOT: usize = (ORIG_TARGET_INSN as u16) as usize;
+        #[cfg(target_arch = "riscv64")]
+        const ALT_TARGET_INSN: u32 = 0x0020_0593; // ADDI a1, x0, 2 (distinct low 16 bits)
+        #[cfg(target_arch = "riscv64")]
+        const ALT_SLOT: usize = (ALT_TARGET_INSN as u16) as usize;
 
         #[cfg(target_arch = "loongarch64")]
         const STEP_INSN: u32 = 0x0340_0000; // NOP (next PC = pc + 4)
@@ -3770,6 +3879,10 @@ mod axtests {
         const ORIG_TARGET_INSN: u32 = 0x0280_0404; // ADDI.W r4, r0, 1
         #[cfg(target_arch = "loongarch64")]
         const ORIG_SLOT: usize = ORIG_TARGET_INSN as usize;
+        #[cfg(target_arch = "loongarch64")]
+        const ALT_TARGET_INSN: u32 = 0x0280_0804; // ADDI.W r4, r0, 2
+        #[cfg(target_arch = "loongarch64")]
+        const ALT_SLOT: usize = ALT_TARGET_INSN as usize;
 
         let leader_tid = TidNumber::from(leader_id.root_number());
         let worker_tid = TidNumber::from(worker_id.root_number());
@@ -3995,45 +4108,167 @@ mod axtests {
         assert_eq!(read_slot(native_x), SINGLESTEP_BREAKPOINT_INSN);
         data.clear_ptrace_singlestep_for(leader_id);
 
-        // Restore failure: unmapping the target page preserves a retryable
-        // record until restoration succeeds.
-        resume_with(leader_id, PtraceResumeMode::Singlestep);
-        let mut uctx_retry = *base_uctx;
-        uctx_retry.set_ip(pc);
-        ptrace_setup_singlestep(data, leader_tid, &mut uctx_retry);
-        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
-        {
+        let remap_code_page = |label: &'static str| {
             let aspace = data.pin_aspace().expect("test aspace");
+            let mut aspace = aspace.lock();
             aspace
-                .lock()
                 .unmap(code_va, PAGE_SIZE_4K)
-                .expect("unmap code page to force restore failure");
-        }
-        uctx_retry.set_ip(target_x);
-        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
-            data,
-            leader_id,
-            &mut uctx_retry,
-        ));
-        assert!(data.has_any_ptrace_ss_saved_insn());
-        assert_eq!(
-            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
-            Some(leader_tid)
-        );
-        {
-            let aspace = data.pin_aspace().expect("test aspace");
+                .expect("unmap old code page");
             aspace
-                .lock()
                 .map_with_permissions(
                     code_va,
                     PAGE_SIZE_4K,
                     perms,
                     true,
-                    MappingOperation::new_alloc(code_va, PAGE_SIZE_4K, "[ptrace-ss-retry]"),
+                    MappingOperation::new_alloc(code_va, PAGE_SIZE_4K, label),
                 )
-                .expect("remap code page for restore retry");
-        }
+                .expect("map replacement code page at same VA");
+        };
+
+        // Remap case 1: unmap + new mapping at the same VA carrying a different
+        // normal instruction. Both completion and cancellation must drop stale
+        // occupancy without overwriting the new mapping.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        let mut uctx_remap = *base_uctx;
+        uctx_remap.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_remap);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+
+        remap_code_page("[ptrace-ss-remap-alt]");
+        write_u32(pc, STEP_INSN);
+        write_u32(target_x, ALT_TARGET_INSN);
+
+        uctx_remap.set_ip(target_x);
+        assert!(!ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_remap,
+        ));
+        assert_eq!(read_slot(target_x), ALT_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        data.clear_ptrace_singlestep_for(leader_id);
+
+        // Cancellation after remap with a different instruction also preserves
+        // the new mapping and drops stale occupancy.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_remap.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_remap);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        remap_code_page("[ptrace-ss-remap-cancel]");
+        write_u32(pc, STEP_INSN);
+        write_u32(target_x, ALT_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Cont);
+        assert_eq!(read_slot(target_x), ALT_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        // Remap case 2: unmap + new mapping at the same VA carrying the same
+        // breakpoint encoding (native BRK). Neither stale occupancy nor sibling
+        // shared lookup may claim or overwrite the new page's native BRK.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_remap.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_remap);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        remap_code_page("[ptrace-ss-remap-brk]");
+        write_u32(pc, STEP_INSN);
         write_slot(target_x, SINGLESTEP_BREAKPOINT_INSN);
+
+        // Sibling B stepping onto the new mapping's native BRK must not attach
+        // to A's stale record from the old mapping.
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+
+        uctx_remap.set_ip(target_x);
+        assert!(!ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_remap,
+        ));
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        uctx_b.set_ip(target_x);
+        assert!(!ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            worker_id,
+            &mut uctx_b,
+        ));
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        data.clear_ptrace_singlestep_for(leader_id);
+        data.clear_ptrace_singlestep_for(worker_id);
+
+        // Same-mapping code modification: overwriting the planted breakpoint
+        // inside the same mapping must preserve the new instruction on release
+        // and clean up stale occupancy.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_a.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        write_u32(target_x, ALT_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Cont);
+        assert_eq!(read_slot(target_x), ALT_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+
+        // Same-mapping overwrite followed by sibling re-setup must prune the
+        // obsolete Armed record so the sibling restores ALT_SLOT, not ORIG_SLOT.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_a.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        write_u32(target_x, ALT_TARGET_INSN);
+
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_b.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            worker_id,
+            &mut uctx_b,
+        ));
+        assert_eq!(read_slot(target_x), ALT_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        data.clear_ptrace_singlestep_for(leader_id);
+
+        // Same-mapping temporary write failure: keep Armed record intact and
+        // restore original instruction on retry.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        let mut uctx_retry = *base_uctx;
+        uctx_retry.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_retry);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_retry.set_ip(target_x);
+        let mut sync_calls = 0usize;
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+            data,
+            leader_id,
+            &uctx_retry,
+            |_aspace, _addr, _insn| Err(StarryError::NoMemory),
+            |_aspace, _addr| {
+                sync_calls += 1;
+                Ok(())
+            },
+        ));
+        assert_eq!(sync_calls, 0);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+
         assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
             data,
             leader_id,
@@ -4045,6 +4280,97 @@ mod axtests {
             data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
             None
         );
+
+        // Same-mapping write-succeeded + icache-sync-failed: transition to
+        // SyncPending so retry ONLY retries icache sync without overwriting
+        // subsequent code changes.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_retry.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_retry);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_retry.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+            data,
+            leader_id,
+            &uctx_retry,
+            |aspace, addr, insn| {
+                #[cfg(target_arch = "riscv64")]
+                let bytes = (insn as u16).to_ne_bytes();
+                #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+                let bytes = (insn as u32).to_ne_bytes();
+                aspace.write(VirtAddr::from_usize(addr), &bytes)
+            },
+            |_aspace, _addr| Err(StarryError::BadState),
+        ));
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        assert!(data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            Some(leader_tid)
+        );
+
+        // Subsequent code modification before retry must remain intact when
+        // retry executes sync-only.
+        write_u32(target_x, ALT_TARGET_INSN);
+        let mut rewrite_calls = 0usize;
+        let mut retry_sync_calls = 0usize;
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+            data,
+            leader_id,
+            &uctx_retry,
+            |_aspace, _addr, _insn| {
+                rewrite_calls += 1;
+                Ok(())
+            },
+            |aspace, addr| {
+                retry_sync_calls += 1;
+                aspace.sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
+            },
+        ));
+        assert_eq!(rewrite_calls, 0);
+        assert_eq!(retry_sync_calls, 1);
+        assert_eq!(read_slot(target_x), ALT_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+
+        // SyncPending must not let another thread mistake a native BRK written
+        // at the same address for an armed internal breakpoint.
+        write_u32(target_x, ORIG_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_retry.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_retry);
+        uctx_retry.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+            data,
+            leader_id,
+            &uctx_retry,
+            |aspace, addr, insn| {
+                #[cfg(target_arch = "riscv64")]
+                let bytes = (insn as u16).to_ne_bytes();
+                #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+                let bytes = (insn as u32).to_ne_bytes();
+                aspace.write(VirtAddr::from_usize(addr), &bytes)
+            },
+            |_aspace, _addr| Err(StarryError::BadState),
+        ));
+        assert_eq!(read_slot(target_x), ORIG_SLOT);
+        write_slot(target_x, SINGLESTEP_BREAKPOINT_INSN);
+
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+
+        // Cancelling leader finishes its SyncPending sync without overwriting
+        // the native BRK, and leaves zero occupancy (proving worker did not
+        // share leader's SyncPending record).
+        resume_with(leader_id, PtraceResumeMode::Cont);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        data.clear_ptrace_singlestep_for(worker_id);
 
         let aspace = data.pin_aspace().expect("test aspace");
         aspace
