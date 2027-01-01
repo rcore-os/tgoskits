@@ -437,7 +437,7 @@ pub(super) fn declares_compatible(node: NodeType<'_>, compatible: &str) -> bool 
 /// whose `status` is `"okay"`. Every other value — an alternate spelling, a
 /// failure state, or data that is not a string — is not `okay`, so such a node is
 /// never a candidate for a machine device.
-pub(super) fn is_enabled(node: NodeType<'_>) -> bool {
+pub(crate) fn is_enabled(node: NodeType<'_>) -> bool {
     match node
         .as_node()
         .get_property("status")

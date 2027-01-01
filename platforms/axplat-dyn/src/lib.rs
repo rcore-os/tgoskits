@@ -22,6 +22,8 @@ mod irq;
 mod mem;
 mod platform;
 mod power;
+#[cfg(all(target_arch = "riscv64", not(feature = "thead-mae")))]
+mod sifive_ccache;
 
 /// Binds the primary CPU callback. When this platform enables SMP, the same
 /// Rust module must also declare its `#[axplat_dyn::secondary_cpu]` callback.

@@ -469,6 +469,21 @@ impl DwMmc {
         buffer_dma: u64,
     ) -> Result<(), Error> {
         let phase = transfer.phase();
+        if self.idmac_ring.is_none() {
+            return Err(Error::UnsupportedCommand);
+        }
+
+        self.clear_all_int_status();
+        self.regs.idsts().write(IDMAC_INT_CLR);
+        self.irq.state.clear(u32::MAX);
+        self.program_data_phase(transfer.block_size, transfer.block_count);
+        // Reset the internal DMA engine before mutating or publishing the ring
+        // so an active engine can never observe a partially rewritten descriptor.
+        if let Err(err) = self.reset_dma_engine(phase) {
+            self.poison_dma();
+            return Err(err);
+        }
+
         let mut ring = self.idmac_ring.take().ok_or(Error::UnsupportedCommand)?;
         let desc_dma = match ring.prepare(buffer_dma, transfer.byte_count.get()) {
             Ok(desc_dma) => desc_dma,
@@ -478,15 +493,6 @@ impl DwMmc {
             }
         };
         self.idmac_ring = Some(ring);
-
-        self.clear_all_int_status();
-        self.regs.idsts().write(IDMAC_INT_CLR);
-        self.irq.state.clear(u32::MAX);
-        self.program_data_phase(transfer.block_size, transfer.block_count);
-        if let Err(err) = self.reset_dma_engine(phase) {
-            self.poison_dma();
-            return Err(err);
-        }
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.regs.dbaddr().write(desc_dma);
@@ -511,7 +517,9 @@ impl DwMmc {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.disable_idmac();
-                let _ = self.recover_after_idmac_error(phase);
+                if self.recover_after_idmac_error(phase).is_err() {
+                    self.poison_dma();
+                }
                 self.clear_all_int_status();
                 Err(err)
             }
@@ -546,6 +554,9 @@ impl DwMmc {
                 self.controller_data_complete = false;
                 self.idmac_data_complete = false;
                 if quiesced {
+                    if let Some(ring) = self.idmac_ring.as_mut() {
+                        ring.complete_after_device();
+                    }
                     buffer.complete(true)
                 } else {
                     buffer.abort(true, false)
@@ -563,6 +574,9 @@ impl DwMmc {
                 self.controller_data_complete = false;
                 self.idmac_data_complete = false;
                 if quiesced {
+                    if let Some(ring) = self.idmac_ring.as_mut() {
+                        ring.complete_after_device();
+                    }
                     buffer.complete(false)
                 } else {
                     buffer.abort(false, false)
@@ -709,7 +723,10 @@ impl DwMmc {
                 Ok(())
             }
             (Err(err), _) | (_, Err(err)) => {
-                self.reset_and_init_preserving_irq()?;
+                if let Err(reset_err) = self.reset_and_init_preserving_irq() {
+                    self.poison_dma();
+                    return Err(reset_err);
+                }
                 warn!(
                     "dwmmc: recovered IDMAC {:?} error by controller reset: {err:?}",
                     phase
