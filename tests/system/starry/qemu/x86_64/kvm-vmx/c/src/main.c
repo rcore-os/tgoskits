@@ -105,6 +105,32 @@ static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
     CHECK(regs.rip == 0x1302 && regs.rsi == 0x120d);
 }
 
+/* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
+static void check_legacy_cpuid_leaf2(int kvm)
+{
+    const uint32_t legacy_flags = (1U << 1) | (1U << 2);
+    int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    CHECK(vm >= 0);
+    int cpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    CHECK(cpu >= 0);
+    struct kvm_cpuid2 *table = calloc(1, sizeof(*table) + sizeof(table->entries[0]));
+    CHECK(table);
+    const struct kvm_cpuid_entry2 leaf2 = {.function = 2, .flags = legacy_flags, .eax = 1};
+
+    table->nent = 1;
+    table->entries[0] = leaf2;
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == 0);
+    memset(table->entries, 0, sizeof(table->entries[0]));
+    table->nent = 1;
+    CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == 1);
+    CHECK(table->entries[0].function == 2 && table->entries[0].index == 0 &&
+          table->entries[0].flags == legacy_flags && table->entries[0].eax == 1);
+    free(table);
+    CHECK(close(cpu) == 0);
+    CHECK(close(vm) == 0);
+    puts("KVM_CPUID_LEAF2_PASSED");
+}
+
 /* Compare the configured model with both ioctl readback and guest CPUID. */
 static uint32_t configure_cpuid(int kvm, int cpu)
 {
@@ -888,6 +914,7 @@ int main(int argc, char **argv)
     msrs->nmsrs = probe.nmsrs;
     CHECK(ioctl(kvm, KVM_GET_MSR_INDEX_LIST, msrs) == 0 && msrs->nmsrs == probe.nmsrs);
     free(msrs);
+    check_legacy_cpuid_leaf2(kvm);
     int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     CHECK(size >= (int)sizeof(struct kvm_run));
     if (argc == 2)

@@ -3,8 +3,7 @@ use core::{mem::size_of, num::NonZeroUsize};
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr, align_up_4k};
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::io_uring::{
     IORING_FEAT_RW_CUR_POS, IORING_FEAT_SUBMIT_STABLE, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING,
     IORING_OFF_SQES, io_uring_params,
@@ -186,17 +185,19 @@ impl IoUringRings {
 }
 
 pub struct IoUring {
+    epoll_links: crate::file::EpollLinks,
     rings: Arc<IoUringRings>,
     submit_lock: Mutex<()>,
-    poll_cq: PollSet,
+    poll_cq: Source,
 }
 
 impl IoUring {
     pub fn new(entries: u32, cq_entries: u32) -> StarryResult<Self> {
         Ok(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             rings: Arc::new(IoUringRings::new(entries, cq_entries)?),
             submit_lock: Mutex::new(()),
-            poll_cq: PollSet::new(),
+            poll_cq: Source::new(),
         })
     }
 
@@ -232,12 +233,13 @@ impl IoUring {
     where
         F: FnMut(&IoUringSqe) -> i32,
     {
-        let _guard = self.submit_lock.lock();
+        let guard = self.submit_lock.lock();
         let sq_head = self.rings.sq_ring.read_u32(SQ_HEAD_OFFSET);
         let sq_tail = self.rings.sq_ring.read_u32(SQ_TAIL_OFFSET);
         let pending = sq_tail.wrapping_sub(sq_head).min(self.rings.entries);
         let count = pending.min(to_submit);
         let mut submitted = 0;
+        let mut published = false;
 
         while submitted < count {
             let sq_pos = sq_head.wrapping_add(submitted) & (self.rings.entries - 1);
@@ -255,7 +257,7 @@ impl IoUring {
 
             let sqe = self.rings.sqes.read_sqe(sqe_index);
             let res = execute(&sqe);
-            self.push_cqe(IoUringCqe {
+            published |= self.push_cqe(IoUringCqe {
                 user_data: sqe.user_data,
                 res,
                 flags: 0,
@@ -267,6 +269,10 @@ impl IoUring {
             self.rings
                 .sq_ring
                 .write_u32(SQ_HEAD_OFFSET, sq_head.wrapping_add(submitted));
+            drop(guard);
+            if published {
+                self.poll_cq.notify(IoEvents::IN);
+            }
             Ok(submitted)
         } else if count == 0 {
             Ok(0)
@@ -281,7 +287,7 @@ impl IoUring {
         tail.wrapping_sub(head).min(self.rings.cq_entries)
     }
 
-    fn push_cqe(&self, cqe: IoUringCqe) {
+    fn push_cqe(&self, cqe: IoUringCqe) -> bool {
         let head = self.rings.cq_ring.read_u32(CQ_HEAD_OFFSET);
         let tail = self.rings.cq_ring.read_u32(CQ_TAIL_OFFSET);
         if tail.wrapping_sub(head) >= self.rings.cq_entries {
@@ -289,7 +295,7 @@ impl IoUring {
             self.rings
                 .cq_ring
                 .write_u32(CQ_OVERFLOW_OFFSET, overflow.wrapping_add(1));
-            return;
+            return false;
         }
 
         let cq_pos = tail & (self.rings.cq_entries - 1);
@@ -297,12 +303,15 @@ impl IoUring {
         self.rings
             .cq_ring
             .write_u32(CQ_TAIL_OFFSET, tail.wrapping_add(1));
-        // CQ tail is published before waking completion waiters.
-        unsafe { self.poll_cq.wake(IoEvents::IN) };
+        true
     }
 }
 
 impl FileLike for IoUring {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
     }
@@ -326,30 +335,11 @@ impl FileLike for IoUring {
     }
 }
 
-impl Pollable for IoUring {
-    fn poll(&self) -> IoEvents {
+impl Readiness for IoUring {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_cq, IoEvents::IN);
         let mut events = IoEvents::OUT;
         events.set(IoEvents::IN, self.completion_count() > 0);
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_cq, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_cq, IoEvents::IN) };
-        }
     }
 }

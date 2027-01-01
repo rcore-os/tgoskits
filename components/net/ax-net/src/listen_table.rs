@@ -30,11 +30,9 @@
 //! must never acquire the outer service lock.
 
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
-use core::task::Waker;
 
 use ax_sync::RawSpinLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use hashbrown::HashMap;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
@@ -43,9 +41,10 @@ use smoltcp::{
 };
 
 use crate::{
-    DeferPollWake, NetError, NetResult, SOCKET_SET,
+    NetError, NetResult, SOCKET_SET,
     addr::listen_addrs_conflict,
     consts::{LISTEN_QUEUE_SIZE, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
+    readiness::{Protocol, ProtocolBinding},
     tcp::ip_options::{TcpIpOptions, TcpIpOptionsSnapshot},
 };
 
@@ -59,7 +58,7 @@ struct ListenTableEntryInner {
     /// The listener's single live IPv4 option owner.
     ip_options: Arc<TcpIpOptions>,
     /// Wakes accept/poll waiters when child readiness changes.
-    accept_poll: Arc<PollSet>,
+    accept_poll: Arc<Source>,
     /// Whether this listener joined via `SO_REUSEPORT`, letting several
     /// listeners share the same endpoint.
     reuse_port: bool,
@@ -78,6 +77,7 @@ pub(crate) struct AcceptedTcp {
 }
 
 struct PendingTcp {
+    _binding: ProtocolBinding,
     handle: SocketHandle,
     local_endpoint: IpEndpoint,
     remote_endpoint: IpEndpoint,
@@ -93,52 +93,6 @@ impl PendingTcp {
             remote_endpoint: self.remote_endpoint,
             ip_options: self.ip_options.unwrap_or(current),
         }
-    }
-}
-
-impl ListenTableEntryInner {
-    /// Creates a listener entry and clamps backlog to the global limit.
-    pub fn new(
-        listen_endpoint: IpListenEndpoint,
-        backlog: usize,
-        reuse_port: bool,
-        ip_options: Arc<TcpIpOptions>,
-    ) -> Self {
-        let backlog = backlog.clamp(1, LISTEN_QUEUE_SIZE);
-        Self {
-            listen_endpoint,
-            backlog,
-            syn_queue: VecDeque::with_capacity(backlog),
-            ip_options,
-            accept_poll: Arc::new(PollSet::new()),
-            reuse_port,
-        }
-    }
-
-    /// Returns whether an incoming packet's destination matches this listener.
-    fn can_accept_endpoint(&self, dst: IpEndpoint) -> bool {
-        if self.listen_endpoint.port != dst.port {
-            return false;
-        }
-        match self.listen_endpoint.addr {
-            Some(addr) => addr == dst.addr,
-            None => true,
-        }
-    }
-
-    /// Consumes the entry and returns all queued child handles for cleanup.
-    fn into_handles(self) -> Vec<SocketHandle> {
-        self.syn_queue
-            .into_iter()
-            .map(|pending| pending.handle)
-            .collect()
-    }
-
-    /// Returns whether a child socket for this endpoint pair already exists.
-    fn has_pending(&self, src: IpEndpoint, dst: IpEndpoint) -> bool {
-        self.syn_queue
-            .iter()
-            .any(|pending| pending.local_endpoint == dst && pending.remote_endpoint == src)
     }
 }
 
@@ -180,6 +134,7 @@ impl ListenTable {
         backlog: usize,
         reuse_port: bool,
         ip_options: Arc<TcpIpOptions>,
+        accept_poll: Arc<Source>,
     ) -> NetResult {
         let port = listen_endpoint.port;
         assert_ne!(port, 0);
@@ -199,12 +154,13 @@ impl ListenTable {
             backlog,
             reuse_port,
             ip_options,
+            accept_poll,
         ));
         Ok(())
     }
 
     /// Removes a listener and destroys any unaccepted child sockets.
-    pub fn unlisten(&self, listen_endpoint: IpListenEndpoint) {
+    pub fn unlisten(&self, listen_endpoint: IpListenEndpoint, source: &Arc<Source>) {
         debug!("TCP socket unlisten on {}", listen_endpoint);
         let (handles, remove_port) = {
             let Some(entries) = self.listen_entry(listen_endpoint.port) else {
@@ -213,7 +169,7 @@ impl ListenTable {
             let mut entries = entries.lock();
             let Some(idx) = entries
                 .iter()
-                .position(|entry| entry.listen_endpoint == listen_endpoint)
+                .position(|entry| Arc::ptr_eq(&entry.accept_poll, source))
             else {
                 return;
             };
@@ -370,45 +326,31 @@ impl ListenTable {
         }
     }
 
-    /// Returns the listener readiness poll set for lock-free registration.
-    pub fn accept_poll(&self, listen_endpoint: IpListenEndpoint) -> Option<Arc<PollSet>> {
-        let entries = self.listen_entry(listen_endpoint.port)?;
-        let table = entries.lock();
-        table
-            .iter()
-            .find(|entry| entry.listen_endpoint == listen_endpoint)
-            .map(|entry| entry.accept_poll.clone())
-    }
-
-    /// Builds the smoltcp child-progress waker for a listener poll set.
-    pub fn accept_waker(&self, accept_poll: Arc<PollSet>) -> Waker {
-        Waker::from(Arc::new(DeferPollWake {
-            poll: accept_poll,
-            ready: IoEvents::IN,
-        }))
-    }
-
-    /// Registers a waker for queued child progress.
-    pub fn register_pending_accept_wakers(
-        &self,
-        listen_endpoint: IpListenEndpoint,
-        sockets: &mut SocketSet<'_>,
-        accept_poll: &Arc<PollSet>,
-        waker: &Waker,
-    ) {
-        let Some(entries) = self.listen_entry(listen_endpoint.port) else {
+    /// Same-address SO_REUSEPORT listeners observe the same first accept
+    /// queue. Snapshot their stable sources without invoking observers under
+    /// the bucket lock.
+    pub(crate) fn notify_accept_peers(&self, endpoint: IpListenEndpoint, owner: &Arc<Source>) {
+        let Some(entries) = self.listen_entry(endpoint.port) else {
             return;
         };
-        let table = entries.lock();
-        let Some(entry) = table.iter().find(|entry| {
-            entry.listen_endpoint == listen_endpoint && Arc::ptr_eq(&entry.accept_poll, accept_poll)
-        }) else {
-            return;
+        let peers = {
+            let entries = entries.lock();
+            if !entries
+                .iter()
+                .any(|entry| Arc::ptr_eq(owner, &entry.accept_poll))
+            {
+                return;
+            }
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.listen_endpoint == endpoint && !Arc::ptr_eq(owner, &entry.accept_poll)
+                })
+                .map(|entry| entry.accept_poll.clone())
+                .collect::<Vec<_>>()
         };
-        for pending in &entry.syn_queue {
-            let socket: &mut tcp::Socket = sockets.get_mut(pending.handle);
-            socket.register_recv_waker(waker);
-            socket.register_send_waker(waker);
+        for peer in peers {
+            peer.notify(IoEvents::IN);
         }
     }
 
@@ -422,7 +364,7 @@ impl ListenTable {
         let Some(entries) = self.listen_entry(dst.port) else {
             return;
         };
-        let wake_poll = {
+        {
             let mut table = entries.lock();
             let Some(entry) = table
                 .iter_mut()
@@ -461,22 +403,68 @@ impl ListenTable {
                 "TCP socket {}: prepare for connection {} -> {}",
                 handle, src, entry.listen_endpoint
             );
+            let group = entry.reuse_port.then_some(entry.listen_endpoint);
+            let binding =
+                ProtocolBinding::new(sockets, handle, Protocol::Accept(group), &entry.accept_poll);
             entry.syn_queue.push_back(PendingTcp {
+                _binding: binding,
                 handle,
                 local_endpoint: dst,
                 remote_endpoint: src,
                 ip_options: None,
             });
-            entry.accept_poll.clone()
-        };
-        // The child has been queued before waking accept waiters. The
-        // socket-set/service locks are still held by the caller, so defer
-        // the actual PollSet wake to the protocol executor outer loop.
-        crate::defer_poll_wake(wake_poll, IoEvents::IN);
+        }
     }
 }
 
-fn is_acceptable(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {
+impl ListenTableEntryInner {
+    /// Creates a listener entry and clamps backlog to the global limit.
+    pub fn new(
+        listen_endpoint: IpListenEndpoint,
+        backlog: usize,
+        reuse_port: bool,
+        ip_options: Arc<TcpIpOptions>,
+        accept_poll: Arc<Source>,
+    ) -> Self {
+        let backlog = backlog.clamp(1, LISTEN_QUEUE_SIZE);
+        Self {
+            listen_endpoint,
+            backlog,
+            syn_queue: VecDeque::with_capacity(backlog),
+            ip_options,
+            accept_poll,
+            reuse_port,
+        }
+    }
+
+    /// Returns whether an incoming packet's destination matches this listener.
+    fn can_accept_endpoint(&self, dst: IpEndpoint) -> bool {
+        if self.listen_endpoint.port != dst.port {
+            return false;
+        }
+        match self.listen_endpoint.addr {
+            Some(addr) => addr == dst.addr,
+            None => true,
+        }
+    }
+
+    /// Consumes the entry and returns all queued child handles for cleanup.
+    fn into_handles(self) -> Vec<SocketHandle> {
+        self.syn_queue
+            .into_iter()
+            .map(|pending| pending.handle)
+            .collect()
+    }
+
+    /// Returns whether a child socket for this endpoint pair already exists.
+    fn has_pending(&self, src: IpEndpoint, dst: IpEndpoint) -> bool {
+        self.syn_queue
+            .iter()
+            .any(|pending| pending.local_endpoint == dst && pending.remote_endpoint == src)
+    }
+}
+
+pub(crate) fn is_acceptable(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {
     let socket: &tcp::Socket = sockets.get(handle);
     match socket.state() {
         State::Listen | State::SynReceived => false,
@@ -495,80 +483,83 @@ mod tests {
     use smoltcp::wire::{IpAddress, Ipv4Address};
 
     use super::*;
-
-    fn endpoint(addr: Option<Ipv4Address>, port: u16) -> IpListenEndpoint {
-        IpListenEndpoint {
-            addr: addr.map(IpAddress::Ipv4),
-            port,
-        }
-    }
+    use crate::observations::subscribe;
 
     #[test]
-    fn allows_same_port_on_distinct_specific_addresses() {
+    fn distinct_addresses_share_a_port_but_wildcards_and_plain_owners_conflict() {
         let table = ListenTable::new();
-        let first = endpoint(Some(Ipv4Address::new(192, 0, 2, 10)), 8080);
-        let second = endpoint(Some(Ipv4Address::new(198, 51, 100, 20)), 8080);
-
-        assert!(table.can_listen(first));
-        table.listen(first, 16, false, Arc::default()).unwrap();
+        let first = endpoint(Some(Ipv4Address::new(192, 0, 2, 10)));
+        let second = endpoint(Some(Ipv4Address::new(198, 51, 100, 20)));
+        let wildcard = endpoint(None);
+        let owner = Arc::new(Source::new());
+        let other = Arc::new(Source::new());
+        table
+            .listen(first, 16, false, Arc::default(), owner.clone())
+            .unwrap();
         assert!(table.can_listen(second));
-        table.listen(second, 16, false, Arc::default()).unwrap();
+        table
+            .listen(second, 16, false, Arc::default(), other.clone())
+            .unwrap();
+        assert_eq!(
+            table.listen(first, 16, true, Arc::default(), Arc::default()),
+            Err(NetError::AddrInUse)
+        );
 
-        table.unlisten(first);
+        table.unlisten(first, &owner);
         assert!(table.can_listen(first));
         assert!(!table.can_listen(second));
-    }
-
-    #[test]
-    fn wildcard_listener_conflicts_with_specific_addresses() {
-        let table = ListenTable::new();
-        let wildcard = endpoint(None, 8081);
-        let specific = endpoint(Some(Ipv4Address::new(192, 0, 2, 10)), 8081);
-
-        table.listen(wildcard, 16, false, Arc::default()).unwrap();
-
-        assert!(!table.can_listen(specific));
+        table.unlisten(second, &other);
+        table
+            .listen(wildcard, 16, false, Arc::default(), owner)
+            .unwrap();
+        assert!(!table.can_listen(first));
         assert_eq!(
-            table.listen(specific, 16, false, Arc::default()),
+            table.listen(first, 16, false, Arc::default(), Arc::default()),
             Err(NetError::AddrInUse)
         );
     }
 
     #[test]
-    fn reuseport_group_shares_a_listen_endpoint() {
+    fn reuseport_notifies_only_surviving_members_of_the_same_group() {
         let table = ListenTable::new();
-        let ep = endpoint(Some(Ipv4Address::new(127, 0, 0, 1)), 8082);
+        let ep = endpoint(Some(Ipv4Address::LOCALHOST));
+        let other = endpoint(Some(Ipv4Address::new(192, 0, 2, 10)));
+        let owner = Arc::new(Source::new());
+        let leaving = Arc::new(Source::new());
+        let staying = Arc::new(Source::new());
+        let unrelated = Arc::new(Source::new());
+        for member in [&owner, &leaving, &staying] {
+            table
+                .listen(ep, 16, true, Arc::default(), member.clone())
+                .unwrap();
+        }
+        table
+            .listen(other, 16, true, Arc::default(), unrelated.clone())
+            .unwrap();
+        let left = subscribe(&leaving, IoEvents::IN);
+        let live = subscribe(&staying, IoEvents::IN);
+        let outside = subscribe(&unrelated, IoEvents::IN);
+        table.notify_accept_peers(ep, &owner);
+        assert_eq!((left.woke(), live.woke(), outside.woke()), (1, 1, 0));
 
-        // Several SO_REUSEPORT listeners join the same endpoint.
-        table.listen(ep, 16, true, Arc::default()).unwrap();
-        table.listen(ep, 16, true, Arc::default()).unwrap();
-
-        // A plain listener cannot join a reuseport group.
+        table.unlisten(ep, &leaving);
+        table.notify_accept_peers(ep, &owner);
+        table.notify_accept_peers(ep, &leaving);
+        assert_eq!((left.woke(), live.woke(), outside.woke()), (1, 2, 0));
+        table.unlisten(ep, &staying);
         assert_eq!(
-            table.listen(ep, 16, false, Arc::default()),
+            table.listen(ep, 16, false, Arc::default(), Arc::default()),
             Err(NetError::AddrInUse)
         );
-
-        // Each close removes one group member; the port frees on the last leave.
-        table.unlisten(ep);
-        assert_eq!(
-            table.listen(ep, 16, false, Arc::default()),
-            Err(NetError::AddrInUse)
-        );
-        table.unlisten(ep);
+        table.unlisten(ep, &owner);
         assert!(table.can_listen(ep));
+        assert!(!table.can_listen(other));
     }
 
-    #[test]
-    fn plain_listener_rejects_reuseport_join() {
-        let table = ListenTable::new();
-        let ep = endpoint(Some(Ipv4Address::new(127, 0, 0, 1)), 8083);
-
-        // The first owner is plain, so even a reuseport listener still conflicts.
-        table.listen(ep, 16, false, Arc::default()).unwrap();
-        assert_eq!(
-            table.listen(ep, 16, true, Arc::default()),
-            Err(NetError::AddrInUse)
-        );
+    fn endpoint(addr: Option<Ipv4Address>) -> IpListenEndpoint {
+        IpListenEndpoint {
+            addr: addr.map(IpAddress::Ipv4),
+            port: 8080,
+        }
     }
 }

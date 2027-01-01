@@ -8,7 +8,7 @@ use axfs_ng_vfs::{
     FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PinnedLocation,
     PreallocationMode, VfsError, VfsResult, path::Path,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 
 use super::{
     access::WriteAccess,
@@ -421,16 +421,9 @@ impl Seek for &File {
     }
 }
 
-impl Pollable for File {
-    fn poll(&self) -> IoEvents {
+impl Readiness for File {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 

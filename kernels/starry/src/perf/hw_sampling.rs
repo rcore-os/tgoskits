@@ -9,8 +9,7 @@ use core::{
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::PhysAddr;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use kbpf_basic::linux_bpf::perf_event_mmap_page;
 
 use super::{
@@ -31,7 +30,7 @@ pub(super) struct SamplingState {
     pub(super) sample_id_all: bool,
     pub(super) sample_user_lr: bool,
     pub(super) observer: PidNamespaceId,
-    pub(super) poll_ready: Arc<PollSet>,
+    pub(super) poll_ready: Arc<Source>,
     pub(super) notify: Arc<IrqNotify>,
     pub(super) poll_alive: Arc<AtomicBool>,
     pub(super) output: PerfOutputRoute,
@@ -69,7 +68,7 @@ impl core::fmt::Debug for SamplingState {
 
 /// Starts the task-context bridge from PMU IRQ notification to poll readiness.
 pub(super) fn start_sampling_notify_worker(
-    poll_ready: Arc<PollSet>,
+    poll_ready: Arc<Source>,
     notify: Arc<IrqNotify>,
     poll_alive: Arc<AtomicBool>,
 ) {
@@ -81,7 +80,7 @@ pub(super) fn start_sampling_notify_worker(
                     break;
                 }
                 // The overflow handler publishes the ring record before notifying.
-                unsafe { poll_ready.wake(IoEvents::IN) };
+                poll_ready.notify(IoEvents::IN);
             }
         })
         .expect("failed to spawn kernel thread");
@@ -154,22 +153,52 @@ pub(super) fn device_mmap_per_task(
     }
 
     let (pages, ring_vaddr, physical_address) = alloc_sampling_ring(len)?;
-    let poll_ready = Arc::new(PollSet::new());
     let notify = Arc::new(IrqNotify::new());
     let poll_alive = Arc::new(AtomicBool::new(true));
     start_sampling_notify_worker(
-        Arc::clone(&poll_ready),
+        Arc::clone(&family.poll_ready),
         Arc::clone(&notify),
         Arc::clone(&poll_alive),
     );
 
-    let page_anchor: Arc<dyn Any + Send + Sync> = pages;
-    let output = PerfRingOutput::new(ring_vaddr, len, page_anchor);
+    let output = PerfRingOutput::sampling(ring_vaddr, len, pages, Arc::clone(&notify));
     family.publish_root_output(
         &output,
-        super::task::SamplingAnchors::new(notify, poll_ready, poll_alive),
+        super::task::SamplingAnchors::new(notify, poll_alive),
     )?;
     Ok((physical_address, output.mapping_anchor()))
+}
+
+/// The interrupt endpoint belongs to the destination, not the writing event.
+struct SamplingBacking {
+    _pages: Arc<OwnedPages>,
+    notify: Arc<IrqNotify>,
+}
+
+impl PerfRingOutput {
+    pub(super) fn sampling(
+        ring_vaddr: usize,
+        len: usize,
+        pages: Arc<OwnedPages>,
+        notify: Arc<IrqNotify>,
+    ) -> Self {
+        Self::new(
+            ring_vaddr,
+            len,
+            Arc::new(SamplingBacking {
+                _pages: pages,
+                notify,
+            }),
+        )
+    }
+
+    pub(super) fn notify_irq(&self) {
+        self.backing()
+            .downcast_ref::<SamplingBacking>()
+            .expect("sampling ring must retain its IRQ endpoint")
+            .notify
+            .notify_irq();
+    }
 }
 
 /// Resolves a fixed sample period or frequency target.

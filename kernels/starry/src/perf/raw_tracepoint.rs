@@ -12,7 +12,7 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use core::any::Any;
 
 use ax_tracepoint::{RawTraceEventFunc, TraceCallbackType};
-use axpoll::Pollable;
+use axpoll::Readiness;
 use kbpf_basic::raw_tracepoint::BpfRawTracePointArg;
 
 use crate::{
@@ -30,26 +30,22 @@ type RawTpCallback = Box<dyn Fn(&[u64], &(dyn Any + Send + Sync)) + Send + Sync>
 /// Per-fd raw tracepoint event: owns the ExtTracePoint Arc + the
 /// registered callback so Drop can unregister it.
 pub struct RawTracepointPerfEvent {
+    epoll_links: crate::file::EpollLinks,
     ext_tp: KernelExtTracePoint,
     callback: Arc<RawTraceEventFunc>,
 }
 
-impl Pollable for RawTracepointPerfEvent {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for RawTracepointPerfEvent {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-        // Raw tracepoint events deliver through the attached BPF program,
-        // never through fd readiness.
     }
 }
 
 impl FileLike for RawTracepointPerfEvent {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
@@ -125,7 +121,11 @@ impl RawTracepointPerfEvent {
         ext_tp.update(|state| {
             state.register(TraceCallbackType::RawEvent(callback.clone()));
         });
-        Ok(Self { ext_tp, callback })
+        Ok(Self {
+            epoll_links: crate::file::EpollLinks::new(),
+            ext_tp,
+            callback,
+        })
     }
 }
 

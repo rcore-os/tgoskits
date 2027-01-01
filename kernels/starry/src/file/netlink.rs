@@ -33,8 +33,7 @@ use core::{
 
 use ax_lazyinit::LazyLock;
 use ax_net::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
@@ -272,12 +271,13 @@ struct NetlinkState {
 }
 
 pub struct NetlinkSocket {
+    epoll_links: crate::file::EpollLinks,
     inode: u64,
     protocol: u32,
     network: NetNamespaceView,
     socket_type: u32,
     non_blocking: AtomicBool,
-    poll_rx: PollSet,
+    poll_rx: Source,
     state: Mutex<NetlinkState>,
     queue: Mutex<VecDeque<NetlinkDatagram>>,
 }
@@ -308,12 +308,13 @@ static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 impl NetlinkSocket {
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
         Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             inode: allocate_socket_inode(),
             protocol,
             network: NetNamespaceView::current(),
             socket_type,
             non_blocking: AtomicBool::new(false),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
             state: Mutex::new(NetlinkState::default()),
             queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED)),
         })
@@ -327,6 +328,8 @@ impl NetlinkSocket {
     }
 
     fn bind_address(self: &Arc<Self>, mut addr: sockaddr_nl, autobind: bool) -> StarryResult {
+        // Keep peers alive until both registry and state guards are gone.
+        let peers;
         let mut sockets = NETLINK_SOCKETS.lock();
         let mut state = self.state.lock();
         if let Some(bound) = state.addr {
@@ -342,9 +345,10 @@ impl NetlinkSocket {
         }
         {
             sockets.retain(|weak| weak.strong_count() != 0);
+            peers = sockets.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
             let port_used = |port| {
-                sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-                    !Arc::ptr_eq(&socket, self)
+                peers.iter().any(|socket| {
+                    !Arc::ptr_eq(socket, self)
                         && socket.protocol == self.protocol
                         && socket.network.same_namespace(&self.network)
                         && socket
@@ -484,7 +488,7 @@ impl NetlinkSocket {
         if queue.len() < MAX_QUEUED {
             queue.push_back(datagram);
             drop(queue);
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
+            self.poll_rx.notify(IoEvents::IN);
         }
     }
 
@@ -723,10 +727,7 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         port: 0,
         credentials: None,
     };
-    let mut sockets = NETLINK_SOCKETS.lock();
-    sockets.retain(|weak| weak.strong_count() > 0);
-    for weak in sockets.iter() {
-        let Some(sock) = weak.upgrade() else { continue };
+    for sock in socket_snapshot() {
         if sock.protocol != protocol
             || (protocol == NETLINK_KOBJECT_UEVENT && !sock.network.is_root())
         {
@@ -743,6 +744,13 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         }
         sock.enqueue(datagram.clone());
     }
+}
+
+// Enqueue may notify arbitrary observers, including ones that reenter the registry.
+fn socket_snapshot() -> Vec<Arc<NetlinkSocket>> {
+    let mut sockets = NETLINK_SOCKETS.lock();
+    sockets.retain(|weak| weak.strong_count() > 0);
+    sockets.iter().filter_map(Weak::upgrade).collect()
 }
 
 impl NetlinkSocket {
@@ -797,9 +805,8 @@ impl NetlinkSocket {
             port,
             credentials: Some(Socket::current_unix_credentials()),
         };
-        let sockets = NETLINK_SOCKETS.lock();
         let mut found_unicast = false;
-        for socket in sockets.iter().filter_map(Weak::upgrade) {
+        for socket in socket_snapshot() {
             if socket.protocol != self.protocol || !socket.network.same_namespace(&self.network) {
                 continue;
             }
@@ -842,6 +849,10 @@ impl NetlinkSocket {
 }
 
 impl FileLike for NetlinkSocket {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
     }
@@ -924,32 +935,13 @@ impl FileLike for NetlinkSocket {
     }
 }
 
-impl Pollable for NetlinkSocket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for NetlinkSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_rx, IoEvents::IN);
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, !self.queue.lock().is_empty());
         events.insert(IoEvents::OUT);
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
-        }
     }
 }
 

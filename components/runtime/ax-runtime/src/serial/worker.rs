@@ -300,6 +300,7 @@ impl SerialWorker {
         );
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
+        self.shared.publish_tx_space();
         self.pending_rearm = SerialEventSet::RX;
         Ok(())
     }
@@ -333,6 +334,9 @@ impl SerialWorker {
         });
         self.irq_rx.clear();
         self.pending_rx = None;
+        let terminal = IoEvents::ERR | IoEvents::HUP;
+        self.shared.rx_source.notify_all(terminal);
+        self.shared.tx_source.notify_all(terminal);
         disabled
     }
 
@@ -359,13 +363,6 @@ impl SerialWorker {
     fn stop_faulted_port(&mut self) {
         // Fault notification must proceed even if IRQ disable is pending.
         let _ = self.shutdown_port();
-        // SAFETY: the maintenance task is task context and publishes the
-        // stopped state before waking poll waiters.
-        unsafe {
-            self.shared.rx_source.wake(IoEvents::ERR | IoEvents::HUP);
-            self.shared.tx_source.wake(IoEvents::ERR | IoEvents::HUP);
-        }
-        self.shared.tx_progress.notify_all();
     }
 
     fn discard_tx(&mut self) -> RuntimeResult {
@@ -500,9 +497,7 @@ impl SerialWorker {
         if published {
             self.shared.rx_progress.notify_all();
             self.shared.console_progress.notify_all();
-            // SAFETY: the worker Release-publishes ring entries before waking
-            // task-context waiters.
-            unsafe { self.shared.rx_source.wake(IoEvents::IN) };
+            self.shared.rx_source.notify(IoEvents::IN);
         }
 
         if path == RxPath::Port && source_drained {

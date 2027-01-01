@@ -2,8 +2,7 @@
 
 use alloc::sync::Arc;
 
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::Source;
 use ringbuf::{HeapRb, traits::*};
 
 use super::{VsockAddr, VsockConnId};
@@ -62,21 +61,16 @@ impl AcceptQueue {
 /// listen queue
 pub struct ListenQueue {
     pub accept_queue: AcceptQueue,
-    pub wakers: Arc<PollSet>,
+    pub source: Arc<Source>,
     pub local_addr: VsockAddr,
 }
 
 impl ListenQueue {
-    pub fn new(local_addr: VsockAddr) -> Self {
+    pub fn new(local_addr: VsockAddr, source: Arc<Source>) -> Self {
         Self {
             accept_queue: AcceptQueue::new(),
-            wakers: Arc::new(PollSet::new()),
+            source,
             local_addr,
         }
-    }
-
-    pub fn wake(&mut self) {
-        // Accept queue state is published before waking listeners.
-        unsafe { self.wakers.wake(IoEvents::IN) };
     }
 }

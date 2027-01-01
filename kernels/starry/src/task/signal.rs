@@ -17,7 +17,6 @@ use crate::{
     StarryError, StarryResult,
     mm::UserMemoryProvider,
     signal::{SignalInfo, SignalOSAction, SignalSet, Signo},
-    task::future::{UserWaitOutcome, block_on, block_on_user},
 };
 
 /// Saved register state and policy for restarting an interrupted syscall.
@@ -252,16 +251,12 @@ fn wait_ptrace_resume(thr: &Thread, tid: TidNumber, uctx: &mut UserContext) {
             return;
         }
 
-        let wait_result = block_on_user(
-            &task,
-            super::process_wait::wait_on_pollset(thr.proc_data.ptrace_stop_event(), || {
-                thr.proc_data
-                    .ptrace_stop_signo_for(tid)
-                    .is_none()
-                    .then_some(())
-            }),
-        );
-        if matches!(wait_result, UserWaitOutcome::Ready(())) {
+        // A direct interrupt also returns the scheduler park to this
+        // predicate. Only a tracer resume may bypass the fatal-state check.
+        thr.proc_data.ptrace_stop_event().wait_until(|| {
+            thr.proc_data.ptrace_stop_signo_for(tid).is_none() || task.interrupted()
+        });
+        if thr.proc_data.ptrace_stop_signo_for(tid).is_none() {
             break;
         }
     }
@@ -284,10 +279,9 @@ fn ptrace_stop_current_impl(
 
     let tid = thr.tid();
     while !thr.proc_data.claim_ptrace_stop(tid) {
-        block_on(super::process_wait::wait_on_pollset(
-            thr.proc_data.ptrace_stop_event(),
-            || (!thr.proc_data.has_ptrace_stop(tid)).then_some(()),
-        ));
+        thr.proc_data
+            .ptrace_stop_event()
+            .wait_until(|| !thr.proc_data.has_ptrace_stop(tid));
     }
 
     #[cfg(any(
@@ -326,7 +320,9 @@ fn notify_ptrace_waiter(thr: &Thread, signo: Signo) {
         );
         let _ = send_signal_to_process_data(&parent_data, Some(sigchld));
         // Ptrace stop report is published before waking waiters.
-        unsafe { parent_data.child_exit_event().wake(axpoll::IoEvents::IN) };
+        parent_data
+            .child_exit_event()
+            .notify_all(axpoll::IoEvents::IN);
     }
 }
 
@@ -524,7 +520,9 @@ fn notify_parent_job_change(proc_data: &ProcessData, code: i32, status: i32) {
     let sig = new_sigchld_for_receiver(&parent_data, proc.pid(), child_uid, code, status);
     let _ = send_signal_to_process(parent.pid(), Some(sig));
     // Job-control report is published before waking waiters.
-    unsafe { parent_data.child_exit_event().wake(axpoll::IoEvents::IN) };
+    parent_data
+        .child_exit_event()
+        .notify_all(axpoll::IoEvents::IN);
 }
 
 /// Builds child status in the namespace of the process that will dequeue it.
@@ -607,10 +605,9 @@ fn do_job_stop(thr: &Thread, signo: Signo, uctx: &mut UserContext) {
             continue;
         }
 
-        block_on(super::process_wait::wait_on_pollset(&cont_event, || {
-            (!proc_data.is_job_stopped() || proc_data.has_ptrace_pending_event_for(tid))
-                .then_some(())
-        }));
+        cont_event.wait_until(|| {
+            !proc_data.is_job_stopped() || proc_data.has_ptrace_pending_event_for(tid)
+        });
     }
 }
 
@@ -694,6 +691,7 @@ fn queue_thread_signal_status(thread: &Thread, sig: SignalInfo) -> Option<bool> 
 
 fn wake_queued_thread_signal(thread: &Thread, signo: Signo, deliverable: bool) {
     let process = &thread.proc_data;
+    thread.proc_data.signalfd_event.notify(axpoll::IoEvents::IN);
     thread.signal().wake_sigwait(signo);
     if !wake_exiting_signal_group(process)
         && deliverable
@@ -747,9 +745,6 @@ pub(crate) fn send_signal_to_task(
         // (not blocked/not ignored).  Sending a blocked signal via
         // tkill/tgkill must NOT interrupt the target per POSIX; the signal
         // is queued as pending and stays invisible until unblocked.
-        // Always wake signalfd waiters — even blocked signals should be
-        // visible via signalfd in an epoll event loop.
-        thread.wake_signalfd();
         wake_queued_thread_signal(thread, signo, deliverable);
     }
 
@@ -801,13 +796,7 @@ pub(crate) fn send_signal_to_process_data(
         } else {
             let _wake_tid = publish_process_signal(proc_data, sig, ptrace_stop_tid);
         }
-        // Wake signalfd waiters on every thread: even blocked process-level
-        // signals must be visible from signalfd in an epoll event loop.
-        for tid in proc_data.proc.threads() {
-            if let Ok(task) = get_task_by_number(tid) {
-                task.as_thread().wake_signalfd();
-            }
-        }
+        proc_data.signalfd_event.notify(axpoll::IoEvents::IN);
     }
 
     Ok(())
@@ -921,6 +910,7 @@ pub(crate) fn force_current_signal(
             .signal()
             .force_signal_with_default_action(sig, is_traced),
     }
+    thread.proc_data.signalfd_event.notify(axpoll::IoEvents::IN);
     thread.signal().wake_sigwait(signo);
     if !wake_exiting_signal_group(&thread.proc_data) {
         current.interrupt();

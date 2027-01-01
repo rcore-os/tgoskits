@@ -28,8 +28,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_io::{IoBuf, Read, Write};
 use ax_sync::RawSpinLock;
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use ringbuf::{
     HeapCons, HeapProd, HeapRb,
     traits::{Consumer, Observer, Producer, Split},
@@ -148,8 +147,8 @@ struct Endpoint {
     state: Arc<ConnectionShutdownState>,
     channel: Option<Channel>,
     tx_ring: Weak<HeapRb<u8>>,
-    poll_update: Arc<PollSet>,
-    peer_poll_update: Arc<PollSet>,
+    poll_update: Arc<Source>,
+    peer_poll_update: Arc<Source>,
     peer_credentials: UnixCredentials,
 }
 
@@ -198,18 +197,8 @@ impl Endpoint {
 }
 
 struct ShutdownWake {
-    local: (Arc<PollSet>, IoEvents),
-    peer: (Arc<PollSet>, IoEvents),
-}
-
-impl ShutdownWake {
-    fn notify(self) {
-        for (poll, events) in [self.local, self.peer] {
-            if !events.is_empty() {
-                unsafe { poll.wake(events) };
-            }
-        }
-    }
+    local: (Arc<Source>, IoEvents),
+    peer: (Arc<Source>, IoEvents),
 }
 
 /// One pending cmsg batch carried across a Unix stream socketpair.
@@ -232,11 +221,113 @@ struct PendingCmsg {
 
 type CmsgQueue = Arc<RawSpinLock<VecDeque<PendingCmsg>>>;
 
-fn new_uni_channel() -> (HeapProd<u8>, HeapCons<u8>) {
-    let rb = HeapRb::new(BUF_SIZE);
-    rb.split()
+struct Channel {
+    tx: HeapProd<u8>,
+    rx: HeapCons<u8>,
+    /// Cmsg queue for the outgoing direction. On sendmsg we push a
+    /// `PendingCmsg` covering the byte range of the call. The peer's
+    /// recvmsg drains entries whose `start_byte` has been consumed.
+    tx_cmsg: CmsgQueue,
+    /// Cmsg queue for the incoming direction. Entries with
+    /// `start_byte <= rx_bytes_total` are ready to deliver.
+    rx_cmsg: CmsgQueue,
+    /// Cumulative byte counter for the tx direction.
+    tx_bytes_total: u64,
+    /// Cumulative byte counter for the rx direction.
+    rx_bytes_total: u64,
+    /// Peer receiver's `SO_PASSCRED` state.
+    peer_receive_credentials: Arc<AtomicBool>,
 }
+
+pub struct Bind {
+    /// New connections are sent to this channel.
+    conn_tx: async_channel::Sender<ConnRequest>,
+    poll_new_conn: Arc<Source>,
+    /// Shared listener state published by `listen`.
+    listening: Arc<AtomicBool>,
+    /// Credentials of the process that created the listening transport.
+    credentials: UnixCredentials,
+    /// Receiver passcred state inherited by accepted transports.
+    receive_credentials: Arc<AtomicBool>,
+}
+struct ConnRequest {
+    /// Server-side channel half created for accept().
+    endpoint: Endpoint,
+    /// Client address reported to accept().
+    addr: UnixSocketAddr,
+    /// Client identity used for peer credentials.
+    credentials: UnixCredentials,
+    /// Passcred state owned by the accepted server socket.
+    receive_credentials: Arc<AtomicBool>,
+}
+
+/// Stream transport for Unix domain sockets.
+pub struct StreamTransport {
+    /// Connected endpoint, if this endpoint is connected or accepted.
+    endpoint: RawSpinLock<Option<Endpoint>>,
+    /// Listener receive queue installed by bind/listen.
+    conn_rx: RawSpinLock<Option<(async_channel::Receiver<ConnRequest>, Arc<Source>)>>,
+    /// True after `listen` publishes the bound endpoint for connection attempts.
+    listening: Arc<AtomicBool>,
+    /// Poll set for local stream state.
+    poll_state: Arc<Source>,
+    /// Shared socket options.
+    general: GeneralOptions,
+    /// Per-receiver `SO_PASSCRED` state.
+    receive_credentials: Arc<AtomicBool>,
+    /// Creator identity used for credentials.
+    credentials: UnixCredentials,
+}
+impl StreamTransport {
+    /// Create a new unconnected stream transport.
+    pub fn new(credentials: impl Into<UnixCredentials>) -> Self {
+        StreamTransport::new_endpoint(None, credentials.into(), Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_endpoint(
+        endpoint: Option<Endpoint>,
+        credentials: UnixCredentials,
+        receive_credentials: Arc<AtomicBool>,
+    ) -> Self {
+        StreamTransport {
+            poll_state: endpoint
+                .as_ref()
+                .map(|ep| ep.poll_update.clone())
+                .unwrap_or_default(),
+            endpoint: RawSpinLock::new_initialized(endpoint),
+            conn_rx: RawSpinLock::new_initialized(None),
+            listening: Arc::new(AtomicBool::new(false)),
+            general: GeneralOptions::new(1, 1, 0), // SOCK_STREAM
+            receive_credentials,
+            credentials,
+        }
+    }
+
+    /// Create a connected pair of stream transports.
+    pub fn new_pair(credentials: impl Into<UnixCredentials>) -> (Self, Self) {
+        let credentials = credentials.into();
+        let credentials1 = Arc::new(AtomicBool::new(false));
+        let credentials2 = Arc::new(AtomicBool::new(false));
+        let (chan1, chan2) = new_channels(
+            Arc::default(),
+            credentials.clone(),
+            credentials1.clone(),
+            credentials2.clone(),
+        );
+        let transport1 =
+            StreamTransport::new_endpoint(Some(chan1), credentials.clone(), credentials1);
+        let transport2 = StreamTransport::new_endpoint(Some(chan2), credentials, credentials2);
+        (transport1, transport2)
+    }
+
+    pub(super) fn wake_connected(&self) {
+        // Connection state is published before waking local poll waiters.
+        self.poll_state.notify(IoEvents::IN | IoEvents::OUT);
+    }
+}
+
 fn new_channels(
+    client_poll: Arc<Source>,
     credentials: UnixCredentials,
     first_receive_credentials: Arc<AtomicBool>,
     second_receive_credentials: Arc<AtomicBool>,
@@ -244,8 +335,7 @@ fn new_channels(
     let (client_tx, server_rx) = new_uni_channel();
     let (server_tx, client_rx) = new_uni_channel();
     // Per-endpoint wait sets, so I/O wakes only the peer, as on Linux.
-    let client_poll = Arc::new(PollSet::new());
-    let server_poll = Arc::new(PollSet::new());
+    let server_poll = Arc::new(Source::new());
     let c2s_cmsg = CmsgQueue::default();
     let s2c_cmsg = CmsgQueue::default();
     let state = Arc::new(ConnectionShutdownState::default());
@@ -287,139 +377,9 @@ fn new_channels(
     )
 }
 
-struct Channel {
-    tx: HeapProd<u8>,
-    rx: HeapCons<u8>,
-    /// Cmsg queue for the outgoing direction. On sendmsg we push a
-    /// `PendingCmsg` covering the byte range of the call. The peer's
-    /// recvmsg drains entries whose `start_byte` has been consumed.
-    tx_cmsg: CmsgQueue,
-    /// Cmsg queue for the incoming direction. Entries with
-    /// `start_byte <= rx_bytes_total` are ready to deliver.
-    rx_cmsg: CmsgQueue,
-    /// Cumulative byte counter for the tx direction.
-    tx_bytes_total: u64,
-    /// Cumulative byte counter for the rx direction.
-    rx_bytes_total: u64,
-    /// Peer receiver's `SO_PASSCRED` state.
-    peer_receive_credentials: Arc<AtomicBool>,
-}
-
-pub struct Bind {
-    /// New connections are sent to this channel.
-    conn_tx: async_channel::Sender<ConnRequest>,
-    poll_new_conn: Arc<PollSet>,
-    /// Shared listener state published by `listen`.
-    listening: Arc<AtomicBool>,
-    /// Credentials of the process that created the listening transport.
-    credentials: UnixCredentials,
-    /// Receiver passcred state inherited by accepted transports.
-    receive_credentials: Arc<AtomicBool>,
-}
-impl Bind {
-    fn connect(
-        &self,
-        local_addr: UnixSocketAddr,
-        credentials: UnixCredentials,
-        client_receive_credentials: Arc<AtomicBool>,
-    ) -> NetResult<(Endpoint, Arc<PollSet>)> {
-        if !self.listening.load(Ordering::Acquire) {
-            return Err(NetError::ConnectionRefused);
-        }
-        let server_receive_credentials = Arc::new(AtomicBool::new(
-            self.receive_credentials.load(Ordering::Acquire),
-        ));
-        let (mut client_chan, mut server_chan) = new_channels(
-            UnixCredentials::new(0),
-            client_receive_credentials,
-            server_receive_credentials.clone(),
-        );
-        client_chan.peer_credentials = self.credentials.clone();
-        server_chan.peer_credentials = credentials.clone();
-        self.conn_tx
-            .try_send(ConnRequest {
-                endpoint: server_chan,
-                addr: local_addr,
-                credentials,
-                receive_credentials: server_receive_credentials,
-            })
-            .map_err(|_| NetError::ConnectionRefused)?;
-        // The caller wakes accept waiters after publishing the client endpoint
-        // and releasing namespace, bind-slot, and transport locks.
-        Ok((client_chan, self.poll_new_conn.clone()))
-    }
-}
-
-struct ConnRequest {
-    /// Server-side channel half created for accept().
-    endpoint: Endpoint,
-    /// Client address reported to accept().
-    addr: UnixSocketAddr,
-    /// Client identity used for peer credentials.
-    credentials: UnixCredentials,
-    /// Passcred state owned by the accepted server socket.
-    receive_credentials: Arc<AtomicBool>,
-}
-
-/// Stream transport for Unix domain sockets.
-pub struct StreamTransport {
-    /// Connected endpoint, if this endpoint is connected or accepted.
-    endpoint: RawSpinLock<Option<Endpoint>>,
-    /// Listener receive queue installed by bind/listen.
-    conn_rx: RawSpinLock<Option<(async_channel::Receiver<ConnRequest>, Arc<PollSet>)>>,
-    /// True after `listen` publishes the bound endpoint for connection attempts.
-    listening: Arc<AtomicBool>,
-    /// Poll set for local stream state.
-    poll_state: PollSet,
-    /// Shared socket options.
-    general: GeneralOptions,
-    /// Per-receiver `SO_PASSCRED` state.
-    receive_credentials: Arc<AtomicBool>,
-    /// Creator identity used for credentials.
-    credentials: UnixCredentials,
-}
-impl StreamTransport {
-    /// Create a new unconnected stream transport.
-    pub fn new(credentials: impl Into<UnixCredentials>) -> Self {
-        StreamTransport::new_endpoint(None, credentials.into(), Arc::new(AtomicBool::new(false)))
-    }
-
-    fn new_endpoint(
-        endpoint: Option<Endpoint>,
-        credentials: UnixCredentials,
-        receive_credentials: Arc<AtomicBool>,
-    ) -> Self {
-        StreamTransport {
-            endpoint: RawSpinLock::new_initialized(endpoint),
-            conn_rx: RawSpinLock::new_initialized(None),
-            listening: Arc::new(AtomicBool::new(false)),
-            poll_state: PollSet::new(),
-            general: GeneralOptions::new(1, 1, 0), // SOCK_STREAM
-            receive_credentials,
-            credentials,
-        }
-    }
-
-    /// Create a connected pair of stream transports.
-    pub fn new_pair(credentials: impl Into<UnixCredentials>) -> (Self, Self) {
-        let credentials = credentials.into();
-        let credentials1 = Arc::new(AtomicBool::new(false));
-        let credentials2 = Arc::new(AtomicBool::new(false));
-        let (chan1, chan2) = new_channels(
-            credentials.clone(),
-            credentials1.clone(),
-            credentials2.clone(),
-        );
-        let transport1 =
-            StreamTransport::new_endpoint(Some(chan1), credentials.clone(), credentials1);
-        let transport2 = StreamTransport::new_endpoint(Some(chan2), credentials, credentials2);
-        (transport1, transport2)
-    }
-
-    pub(super) fn wake_connected(&self) {
-        // Connection state is published before waking local poll waiters.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
-    }
+fn new_uni_channel() -> (HeapProd<u8>, HeapCons<u8>) {
+    let rb = HeapRb::new(BUF_SIZE);
+    rb.split()
 }
 
 impl Configurable for StreamTransport {
@@ -476,7 +436,7 @@ impl TransportOps for StreamTransport {
             return Err(NetError::InvalidInput);
         }
         let (tx, rx) = async_channel::unbounded();
-        let poll = Arc::new(PollSet::new());
+        let poll = self.poll_state.clone();
         *slot = Some(Bind {
             conn_tx: tx,
             poll_new_conn: poll.clone(),
@@ -487,8 +447,6 @@ impl TransportOps for StreamTransport {
         *guard = Some((rx, poll));
         drop(guard);
         drop(slot);
-        // Bind state is published before waking poll waiters.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
         Ok(())
     }
 
@@ -508,7 +466,7 @@ impl TransportOps for StreamTransport {
         &self,
         slot: &super::BindSlot,
         local_addr: &UnixSocketAddr,
-    ) -> NetResult<Option<Arc<PollSet>>> {
+    ) -> NetResult<Option<Arc<Source>>> {
         let mut guard = self.endpoint.lock();
         if guard.is_some() {
             return Err(NetError::AlreadyConnected);
@@ -519,6 +477,7 @@ impl TransportOps for StreamTransport {
                 local_addr.clone(),
                 self.credentials.clone(),
                 self.receive_credentials.clone(),
+                self.poll_state.clone(),
             )?
         };
         *guard = Some(endpoint);
@@ -607,7 +566,7 @@ impl TransportOps for StreamTransport {
         drop(guard);
         if let Some(poll) = wake_poll {
             // Peer-visible bytes and cmsg state are published before wake.
-            unsafe { poll.wake(IoEvents::IN) };
+            poll.notify(IoEvents::IN);
         }
         result
     }
@@ -681,7 +640,7 @@ impl TransportOps for StreamTransport {
         let poll = ep.peer_poll_update.clone();
         let taken = ep.detach_if_drained();
         drop(guard);
-        unsafe { poll.wake(IoEvents::OUT) };
+        poll.notify(IoEvents::OUT);
         drop(taken);
         drop(discarded);
         Ok(count)
@@ -701,8 +660,58 @@ impl TransportOps for StreamTransport {
     }
 }
 
-impl Pollable for StreamTransport {
-    fn poll(&self) -> IoEvents {
+impl Bind {
+    fn connect(
+        &self,
+        local_addr: UnixSocketAddr,
+        credentials: UnixCredentials,
+        client_receive_credentials: Arc<AtomicBool>,
+        client_poll: Arc<Source>,
+    ) -> NetResult<(Endpoint, Arc<Source>)> {
+        if !self.listening.load(Ordering::Acquire) {
+            return Err(NetError::ConnectionRefused);
+        }
+        let server_receive_credentials = Arc::new(AtomicBool::new(
+            self.receive_credentials.load(Ordering::Acquire),
+        ));
+        let (mut client_chan, mut server_chan) = new_channels(
+            client_poll,
+            UnixCredentials::new(0),
+            client_receive_credentials,
+            server_receive_credentials.clone(),
+        );
+        client_chan.peer_credentials = self.credentials.clone();
+        server_chan.peer_credentials = credentials.clone();
+        self.conn_tx
+            .try_send(ConnRequest {
+                endpoint: server_chan,
+                addr: local_addr,
+                credentials,
+                receive_credentials: server_receive_credentials,
+            })
+            .map_err(|_| NetError::ConnectionRefused)?;
+        // The caller wakes accept waiters after publishing the client endpoint
+        // and releasing namespace, bind-slot, and transport locks.
+        Ok((client_chan, self.poll_new_conn.clone()))
+    }
+}
+
+impl ShutdownWake {
+    fn notify(self) {
+        for (poll, events) in [self.local, self.peer] {
+            if !events.is_empty() {
+                poll.notify_all(events);
+            }
+        }
+    }
+}
+
+impl Readiness for StreamTransport {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.poll_state,
+            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP | IoEvents::ERR,
+        );
         let mut events = IoEvents::empty();
         let guard = self.endpoint.lock();
         if let Some(ep) = guard.as_ref() {
@@ -723,49 +732,6 @@ impl Pollable for StreamTransport {
             events.set(IoEvents::IN, !rx.is_empty());
         }
         events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_shared(poll, interests)
-        });
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_exclusive(poll, interests)
-        });
-    }
-}
-
-impl StreamTransport {
-    fn register_poll_sources(
-        &self,
-        events: IoEvents,
-        mut register: impl FnMut(&PollSet, IoEvents),
-    ) {
-        let endpoint_poll = if events.intersects(
-            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP | IoEvents::ERR,
-        ) {
-            self.endpoint
-                .lock()
-                .as_ref()
-                .map(|chan| chan.poll_update.clone())
-        } else {
-            None
-        };
-        if let Some(poll) = endpoint_poll {
-            register(&poll, events);
-        } else if let Some((_, poll_new_conn)) = self.conn_rx.lock().as_ref()
-            && events.contains(IoEvents::IN)
-        {
-            register(poll_new_conn, IoEvents::IN);
-        }
-        register(&self.poll_state, events);
     }
 }
 
@@ -799,86 +765,41 @@ impl Drop for StreamTransport {
 
 #[cfg(test)]
 mod tests {
-    use alloc::task::Wake;
-    use core::{
-        sync::atomic::{AtomicUsize, Ordering},
-        task::Waker,
-    };
-
-    use axpoll::{PollRegistrar, SharedObserver};
-
     use super::*;
-
-    struct WakeCount(AtomicUsize);
-
-    impl Wake for WakeCount {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    struct Observer {
-        count: Arc<WakeCount>,
-        _registrar: PollRegistrar<SharedObserver>,
-    }
-
-    impl Observer {
-        fn woke(&self) -> usize {
-            self.count.0.load(Ordering::Acquire)
-        }
-    }
-
-    fn observe(transport: &StreamTransport, events: IoEvents) -> Observer {
-        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(count.clone());
-        let mut registrar = PollRegistrar::<SharedObserver>::new(&waker);
-        // SAFETY: the registrar is owned by the returned observer, which every
-        // test drops before the transport it watches.
-        unsafe { transport.register_shared(&mut registrar, events) };
-        Observer {
-            count,
-            _registrar: registrar,
-        }
-    }
+    use crate::observations::observe;
 
     #[test]
-    fn send_wakes_only_the_peer_reader() {
+    fn persistent_observers_receive_only_peer_progress_after_each_drain() {
         let (writer, reader) = StreamTransport::new_pair(1);
         let writer_out = observe(&writer, IoEvents::OUT);
         let reader_in = observe(&reader, IoEvents::IN);
         let reader_out = observe(&reader, IoEvents::OUT);
 
-        let sent = writer
-            .try_send(&b"ping"[..], &mut SendOptions::default())
-            .unwrap();
-        assert_eq!(sent, 4);
+        for round in 1..=2 {
+            assert_eq!(
+                writer
+                    .try_send(&b"ping"[..], &mut SendOptions::default())
+                    .unwrap(),
+                4
+            );
+            assert_eq!(reader_in.woke(), round);
+            assert_eq!(writer_out.woke(), round - 1);
+            assert_eq!(reader_out.woke(), 0);
+            assert!(reader.readiness().contains(IoEvents::IN));
 
-        assert_eq!(reader_in.woke(), 1);
-        assert_eq!(writer_out.woke(), 0, "send re-armed the writer's own OUT");
-        assert_eq!(
-            reader_out.woke(),
-            0,
-            "incoming data re-armed the reader's OUT"
-        );
-    }
-
-    #[test]
-    fn recv_wakes_only_the_peer_writer() {
-        let (writer, reader) = StreamTransport::new_pair(1);
-        writer
-            .try_send(&b"ping"[..], &mut SendOptions::default())
-            .unwrap();
-        let writer_out = observe(&writer, IoEvents::OUT);
-        let reader_out = observe(&reader, IoEvents::OUT);
-
-        let mut buf = [0u8; 4];
-        let received = reader
-            .try_recv(&mut buf[..], &mut RecvOptions::default())
-            .unwrap();
-        assert_eq!(received, 4);
-
-        assert_eq!(writer_out.woke(), 1);
-        assert_eq!(reader_out.woke(), 0, "recv re-armed the reader's own OUT");
+            let mut buf = [0; 4];
+            assert_eq!(
+                reader
+                    .try_recv(&mut buf[..], &mut RecvOptions::default())
+                    .unwrap(),
+                4
+            );
+            assert_eq!(&buf, b"ping");
+            assert!(!reader.readiness().contains(IoEvents::IN));
+            assert_eq!(writer_out.woke(), round);
+            assert_eq!(reader_in.woke(), round);
+            assert_eq!(reader_out.woke(), 0);
+        }
     }
 
     #[test]
@@ -912,8 +833,8 @@ mod tests {
         assert_eq!(writer_hup.woke(), 1);
         assert_eq!(reader_hup.woke(), 1);
 
-        assert!(writer.poll().contains(IoEvents::HUP));
-        assert!(reader.poll().contains(IoEvents::HUP));
+        assert!(writer.readiness().contains(IoEvents::HUP));
+        assert!(reader.readiness().contains(IoEvents::HUP));
 
         writer.shutdown(Shutdown::Write).unwrap();
         reader.shutdown(Shutdown::Write).unwrap();
@@ -941,8 +862,8 @@ mod tests {
 
         assert_eq!(writer_hup.woke(), 1);
         assert_eq!(reader_hup.woke(), 1);
-        assert!(writer.poll().contains(IoEvents::HUP));
-        assert!(reader.poll().contains(IoEvents::HUP));
+        assert!(writer.readiness().contains(IoEvents::HUP));
+        assert!(reader.readiness().contains(IoEvents::HUP));
     }
 
     #[test]
@@ -952,11 +873,11 @@ mod tests {
         listener.bind(&slot, &UnixSocketAddr::Unnamed).unwrap();
         listener.listen().unwrap();
         let client = StreamTransport::new(1);
-        client.connect(&slot, &UnixSocketAddr::Unnamed).unwrap();
         let hup = observe(&client, IoEvents::HUP);
+        client.connect(&slot, &UnixSocketAddr::Unnamed).unwrap();
         drop(listener);
         assert_eq!(hup.woke(), 1);
-        assert!(client.poll().contains(IoEvents::HUP | IoEvents::ERR));
+        assert!(client.readiness().contains(IoEvents::HUP | IoEvents::ERR));
     }
 
     #[test]

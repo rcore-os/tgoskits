@@ -241,13 +241,8 @@ fn test_every_write_is_a_readiness_edge() {
 /// Draining a saturated counter is a writability edge for an edge-triggered
 /// `EPOLLOUT` watch.
 ///
-/// `poll()` reports `writable = counter < u64::MAX - 1`, so the only read that
-/// changes writability is one that drains a counter saturated at `u64::MAX - 1`
-/// (the ceiling Linux leaves below the `count == ULLONG_MAX` `EPOLLERR` state).
-/// Reaching saturation requires an accepted write, which always bumps the
-/// readiness version, so the drain's `EPOLLOUT` edge is reported either through
-/// the version change or, when a wait already consumed it, through the
-/// `ready & !last_ready` fallback of the edge-triggered delivery path.
+/// At saturation a one-unit write would block. A single semaphore read
+/// restores enough space and must wake the writable watch.
 fn test_saturated_read_is_a_writable_edge() {
     let epfd = syscalls::epoll_create1(0).expect("epoll_create1(0) failed");
     let fd = syscalls::eventfd(0, EFD_SEMAPHORE | EFD_NONBLOCK)
@@ -260,8 +255,7 @@ fn test_saturated_read_is_a_writable_edge() {
     syscalls::epoll_ctl(&epfd, EPOLL_CTL_ADD, &fd, Some(&mut interest))
         .expect("epoll_ctl ADD failed");
 
-    // Saturate the counter at u64::MAX - 1: writability flips false, and the
-    // accepted write itself is a readiness edge consumed by the first wait.
+    // Saturation invalidates the initial writable candidate before delivery.
     assert_eq!(
         syscalls::write_u64(&fd, u64::MAX - 1).unwrap(),
         8,
@@ -274,9 +268,7 @@ fn test_saturated_read_is_a_writable_edge() {
         "a saturated counter is not writable"
     );
 
-    // A semaphore read drains one unit: u64::MAX - 1 -> u64::MAX - 2, which
-    // flips writability back to true. The EPOLLOUT edge must be reported even
-    // though no write bumps the version in between.
+    // The read alone must generate the EPOLLOUT wake.
     assert_eq!(
         syscalls::read_u64(&fd).unwrap(),
         1,
@@ -296,14 +288,8 @@ fn test_saturated_read_is_a_writable_edge() {
 
 /// A write must not spoof a writable edge for an `EPOLLOUT` edge-triggered watch.
 ///
-/// `EventFd::write` bumps the shared readiness version on every accepted write
-/// so an edge-triggered `EPOLLIN` watcher observes one edge per write (the
-/// async waker path needs this). But the version is a read-readiness signal: a
-/// write does not make the counter newly writable, so an `EPOLLOUT` watcher must
-/// not see a spurious edge. Linux only reports a writable edge when writability
-/// flips false -> true (a drain from the saturation ceiling), never on a plain
-/// write. This guards the regression where a single version gated both classes
-/// and re-fired EPOLLOUT on every write.
+/// Every accepted write wakes readers, but an output-only watch must not
+/// receive that notification even if the counter remains writable.
 fn test_write_does_not_spoof_writable_edge() {
     let epfd = syscalls::epoll_create1(0).expect("epoll_create1(0) failed");
     let fd = syscalls::eventfd(0, EFD_NONBLOCK).expect("create nonblocking eventfd failed");
@@ -330,8 +316,7 @@ fn test_write_does_not_spoof_writable_edge() {
     );
 
     // A write grows the counter 0 -> 1. Writability is unchanged (still true),
-    // so no new EPOLLOUT edge. A version-only design would wrongly re-deliver
-    // EPOLLOUT here because the write bumps the shared readiness version.
+    // so no new EPOLLOUT edge.
     assert_eq!(
         syscalls::write_u64(&fd, 1).unwrap(),
         8,
@@ -346,14 +331,8 @@ fn test_write_does_not_spoof_writable_edge() {
 
 /// A writability edge that appears between two waits must still be delivered.
 ///
-/// `test_saturated_read_is_a_writable_edge` drains the counter while the watch
-/// still remembers an unwritable sample, so a plain `writable && !last_writable`
-/// rule reports it. Here the initial writable edge is consumed first, then the
-/// counter is saturated and drained again without any wait in between: both
-/// samples are `true`, so only a writable readiness generation that advances on
-/// the Full -> Normal transition can report the edge. The same shape is what a
-/// pipe write end sees when a reader frees space between two `epoll_wait`
-/// calls.
+/// Both waits see a writable counter. Comparing their snapshots would miss
+/// the intervening drain notification.
 fn test_writable_edge_between_waits_is_reported() {
     let epfd = syscalls::epoll_create1(0).expect("epoll_create1(0) failed");
     let fd = syscalls::eventfd(0, EFD_SEMAPHORE | EFD_NONBLOCK)

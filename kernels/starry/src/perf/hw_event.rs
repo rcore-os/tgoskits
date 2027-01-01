@@ -36,10 +36,8 @@ use core::sync::atomic::Ordering;
 #[cfg(target_arch = "aarch64")]
 use ax_memory_addr::PhysAddr;
 #[cfg(target_arch = "aarch64")]
-use axpoll::{ExclusiveRegistrationSink, SharedRegistrationSink};
-use axpoll::{IoEvents, Pollable};
-#[cfg(target_arch = "aarch64")]
-use axpoll_set::PollSet;
+use axpoll::Source;
+use axpoll::{IoEvents, Readiness};
 #[cfg(not(target_arch = "aarch64"))]
 use kbpf_basic::linux_bpf::perf_event_attr;
 
@@ -301,41 +299,6 @@ impl HwPerfEventState {
 
 #[cfg(target_arch = "aarch64")]
 impl HwPerfEventState {
-    fn poll(&self) -> IoEvents {
-        // Per-task events: a sampling one is readable when its ring (on the
-        // shared `PerTaskCounter`) has unread bytes; a counting one is always
-        // readable (`read(perf_fd)` returns the current value without blocking).
-        if let Some(family) = &self.per_task {
-            let ptc = family.root();
-            if ptc.is_sampling() {
-                return if ptc.ring_has_data() {
-                    IoEvents::IN
-                } else {
-                    IoEvents::empty()
-                };
-            }
-            return IoEvents::IN;
-        }
-        match &self.sampling {
-            // Sampling events are readable only when the ring has unread bytes
-            // (`data_tail != data_head`): that is what `perf record`'s poll
-            // waits on. Before the first mmap there is no ring ⇒ not readable.
-            Some(sampling) => {
-                if sampling.output.owned().as_ref().is_some_and(ring_has_data) {
-                    IoEvents::IN
-                } else {
-                    IoEvents::empty()
-                }
-            }
-            // A counting event is always readable: `read(perf_fd)` returns the
-            // current value without blocking.
-            None => IoEvents::IN,
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl HwPerfEventState {
     fn enable(&mut self) -> crate::StarryResult<()> {
         // Per-task: just record userspace intent. The target task's next
         // `perf_sched_in` programs the counter onto HW (or an immediate one if
@@ -360,15 +323,11 @@ impl HwPerfEventState {
                 .read
                 .enabled_at_ns
                 .store(ax_time::monotonic_time_nanos(), Ordering::Release);
-            let (ring, redirected) = sampling
-                .output
-                .effective()
-                .map_or((None, false), |(ring, redirected)| (Some(ring), redirected));
-            let notify = (!redirected).then(|| Arc::clone(&sampling.notify));
+            let ring = sampling.output.effective_output();
             Some((
                 period,
                 SampleSlot::new(
-                    SampleOutput::new(ring, notify, Arc::clone(&sampling.read.loss)),
+                    SampleOutput::new(ring, Arc::clone(&sampling.read.loss)),
                     SampleSlotConfig {
                         counter: self.counter,
                         count: Arc::clone(&sampling.read.sample_count),
@@ -659,20 +618,15 @@ impl HwPerfEventState {
         // Allocate + zero + header-init the ring (shared with the per-task path).
         let (pages, ring_vaddr, paddr) = alloc_sampling_ring(len)?;
 
-        let page_anchor: Arc<dyn Any + Send + Sync> = pages;
-        let output = PerfRingOutput::new(ring_vaddr, len, page_anchor);
+        let output = PerfRingOutput::sampling(ring_vaddr, len, pages, Arc::clone(&sampling.notify));
         sampling.output.publish_owned(&output);
         if let Some(registration) = self.sampling_registration {
-            let (ring, redirected) = sampling
-                .output
-                .effective()
-                .map_or((None, false), |(ring, redirected)| (Some(ring), redirected));
-            let notify = (!redirected).then(|| Arc::clone(&sampling.notify));
+            let ring = sampling.output.effective_output();
             cpu_worker::replace_system_output(
                 self.system_owner.ok_or(crate::StarryError::BadState)?,
                 super::hw_owner::SystemPmuReplaceOutput {
                     registration,
-                    output: SampleOutput::new(ring, notify, Arc::clone(&sampling.read.loss)),
+                    output: SampleOutput::new(ring, Arc::clone(&sampling.read.loss)),
                 },
             )?;
         }
@@ -694,26 +648,12 @@ impl core::fmt::Debug for HwPerfControl {
 }
 
 #[cfg(target_arch = "aarch64")]
-impl HwPerfControl {
-    fn task_family(&self) -> Option<Arc<PerfInheritanceFamily>> {
-        self.state.lock().per_task.clone()
-    }
-
-    fn system_poll_source(&self) -> Option<Arc<PollSet>> {
-        self.state
-            .lock()
-            .sampling
-            .as_ref()
-            .map(|sampling| Arc::clone(&sampling.poll_ready))
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl Pollable for HwPerfControl {
-    fn poll(&self) -> IoEvents {
+impl Readiness for HwPerfControl {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
         if let Some(family) = self.task_family() {
             let root = family.root();
             return if root.is_sampling() {
+                q.watch(&family.poll_ready, IoEvents::IN);
                 if root.ring_has_data() {
                     IoEvents::IN
                 } else {
@@ -723,42 +663,45 @@ impl Pollable for HwPerfControl {
                 IoEvents::IN
             };
         }
-        self.state.lock().poll()
+        if let Some(source) = self.system_poll_source() {
+            q.watch(&source, IoEvents::IN);
+        }
+        self.state.lock().system_readiness()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl HwPerfControl {
+    fn task_family(&self) -> Option<Arc<PerfInheritanceFamily>> {
+        self.state.lock().per_task.clone()
     }
 
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if !events.contains(IoEvents::IN) {
-            return;
-        }
-        if let Some(family) = self.task_family() {
-            let root = family.root();
-            if root.is_sampling() {
-                unsafe { root.register_poll_shared(sink) };
-            }
-            return;
-        }
-        if let Some(source) = self.system_poll_source() {
-            unsafe { sink.register_shared(&source, IoEvents::IN) };
-        }
+    fn system_poll_source(&self) -> Option<Arc<Source>> {
+        self.state
+            .lock()
+            .sampling
+            .as_ref()
+            .map(|sampling| Arc::clone(&sampling.poll_ready))
     }
+}
 
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if !events.contains(IoEvents::IN) {
-            return;
-        }
-        if let Some(family) = self.task_family() {
-            let root = family.root();
-            if root.is_sampling() {
-                unsafe { root.register_poll_exclusive(sink) };
+#[cfg(target_arch = "aarch64")]
+impl HwPerfEventState {
+    fn system_readiness(&self) -> IoEvents {
+        match &self.sampling {
+            // Sampling events are readable only when the ring has unread bytes
+            // (`data_tail != data_head`): that is what `perf record`'s poll
+            // waits on. Before the first mmap there is no ring ⇒ not readable.
+            Some(sampling) => {
+                if sampling.output.owned().as_ref().is_some_and(ring_has_data) {
+                    IoEvents::IN
+                } else {
+                    IoEvents::empty()
+                }
             }
-            return;
-        }
-        if let Some(source) = self.system_poll_source() {
-            unsafe { sink.register_exclusive(&source, IoEvents::IN) };
+            // A counting event is always readable: `read(perf_fd)` returns the
+            // current value without blocking.
+            None => IoEvents::IN,
         }
     }
 }
@@ -924,21 +867,9 @@ impl Drop for HwPerfEvent {
 }
 
 #[cfg(target_arch = "aarch64")]
-impl Pollable for HwPerfEvent {
-    fn poll(&self) -> IoEvents {
-        self.control.poll()
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        unsafe { self.control.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.control.register_exclusive(sink, events) };
+impl Readiness for HwPerfEvent {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        self.control.poll_ready(q)
     }
 }
 
@@ -1033,16 +964,9 @@ impl PerfEventOps for HwPerfEvent {
 pub struct HwPerfEvent;
 
 #[cfg(not(target_arch = "aarch64"))]
-impl Pollable for HwPerfEvent {
-    fn poll(&self) -> IoEvents {
+impl Readiness for HwPerfEvent {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
         IoEvents::IN
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 
