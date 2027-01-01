@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::ops::{Deref, DerefMut};
 
 use ::pcie::*;
@@ -186,19 +186,25 @@ impl<'a> PciRoot<'a> {
 /// The DMA route one endpoint was enumerated through.
 ///
 /// The enumerating controller is the only source of these facts: its own
-/// [`PciRoot`] identity and the bridge distance the enumeration walked. The
-/// fields stay private and every constructor is private to this module, so code
-/// outside PCI discovery can read a route it was handed but cannot assemble one
-/// for a requester it never saw.
+/// [`PciRoot`] identity, the bridge distance the enumeration walked, and the
+/// traversed bridge addresses from root side to parent bridge (excluding the
+/// endpoint itself). The fields stay private and every constructor is private
+/// to this module, so code outside PCI discovery can read a route it was
+/// handed but cannot assemble one for a requester it never saw.
 #[derive(Debug, Clone, Copy)]
 pub struct PciProbeRoute<'a> {
     root: PciRoot<'a>,
     bridge_depth: u8,
+    bridges: &'a [PciAddress],
 }
 
 impl<'a> PciProbeRoute<'a> {
-    fn new(root: PciRoot<'a>, bridge_depth: u8) -> Self {
-        Self { root, bridge_depth }
+    fn new(root: PciRoot<'a>, bridge_depth: u8, bridges: &'a [PciAddress]) -> Self {
+        Self {
+            root,
+            bridge_depth,
+            bridges,
+        }
     }
 
     /// Returns the controller that enumerated this endpoint.
@@ -209,6 +215,12 @@ impl<'a> PciProbeRoute<'a> {
     /// Returns the number of PCI-to-PCI bridges the enumeration crossed.
     pub fn bridge_depth(&self) -> u8 {
         self.bridge_depth
+    }
+
+    /// Returns the PCI-to-PCI bridges traversed from the root side to the
+    /// endpoint's immediate parent bridge, excluding the endpoint itself.
+    pub fn bridges(&self) -> &'a [PciAddress] {
+        self.bridges
     }
 }
 
@@ -386,16 +398,24 @@ impl PcieEnumterator {
 
         self.direct = None;
         let mut bus = Some(DirectBus::default());
+        let mut topology = BusTopology::new(0);
         let claimed = self.probed.clone();
-        for ep in enumerate_observing_functions(
+        let endpoints: Vec<_> = enumerate_observing_functions(
             &mut g,
             None,
             |addr| claimed.contains_key(&addr),
-            |function| bus = bus.take().and_then(|bus| bus.observe(function)),
-        ) {
+            |function| {
+                bus = bus.take().and_then(|bus| bus.observe(function));
+                topology.observe(function);
+            },
+        )
+        .collect();
+        for ep in endpoints {
             debug!("PCIe endpiont: {}", ep.endpoint);
+            let bridges = topology.resolve(ep.endpoint.address(), ep.bridge_depth)?;
             match self.probe_one(
                 ep,
+                &bridges,
                 registers,
                 stop_if_fail,
                 dma_coherent,
@@ -419,6 +439,7 @@ impl PcieEnumterator {
     fn probe_one(
         &mut self,
         endpoint: EnumeratedEndpoint,
+        bridges: &[PciAddress],
         registers: &[DriverRegister],
         stop_if_fail: bool,
         dma_coherent: bool,
@@ -428,13 +449,14 @@ impl PcieEnumterator {
         let bridge_depth = endpoint.bridge_depth;
         let endpoint = endpoint.endpoint;
         let address = endpoint.address();
+        validate_bridge_path(address, bridge_depth, bridges)?;
         if self.probed.contains_key(&address) {
             return Ok(());
         }
         // The enumerated endpoint and its root are the same controller, so the
         // identity comes from this controller's own descriptor rather than from
         // the endpoint or another registered root.
-        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth);
+        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth, bridges);
 
         let mut endpoint = EndpointRc::new(endpoint);
         if iommu_map.is_some() {
@@ -543,4 +565,120 @@ impl PcieEnumterator {
 
         Ok(())
     }
+}
+
+/// Records the parent bridge of each secondary bus from the DFS observation
+/// stream emitted by `enumerate_observing_functions`.
+///
+/// Because enumeration enters a secondary bus immediately after observing the
+/// PCI-to-PCI bridge that owns it, the first function observed on any non-root
+/// bus must be preceded immediately by that bus's parent bridge.
+struct BusTopology {
+    root_bus: u8,
+    last_observed: Option<PciFunction>,
+    bus_parents: BTreeMap<u8, (u8, PciAddress)>,
+    error: Option<String>,
+}
+
+impl BusTopology {
+    fn new(root_bus: u8) -> Self {
+        Self {
+            root_bus,
+            last_observed: None,
+            bus_parents: BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    fn observe(&mut self, function: PciFunction) {
+        let bus = function.address.bus();
+        if self.error.is_none() && bus != self.root_bus && !self.bus_parents.contains_key(&bus) {
+            match self.last_observed {
+                Some(prev)
+                    if !prev.endpoint
+                        && prev.address.segment() == function.address.segment()
+                        && prev.address.bus() != bus =>
+                {
+                    self.bus_parents
+                        .insert(bus, (prev.address.bus(), prev.address));
+                }
+                Some(prev) => {
+                    self.error = Some(format!(
+                        "PCI function {} appeared on new bus {bus} after invalid predecessor {}",
+                        function.address, prev.address
+                    ));
+                }
+                None => {
+                    self.error = Some(format!(
+                        "PCI function {} appeared on non-root bus {bus} without a parent bridge",
+                        function.address
+                    ));
+                }
+            }
+        }
+        self.last_observed = Some(function);
+    }
+
+    fn resolve(&self, address: PciAddress, bridge_depth: u8) -> Result<Vec<PciAddress>, ProbeError> {
+        if let Some(error) = &self.error {
+            return Err(ProbeError::from(OnProbeError::other(error.clone())));
+        }
+        let mut bridges = Vec::with_capacity(usize::from(bridge_depth));
+        let mut visited = Vec::with_capacity(usize::from(bridge_depth) + 1);
+        let mut bus = address.bus();
+        while bus != self.root_bus {
+            if visited.contains(&bus) {
+                return Err(ProbeError::from(OnProbeError::other(format!(
+                    "PCI bridge path for {address} contains a cycle at bus {bus}"
+                ))));
+            }
+            visited.push(bus);
+            let Some(&(parent_bus, bridge_addr)) = self.bus_parents.get(&bus) else {
+                return Err(ProbeError::from(OnProbeError::other(format!(
+                    "PCI endpoint {address} on bus {bus} has no recorded parent bridge"
+                ))));
+            };
+            if bridge_addr.segment() != address.segment() {
+                return Err(ProbeError::from(OnProbeError::other(format!(
+                    "PCI bridge {bridge_addr} segment does not match endpoint {address}"
+                ))));
+            }
+            bridges.push(bridge_addr);
+            bus = parent_bus;
+        }
+        bridges.reverse();
+        validate_bridge_path(address, bridge_depth, &bridges)?;
+        Ok(bridges)
+    }
+}
+
+fn validate_bridge_path(
+    address: PciAddress,
+    bridge_depth: u8,
+    bridges: &[PciAddress],
+) -> Result<(), ProbeError> {
+    if bridges.len() != usize::from(bridge_depth) {
+        return Err(ProbeError::from(OnProbeError::other(format!(
+            "PCI endpoint {address} reported bridge depth {bridge_depth}, but path has {} bridge(s)",
+            bridges.len()
+        ))));
+    }
+    for (index, bridge) in bridges.iter().enumerate() {
+        if bridge.segment() != address.segment() {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge {bridge} segment does not match endpoint {address}"
+            ))));
+        }
+        if *bridge == address {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge path for {address} must exclude the endpoint itself"
+            ))));
+        }
+        if bridges[..index].contains(bridge) {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge path for {address} repeats bridge {bridge}"
+            ))));
+        }
+    }
+    Ok(())
 }

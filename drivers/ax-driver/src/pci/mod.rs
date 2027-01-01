@@ -18,16 +18,7 @@ use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
 use dma_api::DeviceDma;
 #[cfg(feature = "arm-smmu-v3")]
 use dma_api::DmaBinding;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(feature = "arm-smmu-v3")]
 use dma_api::DmaCoherency;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
@@ -128,17 +119,7 @@ pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDm
             info.address
         )));
     }
-    // A firmware view that proves this requester's own windows binds them. A view
-    // that proves nothing keeps the existing binding below, and a view that
-    // contradicts itself is an error instead of a silent fallback.
-    if let Some(dma) = endpoint_dma::direct_dma(probe.route(), info, dma_mask)? {
-        return Ok(dma);
-    }
-    Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        dma_coherency(info),
-        dma_api::DmaConstraints::new(dma_mask),
-    )))
+    endpoint_dma::direct_dma(probe.route(), info, dma_mask)
 }
 
 /// One published DMA binding of a translated PCI requester.
@@ -416,6 +397,7 @@ pub use testdev::iommu_testdev_endpoint;
     feature = "xhci-pci",
     all(feature = "net", feature = "pci")
 ))]
+#[cfg(feature = "arm-smmu-v3")]
 pub(crate) const fn dma_coherency(info: PciInfo) -> DmaCoherency {
     if info.dma_coherent {
         DmaCoherency::Coherent

@@ -519,6 +519,34 @@ pub(crate) fn endpoint_dma_windows<'a>(
     windows_from_steps(requester, &tagged_root_steps(requester, root, by_phandle)?)
 }
 
+/// Reads the tagged PCI root window set directly from the enumerating root
+/// controller node, including for endpoints without an independent device tree
+/// node or endpoints enumerated behind PCI-to-PCI bridges.
+#[cfg(any(
+    test,
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+pub(crate) fn root_dma_windows<'a>(
+    root: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<DirectWindows>, OnProbeError> {
+    if !is_tagged_pci_bus(root) {
+        return Err(OnProbeError::other(format!(
+            "[{}] is not a tagged PCI bus, so its dma-ranges cannot be read as PCI root windows",
+            root.path()
+        )));
+    }
+    let steps = collect_tagged_steps(root, root.id(), false, by_phandle)?;
+    windows_from_steps(root, &steps)
+}
+
 /// Composes one crossed-step chain into the window set of its requester.
 ///
 /// `Ok(None)` reports that no step declares a translation layer.
@@ -652,10 +680,30 @@ fn tagged_root_steps<'a>(
     root: NodeId,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
+    collect_tagged_steps(requester, root, true, by_phandle)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "xhci-pci",
+))]
+fn collect_tagged_steps<'a>(
+    start: NodeType<'a>,
+    expected_root: NodeId,
+    require_direct_child: bool,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
     let mut steps: Vec<TranslationStep<'a>> = Vec::new();
     let mut visited: Vec<NodeId> = Vec::new();
     let mut tagged_bus: Option<TaggedBus<'a>> = None;
-    let mut node = requester;
+    let mut node = start;
     loop {
         if visited.contains(&node.id()) {
             return Err(OnProbeError::other(format!(
@@ -676,7 +724,7 @@ fn tagged_root_steps<'a>(
                 return Err(OnProbeError::other(format!(
                     "[{}] crosses two tagged PCI buses ({} and {}), and PCI-to-PCI bridge \
                      translation is not part of a dma-ranges chain",
-                    requester.path(),
+                    start.path(),
                     previous.node.path(),
                     node.path(),
                 )));
@@ -684,22 +732,22 @@ fn tagged_root_steps<'a>(
             // Only a root bus that directly parents the requester can describe
             // its DMA addresses: a bus deeper in a PCI hierarchy would need the
             // bridge translation this reader does not model.
-            if requester.parent().map(|parent| parent.id()) != Some(node.id()) {
+            if require_direct_child && start.parent().map(|parent| parent.id()) != Some(node.id()) {
                 return Err(OnProbeError::other(format!(
                     "[{}] reaches the tagged PCI bus {} through another bus, but only a PCI root \
                      that directly parents the requester describes its DMA addresses",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
             // The chain has to cross the very controller that enumerated this
             // requester, so a second root with an equal-looking window cannot
             // stand in for it.
-            if node.id() != root {
+            if node.id() != expected_root {
                 return Err(OnProbeError::other(format!(
                     "[{}] is parented by the tagged PCI bus {}, which is not the controller that \
                      enumerated it",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
@@ -710,7 +758,7 @@ fn tagged_root_steps<'a>(
                 return Err(OnProbeError::other(format!(
                     "[{}] declares its own dma-ranges below the tagged PCI root {}, whose child \
                      side would then have to live inside the PCI address space",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
@@ -731,7 +779,7 @@ fn tagged_root_steps<'a>(
                 dma_parent,
                 &property.data,
             )?));
-        } else if node.id() != requester.id() && node.parent().is_some() {
+        } else if node.id() != start.id() && node.parent().is_some() {
             steps.push(TranslationStep::Identity { node, dma_parent });
         }
 
@@ -748,7 +796,7 @@ fn tagged_root_steps<'a>(
         return Err(OnProbeError::other(format!(
             "[{}] numeric dma-ranges cannot be described across the tagged PCI bus {}, which \
              declares no window of its own",
-            requester.path(),
+            start.path(),
             tagged.node.path(),
         )));
     }
@@ -1668,5 +1716,34 @@ mod tests {
             "which is not the controller that enumerated it",
         );
         assert!(windows(&fdt, requester, bus).unwrap().is_some());
+    }
+
+    #[test]
+    fn root_dma_windows_reads_tagged_root_without_child_node() {
+        let mut fdt = Fdt::new();
+        let (bus, _) = tagged_root(
+            &mut fdt,
+            "pci-nodeless-root",
+            &[0x0200_0000, 0, 0x8000_0000, 0, 0x4000_0000, 0, 0x2000_0000],
+        );
+        let root = fdt.all_nodes().find(|node| node.id() == bus).unwrap();
+        let resolved = super::root_dma_windows(root, &|_| None)
+            .unwrap()
+            .expect("tagged root declares a window");
+        let facts: Vec<_> = resolved
+            .windows()
+            .iter()
+            .map(|window| {
+                (
+                    window.dma_start().as_u64(),
+                    window.phys_start().as_u64(),
+                    window.len().get(),
+                )
+            })
+            .collect();
+        assert_eq!(facts, [(0x8000_0000, 0x4000_0000, 0x2000_0000)]);
+
+        let untagged = fdt.all_nodes().find(|node| node.id() == fdt.root_id()).unwrap();
+        assert!(super::root_dma_windows(untagged, &|_| None).is_err());
     }
 }
