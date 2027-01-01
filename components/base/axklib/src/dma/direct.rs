@@ -13,26 +13,36 @@
 //! address comes from the owner the page allocator returned; the two spaces are
 //! never substituted for each other.
 //!
-//! Each published handle carries the owner of what it describes in its private
-//! release record: [`WriteBackPages`] for a cacheable contiguous allocation,
-//! [`CoherentMapping`] for a non-cacheable coherent allocation and [`BouncePages`]
-//! for the independent pages of a streaming mapping. A release looks the record up
-//! by its type, so a handle of another path never frees memory through the wrong
-//! protocol: an unmatched handle keeps its owner, and those pages stay quarantined.
+//! Each published handle that owns storage carries the owner of what it describes
+//! in its private release record: [`WriteBackPages`] for a cacheable contiguous
+//! allocation, [`CoherentMapping`] for a non-cacheable coherent allocation and
+//! [`BouncePages`] for the independent pages of a bounced streaming mapping.
+//! Borrowed streaming ranges that are proven to be contiguous write-back RAM
+//! inside one direct window (with exclusive cache-line bounds for non-coherent
+//! devices) are mapped in place without a bounce buffer or release owner. A
+//! release looks the record up by its type, so a handle of another path never
+//! frees memory through the wrong protocol: an unmatched handle keeps its owner,
+//! and those pages stay quarantined.
 //!
 //! Cache maintenance belongs to the paths that hand cacheable memory to a
 //! non-coherent device, namely write-back contiguous allocations and streaming
-//! bounce pages. It uses only the platform's real operations
+//! mappings (in-place or bounced). It uses only the platform's real operations
 //! ([`crate::Klib::dma_cache_clean`] and its two siblings); a barrier never replaces
 //! one. A platform that reports no maintenance is refused on those paths, while a
 //! genuine non-cacheable coherent allocation carries its own attributes and is
 //! neither maintained nor copied by this backend.
 
 use alloc::{boxed::Box, sync::Arc};
-use core::{alloc::Layout, any::Any, mem::MaybeUninit, num::NonZeroUsize, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    any::Any,
+    mem::MaybeUninit,
+    num::{NonZeroU64, NonZeroUsize},
+    ptr::NonNull,
+};
 
 use ax_alloc::{OwnedPages, PageSegment};
-use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use dma_api::{
     CacheOps, DeviceDma, DirectWindows, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding,
     DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError,
@@ -211,6 +221,14 @@ unsafe impl DmaStreaming for DirectDma {
         let constraints = self.constrain(constraints, size.get())?;
         let layout = Layout::from_size_align(size.get(), constraints.align)?;
         self.require_cache_maintenance()?;
+        if let Some(dma_addr) = self.try_map_inplace(constraints, addr, size) {
+            // SAFETY: `try_map_inplace` proved the complete range is contiguous
+            // write-back RAM inside one direct window and satisfies `constraints`
+            // (plus exclusive cache-line bounds for non-coherent devices). The
+            // caller retains buffer ownership for the mapping lifetime, and the
+            // handle carries neither a bounce buffer nor a release owner.
+            return Ok(unsafe { DmaMapHandle::new(addr, dma_addr, layout, None) });
+        }
         let BounceAllocation {
             cpu: bounce,
             device: dma_addr,
@@ -228,8 +246,14 @@ unsafe impl DmaStreaming for DirectDma {
         // A mapping is released without copying: the sync protocol already moved the
         // bytes in the declared direction.
         //
-        // SAFETY: the handle was created by `map_streaming`, which owns the only
-        // release record of its bounce pages.
+        // In-place streaming handles publish neither a bounce buffer nor a release
+        // owner. Handles with `bounce_ptr` set must surrender their `BouncePages`
+        // record so mismatched handles stay quarantined.
+        if handle.bounce_ptr().is_none() {
+            return Ok(());
+        }
+        // SAFETY: bounce handles created by `map_streaming` own the only release
+        // record of their bounce pages.
         unsafe { handle.into_backend_owner::<BouncePages>() }
             .map(drop)
             .map_err(|_| DmaError::UnmapFailed)
@@ -372,6 +396,26 @@ impl DirectDma {
         allocate_nc(layout, &plan)
     }
 
+    /// Attempts to validate a borrowed range for zero-copy in-place streaming DMA.
+    fn try_map_inplace(
+        &self,
+        constraints: DmaConstraints,
+        addr: NonNull<u8>,
+        size: NonZeroUsize,
+    ) -> Option<DmaAddr> {
+        // `Klib` does not expose platform dcache line granularity yet, so
+        // non-coherent devices conservatively require full-page exclusive bounds.
+        resolve_inplace_dma_addr(
+            &self.windows,
+            self.coherency,
+            constraints,
+            addr,
+            size,
+            PAGE_SIZE_4K,
+            crate::klib::dma_prove_contiguous_wb_ram,
+        )
+    }
+
     /// Allocates the independent bounce pages of one streaming mapping.
     fn allocate_bounce(
         &self,
@@ -410,6 +454,57 @@ struct CoherentMapping(Box<dyn NonCacheableDmaOwner>);
 /// Release record of the bounce pages of one streaming mapping.
 struct BouncePages {
     _pages: OwnedPages,
+}
+
+/// Validates whether a borrowed buffer can be mapped directly through `windows`.
+///
+/// Non-coherent devices require both ends of the virtual and physical intervals
+/// to be aligned to `cache_granularity` so cache maintenance never shares a line
+/// with adjacent memory. Coherent devices relax only that cache-line rule; they
+/// still require the write-back RAM proof and full window/constraint validation.
+fn resolve_inplace_dma_addr(
+    windows: &DirectWindows,
+    coherency: DmaCoherency,
+    constraints: DmaConstraints,
+    addr: NonNull<u8>,
+    size: NonZeroUsize,
+    cache_granularity: usize,
+    prove_wb_ram: impl FnOnce(VirtAddr, usize) -> Option<PhysAddr>,
+) -> Option<DmaAddr> {
+    let va_start = addr.as_ptr() as usize;
+    let va_end = va_start.checked_add(size.get())?;
+    if coherency == DmaCoherency::NonCoherent
+        && !cache_span_aligned(va_start, va_end, cache_granularity)
+    {
+        return None;
+    }
+    let phys = prove_wb_ram(VirtAddr::from_usize(va_start), size.get())?;
+    let size_u64 = u64::try_from(size.get()).ok()?;
+    let phys_start = phys.as_usize() as u64;
+    let phys_end = phys_start.checked_add(size_u64)?;
+    if coherency == DmaCoherency::NonCoherent
+        && !cache_span_aligned_u64(phys_start, phys_end, cache_granularity as u64)
+    {
+        return None;
+    }
+    let len = NonZeroU64::new(size_u64)?;
+    windows
+        .map_range(DmaPhysAddr::new(phys_start), len, constraints)
+        .ok()
+}
+
+fn cache_span_aligned(start: usize, end: usize, granularity: usize) -> bool {
+    granularity != 0
+        && granularity.is_power_of_two()
+        && start.is_multiple_of(granularity)
+        && end.is_multiple_of(granularity)
+}
+
+fn cache_span_aligned_u64(start: u64, end: u64, granularity: u64) -> bool {
+    granularity != 0
+        && granularity.is_power_of_two()
+        && start.is_multiple_of(granularity)
+        && end.is_multiple_of(granularity)
 }
 
 /// Converts the CPU address of one allocated segment into a non-null pointer.
@@ -596,26 +691,253 @@ mod tests {
     }
 
     #[test]
-    fn unmap_streaming_rejects_handle_without_bounce_owner() {
+    fn inplace_streaming_rejects_unprovable_wb_ram() {
+        let windows = test_windows();
+        let constraints = DmaConstraints::new(0x4fff);
+        let addr = NonNull::new(PAGE_SIZE_4K as *mut u8).unwrap();
+        let size = NonZeroUsize::new(PAGE_SIZE_4K).unwrap();
+
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                constraints,
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn inplace_streaming_non_coherent_requires_full_page_exclusive_bounds() {
+        let windows = shifted_windows();
+        let constraints = DmaConstraints::new(u64::MAX);
+        let aligned_va = NonNull::new(PAGE_SIZE_4K as *mut u8).unwrap();
+        let unaligned_va = NonNull::new((PAGE_SIZE_4K + 64) as *mut u8).unwrap();
+        let full_page = NonZeroUsize::new(PAGE_SIZE_4K).unwrap();
+        let short_len = NonZeroUsize::new(64).unwrap();
+        let tail_len = NonZeroUsize::new(PAGE_SIZE_4K - 64).unwrap();
+
+        // Unaligned start must not even invoke the proof callback.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                unaligned_va,
+                tail_len,
+                PAGE_SIZE_4K,
+                |_, _| panic!("unaligned non-coherent start must be rejected before probing"),
+            ),
+            None
+        );
+        // Aligned start with unaligned end shares the trailing page/cache line.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                aligned_va,
+                short_len,
+                PAGE_SIZE_4K,
+                |_, _| panic!("unaligned non-coherent end must be rejected before probing"),
+            ),
+            None
+        );
+        // Invalid cache granularity fails closed.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                aligned_va,
+                full_page,
+                3,
+                |_, _| panic!("invalid granularity must fail closed"),
+            ),
+            None
+        );
+        // Physical misalignment also fails closed even if virtual bounds were aligned.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                aligned_va,
+                full_page,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1040)),
+            ),
+            None
+        );
+        // Full-page aligned WB RAM translates through the non-identity window.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::NonCoherent,
+                constraints,
+                aligned_va,
+                full_page,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1000)),
+            ),
+            Some(DmaAddr::from(0x8000_0000))
+        );
+    }
+
+    #[test]
+    fn inplace_streaming_coherent_relaxes_cache_line_but_keeps_window_and_constraints() {
+        let windows = shifted_windows();
+        let addr = NonNull::new((PAGE_SIZE_4K + 64) as *mut u8).unwrap();
+        let size = NonZeroUsize::new(64).unwrap();
+
+        // Coherent device maps sub-page WB RAM in place with window offset applied.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1040)),
+            ),
+            Some(DmaAddr::from(0x8000_0040))
+        );
+        // Range outside the window is rejected even when WB RAM is proven.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x5000)),
+            ),
+            None
+        );
+        // Device address limit checks the translated last byte.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(0x8000_007e),
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1040)),
+            ),
+            None
+        );
+        // Device alignment is enforced on the translated DMA address, not PA alone.
+        let unaligned_window = DirectWindows::new(vec![
+            DirectWindow::new(
+                DmaPhysAddr::new(0x1000),
+                DmaAddr::from(0x10),
+                NonZeroU64::new(0x2000).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let page_aligned_addr = NonNull::new(PAGE_SIZE_4K as *mut u8).unwrap();
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &unaligned_window,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX).with_align(PAGE_SIZE_4K),
+                page_aligned_addr,
+                NonZeroUsize::new(16).unwrap(),
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1000)),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &unaligned_window,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX).with_align(PAGE_SIZE_4K),
+                NonNull::new(0x1ff0 as *mut u8).unwrap(),
+                NonZeroUsize::new(16).unwrap(),
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1ff0)),
+            ),
+            Some(DmaAddr::from(0x1000))
+        );
+        // Boundary and max_segment_size remain enforced for coherent in-place ranges.
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX).with_boundary(PAGE_SIZE_4K),
+                NonNull::new(0x1fe0 as *mut u8).unwrap(),
+                NonZeroUsize::new(64).unwrap(),
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1fe0)),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_inplace_dma_addr(
+                &windows,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX).with_max_segment_size(32),
+                addr,
+                size,
+                PAGE_SIZE_4K,
+                |_, _| Some(PhysAddr::from_usize(0x1040)),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unmap_streaming_distinguishes_inplace_from_invalid_bounce_handle() {
         let backend = DirectDma {
             windows: test_windows(),
             coherency: DmaCoherency::Coherent,
             bounds: DmaConstraints::new(0x4fff),
         };
         let mut byte = 0u8;
+        let ptr = NonNull::new(&mut byte).unwrap();
         let layout = Layout::from_size_align(1, 1).unwrap();
-        let handle = unsafe {
-            DmaMapHandle::new(
-                NonNull::new(&mut byte).unwrap(),
-                DmaAddr::from(0x1000),
-                layout,
-                None,
-            )
-        };
+        let inplace = unsafe { DmaMapHandle::new(ptr, DmaAddr::from(0x1000), layout, None) };
+        assert_eq!(unsafe { backend.unmap_streaming(inplace) }, Ok(()));
+
+        let invalid_bounce =
+            unsafe { DmaMapHandle::new(ptr, DmaAddr::from(0x1000), layout, Some(ptr)) };
         assert_eq!(
-            unsafe { backend.unmap_streaming(handle) },
+            unsafe { backend.unmap_streaming(invalid_bounce) },
             Err(DmaError::UnmapFailed)
         );
+    }
+
+    fn shifted_windows() -> DirectWindows {
+        DirectWindows::new(vec![
+            DirectWindow::new(
+                DmaPhysAddr::new(0x1000),
+                DmaAddr::from(0x8000_0000),
+                NonZeroU64::new(0x4000).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap()
     }
 
     fn test_windows() -> DirectWindows {
