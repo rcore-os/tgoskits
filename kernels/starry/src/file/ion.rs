@@ -5,7 +5,6 @@
 use alloc::{borrow::Cow, sync::Arc};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
-use dma_api::DmaDomainId;
 use axpoll::{IoEvents, Query, Readiness};
 use sg2002_tpu::ion::IonBuffer;
 
@@ -89,20 +88,24 @@ impl FileLike for IonBufferFile {
 
 /// Maps an owned non-cacheable ION buffer into user space.
 ///
-/// Uses the allocation's verified direct DMA address (offset 0 on SG2002)
-/// instead of assuming `cpu_ptr` lives in the linear direct map, and keeps
-/// the allocation alive independently of the fd and handle table.
+/// Uses only the allocation's proven physical address rather than assuming
+/// `dma_addr` is identity-mapped or `cpu_ptr` lives in the linear direct map,
+/// and validates page alignment and overflow across the full mapped span.
 pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> StarryResult<SharedMapping> {
-    if buffer.domain_id() != DmaDomainId::Direct {
-        return Err(StarryError::OperationNotSupported);
-    }
-    let dma_addr = buffer.dma_addr().as_u64();
-    let start = usize::try_from(dma_addr).map_err(|_| StarryError::InvalidInput)?;
-    if !start.is_multiple_of(PAGE_SIZE_4K) || buffer.mapped_len() == 0 {
+    let phys = buffer
+        .physical_addr()
+        .ok_or(StarryError::OperationNotSupported)?;
+    let start = usize::try_from(phys.as_u64()).map_err(|_| StarryError::InvalidInput)?;
+    let len = buffer.mapped_len();
+    if len == 0
+        || !start.is_multiple_of(PAGE_SIZE_4K)
+        || !len.is_multiple_of(PAGE_SIZE_4K)
+        || start.checked_add(len).is_none()
+    {
         return Err(StarryError::InvalidInput);
     }
     Ok(SharedMapping::linear(
-        PhysAddrRange::from_start_size(PhysAddr::from_usize(start), buffer.mapped_len()),
+        PhysAddrRange::from_start_size(PhysAddr::from_usize(start), len),
         Some(buffer),
         crate::mm::OffsetMode::Resolved,
         true,

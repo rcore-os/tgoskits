@@ -195,4 +195,114 @@ mod tests {
         assert!(!buffer.belongs_to(&other));
         assert!(!buffer.belongs_to(&DeviceDma::new(info, &TEST_DMA)));
     }
+
+    #[test]
+    fn ion_buffer_separates_physical_addr_and_range_lookup() {
+        use dma_api::DmaPhysAddr;
+
+        use crate::ion::IonBufferManager;
+
+        struct OffsetDma {
+            phys: Option<DmaPhysAddr>,
+            dma: u64,
+        }
+
+        static OFFSET_BACKEND: OffsetDma = OffsetDma {
+            phys: Some(DmaPhysAddr::new(0x9000_0000)),
+            dma: 0x1000_0000,
+        };
+        static NO_PHYS_BACKEND: OffsetDma = OffsetDma {
+            phys: None,
+            dma: 0x2000_0000,
+        };
+
+        unsafe impl DmaAllocation for OffsetDma {
+            fn page_size(&self) -> usize {
+                4096
+            }
+
+            unsafe fn alloc_contiguous(
+                &self,
+                _constraints: DmaConstraints,
+                _layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+
+            unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+
+            unsafe fn alloc_coherent(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(DmaError::NoMemory)?;
+                // SAFETY: handle owns allocation until dealloc_coherent.
+                Ok(match self.phys {
+                    Some(phys) => unsafe {
+                        DmaAllocHandle::new_contiguous_physical(
+                            ptr,
+                            ptr,
+                            phys,
+                            self.dma.into(),
+                            layout,
+                        )
+                    },
+                    None => unsafe { DmaAllocHandle::new(ptr, ptr, self.dma.into(), layout) },
+                })
+            }
+
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                // SAFETY: handle retains original allocation and layout.
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+        }
+
+        unsafe impl DmaStreaming for OffsetDma {
+            unsafe fn map_streaming(
+                &self,
+                _constraints: DmaConstraints,
+                _addr: NonNull<u8>,
+                _size: NonZeroUsize,
+                _direction: DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+
+            unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+        }
+
+        impl DmaBinding for OffsetDma {}
+        impl DmaCache for OffsetDma {}
+
+        let info = dma_api::DmaDeviceInfo::new(
+            dma_api::DmaDomainId::Direct,
+            dma_api::DmaCoherency::NonCoherent,
+            DmaConstraints::new(u32::MAX as u64).with_align(PAGE_SIZE_4K),
+        );
+        let offset_buf = IonHeapManager::new(DeviceDma::new(info, &OFFSET_BACKEND))
+            .alloc_buffer(128, PAGE_SIZE_4K, IonHeapType::DmaCoherent)
+            .unwrap();
+        assert_eq!(offset_buf.physical_addr(), Some(DmaPhysAddr::new(0x9000_0000)));
+        assert_eq!(offset_buf.dma_addr().as_u64(), 0x1000_0000);
+
+        let no_phys_buf = IonHeapManager::new(DeviceDma::new(info, &NO_PHYS_BACKEND))
+            .alloc_buffer(128, PAGE_SIZE_4K, IonHeapType::DmaCoherent)
+            .unwrap();
+        assert_eq!(no_phys_buf.physical_addr(), None);
+        assert_eq!(no_phys_buf.dma_addr().as_u64(), 0x2000_0000);
+
+        let manager = IonBufferManager::new();
+        manager.register_buffer(offset_buf.clone()).unwrap();
+        assert!(manager.find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64).is_some());
+        assert!(manager.find_by_dma_range(0x1000_0800, 128).is_some());
+        assert!(manager.find_by_dma_range(0, 128).is_none());
+        assert!(manager.find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64 + 1).is_none());
+        assert!(manager.find_by_dma_range(0x1000_0f00, u64::MAX).is_none());
+    }
 }

@@ -161,10 +161,7 @@ impl Sg2002Tpu {
                 Err(TpuError::InvalidDmabuf)
             };
         }
-        let start = buffer.dma_addr().as_u64();
-        let buf_end = start.checked_add(len).ok_or(TpuError::InvalidDmabuf)?;
-        let op_end = paddr.checked_add(size).ok_or(TpuError::InvalidDmabuf)?;
-        if paddr < start || op_end > buf_end {
+        if !buffer.contains_dma_range(paddr, size) {
             return Err(TpuError::InvalidDmabuf);
         }
         Ok(())
@@ -356,10 +353,7 @@ impl Sg2002Tpu {
         dmabuf_paddr: u64,
         dmabuf_len: Option<usize>,
     ) -> Result<(), TpuError> {
-        debug!(
-            "[TPU] run_one: seq_no={}, vaddr=0x{:x}, paddr=0x{:x}",
-            seq_no, dmabuf_vaddr, dmabuf_paddr
-        );
+        debug!("[TPU] run_one: seq_no={}", seq_no);
 
         // 仅短暂持锁：校验/翻转状态并取出 TIU 回调，随后立即释放，
         // 不在等待硬件期间持锁（否则 worker 无法睡眠让出 CPU）。
@@ -459,10 +453,8 @@ impl Sg2002Tpu {
     /// Call [`Self::sync_buffer_for_device`] with a bound [`IonBuffer`] instead
     /// of relying on a bare barrier over an unchecked user address.
     pub fn cache_flush_paddr(&self, paddr: u64, size: u64) -> Result<(), TpuError> {
-        debug!(
-            "Refusing unverified TPU cache flush: paddr=0x{:x}, size={}",
-            paddr, size
-        );
+        let _ = paddr;
+        debug!("Refusing unverified TPU cache flush: size={}", size);
         Err(TpuError::InvalidDmabuf)
     }
 
@@ -471,10 +463,8 @@ impl Sg2002Tpu {
     /// Call [`Self::sync_buffer_for_cpu`] with a bound [`IonBuffer`] instead
     /// of relying on a bare barrier over an unchecked user address.
     pub fn cache_invalidate_paddr(&self, paddr: u64, size: u64) -> Result<(), TpuError> {
-        debug!(
-            "Refusing unverified TPU cache invalidate: paddr=0x{:x}, size={}",
-            paddr, size
-        );
+        let _ = paddr;
+        debug!("Refusing unverified TPU cache invalidate: size={}", size);
         Err(TpuError::InvalidDmabuf)
     }
 
