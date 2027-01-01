@@ -100,7 +100,9 @@ pub enum DisplayError {
 impl GpuRuntime {
     fn ensure_running(&self) -> Result<(), GpuError> {
         match self.boot_path {
-            BootPath::Stopping | BootPath::Stopped => Err(GpuError::DeviceLost),
+            // Closing admission does not prove that device DMA has stopped.
+            BootPath::Stopping => Err(GpuError::Io),
+            BootPath::Stopped => Err(GpuError::DeviceLost),
             _ => Ok(()),
         }
     }
