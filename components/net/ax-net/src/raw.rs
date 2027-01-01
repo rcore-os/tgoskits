@@ -583,17 +583,17 @@ impl Readiness for RawSocket {
 }
 
 fn build_loopback_icmp_reply(packet: &[u8]) -> Option<vec::Vec<u8>> {
-    if packet.len() < 8 || packet[0] != 8 || packet[1] != 0 {
+    use smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
+
+    let request = Icmpv4Packet::new_checked(packet).ok()?;
+    if request.msg_type() != Icmpv4Message::EchoRequest || request.msg_code() != 0 {
         return None;
     }
 
-    let mut reply = packet.to_vec();
-    reply[0] = 0;
-    reply[2] = 0;
-    reply[3] = 0;
-    let checksum = !smoltcp::wire::checksum::data(&reply);
-    reply[2..4].copy_from_slice(&checksum.to_be_bytes());
-    Some(reply)
+    let mut reply = Icmpv4Packet::new_unchecked(packet.to_vec());
+    reply.set_msg_type(Icmpv4Message::EchoReply);
+    reply.fill_checksum();
+    Some(reply.into_inner())
 }
 
 impl RawSocket {

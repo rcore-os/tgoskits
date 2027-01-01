@@ -18,11 +18,11 @@ use tempfile::TempDir;
 use self::payload::{PayloadMode, PreparedPayload};
 use super::{
     ArgsTestBoard, BoardTransport, aarch64_direct as direct, serial,
-    v7_client::{BootJobPayload, V7Client, boot_job, check_boot_capabilities, sha256_hex},
+    v7_client::{BootJobPayload, V7Client, boot_job, check_boot_capabilities},
 };
 use crate::{
     context::{AppContext, WorkspaceContext, board_run_request, new_board_run_request},
-    support::qemu_output_capture::QemuOutputCaptureGuard,
+    support::{fingerprint::sha256_hex, qemu_output_capture::QemuOutputCaptureGuard},
 };
 
 mod payload;

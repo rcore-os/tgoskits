@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     build::CommonConfig,
     context::{AppContext, WorkspaceContext},
-    support::{ovmf::OvmfFirmware, process::output_tail},
+    support::{fingerprint::sha256_hex, ovmf::OvmfFirmware, process::output_tail},
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(75);
@@ -589,7 +589,7 @@ pub(crate) async fn test_direct_ota(
     .await?;
     println!("axloader OTA QEMU: checking failed uploads on stable B");
 
-    let digest = format!("{:x}", Sha256::digest(&old_loader));
+    let digest = sha256_hex(&old_loader);
     let wrong = upload(&client, port, &old_loader, &"0".repeat(64)).await?;
     ensure!(
         wrong.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
@@ -880,7 +880,7 @@ async fn server_assignment(
     image: &[u8],
 ) -> anyhow::Result<()> {
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-    let digest = format!("{:x}", Sha256::digest(image));
+    let digest = sha256_hex(image);
     let response = client
         .put(format!("http://127.0.0.1:{port}/api/v1/ota/image"))
         .header(
@@ -1142,7 +1142,7 @@ async fn elf_rejection_matrix(
 ) -> anyhow::Result<()> {
     let base = format!("http://127.0.0.1:{port}/api/v1/boot/jobs");
     let mismatch_id = "qemu-length-mismatch";
-    let mismatch_digest = format!("{:x}", Sha256::digest(kernel));
+    let mismatch_digest = sha256_hex(kernel);
     let mismatch_manifest = serde_json::json!({
         "boot_id": mismatch_id,
         "kernel": {"size": kernel.len(), "sha256": mismatch_digest.clone()},
@@ -1225,7 +1225,7 @@ async fn elf_rejection_matrix(
     );
 
     let short_id = "qemu-short-upload";
-    let short_digest = format!("{:x}", Sha256::digest(kernel));
+    let short_digest = sha256_hex(kernel);
     let short_manifest = serde_json::json!({
         "boot_id": short_id,
         "kernel": {"size": kernel.len(), "sha256": short_digest.clone()},
@@ -1308,7 +1308,7 @@ async fn elf_rejection_matrix(
 
     for (name, image, expected_code) in invalid_elf_cases(kernel)? {
         let boot_id = format!("qemu-invalid-{name}");
-        let digest = format!("{:x}", Sha256::digest(&image));
+        let digest = sha256_hex(&image);
         let manifest = serde_json::json!({
             "boot_id": boot_id.clone(),
             "kernel": {"size": image.len(), "sha256": digest.clone()},
@@ -1455,7 +1455,7 @@ async fn boot_smoke(
     for (kind, bytes) in uploads.clone() {
         manifest[kind] = serde_json::json!({
             "size": bytes.len(),
-            "sha256": format!("{:x}", Sha256::digest(bytes)),
+            "sha256": sha256_hex(bytes),
         });
     }
     if let Some(cmdline) = scenario.cmdline {
@@ -1645,7 +1645,7 @@ async fn boot_smoke(
                 device_protocol_version_header_value(),
             )
             .header("X-Boot-Epoch", &epoch)
-            .header("X-Image-Sha256", format!("{:x}", Sha256::digest(kernel)))
+            .header("X-Image-Sha256", sha256_hex(kernel))
             .body(vec![0])
             .send()
             .await?;
@@ -1697,7 +1697,7 @@ async fn boot_smoke(
     }
     let upload_resources = || async {
         for (kind, bytes) in uploads.clone() {
-            let digest = format!("{:x}", Sha256::digest(bytes));
+            let digest = sha256_hex(bytes);
             let response = client
                 .put(format!("{base}/{boot_id}/{kind}"))
                 .header(

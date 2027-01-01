@@ -403,6 +403,7 @@ futures = { version = "0.3", default-features = false }
 figment = { version = "0.11", default-features = false }
 getrandom = "0.4"
 heapless = "0.9"
+hex = "0.4"
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 schemars = "1.2.1"

@@ -29,6 +29,7 @@ required-features = ["host-test"]
 
 [build-dependencies]
 ureq = "3.6"
+hex.workspace = true
 sha2 = "0.11"
 
 [dev-dependencies]

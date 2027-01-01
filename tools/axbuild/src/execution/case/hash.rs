@@ -107,7 +107,7 @@ fn case_asset_cache_key_with_lookup(
         hash_file(&mut hasher, &case.qemu_config_path)?;
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Walks a tree without following nested links and returns entries in a
@@ -157,7 +157,7 @@ pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<St
         populated = true;
     }
     anyhow::ensure!(populated, "no host assets prepared in {}", root.display());
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn hash_grouped_execution(hasher: &mut Sha256, execution: &GroupedCaseExecution) {

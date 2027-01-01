@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use ostool::board::config::BoardRunConfig;
-use sha2::{Digest, Sha256};
+
+use crate::support::fingerprint::sha256_hex;
 
 const PLACEHOLDER_PREFIX: &str = "${caseParam:";
 
@@ -185,7 +186,7 @@ pub(super) fn resolve_dtb_override(path: &Path) -> anyhow::Result<ResolvedDtbOve
     );
     let bytes = fs::read(&canonical_path)
         .with_context(|| format!("failed to read --dtb-file `{}`", canonical_path.display()))?;
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = sha256_hex(&bytes);
     Ok(ResolvedDtbOverride {
         canonical_path,
         size: metadata.len(),
