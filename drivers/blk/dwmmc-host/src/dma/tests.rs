@@ -81,6 +81,25 @@ fn block_request_slot_rejects_second_request_until_completed() {
 }
 
 #[test]
+fn removed_card_rejects_dma_before_touching_the_ring_or_doorbell() {
+    let mut mmio = [0u32; 256];
+    mmio[20] = 1; // CDETECT: removed
+    let before = mmio;
+    let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
+    // SAFETY: the simulated registers outlive the host and this request.
+    let mut host = unsafe { DwMmc::new(base) };
+    let transfer = DmaDataTransfer::read_blocks(0, NonZeroUsize::new(512).unwrap()).unwrap();
+
+    // Card validation must precede even looking up the ring: this host
+    // deliberately has no ring, and a reset would time out in this model.
+    assert_eq!(
+        host.prepare_idmac_transfer(transfer, 0x1000),
+        Err(Error::NoCard)
+    );
+    assert_eq!(mmio, before);
+}
+
+#[test]
 fn stopping_idmac_preserves_controller_completion_irqs() {
     let mut mmio = [0u32; 256];
     let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
