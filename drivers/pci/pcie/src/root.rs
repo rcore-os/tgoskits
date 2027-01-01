@@ -64,24 +64,34 @@ pub fn enumerate_observing_functions<'a>(
     skip_endpoint: impl FnMut(PciAddress) -> bool + 'a,
     observe: impl FnMut(PciFunction) + 'a,
 ) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
-    let range = range.unwrap_or(0..0x100);
+    let (bus_start, bus_max) = match range {
+        Some(range) => {
+            assert!(!range.is_empty(), "PCI bus enumeration range is empty");
+            (
+                u8::try_from(range.start).expect("PCI bus start exceeds u8"),
+                u8::try_from(range.end - 1).expect("PCI bus end exceeds u8"),
+            )
+        }
+        None => controller.bus_range(),
+    };
+    let segment = controller.segment();
 
     PciIterator {
         root: controller,
         skip_endpoint,
         observe,
-        segment: 0,
-        bus_max: (range.end - 1) as _,
-        next_bus: range.start + 1,
+        segment,
+        bus_max,
+        next_bus: usize::from(bus_start) + 1,
         function: 0,
         is_mulitple_function: false,
         is_finish: false,
-        stack: alloc::vec![Bridge::root(range.start as _)],
+        stack: alloc::vec![Bridge::root(bus_start)],
     }
 }
 
 /// One enumerated endpoint, with its optional root-bus legacy INTx route and the
-/// depth of the path the walk took to reach it.
+/// bridge path the walk took to reach it.
 #[derive(Debug)]
 pub struct EnumeratedEndpoint {
     /// Decoded endpoint configuration space and BAR resources.
@@ -93,6 +103,9 @@ pub struct EnumeratedEndpoint {
     /// Zero reports a function on the root bus itself, which is the only depth
     /// whose bus address space is the one the root bus defines.
     pub bridge_depth: u8,
+    /// Traversed PCI-to-PCI bridge addresses from the root side to the
+    /// endpoint's immediate parent bridge, excluding the endpoint itself.
+    pub bridges: Vec<PciAddress>,
 }
 
 /// Legacy INTx interrupt route after PCI bridge pin swizzling.
@@ -131,12 +144,19 @@ impl<F: FnMut(PciAddress) -> bool, O: FnMut(PciFunction)> Iterator for PciIterat
                     }
                     PciConfigSpace::Endpoint(ep) => {
                         let intx_route = self.intx_route_for_endpoint(&ep);
+                        let bridges = self
+                            .stack
+                            .iter()
+                            .skip(1)
+                            .map(|bridge| bridge.bridge.address())
+                            .collect();
                         let item = EnumeratedEndpoint {
                             endpoint: ep,
                             intx_route,
                             // The stack starts with the root bridge, so every
                             // further entry is an intermediate bridge.
                             bridge_depth: (self.stack.len() - 1) as u8,
+                            bridges,
                         };
                         self.next(None);
                         return Some(item);
@@ -304,8 +324,8 @@ struct Bridge {
 impl Bridge {
     fn root(bus_start: u8) -> Self {
         Self {
-            bridge: PciPciBridge::root(),
-            device: bus_start,
+            bridge: PciPciBridge::root(bus_start),
+            device: 0,
             parent_device: 0,
             parent_function: 0,
         }

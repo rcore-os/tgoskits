@@ -29,8 +29,8 @@ use crate::{
     dma_windows::{endpoint_dma_windows, root_dma_windows},
     pci::{
         fdt::endpoint::{
-            ProvenBinding, declared_coherency, match_route_nodes, require_direct_chain,
-            validate_route_coherency,
+            ProvenBinding, declared_coherency_for_route, match_route_nodes,
+            require_direct_chain_for_route, validate_route_coherency,
         },
         raw_lock,
     },
@@ -49,24 +49,36 @@ pub(super) fn direct_dma(
     dma_mask: u64,
 ) -> Result<DeviceDma, OnProbeError> {
     validate_route_bridges(route, info.address)?;
+    let bridges = route.bridges();
     let Some(identity) = route.root().fdt_node() else {
-        // Ready to wire to `crate::acpi_dma::pci_windows(info.address, route.bridges())`
-        // once the ACPI DMA module lands. Never fall back to unrestricted direct DMA.
-        return Err(OnProbeError::other(format!(
-            "PCI endpoint {} was enumerated without a device tree root identity, and \
-             crate::acpi_dma::pci_windows is not yet wired in this base commit",
-            info.address
-        )));
+        let (windows, coherency) = crate::acpi_dma::pci_windows(info.address, bridges)?;
+        return publish(
+            DirectBindingRequest {
+                root_device: route.root().device_id(),
+                root: RootIdentity::Acpi,
+                bridges,
+                info,
+                coherency,
+                windows,
+            },
+            dma_mask,
+        );
     };
     let root = recorded_root(identity)?;
-    let bridges = route.bridges();
     let matched = match_route_nodes(root, bridges, info.address, &fdt::child_nodes)?;
     let by_phandle = fdt::by_phandle;
     // The chain has to be direct on the very same nodes the windows come from: an
-    // IOMMU property or an unresolvable `dma-mem` hop describes a path this reader
-    // has no windows for, so it is refused instead of falling back to the parent.
-    require_direct_chain(matched.chain_start, &by_phandle)?;
-    let explicit_coherency = declared_coherency(matched.chain_start, &by_phandle)?;
+    // IOMMU property or an unresolvable `dma-mem` hop is refused, except a valid
+    // root `iommu-map` that does not match this requester's RID.
+    require_direct_chain_for_route(
+        matched.chain_start,
+        root,
+        info.address,
+        info.iommu.is_some(),
+        &by_phandle,
+    )?;
+    let explicit_coherency =
+        declared_coherency_for_route(matched.chain_start, root.id(), &by_phandle)?;
     let explicit_windows = match (bridges.is_empty(), matched.endpoint) {
         (true, Some(endpoint)) => endpoint_dma_windows(endpoint, root.id(), &by_phandle)?,
         _ => root_dma_windows(root, &by_phandle)?,
@@ -90,13 +102,14 @@ pub(super) fn direct_dma(
         info.dma_coherent,
     )?;
     publish(
-        route.root().device_id(),
-        identity,
-        bridges,
-        info,
-        coherency,
-        window_constraint_ceiling(&windows),
-        windows,
+        DirectBindingRequest {
+            root_device: route.root().device_id(),
+            root: RootIdentity::from_fdt(identity),
+            bridges,
+            info,
+            coherency,
+            windows,
+        },
         dma_mask,
     )
 }
@@ -153,6 +166,38 @@ fn recorded_root(identity: &FdtNodeIdentity) -> Result<NodeType<'static>, OnProb
     Ok(node)
 }
 
+/// Enumerating firmware root identity without synthesizing a device tree node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootIdentity {
+    Fdt { node: NodeId, path: String },
+    Acpi,
+}
+
+impl RootIdentity {
+    fn from_fdt(identity: &FdtNodeIdentity) -> Self {
+        Self::Fdt {
+            node: identity.node_id(),
+            path: identity.path().into(),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Fdt { path, .. } => path,
+            Self::Acpi => "ACPI",
+        }
+    }
+}
+
+struct DirectBindingRequest<'a> {
+    root_device: DeviceId,
+    root: RootIdentity,
+    bridges: &'a [PciAddress],
+    info: PciInfo,
+    coherency: DmaCoherency,
+    windows: DirectWindows,
+}
+
 /// One published direct binding of a PCI requester.
 ///
 /// The record keeps the route the requester was bound through and the window
@@ -161,8 +206,7 @@ fn recorded_root(identity: &FdtNodeIdentity) -> Result<NodeType<'static>, OnProb
 /// one function.
 struct PciDirectDma {
     root_device: DeviceId,
-    root_node: NodeId,
-    root_path: String,
+    root: RootIdentity,
     bridges: Vec<PciAddress>,
     coherency: DmaCoherency,
     /// Affine facts this binding was published for.
@@ -187,37 +231,34 @@ impl PciDirectDma {
     /// Rejects a request that describes a different route than this binding.
     fn verify(
         &self,
-        root_device: DeviceId,
-        identity: &FdtNodeIdentity,
-        bridges: &[PciAddress],
-        info: PciInfo,
-        coherency: DmaCoherency,
+        request: &DirectBindingRequest<'_>,
         proven: &ProvenBinding,
     ) -> Result<(), OnProbeError> {
-        if self.root_device != root_device {
+        let info = request.info;
+        if self.root_device != request.root_device {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} requested DMA from a different root controller",
                 info.address
             )));
         }
-        if self.root_node != identity.node_id() || self.root_path != identity.path() {
+        if self.root != request.root {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} requested DMA through root {} instead of {}",
                 info.address,
-                identity.path(),
-                self.root_path
+                request.root.label(),
+                self.root.label()
             )));
         }
-        if self.bridges.as_slice() != bridges {
+        if self.bridges.as_slice() != request.bridges {
             return Err(OnProbeError::other(format!(
                 "PCI endpoint {} requested DMA through a different bridge path",
                 info.address
             )));
         }
-        if self.coherency != coherency {
+        if self.coherency != request.coherency {
             return Err(OnProbeError::other(format!(
-                "PCI endpoint {} requested DMA with coherency {coherency:?} instead of {:?}",
-                info.address, self.coherency
+                "PCI endpoint {} requested DMA with coherency {:?} instead of {:?}",
+                info.address, request.coherency, self.coherency
             )));
         }
         if info.iommu.is_some() {
@@ -250,39 +291,32 @@ static DIRECT_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciDirectDma>>> =
 /// The record is built under the map lock and becomes reachable only through the
 /// map, so a failed binding leaves neither a half-built record nor a second
 /// capability behind for the next probe of the same function.
-fn publish(
-    root_device: DeviceId,
-    identity: &FdtNodeIdentity,
-    bridges: &[PciAddress],
-    info: PciInfo,
-    coherency: DmaCoherency,
-    ceiling: DmaConstraints,
-    windows: DirectWindows,
-    dma_mask: u64,
-) -> Result<DeviceDma, OnProbeError> {
-    let proven = ProvenBinding::new(&windows, ceiling);
+fn publish(request: DirectBindingRequest<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
+    let ceiling = window_constraint_ceiling(&request.windows);
+    let proven = ProvenBinding::new(&request.windows, ceiling);
     let mut bindings = raw_lock(&DIRECT_DMA);
-    if let Some(binding) = bindings.get(&info.address) {
-        binding.verify(root_device, identity, bridges, info, coherency, &proven)?;
+    if let Some(binding) = bindings.get(&request.info.address) {
+        binding.verify(&request, &proven)?;
         return Ok(binding.capability_with_mask(dma_mask));
     }
+    let info = request.info;
+    let coherency = request.coherency;
+    let root_label = request.root.label();
     // SAFETY: this runs in the probe of the requester itself. `windows` and
     // `coherency` come from the requester's validated direct firmware route or
     // explicit platform bus defaults with no contradiction, and `ceiling` is
     // derived from those windows.
-    let capability = unsafe { axklib::dma::bind_direct(windows, coherency, ceiling) }
+    let capability = unsafe { axklib::dma::bind_direct(request.windows, coherency, ceiling) }
         .map_err(|error| {
             OnProbeError::other(format!(
-                "PCI endpoint {} direct DMA binding failed on root {}: {error}",
+                "PCI endpoint {} direct DMA binding failed on root {root_label}: {error}",
                 info.address,
-                identity.path()
             ))
         })?;
     let binding = Arc::new(PciDirectDma {
-        root_device,
-        root_node: identity.node_id(),
-        root_path: identity.path().into(),
-        bridges: bridges.to_vec(),
+        root_device: request.root_device,
+        root: request.root,
+        bridges: request.bridges.to_vec(),
         coherency,
         proven,
         capability,

@@ -93,7 +93,16 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 }
 
 fn pci_iommu_map(info: &FdtInfo<'_>) -> Result<Option<PciIommuMap>, OnProbeError> {
-    let node = info.node.as_node();
+    parse_root_iommu_map(info.node, &|phandle| info.get_by_phandle(phandle))
+}
+
+/// Parses and validates a PCI host bridge's `iommu-map` and optional
+/// `iommu-map-mask` against the loaded device tree.
+pub(super) fn parse_root_iommu_map<'a>(
+    root: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<PciIommuMap>, OnProbeError> {
+    let node = root.as_node();
     let Some(property) = node.get_property("iommu-map") else {
         if node.get_property("iommu-map-mask").is_some() {
             return Err(OnProbeError::other(
@@ -127,13 +136,11 @@ fn pci_iommu_map(info: &FdtInfo<'_>) -> Result<Option<PciIommuMap>, OnProbeError
         let provider_phandle = read_cell(4);
         let stream_base = read_cell(8);
         let length = read_cell(12);
-        let provider = info
-            .get_by_phandle(Phandle::from(provider_phandle))
-            .ok_or_else(|| {
-                OnProbeError::other(format!(
-                    "PCIe iommu-map references unknown phandle {provider_phandle:#x}"
-                ))
-            })?;
+        let provider = by_phandle(Phandle::from(provider_phandle)).ok_or_else(|| {
+            OnProbeError::other(format!(
+                "PCIe iommu-map references unknown phandle {provider_phandle:#x}"
+            ))
+        })?;
         if provider
             .as_node()
             .get_property("#iommu-cells")

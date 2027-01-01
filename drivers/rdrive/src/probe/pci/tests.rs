@@ -117,7 +117,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use fdt_edit::NodeId;
 
-use super::{BusTopology, PcieEnumterator, ProbePci};
+use super::{PcieEnumterator, ProbePci};
 use crate::{
     Descriptor, DeviceOwner, FdtNodeIdentity,
     probe::OnProbeError,
@@ -276,12 +276,11 @@ fn probe_reports_the_enumerating_root_identity() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let mut topology = BusTopology::new(0);
     let endpoints: Vec<_> = enumerate_observing_functions(
         &mut guard,
         None,
         |_| false,
-        |function| topology.observe(function),
+        |_| {},
     )
     .collect();
     assert_eq!(
@@ -293,11 +292,8 @@ fn probe_reports_the_enumerating_root_identity() {
     // Probing each endpoint separately proves the reported root identity stays
     // the same controller identity across probe attempts.
     for endpoint in endpoints {
-        let bridges = topology
-            .resolve(endpoint.endpoint.address(), endpoint.bridge_depth)
-            .unwrap();
         enumerator
-            .probe_one(endpoint, &bridges, &FDT_ROOT_REGISTERS, true, false, None)
+            .probe_one(endpoint, &FDT_ROOT_REGISTERS, true, false, None)
             .unwrap();
     }
     assert_eq!(FDT_ROOT_PROBES.load(Ordering::Relaxed), 2);
@@ -346,28 +342,17 @@ fn probe_reports_no_fdt_identity_for_non_fdt_root() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let mut topology = BusTopology::new(0);
     let endpoint = enumerate_observing_functions(
         &mut guard,
         None,
         |_| false,
-        |function| topology.observe(function),
+        |_| {},
     )
     .next()
     .expect("the fixture exposes at least one endpoint");
-    let bridges = topology
-        .resolve(endpoint.endpoint.address(), endpoint.bridge_depth)
-        .unwrap();
 
     enumerator
-        .probe_one(
-            endpoint,
-            &bridges,
-            &NON_FDT_ROOT_REGISTERS,
-            true,
-            false,
-            None,
-        )
+        .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, false, None)
         .unwrap();
     assert_eq!(NON_FDT_ROOT_PROBES.load(Ordering::Relaxed), 1);
 }
@@ -444,12 +429,11 @@ fn bridge_path_tracks_multi_hop_and_skips_empty_sibling() {
         direct: None,
     };
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let mut topology = BusTopology::new(0);
     let endpoints: Vec<_> = enumerate_observing_functions(
         &mut guard,
         None,
         |_| false,
-        |function| topology.observe(function),
+        |_| {},
     )
     .collect();
     assert_eq!(endpoints.len(), 2);
@@ -457,29 +441,86 @@ fn bridge_path_tracks_multi_hop_and_skips_empty_sibling() {
     let sibling = &endpoints[1];
     assert_eq!(deep.endpoint.address(), PciAddress::new(0, 3, 0, 0));
     assert_eq!(
-        topology
-            .resolve(deep.endpoint.address(), deep.bridge_depth)
-            .unwrap(),
+        deep.bridges,
         [PciAddress::new(0, 0, 2, 0), PciAddress::new(0, 2, 0, 0)]
     );
     assert_eq!(sibling.endpoint.address(), PciAddress::new(0, 2, 1, 0));
     assert_eq!(
-        topology
-            .resolve(sibling.endpoint.address(), sibling.bridge_depth)
-            .unwrap(),
+        sibling.bridges,
         [PciAddress::new(0, 0, 2, 0)]
     );
+    let mut bad = endpoints.into_iter().next().unwrap();
+    bad.bridges.pop();
     assert!(
         enumerator
-            .probe_one(
-                endpoints.into_iter().next().unwrap(),
-                &[PciAddress::new(0, 0, 2, 0)],
-                &[],
-                true,
-                false,
-                None,
-            )
+            .probe_one(bad, &[], true, false, None)
             .is_err(),
         "mismatched bridge depth and path length must be refused"
     );
+}
+
+struct NonZeroRoot {
+    segment: u16,
+    root_bus: u8,
+    buses: u32,
+}
+
+impl DriverGeneric for NonZeroRoot {
+    fn name(&self) -> &str {
+        "non-zero segment and root-bus configuration model"
+    }
+}
+
+impl Controller for NonZeroRoot {
+    fn read(&mut self, address: PciAddress, offset: u16) -> u32 {
+        if address.segment() != self.segment || address.function() != 0 {
+            return u32::MAX;
+        }
+        if address.bus() == self.root_bus && address.device() == 1 {
+            return match offset {
+                0 => 0x0003_1234,
+                8 => 0x0604_0000,
+                0x0c => 1 << 16,
+                0x18 => self.buses,
+                _ => 0,
+            };
+        }
+        let secondary = ((self.buses >> 8) & 0xff) as u8;
+        if secondary != 0 && address.bus() == secondary && address.device() == 0 {
+            return match offset {
+                0 => 0x3000_1234,
+                8 => 0x0108_0200,
+                _ => 0,
+            };
+        }
+        u32::MAX
+    }
+
+    fn write(&mut self, address: PciAddress, offset: u16, value: u32) {
+        if address.segment() == self.segment
+            && address.bus() == self.root_bus
+            && address.device() == 1
+            && address.function() == 0
+            && offset == 0x18
+        {
+            self.buses = value;
+        }
+    }
+}
+
+#[test]
+fn enumeration_preserves_segment_and_root_bus() {
+    let mut controller = PcieController::new(NonZeroRoot {
+        segment: 3,
+        root_bus: 0x10,
+        buses: 0,
+    });
+    controller.set_segment(3);
+    controller.set_bus_range(0x10, 0x1f);
+    let endpoints: Vec<_> = enumerate_observing_functions(&mut controller, None, |_| false, |_| {})
+        .collect();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].endpoint.address(), PciAddress::new(3, 0x11, 0, 0));
+    assert_eq!(endpoints[0].bridge_depth, 1);
+    assert_eq!(endpoints[0].bridges, [PciAddress::new(3, 0x10, 1, 0)]);
 }
