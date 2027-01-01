@@ -69,7 +69,10 @@ use x86_64::{
 /// A route with Global System Interrupt `gsi` uses
 /// `PCI_INTX_VECTOR_BASE + gsi`.
 pub const PCI_INTX_VECTOR_BASE: usize = 0x30;
-const PCI_ROOT_FALLBACK_PATHS: &[&str] = &["\\_SB.PCI0", "\\_SB.PCI1", "\\_SB.PC00", "\\_SB.PC01"];
+// Use the four-byte NameSeg spelling emitted by `AmlName::as_string`.
+// Otherwise a bridge with both a HID and _PRT appears under two identities.
+const PCI_ROOT_FALLBACK_PATHS: &[&str] =
+    &["\\_SB_.PCI0", "\\_SB_.PCI1", "\\_SB_.PC00", "\\_SB_.PC01"];
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
 static NULL_LOCK: RawSpinLock<()> = RawSpinLock::new(());

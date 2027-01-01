@@ -324,6 +324,9 @@ fn pci_dma_config_matches_segment_root_bus_and_bridge_path() {
         "_HID",
         Object::String(String::from("PNP0A08")),
     );
+    // PCI0 is discoverable both by HID and by its _PRT fallback name,
+    // as on Q35. The two spellings of _SB must identify a single bridge.
+    set_obj(&interpreter, &pci0, "_PRT", Object::Package(vec![]));
     set_obj(&interpreter, &pci0, "_SEG", Object::Integer(0));
     set_obj(&interpreter, &pci0, "_BBN", Object::Integer(0));
     set_obj(&interpreter, &pci0, "_CCA", Object::Integer(1));
