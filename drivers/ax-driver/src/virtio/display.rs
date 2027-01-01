@@ -155,16 +155,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // 3D face degrades to "no mappable blobs".
     let pci_info = probe.info();
     let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
-    if pci_info.iommu.is_some() {
-        return Err(OnProbeError::other(
-            "VirtIO GPU requires guest-physical DMA",
-        ));
-    }
-    if !pci_info.dma_coherent {
-        return Err(OnProbeError::other(
-            "VirtIO GPU queues require coherent DMA",
-        ));
-    }
+    let _dma = super::require_direct_coherent_pci_dma(&probe, "VirtIO GPU")?;
     // Sizing PCI BARs writes config space. VirtIO does not otherwise
     // identify the physical scanout, so revoke before touching the BARs.
     if !crate::display::claim_native_display(None) {

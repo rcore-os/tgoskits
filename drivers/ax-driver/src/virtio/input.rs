@@ -33,7 +33,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     }
     let pci_info = probe.info();
     let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
-    super::require_direct_coherent_pci_dma(pci_info, "virtio-input")?;
+    let _dma = super::require_direct_coherent_pci_dma(&probe, "virtio-input")?;
     // Linux installs the PCI IRQ action before querying input capabilities and
     // setting DRIVER_OK. VirtIOInput::new completes device initialization here,
     // so keep INTx masked until the OS has installed and enabled its action.

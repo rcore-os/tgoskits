@@ -278,12 +278,13 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
         self.enable_bus_master()?;
         let status = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
         self.set_status(status);
-        let offered = Feature::from_bits_truncate(self.read_device_features());
-        if !offered.contains(Feature::VERSION_1) {
-            return Err(Error::Unsupported);
-        }
-        // The split rings always use device barriers, even if ORDER_PLATFORM is absent.
-        let accepted = offered & (Feature::VERSION_1 | Feature::ORDER_PLATFORM);
+        let accepted = match select_pci_features(self.read_device_features()) {
+            Ok(features) => features,
+            Err(error) => {
+                self.set_status(status | DeviceStatus::FAILED);
+                return Err(error);
+            }
+        };
         self.write_driver_features(accepted.bits());
         self.set_status(status | DeviceStatus::FEATURES_OK);
         if !self.get_status().contains(DeviceStatus::FEATURES_OK) {
@@ -339,4 +340,20 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
         }
         false
     }
+}
+
+/// Selects the modern VirtIO-Sound feature set or refuses unsupported modes.
+///
+/// The driver submits raw bus addresses from `Hal::dma_alloc` directly, so
+/// `VIRTIO_F_ACCESS_PLATFORM` must be rejected before any queue is created.
+pub(crate) fn select_pci_features(raw_features: u64) -> Result<Feature, Error> {
+    if raw_features & Feature::ACCESS_PLATFORM.bits() != 0 {
+        return Err(Error::Unsupported);
+    }
+    let offered = Feature::from_bits_truncate(raw_features);
+    if !offered.contains(Feature::VERSION_1) {
+        return Err(Error::Unsupported);
+    }
+    // The split rings always use device barriers, even if ORDER_PLATFORM is absent.
+    Ok(offered & (Feature::VERSION_1 | Feature::ORDER_PLATFORM))
 }
