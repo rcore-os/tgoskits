@@ -229,6 +229,14 @@ impl FileLike for MountTableFile {
         self.file.set_append(append)
     }
 
+    fn noatime(&self) -> Option<bool> {
+        self.file.noatime()
+    }
+
+    fn set_noatime(&self, enabled: bool) {
+        self.file.set_noatime(enabled);
+    }
+
     fn path(&self) -> Cow<'_, str> {
         self.file.path()
     }

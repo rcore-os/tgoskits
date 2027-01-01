@@ -807,18 +807,10 @@ pub fn sys_fcntl(
         F_SETFL => {
             let f = get_file_like(fd)?;
             let noatime = arg & O_NOATIME as usize != 0;
-            let change_noatime = f.downcast_ref::<File>().filter(|file| {
-                file.is_regular_file()
-                    && file.inner().flags().contains(FileFlags::NOATIME) != noatime
-            });
+            let change_noatime = f.noatime().is_some_and(|old| old != noatime);
             // Check only the transition to O_NOATIME, before mutating any flags.
-            if let Some(file) = change_noatime
-                && noatime
-            {
-                check_noatime_owner(
-                    &current.as_thread().cred(),
-                    file.inner().location().metadata()?.uid,
-                )?;
+            if change_noatime && noatime {
+                check_noatime_owner(&current.as_thread().cred(), f.stat()?.uid)?;
             }
             // linux-raw-sys exposes the O_ASYNC file status bit as FASYNC.
             let async_mode = arg & (FASYNC as usize) != 0;
@@ -831,8 +823,8 @@ pub fn sys_fcntl(
             if async_mode_changed {
                 f.set_async_mode(async_mode)?;
             }
-            if let Some(file) = change_noatime {
-                file.inner().set_flag(FileFlags::NOATIME, noatime);
+            if change_noatime {
+                f.set_noatime(noatime);
             }
             Ok(0)
         }

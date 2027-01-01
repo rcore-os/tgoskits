@@ -653,6 +653,14 @@ static void test_fcntl_noatime(void)
 	CHECK(original >= 0 && !(original & O_NOATIME), "initial flags");
 
 	CHECK_RET(fcntl(other, F_GETFL), original | O_NOATIME, "initial O_NOATIME");
+	int mem = syscall(SYS_memfd_create, "noatime", 0);
+	int dir = sys_open_at("/tmp", O_RDONLY | O_DIRECTORY | O_NOATIME, 0);
+	int mounts = sys_open_at("/proc/self/mounts", O_RDONLY, 0);
+	CHECK(mem >= 0 && dir >= 0 && mounts >= 0, "open wrapped files and directory");
+	CHECK_RET(fcntl(dir, F_SETFL, 0), 0, "clear directory O_NOATIME");
+	int dir_flags = fcntl(dir, F_GETFL);
+	CHECK(dir_flags >= 0 && !(dir_flags & O_NOATIME), "directory cleared");
+
 	pid_t pid = fork();
 	CHECK(pid >= 0, "fork non-owner");
 	if (pid == 0) {
@@ -663,13 +671,30 @@ static void test_fcntl_noatime(void)
 		    fcntl(other, F_SETFL, 0) != 0)
 			_exit(3);
 		int flags = O_NOATIME | O_APPEND | O_NONBLOCK;
-		_exit(fcntl(alias, F_SETFL, flags) == -1 && errno == EPERM ? 0 : 1);
+		if (fcntl(alias, F_SETFL, flags) != -1 || errno != EPERM)
+			_exit(1);
+		if (fcntl(mem, F_SETFL, flags) != -1 || errno != EPERM)
+			_exit(4);
+		_exit(fcntl(dir, F_SETFL, flags) == -1 && errno == EPERM ? 0 : 5);
 	}
 	if (pid > 0) {
 		int status;
 		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
 			      WEXITSTATUS(status) == 0, "non-owner can retain/clear but not enable");
 		CHECK_RET(fcntl(fd, F_GETFL), original, "rejection preserves all flags");
+	}
+
+	CHECK_RET(fcntl(dir, F_GETFL), dir_flags, "rejection preserves directory flags");
+	int fds[] = { mem, dir, mounts };
+	for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i) {
+		int before = fcntl(fds[i], F_GETFL);
+		CHECK(before >= 0 && !(before & (O_NOATIME | O_APPEND | O_NONBLOCK)),
+		      "initial wrapper or directory flags");
+		CHECK_RET(fcntl(fds[i], F_SETFL, O_NOATIME), 0, "enable O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_GETFL), before | O_NOATIME, "read back O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_SETFL, 0), 0, "clear O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_GETFL), before, "restore original flags");
+		CHECK_RET(close(fds[i]), 0, "close wrapper or directory");
 	}
 
 	CHECK_RET(fcntl(alias, F_SETFL, O_NOATIME), 0, "enable via dup");

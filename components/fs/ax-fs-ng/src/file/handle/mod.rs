@@ -178,7 +178,7 @@ impl File {
         self.flags().contains(FileFlags::PATH)
     }
 
-    /// Returns the access flags this file was opened with.
+    /// Returns the current flags, including changes to APPEND and NOATIME.
     pub fn flags(&self) -> FileFlags {
         FileFlags::from_bits_truncate(self.flags.load(Ordering::Acquire))
     }

@@ -748,6 +748,14 @@ impl FileLike for Memfd {
         self.inner.set_append(append)
     }
 
+    fn noatime(&self) -> Option<bool> {
+        self.inner.noatime()
+    }
+
+    fn set_noatime(&self, enabled: bool) {
+        self.inner.set_noatime(enabled);
+    }
+
     fn nonblocking(&self) -> bool {
         self.inner.nonblocking()
     }

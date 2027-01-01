@@ -382,6 +382,14 @@ pub trait FileLike: Pollable + DowncastSync {
         Ok(())
     }
 
+    /// Returns the live O_NOATIME bit, or None for descriptions without a mutable bit.
+    fn noatime(&self) -> Option<bool> {
+        None
+    }
+
+    /// Updates O_NOATIME after the caller has checked ownership.
+    fn set_noatime(&self, _enabled: bool) {}
+
     /// Per-close hook, invoked with the closing process's stable identity
     /// generation whenever a file
     /// descriptor referring to this object is dropped from an fd table -
