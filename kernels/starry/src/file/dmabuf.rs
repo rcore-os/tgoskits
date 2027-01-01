@@ -182,7 +182,13 @@ impl DmaBufBacking {
         self.alloc
             .buffer
             .attach_with_owner(device.dma(), direction, self.alloc.clone())
-            .map_err(|error| map_access_error(error).into())
+            // RGA import has a narrower userspace errno contract than the
+            // shared video batch API: do not expose its extra categories.
+            .map_err(|error| match error {
+                DmaAccessError::Dma(DmaError::NoMemory) => StarryError::NoMemory,
+                DmaAccessError::Dma(DmaError::Unsupported(_)) => StarryError::OperationNotSupported,
+                _ => StarryError::InvalidInput,
+            })
     }
 
     /// Return the whole-backing view for the decoder. A later job can reverse

@@ -110,11 +110,7 @@ mod tests {
 
     #[test]
     fn phytium_block_limits_match_persistent_idmac_ring() {
-        let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            dma_api::DmaCoherency::NonCoherent,
-            dma_api::DmaConstraints::new(u32::MAX as u64),
-        ));
+        let dma = crate::block::test_support::test_dma();
         let config = phytium_block_config(&dma);
 
         assert_eq!(config.name(), "phytium-mci");
