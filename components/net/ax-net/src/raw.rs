@@ -325,35 +325,6 @@ impl RawSocket {
     }
 }
 
-fn icmp_checksum(packet: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, remainder) = packet.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u16::from_be_bytes(*chunk) as u32;
-    }
-    if let Some(&byte) = remainder.first() {
-        sum += u16::from_be_bytes([byte, 0]) as u32;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn build_loopback_icmp_reply(packet: &[u8]) -> Option<vec::Vec<u8>> {
-    if packet.len() < 8 || packet[0] != 8 || packet[1] != 0 {
-        return None;
-    }
-
-    let mut reply = packet.to_vec();
-    reply[0] = 0;
-    reply[2] = 0;
-    reply[3] = 0;
-    let checksum = icmp_checksum(&reply);
-    reply[2..4].copy_from_slice(&checksum.to_be_bytes());
-    Some(reply)
-}
-
 impl Configurable for RawSocket {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> NetResult<bool> {
         use GetSocketOption as O;
@@ -609,6 +580,20 @@ impl Readiness for RawSocket {
         );
         events | self.closed_events()
     }
+}
+
+fn build_loopback_icmp_reply(packet: &[u8]) -> Option<vec::Vec<u8>> {
+    if packet.len() < 8 || packet[0] != 8 || packet[1] != 0 {
+        return None;
+    }
+
+    let mut reply = packet.to_vec();
+    reply[0] = 0;
+    reply[2] = 0;
+    reply[3] = 0;
+    let checksum = !smoltcp::wire::checksum::data(&reply);
+    reply[2..4].copy_from_slice(&checksum.to_be_bytes());
+    Some(reply)
 }
 
 impl RawSocket {

@@ -591,14 +591,7 @@ fn image_descriptor(bytes: &[u8]) -> anyhow::Result<DeviceBootImage> {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn decode_job_status(bytes: &[u8], has_dtb: bool) -> anyhow::Result<DeviceBootStatus> {

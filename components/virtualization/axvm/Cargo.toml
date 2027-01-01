@@ -142,7 +142,6 @@ trait-ffi.workspace = true
 aarch64-cpu-ext = "0.1"
 aarch64-cpu.workspace = true
 aarch64_sysreg.workspace = true
-tock-registers.workspace = true
 arm_vgic = { workspace = true }
 arm-gic-driver = { workspace = true, features = ["rdif"] }
 axklib.workspace = true

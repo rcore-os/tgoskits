@@ -1,6 +1,5 @@
-use aarch64_cpu::registers::ESR_EL2;
+use aarch64_cpu::registers::{ESR_EL2, TryFromValue};
 use ax_cpu::virtualization::Exit;
-use tock_registers::fields::TryFromValue;
 
 use crate::arch::aarch64::policy::{ArmGuestPhysAddr, ArmVcpuError, ArmVcpuResult};
 

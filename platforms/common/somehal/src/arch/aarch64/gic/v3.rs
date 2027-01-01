@@ -4,7 +4,10 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use aarch64_cpu::{asm::barrier, registers::ID_AA64PFR0_EL1};
+use aarch64_cpu::{
+    asm::barrier,
+    registers::{ID_AA64PFR0_EL1, Read},
+};
 use arm_gic_driver::{checked_intid, v3::*};
 use ax_lazyinit::OnceLock;
 use irq_framework::IrqId;

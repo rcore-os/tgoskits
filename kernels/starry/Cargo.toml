@@ -238,7 +238,7 @@ linux-raw-sys = { version = "0.12", default-features = false, features = [
     "general",
 ] }
 lock_api = { version = "0.4", default-features = false, optional = true }
-lz4_flex = { optional = true, version = "0.14", default-features = false, features = ["safe-encode", "safe-decode"] }
+lz4_flex = { optional = true, version = "1", default-features = false }
 ax-memory-addr = { optional = true, workspace = true }
 ax-memory-set = { optional = true, workspace = true }
 ouroboros = { optional = true, version = "0.18", default-features = false }

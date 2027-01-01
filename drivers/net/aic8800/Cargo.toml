@@ -29,7 +29,7 @@ required-features = ["host-test"]
 
 [build-dependencies]
 ureq = "3.6"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 dma-api = { workspace = true, features = ["pool"] }

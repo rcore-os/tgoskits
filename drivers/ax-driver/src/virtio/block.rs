@@ -14,7 +14,6 @@ use alloc::{boxed::Box, format, sync::Arc, vec};
 use core::{mem::ManuallyDrop, time::Duration};
 
 use ax_sync::RawSpinLock;
-use bitflags::bitflags;
 use dma_api::{ContiguousBox, DeviceDma, DmaDirection, InFlightDma};
 use mmio_api::MmioRaw;
 use rdif_block::{
@@ -97,12 +96,11 @@ impl<T: Transport> TransportControl<T> {
     }
 }
 
-bitflags! {
+virtio_drivers::feature_bitflag! {
     #[derive(Clone, Copy, Debug)]
     struct BlockFeatures: u64 {
         const READ_ONLY = 1 << 5;
         const FLUSH = 1 << 9;
-        const VERSION_1 = 1 << 32;
     }
 }
 

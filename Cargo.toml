@@ -200,14 +200,14 @@ ax-raster = { version = "0.1", path = "components/graphics/ax-raster" }
 ax-boot-splash = { version = "0.1", path = "components/graphics/ax-boot-splash" }
 vte = { version = "0.15", default-features = false }
 unicode-width = { version = "0.2", default-features = false }
-tinybmp = "0.6"
+tinybmp = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.51", default-features = false }
 embedded-graphics = { version = "0.8.2", default-features = false }
 kvm-uapi = { version = "0.1", path = "drivers/interface/kvm-uapi" }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.19", path = "drivers/ax-driver" }
-virtio-drivers = { version = "0.13.0", default-features = false }
+virtio-drivers = { version = "0.14", default-features = false }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "components/fs/ax-block" }
@@ -343,11 +343,11 @@ cv181x-sdhci = { version = "0.1", path = "drivers/blk/cv181x-sdhci", default-fea
 sdhci-host = { version = "0.5", path = "drivers/blk/sdhci-host", default-features = false }
 sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default-features = false }
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
-smoltcp = { version = "0.13.1", default-features = false }
+smoltcp = { version = "0.14", default-features = false }
 starry = { version = "0.12", path = "kernels/starry", default-features = false }
 axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
 arceos = { version = "0.1", path = "kernels/arceos", default-features = false }
-httpboot-protocol = { version = "0.7.0", default-features = false, features = ["alloc", "json"] }
+httpboot-protocol = { version = "0.7.1", default-features = false, features = ["alloc", "json"] }
 x86_vlapic = { version = "0.5", path = "components/virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "components/memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "boot/someboot" }
@@ -359,7 +359,7 @@ somehal-macros = { path = "platforms/common/somehal-macros", version = "0.1" }
 somehal = { version = "0.11.3", path = "platforms/common/somehal" }
 
 # External crates
-aarch64-cpu = "11.2"
+aarch64-cpu = "12"
 addr2line = "0.27"
 bit_field = "0.10"
 bitfield-struct = "0.13"
@@ -376,10 +376,10 @@ jkconfig = "0.2.5"
 lru = "0.19"
 nb = "1.1"
 num-align = "0.1"
-object = "0.40"
+object = "0.41"
 paste = "1.0.15"
 regex = "1.12"
-ringbuf = { version = "0.4.8", default-features = false }
+ringbuf = { version = "0.6", default-features = false }
 slab = { version = "0.4.9", default-features = false }
 strum = { version = "0.28", default-features = false }
 tempfile = "3.8"
@@ -400,7 +400,7 @@ cfg-if = "1.0"
 chrono = { version = "0.4.38", default-features = false }
 env_logger = "0.11"
 futures = { version = "0.3", default-features = false }
-figment = { version = "0.10.19", default-features = false }
+figment = { version = "0.11", default-features = false }
 getrandom = "0.4"
 heapless = "0.9"
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
@@ -411,8 +411,8 @@ shlex = { version = "2.0.1", default-features = false }
 prettyplease = "0.3.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
-rand_chacha = { version = "0.3.1", default-features = false }
-rand_core = { version = "0.6.4", default-features = false }
+rand_chacha = { version = "0.10", default-features = false }
+rand_core = { version = "0.10", default-features = false }
 
 # Match tungstenite so AxVisor can force software hashing on soft-float targets.
 sha1-websocket = { package = "sha1", version = "0.10" }
@@ -429,18 +429,19 @@ lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
+tokio-tungstenite = "0.30"
 ostool = "0.34.0"
 ostool-service = "0.2.0"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
-uefi = "0.37.0"
-uefi-raw = "0.14.0"
+uefi = "0.42"
+uefi-raw = "0.18"
 fdt-edit = "0.2.3"
 fdt-raw = "0.3"
 thiserror = { version = "2", default-features = false }
 trait-ffi = { version = "0.3.1", path = "components/base/trait-ffi/trait-ffi" }
 trait-ffi-macros = { version = "=0.4.0", path = "components/base/trait-ffi/trait-ffi-macros" }
-tock-registers = "0.10"
+tock-registers = "0.11"
 zeroize = { version = "1.9.0", default-features = false }
 sg200x-bsp = { version = "0.7.1", default-features = false }
 sg200x-jpu = { version = "0.1", path = "drivers/vpu/sg200x-jpu" }

@@ -85,7 +85,9 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     register_static_transport(platform_device, device_type, transport)
 }
 
-/// Virtio HAL implementation backed by the kernel's DMA and MMIO services.
+/// Virtio HAL backed by direct, coherent guest-physical DMA and kernel MMIO services.
+///
+/// Translated platform access is unsupported and must not be negotiated.
 pub struct VirtIoHalImpl(PhantomData<()>);
 
 /// Returns whether any VirtIO MMIO device driver is enabled in this build.
@@ -100,7 +102,14 @@ pub const fn has_static_mmio_drivers() -> bool {
 }
 
 unsafe impl VirtIoHal for VirtIoHalImpl {
-    fn dma_alloc(pages: usize, _direction: BufferDirection) -> (VirtIoPhysAddr, NonNull<u8>) {
+    fn dma_alloc(
+        pages: usize,
+        _direction: BufferDirection,
+        access_platform: bool,
+    ) -> (VirtIoPhysAddr, NonNull<u8>) {
+        if access_platform {
+            return (0, NonNull::dangling());
+        }
         // The HAL carries a bare page count in and bare addresses out, so a
         // zero-page request has no owner to describe and is refused the same
         // way a failed allocation is: a zero physical start.
@@ -142,7 +151,13 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
         }
     }
 
-    unsafe fn dma_dealloc(paddr: VirtIoPhysAddr, vaddr: NonNull<u8>, pages: usize) -> i32 {
+    unsafe fn dma_dealloc(
+        paddr: VirtIoPhysAddr,
+        vaddr: NonNull<u8>,
+        pages: usize,
+        access_platform: bool,
+    ) -> i32 {
+        assert!(!access_platform, "VirtIO HAL supports only direct DMA");
         // `Dma::drop` passes back exactly the values `dma_alloc` returned for
         // this region, and asserts this status. A zero-page request never
         // produced a region, so there is nothing to release and nothing to
@@ -176,12 +191,23 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
             .expect("failed to map VirtIO MMIO")
     }
 
-    unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> VirtIoPhysAddr {
+    unsafe fn share(
+        buffer: NonNull<[u8]>,
+        _direction: BufferDirection,
+        access_platform: bool,
+    ) -> VirtIoPhysAddr {
+        assert!(!access_platform, "VirtIO HAL supports only direct DMA");
         let vaddr = buffer.as_ptr() as *mut u8 as usize;
         axklib::mem::virt_to_phys(vaddr.into()).as_usize() as VirtIoPhysAddr
     }
 
-    unsafe fn unshare(_paddr: VirtIoPhysAddr, _buffer: NonNull<[u8]>, _direction: BufferDirection) {
+    unsafe fn unshare(
+        _paddr: VirtIoPhysAddr,
+        _buffer: NonNull<[u8]>,
+        _direction: BufferDirection,
+        access_platform: bool,
+    ) {
+        assert!(!access_platform, "VirtIO HAL supports only direct DMA");
     }
 }
 
@@ -351,7 +377,8 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
-pub(super) const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
+pub(super) const FEATURE_ACCESS_PLATFORM: u64 =
+    virtio_drivers::device::common::Feature::ACCESS_PLATFORM.bits();
 
 /// Status reads spent confirming a device reset before checking features.
 #[cfg(any(feature = "virtio-input", feature = "virtio-socket"))]

@@ -185,12 +185,7 @@ pub(super) fn resolve_dtb_override(path: &Path) -> anyhow::Result<ResolvedDtbOve
     );
     let bytes = fs::read(&canonical_path)
         .with_context(|| format!("failed to read --dtb-file `{}`", canonical_path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    let mut sha256 = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut sha256, "{byte:02x}");
-    }
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
     Ok(ResolvedDtbOverride {
         canonical_path,
         size: metadata.len(),
