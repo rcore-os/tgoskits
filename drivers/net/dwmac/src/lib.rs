@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::{boxed::Box, vec};
 use core::time::Duration;
 
-use dma_api::DeviceDma;
+use dma_api::{DeviceDma, DmaConstraints};
 use mmio_api::{MmioAddr, MmioOp};
 use phy::{LinkSpeed, LinkStatus};
 use rdif_eth::{
@@ -170,8 +170,10 @@ impl Dwmac {
         regs.soft_reset(delay)?;
 
         let features = HwFeatures::decode(regs.read(GMAC_HW_FEATURE0), regs.read(GMAC_HW_FEATURE1));
-        let mut constraints = dma.info().constraints();
-        constraints.max_dma_addr = constraints.max_dma_addr.min(features.dma_addr_mask());
+        let constraints = dma
+            .info()
+            .constraints()
+            .intersect(DmaConstraints::new(features.dma_addr_mask()));
         let dma = dma.with_constraints(constraints);
 
         let csr_code = mdio_csr_clock_code(config.csr_clk_hz);
@@ -350,11 +352,7 @@ impl NetPollIrqControl for IrqControl {
         }
         let tx_ctrl = self.regs.read(DMA_CHAN0_TX_CONTROL);
         let rx_ctrl = self.regs.read(DMA_CHAN0_RX_CONTROL);
-        if tx_ctrl == u32::MAX
-            || rx_ctrl == u32::MAX
-            || tx_ctrl & DMA_CONTROL_ST != 0
-            || rx_ctrl & DMA_CONTROL_SR != 0
-        {
+        if !dma_channels_stopped(tx_ctrl, rx_ctrl) {
             return Err(NetError::DmaShutdownUnconfirmed);
         }
         // Reset clears address slot zero. Preserve the station identity for a
@@ -501,13 +499,19 @@ fn wait_dma_stopped(regs: &Registers, delay: fn(Duration)) -> bool {
     for _ in 0..5_000 {
         let tx = regs.read(DMA_CHAN0_TX_CONTROL);
         let rx = regs.read(DMA_CHAN0_RX_CONTROL);
-        if tx != u32::MAX && rx != u32::MAX && tx & DMA_CONTROL_ST == 0 && rx & DMA_CONTROL_SR == 0
-        {
+        if dma_channels_stopped(tx, rx) {
             return true;
         }
         delay(Duration::from_micros(10));
     }
     false
+}
+
+const fn dma_channels_stopped(tx_ctrl: u32, rx_ctrl: u32) -> bool {
+    tx_ctrl != u32::MAX
+        && rx_ctrl != u32::MAX
+        && tx_ctrl & DMA_CONTROL_ST == 0
+        && rx_ctrl & DMA_CONTROL_SR == 0
 }
 
 fn wait_reset_cleared(regs: &Registers, delay: fn(Duration)) -> bool {
@@ -713,6 +717,12 @@ mod tests {
         assert!(!mmio_window_valid(0xfe01_0002, 0x10000));
         assert!(!mmio_window_valid(0xfe01_0000, DWMAC_MIN_MMIO_SIZE - 4));
         assert!(!mmio_window_valid(usize::MAX - 0x100, DWMAC_MIN_MMIO_SIZE));
+
+        assert!(dma_channels_stopped(0, 0));
+        assert!(!dma_channels_stopped(DMA_CONTROL_ST, 0));
+        assert!(!dma_channels_stopped(0, DMA_CONTROL_SR));
+        assert!(!dma_channels_stopped(u32::MAX, 0));
+        assert!(!dma_channels_stopped(0, u32::MAX));
 
         let sys_bus = encode_sys_bus_mode(AxiConfig::default());
         assert_ne!(sys_bus & DMA_SYS_BUS_MB, 0);

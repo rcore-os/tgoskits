@@ -41,6 +41,7 @@ pub(super) struct NativeBlit {
     command: Option<DmaMapping>,
     pending: Option<Pending>,
     retirement_error: Option<RetireBatchError>,
+    retirement_primary_error: Option<BlitError>,
 }
 
 struct Pending {
@@ -90,7 +91,7 @@ impl NativeBlit {
             return Err(BlitError::Mapping);
         }
         let pool = DmaAccessPool::new(dma, NonZeroUsize::new(LEASE_SLOTS).unwrap())
-            .map_err(|_| BlitError::NoMemory)?;
+            .map_err(|error| mapping_error(DmaAccessError::Dma(error)))?;
         let device = LAST_DEVICE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 last.checked_add(1)
@@ -105,6 +106,7 @@ impl NativeBlit {
             command: None,
             pending: None,
             retirement_error: None,
+            retirement_primary_error: None,
         })
     }
 
@@ -210,11 +212,12 @@ impl NativeBlit {
         let batch = prepared.publish()?;
         // SAFETY: the command and every encoded plane are covered by `batch`,
         // validated and published immediately before the doorbell.
-        if let Err(error) = unsafe { backend.start_command(address) }.map_err(hw_error) {
+        if let Err(error) = unsafe { backend.start_command(address) } {
+            let start_error = start_command_error(error, backend);
             // SAFETY: `RgaBackend::start_command` can fail only before the
             // doorbell, so no hardware access was published for this batch.
-            unsafe { self.retire_batch(batch) };
-            return Err(error.into());
+            unsafe { self.retire_batch(batch, Some(start_error)) };
+            return Err(start_error.into());
         }
 
         self.serial = sequence.get();
@@ -229,11 +232,26 @@ impl NativeBlit {
 
     /// # Safety
     /// No further hardware access may use any lease in `batch`.
-    unsafe fn retire_batch(&mut self, batch: PublishedBatch) {
+    unsafe fn retire_batch(&mut self, batch: PublishedBatch, primary_error: Option<BlitError>) {
         // SAFETY: the caller proved non-publication or completion for the whole batch.
         if let Err(error) = unsafe { self.pool.retire_batch_after_stop(batch) } {
-            log::error!("RGA2 could not retire DMA batch: {}", error.error());
-            self.retirement_error = Some(error);
+            if let Some(primary) = primary_error {
+                log::error!(
+                    "RGA2 operation failed ({primary}) and could not retire DMA batch ({})",
+                    error.error()
+                );
+            } else {
+                log::error!("RGA2 could not retire DMA batch: {}", error.error());
+            }
+            if self.retirement_error.is_none() {
+                self.retirement_error = Some(error);
+                self.retirement_primary_error = primary_error;
+            } else {
+                log::error!(
+                    "RGA2 already retained an unretired DMA batch; additional failure: {}",
+                    error.error()
+                );
+            }
             self.pool.quarantine_backings();
         }
     }
@@ -249,7 +267,7 @@ impl NativeBlit {
                 // SAFETY: RGA2's all-command-finished flag is armed and
                 // cleared before each launch. This is the only command in
                 // flight and the flag is authoritative for its accesses.
-                unsafe { self.retire_batch(pending.batch) };
+                unsafe { self.retire_batch(pending.batch, None) };
                 let result = if self.pool.is_closed() {
                     Err(BlitError::Mapping)
                 } else {
@@ -340,6 +358,16 @@ fn prepare_submission<'a>(
 fn hw_error(error: RgaError) -> BlitError {
     match error {
         RgaError::Unsupported => BlitError::Unsupported,
+        _ => BlitError::Geometry,
+    }
+}
+
+fn start_command_error(error: RgaError, backend: &dyn RgaBackend) -> BlitError {
+    match error {
+        RgaError::Unsupported => BlitError::Unsupported,
+        RgaError::Timeout => BlitError::Timeout,
+        RgaError::Hardware => BlitError::Hardware(backend.diag().int),
+        RgaError::Dma => BlitError::Mapping,
         _ => BlitError::Geometry,
     }
 }
@@ -625,8 +653,53 @@ mod tests {
             .publish()
             .unwrap();
         // SAFETY: this model batch was never submitted to hardware.
-        unsafe { native.retire_batch(batch) };
+        unsafe { native.retire_batch(batch, None) };
         assert!(native.pool.is_closed());
+        assert_eq!(owner.stats().active_leases, 1);
+        assert_eq!(owner.stats().retired_batches, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+        assert!(matches!(
+            storage.gate.try_cpu_access(),
+            Err(DmaAccessError::Busy)
+        ));
+        let error = native.retirement_error.take().unwrap();
+        assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+        let (reason, batch) = error.into_parts();
+        assert!(matches!(reason, DmaAccessError::WrongOwner));
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { owner.retire_batch_after_stop(batch) }.unwrap();
+        assert_eq!(owner.stats().active_leases, 0);
+        assert_eq!(owner.stats().retired_batches, 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+        assert!(storage.gate.try_cpu_access().is_ok());
+    }
+
+    #[test]
+    fn dual_start_and_retirement_failure_retains_both_causes_and_quarantines() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let mut owner = DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&owner, &dma, &storage, DmaDirection::Bidirectional);
+        let batch = owner
+            .prepare_batch(&[(&mapping, DmaDirection::Bidirectional)])
+            .unwrap()
+            .publish()
+            .unwrap();
+        let mut backend = MockBackend {
+            start_error: Some(RgaError::Hardware),
+            diag_int: 0x0010,
+            ..MockBackend::default()
+        };
+        // SAFETY: mock backend fails before doorbell without starting hardware.
+        let hw_err = unsafe { backend.start_command(0) }.unwrap_err();
+        let start_err = start_command_error(hw_err, &backend);
+        assert_eq!(start_err, BlitError::Hardware(0x0010));
+
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { native.retire_batch(batch, Some(start_err)) };
+        assert!(native.pool.is_closed());
+        assert_eq!(native.retirement_primary_error, Some(BlitError::Hardware(0x0010)));
         assert_eq!(owner.stats().active_leases, 1);
         assert_eq!(owner.stats().retired_batches, 0);
         assert_eq!(storage.to_cpu_syncs(), 0);
@@ -855,6 +928,8 @@ mod tests {
         started: bool,
         acked: bool,
         status: RgaStatus,
+        start_error: Option<RgaError>,
+        diag_int: u32,
     }
 
     impl Default for MockBackend {
@@ -863,6 +938,8 @@ mod tests {
                 started: false,
                 acked: false,
                 status: RgaStatus::Busy,
+                start_error: None,
+                diag_int: 0,
             }
         }
     }
@@ -879,6 +956,9 @@ mod tests {
             }
         }
         unsafe fn start_command(&mut self, _cmd_addr: u32) -> crate::error::Result<()> {
+            if let Some(error) = self.start_error {
+                return Err(error);
+            }
             self.started = true;
             Ok(())
         }
@@ -890,6 +970,12 @@ mod tests {
         }
         fn reset(&mut self) -> crate::error::Result<()> {
             Ok(())
+        }
+        fn diag(&self) -> crate::backend::RgaDiag {
+            crate::backend::RgaDiag {
+                int: self.diag_int,
+                ..Default::default()
+            }
         }
     }
 }

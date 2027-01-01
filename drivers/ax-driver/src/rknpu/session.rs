@@ -387,28 +387,33 @@ impl Session {
             .prepare_batch_iter(snapshot.iter().map(|view| (view.mapping(), RAW_ACCESS)))
             .map_err(access_error)?;
 
-        let inflight = &mut self.inflight;
-        let stats = &self.stats;
-        // SAFETY: the raw caller authorizes the producer, and before the
-        // first command the callback transfers the entire snapshot and its
-        // access batch into device-owned state. No callback touches rdrive.
-        let result = unsafe {
-            self.core
-                .submit_rawio(args, tasks, &mut axklib::time::monotonic_nanos, || {
-                    *inflight = Some(InFlight {
-                        batch: Some(prepared.publish().map_err(|_| RknpuError::HardwareFault)?),
-                        retirement_error: None,
-                        buffers: mem::take(snapshot),
-                    });
-                    stats.submissions.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                })
-        };
+        let (result, publish_error) = run_publish_submit(
+            prepared,
+            &mut self.inflight,
+            snapshot,
+            &self.stats,
+            |before_publish| {
+                // SAFETY: the raw caller authorizes the producer, and before the
+                // first command the callback transfers the entire snapshot and its
+                // access batch into device-owned state. No callback touches rdrive.
+                unsafe {
+                    self.core.submit_rawio(
+                        args,
+                        tasks,
+                        &mut axklib::time::monotonic_nanos,
+                        before_publish,
+                    )
+                }
+            },
+        );
         self.check_iommu()?;
 
         let result = result.map_err(submission_error);
         if self.inflight.is_none() {
-            return result;
+            return match publish_error {
+                Some(error) => Err(access_error(error)),
+                None => result,
+            };
         }
         match result {
             Ok(()) => {
@@ -640,6 +645,41 @@ fn snapshot_registrations(
         }
     }
     Ok(())
+}
+
+fn run_publish_submit(
+    prepared: dma_api::PreparedBatch<'_>,
+    inflight: &mut Option<InFlight>,
+    snapshot: &mut Vec<Arc<RegisteredBuffer>>,
+    stats: &SessionStats,
+    submit: impl FnOnce(&mut dyn FnMut() -> Result<(), RknpuError>) -> Result<(), RknpuError>,
+) -> (Result<(), RknpuError>, Option<DmaAccessError>) {
+    let mut prepared = Some(prepared);
+    let mut publish_error = None;
+    let mut publish = || {
+        let Some(batch) = prepared.take() else {
+            publish_error = Some(DmaAccessError::InvalidArgument("batch already published"));
+            return Err(RknpuError::DmaError);
+        };
+        match batch.publish() {
+            Ok(published) => {
+                *inflight = Some(InFlight {
+                    batch: Some(published),
+                    retirement_error: None,
+                    buffers: mem::take(snapshot),
+                });
+                stats.submissions.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                publish_error = Some(error);
+                Err(RknpuError::DmaError)
+            }
+        }
+    };
+    let result = submit(&mut publish);
+    drop(prepared);
+    (result, publish_error)
 }
 
 fn poll_late_completion(
@@ -978,6 +1018,97 @@ mod tests {
         assert_eq!(drops.load(Ordering::Acquire), 2);
     }
 
+    #[test]
+    fn publish_failure_preserves_dma_access_error_without_launching() {
+        let dma = test_device();
+        let mut pool = DmaAccessPool::new_with_limits(
+            dma.clone(),
+            MAX_REGISTRATIONS,
+            MAX_REGISTRATIONS,
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let stats = Arc::new(SessionStats::default());
+        let view = test_registered_view(&dma, &gate, &stats);
+        let quarantine = view.mapping().quarantine_handle();
+        let mut snapshot = alloc::vec![view];
+        let mut inflight = None;
+
+        let prepared = pool
+            .prepare_batch_iter(snapshot.iter().map(|v| (v.mapping(), RAW_ACCESS)))
+            .unwrap();
+        let (result, publish_error) = run_publish_submit(
+            prepared,
+            &mut inflight,
+            &mut snapshot,
+            &stats,
+            |before_publish| {
+                quarantine.quarantine();
+                before_publish()
+            },
+        );
+        assert_eq!(result, Err(RknpuError::DmaError));
+        assert!(matches!(publish_error, Some(DmaAccessError::Quarantined)));
+        assert!(matches!(
+            access_error(publish_error.unwrap()),
+            Error::Quarantined
+        ));
+        assert!(inflight.is_none());
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(stats.submissions.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats().published_batches, 0);
+        assert_eq!(pool.stats().cancelled_batches, 1);
+        drop(snapshot);
+
+        let clean_gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let clean_view = test_registered_view(&dma, &clean_gate, &stats);
+        let mut clean_snapshot = alloc::vec![clean_view];
+        let prepared = pool
+            .prepare_batch_iter(clean_snapshot.iter().map(|v| (v.mapping(), RAW_ACCESS)))
+            .unwrap();
+        let (result, publish_error) = run_publish_submit(
+            prepared,
+            &mut inflight,
+            &mut clean_snapshot,
+            &stats,
+            |before_publish| {
+                before_publish()?;
+                before_publish()
+            },
+        );
+        assert_eq!(result, Err(RknpuError::DmaError));
+        assert!(matches!(
+            publish_error,
+            Some(DmaAccessError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            access_error(publish_error.unwrap()),
+            Error::Dma(DmaAccessError::InvalidArgument(_))
+        ));
+        let batch = inflight.take().unwrap().batch.take().unwrap();
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { pool.retire_batch_after_stop(batch) }.unwrap();
+
+        assert!(matches!(access_error(DmaAccessError::Busy), Error::Busy));
+        assert!(matches!(
+            access_error(DmaAccessError::Dma(DmaError::NoMemory)),
+            Error::NoMemory
+        ));
+        assert!(matches!(
+            access_error(DmaAccessError::WrongOwner),
+            Error::Dma(DmaAccessError::WrongOwner)
+        ));
+        assert!(matches!(
+            access_error(DmaAccessError::Closed),
+            Error::Dma(DmaAccessError::Closed)
+        ));
+        assert!(matches!(
+            access_error(DmaAccessError::Full),
+            Error::Dma(DmaAccessError::Full)
+        ));
+    }
+
     fn test_registration(
         registry: &Arc<Mutex<Vec<Registration>>>,
         drops: &Arc<AtomicUsize>,
@@ -1054,6 +1185,30 @@ mod tests {
         gate: &Arc<dma_api::DmaMemoryAccess>,
         on_drop: impl FnOnce() + Send + Sync + 'static,
     ) -> DmaMapping {
+        let device = test_device();
+        test_mapping_for_device(&device, gate, on_drop)
+    }
+
+    fn test_registered_view(
+        device: &DeviceDma,
+        gate: &Arc<dma_api::DmaMemoryAccess>,
+        stats: &Arc<SessionStats>,
+    ) -> Arc<RegisteredBuffer> {
+        let mapping = test_mapping_for_device(device, gate, || {});
+        stats.register();
+        Arc::new(RegisteredBuffer {
+            mapping: Some(mapping),
+            segment: DmaSegment::new(DmaAddr::from(0x2000), NonZeroUsize::new(4096).unwrap()),
+            state: Arc::new(AtomicU8::new(REG_LIVE)),
+            stats: stats.clone(),
+        })
+    }
+
+    fn test_mapping_for_device(
+        device: &DeviceDma,
+        gate: &Arc<dma_api::DmaMemoryAccess>,
+        on_drop: impl FnOnce() + Send + Sync + 'static,
+    ) -> DmaMapping {
         use dma_api::{CpuAccessModel, CpuMemoryType, DmaMappingBacking};
         struct Backing {
             device: DeviceDma,
@@ -1091,7 +1246,6 @@ mod tests {
             unsafe fn sync_for_device(&self, _: DmaDirection) {}
             unsafe fn sync_for_cpu(&self, _: DmaDirection) {}
         }
-        let device = test_device();
         let backing = Box::new(Backing {
             device: device.clone(),
             gate: gate.clone(),
@@ -1102,7 +1256,7 @@ mod tests {
             on_drop: Some(Box::new(on_drop)),
         });
         // SAFETY: host test model never touches hardware.
-        unsafe { DmaMapping::from_backing(&device, backing) }.unwrap()
+        unsafe { DmaMapping::from_backing(device, backing) }.unwrap()
     }
 
     fn test_device() -> DeviceDma {

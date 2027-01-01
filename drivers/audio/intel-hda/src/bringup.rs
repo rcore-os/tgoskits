@@ -465,16 +465,7 @@ impl<B: HdaIo> Drop for Controller<B> {
 }
 
 pub(crate) fn coherent<T: DmaPod>(dma: &DeviceDma, len: usize) -> Result<CoherentArray<T>> {
-    let buffer = dma.coherent_array_zero_with_align::<T>(len, DMA_ALIGN)?;
-    let addr = buffer.dma_addr();
-    if addr.as_u64() & 0x7f != 0 {
-        return Err(Error::DmaAddress);
-    }
-    dma.info()
-        .constraints()
-        .validate_range(addr, buffer.bytes_len())
-        .map_err(|_| Error::DmaAddress)?;
-    Ok(buffer)
+    Ok(dma.coherent_array_zero_with_align::<T>(len, DMA_ALIGN)?)
 }
 
 pub(crate) fn write_address(io: &impl HdaIo, offset: usize, address: u64) {

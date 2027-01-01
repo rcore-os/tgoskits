@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::time::Duration;
 
-use dma_api::DeviceDma;
+use dma_api::{DeviceDma, DmaConstraints};
 use mmio_api::{MmioAddr, MmioOp};
 use queue::{Ring, RxQueue, TxQueue};
 use rdif_eth::{
@@ -118,8 +118,10 @@ impl Yt6801 {
             2 => 48,
             _ => return Err(Error::InvalidDmaWidth),
         };
-        let mut constraints = dma.info().constraints();
-        constraints.max_dma_addr = constraints.max_dma_addr.min((1u64 << width) - 1);
+        let constraints = dma
+            .info()
+            .constraints()
+            .intersect(DmaConstraints::new((1u64 << width) - 1));
         let dma = dma.with_constraints(constraints);
         let version = regs.read(MAC_VERSION);
         let summaries = if version & 0xff >= 0x41 {

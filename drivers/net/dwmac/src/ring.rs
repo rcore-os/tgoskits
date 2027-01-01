@@ -58,7 +58,7 @@ impl Ring {
             .coherent_array_zero_with_align(RING_SIZE * DESCRIPTOR_WORDS, DMA_ALIGN)
             .map_err(NetError::from)?;
         let base = words.dma_addr().as_u64();
-        if !ring_range_valid(base, RING_SIZE, DESCRIPTOR_BYTES, max_dma_addr) {
+        if !ring_tail_fits_u32(base, RING_SIZE, DESCRIPTOR_BYTES) {
             return Err(NetError::InvalidParts);
         }
         Ok(Self {
@@ -364,21 +364,11 @@ const fn decode_rx_completion_lens(rdes3: u32, buf_size: usize) -> (usize, usize
     (raw_len, raw_len - ETH_FCS_LEN)
 }
 
-const fn buffer_range_fits_max_addr(addr: u64, len: usize, max_dma_addr: u64) -> bool {
-    if len == 0 {
-        return false;
-    }
-    match addr.checked_add((len - 1) as u64) {
-        Some(last) => last <= max_dma_addr,
-        None => false,
-    }
-}
-
-fn ring_range_valid(base: u64, ring_size: usize, desc_bytes: usize, max_dma_addr: u64) -> bool {
+fn ring_tail_fits_u32(base: u64, ring_size: usize, desc_bytes: usize) -> bool {
     let Some(total_bytes) = ring_size.checked_mul(desc_bytes) else {
         return false;
     };
-    if total_bytes == 0 || !buffer_range_fits_max_addr(base, total_bytes, max_dma_addr) {
+    if total_bytes == 0 {
         return false;
     }
     let Ok(total_u32) = u32::try_from(total_bytes) else {
@@ -436,36 +426,26 @@ mod tests {
     }
 
     #[test]
-    fn ring_validation_rejects_4gib_boundary_crossing_and_address_overflow() {
-        let max_dma_addr = u32::MAX as u64;
-        assert!(ring_range_valid(
-            0x1000_0000,
-            RING_SIZE,
-            DESCRIPTOR_BYTES,
-            max_dma_addr
-        ));
-        assert!(!ring_range_valid(
+    fn ring_validation_rejects_4gib_tail_pointer_wraparound() {
+        assert!(ring_tail_fits_u32(0x1000_0000, RING_SIZE, DESCRIPTOR_BYTES));
+        assert!(ring_tail_fits_u32(0xffff_fb00, RING_SIZE, DESCRIPTOR_BYTES));
+        assert!(!ring_tail_fits_u32(
             0xffff_fc00,
             RING_SIZE,
-            DESCRIPTOR_BYTES,
-            max_dma_addr
+            DESCRIPTOR_BYTES
         ));
-        assert!(!ring_range_valid(
+        assert!(ring_tail_fits_u32(
             0x1_0000_0000,
             RING_SIZE,
-            DESCRIPTOR_BYTES,
-            max_dma_addr
+            DESCRIPTOR_BYTES
         ));
-        assert!(ring_range_valid(
-            0x1_0000_0000,
+        assert!(!ring_tail_fits_u32(
+            0x1_ffff_fc00,
             RING_SIZE,
-            DESCRIPTOR_BYTES,
-            u64::MAX
+            DESCRIPTOR_BYTES
         ));
-        assert!(buffer_range_fits_max_addr(0x1000, 1, 0x1000));
-        assert!(!buffer_range_fits_max_addr(0x1001, 1, 0x1000));
-        assert!(buffer_range_fits_max_addr(0x0fff, 2, 0x1000));
-        assert!(!buffer_range_fits_max_addr(0x0fff, 3, 0x1000));
+        assert!(!ring_tail_fits_u32(0x1000, 0, DESCRIPTOR_BYTES));
+        assert!(!ring_tail_fits_u32(0x1000, usize::MAX, DESCRIPTOR_BYTES));
     }
 
     #[test]
