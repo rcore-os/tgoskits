@@ -1195,11 +1195,10 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     })?;
     let binding_info = gmac_binding_info(&info)?;
     let irq_source_count = binding_info.irq_sources().len();
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
+    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+        &info,
         dma_api::DmaConstraints::new(u64::MAX),
-    ));
+    )?;
     plat_dev.register_net_with_info(DEVICE_NAME, dev, dma, binding_info)?;
     info!(
         "registered {DEVICE_NAME} network device: irq_sources={irq_source_count}, \

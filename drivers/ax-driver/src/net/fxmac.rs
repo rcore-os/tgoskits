@@ -112,11 +112,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
         ))
     })?;
     let hardware = FxmacHardwareConfig::new(pclk_hz);
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(probe_info),
+    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+        probe_info,
         dma_api::DmaConstraints::new(u64::MAX),
-    ));
+    )?;
     let dev = FxmacNet::new(dma.clone(), mmio, hardware)
         .map_err(|err| rdrive::probe::OnProbeError::Other(alloc::format!("{err}").into()))?;
     probe

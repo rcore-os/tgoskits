@@ -46,7 +46,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     deassert_resets(&resources.resets);
 
     let mmio = map_reg(resources.ctrl)?;
-    let dma = usb_device_dma(crate::binding_resolver::dma_coherency_from_fdt(info));
+    let dma = usb_device_dma(info)?;
     let host = crab_usb::USBHost::new_ehci(EhciNewParams {
         mmio,
         dma,

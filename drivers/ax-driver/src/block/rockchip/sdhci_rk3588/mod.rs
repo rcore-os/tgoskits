@@ -329,11 +329,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     }
     host.set_reset_hook(RockchipSdhciResetHook { resets });
     install_host_timer(&mut host);
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(info),
+    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+        info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
+    )?;
     let config = rockchip_sdhci_rdif_config(0, &dma);
     host.configure_dma(dma.clone()).map_err(|err| {
         OnProbeError::other(alloc::format!(

@@ -96,7 +96,7 @@ struct DwcResources {
 
 fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
-    let dma = usb_device_dma(crate::binding_resolver::dma_coherency_from_fdt(info));
+    let dma = usb_device_dma(info)?;
     match prop_str(info.node.as_node(), "dr_mode") {
         // Starry does not expose a USB gadget/role-switch backend. On boards
         // where firmware describes the physically host-facing port as OTG,

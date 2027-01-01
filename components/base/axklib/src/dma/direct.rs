@@ -106,6 +106,9 @@ pub unsafe fn bind_direct(
         align: normalized_align(constraints.align)?,
         ..constraints
     };
+    if let Some(boundary) = constraints.boundary {
+        period(boundary, 0)?;
+    }
     let backend = Arc::try_new(DirectDma {
         windows,
         coherency,
@@ -202,12 +205,11 @@ unsafe impl DmaStreaming for DirectDma {
         size: NonZeroUsize,
         _direction: DmaDirection,
     ) -> Result<DmaMapHandle, DmaError> {
-        let align = constraints.align.max(1);
-        let layout = Layout::from_size_align(size.get(), align)?;
         // A mapping is a device range like any other, so the bounds from binding still
         // cap it: a restricted capability cannot obtain a wider mask, alignment or
         // boundary by mapping a borrowed buffer.
         let constraints = self.constrain(constraints, size.get())?;
+        let layout = Layout::from_size_align(size.get(), constraints.align)?;
         self.require_cache_maintenance()?;
         let BounceAllocation {
             cpu: bounce,
@@ -263,29 +265,9 @@ impl DmaCache for DirectDma {
         size: usize,
         direction: DmaDirection,
     ) {
-        if size == 0 {
-            return;
-        }
-        let ops = self
-            .cache_ops()
-            .expect("admitted DMA backend lost cache maintenance");
-        // The range starts inside a page-owned allocation aligned to a whole page, so
-        // every cache line it touches belongs to this allocation and an invalidate
-        // can never discard another owner's dirty data.
-        // SAFETY: the caller supplies an in-bounds range of this live handle.
-        let addr = unsafe { handle.as_ptr().add(offset) };
-        // SAFETY: the caller grants exclusive ownership of this valid handle range.
-        match direction {
-            // A device that only reads cannot replace memory, so writing the CPU's
-            // dirty lines back is enough and discarding them would only cost the CPU
-            // its copy.
-            DmaDirection::ToDevice => unsafe { ops.flush(addr, size) },
-            // A write-capable device may replace any byte of the range, and the range
-            // can start or end inside a line whose remaining bytes are still
-            // CPU-owned, so the line reaches memory before it is dropped.
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => unsafe {
-                ops.flush_invalidate(addr, size)
-            },
+        // SAFETY: forwarded from the `DmaCache::sync_alloc_for_device` contract.
+        unsafe {
+            super::sync_alloc_range_for_device(self.cache_ops(), handle, offset, size, direction);
         }
     }
 
@@ -297,46 +279,17 @@ impl DmaCache for DirectDma {
         direction: DmaDirection,
         coherency: DmaCoherency,
     ) {
-        if size == 0 {
-            return;
-        }
-        // Every streaming mapping of this backend is served by its own bounce pages.
-        // A handle without them breaks that invariant, and maintaining the caller's
-        // buffer instead would move data no device ever reads.
-        let bounce = handle
-            .bounce_ptr()
-            .expect("direct DMA streaming handles always own bounce pages");
-        // SAFETY: the caller supplies an in-bounds range of the owned bounce extent.
-        let device_view = unsafe { bounce.add(offset) };
-        if matches!(
-            direction,
-            DmaDirection::ToDevice | DmaDirection::Bidirectional
-        ) {
-            // SAFETY: the caller keeps the source range live and exclusively owned.
-            let source = unsafe { handle.as_ptr().add(offset) };
-            // SAFETY: both pointers cover `size` valid bytes of this mapping, and the
-            // bounce allocation is separate from the caller's buffer.
-            unsafe {
-                device_view
-                    .as_ptr()
-                    .copy_from_nonoverlapping(source.as_ptr(), size);
-            }
-        }
-        if coherency != DmaCoherency::NonCoherent {
-            return;
-        }
-        let ops = self
-            .cache_ops()
-            .expect("admitted DMA backend lost cache maintenance");
-        // SAFETY: the bounce range is valid and exclusively owned for this transition.
-        if matches!(direction, DmaDirection::ToDevice) {
-            // The device only reads, so publishing the bytes the CPU wrote is enough.
-            unsafe { ops.flush(device_view, size) };
-        } else {
-            // A write-capable device may replace any byte of the range, so the
-            // remaining bytes reach memory before the lines are dropped for the
-            // device's writes.
-            unsafe { ops.flush_invalidate(device_view, size) };
+        // SAFETY: forwarded from the `DmaCache::sync_map_for_device` contract.
+        unsafe {
+            super::sync_bounce_map_for_device(
+                self.cache_ops(),
+                handle,
+                offset,
+                size,
+                direction,
+                coherency,
+                "direct DMA streaming handles always own bounce pages",
+            );
         }
     }
 }
@@ -502,7 +455,7 @@ struct BouncePages {
 /// A zero alignment keeps the older meaning of "no requirement", so it becomes one;
 /// every other value has to be a power of two, because the page planner expresses an
 /// alignment as a mask.
-fn normalized_align(align: usize) -> Result<usize, DmaError> {
+pub(super) fn normalized_align(align: usize) -> Result<usize, DmaError> {
     let align = align.max(1);
     if !align.is_power_of_two() {
         return Err(DmaError::DirectAlignUnsupported { align });
@@ -517,7 +470,7 @@ fn normalized_align(align: usize) -> Result<usize, DmaError> {
 /// instead of being normalized into an expressible period. A constraint value built
 /// through `DmaConstraints::with_boundary` normalizes its own zero argument, so a zero
 /// reaching this function was never a valid period.
-fn period(boundary: usize, transfer: usize) -> Result<usize, DmaError> {
+pub(super) fn period(boundary: usize, transfer: usize) -> Result<usize, DmaError> {
     if !boundary.is_power_of_two() {
         return Err(DmaError::BoundaryCross {
             addr: DmaAddr::from(0),
@@ -628,5 +581,64 @@ fn release_unpublished(owner: Box<dyn NonCacheableDmaOwner>, error: DmaError) ->
     match unsafe { owner.release() } {
         Ok(()) => error,
         Err(_) => DmaError::CoherentReleaseFailed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use core::num::NonZeroU64;
+
+    use dma_api::DirectWindow;
+
+    use super::*;
+
+    fn test_windows() -> DirectWindows {
+        DirectWindows::new(vec![
+            DirectWindow::new(
+                DmaPhysAddr::new(0x1000),
+                DmaAddr::from(0x1000),
+                NonZeroU64::new(0x4000).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn bind_direct_rejects_non_power_of_two_boundary() {
+        let constraints = DmaConstraints::new(0x4fff).with_boundary(3000);
+        let result = unsafe { bind_direct(test_windows(), DmaCoherency::Coherent, constraints) };
+        assert!(matches!(
+            result.err(),
+            Some(DmaError::BoundaryCross { boundary: 3000, .. })
+        ));
+    }
+
+    #[test]
+    fn constrain_never_widens_and_rejects_invalid_values() {
+        let backend = DirectDma {
+            windows: test_windows(),
+            coherency: DmaCoherency::NonCoherent,
+            bounds: DmaConstraints::new(0x2fff).with_align(64),
+        };
+
+        let narrowed = backend
+            .constrain(DmaConstraints::new(u64::MAX).with_align(1), 64)
+            .expect("valid request intersects with bound ceiling");
+        assert_eq!(narrowed.max_dma_addr, 0x2fff);
+        assert_eq!(narrowed.align, 64);
+        assert_eq!(
+            backend.constrain(DmaConstraints::new(0x2fff).with_align(3), 64),
+            Err(DmaError::DirectAlignUnsupported { align: 3 })
+        );
+        assert_eq!(
+            backend.constrain(DmaConstraints::new(0x2fff).with_boundary(48), 64),
+            Err(DmaError::BoundaryCross {
+                addr: DmaAddr::from(0),
+                size: 64,
+                boundary: 48,
+            })
+        );
     }
 }

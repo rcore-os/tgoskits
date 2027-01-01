@@ -287,6 +287,58 @@ fn chain_parent<'a>(
     }
 }
 
+/// Verifies that an endpoint's declared coherency agrees with its root and
+/// window contract.
+///
+/// A root declaring `dma-ranges` requires an explicit `dma-coherent` declaration
+/// matching the root flag; even without windows, an explicit firmware
+/// declaration must agree with the root flag instead of being ignored.
+pub(crate) fn verify_endpoint_coherency(
+    path: &str,
+    declared: Option<DmaCoherency>,
+    root_coherent: bool,
+    has_windows: bool,
+) -> Result<(), OnProbeError> {
+    let root_coherency = if root_coherent {
+        DmaCoherency::Coherent
+    } else {
+        DmaCoherency::NonCoherent
+    };
+    if !has_windows {
+        if let Some(coherency) = declared
+            && coherency != root_coherency
+        {
+            return Err(OnProbeError::other(format!(
+                "[{path}] declares {:?} DMA while its PCI root reports {:?}",
+                coherency, root_coherency
+            )));
+        }
+        return Ok(());
+    }
+    match declared {
+        Some(DmaCoherency::Coherent) => {}
+        Some(DmaCoherency::NonCoherent) => {
+            return Err(OnProbeError::other(format!(
+                "[{path}] declares a non-coherent DMA path, so the coherent windows of its PCI \
+                 root cannot describe it"
+            )));
+        }
+        None => {
+            return Err(OnProbeError::other(format!(
+                "[{path}] has a PCI root that declares dma-ranges but no dma-coherent on its \
+                 chain, so a coherent window binding would rest on an architecture default"
+            )));
+        }
+    }
+    if !root_coherent {
+        return Err(OnProbeError::other(format!(
+            "[{path}] is enumerated by a root that reports no coherent DMA, while its firmware \
+             chain declares dma-coherent"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::{format, vec, vec::Vec};
@@ -344,6 +396,43 @@ mod tests {
                 &window_set(&[(0x4000_0000, 0x4000_0000, 0x2000_0000)]),
                 ceiling
             )
+        );
+    }
+
+    #[test]
+    fn verify_endpoint_coherency_rejects_mismatch_even_without_windows() {
+        assert!(
+            super::verify_endpoint_coherency(
+                "/pcie/dev",
+                Some(dma_api::DmaCoherency::NonCoherent),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            super::verify_endpoint_coherency(
+                "/pcie/dev",
+                Some(dma_api::DmaCoherency::Coherent),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            super::verify_endpoint_coherency(
+                "/pcie/dev",
+                Some(dma_api::DmaCoherency::NonCoherent),
+                false,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            super::verify_endpoint_coherency("/pcie/dev", None, true, false).is_ok()
+        );
+        assert!(
+            super::verify_endpoint_coherency("/pcie/dev", None, true, true).is_err()
         );
     }
 

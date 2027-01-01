@@ -33,7 +33,10 @@ use crate::{
     binding_resolver::window_constraint_ceiling,
     dma_windows::endpoint_dma_windows,
     pci::{
-        fdt::endpoint::{ProvenBinding, declared_coherency, endpoint_node, require_direct_chain},
+        fdt::endpoint::{
+            ProvenBinding, declared_coherency, endpoint_node, require_direct_chain,
+            verify_endpoint_coherency,
+        },
         raw_lock,
     },
 };
@@ -135,37 +138,16 @@ pub(super) fn direct_dma(
     // IOMMU property or an unresolvable `dma-mem` hop describes a path this reader
     // has no windows for, so it is refused instead of falling back to the parent.
     require_direct_chain(node, &by_phandle)?;
+    let coherency = declared_coherency(node, &by_phandle)?;
     let Some(windows) = endpoint_dma_windows(node, root.id(), &by_phandle)? else {
+        verify_endpoint_coherency(&node.path(), coherency, info.dma_coherent, false)?;
         debug!(
             "PCI endpoint {} declares no dma-ranges window on its root",
             info.address
         );
         return Ok(None);
     };
-    match declared_coherency(node, &by_phandle)? {
-        Some(DmaCoherency::Coherent) => {}
-        Some(DmaCoherency::NonCoherent) => {
-            return Err(OnProbeError::other(format!(
-                "[{}] declares a non-coherent DMA path, so the coherent windows of its PCI root \
-                 cannot describe it",
-                node.path()
-            )));
-        }
-        None => {
-            return Err(OnProbeError::other(format!(
-                "[{}] has a PCI root that declares dma-ranges but no dma-coherent on its chain, \
-                 so a coherent window binding would rest on an architecture default",
-                node.path()
-            )));
-        }
-    }
-    if !info.dma_coherent {
-        return Err(OnProbeError::other(format!(
-            "PCI endpoint {} is enumerated by a root that reports no coherent DMA, while its \
-             firmware chain declares dma-coherent",
-            info.address
-        )));
-    }
+    verify_endpoint_coherency(&node.path(), coherency, info.dma_coherent, true)?;
     publish(
         route.root().device_id(),
         identity,

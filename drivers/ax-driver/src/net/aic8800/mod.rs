@@ -76,11 +76,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     );
     let binding = binding_info_from_fdt(&info)?;
 
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
+    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+        &info,
         dma_api::DmaConstraints::new(profile.dma_address_mask),
-    ));
+    )?;
     // SAFETY: every mapping above is exclusive to this controller instance and
     // covers the register windows required by `Cv181xSdio1Mmio`.
     let mut sdio = unsafe { Cv181xSdhci::new_sdio1(sdio1_mmio, profile.host_config) };
