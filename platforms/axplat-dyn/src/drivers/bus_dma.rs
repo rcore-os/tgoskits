@@ -370,7 +370,9 @@ mod tests {
             resolve_acpi_policy("loongarch64", true, false),
             BusPolicy::UNPROVEN
         );
-        assert!(is_single_node_linear_ram([(0x9000_0000, 0x2000_0000)].into_iter()));
+        assert!(is_single_node_linear_ram(
+            [(0x9000_0000, 0x2000_0000)].into_iter()
+        ));
         assert!(!is_single_node_linear_ram([(1 << 44, 0x1000)].into_iter()));
         assert!(!is_single_node_linear_ram([].into_iter()));
     }

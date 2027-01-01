@@ -151,7 +151,7 @@ pub fn kernel_aspace() -> &'static RawSpinLock<AddrSpace> {
 ///
 /// The direct-map attribute switch has to know this before it takes the lock,
 /// because locking an uninitialized [`LazyInit`] panics.
-pub(crate) fn kernel_aspace_initialized() -> bool {
+pub fn kernel_aspace_initialized() -> bool {
     KERNEL_ASPACE.is_inited()
 }
 

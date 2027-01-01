@@ -143,9 +143,9 @@ pub mod usb;
 /// Virtio MMIO transport discovery and device registration.
 pub mod virtio;
 
+pub use acpi_dma::acpi_device_dma;
 #[cfg(feature = "pci")]
 pub use binding_info::PciIrqRequirement;
-pub use acpi_dma::acpi_device_dma;
 pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSource, FdtIrqSpec};
 #[cfg(feature = "pci")]
 pub use binding_resolver::binding_info_from_pci;

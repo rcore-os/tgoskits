@@ -258,7 +258,8 @@ fn collect_direct_device_children(
     let mut namespace = interpreter.namespace.lock().clone();
     namespace
         .traverse(|path, level| {
-            if level.kind == NamespaceLevelKind::Device && path.parent().ok().as_ref() == Some(parent)
+            if level.kind == NamespaceLevelKind::Device
+                && path.parent().ok().as_ref() == Some(parent)
             {
                 children.push(path.clone());
             }
@@ -374,8 +375,9 @@ fn verify_crs_present_and_valid(
             object.as_string()
         )));
     };
-    scan_resource_template(crs_bytes, |_, _| Ok(()))
-        .map_err(|msg| OnProbeError::other(format!("ACPI object {} _CRS {msg}", object.as_string())))
+    scan_resource_template(crs_bytes, |_, _| Ok(())).map_err(|msg| {
+        OnProbeError::other(format!("ACPI object {} _CRS {msg}", object.as_string()))
+    })
 }
 
 fn read_inherited_cca(
@@ -465,7 +467,8 @@ fn scan_resource_template(
             if matches!(item_type, 0x00 | 0x13..=0x7f) {
                 return Err("reserved large resource descriptor type");
             }
-            let payload_len = usize::from(u16::from_le_bytes([bytes[offset + 1], bytes[offset + 2]]));
+            let payload_len =
+                usize::from(u16::from_le_bytes([bytes[offset + 1], bytes[offset + 2]]));
             let total_len = 3usize
                 .checked_add(payload_len)
                 .ok_or("large resource descriptor length overflow")?;

@@ -81,10 +81,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut host =
         unsafe { Cv181xSdhci::new(Cv181xMmio::new(controller.map()?, syscon.map()?), config) };
     install_host_timer(host.inner_mut());
-    let dma = crate::fdt_device_dma(
-        info,
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    )?;
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let block_config = sdhci_rdif::dma_config(DEVICE_NAME, 0, &dma);
     host.configure_dma(dma)
         .map_err(|err| OnProbeError::other(format!("cvsd ADMA2 configuration failed: {err:?}")))?;

@@ -587,15 +587,21 @@ pub(super) fn acpi_iommu_route(
     };
     let config = system.pci_dma_config(address, bridges)?;
     if config.coherent.is_some_and(|cca| cca != route.coherent_dma) {
-        return Err(OnProbeError::other(format!("PCI {address}: _CCA conflicts with IORT coherency")));
+        return Err(OnProbeError::other(format!(
+            "PCI {address}: _CCA conflicts with IORT coherency"
+        )));
     }
     if config.ranges.is_some() {
-        return Err(OnProbeError::Unsupported("SMMUv3 does not support composing a separate _DMA window with IOVA mappings"));
+        return Err(OnProbeError::Unsupported(
+            "SMMUv3 does not support composing a separate _DMA window with IOVA mappings",
+        ));
     }
     let resource = super::acpi::AcpiResourceAddress::memory(route.base_address);
-    let provider = system.resource_address_to_device_id(resource).ok_or_else(|| {
-        OnProbeError::other(format!("PCI {address}: IORT SMMUv3 provider unavailable"))
-    })?;
+    let provider = system
+        .resource_address_to_device_id(resource)
+        .ok_or_else(|| {
+            OnProbeError::other(format!("PCI {address}: IORT SMMUv3 provider unavailable"))
+        })?;
     // The parser rejects missing limits and widths outside 1..=64.
     let route_info = PciIommuRoute {
         provider,
@@ -612,7 +618,8 @@ fn validate_bridge_path(
 ) -> Result<(), ProbeError> {
     if bridges.len() != usize::from(bridge_depth) {
         return Err(ProbeError::from(OnProbeError::other(format!(
-            "PCI endpoint {address} reported bridge depth {bridge_depth}, but path has {} bridge(s)",
+            "PCI endpoint {address} reported bridge depth {bridge_depth}, but path has {} \
+             bridge(s)",
             bridges.len()
         ))));
     }

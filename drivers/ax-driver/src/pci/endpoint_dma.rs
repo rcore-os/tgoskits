@@ -117,7 +117,10 @@ pub(super) fn direct_dma(
     )
 }
 
-fn validate_route_bridges(route: PciProbeRoute<'_>, address: PciAddress) -> Result<(), OnProbeError> {
+fn validate_route_bridges(
+    route: PciProbeRoute<'_>,
+    address: PciAddress,
+) -> Result<(), OnProbeError> {
     let bridges = route.bridges();
     if bridges.len() != usize::from(route.bridge_depth()) {
         return Err(OnProbeError::other(format!(

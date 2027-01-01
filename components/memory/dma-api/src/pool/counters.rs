@@ -1,7 +1,6 @@
-use core::sync::atomic::Ordering;
-
 #[cfg(target_has_atomic = "64")]
 use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
 
 #[cfg(not(target_has_atomic = "64"))]
 use ax_sync::RawSpinLock;

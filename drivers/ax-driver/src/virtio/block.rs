@@ -540,9 +540,8 @@ fn begin_init_after_confirmed_reset(
     if !transport.requires_legacy_layout() && raw_features & super::FEATURE_ACCESS_PLATFORM != 0 {
         // VirtIO 1.2 section 6.1 guarantees guest-physical addressing only when
         // ACCESS_PLATFORM is absent. Refuse before programming any queue.
-        transport.set_status(
-            DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FAILED,
-        );
+        transport
+            .set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FAILED);
         return Err(VirtIoError::Unsupported);
     }
     let device_features = BlockFeatures::from_bits_truncate(raw_features);

@@ -128,8 +128,7 @@ fn nonzero_bus_start_and_segment_translate_ecam_and_loongson() {
     assert_eq!(loongson.mapped_base_address(), Some(loongson_base));
     let handler = AcpiHandler::new(root, vec![ecam, loongson]);
 
-    let PciRegisterAccess::Mapped(ptr) =
-        handler.pci_register(PciAddress::new(2, 0x10, 3, 0), 0)
+    let PciRegisterAccess::Mapped(ptr) = handler.pci_register(PciAddress::new(2, 0x10, 3, 0), 0)
     else {
         panic!("ECAM bus_start register is not mapped");
     };
@@ -149,8 +148,7 @@ fn nonzero_bus_start_and_segment_translate_ecam_and_loongson() {
         PciRegisterAccess::Legacy
     ));
 
-    let PciRegisterAccess::Mapped(ptr) =
-        handler.pci_register(PciAddress::new(3, 0x20, 3, 0), 0)
+    let PciRegisterAccess::Mapped(ptr) = handler.pci_register(PciAddress::new(3, 0x20, 3, 0), 0)
     else {
         panic!("Loongson bus_start register is not mapped");
     };

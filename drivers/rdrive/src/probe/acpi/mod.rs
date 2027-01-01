@@ -140,7 +140,9 @@ impl AcpiPciEcam {
     /// registers at offset 0 of the controller base.
     pub fn mapped_base_address(&self) -> Option<u64> {
         match self.layout {
-            ConfigSpaceLayout::Ecam => self.base_address.checked_add(u64::from(self.bus_start) << 20),
+            ConfigSpaceLayout::Ecam => self
+                .base_address
+                .checked_add(u64::from(self.bus_start) << 20),
             ConfigSpaceLayout::Loongson => Some(self.base_address),
         }
     }
@@ -1648,8 +1650,7 @@ fn read_pci_namespace(
                     roots.push(AcpiPciRoot {
                         segment: u16::try_from(segment)
                             .map_err(|_| AmlError::InvalidResourceDescriptor)?,
-                        bus: u8::try_from(bus)
-                            .map_err(|_| AmlError::InvalidResourceDescriptor)?,
+                        bus: u8::try_from(bus).map_err(|_| AmlError::InvalidResourceDescriptor)?,
                         bus_ranges: Vec::new(),
                         path: path.as_string(),
                         dma_coherent: inherited_device_cca(interpreter, path, &device_paths),
@@ -1663,8 +1664,8 @@ fn read_pci_namespace(
     }
 
     for root in &mut roots {
-        let root_name =
-            AmlName::from_str(&root.path).map_err(|err| DriverError::Unknown(format!("{err:?}")))?;
+        let root_name = AmlName::from_str(&root.path)
+            .map_err(|err| DriverError::Unknown(format!("{err:?}")))?;
         root.bus_ranges = dma::read_pci_root_bus_ranges(interpreter, &root_name)?;
         root.prt = read_pci_routing_table(interpreter, &root.path).map_err(acpi_error)?;
         root.link_prt = read_pci_link_routing_table(interpreter, &root.path).map_err(acpi_error)?;

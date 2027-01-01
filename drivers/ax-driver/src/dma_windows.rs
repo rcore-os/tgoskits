@@ -1544,7 +1544,10 @@ mod tests {
             .collect();
         assert_eq!(facts, [(0x8000_0000, 0x4000_0000, 0x2000_0000)]);
 
-        let untagged = fdt.all_nodes().find(|node| node.id() == fdt.root_id()).unwrap();
+        let untagged = fdt
+            .all_nodes()
+            .find(|node| node.id() == fdt.root_id())
+            .unwrap();
         assert!(super::root_dma_windows(untagged, &|_| None).is_err());
     }
 }

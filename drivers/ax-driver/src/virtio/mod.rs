@@ -437,7 +437,8 @@ pub(super) fn require_direct_coherent_fdt_dma(
     info: &rdrive::register::FdtInfo<'_>,
     name: &str,
 ) -> Result<dma_api::DeviceDma, rdrive::probe::OnProbeError> {
-    let dma = crate::binding_resolver::fdt_device_dma(info, dma_api::DmaConstraints::new(u64::MAX))?;
+    let dma =
+        crate::binding_resolver::fdt_device_dma(info, dma_api::DmaConstraints::new(u64::MAX))?;
     require_direct_coherent_untranslated(&dma, name)?;
     Ok(dma)
 }
@@ -466,7 +467,8 @@ fn require_direct_coherent_untranslated(
     // aperture is insufficient even if some queue allocations happen to fit.
     let ram = crate::platform_dma::guest_ram_windows(name)?;
     for window in ram.windows() {
-        if !dma.translate_direct_range(window.phys_start(), window.len())
+        if !dma
+            .translate_direct_range(window.phys_start(), window.len())
             .is_ok_and(|addr| addr.as_u64() == window.phys_start().as_u64())
         {
             return Err(rdrive::probe::OnProbeError::other(alloc::format!(

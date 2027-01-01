@@ -288,7 +288,10 @@ mod tests {
         let offset_buf = IonHeapManager::new(DeviceDma::new(info, &OFFSET_BACKEND))
             .alloc_buffer(128, PAGE_SIZE_4K, IonHeapType::DmaCoherent)
             .unwrap();
-        assert_eq!(offset_buf.physical_addr(), Some(DmaPhysAddr::new(0x9000_0000)));
+        assert_eq!(
+            offset_buf.physical_addr(),
+            Some(DmaPhysAddr::new(0x9000_0000))
+        );
         assert_eq!(offset_buf.dma_addr().as_u64(), 0x1000_0000);
 
         let no_phys_buf = IonHeapManager::new(DeviceDma::new(info, &NO_PHYS_BACKEND))
@@ -299,10 +302,18 @@ mod tests {
 
         let manager = IonBufferManager::new();
         manager.register_buffer(offset_buf.clone()).unwrap();
-        assert!(manager.find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64).is_some());
+        assert!(
+            manager
+                .find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64)
+                .is_some()
+        );
         assert!(manager.find_by_dma_range(0x1000_0800, 128).is_some());
         assert!(manager.find_by_dma_range(0, 128).is_none());
-        assert!(manager.find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64 + 1).is_none());
+        assert!(
+            manager
+                .find_by_dma_range(0x1000_0000, PAGE_SIZE_4K as u64 + 1)
+                .is_none()
+        );
         assert!(manager.find_by_dma_range(0x1000_0f00, u64::MAX).is_none());
     }
 }

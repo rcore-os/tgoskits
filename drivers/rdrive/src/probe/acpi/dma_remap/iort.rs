@@ -7,11 +7,10 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
 
-use crate::probe::OnProbeError;
-
 use super::{
     DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u32, read_u64,
 };
+use crate::probe::OnProbeError;
 
 const IORT_HEADER_LEN: usize = 48;
 const NODE_HEADER_LEN: usize = 16;
@@ -192,31 +191,55 @@ impl IortTable {
             for mapping in &root.mappings {
                 // Reference validation ran before the table was published.
                 let target = &self.nodes[self.offset_to_index[&mapping.output_reference]];
-                let NodeKind::SmmuV3 { base_address, model, .. } = target.kind else {
+                let NodeKind::SmmuV3 {
+                    base_address,
+                    model,
+                    ..
+                } = target.kind
+                else {
                     continue;
                 };
                 if model != SMMU_V3_GENERIC_MODEL
-                    || !matches!(root.kind, NodeKind::PciRootComplex { address_bits: Some(1..=64), .. })
+                    || !matches!(
+                        root.kind,
+                        NodeKind::PciRootComplex {
+                            address_bits: Some(1..=64),
+                            ..
+                        }
+                    )
                     || selected.is_some_and(|prev| prev != (target.offset, base_address))
                 {
-                    return Err(OnProbeError::Unsupported("expected one generic PCI SMMUv3 with a known address limit"));
+                    return Err(OnProbeError::Unsupported(
+                        "expected one generic PCI SMMUv3 with a known address limit",
+                    ));
                 }
                 selected = Some((target.offset, base_address));
             }
         }
-        let Some((offset, base)) = selected else { return Ok(None) };
+        let Some((offset, base)) = selected else {
+            return Ok(None);
+        };
         if self.nodes.iter().any(|node| {
             !matches!(node.kind, NodeKind::PciRootComplex { .. })
-                && node.mappings.iter().any(|map| map.output_reference == offset)
+                && node
+                    .mappings
+                    .iter()
+                    .any(|map| map.output_reference == offset)
         }) {
-            return Err(OnProbeError::Unsupported("PCI SMMUv3 shares non-PCI streams or reserved memory mappings"));
+            return Err(OnProbeError::Unsupported(
+                "PCI SMMUv3 shares non-PCI streams or reserved memory mappings",
+            ));
         }
         Ok(Some(base))
     }
 
     pub(super) fn pci_root(&self, segment: u16) -> Option<(bool, Option<u8>)> {
         let index = *self.pci_segments.get(&u32::from(segment))?;
-        let NodeKind::PciRootComplex { coherent_dma, address_bits } = self.nodes[index].kind else {
+        let NodeKind::PciRootComplex {
+            coherent_dma,
+            address_bits,
+        } = self.nodes[index].kind
+        else {
             return None;
         };
         Some((coherent_dma, address_bits))
@@ -243,7 +266,12 @@ impl IortTable {
                 "PCI segment index does not reference root complex",
             ));
         };
-        self.match_mappings(&node.mappings, Some(u32::from(rid)), coherent_dma, address_bits)
+        self.match_mappings(
+            &node.mappings,
+            Some(u32::from(rid)),
+            coherent_dma,
+            address_bits,
+        )
     }
 
     /// Matches a normalized ACPI namespace path against `NAMED_COMPONENT` nodes.
@@ -426,7 +454,10 @@ fn parse_its_group(
     let array_len = count
         .checked_mul(4)
         .ok_or_else(|| DmaRemapError::new("IORT", "bounds", "ITS array overflow"))?;
-    if ITS_MIN_LEN.checked_add(array_len).is_none_or(|n| n > node_len) {
+    if ITS_MIN_LEN
+        .checked_add(array_len)
+        .is_none_or(|n| n > node_len)
+    {
         return Err(DmaRemapError::new(
             "IORT",
             "bounds",
@@ -851,9 +882,11 @@ fn map_id(mapping: IdMapping, input_id: u32) -> Option<u32> {
         return Some(mapping.output_base);
     }
     let end = mapping.input_base.checked_add(mapping.id_count)?;
-    (mapping.input_base..=end)
-        .contains(&input_id)
-        .then(|| mapping.output_base.checked_add(input_id - mapping.input_base))?
+    (mapping.input_base..=end).contains(&input_id).then(|| {
+        mapping
+            .output_base
+            .checked_add(input_id - mapping.input_base)
+    })?
 }
 
 fn smmu_match(

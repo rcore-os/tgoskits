@@ -79,7 +79,10 @@ fn iort_smmuv3_route_distinguishes_its_generic_model_and_redacts_debug() {
     let nc = iort_nc("\\_SB.DEV0", 40, &[iort_map(0, 0, 7, smmu_off, 1)]);
     let shared = sdt(b"IORT", &iort_body(&[&its, &smmu, &rc, &nc]));
     let shared = AcpiFixture::new(&[&shared]).system();
-    assert!(matches!(shared.pci_smmuv3_controller(), Err(OnProbeError::Unsupported(_))));
+    assert!(matches!(
+        shared.pci_smmuv3_controller(),
+        Err(OnProbeError::Unsupported(_))
+    ));
 
     // ITS-only RID and unlisted segment require no translation.
     assert_eq!(
@@ -109,13 +112,22 @@ fn iort_smmuv3_route_distinguishes_its_generic_model_and_redacts_debug() {
             address_bits: 40,
         }
     );
-    assert_eq!(system.pci_root_dma(0, None).unwrap(), (Some(true), Some((1 << 40) - 1)));
+    assert_eq!(
+        system.pci_root_dma(0, None).unwrap(),
+        (Some(true), Some((1 << 40) - 1))
+    );
     assert!(system.pci_root_dma(0, Some(false)).is_err());
     assert_eq!(system.pci_root_dma(1, None).unwrap(), (None, None));
     let resolve = || crate::probe::pci::acpi_iommu_route(&system, PciAddress::new(0, 1, 1, 0), &[]);
-    assert!(resolve().is_err(), "a table alone is not a registered provider");
+    assert!(
+        resolve().is_err(),
+        "a table alone is not a registered provider"
+    );
     let id = crate::DeviceId::new();
-    system.note_populated_resource(id, crate::probe::acpi::AcpiResourceAddress::memory(route.base_address));
+    system.note_populated_resource(
+        id,
+        crate::probe::acpi::AcpiResourceAddress::memory(route.base_address),
+    );
     let (bound, coherent) = resolve().unwrap().expect("must bind to SMMUv3");
     assert_eq!(bound.provider, id);
     assert_eq!(bound.stream_id.0, 0x2008);
@@ -151,7 +163,13 @@ fn iort_rejects_special_model_missing_addr_limit_and_bad_refs() {
     ));
 
     // Invalid flags, dangling reference, and range overflow fail parse.
-    assert!(parse_iort(&sdt(b"IORT", &iort_body(&[&iort_smmu_v3(0x905_0000, 0x6, 0, 2)]))).is_err());
+    assert!(
+        parse_iort(&sdt(
+            b"IORT",
+            &iort_body(&[&iort_smmu_v3(0x905_0000, 0x6, 0, 2)])
+        ))
+        .is_err()
+    );
     let bad_ref = iort_rc(1, 0, 1, 40, &[iort_map(0, 0, 0, 0x9000, 0)]);
     assert!(parse_iort(&sdt(b"IORT", &iort_body(&[&bad_ref]))).is_err());
     let its = iort_its_group(&[0]);
@@ -164,8 +182,18 @@ fn iort_named_component_and_dmar_scopes_match_selectively() {
     let smmu = iort_smmu_v3(0x0906_0000, 1, 0, 2);
     let nc = iort_nc(r"\_SB.ETH0", 36, &[iort_map(0, 0, 0x77, 48, 1)]);
     let parsed_iort = parse_iort(&sdt(b"IORT", &iort_body(&[&smmu, &nc]))).unwrap();
-    assert!(parsed_iort.match_device(&normalize_acpi_path(r"\_SB_.ETH0").unwrap()).unwrap().is_some());
-    assert!(parsed_iort.match_device(&normalize_acpi_path(r"\_SB.OTH0").unwrap()).unwrap().is_none());
+    assert!(
+        parsed_iort
+            .match_device(&normalize_acpi_path(r"\_SB_.ETH0").unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        parsed_iort
+            .match_device(&normalize_acpi_path(r"\_SB.OTH0").unwrap())
+            .unwrap()
+            .is_none()
+    );
 
     let drhd = dmar_drhd(
         0,
@@ -201,16 +229,29 @@ fn iort_named_component_and_dmar_scopes_match_selectively() {
     );
     assert!(
         parsed_dmar
-            .match_pci(PciAddress::new(0, 2, 0, 0), &[PciAddress::new(0, 2, 0, 0)], &[0])
+            .match_pci(
+                PciAddress::new(0, 2, 0, 0),
+                &[PciAddress::new(0, 2, 0, 0)],
+                &[0]
+            )
             .is_err()
     );
     assert!(
         parsed_dmar
-            .match_pci(PciAddress::new(1, 0, 3, 0), &[PciAddress::new(1, 0, 3, 0)], &[0])
+            .match_pci(
+                PciAddress::new(1, 0, 3, 0),
+                &[PciAddress::new(1, 0, 3, 0)],
+                &[0]
+            )
             .unwrap()
             .is_some()
     );
-    assert!(parsed_dmar.match_device(&normalize_acpi_path(r"\_SB_.I2C0").unwrap()).unwrap().is_some());
+    assert!(
+        parsed_dmar
+            .match_device(&normalize_acpi_path(r"\_SB_.I2C0").unwrap())
+            .unwrap()
+            .is_some()
+    );
 
     // Duplicate IORT and dangling ANDD must be rejected.
     let iort = sdt(b"IORT", &iort_body(&[]));
@@ -282,7 +323,10 @@ fn aligned(data: &[u8]) -> Vec<u64> {
 
 fn checksum(bytes: &mut [u8], at: usize) {
     bytes[at] = 0;
-    bytes[at] = bytes.iter().fold(0u8, |s, b| s.wrapping_add(*b)).wrapping_neg();
+    bytes[at] = bytes
+        .iter()
+        .fold(0u8, |s, b| s.wrapping_add(*b))
+        .wrapping_neg();
 }
 
 fn sdt(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {

@@ -492,7 +492,9 @@ impl DwMmc {
             return Err(err);
         }
 
-        self.idmac_ring.as_mut().ok_or(Error::UnsupportedCommand)?
+        self.idmac_ring
+            .as_mut()
+            .ok_or(Error::UnsupportedCommand)?
             .prepare(buffer_dma, transfer.byte_count.get())
     }
 

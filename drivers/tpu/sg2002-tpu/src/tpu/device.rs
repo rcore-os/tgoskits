@@ -529,11 +529,7 @@ unsafe impl Sync for Sg2002Tpu {}
 mod tests {
     extern crate std;
 
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-    };
+    use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use dma_api::{
         DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
@@ -617,7 +613,13 @@ mod tests {
         );
         let tpu_dma = DeviceDma::new(info, &OWNER_BACKEND);
         let foreign_dma = DeviceDma::new(info, &OWNER_BACKEND);
-        let tpu = unsafe { Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), tpu_dma.clone()) };
+        let tpu = unsafe {
+            Sg2002Tpu::with_dma(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                tpu_dma.clone(),
+            )
+        };
 
         let own_buf = IonHeapManager::new(tpu_dma)
             .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
@@ -650,15 +652,28 @@ mod tests {
         );
 
         let high_dma = DeviceDma::new(info, &HIGH_ADDR_BACKEND);
-        let high_tpu = unsafe { Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), high_dma.clone()) };
+        let high_tpu = unsafe {
+            Sg2002Tpu::with_dma(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                high_dma.clone(),
+            )
+        };
         let high_buf = IonHeapManager::new(high_dma)
             .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
             .unwrap();
-        assert_eq!(high_tpu.check_buffer(&high_buf), Err(TpuError::InvalidDmabuf));
+        assert_eq!(
+            high_tpu.check_buffer(&high_buf),
+            Err(TpuError::InvalidDmabuf)
+        );
 
         let unaligned_dma = DeviceDma::new(info, &UNALIGNED_BACKEND);
         let unaligned_tpu = unsafe {
-            Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), unaligned_dma.clone())
+            Sg2002Tpu::with_dma(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                unaligned_dma.clone(),
+            )
         };
         let unaligned_buf = IonHeapManager::new(unaligned_dma)
             .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)

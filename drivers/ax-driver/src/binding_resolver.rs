@@ -184,12 +184,7 @@ pub fn fdt_device_dma_for_active_node(
             active.path()
         )));
     }
-    fdt_device_dma_with_lookup(
-        active,
-        &rdrive::probe::fdt::by_phandle,
-        constraints,
-        None,
-    )
+    fdt_device_dma_with_lookup(active, &rdrive::probe::fdt::by_phandle, constraints, None)
 }
 
 /// Binds the proven direct DMA capability for an explicit requester node.
@@ -342,7 +337,9 @@ fn validate_fdt_direct_chain<'a>(
         }
         let flag = |name: &str| match node.as_node().get_property(name) {
             Some(property) if !property.data.is_empty() => Err(OnProbeError::other(format!(
-                "[{}] malformed boolean {name} on {}", requester.path(), node.path()
+                "[{}] malformed boolean {name} on {}",
+                requester.path(),
+                node.path()
             ))),
             property => Ok(property.is_some()),
         };
@@ -383,9 +380,7 @@ pub(crate) fn bind_direct_windows(
     // explicitly declared or supplied by the platform bus policy, and `ceiling`
     // only narrows those windows.
     unsafe { axklib::dma::bind_direct(windows, coherency, ceiling) }.map_err(|error| {
-        OnProbeError::other(format!(
-            "[{requester}] direct DMA binding failed: {error}"
-        ))
+        OnProbeError::other(format!("[{requester}] direct DMA binding failed: {error}"))
     })
 }
 
@@ -478,7 +473,12 @@ fn bind_windows(
     windows: dma_api::DirectWindows,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
     let constraints = window_constraint_ceiling(&windows);
-    bind_direct_windows(&info.node.path(), windows, DmaCoherency::Coherent, constraints)
+    bind_direct_windows(
+        &info.node.path(),
+        windows,
+        DmaCoherency::Coherent,
+        constraints,
+    )
 }
 
 /// What the device tree proves about coherency along one DMA path.
@@ -534,7 +534,12 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
             )));
         }
         coherent |= node.as_node().get_property("dma-coherent").is_some();
-        let Some(parent) = strict_dma_parent(&info.node.path(), &|phandle| info.get_by_phandle(phandle), node)? else {
+        let Some(parent) = strict_dma_parent(
+            &info.node.path(),
+            &|phandle| info.get_by_phandle(phandle),
+            node,
+        )?
+        else {
             break;
         };
         node = parent;
@@ -564,8 +569,8 @@ fn strict_dma_parent<'a>(
     let (Some(names), Some(cells)) = (names, cells) else {
         if names.is_some() || cells.is_some() {
             return Err(OnProbeError::other(format!(
-                "[{requester_path}] declares only one of interconnects / interconnect-names on {}, \
-                 so its DMA path cannot be established",
+                "[{requester_path}] declares only one of interconnects / interconnect-names on \
+                 {}, so its DMA path cannot be established",
                 node.path()
             )));
         }
@@ -1004,7 +1009,12 @@ mod dma_coherency_fdt_tests {
         let name = String::from(info.node.name());
         let full = super::fdt_device_dma(info, dma_api::DmaConstraints::new(u64::MAX))
             .map_err(|error| format!("{error}"))
-            .map(|dma| Some((dma.info().coherency(), dma.info().constraints().max_dma_addr)));
+            .map(|dma| {
+                Some((
+                    dma.info().coherency(),
+                    dma.info().constraints().max_dma_addr,
+                ))
+            });
         let narrowed = super::fdt_device_dma(info, dma_api::DmaConstraints::new(0x1fff))
             .map_err(|error| format!("{error}"))
             .map(|dma| Some(dma.info().constraints().max_dma_addr));
@@ -1209,7 +1219,7 @@ mod dma_coherency_fdt_tests {
         let find_direct = |name: &str| {
             direct_probes
                 .iter()
-                .find(|(node, _, _)| node == name)
+                .find(|(node, ..)| node == name)
                 .unwrap_or_else(|| panic!("missing direct DMA probe record for {name}"))
         };
         let (_, ok_full, ok_narrowed) = find_direct("direct-ok-dev");
@@ -1571,7 +1581,10 @@ mod dma_coherency_fdt_tests {
 
     fn direct_probe_device(name: &str) -> Node {
         let mut node = Node::new(name);
-        node.set_property(string_list_property("compatible", &["test,direct-dma-probe"]));
+        node.set_property(string_list_property(
+            "compatible",
+            &["test,direct-dma-probe"],
+        ));
         node
     }
 

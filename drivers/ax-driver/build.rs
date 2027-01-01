@@ -16,11 +16,22 @@ fn main() {
     // All consumers share the same endpoint binding code, even in a
     // single-driver build (e.g. only virtio-input, without virtio-net).
     println!("cargo::rustc-check-cfg=cfg(pci_dma)");
-    if has_feature("pci") && has_any_feature(&[
-        "net", "ahci", "arm-smmu-v3", "intel-hda", "intel-net", "nvme",
-        "realtek-rtl8125", "xhci-pci", "virtio-input", "virtio-gpu-base",
-        "virtio-socket", "virtio-snd",
-    ]) {
+    if has_feature("pci")
+        && has_any_feature(&[
+            "net",
+            "ahci",
+            "arm-smmu-v3",
+            "intel-hda",
+            "intel-net",
+            "nvme",
+            "realtek-rtl8125",
+            "xhci-pci",
+            "virtio-input",
+            "virtio-gpu-base",
+            "virtio-socket",
+            "virtio-snd",
+        ])
+    {
         enable_cfg_flag("pci_dma");
     }
 

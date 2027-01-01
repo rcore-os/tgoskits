@@ -112,125 +112,6 @@ fn dma_cache_range(op: ax_plat::mem::DCacheOp, addr: VirtAddr, size: usize) {
     ax_plat::mem::dcache_range(op, addr, size);
 }
 
-#[cfg(all(
-    feature = "paging",
-    not(all(feature = "host-test", not(target_os = "none")))
-))]
-fn prove_contiguous_wb_ram(addr: VirtAddr, size: usize) -> Option<PhysAddr> {
-    use ax_memory_addr::PAGE_SIZE_4K;
-
-    if size == 0 {
-        return None;
-    }
-    let va_start = addr.as_usize();
-    let va_end = va_start.checked_add(size)?;
-    let direct_offset = ax_plat::mem::phys_to_virt(PhysAddr::from_usize(0)).as_usize();
-    let pa_start = va_start.checked_sub(direct_offset)?;
-    let pa_end = pa_start.checked_add(size)?;
-    if !range_in_single_wb_ram_region(pa_start, pa_end) {
-        return None;
-    }
-    let last_offset = size - 1;
-    let pa_last = pa_start + last_offset;
-    let va_last = va_start + last_offset;
-    if ax_plat::mem::phys_to_virt(PhysAddr::from_usize(pa_start)) != addr
-        || ax_plat::mem::virt_to_phys(addr).as_usize() != pa_start
-        || ax_plat::mem::phys_to_virt(PhysAddr::from_usize(pa_last)).as_usize() != va_last
-        || ax_plat::mem::virt_to_phys(VirtAddr::from_usize(va_last)).as_usize() != pa_last
-    {
-        return None;
-    }
-    if !kernel_page_table_maps_wb_ram(va_start, va_end, pa_start, PAGE_SIZE_4K) {
-        return None;
-    }
-    Some(PhysAddr::from_usize(pa_start))
-}
-
-#[cfg(all(
-    feature = "paging",
-    not(all(feature = "host-test", not(target_os = "none")))
-))]
-fn range_in_single_wb_ram_region(pa_start: usize, pa_end: usize) -> bool {
-    use ax_plat::mem::MemRegionFlags;
-
-    ax_plat::mem::memory_regions().any(|region| {
-        let flags = region.flags;
-        let is_wb_ram = flags.contains(MemRegionFlags::READ | MemRegionFlags::WRITE)
-            && flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
-            && !flags.intersects(
-                MemRegionFlags::DEVICE | MemRegionFlags::UNCACHED | MemRegionFlags::NO_MAP,
-            );
-        if !is_wb_ram {
-            return false;
-        }
-        let region_start = region.paddr.as_usize();
-        let Some(region_end) = region_start.checked_add(region.size) else {
-            return false;
-        };
-        region_start <= pa_start && pa_end <= region_end
-    })
-}
-
-#[cfg(all(
-    feature = "paging",
-    not(all(feature = "host-test", not(target_os = "none")))
-))]
-fn kernel_page_table_maps_wb_ram(
-    va_start: usize,
-    va_end: usize,
-    pa_start: usize,
-    page_size: usize,
-) -> bool {
-    use ax_mm::paging::MappingFlags;
-
-    let mask = page_size - 1;
-    let page_start = va_start & !mask;
-    let Some(page_end) = va_end.checked_add(mask).map(|end| end & !mask) else {
-        return false;
-    };
-    let expected_pa_base = pa_start & !mask;
-    let Some(aspace) = ax_mm::kernel_aspace().try_lock_irqsave() else {
-        return false;
-    };
-    let mut cursor = page_start;
-    while cursor < page_end {
-        let va = VirtAddr::from_usize(cursor);
-        if !aspace.contains_range(va, page_size) {
-            return false;
-        }
-        let Ok(paddr) = aspace.translate(va) else {
-            return false;
-        };
-        let Ok((flags, leaf_size)) = aspace.mapping_attributes(va) else {
-            return false;
-        };
-        let offset = cursor - page_start;
-        if expected_pa_base.checked_add(offset) != Some(paddr.as_usize()) {
-            return false;
-        }
-        if !flags.contains(MappingFlags::READ | MappingFlags::WRITE)
-            || flags.intersects(
-                MappingFlags::DEVICE
-                    | MappingFlags::UNCACHED
-                    | MappingFlags::EXECUTE
-                    | MappingFlags::USER,
-            )
-        {
-            return false;
-        }
-        let step = if leaf_size >= page_size && leaf_size.is_power_of_two() {
-            leaf_size - (cursor & (leaf_size - 1))
-        } else {
-            page_size
-        };
-        let Some(next) = cursor.checked_add(step) else {
-            return false;
-        };
-        cursor = next;
-    }
-    true
-}
-
 /// Non-cacheable DMA backing whose only owner is the lease the kernel produced.
 ///
 /// The wrapper adds no attribute of its own. The run it reports was already converted by
@@ -442,4 +323,123 @@ impl_trait! {
             ax_plat::cpu::resolve_cpu_index(hardware_id)
         }
     }
+}
+
+#[cfg(all(
+    feature = "paging",
+    not(all(feature = "host-test", not(target_os = "none")))
+))]
+fn prove_contiguous_wb_ram(addr: VirtAddr, size: usize) -> Option<PhysAddr> {
+    use ax_memory_addr::PAGE_SIZE_4K;
+
+    if size == 0 || !ax_mm::kernel_aspace_initialized() {
+        return None;
+    }
+    let va_start = addr.as_usize();
+    let va_end = va_start.checked_add(size)?;
+    let direct_offset = ax_plat::mem::phys_to_virt(PhysAddr::from_usize(0)).as_usize();
+    let pa_start = va_start.checked_sub(direct_offset)?;
+    let pa_end = pa_start.checked_add(size)?;
+    if !range_in_single_wb_ram_region(pa_start, pa_end) {
+        return None;
+    }
+    let last_offset = size - 1;
+    let pa_last = pa_start + last_offset;
+    let va_last = va_start + last_offset;
+    if ax_plat::mem::phys_to_virt(PhysAddr::from_usize(pa_start)) != addr
+        || ax_plat::mem::virt_to_phys(addr).as_usize() != pa_start
+        || ax_plat::mem::phys_to_virt(PhysAddr::from_usize(pa_last)).as_usize() != va_last
+        || ax_plat::mem::virt_to_phys(VirtAddr::from_usize(va_last)).as_usize() != pa_last
+    {
+        return None;
+    }
+    if !kernel_page_table_maps_wb_ram(va_start, va_end, pa_start, PAGE_SIZE_4K) {
+        return None;
+    }
+    Some(PhysAddr::from_usize(pa_start))
+}
+
+#[cfg(all(
+    feature = "paging",
+    not(all(feature = "host-test", not(target_os = "none")))
+))]
+fn range_in_single_wb_ram_region(pa_start: usize, pa_end: usize) -> bool {
+    use ax_plat::mem::MemRegionFlags;
+
+    ax_plat::mem::memory_regions().any(|region| {
+        let flags = region.flags;
+        let is_wb_ram = flags.contains(MemRegionFlags::READ | MemRegionFlags::WRITE)
+            && flags.intersects(MemRegionFlags::FREE | MemRegionFlags::RECLAIMABLE)
+            && !flags.intersects(
+                MemRegionFlags::DEVICE | MemRegionFlags::UNCACHED | MemRegionFlags::NO_MAP,
+            );
+        if !is_wb_ram {
+            return false;
+        }
+        let region_start = region.paddr.as_usize();
+        let Some(region_end) = region_start.checked_add(region.size) else {
+            return false;
+        };
+        region_start <= pa_start && pa_end <= region_end
+    })
+}
+
+#[cfg(all(
+    feature = "paging",
+    not(all(feature = "host-test", not(target_os = "none")))
+))]
+fn kernel_page_table_maps_wb_ram(
+    va_start: usize,
+    va_end: usize,
+    pa_start: usize,
+    page_size: usize,
+) -> bool {
+    use ax_mm::paging::MappingFlags;
+
+    let mask = page_size - 1;
+    let page_start = va_start & !mask;
+    let Some(page_end) = va_end.checked_add(mask).map(|end| end & !mask) else {
+        return false;
+    };
+    let expected_pa_base = pa_start & !mask;
+    let Some(aspace) = ax_mm::kernel_aspace().try_lock_irqsave() else {
+        return false;
+    };
+    let mut cursor = page_start;
+    while cursor < page_end {
+        let va = VirtAddr::from_usize(cursor);
+        if !aspace.contains_range(va, page_size) {
+            return false;
+        }
+        let Ok(paddr) = aspace.translate(va) else {
+            return false;
+        };
+        let Ok((flags, leaf_size)) = aspace.mapping_attributes(va) else {
+            return false;
+        };
+        let offset = cursor - page_start;
+        if expected_pa_base.checked_add(offset) != Some(paddr.as_usize()) {
+            return false;
+        }
+        if !flags.contains(MappingFlags::READ | MappingFlags::WRITE)
+            || flags.intersects(
+                MappingFlags::DEVICE
+                    | MappingFlags::UNCACHED
+                    | MappingFlags::EXECUTE
+                    | MappingFlags::USER,
+            )
+        {
+            return false;
+        }
+        let step = if leaf_size >= page_size && leaf_size.is_power_of_two() {
+            leaf_size - (cursor & (leaf_size - 1))
+        } else {
+            page_size
+        };
+        let Some(next) = cursor.checked_add(step) else {
+            return false;
+        };
+        cursor = next;
+    }
+    true
 }

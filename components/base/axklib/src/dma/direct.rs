@@ -50,7 +50,10 @@ use dma_api::{
 };
 use mbarrier::mb;
 
-use super::{DirectPagePlan, placement::{boundary_period, normalized_align}};
+use super::{
+    DirectPagePlan,
+    placement::{boundary_period, normalized_align},
+};
 use crate::{KlibError, KlibResult};
 
 /// Owner of one non-cacheable CPU mapping of DMA backing pages.
@@ -281,7 +284,6 @@ impl DmaCache for DirectDma {
     fn cache_ops(&self) -> Option<&dyn CacheOps> {
         crate::klib::dma_has_cache_maintenance().then_some(self)
     }
-
 }
 
 impl CacheOps for DirectDma {
@@ -532,21 +534,19 @@ fn empty_handle(layout: Layout) -> DmaAllocHandle {
 
 /// Acquire one canonical NC run, then validate its device-specific translation
 /// before publishing either address.
-fn allocate_nc(
-    layout: Layout,
-    plan: &DirectPagePlan<'_>,
-) -> Result<DmaAllocHandle, DmaError> {
+fn allocate_nc(layout: Layout, plan: &DirectPagePlan<'_>) -> Result<DmaAllocHandle, DmaError> {
     // The record is reserved before the platform installs the mapping: no
     // allocation may fail after that point, because losing the record would leave
     // an extent that no release path can find.
     let mut record: Box<MaybeUninit<CoherentMapping>> =
         Box::try_new_uninit().map_err(|_| DmaError::NoMemory)?;
-    let owner = ax_alloc::allocate_from_candidates(|| plan.page_requests(), |request| {
-        match crate::klib::dma_alloc_non_cacheable(request) {
+    let owner = ax_alloc::allocate_from_candidates(
+        || plan.page_requests(),
+        |request| match crate::klib::dma_alloc_non_cacheable(request) {
             Err(KlibError::NoMemory) => None,
             result => Some(result),
-        }
-    })
+        },
+    )
     .ok_or(DmaError::NoMemory)?
     .map_err(non_cacheable_error)?;
     let segment = owner.segment();
@@ -951,5 +951,4 @@ mod tests {
         ])
         .unwrap()
     }
-
 }

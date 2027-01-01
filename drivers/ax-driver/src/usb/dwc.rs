@@ -479,7 +479,8 @@ fn dma_requester_node<'a>(
     if let Some(flag) = info.node.as_node().get_property("linux,sysdev_is_parent") {
         if !flag.data.is_empty() {
             return Err(OnProbeError::other(format!(
-                "[{}] invalid linux,sysdev_is_parent flag", info.node.path()
+                "[{}] invalid linux,sysdev_is_parent flag",
+                info.node.path()
             )));
         }
         return info.node.parent().ok_or_else(|| {
@@ -494,11 +495,7 @@ fn dma_requester_node<'a>(
 
 /// Reads DWC3 `GHWPARAMS0.AWIDTH` from mapped controller registers and converts
 /// it to an inclusive DMA address ceiling.
-fn read_dwc3_dma_mask(
-    ctrl: NonNull<u8>,
-    reg: RegFixed,
-    path: &str,
-) -> Result<u64, OnProbeError> {
+fn read_dwc3_dma_mask(ctrl: NonNull<u8>, reg: RegFixed, path: &str) -> Result<u64, OnProbeError> {
     let min_bytes = DWC3_GHWPARAMS0_OFFSET + core::mem::size_of::<u32>();
     // Page padding is not part of the controller's register window.
     let mapped_bytes = reg.size.unwrap_or(0);
@@ -536,7 +533,10 @@ mod tests {
 
     #[test]
     fn dwc3_dma_mask_from_awidth_validates_range() {
-        assert_eq!(dwc3_dma_mask_from_awidth(32, "/usb").unwrap(), u32::MAX as u64);
+        assert_eq!(
+            dwc3_dma_mask_from_awidth(32, "/usb").unwrap(),
+            u32::MAX as u64
+        );
         assert_eq!(
             dwc3_dma_mask_from_awidth(40, "/usb").unwrap(),
             (1_u64 << 40) - 1

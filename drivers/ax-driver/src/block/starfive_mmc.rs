@@ -63,10 +63,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mmio_base = iomap(address as usize, mmio_size as usize)?;
 
     let mut host = unsafe { Jh7110DwMmc::new(mmio_base, profile.host_config) };
-    let dma = crate::fdt_device_dma(
-        info,
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    )?;
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let block_config = starfive_block_config(&dma);
     host.inner_mut().configure_dma(dma).map_err(|err| {
         OnProbeError::other(format!(

@@ -15,7 +15,10 @@ use rdif_iommu::{
     StreamId,
 };
 use rdrive::{
-    probe::{OnProbeError, acpi::{AcpiResourceAddress, ProbeAcpi}},
+    probe::{
+        OnProbeError,
+        acpi::{AcpiResourceAddress, ProbeAcpi},
+    },
     register::{ProbeFdt, ProbeKind, ProbeLevel, ProbePriority},
 };
 
@@ -217,10 +220,14 @@ fn probe_smmu_node(
 
 fn probe_acpi_smmu(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let system = probe.info().root;
-    let base = system.pci_smmuv3_controller()?.ok_or(OnProbeError::NotMatch)?;
+    let base = system
+        .pci_smmuv3_controller()?
+        .ok_or(OnProbeError::NotMatch)?;
     let resource = AcpiResourceAddress::memory(base);
     if system.resource_address_to_device_id(resource).is_some() {
-        return Err(OnProbeError::other("IORT SMMUv3 register range is already claimed"));
+        return Err(OnProbeError::other(
+            "IORT SMMUv3 register range is already claimed",
+        ));
     }
     probe.register_root_resource_device(resource, init_controller(base)?);
     Ok(())
@@ -234,7 +241,8 @@ fn init_controller(base: u64) -> Result<Iommu, OnProbeError> {
     }
 
     let start = usize::try_from(base)
-        .ok().filter(|start| start.is_multiple_of(PAGE_SIZE_4K) && start.checked_add(0x2_0000).is_some())
+        .ok()
+        .filter(|start| start.is_multiple_of(PAGE_SIZE_4K) && start.checked_add(0x2_0000).is_some())
         .ok_or_else(|| OnProbeError::other("invalid SMMUv3 MMIO range"))?;
     let mmio = crate::mmio::iomap(start, 0x2_0000)?;
     // SAFETY: serial boot probing owns the firmware-described register range

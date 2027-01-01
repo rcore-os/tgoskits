@@ -157,10 +157,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
              CRU rate"
         );
     }
-    let dma = crate::fdt_device_dma(
-        info,
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    )?;
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let block_config = BlockConfig::dma("rockchip-dwmmc", 0, &dma)
         .with_max_blocks_per_request(IDMAC_MAX_BLOCKS)
         .with_max_segment_size(IDMAC_MAX_TRANSFER_SIZE);

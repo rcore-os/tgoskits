@@ -34,13 +34,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     // `Xhci::new` reads `HCCPARAMS1.AC64` and narrows to 32-bit when required.
     let dma = crate::fdt_device_dma(probe.info(), dma_api::DmaConstraints::new(u64::MAX))?;
-    let host = crab_usb::USBHost::new_xhci(mmio, dma, usb_runtime())
-        .map_err(|err| {
-            OnProbeError::other(format!(
-                "failed to create xHCI host for [{}]: {err}",
-                node_name
-            ))
-        })?;
+    let host = crab_usb::USBHost::new_xhci(mmio, dma, usb_runtime()).map_err(|err| {
+        OnProbeError::other(format!(
+            "failed to create xHCI host for [{}]: {err}",
+            node_name
+        ))
+    })?;
 
     let irq = probe.register_usb_host(DRIVER_NAME, host)?;
     info!(

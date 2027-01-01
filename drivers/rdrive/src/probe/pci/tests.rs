@@ -276,13 +276,8 @@ fn probe_reports_the_enumerating_root_identity() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let endpoints: Vec<_> = enumerate_observing_functions(
-        &mut guard,
-        None,
-        |_| false,
-        |_| {},
-    )
-    .collect();
+    let endpoints: Vec<_> =
+        enumerate_observing_functions(&mut guard, None, |_| false, |_| {}).collect();
     assert_eq!(
         endpoints.len(),
         2,
@@ -342,14 +337,9 @@ fn probe_reports_no_fdt_identity_for_non_fdt_root() {
 
     let (_owner, mut enumerator) = enumerator_for(descriptor);
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let endpoint = enumerate_observing_functions(
-        &mut guard,
-        None,
-        |_| false,
-        |_| {},
-    )
-    .next()
-    .expect("the fixture exposes at least one endpoint");
+    let endpoint = enumerate_observing_functions(&mut guard, None, |_| false, |_| {})
+        .next()
+        .expect("the fixture exposes at least one endpoint");
 
     enumerator
         .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, false, None)
@@ -422,20 +412,18 @@ impl Controller for NestedBridges {
 
 #[test]
 fn bridge_path_tracks_multi_hop_and_skips_empty_sibling() {
-    let owner = DeviceOwner::new(Descriptor::new(), PcieController::new(NestedBridges::default()));
+    let owner = DeviceOwner::new(
+        Descriptor::new(),
+        PcieController::new(NestedBridges::default()),
+    );
     let mut enumerator = PcieEnumterator {
         ctrl: owner.weak().unwrap(),
         probed: BTreeMap::new(),
         direct: None,
     };
     let mut guard = enumerator.ctrl.lock().unwrap();
-    let endpoints: Vec<_> = enumerate_observing_functions(
-        &mut guard,
-        None,
-        |_| false,
-        |_| {},
-    )
-    .collect();
+    let endpoints: Vec<_> =
+        enumerate_observing_functions(&mut guard, None, |_| false, |_| {}).collect();
     assert_eq!(endpoints.len(), 2);
     let deep = &endpoints[0];
     let sibling = &endpoints[1];
@@ -445,16 +433,11 @@ fn bridge_path_tracks_multi_hop_and_skips_empty_sibling() {
         [PciAddress::new(0, 0, 2, 0), PciAddress::new(0, 2, 0, 0)]
     );
     assert_eq!(sibling.endpoint.address(), PciAddress::new(0, 2, 1, 0));
-    assert_eq!(
-        sibling.bridges,
-        [PciAddress::new(0, 0, 2, 0)]
-    );
+    assert_eq!(sibling.bridges, [PciAddress::new(0, 0, 2, 0)]);
     let mut bad = endpoints.into_iter().next().unwrap();
     bad.bridges.pop();
     assert!(
-        enumerator
-            .probe_one(bad, &[], true, false, None)
-            .is_err(),
+        enumerator.probe_one(bad, &[], true, false, None).is_err(),
         "mismatched bridge depth and path length must be refused"
     );
 }
@@ -517,10 +500,13 @@ fn enumeration_preserves_segment_and_root_bus() {
     });
     controller.set_segment(3);
     controller.set_bus_range(0x10, 0x1f);
-    let endpoints: Vec<_> = enumerate_observing_functions(&mut controller, None, |_| false, |_| {})
-        .collect();
+    let endpoints: Vec<_> =
+        enumerate_observing_functions(&mut controller, None, |_| false, |_| {}).collect();
     assert_eq!(endpoints.len(), 1);
-    assert_eq!(endpoints[0].endpoint.address(), PciAddress::new(3, 0x11, 0, 0));
+    assert_eq!(
+        endpoints[0].endpoint.address(),
+        PciAddress::new(3, 0x11, 0, 0)
+    );
     assert_eq!(endpoints[0].bridge_depth, 1);
     assert_eq!(endpoints[0].bridges, [PciAddress::new(3, 0x10, 1, 0)]);
 }

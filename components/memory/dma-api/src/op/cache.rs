@@ -202,18 +202,35 @@ mod tests {
         let device = NonNull::from(&mut bounce).cast::<u8>();
         // SAFETY: The arrays stay live and disjoint throughout these simulated
         // handoffs. No actual device is started, so the CPU can inspect them.
-        let mapping = unsafe {
-            DmaMapHandle::new(cpu, DmaAddr::from(0x1000), layout, Some(device))
-        };
+        let mapping =
+            unsafe { DmaMapHandle::new(cpu, DmaAddr::from(0x1000), layout, Some(device)) };
         // SAFETY: This mock allocation borrows the CPU array only after all
         // uses of its temporary mapping; the mock owns no release record.
         unsafe {
-            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::ToDevice, DmaCoherency::NonCoherent);
+            cache.sync_map_for_device(
+                &mapping,
+                1,
+                2,
+                DmaDirection::ToDevice,
+                DmaCoherency::NonCoherent,
+            );
             assert_eq!(device.cast::<[u8; 4]>().read(), [0, 2, 3, 0]);
             cpu.add(1).write(9);
-            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::FromDevice, DmaCoherency::NonCoherent);
+            cache.sync_map_for_device(
+                &mapping,
+                1,
+                2,
+                DmaDirection::FromDevice,
+                DmaCoherency::NonCoherent,
+            );
             assert_eq!(device.cast::<[u8; 4]>().read(), [0, 2, 3, 0]);
-            cache.sync_map_for_device(&mapping, 1, 2, DmaDirection::Bidirectional, DmaCoherency::Coherent);
+            cache.sync_map_for_device(
+                &mapping,
+                1,
+                2,
+                DmaDirection::Bidirectional,
+                DmaCoherency::Coherent,
+            );
             assert_eq!(device.cast::<[u8; 4]>().read(), [0, 9, 3, 0]);
             let owned = DmaAllocHandle::new(cpu, cpu, DmaAddr::from(0x2000), layout);
             cache.sync_alloc_for_device(&owned, 1, 2, DmaDirection::FromDevice);
@@ -245,15 +262,21 @@ mod tests {
 
     impl CacheOps for RecordingCache {
         unsafe fn flush(&self, addr: NonNull<u8>, size: usize) {
-            self.ops.borrow_mut().push(("flush", addr.as_ptr() as usize, size));
+            self.ops
+                .borrow_mut()
+                .push(("flush", addr.as_ptr() as usize, size));
         }
 
         unsafe fn invalidate(&self, addr: NonNull<u8>, size: usize) {
-            self.ops.borrow_mut().push(("invalidate", addr.as_ptr() as usize, size));
+            self.ops
+                .borrow_mut()
+                .push(("invalidate", addr.as_ptr() as usize, size));
         }
 
         unsafe fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
-            self.ops.borrow_mut().push(("flush_invalidate", addr.as_ptr() as usize, size));
+            self.ops
+                .borrow_mut()
+                .push(("flush_invalidate", addr.as_ptr() as usize, size));
         }
     }
 }

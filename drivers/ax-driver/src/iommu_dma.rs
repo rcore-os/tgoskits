@@ -606,7 +606,11 @@ impl IommuDma {
     /// Maps one MSI target page. The returned lease keeps the translation and
     /// its IOVA reservation alive until the PCI interrupt lease is dropped.
     #[cfg(feature = "arm-smmu-v3")]
-    pub(crate) fn map_mmio_page(self: &Arc<Self>, physical: u64, dma_mask: u64) -> Result<MsiMapping, DmaError> {
+    pub(crate) fn map_mmio_page(
+        self: &Arc<Self>,
+        physical: u64,
+        dma_mask: u64,
+    ) -> Result<MsiMapping, DmaError> {
         let page = physical & !(PAGE_SIZE as u64 - 1);
         let iova = self.reserve(
             PAGE_SIZE,

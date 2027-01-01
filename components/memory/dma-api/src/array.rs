@@ -783,7 +783,10 @@ mod tests {
         );
         let offset_dma = DeviceDma::new(info, &WITH_OFFSET);
         let offset_array = offset_dma.coherent_array_zero::<u8>(64).unwrap();
-        assert_eq!(offset_array.physical_addr(), Some(DmaPhysAddr::new(0x8000_0000)));
+        assert_eq!(
+            offset_array.physical_addr(),
+            Some(DmaPhysAddr::new(0x8000_0000))
+        );
         assert_eq!(offset_array.dma_addr(), DmaAddr::from(0x4000_0000));
 
         let unknown_dma = DeviceDma::new(info, &NO_PHYS);

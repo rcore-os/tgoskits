@@ -157,11 +157,7 @@ fn parse_reg_window(node: NodeType<'_>) -> Result<(u64, u64), &'static str> {
     Ok((base, size))
 }
 
-fn read_cell_width(
-    node: NodeType<'_>,
-    property: &str,
-    default: u32,
-) -> Result<u32, &'static str> {
+fn read_cell_width(node: NodeType<'_>, property: &str, default: u32) -> Result<u32, &'static str> {
     let Some(prop) = node.as_node().get_property(property) else {
         return Ok(default);
     };
@@ -183,7 +179,9 @@ fn validate_reg_window(
     if base % core::mem::size_of::<u64>() as u64 != 0 {
         return Err("ccache reg base is not 8-byte aligned");
     }
-    let end = base.checked_add(size).ok_or("ccache reg window overflows")?;
+    let end = base
+        .checked_add(size)
+        .ok_or("ccache reg window overflows")?;
     for descriptor in memory_map {
         if descriptor.mapping.cache() != Some(MemoryCache::Normal) {
             continue;
@@ -249,8 +247,10 @@ fn flush_virtual_range(controller: CcacheController, start_va: usize, size: usiz
         let pa = someboot::mem::try_virt_to_phys(current_va as *const u8)
             .expect("sifive-ccache: DMA buffer outside boot RAM") as u64;
         let chunk = remaining.min(PAGE_SIZE_4K - current_va % PAGE_SIZE_4K);
-        assert!(is_cacheable_phys_range(pa, chunk as u64, memory_map),
-            "sifive-ccache: DMA buffer outside normal RAM");
+        assert!(
+            is_cacheable_phys_range(pa, chunk as u64, memory_map),
+            "sifive-ccache: DMA buffer outside normal RAM"
+        );
         flush_phys_lines(controller.base_va, controller.line_size, pa, chunk as u64);
         current_va = current_va
             .checked_add(chunk)

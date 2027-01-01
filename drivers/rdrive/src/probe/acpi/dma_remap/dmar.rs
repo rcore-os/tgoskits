@@ -6,9 +6,7 @@
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
-use super::{
-    DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u64,
-};
+use super::{DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u64};
 use crate::probe::pci::PciAddress;
 
 const DMAR_HEADER_LEN: usize = 48;
@@ -199,9 +197,13 @@ pub(super) fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, DmaRemapError> {
             .ok_or_else(|| DmaRemapError::new("DMAR", "bounds", "invalid subtable length"))?;
 
         match sub_type {
-            TYPE_DRHD => {
-                parse_drhd(bytes, offset, end, &mut table.drhds, &mut include_all_segments)?
-            }
+            TYPE_DRHD => parse_drhd(
+                bytes,
+                offset,
+                end,
+                &mut table.drhds,
+                &mut include_all_segments,
+            )?,
             TYPE_RMRR => parse_rmrr(bytes, offset, end, &mut rmrr_ns_refs)?,
             TYPE_ATSR => parse_flagged_scopes(bytes, offset, end, ATSR_MIN_LEN, ATSR_ALL_PORTS)?,
             TYPE_RHSA => parse_rhsa(bytes, offset, end)?,
@@ -221,7 +223,8 @@ pub(super) fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, DmaRemapError> {
 
     for drhd in &table.drhds {
         for scope in &drhd.scopes {
-            if scope.scope_type == SCOPE_NAMESPACE && !table.andds.contains_key(&scope.enumeration_id)
+            if scope.scope_type == SCOPE_NAMESPACE
+                && !table.andds.contains_key(&scope.enumeration_id)
             {
                 return Err(DmaRemapError::new(
                     "DMAR",
@@ -255,7 +258,11 @@ fn parse_drhd(
     }
     let flags = read_u8("DMAR", bytes, offset + 4)?;
     if flags & !DRHD_INCLUDE_PCI_ALL != 0 {
-        return Err(DmaRemapError::new("DMAR", "flags", "DRHD reserved flag set"));
+        return Err(DmaRemapError::new(
+            "DMAR",
+            "flags",
+            "DRHD reserved flag set",
+        ));
     }
     if read_u8("DMAR", bytes, offset + 5)? >= 64 {
         return Err(DmaRemapError::new(
@@ -326,7 +333,11 @@ fn parse_flagged_scopes(
     allowed_flags: u8,
 ) -> Result<(), DmaRemapError> {
     if end - offset < min_len {
-        return Err(DmaRemapError::new("DMAR", "truncated", "subtable truncated"));
+        return Err(DmaRemapError::new(
+            "DMAR",
+            "truncated",
+            "subtable truncated",
+        ));
     }
     if allowed_flags != 0 && read_u8("DMAR", bytes, offset + 4)? & !allowed_flags != 0 {
         return Err(DmaRemapError::new(

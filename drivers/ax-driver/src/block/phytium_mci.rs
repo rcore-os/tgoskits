@@ -65,10 +65,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         );
         return Ok(());
     }
-    let dma = crate::fdt_device_dma(
-        info,
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    )?;
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let block_config = phytium_block_config(&dma);
     host.configure_dma(dma).map_err(|err| {
         OnProbeError::other(format!("phytium-mci IDMAC configuration failed: {err:?}"))

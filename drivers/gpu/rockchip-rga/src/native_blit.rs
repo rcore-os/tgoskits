@@ -699,7 +699,10 @@ mod tests {
         // SAFETY: this model batch was never submitted to hardware.
         unsafe { native.retire_batch(batch, Some(start_err)) };
         assert!(native.pool.is_closed());
-        assert_eq!(native.retirement_primary_error, Some(BlitError::Hardware(0x0010)));
+        assert_eq!(
+            native.retirement_primary_error,
+            Some(BlitError::Hardware(0x0010))
+        );
         assert_eq!(owner.stats().active_leases, 1);
         assert_eq!(owner.stats().retired_batches, 0);
         assert_eq!(storage.to_cpu_syncs(), 0);

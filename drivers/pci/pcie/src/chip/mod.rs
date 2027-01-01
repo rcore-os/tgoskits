@@ -148,13 +148,34 @@ mod tests {
         };
         let size = ConfigSpaceLayout::Ecam.window_size(0x1f - 0x10);
 
-        assert_eq!(window.dword_offset(size, PciAddress::new(2, 0x10, 3, 0), 0), Some(0x1_8000));
-        assert_eq!(window.dword_offset(size, PciAddress::new(2, 0x1f, 0, 0), 0x104), Some(0xf0_0104));
-        assert_eq!(window.dword_offset(size, PciAddress::new(2, 0x0f, 0, 0), 0), None);
-        assert_eq!(window.dword_offset(size, PciAddress::new(2, 0x20, 0, 0), 0), None);
-        assert_eq!(window.dword_offset(size, PciAddress::new(0, 0x10, 0, 0), 0), None);
-        assert_eq!(window.dword_offset(size, PciAddress::new(2, 0x10, 0, 0), 2), None);
-        assert_eq!(window.dword_offset(0x10_0000, PciAddress::new(2, 0x11, 0, 0), 0), None);
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(2, 0x10, 3, 0), 0),
+            Some(0x1_8000)
+        );
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(2, 0x1f, 0, 0), 0x104),
+            Some(0xf0_0104)
+        );
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(2, 0x0f, 0, 0), 0),
+            None
+        );
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(2, 0x20, 0, 0), 0),
+            None
+        );
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(0, 0x10, 0, 0), 0),
+            None
+        );
+        assert_eq!(
+            window.dword_offset(size, PciAddress::new(2, 0x10, 0, 0), 2),
+            None
+        );
+        assert_eq!(
+            window.dword_offset(0x10_0000, PciAddress::new(2, 0x11, 0, 0), 0),
+            None
+        );
     }
 
     #[test]
@@ -168,18 +189,34 @@ mod tests {
         let full_size = ConfigSpaceLayout::Loongson.window_size(0x21 - 0x20);
         let root_only_size = ConfigSpaceLayout::Loongson.window_size(0);
 
-        assert_eq!(window.dword_offset(full_size, PciAddress::new(3, 0x20, 3, 0), 0), Some(0x1800));
+        assert_eq!(
+            window.dword_offset(full_size, PciAddress::new(3, 0x20, 3, 0), 0),
+            Some(0x1800)
+        );
         assert_eq!(
             window.dword_offset(full_size, PciAddress::new(3, 0x21, 3, 0), 0x104),
             Some(0x1101_1804)
         );
-        assert_eq!(window.dword_offset(full_size, PciAddress::new(3, 0x20, 9, 1), 0), None);
-        assert!(window.dword_offset(full_size, PciAddress::new(3, 0x21, 9, 1), 0).is_some());
+        assert_eq!(
+            window.dword_offset(full_size, PciAddress::new(3, 0x20, 9, 1), 0),
+            None
+        );
+        assert!(
+            window
+                .dword_offset(full_size, PciAddress::new(3, 0x21, 9, 1), 0)
+                .is_some()
+        );
         assert_eq!(
             window.dword_offset(root_only_size, PciAddress::new(3, 0x21, 0, 0), 0),
             None
         );
-        assert_eq!(window.dword_offset(full_size, PciAddress::new(3, 0x1f, 0, 0), 0), None);
-        assert_eq!(window.dword_offset(full_size, PciAddress::new(0, 0x20, 0, 0), 0), None);
+        assert_eq!(
+            window.dword_offset(full_size, PciAddress::new(3, 0x1f, 0, 0), 0),
+            None
+        );
+        assert_eq!(
+            window.dword_offset(full_size, PciAddress::new(0, 0x20, 0, 0), 0),
+            None
+        );
     }
 }

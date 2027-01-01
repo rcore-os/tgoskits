@@ -35,7 +35,9 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let (info, plat_dev) = probe.into_parts();
     let mut registered = false;
     for region in info.root.pci_ecam_regions() {
-        let (cca, _) = info.root.pci_root_dma(region.segment_group, region.dma_coherent)?;
+        let (cca, _) = info
+            .root
+            .pci_root_dma(region.segment_group, region.dma_coherent)?;
         let dma_coherent = matches!(
             crate::binding_resolver::dma_coherency_from_acpi_cca(cca)?,
             dma_api::DmaCoherency::Coherent
@@ -80,8 +82,7 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
             dma_coherent,
         );
         log::info!(
-            "registered ACPI PCI configuration window: segment={} buses={}..={} \
-             layout={:?}",
+            "registered ACPI PCI configuration window: segment={} buses={}..={} layout={:?}",
             region.segment_group,
             region.bus_start,
             region.bus_end,

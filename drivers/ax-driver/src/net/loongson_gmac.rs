@@ -477,7 +477,10 @@ impl core::fmt::Display for GmacError {
         match self {
             Self::DmaResetTimeout => write!(f, "DMA reset timed out"),
             Self::DmaAlloc { name, error } => {
-                write!(f, "failed to allocate coherent DMA memory for {name}: {error}")
+                write!(
+                    f,
+                    "failed to allocate coherent DMA memory for {name}: {error}"
+                )
             }
             Self::DmaAddressTooHigh { name, addr } => {
                 write!(f, "{name} above 32-bit DMA window: {addr:#x}")
@@ -554,9 +557,7 @@ impl GmacNet {
         );
 
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(
-                regs, storage,
-            ))),
+            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(regs, storage))),
             irq_state: Arc::new(GmacIrqState::new()),
             mac_address,
         })
@@ -1409,7 +1410,10 @@ mod tests {
 
     #[test]
     fn checked_dma_range32_rejects_end_above_32bit() {
-        assert_eq!(checked_dma_range32(0xffff_f000, 0x1000, "ok").unwrap(), 0xffff_f000);
+        assert_eq!(
+            checked_dma_range32(0xffff_f000, 0x1000, "ok").unwrap(),
+            0xffff_f000
+        );
         assert!(checked_dma_range32(0xffff_f800, 0x1000, "straddle").is_err());
         assert!(checked_dma_range32(0x1_0000_0000, 0x1000, "high").is_err());
         assert!(checked_dma_range32(0x1000, 0, "empty").is_err());

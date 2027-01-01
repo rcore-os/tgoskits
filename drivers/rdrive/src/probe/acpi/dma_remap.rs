@@ -101,9 +101,15 @@ impl UnsupportedTable {
     fn unsupported_message(self) -> &'static str {
         match self {
             Self::Ivrs => "ACPI IVRS table is present, but AMD-Vi routing is not supported",
-            Self::Viot => "ACPI VIOT table is present, but VirtIO IOMMU ACPI routing is not supported",
-            Self::Rimt => "ACPI RIMT table is present, but RISC-V IOMMU ACPI routing is not supported",
-            Self::Iovt => "ACPI IOVT table is present, but LoongArch IOMMU ACPI routing is not supported",
+            Self::Viot => {
+                "ACPI VIOT table is present, but VirtIO IOMMU ACPI routing is not supported"
+            }
+            Self::Rimt => {
+                "ACPI RIMT table is present, but RISC-V IOMMU ACPI routing is not supported"
+            }
+            Self::Iovt => {
+                "ACPI IOVT table is present, but LoongArch IOMMU ACPI routing is not supported"
+            }
         }
     }
 }
@@ -149,19 +155,29 @@ impl System {
     /// for endpoints whose mappings lead only to an interrupt translator.
     /// The second result is the inclusive address limit, if declared.
     pub fn pci_root_dma(
-        &self, segment: u16, cca: Option<bool>,
+        &self,
+        segment: u16,
+        cca: Option<bool>,
     ) -> Result<(Option<bool>, Option<u64>), OnProbeError> {
-        let tables = self.dma_remap.as_ref()
+        let tables = self
+            .dma_remap
+            .as_ref()
             .map_err(|err| OnProbeError::other(format!("ACPI DMA remapping: {err}")))?;
         let Some((coherent, bits)) = tables.iort.as_ref().and_then(|t| t.pci_root(segment)) else {
             return Ok((cca, None));
         };
         if cca.is_some_and(|value| value != coherent) {
-            return Err(OnProbeError::other(format!("PCI segment {segment}: _CCA conflicts with IORT coherency")));
+            return Err(OnProbeError::other(format!(
+                "PCI segment {segment}: _CCA conflicts with IORT coherency"
+            )));
         }
         let limit = match bits {
             Some(width @ 1..=64) => Some(u64::MAX >> (64 - width)),
-            Some(_) => return Err(OnProbeError::other(format!("PCI segment {segment}: invalid IORT DMA address width"))),
+            Some(_) => {
+                return Err(OnProbeError::other(format!(
+                    "PCI segment {segment}: invalid IORT DMA address width"
+                )));
+            }
             None => None,
         };
         Ok((Some(coherent), limit))
@@ -192,11 +208,17 @@ impl System {
     /// Finds the single generic controller that can be claimed exclusively
     /// for PCI. This authorizes discovery, not bypass or stream attachment.
     pub fn pci_smmuv3_controller(&self) -> Result<Option<u64>, OnProbeError> {
-        let remap = self.dma_remap.as_ref()
+        let remap = self
+            .dma_remap
+            .as_ref()
             .map_err(|err| OnProbeError::other(format!("ACPI DMA remapping: {err}")))?;
-        let Some(iort) = &remap.iort else { return Ok(None) };
+        let Some(iort) = &remap.iort else {
+            return Ok(None);
+        };
         if remap.dmar.is_some() || !remap.unsupported.is_empty() {
-            return Err(OnProbeError::Unsupported("cannot claim an IORT controller alongside other remappers"));
+            return Err(OnProbeError::Unsupported(
+                "cannot claim an IORT controller alongside other remappers",
+            ));
         }
         iort.pci_controller()
     }
@@ -316,7 +338,11 @@ pub(super) fn parse_tables(
         match signature {
             [b'F', b'A', b'C', b'P'] => {
                 if fadt_seen {
-                    return Err(DmaRemapError::new("FADT", "duplicate", "multiple fixed tables"));
+                    return Err(DmaRemapError::new(
+                        "FADT",
+                        "duplicate",
+                        "multiple fixed tables",
+                    ));
                 }
                 fadt_seen = true;
                 let oem = with_validated_sdt("FADT", phys_address, handler, |bytes| {
@@ -368,10 +394,10 @@ pub(super) fn parse_tables(
 fn validate_root(handler: &AcpiHandler) -> Result<([u8; 6], [u8; 8]), DmaRemapError> {
     // SAFETY: System retains the same permanent RSDP mapping used to
     // construct AcpiTables. The ACPI library checks a fixed 20 or 36 bytes.
-    let rsdp = unsafe {
-        PhysicalMapping::<_, Rsdp>::new(handler.root.rsdp, size_of::<Rsdp>(), handler)
-    };
-    rsdp.validate().map_err(|_| DmaRemapError::new("RSDP", "header", "invalid root pointer"))?;
+    let rsdp =
+        unsafe { PhysicalMapping::<_, Rsdp>::new(handler.root.rsdp, size_of::<Rsdp>(), handler) };
+    rsdp.validate()
+        .map_err(|_| DmaRemapError::new("RSDP", "header", "invalid root pointer"))?;
     let (address, signature, stride) = if rsdp.revision() > 1 && rsdp.xsdt_address() != 0 {
         let address = usize::try_from(rsdp.xsdt_address())
             .map_err(|_| DmaRemapError::new("XSDT", "header", "root address too large"))?;
@@ -380,8 +406,14 @@ fn validate_root(handler: &AcpiHandler) -> Result<([u8; 6], [u8; 8]), DmaRemapEr
         (rsdp.rsdt_address() as usize, b"RSDT", 4)
     };
     with_validated_sdt("RSDT/XSDT", address, handler, |bytes| {
-        if !bytes.starts_with(signature) || !(bytes.len() - size_of::<SdtHeader>()).is_multiple_of(stride) {
-            return Err(DmaRemapError::new("RSDT/XSDT", "header", "invalid table directory"));
+        if !bytes.starts_with(signature)
+            || !(bytes.len() - size_of::<SdtHeader>()).is_multiple_of(stride)
+        {
+            return Err(DmaRemapError::new(
+                "RSDT/XSDT",
+                "header",
+                "invalid table directory",
+            ));
         }
         Ok(table_oem(bytes))
     })
@@ -406,7 +438,10 @@ fn to_smmuv3_route(
         ));
     }
     if matched.model != SMMU_V3_GENERIC_MODEL {
-        warn!("PCI {address}: unsupported IORT SMMUv3 model {}", matched.model);
+        warn!(
+            "PCI {address}: unsupported IORT SMMUv3 model {}",
+            matched.model
+        );
         return Err(OnProbeError::Unsupported(
             "ACPI IORT SMMUv3 model is not supported by the generic stage-1 backend",
         ));
@@ -423,7 +458,10 @@ fn to_smmuv3_route(
     }
     if matched.base_address == 0
         || matched.base_address & 0xfff != 0
-        || matched.base_address.checked_add(SMMU_V3_MMIO_SIZE).is_none()
+        || matched
+            .base_address
+            .checked_add(SMMU_V3_MMIO_SIZE)
+            .is_none()
     {
         return Err(OnProbeError::other(format!(
             "PCI {address}: invalid IORT SMMUv3 register window"
@@ -489,7 +527,10 @@ fn select_route(
         return Ok(AcpiDmaRoute::Iort(matched));
     }
     if let Some(&table) = unsupported.first() {
-        warn!("{requester}: blocked by present ACPI {} table", table.name());
+        warn!(
+            "{requester}: blocked by present ACPI {} table",
+            table.name()
+        );
         return Err(OnProbeError::Unsupported(table.unsupported_message()));
     }
     Ok(AcpiDmaRoute::NotTranslated)
@@ -535,7 +576,8 @@ fn with_validated_sdt<T>(
         unsafe { PhysicalMapping::<_, SdtHeader>::new(phys_address, header_len, handler) };
     let length = header_map.length as usize;
     drop(header_map);
-    if !(header_len..=16 * 1024 * 1024).contains(&length) || phys_address.checked_add(length).is_none()
+    if !(header_len..=16 * 1024 * 1024).contains(&length)
+        || phys_address.checked_add(length).is_none()
     {
         return Err(DmaRemapError::new(table, "header", "invalid SDT length"));
     }
@@ -545,7 +587,11 @@ fn with_validated_sdt<T>(
     // SAFETY: `mapping` covers `length` initialized bytes with byte alignment.
     let bytes = unsafe { core::slice::from_raw_parts(mapping.as_ptr(), length) };
     if bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0 {
-        return Err(DmaRemapError::new(table, "checksum", "invalid ACPI checksum"));
+        return Err(DmaRemapError::new(
+            table,
+            "checksum",
+            "invalid ACPI checksum",
+        ));
     }
     parse(bytes)
 }

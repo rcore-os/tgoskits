@@ -1,19 +1,25 @@
-use alloc::{collections::BTreeMap, collections::BTreeSet, string::String, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec,
+    vec::Vec,
+};
 use core::str::FromStr;
 
 use acpi::aml::{
     Interpreter,
-    namespace::AmlName,
-    namespace::NamespaceLevelKind,
+    namespace::{AmlName, NamespaceLevelKind},
     object::Object,
 };
 use ax_sync::RawSpinLock;
 
-use super::super::{
-    AcpiDmaConfig, AcpiDmaRange, AcpiHandler, AcpiInfo, AcpiPciEcam, AcpiRoot, AcpiRouting,
-    ConfigSpaceLayout, System, read_pci_namespace,
+use super::{
+    super::{
+        AcpiDmaConfig, AcpiDmaRange, AcpiHandler, AcpiInfo, AcpiPciEcam, AcpiRoot, AcpiRouting,
+        ConfigSpaceLayout, System, read_pci_namespace,
+    },
+    test_fixed_registers,
 };
-use super::test_fixed_registers;
 use crate::probe::pci::PciAddress;
 
 fn append_addr_space(
@@ -128,7 +134,11 @@ fn add_device(interpreter: &Interpreter<AcpiHandler>, path: &str) -> AmlName {
 
 fn set_obj(interpreter: &Interpreter<AcpiHandler>, parent: &AmlName, child: &str, obj: Object) {
     let full = AmlName::from_str(child).unwrap().resolve(parent).unwrap();
-    interpreter.namespace.lock().insert(full, obj.wrap()).unwrap();
+    interpreter
+        .namespace
+        .lock()
+        .insert(full, obj.wrap())
+        .unwrap();
 }
 
 fn new_interpreter() -> (AcpiHandler, Interpreter<AcpiHandler>) {
@@ -190,7 +200,10 @@ fn disabled_aml_reports_unloaded_without_using_mcfg() {
         coherent: None,
         aml_loaded: false,
     };
-    assert_eq!(info_for(&system, "\\_SB.DEV0").dma_config().unwrap(), expected);
+    assert_eq!(
+        info_for(&system, "\\_SB.DEV0").dma_config().unwrap(),
+        expected
+    );
     assert_eq!(
         system
             .pci_dma_config(PciAddress::new(0, 0, 1, 0), &[])
@@ -243,7 +256,9 @@ fn dma_decodes_word_dword_qword_and_extended_address_spaces() {
     let (handler, interpreter) = new_interpreter();
     let dev = add_device(&interpreter, "\\_SB.DMA0");
     let mut dma = Vec::new();
-    append_addr_space(&mut dma, 0x08, 2, 0, 0x0c, 0, 0, 0x1000, 0x1fff, 0x0100, 0x1000);
+    append_addr_space(
+        &mut dma, 0x08, 2, 0, 0x0c, 0, 0, 0x1000, 0x1fff, 0x0100, 0x1000,
+    );
     append_addr_space(
         &mut dma,
         0x07,
@@ -321,7 +336,19 @@ fn dma_decodes_word_dword_qword_and_extended_address_spaces() {
 #[test]
 fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
     let mut consumer = Vec::new();
-    append_addr_space(&mut consumer, 0x0a, 8, 0, 0x0d, 0, 0, 0x1000, 0x1fff, 0, 0x1000);
+    append_addr_space(
+        &mut consumer,
+        0x0a,
+        8,
+        0,
+        0x0d,
+        0,
+        0,
+        0x1000,
+        0x1fff,
+        0,
+        0x1000,
+    );
     finish_template(&mut consumer, false);
 
     let mut type_translated = Vec::new();
@@ -341,7 +368,19 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
     finish_template(&mut type_translated, false);
 
     let mut non_fixed = Vec::new();
-    append_addr_space(&mut non_fixed, 0x0a, 8, 0, 0x04, 0, 0, 0x1000, 0x1fff, 0, 0x1000);
+    append_addr_space(
+        &mut non_fixed,
+        0x0a,
+        8,
+        0,
+        0x04,
+        0,
+        0,
+        0x1000,
+        0x1fff,
+        0,
+        0x1000,
+    );
     finish_template(&mut non_fixed, false);
 
     let mut reserved_type = Vec::new();
@@ -365,7 +404,19 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
     finish_template(&mut zero_len, false);
 
     let mut bad_len = Vec::new();
-    append_addr_space(&mut bad_len, 0x0a, 8, 0, 0x0c, 0, 0, 0x1000, 0x1fff, 0, 0x2000);
+    append_addr_space(
+        &mut bad_len,
+        0x0a,
+        8,
+        0,
+        0x0c,
+        0,
+        0,
+        0x1000,
+        0x1fff,
+        0,
+        0x2000,
+    );
     finish_template(&mut bad_len, false);
 
     let mut tra_overflow = Vec::new();
@@ -447,7 +498,12 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
 
     let (handler, interpreter) = new_interpreter();
     let dev = add_device(&interpreter, "\\_SB.BAD2");
-    set_obj(&interpreter, &dev, "_CCA", Object::String(String::from("yes")));
+    set_obj(
+        &interpreter,
+        &dev,
+        "_CCA",
+        Object::String(String::from("yes")),
+    );
     let system = system_from_interpreter(handler, interpreter);
     assert!(info_for(&system, "\\_SB.BAD2").dma_config().is_err());
 }
@@ -457,11 +513,21 @@ fn pci_dma_config_matches_segment_root_bus_and_bridge_path() {
     let (handler, interpreter) = new_interpreter();
 
     let pci0 = add_device(&interpreter, "\\_SB.PCI0");
-    set_obj(&interpreter, &pci0, "_HID", Object::String(String::from("PNP0A08")));
+    set_obj(
+        &interpreter,
+        &pci0,
+        "_HID",
+        Object::String(String::from("PNP0A08")),
+    );
     set_obj(&interpreter, &pci0, "_SEG", Object::Integer(0));
     set_obj(&interpreter, &pci0, "_BBN", Object::Integer(0));
     set_obj(&interpreter, &pci0, "_CCA", Object::Integer(1));
-    set_obj(&interpreter, &pci0, "_CRS", Object::Buffer(bus_range_crs(0, 0x7f)));
+    set_obj(
+        &interpreter,
+        &pci0,
+        "_CRS",
+        Object::Buffer(bus_range_crs(0, 0x7f)),
+    );
     set_obj(
         &interpreter,
         &pci0,
@@ -490,11 +556,21 @@ fn pci_dma_config_matches_segment_root_bus_and_bridge_path() {
     );
 
     let pci1 = add_device(&interpreter, "\\_SB.PCI1");
-    set_obj(&interpreter, &pci1, "_HID", Object::String(String::from("PNP0A08")));
+    set_obj(
+        &interpreter,
+        &pci1,
+        "_HID",
+        Object::String(String::from("PNP0A08")),
+    );
     set_obj(&interpreter, &pci1, "_SEG", Object::Integer(0));
     set_obj(&interpreter, &pci1, "_BBN", Object::Integer(0x80));
     set_obj(&interpreter, &pci1, "_CCA", Object::Integer(0));
-    set_obj(&interpreter, &pci1, "_CRS", Object::Buffer(bus_range_crs(0x80, 0xff)));
+    set_obj(
+        &interpreter,
+        &pci1,
+        "_CRS",
+        Object::Buffer(bus_range_crs(0x80, 0xff)),
+    );
     set_obj(
         &interpreter,
         &pci1,
@@ -503,10 +579,20 @@ fn pci_dma_config_matches_segment_root_bus_and_bridge_path() {
     );
 
     let pci2 = add_device(&interpreter, "\\_SB.PCI2");
-    set_obj(&interpreter, &pci2, "_HID", Object::String(String::from("PNP0A08")));
+    set_obj(
+        &interpreter,
+        &pci2,
+        "_HID",
+        Object::String(String::from("PNP0A08")),
+    );
     set_obj(&interpreter, &pci2, "_SEG", Object::Integer(1));
     set_obj(&interpreter, &pci2, "_BBN", Object::Integer(0));
-    set_obj(&interpreter, &pci2, "_CRS", Object::Buffer(bus_range_crs(0, 0x0f)));
+    set_obj(
+        &interpreter,
+        &pci2,
+        "_CRS",
+        Object::Buffer(bus_range_crs(0, 0x0f)),
+    );
     set_obj(
         &interpreter,
         &pci2,

@@ -359,8 +359,8 @@ fn chain_parent_checked<'a>(
 ) -> Result<Option<NodeType<'a>>, OnProbeError> {
     if node.as_node().get_property("iommus").is_some() {
         return Err(OnProbeError::other(format!(
-            "[{}] declares iommus, so its DMA addresses are translated by an IOMMU instead of \
-             the windows this reader proves",
+            "[{}] declares iommus, so its DMA addresses are translated by an IOMMU instead of the \
+             windows this reader proves",
             node.path()
         )));
     }
@@ -438,8 +438,8 @@ fn verify_root_iommu_bypass<'a>(
     match map.route(rid) {
         Ok(None) => Ok(()),
         Ok(Some(target)) => Err(OnProbeError::other(format!(
-            "[{}] iommu-map routes PCI endpoint {address} (RID {rid:#06x}) to stream \
-             {:#x}, contradicting direct DMA",
+            "[{}] iommu-map routes PCI endpoint {address} (RID {rid:#06x}) to stream {:#x}, \
+             contradicting direct DMA",
             root.path(),
             target.stream_id
         ))),
@@ -634,12 +634,8 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            super::verify_endpoint_coherency("/pcie/dev", None, true, false).is_ok()
-        );
-        assert!(
-            super::verify_endpoint_coherency("/pcie/dev", None, true, true).is_err()
-        );
+        assert!(super::verify_endpoint_coherency("/pcie/dev", None, true, false).is_ok());
+        assert!(super::verify_endpoint_coherency("/pcie/dev", None, true, true).is_err());
     }
 
     #[test]
@@ -665,7 +661,10 @@ mod tests {
             &mut fdt,
             root_id,
             "bridge@1,0",
-            vec![config_reg(0, 1, 0), u32_cells("dma-ranges", &[0, 0, 0, 0, 0])],
+            vec![
+                config_reg(0, 1, 0),
+                u32_cells("dma-ranges", &[0, 0, 0, 0, 0]),
+            ],
         );
         let root = fdt.all_nodes().find(|node| node.id() == root_id).unwrap();
         assert!(
@@ -725,9 +724,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            super::validate_route_coherency("/pcie/dev", None, None, true).is_err()
-        );
+        assert!(super::validate_route_coherency("/pcie/dev", None, None, true).is_err());
         assert_eq!(
             super::validate_route_coherency(
                 "/pcie/dev",
@@ -803,9 +800,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            super::declared_coherency_for_route(pci_node, pci, &by_phandle).is_ok()
-        );
+        assert!(super::declared_coherency_for_route(pci_node, pci, &by_phandle).is_ok());
 
         let bridge = add(
             &mut fdt,
@@ -832,12 +827,7 @@ mod tests {
 
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
-        let pci = add(
-            &mut fdt,
-            root,
-            "pci@0",
-            vec![u32_cells("iommus", &[7, 0])],
-        );
+        let pci = add(&mut fdt, root, "pci@0", vec![u32_cells("iommus", &[7, 0])]);
         let pci_node = fdt.all_nodes().find(|n| n.id() == pci).unwrap();
         assert!(
             super::require_direct_chain_for_route(

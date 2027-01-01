@@ -180,9 +180,11 @@ static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
 #[cfg(feature = "arm-smmu-v3")]
 fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
     let address = info.address;
-    let route = info.iommu.ok_or_else(|| OnProbeError::other(format!(
+    let route = info.iommu.ok_or_else(|| {
+        OnProbeError::other(format!(
             "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
-        )))?;
+        ))
+    })?;
     // Resolve the live binding before taking the record lock, so revalidating a
     // published record never nests another registry lookup inside it.
     let domain = bound_domain(address)?;

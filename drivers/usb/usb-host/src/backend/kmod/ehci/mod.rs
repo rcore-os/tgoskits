@@ -1951,8 +1951,8 @@ mod tests {
 
     use super::{
         AsyncSchedule, ControlTdPlan, EHCI_DMA_MASK, EhciEventHandler, EhciPortStatus,
-        EhciRegisters, FRINDEX, PERIODIC_UNLINK_SAFE_UFRAMES, QtdPid, QtdToken,
-        QueueHead, QueueTransferDescriptor, TransferWakeups, USBINTR, USBINTR_ASYNC_ADVANCE,
+        EhciRegisters, FRINDEX, PERIODIC_UNLINK_SAFE_UFRAMES, QtdPid, QtdToken, QueueHead,
+        QueueTransferDescriptor, TransferWakeups, USBINTR, USBINTR_ASYNC_ADVANCE,
         USBINTR_PORT_CHANGE, USBINTR_USBERRINT, USBINTR_USBINT, USBSTS, USBSTS_USBINT,
         UnlinkBoundary, build_control_td_plan, split_bulk_lengths,
     };
