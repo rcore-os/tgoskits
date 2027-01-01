@@ -81,10 +81,9 @@ mod tests {
     use self::std::alloc::{alloc, dealloc};
     use super::{IonHeapManager, IonHeapType};
 
-    struct TestDma;
-
-    static TEST_DMA: TestDma = TestDma;
-    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    struct TestDma {
+        releases: AtomicUsize,
+    }
 
     unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
@@ -118,7 +117,7 @@ mod tests {
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            RELEASES.fetch_add(1, Ordering::SeqCst);
+            self.releases.fetch_add(1, Ordering::SeqCst);
             // SAFETY: the handle retains the original allocation and layout.
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
             Ok(())
@@ -147,7 +146,10 @@ mod tests {
 
     #[test]
     fn ion_buffer_preserves_size_address_and_last_arc_release() {
-        RELEASES.store(0, Ordering::SeqCst);
+        static TEST_DMA: TestDma = TestDma {
+            releases: AtomicUsize::new(0),
+        };
+        TEST_DMA.releases.store(0, Ordering::SeqCst);
         let dma = DeviceDma::new(
             dma_api::DmaDeviceInfo::new(
                 dma_api::DmaDomainId::Direct,
@@ -175,13 +177,16 @@ mod tests {
 
         let mmap_owner = buffer.clone();
         drop(buffer);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+        assert_eq!(TEST_DMA.releases.load(Ordering::SeqCst), 0);
         drop(mmap_owner);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(TEST_DMA.releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn ion_buffer_reports_only_its_owning_device_dma() {
+        static TEST_DMA: TestDma = TestDma {
+            releases: AtomicUsize::new(0),
+        };
         let info = dma_api::DmaDeviceInfo::new(
             dma_api::DmaDomainId::Direct,
             dma_api::DmaCoherency::NonCoherent,

@@ -228,8 +228,8 @@ pub(super) fn run_dmabuf(
         // alignment and only integer fields. Never borrow shared DMA memory.
         let desc = unsafe { desc_base.add(i as usize).read_volatile() };
 
-        let bd_num = (desc.num_bd & 0xFFFF) as u32;
-        let tdma_num = (desc.num_gdma & 0xFFFF) as u32;
+        let bd_num = desc.num_bd & 0xFFFF;
+        let tdma_num = desc.num_gdma & 0xFFFF;
         let bd_offset = desc.offset_bd;
         let tdma_offset = desc.offset_gdma;
 
