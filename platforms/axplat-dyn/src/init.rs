@@ -19,6 +19,7 @@ impl InitIf for Initialization {
         // probes start: `rdrive` already holds the device tree here, and no
         // device can ask for DMA until probing begins.
         crate::drivers::install_builtin_direct_dma();
+        crate::drivers::install_builtin_bus_dma();
         #[cfg(all(feature = "rtc", target_arch = "loongarch64"))]
         crate::generic_timer::try_init_epoch_offset_from_firmware();
     }
