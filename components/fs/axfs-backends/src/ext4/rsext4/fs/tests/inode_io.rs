@@ -163,3 +163,72 @@ fn require_observed_boundary() {
         probe.observations = 0;
     });
 }
+
+#[test]
+fn image_backing_reads_through_data_handle_preserve_timestamps() {
+    use ax_fs_ng::file::{FileDataHandle, OpenOptions};
+
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
+        let (_filesystem, root, _) = super::sync_policy::background_mount();
+        let location = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let cached = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        cached.write_at(b"disk!".as_slice(), 0).unwrap();
+        // Seed an old access time so the user-read assertion below is
+        // deterministic under the same-second read-access dedup.
+        cached
+            .location()
+            .entry()
+            .as_file()
+            .unwrap()
+            .record_read_access(core::time::Duration::from_secs(100))
+            .unwrap();
+        let before = cached
+            .location()
+            .entry()
+            .as_file()
+            .unwrap()
+            .metadata()
+            .unwrap();
+
+        // Loop/image block-device backing reads are pure storage I/O: the
+        // data handle must not record read access on the backing inode.
+        let data = FileDataHandle::from_prepared_backing(&cached).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(data.read_at(&mut bytes, 0), Ok(5));
+        drop(data);
+        let after_storage = cached
+            .location()
+            .entry()
+            .as_file()
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(after_storage.atime, before.atime);
+        assert_eq!(after_storage.mtime, before.mtime);
+        assert_eq!(after_storage.ctime, before.ctime);
+
+        // A user read still records the access through the rsext4 override.
+        assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(5));
+        let after_user = cached
+            .location()
+            .entry()
+            .as_file()
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_ne!(after_user.atime, before.atime);
+    });
+}

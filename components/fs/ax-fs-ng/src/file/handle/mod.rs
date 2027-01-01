@@ -330,8 +330,12 @@ impl File {
 
     /// Reads at an explicit offset with the access accounting of [Self::read].
     pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
-        self.read_at(dst, offset)
+        let read = self.read_at(dst, offset)?;
+        // Unread, no write: only record a read access when bytes were served.
+        if read > 0 {
+            self.access_flags.fetch_or(1, Ordering::AcqRel);
+        }
+        Ok(read)
     }
 
     /// Reads data from the current position, advancing the cursor.
@@ -451,6 +455,9 @@ impl Drop for File {
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let read = flags & 1 != 0;
             let written = flags & 2 != 0;
+            // Close-time timestamps are explicit updates (persistence.rs:106:
+            // read->close must move atime into the close-time window), so the
+            // drop update bypasses the same-second read-access dedup.
             let result = self.inner.location().with_metadata_transaction(|tx| {
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Pure reads update only `atime`; writes update
@@ -1394,6 +1401,22 @@ mod tests {
         ));
         assert_eq!(file.read_at(&mut actual[..], 0).unwrap(), payload.len());
         assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn drop_skips_atime_when_the_read_served_no_bytes() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())));
+        let updates = node.recorded_updates.clone();
+        let location = node.into_location();
+        let reader = File::new(FileBackend::new_direct(location), FileFlags::READ);
+        let mut buf = [0u8; 2];
+        assert_eq!(reader.read(&mut buf[..]).unwrap(), 0);
+        drop(reader);
+        assert!(updates.lock().unwrap().is_empty());
     }
 
     #[test]

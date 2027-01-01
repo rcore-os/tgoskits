@@ -181,6 +181,20 @@ impl FileBackend {
         }
     }
 
+    /// Reads data at `offset` without recording read access.
+    ///
+    /// Storage-class consumers ([`super::FileDataHandle`], loop/image
+    /// block-device backing reads) perform pure storage I/O and must not
+    /// touch atime; user-facing handles keep the recording in [Self::read_at].
+    pub fn read_at_storage(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cached) => cached.read_at_storage(dst, offset),
+            Self::Direct(location) => Self::read_direct(location, dst, offset),
+            Self::OpenedRegular { operations, .. } => Self::read_direct(operations, dst, offset),
+            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
+        }
+    }
+
     fn read_direct(
         io: &dyn OpenedFileIo,
         mut dst: impl Write + IoBufMut,

@@ -276,6 +276,25 @@ fn record_read_access_applies_the_supplied_atime_without_touching_ctime() {
 }
 
 #[test]
+fn record_read_access_skips_a_same_second_rewrite() {
+    let (filesystem, _) = test_filesystem(false);
+    let filesystem = Arc::new(filesystem);
+    let input = super::read::create_inode(&filesystem, b"input", b"hello");
+    let base = core::time::Duration::from_secs(1_234_567);
+    let same_second = core::time::Duration::new(1_234_567, 987_654_321);
+
+    input.record_read_access(base).unwrap();
+    let first = input.metadata().unwrap();
+    assert_eq!(first.atime, FileTime::from_duration_saturating(base));
+
+    input.record_read_access(same_second).unwrap();
+    let after = input.metadata().unwrap();
+    assert_eq!(after.atime, first.atime);
+    assert_eq!(after.mtime, first.mtime);
+    assert_eq!(after.ctime, first.ctime);
+}
+
+#[test]
 fn cached_metadata_observes_committed_changes_and_open_unlinked_lifetime() {
     let (filesystem, _) = test_filesystem(false);
     let filesystem = Arc::new(filesystem);

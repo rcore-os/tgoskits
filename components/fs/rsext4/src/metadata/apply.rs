@@ -1,6 +1,8 @@
 //! Filesystem-side metadata application helpers.
 
-use super::{Ext4DtimeUpdate, Ext4InodeMetadataUpdate, Ext4MetadataReason};
+use super::{
+    Ext4DtimeUpdate, Ext4InodeMetadataUpdate, Ext4MetadataReason, time::resolve_time_spec,
+};
 use crate::{
     blockdev::{BlockIo, Jbd2Dev},
     bmalloc::InodeNumber,
@@ -131,6 +133,16 @@ impl Ext4FileSystem {
     ) -> Ext4Result<()> {
         let inode = self.get_inode_by_num(device, inode_num)?;
         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
+            return Ok(());
+        }
+        // Same-second dedup: a read-access touch never rewrites an access
+        // time that already sits in the requested second. This is the only
+        // frequency control applied here; Linux's relatime/atime_needs_update
+        // policy is a documented known difference.
+        let mut now_cache = None;
+        if let Some(resolved) = resolve_time_spec(device, atime, &mut now_cache)?
+            && inode.atime_ts(self.inode_disk_size()).sec == resolved.sec
+        {
             return Ok(());
         }
 
