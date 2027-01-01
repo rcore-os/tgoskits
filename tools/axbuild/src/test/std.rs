@@ -61,18 +61,12 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rknpu"],
     },
-    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    // Probe adapters and the input IRQ action share a host binary. Block
+    // and network protocol tests live in the portable frontend packages.
     PackageFeatureProfile {
-        name: "host-test+virtio-blk",
+        name: "host-test+virtio-blk+virtio-net+virtio-input",
         no_default_features: false,
-        features: &["host-test", "virtio-blk"],
-    },
-    // Exercises the VirtIO network consumer and its protocol
-    // tests.
-    PackageFeatureProfile {
-        name: "host-test+virtio-net",
-        no_default_features: false,
-        features: &["host-test", "virtio-net"],
+        features: &["host-test", "virtio-blk", "virtio-net", "virtio-input"],
     },
 ];
 
