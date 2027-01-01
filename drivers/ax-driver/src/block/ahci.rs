@@ -97,7 +97,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let config = fdt_profile(info);
     let name = format!("ahci-fdt-{}-{address:x}", info.node.name());
     let mmio = map_mmio(address, size)?;
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u64::MAX),
     )?;

@@ -63,7 +63,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mmio_base = iomap(address as usize, mmio_size as usize)?;
 
     let mut host = unsafe { Jh7110DwMmc::new(mmio_base, profile.host_config) };
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
     )?;

@@ -164,11 +164,9 @@ const DMA_INT_ENABLE: u32 = DMA_INT_NORMAL
     | DMA_INT_TX_STOPPED
     | DMA_INT_TX_COMPLETED;
 const HW_DMA_MASK_32: u64 = u32::MAX as u64;
-// The LS2K1000 board memory map used here stays below 4 GiB, while the TLSF
-// allocator backend does not implement the special dma32 allocation path.
-// Use the normal DMA allocation path and still reject addresses the GMAC cannot
-// encode before writing descriptors.
-const QUEUE_DMA_MASK: u64 = u64::MAX;
+// LS2K1000 GMAC descriptors only encode 32-bit DMA addresses; keep queue
+// advertisement aligned with the hardware limit.
+const QUEUE_DMA_MASK: u64 = HW_DMA_MASK_32;
 const MDIO_TIMEOUT: usize = 100_000;
 const DMA_RESET_TIMEOUT: usize = 1_000_000;
 const QUEUE_ID: NetQueueId = NetQueueId::new(0);
@@ -1195,10 +1193,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     })?;
     let binding_info = gmac_binding_info(&info)?;
     let irq_source_count = binding_info.irq_sources().len();
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
-        &info,
-        dma_api::DmaConstraints::new(u64::MAX),
-    )?;
+    let dma = crate::fdt_device_dma(&info, dma_api::DmaConstraints::new(HW_DMA_MASK_32))?;
     plat_dev.register_net_with_info(DEVICE_NAME, dev, dma, binding_info)?;
     info!(
         "registered {DEVICE_NAME} network device: irq_sources={irq_source_count}, \

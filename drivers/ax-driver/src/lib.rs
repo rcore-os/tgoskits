@@ -60,36 +60,7 @@ mod binding_resolver;
 
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
-/// `dma-ranges` window composition for the two requesters that own it.
-///
-/// The VirtIO MMIO binder and the PCI requester path are the only callers of the
-/// composition, and the crate tests drive both, so the module exists exactly where
-/// one of them does. The DMA parent-chain walk it shares with the coherency reader
-/// lives in [`binding_resolver`], which the coherency consumers already compile.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "ahci-fdt",
-    feature = "arm-smmu-v3",
-    feature = "cv181x-sdhci",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "nvme",
-    feature = "phytium-mci",
-    feature = "realtek-rtl8125",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-ehci",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "virtio-blk",
-    feature = "xhci-mmio",
-    feature = "xhci-pci",
-))]
+/// `dma-ranges` window composition for FDT and PCI DMA requesters.
 mod dma_windows;
 /// Host driver discovery and binding error types.
 pub mod error;
@@ -180,7 +151,7 @@ pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSou
 pub use binding_resolver::binding_info_from_pci;
 pub use binding_resolver::{
     binding_info_from_acpi, binding_info_from_acpi_route, binding_info_from_fdt,
-    binding_irq_from_named_fdt_interrupt,
+    binding_irq_from_named_fdt_interrupt, fdt_device_dma,
 };
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;

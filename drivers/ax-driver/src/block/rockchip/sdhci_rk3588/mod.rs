@@ -329,7 +329,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     }
     host.set_reset_hook(RockchipSdhciResetHook { resets });
     install_host_timer(&mut host);
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
     )?;

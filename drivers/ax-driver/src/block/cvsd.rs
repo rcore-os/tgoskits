@@ -81,7 +81,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut host =
         unsafe { Cv181xSdhci::new(Cv181xMmio::new(controller.map()?, syscon.map()?), config) };
     install_host_timer(host.inner_mut());
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
     )?;

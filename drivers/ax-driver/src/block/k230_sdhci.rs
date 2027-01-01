@@ -59,7 +59,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let mut host = unsafe { Sdhci::new(mmio_base) };
     install_host_timer(&mut host);
-    let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+    let dma = crate::fdt_device_dma(
         info,
         dma_api::DmaConstraints::new(u32::MAX as u64),
     )?;
