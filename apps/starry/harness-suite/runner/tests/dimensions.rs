@@ -234,8 +234,11 @@ fn d5_net_fake_agent_hits_loopback_health_and_echo() {
         "detail should report the recorded X-Harness header: {}",
         result.detail
     );
+    // 8429bd662 routes the detail through describe_payload so huge stress
+    // payloads are summarized instead of dumped; at stress=0 the body is
+    // short, so describe_payload renders it Debug-quoted.
     assert!(
-        result.detail.contains("`payload`"),
+        result.detail.contains("\"payload\""),
         "detail should report the echoed body: {}",
         result.detail
     );
