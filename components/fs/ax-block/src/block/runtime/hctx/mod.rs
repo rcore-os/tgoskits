@@ -91,6 +91,12 @@ impl fmt::Debug for HctxStartError {
     }
 }
 
+struct QuarantinedQueue {
+    _queue: Box<dyn HardwareQueue>,
+    #[cfg(feature = "cache")]
+    _holds: Vec<crate::IoHold>,
+}
+
 struct HctxState {
     queue_info: RawSpinLock<QueueInfoEpoch>,
     submission_channels: RawSpinLock<Vec<Arc<BoundedChannel<Submission>>>>,
@@ -106,7 +112,7 @@ struct HctxState {
     activation: AtomicU8,
     activation_notification: Arc<dyn BlockNotification>,
     prepared_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
-    retained_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
+    retained_queue: RawSpinLock<Option<QuarantinedQueue>>,
 }
 
 #[cfg(test)]
@@ -684,26 +690,26 @@ fn run_hctx(
             }),
             Ok(rdif_block::ControllerState::Shutdown)
         );
-    let mut unexpected_completion = false;
+    let mut unmatched = 0usize;
     let shutdown_result = if controller_stopped {
         let mut sink = HctxCompletionSink {
             pending: &mut pending,
             observer: &observer,
             override_error: fatal_error,
-            unexpected_completion: &mut unexpected_completion,
+            unmatched: &mut unmatched,
         };
         queue.shutdown(&mut sink)
     } else {
         Err(BlkError::Io)
     };
-    // Waking a waiter with a synthetic error below does not recover DMA.
-    // A queue that omitted accepted IDs must stay alive even if it claimed
-    // success, just like a queue that explicitly failed shutdown.
-    let queue_shutdown_error = shutdown_result
-        .err()
-        .or((!pending.is_empty()).then_some(BlkError::Io));
-    let teardown_error = queue_shutdown_error
-        .or((unexpected_completion || !protocol_failed.is_empty()).then_some(BlkError::Io));
+    // An underreported submission lacks an ID, but its completion can
+    // still be returned by a successful shutdown. Only reconcile those
+    // requests as a group, once all named IDs have also retired. A protocol
+    // error still fails every waiter. Missing DMA ownership pins the queue.
+    let lost =
+        !pending.is_empty() || (!protocol_failed.is_empty() && unmatched != protocol_failed.len());
+    let queue_shutdown_error = shutdown_result.err().or(lost.then_some(BlkError::Io));
+    let teardown_error = queue_shutdown_error.or((unmatched != 0).then_some(BlkError::Io));
     if fatal_error.is_none() {
         fatal_error = teardown_error;
     }
@@ -723,16 +729,15 @@ fn run_hctx(
         }
     }
     let terminal_error = fatal_error.unwrap_or(BlkError::Io);
-    for (_, request) in pending {
-        super::metrics::record_terminal_completion(true);
-        request.completion.complete(CompletedRequest::new(
-            RequestId::new(usize::MAX),
-            Err(terminal_error),
-            None,
-        ));
-        notify_observer(&observer, request.op);
-    }
-    for request in protocol_failed {
+    #[cfg(feature = "cache")]
+    let mut holds = Vec::new();
+    for request in pending.into_values().chain(protocol_failed) {
+        #[cfg(feature = "cache")]
+        if queue_shutdown_error.is_some()
+            && let Some(hold) = request.completion.quarantine()
+        {
+            holds.push(hold);
+        }
         super::metrics::record_terminal_completion(true);
         request.completion.complete(CompletedRequest::new(
             RequestId::new(usize::MAX),
@@ -746,7 +751,11 @@ fn run_hctx(
             "quarantining block queue {} after shutdown failed: {error:?}",
             queue.id(),
         );
-        *state.retained_queue.lock_irqsave() = Some(queue);
+        *state.retained_queue.lock_irqsave() = Some(QuarantinedQueue {
+            _queue: queue,
+            #[cfg(feature = "cache")]
+            _holds: holds,
+        });
     } else {
         drop(queue);
     }
@@ -833,13 +842,13 @@ fn advance_register_retry_if_due(
         return false;
     }
     *context.retry_at = None;
-    let mut unexpected_completion = false;
+    let mut unmatched = 0usize;
     let retry_result = {
         let mut sink = HctxCompletionSink {
             pending: context.pending,
             observer: context.observer,
             override_error: None,
-            unexpected_completion: &mut unexpected_completion,
+            unmatched: &mut unmatched,
         };
         queue.advance_register_retry(&mut sink)
     };
@@ -847,7 +856,7 @@ fn advance_register_retry_if_due(
         set_hctx_fatal(context.state, context.fatal_error, error);
         return true;
     }
-    if unexpected_completion {
+    if unmatched != 0 {
         set_hctx_fatal(context.state, context.fatal_error, BlkError::Io);
         return true;
     }
@@ -891,17 +900,17 @@ fn drain_latched_irqs(
     let mut progressed = false;
     for event in events.drain(..) {
         if event.queue_ready {
-            let mut unexpected_completion = false;
+            let mut unmatched = 0usize;
             let drain_result = {
                 let mut sink = HctxCompletionSink {
                     pending,
                     observer,
                     override_error: None,
-                    unexpected_completion: &mut unexpected_completion,
+                    unmatched: &mut unmatched,
                 };
                 queue.drain_completions(&mut sink)
             };
-            if drain_result.is_err() || unexpected_completion {
+            if drain_result.is_err() || unmatched != 0 {
                 set_hctx_fatal(state, fatal_error, BlkError::Io);
             } else if let Err(error) = refresh_queue_info(queue, state) {
                 set_hctx_fatal(state, fatal_error, error);
@@ -1012,13 +1021,13 @@ struct HctxCompletionSink<'a> {
     pending: &'a mut BTreeMap<RequestId, PendingRequest>,
     observer: &'a Weak<dyn HctxObserver>,
     override_error: Option<BlkError>,
-    unexpected_completion: &'a mut bool,
+    unmatched: &'a mut usize,
 }
 
 impl CompletionSink for HctxCompletionSink<'_> {
     fn complete(&mut self, mut completed: CompletedRequest) {
         let Some(request) = self.pending.remove(&completed.id) else {
-            *self.unexpected_completion = true;
+            *self.unmatched = self.unmatched.saturating_add(1);
             drop(completed);
             return;
         };

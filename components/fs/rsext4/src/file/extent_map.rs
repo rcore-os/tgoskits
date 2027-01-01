@@ -193,15 +193,22 @@ pub(super) fn maximum_inode_bytes(
     filesystem: &Ext4FileSystem,
     uses_extents: bool,
 ) -> Ext4Result<u64> {
-    let block_size = filesystem.block_size() as u64;
+    let has_huge_files = filesystem
+        .superblock
+        .has_feature_ro_compat(Ext4Superblock::EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
+    maximum_file_bytes(filesystem.block_size() as u64, has_huge_files, uses_extents)
+}
+
+pub(crate) fn maximum_file_bytes(
+    block_size: u64,
+    has_huge_files: bool,
+    uses_extents: bool,
+) -> Ext4Result<u64> {
     if block_size < 512 || !block_size.is_power_of_two() {
         return Err(Ext4Error::bad_superblock().with_operation("inode:maximum_file_block_size"));
     }
     let block_bits = block_size.trailing_zeros();
     let sector_shift = block_bits.checked_sub(9).ok_or_else(Ext4Error::overflow)?;
-    let has_huge_files = filesystem
-        .superblock
-        .has_feature_ro_compat(Ext4Superblock::EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
 
     if uses_extents {
         let extent_limit = u64::from(u32::MAX)

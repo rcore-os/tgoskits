@@ -2,6 +2,7 @@ use alloc::{format, string::String, vec::Vec};
 
 use ax_block::{BlockDevice as FsBlockDevice, BlockResult, block::BlockRegion};
 use axfs_ng_vfs::VfsError;
+#[cfg(feature = "rsext4")]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
 pub(super) fn matches_format(
@@ -59,15 +60,24 @@ pub(super) fn read_uuid(
     device: &mut dyn FsBlockDevice,
     region: BlockRegion,
 ) -> axfs_ng_vfs::VfsResult<Option<String>> {
-    let bytes = read_filesystem_bytes(device, region, 1024, rsext4::SUPERBLOCK_SIZE)?;
-    let superblock = Ext4Superblock::from_disk_bytes(&bytes);
-    if superblock.s_magic != rsext4::EXT4_SUPER_MAGIC {
-        return Err(VfsError::InvalidData);
-    }
-    superblock
-        .verify_superblock()
-        .map_err(|_| VfsError::InvalidData)?;
-    let uuid = u128::from_be_bytes(superblock.s_uuid);
+    #[cfg(not(feature = "rsext4"))]
+    let uuid = {
+        let bytes = read_filesystem_bytes(device, region, 1024, 1024)?;
+        let sb = kext4::Ext4DiskSuperblock::decode(&bytes).map_err(|_| VfsError::InvalidData)?;
+        u128::from_be_bytes(sb.uuid())
+    };
+    #[cfg(feature = "rsext4")]
+    let uuid = {
+        let bytes = read_filesystem_bytes(device, region, 1024, rsext4::SUPERBLOCK_SIZE)?;
+        let superblock = Ext4Superblock::from_disk_bytes(&bytes);
+        if superblock.s_magic != rsext4::EXT4_SUPER_MAGIC {
+            return Err(VfsError::InvalidData);
+        }
+        superblock
+            .verify_superblock()
+            .map_err(|_| VfsError::InvalidData)?;
+        u128::from_be_bytes(superblock.s_uuid)
+    };
     if uuid == 0 {
         return Ok(None);
     }

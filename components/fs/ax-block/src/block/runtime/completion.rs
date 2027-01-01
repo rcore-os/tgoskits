@@ -233,7 +233,7 @@ impl CompletionGroup {
         Ok((Self { subscriptions }, senders))
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn retain_single_owner(&self, owner: crate::access::RequestOwnership) {
         assert_eq!(self.subscriptions.len(), 1);
         self.subscriptions[0].retain_owner(owner);
@@ -323,6 +323,25 @@ impl Drop for CompletionSubscription {
 impl CompletionSender {
     pub(super) fn account(&mut self, accounting: super::io_stats::RequestAccounting) {
         self.accounting = Some(accounting);
+    }
+
+    /// The device is failed and the queue owns the DMA buffers. Keep the
+    /// mapping with it, but let completion release software cache range locks
+    /// so other callers can wake and observe failure.
+    #[cfg(feature = "cache")]
+    pub(super) fn quarantine(&self) -> Option<crate::IoHold> {
+        let hold = self
+            .cell
+            .state
+            .lock_irqsave()
+            .owner
+            .as_mut()?
+            .retention
+            .as_mut()?
+            .hold
+            .take()?;
+        hold.quarantined();
+        Some(hold)
     }
 
     pub(super) fn complete(mut self, request: CompletedRequest) {

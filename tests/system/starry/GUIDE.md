@@ -89,7 +89,7 @@ ARM64 的 `qemu/pid1` 使用标准内核和四核 GICv3 环境。启动参数 `a
 
 ### 根扩容与挂载夹具
 
-`system/root-growth-aarch64.toml`仅扩大本次临时rootfs，向被测程序传入目标容量，不修改共享归档或源镜像。`readonly-mount-aarch64.toml`复用相同测试程序，并额外构造FAT根分别检查物理可写/物理只读，三次启动均保留。
+`system/root-growth-aarch64.toml`仅扩大本次临时rootfs，按扩容后的设备长度扣除该镜像的元数据和日志空间，向被测程序传入预期的statfs数据容量，不修改共享归档或源镜像。更换镜像或调整扩容量时，需在独立副本上用resize2fs扩容并用dumpe2fs -h和-g核对块组布局和日志大小，更新rootfs_statfs_overhead_bytes。`readonly-mount-aarch64.toml`复用相同测试程序，并额外构造FAT根分别检查物理可写/物理只读，三次启动均保留。
 
 ## qemu/system 聚合
 

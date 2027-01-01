@@ -16,6 +16,8 @@ version = "0.5.39"
 [features]
 default = ["starry/dynamic_debug", "dev-log", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "ptrace-registers"]
 dev-log = ["starry/dev-log"]
+kext4 = ["ext4"]
+rsext4 = ["ext4", "starry/rsext4"]
 ext4 = ["starry/ext4"]
 fat = ["starry/fat"]
 net = ["starry/net"]

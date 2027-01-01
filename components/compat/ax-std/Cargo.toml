@@ -78,6 +78,8 @@ fs = [
     "ax-runtime/fs",
     "fd",
 ]
+kext4 = ["ext4fs"]
+rsext4 = ["ext4fs", "ax-runtime/rsext4"]
 ext4fs = ["fs", "ax-runtime/ext4fs"]
 fatfs = ["fs", "ax-runtime/fatfs"]
 

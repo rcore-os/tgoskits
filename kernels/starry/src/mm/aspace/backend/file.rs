@@ -969,11 +969,7 @@ pub(super) fn mapping_file_info(
     // An anonymous memfd has no parent dentry. Keep its inode-owned
     // identity after fd close, without asking the path walker to invent
     // a directory link. Release the user-data lock before formatting.
-    let memfd = {
-        loc.user_data()
-            .get::<crate::file::memfd::MemfdRef>()
-            .map(|memfd| memfd.0.clone())
-    };
+    let memfd = crate::file::memfd::MemfdInode::from_location(loc);
     let name = if let Some(memfd) = memfd {
         format!("/memfd:{} (deleted)", memfd.name())
     } else {

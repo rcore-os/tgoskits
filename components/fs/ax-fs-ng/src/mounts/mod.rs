@@ -110,6 +110,28 @@ impl MountRegistry {
         Ok(Publication(self))
     }
 
+    pub(crate) fn flush(&self) -> VfsResult<()> {
+        // Keep shutdown out until the last pin drops. The registry lock
+        // protects membership only, never backend calls or final destructors.
+        let _admission = self.begin()?;
+        let snapshot: Vec<_> = self
+            .0
+            .lock()
+            .filesystems
+            .iter()
+            .rev()
+            .map(|entry| entry.weak.clone())
+            .collect();
+        // A child may dirty its backing filesystem. Pin all live instances
+        // before flushing the first child, then visit backing stores last.
+        let filesystems: Vec<_> = snapshot.into_iter().filter_map(|fs| fs.upgrade()).collect();
+        let mut result = Ok(());
+        for filesystem in filesystems {
+            result = result.and(filesystem.flush());
+        }
+        result
+    }
+
     pub(crate) fn prepare_shutdown(
         &self,
         prepare: impl FnOnce() -> VfsResult<()>,

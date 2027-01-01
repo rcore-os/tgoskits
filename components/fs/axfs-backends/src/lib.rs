@@ -15,6 +15,11 @@ extern crate ax_runtime;
 #[cfg(test)]
 extern crate std;
 
+// Cargo features are additive. An explicit fallback overrides the default
+// registration even if another crate also enables ext4.
+#[cfg(feature = "rsext4")]
+use {atomic_waker as _, kext4 as _};
+
 #[cfg(feature = "fat")]
 mod fat;
 

@@ -213,40 +213,108 @@ impl VolumeLease {
         self.region
     }
 
-    /// Checks alignment, overflow and both endpoint and current owner bounds.
     fn check_io(&self, block: u64, bytes: usize, write: bool) -> BlockResult<RequestOwnership> {
-        let size = self.backend.block_size();
-        if size == 0 || !bytes.is_multiple_of(size) {
-            return Err(BlockError::InvalidRequest);
-        }
-        let end = block
-            .checked_add(u64::try_from(bytes / size).map_err(|_| BlockError::InvalidRequest)?)
-            .ok_or(BlockError::InvalidRequest)?;
-        self.check_region(
-            BlockRegion {
-                start_lba: block,
-                end_lba: end,
-            },
-            write,
-        )
+        self.check_region(io_region(block, bytes, self.block_size())?, write)
     }
 
-    /// Enforces the endpoint bounds even while its owner has whole-disk authority.
     fn check_region(&self, region: BlockRegion, write: bool) -> BlockResult<RequestOwnership> {
-        if region.end_lba < region.start_lba
-            || region.start_lba < self.region.start_lba
-            || region.end_lba > self.region.end_lba
-        {
-            return Err(BlockError::InvalidRequest);
-        }
-        if write && self.access == VolumeAccess::ReadOnly {
-            return Err(BlockError::Unsupported);
-        }
-        self.owner.request(region, write)
+        admit(&self.owner, self.region, self.access, region, write)
     }
 }
 
+/// Checks alignment, overflow and both endpoint and current owner bounds.
+fn io_region(block: u64, bytes: usize, size: usize) -> BlockResult<BlockRegion> {
+    if size == 0 || !bytes.is_multiple_of(size) {
+        return Err(BlockError::InvalidRequest);
+    }
+    let end = block
+        .checked_add(u64::try_from(bytes / size).map_err(|_| BlockError::InvalidRequest)?)
+        .ok_or(BlockError::InvalidRequest)?;
+    Ok(BlockRegion {
+        start_lba: block,
+        end_lba: end,
+    })
+}
+
+/// Enforces the endpoint bounds even while its owner has whole-disk authority.
+fn admit(
+    owner: &Arc<AccessOwner>,
+    bounds: BlockRegion,
+    access: VolumeAccess,
+    region: BlockRegion,
+    write: bool,
+) -> BlockResult<RequestOwnership> {
+    if region.end_lba < region.start_lba
+        || region.start_lba < bounds.start_lba
+        || region.end_lba > bounds.end_lba
+    {
+        return Err(BlockError::InvalidRequest);
+    }
+    if write && access == VolumeAccess::ReadOnly {
+        return Err(BlockError::Unsupported);
+    }
+    owner.request(region, write)
+}
+
+#[cfg(feature = "cache")]
+struct LeaseIo {
+    backend: Arc<dyn crate::AsyncBlockIo>,
+    owner: Arc<AccessOwner>,
+    region: BlockRegion,
+    access: VolumeAccess,
+    size: usize,
+}
+
+#[cfg(feature = "cache")]
+impl crate::AsyncBlockIo for LeaseIo {
+    fn read_retained<'a>(
+        &'a self,
+        lba: u64,
+        out: &'a mut [u8],
+        hold: Option<crate::IoHold>,
+    ) -> crate::BlockFuture<'a> {
+        Box::pin(async move {
+            let _permit = admit(
+                &self.owner,
+                self.region,
+                self.access,
+                io_region(lba, out.len(), self.size)?,
+                false,
+            )?;
+            self.backend.read_retained(lba, out, hold).await
+        })
+    }
+    fn write<'a>(&'a self, lba: u64, data: &'a [u8]) -> crate::BlockFuture<'a> {
+        Box::pin(async move {
+            let _permit = admit(
+                &self.owner,
+                self.region,
+                self.access,
+                io_region(lba, data.len(), self.size)?,
+                true,
+            )?;
+            self.backend.write(lba, data).await
+        })
+    }
+    fn flush(&self) -> crate::BlockFuture<'_> {
+        Box::pin(async move {
+            let _permit = self.owner.request_flush()?;
+            self.backend.flush().await
+        })
+    }
+}
 impl BlockDevice for VolumeLease {
+    #[cfg(feature = "cache")]
+    fn async_io(&self) -> Option<Arc<dyn crate::AsyncBlockIo>> {
+        Some(Arc::new(LeaseIo {
+            backend: self.backend.async_io()?,
+            owner: self.owner.clone(),
+            region: self.region,
+            access: self.access,
+            size: self.block_size(),
+        }))
+    }
+
     fn name(&self) -> &str {
         self.backend.name()
     }
@@ -665,6 +733,8 @@ impl AccessDomain {
 /// One admitted request, retained until actual terminal completion.
 /// It cannot be cloned: each admission increments and retires exactly once.
 pub(crate) struct RequestOwnership {
+    #[cfg(any(test, axtest, feature = "cache"))]
+    pub(crate) retention: Option<crate::block::Retention>,
     owner: Arc<AccessOwner>,
 }
 
@@ -698,6 +768,8 @@ impl AccessOwner {
             .checked_add(1)
             .ok_or(BlockError::InvalidState)?;
         Ok(RequestOwnership {
+            #[cfg(any(test, axtest, feature = "cache"))]
+            retention: None,
             owner: self.clone(),
         })
     }
@@ -710,6 +782,8 @@ impl AccessOwner {
             .checked_add(1)
             .ok_or(BlockError::InvalidState)?;
         Ok(RequestOwnership {
+            #[cfg(any(test, axtest, feature = "cache"))]
+            retention: None,
             owner: self.clone(),
         })
     }

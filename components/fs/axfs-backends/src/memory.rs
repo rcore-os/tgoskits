@@ -43,12 +43,14 @@ pub fn ramfs() -> Filesystem {
 
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
+    use ax_fs_ng::os::memory::test_support::lock_test_page_provider;
     use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError, VfsResult};
 
     use super::*;
 
     #[test]
     fn device_retirement_preserves_renames_and_user_replacements() {
+        let _pages = lock_test_page_provider();
         let (filesystem, memory) = devtmpfs_with_handle();
         let root = filesystem.root_dir();
         let directory = root.as_dir().unwrap();
@@ -119,6 +121,7 @@ mod tests {
             InstallEffect, Location, Mountpoint, RemoveEffect, RenameOptions, SlotAfter, VfsDomain,
         };
 
+        let _pages = lock_test_page_provider();
         let fs = ramfs();
         let root = Mountpoint::new_root(&fs).root_location();
         let domain = root.mountpoint().domain().clone();
@@ -275,6 +278,7 @@ mod tests {
     fn quota_failures_preserve_names_and_anonymous_files_release_their_charge() {
         use axfs_ng_vfs::{InstallEffect, Mountpoint};
 
+        let _pages = lock_test_page_provider();
         let filesystem = tmpfs_with_limits(Some(3), None);
         let root = Mountpoint::new_root(&filesystem).root_location();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001);

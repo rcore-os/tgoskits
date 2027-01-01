@@ -1,7 +1,7 @@
 mod controller;
 mod device;
 mod io;
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 mod submission;
 #[cfg(feature = "write-zeroes")]
 mod zero;
@@ -1619,7 +1619,7 @@ impl DeviceRef {
         let owner = self.axtest_access_owner(RequestOp::Read, lba, block_count)?;
         let request = self.axtest_data_request(RequestOp::Read, lba, block_count, None)?;
         let subscription = self
-            .submit_owned_async_retained(request, Some(owner))
+            .submit_owned_async_retained(request, Some(owner), None)
             .await
             .map_err(|error| BlockError::from(error.error))?;
         Ok(subscription.recv_async().await)
@@ -1674,7 +1674,7 @@ impl DeviceRef {
         let owner = self.axtest_access_owner(RequestOp::Write, lba, block_count)?;
         let request = self.axtest_data_request(RequestOp::Write, lba, block_count, Some(data))?;
         let subscription = self
-            .submit_owned_async_retained(request, Some(owner))
+            .submit_owned_async_retained(request, Some(owner), None)
             .await
             .map_err(|error| BlockError::from(error.error))?;
         Ok(subscription.recv_async().await)

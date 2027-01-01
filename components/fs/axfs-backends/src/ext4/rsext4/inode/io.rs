@@ -3,9 +3,9 @@
 use alloc::{string::String, sync::Arc};
 
 use axfs_ng_vfs::{
-    FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
-    FileRangeOperation as VfsRangeOperation, NodeOps, PreallocationMode as VfsPreallocationMode,
-    RegularFileOps, SymlinkOps, VfsError, VfsResult,
+    FileCacheLayout, FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
+    FileRangeOperation as VfsRangeOperation, FileRangePlan, NodeOps,
+    PreallocationMode as VfsPreallocationMode, RegularFileOps, SymlinkOps, VfsError, VfsResult,
 };
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
@@ -31,6 +31,14 @@ impl SymlinkOps for Inode {
 }
 
 impl RegularFileOps for Inode {
+    fn cache_layout(&self) -> VfsResult<FileCacheLayout> {
+        let inode = self.lifetime.metadata().map_err(into_vfs_err)?;
+        Ok(FileCacheLayout {
+            size: inode.size,
+            max_size: self.fs().max_file_size(inode.flags).map_err(into_vfs_err)?,
+        })
+    }
+
     fn pin_data(self: Arc<Self>) -> VfsResult<axfs_ng_vfs::FileNode> {
         self.admit_regular_data()?;
         // InodeLifetime owns this filesystem and inode number, including after
@@ -67,6 +75,10 @@ impl RegularFileOps for Inode {
         Ok((buf.len(), end))
     }
 
+    fn resize_zeroes_tail(&self) -> bool {
+        true
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
         let (_operation, _) = self.admit_regular_data()?;
@@ -76,6 +88,25 @@ impl RegularFileOps for Inode {
         self.mutate(|ext4| ext4.resize_inode(&mut resize))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
+    }
+
+    fn plan_range(
+        &self,
+        size: u64,
+        bytes: core::ops::Range<u64>,
+        operation: VfsRangeOperation,
+    ) -> VfsResult<FileRangePlan> {
+        // Writable rsext4 mounts exclude BIGALLOC. A shift must start and
+        // end on filesystem blocks, which can be smaller than cache pages.
+        let block = self.fs().block_size();
+        if matches!(
+            operation,
+            VfsRangeOperation::InsertRange | VfsRangeOperation::CollapseRange
+        ) && (!bytes.start.is_multiple_of(block) || !bytes.end.is_multiple_of(block))
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        operation.plan(size, bytes)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {

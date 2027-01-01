@@ -11,7 +11,7 @@ use crate::execution::case::TestQemuCase;
 pub(super) struct RootGrowthFixture {
     /// Source image length before any test-specific change.
     original_bytes: u64,
-    /// Required raw filesystem capacity observed through the guest ABI.
+    /// Raw length of the enlarged device, including filesystem overhead.
     target_bytes: u64,
 }
 
@@ -19,6 +19,9 @@ pub(super) struct RootGrowthFixture {
 struct GrowthConfig {
     /// Extra sparse bytes appended to each fresh root image, never its cache.
     rootfs_growth_bytes: Option<u64>,
+    /// Metadata and journal space excluded from statfs on the grown fixture.
+    #[serde(default)]
+    rootfs_statfs_overhead_bytes: u64,
 }
 
 impl RootGrowthFixture {
@@ -37,8 +40,12 @@ impl RootGrowthFixture {
         let target_bytes = original_bytes
             .checked_add(extra_bytes)
             .context("root growth fixture size overflow")?;
+        let expected_bytes = target_bytes
+            .checked_sub(config.rootfs_statfs_overhead_bytes)
+            .filter(|bytes| *bytes > original_bytes)
+            .context("grown statfs capacity must exceed the original device length")?;
         for command in &mut case.test_commands {
-            *command = format!("export STARRY_ROOT_EXPECTED_BYTES={target_bytes}; {command}");
+            *command = format!("export STARRY_ROOT_EXPECTED_BYTES={expected_bytes}; {command}");
         }
         Ok(Some(Self {
             original_bytes,

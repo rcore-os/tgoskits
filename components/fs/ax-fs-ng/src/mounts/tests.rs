@@ -31,6 +31,11 @@ fn shutdown_pins_failed_and_unvisited_owners_and_never_retries_closed_children()
     let last_lifetime = Arc::downgrade(&last);
     drop((first, middle, last, root, publication));
 
+    // A failed flush must still reach backing stores, without changing
+    // the later shutdown order or duplicating a bind-mounted instance.
+    assert_eq!(registry.flush(), Err(VfsError::Io));
+    assert_eq!(*calls.lock().unwrap(), ["last", "middle", "first"]);
+    calls.lock().unwrap().clear();
     assert_eq!(registry.shutdown(|| Ok(())), Err(VfsError::Io));
     drop(dynamic);
     assert_eq!(*calls.lock().unwrap(), ["last", "middle"]);
@@ -146,6 +151,13 @@ impl FilesystemOps for ShutdownFilesystem {
         Err(VfsError::Unsupported)
     }
 
+    fn flush(&self) -> VfsResult<()> {
+        let registry = self.registry.upgrade().unwrap();
+        assert!(registry.0.try_lock().is_some());
+        assert_eq!(registry.shutdown(|| Ok(())), Err(VfsError::ResourceBusy));
+        self.record_call()
+    }
+
     fn shutdown(&self) -> VfsResult<()> {
         let registry = self.registry.upgrade().unwrap();
         assert!(
@@ -154,6 +166,12 @@ impl FilesystemOps for ShutdownFilesystem {
         );
         assert!(matches!(registry.begin(), Err(VfsError::ResourceBusy)));
         assert_eq!(registry.shutdown(|| Ok(())), Err(VfsError::ResourceBusy));
+        self.record_call()
+    }
+}
+
+impl ShutdownFilesystem {
+    fn record_call(&self) -> VfsResult<()> {
         self.calls.lock().unwrap().push(self.name);
         if self.fail.load(Ordering::Acquire) {
             Err(VfsError::Io)

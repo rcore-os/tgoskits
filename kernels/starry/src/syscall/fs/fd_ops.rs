@@ -41,7 +41,7 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
     if flags & O_TRUNC != 0 {
         options
             .truncate(true)
-            .truncate_with(Memfd::truncate_on_open);
+            .truncate_with(|backend| Memfd::set_len_sealed(backend, 0));
     }
     if flags & O_CREAT != 0 {
         options.create(true);

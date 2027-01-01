@@ -132,6 +132,16 @@ const AXFS_BACKEND_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test"],
     },
+    PackageFeatureProfile {
+        name: "host-test+vfs+rsext4",
+        no_default_features: false,
+        features: &["host-test", "vfs", "rsext4"],
+    },
+    PackageFeatureProfile {
+        name: "host-test+rsext4",
+        no_default_features: false,
+        features: &["host-test", "rsext4"],
+    },
 ];
 
 const AX_FS_NG_FEATURE_PROFILES: &[PackageFeatureProfile] = &[

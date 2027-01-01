@@ -82,6 +82,14 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
     let leaf = held.create("leaf", CreateSpec::Regular, attr).unwrap();
     let mount = held.mount(&scripted_transaction_fs(&domain)).unwrap();
     let mounted_root = mount.root_location();
+    let pinned = crate::PinnedLocation::new(held.clone()).unwrap();
+    let crossed = crate::PinnedLocation::new(mounted_root.clone()).unwrap();
+    let epoch = domain.stable_epoch();
+    for pin in [&pinned, &crossed] {
+        assert!(pin.confirms_origin(&domain, epoch));
+        assert!(pin.confirms_origin(&domain, epoch));
+        assert!(!pin.confirms_origin(&VfsDomain::new(), epoch));
+    }
     let dir = root.entry().as_dir().unwrap();
     let backend = dir.downcast::<ScriptedDirectory>().unwrap();
     let before = backend.lookups.load(Ordering::Relaxed);
@@ -163,6 +171,11 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
     }
     drop(txn);
 
+    for pin in [&pinned, &crossed] {
+        assert!(!pin.confirms_origin(&domain, epoch));
+        assert!(!pin.confirms_origin(&domain, domain.stable_epoch()));
+    }
+    drop((pinned, crossed));
     dir.clear_cached_entries();
     assert!(matches!(
         source.entry().position(),
@@ -212,6 +225,51 @@ fn scripted_transaction_fs(domain: &Arc<VfsDomain>) -> Filesystem {
     })
 }
 #[test]
+fn renamed_directory_uses_the_destination_binding_policy() {
+    let domain = VfsDomain::new();
+    let fs = scripted_transaction_fs(&domain);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let child = root.create("fixed", CreateSpec::Directory, attr).unwrap();
+    let pin = crate::PinnedLocation::new(child.clone()).unwrap();
+    assert!(pin.confirms_origin(&domain, domain.stable_epoch()));
+
+    // The scripted backend commits the move before reporting a storage error.
+    assert_eq!(
+        root.rename("fixed", &root, "tracked"),
+        Err(VfsError::StorageFull)
+    );
+    assert!(root.lookup_no_follow("tracked").unwrap().ptr_eq(&child));
+    let epoch = domain.stable_epoch();
+    assert!(!pin.confirms_origin(&domain, epoch));
+    child
+        .validate_namespace_origin_in(domain.read_namespace().access())
+        .unwrap();
+
+    // An independent view removes the new name, without publishing in this
+    // domain. A retained pin must no longer certify the disconnected entry.
+    let backend = root
+        .entry()
+        .as_dir()
+        .unwrap()
+        .downcast::<ScriptedDirectory>()
+        .unwrap();
+    let retired = backend.entries.lock().remove("tracked").unwrap();
+    assert!(retired.ptr_eq(child.entry()));
+    assert!(matches!(
+        root.lookup_no_follow("tracked"),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(domain.stable_epoch(), epoch);
+    assert!(!pin.confirms_origin(&domain, epoch));
+    assert_eq!(
+        child.validate_namespace_origin_in(domain.read_namespace().access()),
+        Err(VfsError::NotFound)
+    );
+    root.entry().as_dir().unwrap().clear_cached_entries();
+}
+
+#[test]
 fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let domain = VfsDomain::new();
     let initial = Arc::new(());
@@ -237,6 +295,12 @@ fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let epoch = domain.stable_epoch();
     assert!(right.has_stable_origin(&domain, epoch));
     assert!(!right_old.has_stable_origin(&domain, epoch));
+    {
+        let parent = crate::PinnedLocation::new(right.clone()).unwrap();
+        assert!(parent.confirms_origin(&domain, epoch));
+        let dynamic = parent.with_same_mount(right_old.clone()).unwrap();
+        assert!(!dynamic.confirms_origin(&domain, epoch));
+    }
     assert!(right.lookup_cached_at("slot", epoch).is_none());
     right.entry().as_dir().unwrap().clear_cached_entries();
     assert!(right.lookup_no_follow("slot").unwrap().ptr_eq(&right_old));
@@ -379,6 +443,47 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
+    fn namespace_lookup_policy(&self, name: &str) -> NamespaceLookupPolicy {
+        if name == "tracked" {
+            NamespaceLookupPolicy::Revalidate
+        } else {
+            NamespaceLookupPolicy::Permanent
+        }
+    }
+
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        key: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        Ok(self
+            .entries
+            .lock()
+            .get(key.as_str())
+            .is_some_and(|entry| entry.ptr_eq(expected)))
+    }
+
+    fn supports_async_namespace(&self) -> bool {
+        true
+    }
+
+    fn lookup_async<'a>(&'a self, key: &'a NameKey) -> crate::VfsFuture<'a, DirEntry> {
+        Box::pin(async move {
+            let mut entries = self.entries.lock();
+            let entry = entries.get_mut(key.as_str()).ok_or(VfsError::NotFound)?;
+            // The backing name survived cancellation. Like a disk lookup,
+            // reconstitute a new binding rather than returning a retired one.
+            if let crate::DentryPosition::Indeterminate { parent, name } = entry.position() {
+                *entry = DirEntry::new_file(
+                    entry.as_file()?.clone(),
+                    Reference::new(Some(parent), name.as_ref().into()),
+                );
+            }
+            Ok(entry.clone())
+        })
+    }
+
     fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         self.entries
@@ -396,6 +501,29 @@ impl DirNodeOps for ScriptedDirectory {
 }
 
 impl NamespaceDirMutOps for ScriptedDirectory {
+    fn unlink_async<'a>(
+        &'a self,
+        slot: &'a CanonicalSlot<'a>,
+    ) -> crate::NamespaceFuture<'a, RemoveEffect> {
+        Box::pin(async move {
+            let mut first = true;
+            core::future::poll_fn(|cx| {
+                if mem::take(&mut first) {
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                } else {
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
+            self.entries.lock().remove(slot.key().as_str()).unwrap();
+            NamespaceOutcome {
+                effect: RemoveEffect::Removed,
+                status: Err(VfsError::StorageFull),
+            }
+        })
+    }
+
     fn create_in(
         &self,
         _: &mut NamespaceWrite<'_>,
@@ -452,5 +580,131 @@ impl NamespaceDirMutOps for ScriptedDirectory {
             },
             status: Err(VfsError::StorageFull),
         }
+    }
+}
+
+#[test]
+fn async_namespace_checks_selected_bindings_before_submission() {
+    use core::task::{Context, Poll, Waker};
+
+    struct Reject;
+    impl AccessPolicy for Reject {
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_create(&self, _: &Location, _: CreateSpec<'_>) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied)
+        }
+        fn check_link(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied)
+        }
+        fn check_rename(
+            &self,
+            _: &Location,
+            _: &Location,
+            _: &Location,
+            target: Option<&Location>,
+            _: RenameOptions,
+        ) -> VfsResult<()> {
+            assert!(target.is_some());
+            Err(VfsError::PermissionDenied)
+        }
+    }
+    fn rejected<T>(op: impl Future<Output = VfsResult<T>>) {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            core::pin::pin!(op).poll(&mut cx),
+            Poll::Ready(Err(VfsError::PermissionDenied))
+        ));
+    }
+
+    let fs = scripted_transaction_fs(&VfsDomain::new());
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let held = root.create("source", CreateSpec::Regular, attr).unwrap();
+    let target = root.create("target", CreateSpec::Regular, attr).unwrap();
+    rejected(root.create_checked_async("missing", CreateSpec::Regular, attr, &Reject));
+    rejected(root.link_checked_async("missing", &held, &Reject));
+    for name in ["source", "target"] {
+        rejected(root.rename_checked_async(
+            "source",
+            (&root, name),
+            RenameOptions::REPLACE,
+            &Reject,
+        ));
+    }
+    assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&held));
+    assert!(root.lookup_no_follow("target").unwrap().ptr_eq(&target));
+    assert!(matches!(
+        root.lookup_no_follow("missing"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[test]
+fn async_removal_releases_the_gate_and_retires_cancelled_bindings() {
+    use core::task::{Context, Poll, Waker};
+
+    struct Signal(AtomicUsize);
+    impl alloc::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let domain = VfsDomain::new();
+    let fs = scripted_transaction_fs(&domain);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let sibling = root.create("sibling", CreateSpec::Directory, attr).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    for (name, cancel) in [("uncertain", true), ("completed", false)] {
+        let held = root.create(name, CreateSpec::Regular, attr).unwrap();
+        let mut pending =
+            Box::pin(root.unlink_checked_async(name, false, false, &crate::AllowAllPolicy));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(domain.namespace.try_lock().is_some());
+        assert!(matches!(
+            root.lookup_no_follow(name),
+            Err(VfsError::WouldBlock)
+        ));
+        let signal = Arc::new(Signal(AtomicUsize::new(0)));
+        let waker = Waker::from(signal.clone());
+        let mut waiter = Context::from_waker(&waker);
+        let mut cancelled = Box::pin(root.lookup_no_follow_async(name));
+        let mut observer = core::pin::pin!(root.lookup_no_follow_async(name));
+        assert!(cancelled.as_mut().poll(&mut waiter).is_pending());
+        assert!(observer.as_mut().poll(&mut waiter).is_pending());
+        drop(cancelled);
+        sibling.create(name, CreateSpec::Regular, attr).unwrap();
+        if !cancel {
+            assert_eq!(
+                pending.as_mut().poll(&mut cx),
+                Poll::Ready(Err(VfsError::StorageFull))
+            );
+        }
+        drop(pending);
+        assert_eq!(signal.0.load(Ordering::Relaxed), 1);
+        let Poll::Ready(result) = observer.as_mut().poll(&mut waiter) else {
+            panic!("observer not resumed")
+        };
+        if cancel {
+            let live = result.unwrap();
+            assert_eq!(live.inode(), held.inode());
+            assert!(!live.ptr_eq(&held));
+            assert!(root.lookup_no_follow(name).unwrap().ptr_eq(&live));
+        } else {
+            assert_eq!(result.unwrap_err(), VfsError::NotFound);
+        }
+        assert!(
+            held.validate_namespace_origin_in(domain.read_namespace().access())
+                .is_err()
+        );
     }
 }

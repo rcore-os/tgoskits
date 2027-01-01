@@ -18,7 +18,7 @@ use rdif_block::{
 
 use super::{flush_barrier::barrier_test_inner, *};
 
-fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     future.poll(&mut context)
@@ -1402,6 +1402,55 @@ fn passthrough_timeout_keeps_owners_until_a_suspended_sender_cancels() {
     assert!(queue_owner.upgrade().is_none());
 }
 
+#[cfg(feature = "cache")]
+#[test]
+fn cancelled_read_keeps_mapping_until_dma_returns_or_queue_is_quarantined() {
+    use crate::{BlockDevice, block::NativeHandleBlockDevice};
+
+    struct Mapping(AtomicUsize);
+    impl crate::IoRetention for Mapping {
+        fn quarantined(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    for omit in [false, true] {
+        configure_test_irq_registrar(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (device, accepted, queue) = passthrough_device(batching_queue_info(), omit);
+        let runtime = BlockRuntime::from_rdif_devices([device]);
+        let handle = &runtime.devices()[0];
+        let io = NativeHandleBlockDevice::new(handle.clone())
+            .async_io()
+            .unwrap();
+        let mapping = Arc::new(Mapping(AtomicUsize::new(0)));
+        let weak = Arc::downgrade(&mapping);
+        let mut out = [0; 512];
+        let mut read = io.read_retained(0, &mut out, Some(mapping));
+        assert!(poll_once(read.as_mut()).is_pending());
+        assert_eq!(
+            accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+            BatchingQueueEvent::Accepted {
+                count: 1,
+                pending: 1
+            }
+        );
+        drop(read);
+        assert_eq!(weak.upgrade().unwrap().0.load(Ordering::Relaxed), 0);
+        handle.inner.mark_failed();
+        let result = runtime.release_irqs_for_passthrough();
+        if omit {
+            assert_eq!(result, Err(BlockError::Io));
+            assert!(queue.upgrade().is_some());
+            assert_eq!(weak.upgrade().unwrap().0.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(result, Ok(1));
+            assert!(weak.upgrade().is_none());
+        }
+    }
+}
+
 #[test]
 fn passthrough_requires_the_queue_to_return_accepted_reads() {
     let _registrar_guard = lock_test_irq_registrar();
@@ -1611,4 +1660,59 @@ fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
     drop(first);
     drop(second);
     assert_eq!(handle.shutdown(), 1);
+}
+
+#[cfg(feature = "cache")]
+#[test]
+fn async_region_keeps_admitted_volume_until_device_completion() {
+    use crate::{
+        BlockDevice, BlockRegion, RegionBlockDevice, VolumeAccess, block::NativeHandleBlockDevice,
+    };
+    crate::os::task::install_test_runtime_ops();
+    let handle = async_submission_handle();
+    // Like the cancellation test above, keep the worker off this channel
+    // so the exact terminal completion can be supplied by this test.
+    let original = handle.inner.cpu_channels.lock_irqsave()[0].clone();
+    let channel = original.hctx.new_submission_channel().unwrap();
+    handle.inner.cpu_channels.lock_irqsave()[0] = CpuSubmissionChannel {
+        hctx: original.hctx.clone(),
+        channel: channel.clone(),
+    };
+    let region = BlockRegion {
+        start_lba: 4,
+        end_lba: 8,
+    };
+    let descriptor = handle.describe_volume(region).unwrap();
+    let acquire = || {
+        handle
+            .access_domain()
+            .open(&descriptor, VolumeAccess::ReadWrite)
+    };
+    let device = NativeHandleBlockDevice::with_owner(handle.clone(), acquire().unwrap());
+    let io = RegionBlockDevice::new(device, region).async_io().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        io.write(4, &[1; 512]).as_mut().poll(&mut cx),
+        Poll::Ready(Err(BlockError::InvalidRequest))
+    );
+    assert_eq!(
+        io.write(0, &[1; 511]).as_mut().poll(&mut cx),
+        Poll::Ready(Err(BlockError::InvalidRequest))
+    );
+    let mut write = io.write(1, &[2; 512]);
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+    drop(write);
+    drop(io);
+    assert!(matches!(acquire(), Err(BlockError::ResourceBusy)));
+    let submitted = channel.try_recv().unwrap();
+    assert_eq!(submitted.request.lba, 5);
+    assert_eq!(submitted.request.op, RequestOp::Write);
+    let data = submitted.request.data.map(|d| d.complete_without_device());
+    handle.inner.request_completed(RequestOp::Write);
+    submitted
+        .completion
+        .complete(CompletedRequest::new(RequestId::new(1), Ok(()), data));
+    assert!(acquire().is_ok());
+    handle.inner.cpu_channels.lock_irqsave()[0] = original;
+    let _ = handle.shutdown();
 }

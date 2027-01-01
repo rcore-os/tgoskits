@@ -48,7 +48,7 @@ pub trait AccessPolicy {
 
     /// Authorizes renaming or exchanging `source` in `source_dir` with the
     /// optional `target` in `target_dir` under `options`. Called with the
-    /// namespace writer held, including for same-directory operations.
+    /// namespace gate held, including for same-directory operations.
     /// Implementations must not resolve names or reenter the namespace gate.
     fn check_rename(
         &self,

@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
-    Location, NamespaceAccess, NodeType, VfsError, VfsResult,
+    Location, NamespaceAccess, NodeType, PinnedLocation, VfsError, VfsResult,
     path::{Component, Path, PathDirectoryRequirement as DirectoryRequirement},
 };
 
@@ -316,10 +316,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
     }
 
     fn root(&self) -> &'ctx Location {
+        self.root_pin().location()
+    }
+
+    fn root_pin(&self) -> &'ctx PinnedLocation {
         if self.scoped() {
-            self.context.current_dir()
+            self.context.current_pin()
         } else {
-            self.context.root_dir()
+            self.context.root_pin()
         }
     }
 
@@ -420,6 +424,36 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         intent: WalkIntent,
         mode: WalkMode,
     ) -> WalkResult<(&'ctx Location, Option<u64>, WalkTarget<T>)> {
+        crate::synchronous(self.select_mode::<false>(path, intent, mode))
+    }
+
+    pub(super) async fn prepare_async(
+        &mut self,
+        path: &Path,
+        intent: WalkIntent,
+    ) -> WalkResult<PreparedPath<T>> {
+        let (start, epoch, target) = self
+            // Non-scoped async walks validate each held origin separately.
+            // Unrelated publications during I/O do not restart the walk.
+            .select_mode::<true>(
+                path,
+                intent,
+                if self.scoped() {
+                    WalkMode::Optimistic
+                } else {
+                    WalkMode::Guarded
+                },
+            )
+            .await?;
+        Ok(self.hold(start, epoch, target))
+    }
+
+    async fn select_mode<const ASYNC: bool>(
+        &mut self,
+        path: &Path,
+        intent: WalkIntent,
+        mode: WalkMode,
+    ) -> WalkResult<(&'ctx Location, Option<u64>, WalkTarget<T>)> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound.into());
         }
@@ -428,18 +462,19 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         }
         // Absolute requests select the effective root, not the cwd/dirfd.
         // Relative requests retain a covered held start without following its cover.
-        let start = if path.is_absolute() {
-            self.root()
+        let root = self.root_pin();
+        let pin = if path.is_absolute() {
+            root
         } else {
-            self.context.current_dir()
+            self.context.current_pin()
         };
+        let start = pin.location();
         let domain = start.mountpoint().domain();
         let epoch = match mode {
             WalkMode::Optimistic => {
                 let sampled = domain.stable_epoch();
-                self.stable_prefix = start.has_stable_origin(domain, sampled)
-                    && (start.ptr_eq(self.root())
-                        || self.root().has_stable_origin(domain, sampled));
+                self.stable_prefix = pin.confirms_origin(domain, sampled)
+                    && (start.ptr_eq(root.location()) || root.confirms_origin(domain, sampled));
                 let epoch = if self.stable_prefix {
                     sampled
                 } else {
@@ -467,12 +502,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         if intent.require_directory {
             tail.required = DirectoryRequirement::Directory;
         }
-        let result = self.resolve_core(
-            start.clone(),
-            Segment::new(Cow::Borrowed(path.as_str()), tail),
-            intent,
-            epoch,
-        );
+        let result = self
+            .resolve_core::<ASYNC>(
+                start.clone(),
+                Segment::new(Cow::Borrowed(path.as_str()), tail),
+                intent,
+                epoch,
+            )
+            .await;
         // Namespace instability can explain topology/lookup errors, not DAC
         // errors or link policy failures. Do not turn arbitrary errors into retries.
         let target = match result {
@@ -486,7 +523,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         Ok((start, epoch, target))
     }
 
-    fn resolve_core(
+    async fn resolve_core<const ASYNC: bool>(
         &mut self,
         mut location: Location,
         mut segment: Segment<'_>,
@@ -552,23 +589,33 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
                         let domain = location.mountpoint().domain();
-                        location.prepare_namespace_lookup(name)?;
-                        let selected = match epoch {
-                            Some(epoch) => {
-                                if let Some(hit) = location.lookup_cached_at(name, epoch) {
-                                    Ok(hit)
-                                } else {
+                        let selected = if ASYNC {
+                            self.stable_prefix = false;
+                            let selected = location.lookup_no_follow_async(name).await;
+                            if epoch.is_some_and(|epoch| !domain.confirms_epoch(epoch)) {
+                                return Err(WalkError::Changed(ChangeReason::EpochChanged));
+                            }
+                            selected
+                        } else {
+                            location.prepare_namespace_lookup(name)?;
+                            match epoch {
+                                Some(epoch) => {
+                                    if let Some(hit) = location.lookup_cached_at(name, epoch) {
+                                        Ok(hit)
+                                    } else {
+                                        self.stable_prefix = false;
+                                        let read = domain
+                                            .read_if_epoch(epoch)
+                                            .map_err(WalkError::epoch)?;
+                                        location.lookup_no_follow_in(read.access(), name)
+                                    }
+                                }
+                                None => {
                                     self.stable_prefix = false;
-                                    let read =
-                                        domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
+                                    let read = domain.read_namespace();
+                                    location.validate_namespace_origin_in(read.access())?;
                                     location.lookup_no_follow_in(read.access(), name)
                                 }
-                            }
-                            None => {
-                                self.stable_prefix = false;
-                                let read = domain.read_namespace();
-                                location.validate_namespace_origin_in(read.access())?;
-                                location.lookup_no_follow_in(read.access(), name)
                             }
                         };
                         let next = match selected {
@@ -600,7 +647,10 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                             } else {
                                 WalkTail::intermediate()
                             };
-                            match self.follow_link(&location, &next, tail, intent.allow_terminal)? {
+                            match self
+                                .follow_link::<ASYNC>(&location, &next, tail, intent.allow_terminal)
+                                .await?
+                            {
                                 FollowTarget::Path(text) => {
                                     if !final_component {
                                         suffixes.push(segment);
@@ -667,7 +717,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         Ok(())
     }
 
-    fn follow_link(
+    async fn follow_link<const ASYNC: bool>(
         &mut self,
         parent: &Location,
         link: &Location,
@@ -676,7 +726,11 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
     ) -> VfsResult<FollowTarget<T>> {
         self.begin_follow_link(link)?;
         let target = if self.resolver.uses_vfs_symlink_text(link) {
-            FollowTarget::Path(link.read_link()?)
+            FollowTarget::Path(if ASYNC {
+                link.read_link_async().await?
+            } else {
+                link.read_link()?
+            })
         } else {
             self.resolver.resolve_link(link)?
         };
@@ -745,16 +799,17 @@ impl PathWalk<'_, '_> {
                 (mode == WalkMode::Optimistic).then(|| read.epoch())
             };
             let tail = WalkTail::initial(true).nested();
-            let target = match self.follow_link(&parent, &link, tail, true)? {
-                FollowTarget::Path(text) => self.resolve_core(
-                    parent.clone(),
-                    Segment::new(Cow::Owned(text), tail),
-                    WalkIntent::lookup(true),
-                    epoch,
-                )?,
-                FollowTarget::Jump(target) => WalkTarget::Existing(target),
-                FollowTarget::Terminal(never) => match never {},
-            };
+            let target =
+                match crate::synchronous(self.follow_link::<false>(&parent, &link, tail, true))? {
+                    FollowTarget::Path(text) => crate::synchronous(self.resolve_core::<false>(
+                        parent.clone(),
+                        Segment::new(Cow::Owned(text), tail),
+                        WalkIntent::lookup(true),
+                        epoch,
+                    ))?,
+                    FollowTarget::Jump(target) => WalkTarget::Existing(target),
+                    FollowTarget::Terminal(never) => match never {},
+                };
             let prepared = PreparedPath {
                 start: parent.clone(),
                 effective_root: self.root().clone(),

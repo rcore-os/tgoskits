@@ -12,6 +12,7 @@ pub(super) const MAX_READAHEAD_PAGES: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ReadAheadPlan {
     pub(super) window_pages: usize,
+    pub(super) prefetch_at: Option<u64>,
 }
 
 pub(super) struct ReadAheadState {
@@ -25,6 +26,12 @@ pub(super) struct ReadAheadState {
 struct ReadAheadWindow {
     pages: Range<u64>,
     pending: AtomicBool,
+}
+
+impl ReadAheadWindow {
+    fn trigger(&self) -> u64 {
+        self.pages.start + (self.pages.end - self.pages.start) / 2
+    }
 }
 
 /// Owns one speculative attempt. Releasing it re-arms its original window,
@@ -84,7 +91,17 @@ impl ReadAheadState {
         } else {
             INITIAL_READAHEAD_PAGES
         };
-        ReadAheadPlan { window_pages }
+        // A hit can only advance an existing sequential window. Keep a
+        // request-local hint; take_prefetch rechecks the live window.
+        let prefetch_at = self
+            .loaded
+            .as_ref()
+            .filter(|window| first_page < window.pages.end)
+            .map(|window| window.trigger());
+        ReadAheadPlan {
+            window_pages,
+            prefetch_at,
+        }
     }
 
     pub(super) fn loaded(&mut self, range: Range<u64>) {
@@ -119,8 +136,7 @@ impl ReadAheadState {
         let source = self.loaded.as_ref()?;
         let window = &source.pages;
         let page = u64::from(page);
-        let trigger = window.start + (window.end - window.start) / 2;
-        if !window.contains(&page) || page < trigger || window.end >= file_pages {
+        if !window.contains(&page) || page < source.trigger() || window.end >= file_pages {
             return None;
         }
         let next = window.end;
@@ -144,22 +160,16 @@ mod tests {
     fn sequential_reads_grow_a_bounded_window_and_random_reads_reset_it() {
         let mut state = ReadAheadState::new();
 
-        assert_eq!(
-            state.plan(0, PAGE_SIZE as u64).window_pages,
-            INITIAL_READAHEAD_PAGES
-        );
-        assert_eq!(
-            state
-                .plan(PAGE_SIZE as u64, (PAGE_SIZE * 2) as u64)
-                .window_pages,
-            INITIAL_READAHEAD_PAGES * 2
-        );
-        assert_eq!(
-            state
-                .plan(17 * PAGE_SIZE as u64, 18 * PAGE_SIZE as u64)
-                .window_pages,
-            1
-        );
+        let plan = state.plan(0, PAGE_SIZE as u64);
+        assert_eq!(plan.window_pages, INITIAL_READAHEAD_PAGES);
+        assert_eq!(plan.prefetch_at, None);
+        state.loaded(0..4);
+        let plan = state.plan(PAGE_SIZE as u64, (PAGE_SIZE * 2) as u64);
+        assert_eq!(plan.window_pages, INITIAL_READAHEAD_PAGES * 2);
+        assert_eq!(plan.prefetch_at, Some(2));
+        let plan = state.plan(17 * PAGE_SIZE as u64, 18 * PAGE_SIZE as u64);
+        assert_eq!(plan.window_pages, 1);
+        assert_eq!(plan.prefetch_at, None);
         assert_eq!(
             state
                 .plan(18 * PAGE_SIZE as u64, 19 * PAGE_SIZE as u64)

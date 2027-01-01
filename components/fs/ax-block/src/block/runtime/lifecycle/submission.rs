@@ -137,13 +137,14 @@ impl DeviceRef {
         &self,
         request: OwnedRequest,
     ) -> Result<CompletionSubscription, SubmitError> {
-        self.submit_owned_async_retained(request, None).await
+        self.submit_owned_async_retained(request, None, None).await
     }
 
     pub(super) async fn submit_owned_async_retained(
         &self,
         request: OwnedRequest,
         owner: Option<Arc<crate::access::AccessOwner>>,
+        retention: Option<crate::block::Retention>,
     ) -> Result<CompletionSubscription, SubmitError> {
         if !self
             .inner
@@ -183,7 +184,10 @@ impl DeviceRef {
                     })
             };
             match guard {
-                Ok(guard) => group.retain_single_owner(guard),
+                Ok(mut guard) => {
+                    guard.retention = retention;
+                    group.retain_single_owner(guard)
+                }
                 Err(error) => return Err(SubmitError::new(super::ownership_error(error), request)),
             }
         }

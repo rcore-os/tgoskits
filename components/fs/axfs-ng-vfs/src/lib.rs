@@ -160,3 +160,13 @@ pub enum VfsError {
 pub type VfsResult<T = ()> = Result<T, VfsError>;
 
 pub use ax_sync::{Mutex as NamespaceMutex, RawSpinLock, RawSpinLockGuard};
+
+/// Local, object-safe operation. Borrowed buffers stay live through completion.
+/// Legacy providers perform their synchronous operation on the first poll.
+pub type VfsFuture<'a, T> =
+    core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = VfsResult<T>> + 'a>>;
+
+/// Backend completion includes publication effects even on an I/O error.
+/// On cancellation, the next lookup drains native commits before reloading.
+pub type NamespaceFuture<'a, T> =
+    core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = NamespaceOutcome<T>> + 'a>>;

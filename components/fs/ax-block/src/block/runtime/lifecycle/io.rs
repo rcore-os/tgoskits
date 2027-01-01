@@ -356,3 +356,88 @@ pub(super) fn ensure_sleepable() -> BlockResult {
         Ok(())
     }
 }
+
+#[cfg(feature = "cache")]
+impl DeviceRef {
+    pub(crate) async fn async_read(
+        &self,
+        lba: u64,
+        out: &mut [u8],
+        owner: Arc<AccessOwner>,
+        retention: crate::block::Retention,
+    ) -> BlockResult {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let queue = self.inner.selected_queue().ok_or(BlockError::Io)?;
+        for chunk in transfer_plan(queue.info(), lba, out.len(), RequestOp::Read)? {
+            let request = prepare_read_requests(&queue, core::slice::from_ref(&chunk))?
+                .pop_front()
+                .ok_or(BlockError::InvalidState)?;
+            let completed = self
+                .async_transfer(request, owner.clone(), retention.clone())
+                .await?;
+            complete_read_chunk(&chunk, completed, out)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn async_write(
+        &self,
+        lba: u64,
+        data: &[u8],
+        owner: Arc<AccessOwner>,
+        retention: crate::block::Retention,
+    ) -> BlockResult {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let queue = self.inner.selected_queue().ok_or(BlockError::Io)?;
+        for chunk in transfer_plan(queue.info(), lba, data.len(), RequestOp::Write)? {
+            let request = prepare_write_requests(
+                &queue,
+                core::slice::from_ref(&chunk),
+                data,
+                RequestFlags::NONE,
+            )?
+            .pop_front()
+            .ok_or(BlockError::InvalidState)?;
+            self.async_transfer(request, owner.clone(), retention.clone())
+                .await?
+                .result
+                .map_err(BlockError::from)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn async_flush(
+        &self,
+        owner: Arc<AccessOwner>,
+        retention: crate::block::Retention,
+    ) -> BlockResult {
+        let request = OwnedRequest {
+            op: RequestOp::Flush,
+            lba: 0,
+            block_count: 0,
+            data: None,
+            flags: RequestFlags::NONE,
+        };
+        self.async_transfer(request, owner, retention)
+            .await?
+            .result
+            .map_err(BlockError::from)
+    }
+
+    async fn async_transfer(
+        &self,
+        request: OwnedRequest,
+        owner: Arc<AccessOwner>,
+        retention: crate::block::Retention,
+    ) -> BlockResult<CompletedRequest> {
+        let subscription = self
+            .submit_owned_async_retained(request, Some(owner), Some(retention))
+            .await
+            .map_err(|e| BlockError::from(e.error))?;
+        Ok(subscription.recv_async().await)
+    }
+}

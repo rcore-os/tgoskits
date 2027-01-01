@@ -1,112 +1,118 @@
-//! Owned, bounded contiguous bytes spanning backing I/O without cache locks.
+//! A round pins frames and their dirty generations. The index protects
+//! selection, never allocation, byte copies, or a device transfer.
 
 use super::*;
+use crate::file::cache::admission::IoGuard;
 
 const MAX_BATCH_PAGES: usize = 256;
-
-struct WritebackBatch {
-    offset: u64,
-    bytes: Vec<u8>,
-    versions: Vec<PageVersion>,
-}
-
-struct PageVersion {
-    selection_index: usize,
-    generation: u64,
-}
 
 impl WritebackPages<'_> {
     pub(super) fn write_back(&self) -> VfsResult<()> {
         let mut cursor = 0;
-        while let Some(batch) = self.prepare_batch(&mut cursor)? {
-            super::super::backing::write_all_at(
-                self.shared.backing()?,
-                &batch.bytes,
-                batch.offset,
-            )?;
-            self.complete_batch(&batch);
+        let mut writer = None;
+        while let Some(run) = self.next_run(&mut cursor, self.shared.io_lock.lock()) {
+            let (offset, bytes) = self.snapshot_run(run)?;
+            if self.discarded() {
+                break;
+            }
+            let file = self.shared.backing()?;
+            match writer.get_or_insert_with(|| file.begin_writeback()) {
+                Some(round) => round.write(offset, bytes)?,
+                None => super::super::backing::write_all_at(file, &bytes, offset)?,
+            }
+            self.complete_batch(run, self.shared.io_lock.lock());
         }
         Ok(())
     }
 
-    fn prepare_batch(&self, cursor: &mut usize) -> VfsResult<Option<WritebackBatch>> {
-        let capacity = (self.pages.len() - *cursor).min(MAX_BATCH_PAGES);
-        if capacity == 0 {
-            return Ok(None);
-        }
-        let mut batch = WritebackBatch::new(capacity)?;
-        let _io = self.shared.io_lock.lock();
-        #[cfg(feature = "vfs")]
-        if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
-            return Ok(None);
-        }
-        let mut cache = self.shared.page_cache.lock();
-        while *cursor < self.pages.len() && batch.versions.len() < MAX_BATCH_PAGES {
-            let tracked = &self.pages[*cursor];
-            if !tracked.protected {
-                if batch.bytes.is_empty() {
-                    *cursor += 1;
-                    continue;
-                }
+    pub(super) async fn write_async(&self) -> VfsResult<()> {
+        let mut cursor = 0;
+        let mut writer = None;
+        while let Some(run) = self.next_run(&mut cursor, self.shared.io_lock.lock_async().await) {
+            let (offset, bytes) = self.snapshot_run(run)?;
+            if self.discarded() {
                 break;
             }
-            let current = cache
-                .get_mut(&tracked.number)
-                .filter(|page| page.paddr() == Ok(tracked.paddr) && page.dirty);
-            let Some(mut page) = current else {
-                if batch.bytes.is_empty() {
-                    *cursor += 1;
-                    continue;
-                }
-                break;
-            };
-            let offset = u64::from(tracked.number) * PAGE_SIZE as u64;
-            if batch.bytes.is_empty() {
-                batch.offset = offset;
-            } else if offset != batch.offset + batch.bytes.len() as u64 {
-                break;
+            let file = self.shared.backing()?;
+            match writer.get_or_insert_with(|| file.begin_writeback()) {
+                Some(round) => round.write_async(offset, bytes).await?,
+                None => super::super::backing::write_all_at_async(file, &bytes, offset).await?,
             }
-            let len = self.file_len.saturating_sub(offset).min(PAGE_SIZE as u64) as usize;
-            // The fixed selection excludes pages at/after its captured EOF.
-            debug_assert!(len != 0);
-            batch.bytes.extend_from_slice(&page.data()[..len]);
-            batch.versions.push(PageVersion {
-                selection_index: *cursor,
-                generation: page.dirty_generation,
-            });
-            *cursor += 1;
+            self.complete_batch(run, self.shared.io_lock.lock_async().await);
         }
-        Ok((!batch.bytes.is_empty()).then_some(batch))
+        Ok(())
     }
 
-    fn complete_batch(&self, batch: &WritebackBatch) {
-        let _io = self.shared.io_lock.lock();
+    fn next_run(&self, cursor: &mut usize, _io: IoGuard<'_>) -> Option<&[WritebackPage]> {
+        if *cursor == self.pages.len() || self.discarded() {
+            return None;
+        }
         let mut cache = self.shared.page_cache.lock();
-        for version in &batch.versions {
-            let tracked = &self.pages[version.selection_index];
-            if let Some(mut page) = cache.get_mut(&tracked.number)
-                && page.paddr() == Ok(tracked.paddr)
+        let mut start = *cursor;
+        while let Some(page) = self.pages.get(*cursor) {
+            if start != *cursor
+                && (*cursor - start == MAX_BATCH_PAGES
+                    || self.pages[*cursor - 1].number.checked_add(1) != Some(page.number))
             {
-                page.complete_writeback(version.generation);
+                break;
+            }
+            let current = page.protected
+                && cache
+                    .peek_mut(&page.number)
+                    .is_some_and(|p| p.dirty && p.matches_backing(&page.backing));
+            if !current && start != *cursor {
+                break;
+            }
+            *cursor += 1;
+            if !current {
+                start = *cursor;
             }
         }
+        (start != *cursor).then(|| &self.pages[start..*cursor])
     }
-}
 
-impl WritebackBatch {
-    fn new(pages: usize) -> VfsResult<Self> {
+    fn discarded(&self) -> bool {
+        #[cfg(feature = "vfs")]
+        {
+            self.shared.is_unlinked() || self.shared.is_closed_zero_link()
+        }
+        #[cfg(not(feature = "vfs"))]
+        {
+            false
+        }
+    }
+
+    fn snapshot_run(&self, run: &[WritebackPage]) -> VfsResult<(u64, Vec<u8>)> {
+        let offset = u64::from(run[0].number) * PAGE_SIZE as u64;
+        let len = (self.file_len - offset).min((run.len() * PAGE_SIZE) as u64) as usize;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(pages * PAGE_SIZE)
+            .try_reserve_exact(len)
             .map_err(|_| VfsError::NoMemory)?;
-        let mut versions = Vec::new();
-        versions
-            .try_reserve_exact(pages)
-            .map_err(|_| VfsError::NoMemory)?;
-        Ok(Self {
-            offset: 0,
-            bytes,
-            versions,
-        })
+        #[cfg(test)]
+        {
+            let observer = self.shared.before_snapshot.lock().take();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+        // No lock acquisition after taking the individual frame lock. A
+        // concurrent fault or write leaves Redirtied set for the next round.
+        for page in run {
+            page.backing
+                .append_snapshot((len - bytes.len()).min(PAGE_SIZE), &mut bytes);
+        }
+        Ok((offset, bytes))
+    }
+
+    fn complete_batch(&self, run: &[WritebackPage], _io: IoGuard<'_>) {
+        let mut cache = self.shared.page_cache.lock();
+        for tracked in run {
+            if let Some(mut page) = cache.peek_mut(&tracked.number)
+                && page.matches_backing(&tracked.backing)
+            {
+                page.complete_writeback(tracked.generation);
+            }
+        }
     }
 }

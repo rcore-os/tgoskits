@@ -2,7 +2,7 @@ use core::mem::ManuallyDrop;
 
 use dma_api::DeviceDma;
 
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 use super::super::waiters::AsyncWaiter;
 use super::*;
 
@@ -345,7 +345,7 @@ impl DeviceInner {
         info
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn listen_for_admission(&self) -> AsyncWaiter {
         self.admission_async_waiters.listen()
     }

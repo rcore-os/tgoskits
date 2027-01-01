@@ -166,6 +166,17 @@ pub trait BlockFilesystemBackend: Send + Sync {
     fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
         None
     }
+    /// Asynchronous counterpart of [`Self::mount`].
+    fn mount_async<'a>(
+        &'a self,
+        domain: &'a Arc<VfsDomain>,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        access: BlockFilesystemAccess,
+        cache: Arc<dyn CacheHost>,
+    ) -> axfs_ng_vfs::VfsFuture<'a, Filesystem> {
+        alloc::boxed::Box::pin(async move { self.mount(domain, device, region, access, cache) })
+    }
 }
 
 /// Prepares a writable filesystem on its final volume after partition growth.

@@ -1,3 +1,4 @@
+mod asynchronous;
 mod context;
 mod mutation;
 pub(crate) mod walk;

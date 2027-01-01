@@ -113,7 +113,10 @@ impl OpenedFileIo for FileNode {
 pub enum FileBackend {
     /// File I/O goes through the page cache.
     Cached(CachedFile),
-    /// File I/O bypasses the page cache and hits the VFS directly.
+    /// A regular file with direct data I/O and a shared cache owner for
+    /// writeback, layout changes and synchronization with buffered aliases.
+    DirectRegular(CachedFile),
+    /// Uncached device, path or other provider without a shared data cache.
     Direct(Location),
     /// Regular-file operations owned by this open; metadata uses the location.
     OpenedRegular {
@@ -136,6 +139,7 @@ impl FileBackend {
         Self::Direct(location)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_cached(location: Location) -> VfsResult<Self> {
         Ok(Self::Cached(CachedFile::get_or_create(location)?))
     }
@@ -145,7 +149,7 @@ impl FileBackend {
         match self {
             Self::OpenedRegular { operations, .. } => operations.inner().flags(),
             Self::Opened { io, .. } => io.flags(),
-            Self::Cached(_) | Self::Direct(_) => self.location().flags(),
+            Self::Cached(_) | Self::DirectRegular(_) | Self::Direct(_) => self.location().flags(),
         }
     }
 
@@ -156,10 +160,17 @@ impl FileBackend {
         }
     }
 
+    pub(super) fn buffered_times(&self) -> Option<&axfs_ng_vfs::BufferedFileTimes> {
+        if matches!(self, Self::Opened { .. }) {
+            return None;
+        }
+        self.regular_operations().ok()?.buffered_times()
+    }
+
     /// Returns the backend-visible file length.
     pub fn len(&self) -> VfsResult<u64> {
         match self {
-            Self::Cached(cached) => Ok(cached.len()),
+            Self::Cached(cached) | Self::DirectRegular(cached) => cached.settled_len(),
             Self::Direct(loc) => loc.len(),
             Self::OpenedRegular { operations, .. } => operations.inner().len(),
             Self::Opened { io, .. } => io.len(),
@@ -175,6 +186,7 @@ impl FileBackend {
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
+            Self::DirectRegular(cached) => Self::read_direct(&Bypass(cached), dst, offset),
             Self::Direct(location) => Self::read_direct(location, dst, offset),
             Self::OpenedRegular { operations, .. } => Self::read_direct(operations, dst, offset),
             Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
@@ -227,9 +239,10 @@ impl FileBackend {
     pub fn read_buf_at(&self, dst: BorrowedCursor<'_, u8>, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_buf_at(dst, offset),
-            Self::Direct(_) | Self::OpenedRegular { .. } | Self::Opened { .. } => {
-                self.read_at(dst, offset)
-            }
+            Self::DirectRegular(_)
+            | Self::Direct(_)
+            | Self::OpenedRegular { .. }
+            | Self::Opened { .. } => self.read_at(dst, offset),
         }
     }
 
@@ -239,6 +252,7 @@ impl FileBackend {
             Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
                 Self::finish_cached_write(cached, written)
             }),
+            Self::DirectRegular(cached) => Self::write_direct(&Bypass(cached), src, offset),
             Self::Direct(location) => Self::write_direct(location, src, offset),
             Self::OpenedRegular { operations, .. } => Self::write_direct(operations, src, offset),
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
@@ -258,7 +272,11 @@ impl FileBackend {
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
         while !src.is_empty() {
             let limit = src.remaining().min(buf.len());
-            let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
+            let read = match src.read(&mut buf[..limit]) {
+                Ok(read) => read,
+                Err(_) if total != 0 => return Ok(total),
+                Err(error) => return Err(io_error_to_vfs_error(error)),
+            };
             if read == 0 {
                 break;
             }
@@ -266,7 +284,7 @@ impl FileBackend {
             while chunk_written < read {
                 let written = match io.write_at(&buf[chunk_written..read], offset) {
                     Ok(written) => written,
-                    Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
+                    Err(_) if total > 0 => return Ok(total),
                     Err(err) => return Err(err),
                 };
                 if written == 0 {
@@ -296,6 +314,12 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
+            Self::DirectRegular(cache) => Self::append_staged(
+                src,
+                false,
+                || cache.settled_len(),
+                |buf| cache.write_direct(buf, None),
+            ),
             Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
@@ -354,7 +378,7 @@ impl FileBackend {
                 .map_err(io_error_to_vfs_error)
             {
                 Ok(written) => written,
-                Err(VfsError::WouldBlock) if total > 0 => break,
+                Err(_) if total > 0 => break,
                 Err(err) => return Err(err),
             };
             total += written;
@@ -387,7 +411,7 @@ impl FileBackend {
     /// Returns a reference to the underlying [`Location`].
     pub fn location(&self) -> &Location {
         match self {
-            Self::Cached(cached) => cached.location(),
+            Self::Cached(cached) | Self::DirectRegular(cached) => cached.location(),
             Self::Direct(loc) => loc,
             Self::OpenedRegular { location, .. } => location,
             Self::Opened { location, .. } => location,
@@ -397,7 +421,7 @@ impl FileBackend {
     /// Flushes cached data (and optionally metadata) to disk.
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.sync(data_only),
+            Self::Cached(cached) | Self::DirectRegular(cached) => cached.sync(data_only),
             Self::Direct(loc) => loc.entry().as_file()?.sync(data_only),
             Self::OpenedRegular { operations, .. } => operations.inner().sync(data_only),
             Self::Opened { io, .. } => io.sync(data_only),
@@ -407,7 +431,7 @@ impl FileBackend {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.set_len(len),
+            Self::Cached(cached) | Self::DirectRegular(cached) => cached.set_len(len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
             Self::OpenedRegular { operations, .. } => {
                 RegularFileOps::set_len(operations.inner().as_ref(), len)
@@ -429,12 +453,46 @@ impl FileBackend {
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.operate_range(offset, len, operation),
+            Self::Cached(cached) | Self::DirectRegular(cached) => {
+                cached.operate_range(offset, len, operation)
+            }
             Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
             Self::OpenedRegular { operations, .. } => {
                 operations.operate_range(offset, len, operation)
             }
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
+        }
+    }
+
+    /// Reserves backing storage asynchronously.
+    pub async fn preallocate_async(
+        &self,
+        offset: u64,
+        len: u64,
+        mode: PreallocationMode,
+    ) -> VfsResult<()> {
+        self.operate_range_async(offset, len, FileRangeOperation::Allocate(mode))
+            .await
+    }
+
+    /// Applies a range operation through the selected asynchronous backend.
+    pub async fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        match self {
+            Self::Cached(cache) | Self::DirectRegular(cache) => {
+                cache.operate_range_async(offset, len, operation).await
+            }
+            Self::Opened { .. } => Err(VfsError::OperationNotSupported),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .operate_range_async(offset, len, operation)
+                    .await
+            }
         }
     }
 
@@ -448,5 +506,103 @@ impl FileBackend {
     ) -> VfsResult<FileExtentMap> {
         self.regular_operations()?
             .map_extents(offset, len, target, extent_limit)
+    }
+}
+
+impl FileBackend {
+    /// Asynchronous read at using this description's selected backend.
+    pub async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cache) => cache.read_at_async(buf, offset).await,
+            Self::DirectRegular(cache) => cache.read_direct_async(buf, offset).await,
+            Self::Opened { .. } => self.read_at(buf, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .read_at_async(buf, offset)
+                    .await
+            }
+        }
+    }
+
+    /// Asynchronous write at using this description's selected backend.
+    pub async fn write_at_async(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cache) => cache.write_at_async(buf, offset).await,
+            Self::DirectRegular(cache) => cache
+                .write_direct_async(buf, Some(offset))
+                .await
+                .map(|(n, _)| n),
+            Self::Opened { .. } => self.write_at(buf, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .write_at_async(buf, offset)
+                    .await
+            }
+        }
+    }
+
+    /// Asynchronous append using this description's selected backend.
+    pub async fn append_async(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        match self {
+            Self::Cached(cache) => cache.append_async(buf).await,
+            Self::DirectRegular(cache) => cache.write_direct_async(buf, None).await,
+            Self::Opened { .. } => self.append(buf),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?.inner().append_async(buf).await
+            }
+        }
+    }
+
+    /// Asynchronous set len using this description's selected backend.
+    pub async fn set_len_async(&self, len: u64) -> VfsResult<()> {
+        match self {
+            Self::Cached(cache) | Self::DirectRegular(cache) => cache.set_len_async(len).await,
+            Self::Opened { .. } => self.set_len(len),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?.inner().set_len_async(len).await
+            }
+        }
+    }
+
+    /// Asynchronous sync using this description's selected backend.
+    pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
+        match self {
+            Self::Cached(cache) | Self::DirectRegular(cache) => cache.sync_async(data_only).await,
+            Self::Opened { .. } => self.sync(data_only),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .sync_async(data_only)
+                    .await
+            }
+        }
+    }
+}
+
+// Keep user copies outside cache admission. Each invocation owns only a
+// resident kernel slice, even when the caller uses a faulting reader/writer.
+struct Bypass<'a>(&'a CachedFile);
+
+impl OpenedFileIo for Bypass<'_> {
+    fn len(&self) -> VfsResult<u64> {
+        self.0.settled_len()
+    }
+
+    fn flags(&self) -> NodeFlags {
+        self.0.location().flags()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.0.read_direct(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.0.write_direct(buf, Some(offset)).map(|(n, _)| n)
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.0.sync(data_only)
     }
 }

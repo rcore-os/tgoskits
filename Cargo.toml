@@ -326,6 +326,7 @@ rockchip-soc = { version = "0.4", path = "drivers/soc/rockchip/rockchip-soc" }
 sg2002-tpu = { version = "0.4", path = "drivers/tpu/sg2002-tpu" }
 rdrive = { version = "0.25", path = "drivers/rdrive" }
 rdrive-macros = { version = "0.4", path = "drivers/rdrive-macros" }
+kext4 = { git = "https://gitee.com/zr233/x-kernel.git", rev = "f3fcf5b0c1fd709917cb3c28d597f282e405a428", default-features = false }
 rsext4 = { version = "0.10", path = "components/fs/rsext4" }
 scope-local = { version = "0.6", path = "components/sync/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }
@@ -398,6 +399,7 @@ buddy-slab-allocator = { version = "0.6", path = "components/memory/buddy-slab-a
 cfg-if = "1.0"
 chrono = { version = "0.4.38", default-features = false }
 env_logger = "0.11"
+event-listener = { version = "5", default-features = false }
 futures = { version = "0.3", default-features = false }
 figment = { version = "0.10.19", default-features = false }
 getrandom = "0.4"

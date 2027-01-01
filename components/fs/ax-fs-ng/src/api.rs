@@ -145,3 +145,51 @@ pub fn metadata(path: &str) -> VfsResult<FileAttr> {
 pub fn symlink_metadata(path: &str) -> VfsResult<FileAttr> {
     metadata_at(None, path, false)
 }
+
+/// Returns the attributes of the object reached after following links.
+pub async fn metadata_async(path: &str) -> VfsResult<FileAttr> {
+    let context = current_fs_context().lock().clone();
+    if path.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    context.metadata_async(path).await
+}
+
+/// Reads an entire file using one snapshot of the current paths.
+pub async fn read_async(path: &str) -> VfsResult<alloc::vec::Vec<u8>> {
+    let context = current_fs_context().lock().clone();
+    context.read_async(path).await
+}
+
+/// Replaces a file's contents using one snapshot of the current paths.
+pub async fn write_async(path: &str, data: &[u8]) -> VfsResult {
+    let context = current_fs_context().lock().clone();
+    context.write_async(path, data).await
+}
+
+/// Creates an empty directory without creating its parents.
+pub async fn create_dir_async(path: &str) -> VfsResult {
+    let context = current_fs_context().lock().clone();
+    context
+        .create_dir_async(path, NodePermission::default(), 0, 0, &AllowAllPolicy)
+        .await?;
+    Ok(())
+}
+
+/// Removes one empty directory.
+pub async fn remove_dir_async(path: &str) -> VfsResult {
+    let context = current_fs_context().lock().clone();
+    context.remove_dir_async(path, &AllowAllPolicy).await
+}
+
+/// Removes one non-directory binding.
+pub async fn remove_file_async(path: &str) -> VfsResult {
+    let context = current_fs_context().lock().clone();
+    context.remove_file_async(path, &AllowAllPolicy).await
+}
+
+/// Renames an object relative to one shared snapshot of the current paths.
+pub async fn rename_async(old: &str, new: &str) -> VfsResult {
+    let context = current_fs_context().lock().clone();
+    context.rename_async(old, new, &AllowAllPolicy).await
+}

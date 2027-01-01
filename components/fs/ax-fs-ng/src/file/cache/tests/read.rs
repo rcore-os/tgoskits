@@ -1,5 +1,7 @@
 use core::{io::BorrowedBuf, mem::MaybeUninit};
 
+use ax_io::{IoBufMut, Write};
+
 use super::*;
 use crate::file::FileBackend;
 
@@ -12,6 +14,12 @@ fn resident_cache_hit_needs_no_scratch_page_or_backing_read() {
         cached.read_at(&mut warm[..], 0).unwrap();
         let allocations = provider.alloc_count();
         let reads = backing.state.lock().unwrap().read_calls;
+
+        // A faultable destination still gets a private snapshot, but a hit
+        // no longer needs a physical page from the cache frame provider.
+        let mut generic = [0; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut generic[..], 0), Ok(PAGE_SIZE));
+        assert_eq!(generic, [0x5a; PAGE_SIZE]);
 
         let mut bytes = [MaybeUninit::uninit(); PAGE_SIZE];
         let mut dst = BorrowedBuf::from(&mut bytes[..]);
@@ -86,6 +94,35 @@ fn empty_and_eof_reads_do_not_allocate_or_touch_storage() {
 }
 
 #[test]
+fn retained_read_rechecks_the_frame_after_an_index_edit() {
+    with_test_page_provider(true, |_| {
+        let file = reopen_cached_file(Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE])));
+        let mut warm = [0; 1];
+        assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
+        let index = &file.shared.page_cache;
+        let mut batch = super::super::index::ReadBatch::new(PAGE_SIZE as u64);
+        let old = batch.candidate(index, 0).unwrap();
+        let mut replacement = crate::file::page::PageCache::new().unwrap();
+        replacement.data()[0] = 0x91;
+        {
+            let mut editor = index.try_lock().unwrap();
+            assert!(batch.candidate(index, 0).is_none());
+            let retired = editor.put(0, replacement).unwrap();
+            assert!(retired.matches_backing(&old.frame));
+        }
+        {
+            // The old allocation is still readable, but the page number
+            // now belongs to a different frame.
+            let bytes = old.frame.read_bytes();
+            assert_eq!(bytes[0], 0x5a);
+            assert_eq!(index.confirm_read(&old, || Some(1)), None);
+        }
+        assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
+        assert_eq!(warm, [0x91]);
+    });
+}
+
+#[test]
 fn resident_cache_hit_does_not_take_unrelated_io_owner() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
@@ -128,12 +165,33 @@ fn backing_failure_leaves_cursor_prefix_and_no_new_cached_page() {
 }
 
 #[test]
+fn a_direct_read_racing_buffered_growth_never_returns_the_unwritten_gap() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![0x51]));
+        let cached = reopen_cached_file(backing.clone());
+        let writer = cached.clone();
+        let storage = backing.clone();
+        backing.set_read_observer(Some(Arc::new(move || {
+            storage.set_read_observer(None);
+            writer.write_at(&[0x52; PAGE_SIZE - 1][..], 1).unwrap();
+        })));
+        let mut bytes = [0; PAGE_SIZE];
+        let count = cached.read_direct(&mut bytes, 0).unwrap();
+        assert_eq!(cached.len(), PAGE_SIZE as u64);
+        assert_eq!(bytes[0], 0x51);
+        // The old EOF and the newly written prefix are both valid snapshots.
+        assert!(count == 1 || count == PAGE_SIZE && bytes[1..].iter().all(|&b| b == 0x52));
+        cached.sync(false).unwrap();
+    });
+}
+
+#[test]
 fn direct_backend_cursor_handles_short_reads_and_eof_incrementally() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(b"contents".to_vec()));
         backing.state.lock().unwrap().max_read = 2;
         let cached = reopen_cached_file(backing.clone());
-        let backend = FileBackend::Direct(cached.location().clone());
+        let backend = FileBackend::DirectRegular(cached);
         let mut bytes = [MaybeUninit::uninit(); 20];
         let mut dst = BorrowedBuf::from(&mut bytes[..]);
         dst.unfilled().append(b"prefix");
@@ -160,9 +218,18 @@ fn short_user_writer_can_reenter_cache_without_locks_or_lost_bytes() {
             cached: &cached,
             received: Vec::new(),
             capacity: contents.len(),
+            replace_after_first_copy: false,
         };
         assert_eq!(cached.read_at(&mut writer, 0), Ok(contents.len()));
         assert_eq!(writer.received, contents);
+
+        // Both pages are now resident. The next read can retain the second
+        // frame while the first page is being delivered to the writer.
+        writer.received.clear();
+        writer.replace_after_first_copy = true;
+        assert_eq!(cached.read_at(&mut writer, 0), Ok(PAGE_SIZE + 3));
+        assert_eq!(&writer.received[..PAGE_SIZE], &contents[..PAGE_SIZE]);
+        assert_eq!(&writer.received[PAGE_SIZE..], b"new");
     });
 }
 
@@ -170,6 +237,7 @@ struct ReentrantWriter<'a> {
     cached: &'a CachedFile,
     received: Vec<u8>,
     capacity: usize,
+    replace_after_first_copy: bool,
 }
 
 impl Write for ReentrantWriter<'_> {
@@ -177,9 +245,15 @@ impl Write for ReentrantWriter<'_> {
         assert!(self.cached.shared.io_lock_is_free_for_test());
         assert!(self.cached.shared.page_cache_lock_is_free_for_test());
         assert!(self.cached.shared.endpoint_lock_is_free_for_test());
-        let mut probe = [MaybeUninit::uninit(); 1];
-        let mut dst = BorrowedBuf::from(&mut probe[..]);
-        assert_eq!(self.cached.read_buf_at(dst.unfilled(), 0), Ok(1));
+        assert!(self.cached.read_stream.try_lock().is_some());
+        if core::mem::take(&mut self.replace_after_first_copy) {
+            self.cached.set_len(PAGE_SIZE as u64).unwrap();
+            assert_eq!(self.cached.write_at(&b"new"[..], PAGE_SIZE as u64), Ok(3));
+        }
+        // A nested faultable read must not overwrite the outer snapshot.
+        let mut probe = [0; 4];
+        assert_eq!(self.cached.read_at(&mut probe[..], 17), Ok(4));
+        assert_eq!(probe, [17, 18, 19, 20]);
         let accepted = bytes.len().min(3);
         self.received.extend_from_slice(&bytes[..accepted]);
         Ok(accepted)

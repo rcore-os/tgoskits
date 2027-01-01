@@ -1,8 +1,10 @@
 use ax_fs_ng::os::memory::test_support::lock_test_page_provider;
 use axfs_ng_vfs::{
-    CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NamespaceOutcome, NodePermission,
-    RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
+    CreateSpec, DirectoryCursor, MetadataUpdate, Mountpoint, NodePermission, RemoveEffect,
+    RenameOptions, SlotAfter,
 };
+#[cfg(feature = "rsext4")]
+use axfs_ng_vfs::{NamespaceOutcome, RenameEffect};
 
 #[cfg(feature = "vfs")]
 use super::support::create_whiteout;
@@ -810,6 +812,7 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
 
 /// Uses the ext4 fixture's real rename and installs the fault only at the
 /// publication boundary, after the work entry has been initialized.
+#[cfg(feature = "rsext4")]
 pub(crate) fn assert_copy_up_after_publish_failure(
     root: &Location,
     reuse_work_slot: bool,

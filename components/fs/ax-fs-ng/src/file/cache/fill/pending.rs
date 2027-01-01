@@ -17,6 +17,7 @@ const MAX_PENDING_FILLS: usize = 16;
 
 pub(in super::super) struct PendingFills {
     fills: Mutex<Vec<Arc<PendingFill>>>,
+    changed: event_listener::Event,
     capacity_waiters: TaskWaiters,
 }
 
@@ -45,6 +46,7 @@ impl PendingFills {
     pub(in super::super) fn new() -> Self {
         Self {
             fills: Mutex::new_initialized(Vec::new()),
+            changed: event_listener::Event::new(),
             capacity_waiters: TaskWaiters::new_initialized(),
         }
     }
@@ -101,6 +103,20 @@ impl PendingFills {
             // A ticket is never made valid again. No wrapping generation can
             // accidentally accept a read captured before a content mutation.
             fill.valid.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) async fn wait_async(&self, fill: Option<&PendingFill>) -> VfsResult<()> {
+        loop {
+            let listener = self.changed.listen();
+            if let Some(fill) = fill {
+                if fill.complete.load(Ordering::Acquire) {
+                    return (*fill.outcome.lock()).ok_or(VfsError::BadState)?;
+                }
+            } else if self.fills.lock().len() < MAX_PENDING_FILLS {
+                return Ok(());
+            }
+            listener.await;
         }
     }
 
@@ -172,6 +188,7 @@ impl FillOwner<'_> {
         self.finished = true;
         self.registry.capacity_waiters.notify_all();
         self.fill.waiters.notify_all();
+        self.registry.changed.notify(usize::MAX);
     }
 }
 

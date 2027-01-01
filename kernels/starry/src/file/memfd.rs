@@ -8,8 +8,8 @@
 //!
 //! Seals tracked:
 //!   - `F_SEAL_SEAL`    — no further seals allowed
-//!   - `F_SEAL_SHRINK`  — file size cannot shrink (enforced in ftruncate)
-//!   - `F_SEAL_GROW`    — file size cannot grow   (enforced in ftruncate)
+//!   - `F_SEAL_SHRINK`  — file size cannot shrink
+//!   - `F_SEAL_GROW`    — file size cannot grow
 //!   - `F_SEAL_WRITE`   — no further writes via write(); also rejects new
 //!     `MAP_SHARED|PROT_WRITE` mmap calls; adding it fails with `EBUSY`
 //!     while any live shared writable mapping exists
@@ -23,7 +23,10 @@
 //! `F_SEAL_FUTURE_WRITE` after populating them.
 
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use ax_fs_ng::{
     file::FileCursor,
@@ -32,7 +35,7 @@ use ax_fs_ng::{
 use ax_io::IoBuf;
 use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_down_4k};
 use ax_mm::paging::MappingFlags;
-use axfs_ng_vfs::{FileRangeOperation, VfsError, VfsResult};
+use axfs_ng_vfs::{FileRangeOperation, Location, VfsError, VfsResult};
 use axpoll::{IoEvents, Query, Readiness};
 
 use super::{File, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, get_file_like};
@@ -61,9 +64,6 @@ pub const F_SEAL_ALL: u32 =
 /// the two only differ in whether adding the seal tolerates pre-existing
 /// shared writable mappings (handled in `add_seals`).
 pub const F_SEAL_ANY_WRITE: u32 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
-
-#[derive(Clone)]
-pub(crate) struct MemfdRef(pub Arc<MemfdInode>);
 
 #[derive(Default)]
 struct SharedWriteMappings {
@@ -97,6 +97,10 @@ pub(crate) struct MemfdInode {
 }
 
 impl MemfdInode {
+    pub(crate) fn from_location(location: &Location) -> Option<Arc<Self>> {
+        location.user_data().get::<Self>()
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -234,17 +238,16 @@ pub struct Memfd {
 
 impl Memfd {
     pub fn new(inner: Arc<File>, name: String, allow_sealing: bool) -> Arc<Self> {
-        let inode = Arc::new(MemfdInode {
-            seals: AtomicU32::new(if allow_sealing { 0 } else { F_SEAL_SEAL }),
-            shared_write_mappings: Mutex::new(SharedWriteMappings::default()),
-            name,
-            truncate_mtx: Mutex::new(()),
-        });
-        inner
+        let inode = inner
             .inner()
             .location()
             .user_data()
-            .insert(MemfdRef(inode.clone()));
+            .get_or_insert_with(|| MemfdInode {
+                seals: AtomicU32::new(if allow_sealing { 0 } else { F_SEAL_SEAL }),
+                shared_write_mappings: Mutex::new(SharedWriteMappings::default()),
+                name,
+                truncate_mtx: Mutex::new(()),
+            });
         Arc::new(Self { inner, inode })
     }
 
@@ -296,13 +299,7 @@ impl Memfd {
 
     /// Wraps a fresh open description without copying inode state.
     pub(crate) fn from_open_file(inner: Arc<File>) -> Option<Arc<Self>> {
-        let inode = inner
-            .inner()
-            .location()
-            .user_data()
-            .get::<MemfdRef>()?
-            .0
-            .clone();
+        let inode = MemfdInode::from_location(inner.inner().location())?;
         Some(Arc::new(Self { inner, inode }))
     }
 
@@ -329,38 +326,34 @@ impl Memfd {
         self.inode.add_seals(add)
     }
 
-    /// Called after the VFS has admitted the resolved inode and writer lease.
-    /// Procfs magic links and direct opens use the same truncation transaction.
-    pub(crate) fn truncate_on_open(backend: &FileBackend) -> VfsResult<()> {
-        let inode = backend
-            .location()
-            .user_data()
-            .get::<MemfdRef>()
-            .map(|s| s.0.clone());
-        let Some(inode) = inode else {
-            return backend.set_len(0);
+    /// Path truncation, descriptor truncation and O_TRUNC must all observe
+    /// the same seals. Keep the inode lock through size publication.
+    pub(crate) fn set_len_sealed(backend: &FileBackend, new_len: u64) -> VfsResult<()> {
+        let Some(inode) = MemfdInode::from_location(backend.location()) else {
+            return backend.set_len(new_len);
         };
         let _guard = inode.truncate_mtx.lock();
-        inode.check_truncate(backend.location().len()?, 0)?;
-        backend.set_len(0)
+        inode.check_truncate(backend.len()?, new_len)?;
+        backend.set_len(new_len)
     }
 
-    /// Seal-aware `ftruncate`. Holds `truncate_mtx` across the length
-    /// query, seal check, and underlying `set_len` to close the TOCTOU
-    /// window: without this lock, two concurrent `ftruncate` calls could
-    /// both read the pre-shrink size, both pass `check_truncate`, and
-    /// both race on `set_len`, with only the last write observed.
-    pub fn set_len_sealed(&self, new_len: u64) -> StarryResult {
-        if !self.inner.inner().flags().contains(FileFlags::WRITE) {
-            return Err(StarryError::from(syscalls::Errno::EINVAL));
+    /// A range edit must not race seal publication between planning and I/O.
+    /// Ordinary files leave both validation and layout locking to the VFS.
+    pub(crate) fn operate_range_sealed(
+        backend: &FileBackend,
+        bytes: Range<u64>,
+        operation: FileRangeOperation,
+    ) -> StarryResult {
+        let start = bytes.start;
+        let len = bytes.end - start;
+        let inode = MemfdInode::from_location(backend.location());
+        let _guard = inode.as_ref().map(|inode| inode.truncate_mtx.lock());
+        if let Some(inode) = &inode {
+            inode.check_write_seal()?;
+            let old = backend.len()?;
+            inode.check_truncate(old, operation.plan(old, bytes)?.size)?;
         }
-        let _guard = self.inode.truncate_mtx.lock();
-        let current_len = self.inner.inner().backend()?.location().len()?;
-        self.inode.check_truncate(current_len, new_len)?;
-        self.inner
-            .inner()
-            .access(FileFlags::WRITE)?
-            .set_len(new_len)?;
+        backend.operate_range(start, len, operation)?;
         Ok(())
     }
 
@@ -418,10 +411,7 @@ fn memfd_from_file_backend(backend: &MappingOperation) -> Option<Arc<MemfdInode>
 }
 
 fn memfd_from_shared_file(file: &SharedFileMappingLease) -> Option<Arc<MemfdInode>> {
-    file.cache_location()
-        .user_data()
-        .get::<MemfdRef>()
-        .map(|memfd| memfd.0.clone())
+    MemfdInode::from_location(file.cache_location())
 }
 
 fn memfd_from_shared_writable_area(area: &SharedFileVmaRecord) -> Option<Arc<MemfdInode>> {

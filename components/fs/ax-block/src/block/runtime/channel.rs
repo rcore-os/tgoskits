@@ -1,6 +1,6 @@
 use alloc::{collections::VecDeque, sync::Arc};
 
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 use super::waiters::AsyncWaiter;
 use super::waiters::{AsyncWaiters, CapacityWaiters};
 use crate::{
@@ -54,12 +54,12 @@ impl<T> BoundedChannel<T> {
         }
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn try_enqueue_no_notify(&self, value: T) -> Result<usize, SendError<T>> {
         self.enqueue_no_notify(value, true)
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn try_enqueue_no_notify_nowait(&self, value: T) -> Result<usize, SendError<T>> {
         self.enqueue_no_notify(value, false)
     }
@@ -88,7 +88,7 @@ impl<T> BoundedChannel<T> {
         self.space_waiters.notify_available(available);
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn listen_for_space(&self) -> AsyncWaiter {
         self.space_async_waiters.listen()
     }

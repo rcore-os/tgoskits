@@ -48,7 +48,7 @@ fn assert_read_progress(cached: &CachedFile) {
 }
 
 #[test]
-fn writeback_entries_retain_the_round_and_release_io_during_backing_writes() {
+fn writeback_entries_release_io_during_snapshot_and_backing_writes() {
     with_test_page_provider(true, |_| {
         for entry in entries() {
             let backing = Arc::new(CacheTestFile::new(vec![0; PAGE_SIZE]));
@@ -56,6 +56,10 @@ fn writeback_entries_retain_the_round_and_release_io_during_backing_writes() {
             cached.write_at(&[0x41][..], 0).unwrap();
             let reader = cached.clone();
             let observed = Arc::new(AtomicBool::new(false));
+            let snapshot = cached.clone();
+            *cached.shared.before_snapshot.lock() = Some(Box::new(move || {
+                assert_read_progress(&snapshot);
+            }));
             let observation = observed.clone();
             *backing.before_write.lock().unwrap() = Some(Box::new(move || {
                 assert_read_progress(&reader);
@@ -63,6 +67,7 @@ fn writeback_entries_retain_the_round_and_release_io_during_backing_writes() {
                 Ok(())
             }));
             run_entry(&cached, entry).unwrap();
+            assert!(cached.shared.before_snapshot.lock().is_none());
             assert!(observed.load(Ordering::Acquire));
             assert_eq!(backing.state.lock().unwrap().physical_data[0], 0x41);
             assert!(cached.dirty_pages_in_range(0, 1).unwrap().is_empty());

@@ -129,6 +129,7 @@ impl DirNode {
     /// cannot establish absence. Native aliases, shadows and uncertain slots
     /// require a transaction, even if the requested spelling is resident.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
+        self.ensure_available().ok()?;
         if self.ops.name_resolver().is_some()
             || self.ops.namespace_lookup_policy(name) != super::NamespaceLookupPolicy::Permanent
         {

@@ -2098,6 +2098,33 @@ fn policy_open_and_create_hooks_gate_opens_before_side_effects() {
     ));
     assert!(fs.resolve("created-then-denied").is_ok());
 
+    // Async creation uses the same final policy, without truncating a fresh inode.
+    assert!(matches!(
+        crate::synchronous(
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open_with_credentials_async(&fs, "async-denied", &create_only)
+        ),
+        Err(VfsError::PermissionDenied)
+    ));
+    assert!(fs.resolve("async-denied").is_ok());
+    TRUNCATE_CALLS.store(0, Ordering::Relaxed);
+    let created = crate::synchronous(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .truncate_with(record_truncate)
+            .open_with_credentials_async(&fs, "async-created", &create_and_write_no_truncate),
+    )
+    .unwrap()
+    .into_file()
+    .unwrap();
+    assert!(created.write_access.is_some());
+    assert_eq!(TRUNCATE_CALLS.load(Ordering::Relaxed), 0);
+    drop(created);
+
     // O_PATH skips open authorization for both files and directories.
     assert!(
         OpenOptions::new()

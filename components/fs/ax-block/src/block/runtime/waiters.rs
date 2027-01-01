@@ -2,7 +2,7 @@
 use alloc::boxed::Box;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 use core::{
     future::Future,
     pin::Pin,
@@ -11,7 +11,7 @@ use core::{
 
 use atomic_waker::AtomicWaker;
 
-pub(super) use crate::os::waiters::TaskWaiters;
+pub(crate) use crate::os::waiters::TaskWaiters;
 use crate::{
     BlockResult,
     os::{BlockNotification, runtime_ops, sync::RawSpinLock},
@@ -27,19 +27,19 @@ struct AsyncWaiterInner {
 }
 
 /// A lock-safe asynchronous waiter registry.
-pub(super) struct AsyncWaiters {
+pub(crate) struct AsyncWaiters {
     inner: Arc<AsyncWaiterInner>,
 }
 
 /// One one-shot asynchronous wait registration.
-#[cfg(any(test, axtest))]
-pub(super) struct AsyncWaiter {
+#[cfg(any(test, axtest, feature = "cache"))]
+pub(crate) struct AsyncWaiter {
     inner: Arc<AsyncWaiterInner>,
     state: Arc<AsyncWaiterState>,
 }
 
 impl AsyncWaiters {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(AsyncWaiterInner {
                 waiters: RawSpinLock::new_initialized(Vec::new()),
@@ -47,8 +47,8 @@ impl AsyncWaiters {
         }
     }
 
-    #[cfg(any(test, axtest))]
-    pub(super) fn listen(&self) -> AsyncWaiter {
+    #[cfg(any(test, axtest, feature = "cache"))]
+    pub(crate) fn listen(&self) -> AsyncWaiter {
         let state = Arc::new(AsyncWaiterState {
             notified: core::sync::atomic::AtomicBool::new(false),
             waker: AtomicWaker::new(),
@@ -60,7 +60,7 @@ impl AsyncWaiters {
         }
     }
 
-    pub(super) fn notify_all(&self) {
+    pub(crate) fn notify_all(&self) {
         let waiters = core::mem::take(&mut *self.inner.waiters.lock_irqsave());
         for waiter in waiters {
             waiter.notified.store(true, Ordering::Release);
@@ -69,7 +69,7 @@ impl AsyncWaiters {
     }
 }
 
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 impl AsyncWaiter {
     fn remove(&self) {
         let mut waiters = self.inner.waiters.lock_irqsave();
@@ -82,7 +82,7 @@ impl AsyncWaiter {
     }
 }
 
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 impl Future for AsyncWaiter {
     type Output = ();
 
@@ -98,7 +98,7 @@ impl Future for AsyncWaiter {
     }
 }
 
-#[cfg(any(test, axtest))]
+#[cfg(any(test, axtest, feature = "cache"))]
 impl Drop for AsyncWaiter {
     fn drop(&mut self) {
         self.remove();

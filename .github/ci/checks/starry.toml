@@ -18,7 +18,9 @@ cache_key = "test-starry-riscv64"
 command = '''
 # Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 cargo xtask starry test qemu --arch riscv64
-cargo xtask ktest qemu -p starry --arch riscv64
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch riscv64
+cargo xtask ktest qemu -p starry --test axtest_kext4 --arch riscv64 \
+  --config tests/system/starry/qemu/standard/build-riscv64gc-unknown-none-elf.toml
 '''
 
 [[check.suite]]
@@ -34,7 +36,7 @@ command = '''
 # Share one optimization profile across the functional and kernel tests.
 export CARGO_PROFILE_RELEASE_LTO=thin
 cargo xtask starry test qemu --arch aarch64
-cargo xtask ktest qemu -p starry --arch aarch64 \
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch aarch64 \
   --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml
 '''
 
@@ -49,7 +51,7 @@ name = "QEMU loongarch64 · Suites"
 cache_key = "test-starry-loongarch64"
 command = '''
 cargo xtask starry test qemu --arch loongarch64
-cargo xtask ktest qemu -p starry --arch loongarch64
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch loongarch64
 '''
 
 [[check.suite]]
@@ -64,10 +66,10 @@ cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
 # The default MM and virt MM use different pin and locking paths.
-cargo xtask ktest qemu -p starry --arch x86_64
-cargo xtask ktest qemu -p starry --arch x86_64 --features virt
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch x86_64 --features virt
 # The device and VMX adapter add coverage even on a host without nested VMX.
-cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch x86_64 --features kvm
 '''
 
 [[check.suite]]

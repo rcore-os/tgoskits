@@ -105,6 +105,13 @@ pub trait FilesystemOps: Send + Sync {
     /// Gets the name of the filesystem
     fn name(&self) -> &str;
 
+    /// Waits for asynchronous name publication on a synchronous task.
+    /// Called before opening a namespace transaction. Backends without a
+    /// blocking executor return WouldBlock instead of spinning.
+    fn wait_namespace(&self, _future: crate::VfsFuture<'_, ()>) -> VfsResult<()> {
+        Err(VfsError::WouldBlock)
+    }
+
     /// Reports the optional semantics supported by this filesystem instance.
     fn capabilities(&self) -> FilesystemCapabilities {
         FilesystemCapabilities::empty()
@@ -166,6 +173,15 @@ pub trait FilesystemOps: Send + Sync {
     fn is_sole_unlinked_inode(&self, _inode: InodeId) -> bool {
         false
     }
+    /// Asynchronous counterpart of [`Self::flush`].
+    fn flush_async(&self) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.flush() })
+    }
+
+    /// Asynchronous counterpart of [`Self::stat`].
+    fn stat_async(&self) -> crate::VfsFuture<'_, StatFs> {
+        alloc::boxed::Box::pin(async move { self.stat() })
+    }
 }
 
 /// Stable identity shared by every mount of one filesystem instance within its domain.
@@ -223,6 +239,15 @@ pub enum CacheWriteback {
 pub trait CacheHost: Send + Sync {
     /// Writes back cached files belonging to `id` using the requested `mode`.
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
+
+    /// Awaits file data publication before the filesystem barrier.
+    fn writeback_filesystem_async(
+        &self,
+        id: FilesystemId,
+        mode: CacheWriteback,
+    ) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.writeback_filesystem(id, mode) })
+    }
 
     /// Retires page-cache ownership for filesystem `id` after its last user leaves.
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
@@ -453,11 +478,24 @@ impl Filesystem {
     /// Returns filesystem-wide usage statistics.
     pub fn stat(&self) -> VfsResult<StatFs>;
 
+    /// Flushes pending backend changes without closing the mount.
+    pub fn flush(&self) -> VfsResult<()>;
+
     /// Flushes and shuts down the filesystem before its backing store is released.
     pub fn shutdown(&self) -> VfsResult<()>;
 }
 
 impl Filesystem {
+    /// Returns filesystem-wide usage statistics asynchronously.
+    pub async fn stat_async(&self) -> VfsResult<StatFs> {
+        self.ops.stat_async().await
+    }
+
+    /// Flushes pending backend changes without closing the mount.
+    pub async fn flush_async(&self) -> VfsResult<()> {
+        self.ops.flush_async().await
+    }
+
     /// Creates a filesystem instance. Clone this handle to share its mounts.
     pub fn new(domain: &Arc<crate::VfsDomain>, ops: Arc<dyn FilesystemOps>) -> Self {
         Self::new_with_mount_lease(domain, ops, None)

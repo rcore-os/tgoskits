@@ -81,6 +81,7 @@ impl CachedFileRegistry {
                     remaining -= 1;
                     let reclaimable = |cached: &Arc<CachedFileShared>| {
                         Arc::strong_count(cached) == 1
+                            && !cached.mapping_update_in_progress.load(Ordering::Acquire)
                             && (cached.is_closed_zero_link()
                                 || cached
                                     .page_cache
@@ -308,6 +309,9 @@ impl CachedFileShared {
     }
 
     fn try_evict_clean_pages_with(&self, max: usize, before_detach: impl FnOnce()) -> usize {
+        if self.mapping_update_in_progress.load(Ordering::Acquire) {
+            return 0;
+        }
         // Hold endpoint exclusion until every victim has left the cache.
         // A Weak with zero strong refs cannot be resurrected; inspecting it
         // avoids acquiring an Arc whose last Drop might run arbitrary code in
@@ -328,6 +332,11 @@ impl CachedFileShared {
         let Some(mut cache) = self.page_cache.try_lock() else {
             return 0;
         };
+        // A resize may have installed the barrier and dropped its transient
+        // boundary pin between the optimistic check and index acquisition.
+        if self.mapping_update_in_progress.load(Ordering::Acquire) {
+            return 0;
+        }
         let mut to_pop = [0u32; MAX_RECLAIM_BATCH];
         let mut count = 0;
         for (&pn, page) in cache.iter().rev() {

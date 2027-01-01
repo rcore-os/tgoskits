@@ -2,11 +2,12 @@
 
 use alloc::sync::Arc;
 
-use super::{DOT, DOTDOT, Location};
+use super::{DOT, DOTDOT, Location, readonly::NamespaceWriteGuard};
 use crate::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
-    InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType,
-    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DirEntry, FilesystemId,
+    InodeId, InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission,
+    NodeType, RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult,
+    namespace::BindingCheck,
 };
 
 /// Generic snapshot of a directory entry selected for removal before mutation.
@@ -206,11 +207,17 @@ impl Location {
         Ok(self
             .entry
             .as_dir()?
-            .create_authorized_in(txn, name, spec, attr, || {
-                policy.check_access(self, NodePermission::OTHER_WRITE)?;
-                policy.check_create(self, spec)?;
-                self.mountpoint.reserve_namespace_write()
-            }))
+            .create_authorized_in(txn, name, spec, attr, || self.admit_create(spec, policy)))
+    }
+
+    pub(crate) fn admit_create(
+        &self,
+        spec: CreateSpec<'_>,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceWriteGuard<'_>> {
+        policy.check_access(self, NodePermission::OTHER_WRITE)?;
+        policy.check_create(self, spec)?;
+        self.mountpoint.reserve_namespace_write()
     }
 
     /// Links a held object without reopening the namespace guard.
@@ -238,18 +245,24 @@ impl Location {
         Ok(self
             .entry
             .as_dir()?
-            .link_authorized_in(txn, name, &source.entry, || {
-                // Linux finishes destination lookup and write admission before
-                // comparing the two mounts (filename_create in do_linkat).
-                let admission = self.mountpoint.reserve_namespace_write()?;
-                if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
-                    return Err(VfsError::CrossesDevices);
-                }
-                policy.check_hard_link(source)?;
-                policy.check_access(self, NodePermission::OTHER_WRITE)?;
-                policy.check_link(source, self)?;
-                Ok(admission)
-            }))
+            .link_authorized_in(txn, name, &source.entry, || self.admit_link(source, policy)))
+    }
+
+    pub(crate) fn admit_link(
+        &self,
+        source: &Self,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceWriteGuard<'_>> {
+        // Linux finishes destination lookup and write admission before
+        // comparing the two mounts (filename_create in do_linkat).
+        let admission = self.mountpoint.reserve_namespace_write()?;
+        if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &source.mountpoint) {
+            return Err(VfsError::CrossesDevices);
+        }
+        policy.check_hard_link(source)?;
+        policy.check_access(self, NodePermission::OTHER_WRITE)?;
+        policy.check_link(source, self)?;
+        Ok(admission)
     }
 
     /// Unlinks using the held writer and returns the published native effect.
@@ -352,20 +365,30 @@ impl Location {
             source,
             (target_dir.entry.as_dir()?, target),
             options,
-            |from, to, no_op| {
-                policy.check_access(self, NodePermission::OTHER_WRITE)?;
-                policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
-                let from_loc = self.wrap(from.clone());
-                let to_loc = to.map(|entry| target_dir.wrap(entry.clone()));
-                if !no_op {
-                    policy.check_sticky_delete(self, &from_loc)?;
-                    if let Some(to_loc) = &to_loc {
-                        policy.check_sticky_delete(target_dir, to_loc)?;
-                    }
-                }
-                policy.check_rename(self, &from_loc, target_dir, to_loc.as_ref(), options)?;
-                self.mountpoint.reserve_namespace_write()
-            },
+            |from, to, no_op| self.admit_rename(from, target_dir, to, options, no_op, policy),
         )
+    }
+
+    pub(crate) fn admit_rename(
+        &self,
+        from: &DirEntry,
+        target_dir: &Self,
+        to: Option<&DirEntry>,
+        options: RenameOptions,
+        no_op: bool,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<NamespaceWriteGuard<'_>> {
+        policy.check_access(self, NodePermission::OTHER_WRITE)?;
+        policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
+        let from_loc = self.wrap(from.clone());
+        let to_loc = to.map(|entry| target_dir.wrap(entry.clone()));
+        if !no_op {
+            policy.check_sticky_delete(self, &from_loc)?;
+            if let Some(to_loc) = &to_loc {
+                policy.check_sticky_delete(target_dir, to_loc)?;
+            }
+        }
+        policy.check_rename(self, &from_loc, target_dir, to_loc.as_ref(), options)?;
+        self.mountpoint.reserve_namespace_write()
     }
 }

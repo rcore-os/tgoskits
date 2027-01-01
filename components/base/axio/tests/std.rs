@@ -184,6 +184,12 @@ fn axio_buffered_writer_rules_hold() {
 fn axio_iobuf_extension_rules_hold() {
     use ax_io::{BufReader, IoBuf, IoBufExt, IoBufMut, IoBufMutExt, Read};
 
+    let mut bytes: &[u8] = b"abcdef";
+    assert_eq!(bytes.try_take_slice(0), Some(&b""[..]));
+    assert_eq!(bytes.try_take_slice(2), Some(&b"ab"[..]));
+    assert_eq!(bytes.try_take_slice(usize::MAX), Some(&b"cdef"[..]));
+    assert!(bytes.is_empty());
+
     let mut input: &[u8] = b"copy";
     assert_eq!(input.remaining(), 4);
     assert!(!input.is_empty());
@@ -209,6 +215,7 @@ fn axio_iobuf_extension_rules_hold() {
     assert_eq!(growable, b"grow");
 
     let mut buffered = BufReader::with_capacity(2, &b"xyzw"[..]);
+    assert_eq!(buffered.try_take_slice(2), None);
     let mut sink = Vec::new();
     assert_eq!(buffered.write_to(&mut sink).unwrap(), 2);
     assert_eq!(sink, b"xy");

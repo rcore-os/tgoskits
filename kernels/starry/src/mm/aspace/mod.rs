@@ -8252,7 +8252,6 @@ mod tests {
         use alloc::sync::Arc;
 
         use ax_fs_ng::vfs::FileBackend;
-        use ax_io::{IoBuf, Read};
         use ax_plat::arch::trap::PageFaultFlags;
 
         use super::{
@@ -8260,28 +8259,6 @@ mod tests {
             PageFaultApplyOutcome, PagingError, RssKind, StarryError, lifecycle::MmHandle,
         };
         use crate::sync::Mutex;
-
-        struct ApplyDuringWrite<F> {
-            byte: u8,
-            left: usize,
-            on_read: Option<F>,
-        }
-        impl<F: FnOnce()> IoBuf for ApplyDuringWrite<F> {
-            fn remaining(&self) -> usize {
-                self.left
-            }
-        }
-        impl<F: FnOnce()> Read for ApplyDuringWrite<F> {
-            fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
-                if let Some(run) = self.on_read.take() {
-                    run();
-                }
-                let n = buf.len().min(self.left);
-                buf[..n].fill(self.byte);
-                self.left -= n;
-                Ok(n)
-            }
-        }
 
         let cache = create_test_cached_file("private-cache-fork-busy", 0x5a, 4);
         let start = VirtAddr::from_usize(0x7490_0000);
@@ -8315,31 +8292,24 @@ mod tests {
             prepared.materialization.owner().unwrap().resident_kind,
             Some(RssKind::File)
         );
-        let mut attempt = Some(prepared.into_apply_attempt());
-        cache
-            .write_at(
-                ApplyDuringWrite {
-                    byte: 0x11,
-                    left: PAGE_SIZE_4K,
-                    on_read: Some(|| {
-                        let mut active = attempt.take().unwrap();
-                        assert!(matches!(
-                            parent.lock().apply_prepared_page_fault(&mut active),
-                            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
-                        ));
-                        assert!(parent.lock().mapping_slots.is_empty());
-                        assert!(!parent.lock().mutation_gate.needs_repair());
-                        active.cancel().unwrap();
-                    }),
-                },
-                0,
-            )
-            .unwrap();
+        // Input is acquired before cache exclusion, so a reader callback
+        // cannot stand in for an active update. Hold the actual guard.
+        let mut attempt = prepared.into_apply_attempt();
+        let update = cache.hold_update_for_test();
+        let outcome = parent.lock().apply_prepared_page_fault(&mut attempt);
+        drop(update);
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert!(parent.lock().mapping_slots.is_empty());
+        assert!(!parent.lock().mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
 
-        for (idx, fill) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
+        for (idx, fill) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
             let buf = alloc::vec![fill; PAGE_SIZE_4K];
             cache
-                .write_at(buf.as_slice(), ((idx + 1) * PAGE_SIZE_4K) as u64)
+                .write_at(buf.as_slice(), (idx * PAGE_SIZE_4K) as u64)
                 .unwrap();
         }
         let [va0, va1, va2, va3] = [0, 1, 2, 3].map(|i| start + PAGE_SIZE_4K * i);

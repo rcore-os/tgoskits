@@ -1,5 +1,10 @@
+mod admission;
+mod asynchronous;
 mod backing;
 mod fill;
+mod growth;
+mod index;
+mod layout;
 mod mapping;
 mod pages;
 mod prefetch;
@@ -7,8 +12,8 @@ mod read;
 mod readahead;
 #[cfg(feature = "vfs")]
 mod reclaim;
-mod resize;
 mod update;
+mod write;
 mod writeback;
 #[cfg(feature = "vfs")]
 mod writeback_worker;
@@ -25,26 +30,23 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use ax_io::prelude::*;
 #[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
-    FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId, Location,
-    VfsError, VfsResult,
+    FileCacheLayout, FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError,
+    VfsResult,
 };
+use index::PageIndex;
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
-use readahead::ReadAheadState;
+use read::ReadStream;
 #[cfg(feature = "vfs")]
 pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 #[cfg(feature = "vfs")]
 pub(crate) use writeback_worker::start_background_writeback;
 
 use super::page::{CachedPageBacking, OwnedPage, PageCache};
-use crate::os::{
-    memory::PAGE_SIZE,
-    sync::{Mutex, MutexGuard},
-};
+use crate::os::{memory::PAGE_SIZE, sync::Mutex};
 
 const MIN_DISK_PAGE_CACHE_PAGES: usize = 512;
 const MAX_DISK_PAGE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -343,38 +345,21 @@ impl Drop for CachedPagePin {
     }
 }
 
-/// Serializes a file mapping-layout change against buffered cache publication.
-///
-/// Linux uses `address_space::invalidate_lock` for the same boundary: buffered
-/// cache population takes the shared side while truncate and hole-punch take
-/// the exclusive side. `ax-sync` does not yet provide a sleepable RW lock, so
-/// cached I/O and layout mutation use this exclusive sleepable lock. Faults do
-/// not acquire it while holding address-space state; they observe the atomic
-/// publication barrier and retry instead.
-struct MappingUpdateGuard<'a> {
-    shared: &'a CachedFileShared,
-    _layout: MutexGuard<'a, ()>,
-}
-
 #[cfg(all(test, feature = "native-block", feature = "vfs"))]
 type RetirementObserver = Arc<dyn Fn() + Send + Sync>;
 
-impl Drop for MappingUpdateGuard<'_> {
-    fn drop(&mut self) {
-        self.shared
-            .mapping_update_in_progress
-            .store(false, Ordering::Release);
-    }
-}
-
 struct CachedFileShared {
     identity: CachedFileIdentity,
-    page_cache: Mutex<CachedPages>,
+    page_cache: PageIndex,
+    layout_pending: AtomicBool,
+    pending_layout: Mutex<Option<layout::PendingLayout>>,
+    #[cfg(test)]
+    before_snapshot: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     pending_fills: fill::PendingFills,
     updating: AtomicBool,
-    mapping_layout_lock: Mutex<()>,
-    io_lock: Mutex<()>,
-    writeback_lock: Mutex<()>,
+    mapping_layout_lock: admission::Admission,
+    io_lock: admission::IoGate,
+    writeback_lock: admission::Admission,
     mapping_endpoint: Mutex<Option<Weak<dyn CacheMappingEndpoint>>>,
     backing: Option<FileNode>,
     #[cfg(feature = "vfs")]
@@ -382,6 +367,7 @@ struct CachedFileShared {
     #[cfg(feature = "vfs")]
     inode_key: Option<CachedFileKey>,
     len: AtomicU64,
+    max_len: u64,
     /// Generation of mapping-changing file operations (truncate, hole punch,
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
     /// objects cannot be mistaken for the current file view.
@@ -409,20 +395,28 @@ struct CachedFileShared {
 }
 
 impl CachedFileShared {
+    // The final cache page is numbered u32::MAX, including its full length.
+    const MAX_CACHE_BYTES: u64 = (u32::MAX as u64 + 1) * PAGE_SIZE as u64;
+
     pub fn new(
-        len: u64,
+        layout: FileCacheLayout,
         backing: FileNode,
         #[cfg(feature = "vfs")] filesystem_id: FilesystemId,
         #[cfg(feature = "vfs")] inode_key: Option<CachedFileKey>,
     ) -> Self {
+        let len = layout.size;
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new_initialized(CachedPages::new(Self::disk_reclaim_target(len))),
+            page_cache: PageIndex::new(CachedPages::new(Self::disk_reclaim_target(len))),
+            layout_pending: AtomicBool::new(false),
+            pending_layout: Mutex::new_initialized(None),
+            #[cfg(test)]
+            before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
-            mapping_layout_lock: Mutex::new_initialized(()),
-            io_lock: Mutex::new_initialized(()),
-            writeback_lock: Mutex::new_initialized(()),
+            mapping_layout_lock: admission::Admission::new(),
+            io_lock: admission::IoGate::new(),
+            writeback_lock: admission::Admission::new(),
             mapping_endpoint: Mutex::new_initialized(None),
             backing: Some(backing),
             #[cfg(feature = "vfs")]
@@ -430,6 +424,7 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             inode_key,
             len: AtomicU64::new(len),
+            max_len: layout.max_size.min(Self::MAX_CACHE_BYTES),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
@@ -451,12 +446,16 @@ impl CachedFileShared {
     pub fn new_unbounded(len: u64) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new_initialized(CachedPages::unbounded()),
+            page_cache: PageIndex::new(CachedPages::unbounded()),
+            layout_pending: AtomicBool::new(false),
+            pending_layout: Mutex::new_initialized(None),
+            #[cfg(test)]
+            before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
-            mapping_layout_lock: Mutex::new_initialized(()),
-            io_lock: Mutex::new_initialized(()),
-            writeback_lock: Mutex::new_initialized(()),
+            mapping_layout_lock: admission::Admission::new(),
+            io_lock: admission::IoGate::new(),
+            writeback_lock: admission::Admission::new(),
             mapping_endpoint: Mutex::new_initialized(None),
             backing: None,
             #[cfg(feature = "vfs")]
@@ -464,6 +463,7 @@ impl CachedFileShared {
             #[cfg(feature = "vfs")]
             inode_key: None,
             len: AtomicU64::new(len),
+            max_len: Self::MAX_CACHE_BYTES,
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
@@ -536,6 +536,29 @@ impl CachedFileShared {
             .div_ceil(PAGE_SIZE as u64) as usize;
         NonZeroUsize::new(pages.max(DISK_PAGE_CACHE_CAP))
             .expect("the minimum file-cache retention is nonzero")
+    }
+
+    fn insert_after_miss<R>(
+        &self,
+        pn: u32,
+        mut prepared: PageCache,
+        update: impl FnOnce(&mut PageCache, bool) -> R,
+    ) -> (R, writeback::Pressure) {
+        let (result, pressure, retired) = {
+            let mut cache = self.page_cache.lock();
+            let (result, retired) = if let Some(mut page) = cache.get_mut(&pn) {
+                (update(&mut page, false), Some(prepared))
+            } else {
+                let retired = self.detach_clean_capacity_victim(&mut cache);
+                let result = update(&mut prepared, true);
+                let replaced = cache.put(pn, prepared);
+                debug_assert!(replaced.is_none(), "cache insertion holds index exclusion");
+                (result, retired)
+            };
+            (result, writeback::Pressure::snapshot(&cache), retired)
+        };
+        drop(retired);
+        (result, pressure)
     }
 
     fn update_disk_reclaim_target(&self, len: u64) {
@@ -765,7 +788,7 @@ impl Drop for CachedFileOwner {
 pub struct CacheIo {
     file: FileNode,
     shared: CachedFileOwner,
-    readahead: Arc<Mutex<ReadAheadState>>,
+    read_stream: Arc<Mutex<ReadStream>>,
     resident_resize: Option<Arc<ResidentResize>>,
 }
 
@@ -823,21 +846,8 @@ impl ResidentPages {
         CacheIo {
             file,
             shared: CachedFileOwner::acquire(self.shared.clone()),
-            readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
+            read_stream: Arc::new(Mutex::new_initialized(ReadStream::new())),
             resident_resize: Some(self.resize.clone()),
-        }
-    }
-}
-
-#[derive(Clone)]
-enum FileUserData {
-    Strong(CachedFileOwner),
-}
-
-impl FileUserData {
-    pub fn get(&self) -> CachedFileOwner {
-        match self {
-            FileUserData::Strong(strong) => strong.clone(),
         }
     }
 }
@@ -845,20 +855,50 @@ impl FileUserData {
 impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> VfsResult<Self> {
-        let capabilities = location.filesystem().capabilities();
         let file = location.entry().as_file()?.clone();
+        if let Some(cached) = Self::existing(&location, &file) {
+            cached.shared.recover_layout_sync()?;
+            return Ok(cached);
+        }
+        let layout = file.inner().cache_layout()?;
+        let cached = Self::install(location, file, layout)?;
+        cached.shared.recover_layout_sync()?;
+        Ok(cached)
+    }
+
+    pub(crate) async fn get_or_create_async(location: Location) -> VfsResult<Self> {
+        let file = location.entry().as_file()?.clone();
+        if let Some(cached) = Self::existing(&location, &file) {
+            cached.recover_layout().await?;
+            return Ok(cached);
+        }
+        let layout = file.inner().cache_layout_async().await?;
+        let cached = Self::install(location, file, layout)?;
+        cached.recover_layout().await?;
+        Ok(cached)
+    }
+
+    fn existing(location: &Location, file: &FileNode) -> Option<Self> {
         let resident = location.user_data().get::<ResidentPages>();
         if let Some(pages) = resident {
-            let io = pages.bind(file);
-            return Ok(Self { location, io });
+            let io = pages.bind(file.clone());
+            return Some(Self {
+                location: location.clone(),
+                io,
+            });
         }
 
         let existing = {
-            let guard = location.user_data();
-            guard
-                .get::<FileUserData>()
-                .as_deref()
-                .map(FileUserData::get)
+            let guard = if location
+                .filesystem()
+                .capabilities()
+                .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+            {
+                location.entry().dentry_data()
+            } else {
+                location.user_data()
+            };
+            guard.get::<CachedFileOwner>().as_deref().cloned()
         };
         if let Some(shared) = existing {
             #[cfg(feature = "vfs")]
@@ -868,16 +908,20 @@ impl CachedFile {
                     reclaim::register_cached_file(&shared);
                 }
             }
-            return Ok(Self::disk(location, file, shared));
+            return Some(Self::disk(location.clone(), file.clone(), shared));
         }
 
-        let len = location.len()?;
+        None
+    }
+
+    fn install(location: Location, file: FileNode, layout: FileCacheLayout) -> VfsResult<Self> {
+        let capabilities = location.filesystem().capabilities();
         let filesystem_id = location.mountpoint().filesystem_id();
         let inode_key = capabilities
             .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
             .then(|| (filesystem_id, InodeId::new(location.inode())));
         let candidate = Arc::new(CachedFileShared::new(
-            len,
+            layout,
             file.clone(),
             #[cfg(feature = "vfs")]
             filesystem_id,
@@ -889,23 +933,18 @@ impl CachedFile {
         } else {
             (CachedFileOwner::acquire(candidate), true)
         };
-        let mut pending_user_data = Some(FileUserData::Strong(created.clone()));
 
         let shared = {
-            let mut guard = location.user_data();
-            if let Some(shared) = guard
-                .get::<FileUserData>()
-                .as_deref()
-                .map(FileUserData::get)
-            {
-                shared
+            let mut guard = if inode_key.is_some() {
+                location.entry().dentry_data()
             } else {
-                guard.insert(pending_user_data.take().unwrap());
-                created.clone()
-            }
+                location.user_data()
+            };
+            guard.get_or_insert_with(|| created.clone())
         };
-        // Drop any unused owner handles strictly outside the user_data spinlock.
-        drop(pending_user_data);
+        // A losing candidate can reclaim its inode on drop. Release it
+        // only after unlocking the dentry.
+        let shared = shared.as_ref().clone();
         drop(created);
 
         // If the inode already reached zero links with no other backend inode
@@ -938,7 +977,7 @@ impl CachedFile {
             io: CacheIo {
                 file,
                 shared,
-                readahead: Arc::new(Mutex::new_initialized(ReadAheadState::new())),
+                read_stream: Arc::new(Mutex::new_initialized(ReadStream::new())),
                 resident_resize: None,
             },
         }
@@ -958,28 +997,6 @@ impl CacheIo {
         }
     }
 
-    fn operate_backing(
-        &self,
-        offset: u64,
-        len: u64,
-        operation: FileRangeOperation,
-    ) -> VfsResult<()> {
-        if self.resident_resize.is_none() {
-            return self.file.operate_range(offset, len, operation);
-        }
-        use axfs_ng_vfs::{FileRangeOperation::*, PreallocationMode::*};
-        match operation {
-            Allocate(ExtendSize) | ZeroRange(ExtendSize) => {
-                let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                self.resize_backing(self.shared.len().max(end))
-            }
-            PunchHole | ZeroRange(KeepSize) => Ok(()),
-            Allocate(KeepSize) | CollapseRange | InsertRange => {
-                Err(VfsError::OperationNotSupported)
-            }
-        }
-    }
-
     /// Returns `true` if both handles refer to the same shared state.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
@@ -993,6 +1010,22 @@ impl CacheIo {
     /// Returns the current cached file length.
     pub fn len(&self) -> u64 {
         self.shared.len()
+    }
+
+    fn check_len(&self, len: u64) -> VfsResult<()> {
+        if len > self.shared.max_len {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(())
+    }
+
+    // A nonempty write can stop at the limit, while a resize is indivisible.
+    fn write_prefix(&self, offset: u64, len: usize) -> VfsResult<usize> {
+        let remaining = self.shared.max_len.saturating_sub(offset);
+        if remaining == 0 {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok(remaining.min(len as u64) as usize)
     }
 
     /// Returns whether a file page currently has a page-cache object.
@@ -1015,7 +1048,13 @@ impl CacheIo {
 
     /// Returns the current length (in bytes) of the backing file.
     pub fn file_len(&self) -> VfsResult<u64> {
+        self.prepare_fault()?;
         self.file.len()
+    }
+
+    pub(crate) fn settled_len(&self) -> VfsResult<u64> {
+        self.shared.recover_layout_sync()?;
+        Ok(self.len())
     }
 
     /// Current generation of the file's page-to-offset mapping.
@@ -1236,54 +1275,53 @@ impl CacheIo {
         // Only the returned prefix is valid, even if the backend touched the tail.
         let mut page = OwnedPage::zeroed()?;
         let bytes = page.bytes_mut();
-        let read = file.read_at(bytes, pn as u64 * PAGE_SIZE as u64)?;
-        bytes.get_mut(read..).ok_or(VfsError::Io)?.fill(0);
+        let start = u64::from(pn) * PAGE_SIZE as u64;
+        let count = self
+            .shared
+            .len()
+            .saturating_sub(start)
+            .min(PAGE_SIZE as u64) as usize;
+        let read = fill::read_into(file, start, &mut bytes[..count], || true)?;
+        bytes[read..].fill(0);
         Ok(PageCache::from_page(page))
     }
 
-    /// Updates an existing page or publishes one fully prepared cache page.
-    ///
-    /// Frame allocation and backing I/O happen before taking the cache-index
-    /// lock. The lock section only rechecks identity, mutates page bytes, and
-    /// installs the prepared owner. A losing candidate or capacity eviction is
-    /// dropped after unlocking, so frame reclaim cannot re-enter this index.
-    /// Callers serialize cache insertion with `io_lock`.
     fn with_page_or_insert<R>(
         &self,
         file: &FileNode,
         pn: u32,
         read_backing: bool,
-        update: impl FnOnce(&mut PageCache, bool) -> R,
+        update: impl FnOnce(&mut PageCache) -> R,
     ) -> VfsResult<R> {
-        let mut update = Some(update);
-        {
-            let mut cache = self.shared.page_cache.lock();
-            if cache.contains(&pn) {
-                let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
-                return Ok(update.take().ok_or(VfsError::BadState)?(&mut page, false));
-            }
-        }
+        self.update_or_insert(
+            pn,
+            || self.prepare_cache_page(file, pn, read_backing),
+            |page, _| update(page),
+        )
+        .map(|(result, _)| result)
+    }
 
-        let mut prepared = self.prepare_cache_page(file, pn, read_backing)?;
-        let (result, retired) = {
-            let mut cache = self.shared.page_cache.lock();
-            if let Some(mut page) = cache.get_mut(&pn) {
-                let result = update.take().ok_or(VfsError::BadState)?(&mut page, false);
-                (result, Some(prepared))
-            } else {
-                let retired = self.shared.detach_clean_capacity_victim(&mut cache);
-                let result = update.take().ok_or(VfsError::BadState)?(&mut prepared, true);
-                let replaced = cache.put(pn, prepared);
-                debug_assert!(replaced.is_none(), "cache insertion holds index exclusion");
-                (result, retired)
-            }
+    /// Updates one indexed frame or installs a fully initialized candidate.
+    /// The caller holds I/O exclusion. Both allocation and retirement happen
+    /// outside the index because either can reenter reclaim.
+    fn update_or_insert<R>(
+        &self,
+        pn: u32,
+        prepare: impl FnOnce() -> VfsResult<PageCache>,
+        update: impl FnOnce(&mut PageCache, bool) -> R,
+    ) -> VfsResult<(R, writeback::Pressure)> {
+        let mut cache = self.shared.page_cache.lock();
+        let Some(mut page) = cache.get_mut(&pn) else {
+            drop(cache);
+            return Ok(self.shared.insert_after_miss(pn, prepare()?, update));
         };
-        drop(retired);
-        Ok(result)
+        let result = update(&mut page, false);
+        drop(page);
+        Ok((result, writeback::Pressure::snapshot(&cache)))
     }
 
     fn ensure_page_locked(&self, file: &FileNode, pn: u32, read_backing: bool) -> VfsResult<()> {
-        self.with_page_or_insert(file, pn, read_backing, |_, _| {})
+        self.with_page_or_insert(file, pn, read_backing, |_| {})
     }
 
     fn insert_prepared_page_locked(
@@ -1313,13 +1351,26 @@ impl CacheIo {
         if self.in_memory() {
             return Ok(());
         }
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
+        self.prepare_fault()?;
+        // A layout change may be waiting for this mapping's fault lock.
+        // Return for retry instead of sleeping behind that layout owner.
+        let (_layout, mut reservation, end) = if self.file.needs_cached_write_reservation() {
+            let layout = self
+                .shared
+                .mapping_layout_lock
+                .try_reserve()
+                .ok_or(VfsError::ResourceBusy)?;
+            let start = u64::from(pn) * PAGE_SIZE as u64;
+            let end = (start + PAGE_SIZE as u64).min(self.shared.len());
+            if end <= start {
+                return Err(VfsError::InvalidInput);
+            }
+            let token = self.file.reserve_cached_write(start, end)?;
+            (Some(layout), token, end)
+        } else {
+            (None, None, 0)
+        };
+        let stamp = self.write_time();
         let _io = self.shared.io_lock.lock();
         self.shared.ensure_writeback_owner_active()?;
         if self
@@ -1331,6 +1382,13 @@ impl CacheIo {
         }
         let mut guard = self.shared.page_cache.lock();
         guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
+        if let Some(stamp) = stamp {
+            stamp.publish();
+        }
+        drop(guard);
+        if let Some(token) = reservation.as_mut() {
+            token.publish_through(end);
+        }
         Ok(())
     }
 
@@ -1340,13 +1398,7 @@ impl CacheIo {
     /// carries only frame identity, so callers cannot invoke unknown code while
     /// borrowing mutable cache state.
     pub fn pin_page_or_insert(&self, pn: u32) -> VfsResult<CachedPagePin> {
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
+        self.prepare_fault()?;
         self.populate_page_window(&self.file, pn, 1)?;
         if self
             .shared
@@ -1358,36 +1410,6 @@ impl CacheIo {
         self.pin_cached_page(pn)
     }
 
-    fn begin_mapping_update(&self) -> VfsResult<MappingUpdateGuard<'_>> {
-        self.begin_mapping_update_inner(true)
-    }
-
-    fn begin_mapping_reclaim(&self) -> VfsResult<MappingUpdateGuard<'_>> {
-        // Reclaim changes only cache ownership, not file contents. An active
-        // fill cannot cover an indexed candidate: admission stops before the
-        // first cached page, and the I/O lock serializes its publication with
-        // candidate detachment. Keep unrelated fills valid across eviction.
-        self.begin_mapping_update_inner(false)
-    }
-
-    fn begin_mapping_update_inner(
-        &self,
-        invalidate_fills: bool,
-    ) -> VfsResult<MappingUpdateGuard<'_>> {
-        let layout = self.shared.mapping_layout_lock.lock();
-        self.shared
-            .mapping_update_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| VfsError::ResourceBusy)?;
-        if invalidate_fills {
-            self.shared.pending_fills.invalidate();
-        }
-        Ok(MappingUpdateGuard {
-            shared: &self.shared,
-            _layout: layout,
-        })
-    }
-
     /// Pins an already-resident cache page without performing backing I/O.
     ///
     /// Address-space retirement uses this after validating an installed PTE:
@@ -1395,16 +1417,13 @@ impl CacheIo {
     /// receipt is acknowledged.  A missing entry is an ownership mismatch,
     /// not a request to fault the page back in while holding MM metadata.
     pub fn pin_cached_page(&self, pn: u32) -> VfsResult<CachedPagePin> {
-        let mut cache = self.shared.page_cache.lock();
-        let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
-        let paddr = page.paddr()?;
-        page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        Ok(CachedPagePin::new(
-            Arc::clone(&self.shared),
-            pn,
-            paddr,
-            page.backing(),
-        ))
+        let pin = self
+            .pin_cached_page_if_present(pn)?
+            .ok_or(VfsError::BadState)?;
+        // The pin prevents eviction. Wait for an older private byte copy
+        // without holding the index, before exposing a physical address.
+        pin.backing.expose();
+        Ok(pin)
     }
 
     fn pin_cached_page_if_present(&self, pn: u32) -> VfsResult<Option<CachedPagePin>> {
@@ -1420,123 +1439,6 @@ impl CacheIo {
             paddr,
             page.backing(),
         )))
-    }
-
-    fn write_at_locked(
-        &self,
-        mut buf: impl Read + IoBuf,
-        offset: u64,
-        update: &mut update::CacheUpdateGuard<'_>,
-    ) -> VfsResult<usize> {
-        self.shared.ensure_writeback_owner_active()?;
-        // An empty request cannot extend the file.
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let file = &self.file;
-        let end = offset.saturating_add(buf.remaining() as u64);
-        let old_len = self.shared.len();
-        if end > old_len {
-            update.without_io(|| -> VfsResult<()> {
-                let _writeback = self.shared.writeback_lock.lock();
-                let _update = self.shared.lock_for_update();
-                let next_epoch = self.shared.prepare_mapping_epoch()?;
-                if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                    let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    self.zero_partial_page_locked(
-                        file,
-                        page_number,
-                        (old_len - page_start) as usize,
-                        (end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                }
-                self.resize_backing(end)?;
-                self.shared.update_len_max(end);
-                self.shared.publish_mapping_epoch(next_epoch);
-                Ok(())
-            })?;
-        }
-
-        let mut scratch = OwnedPage::zeroed()?;
-        let bytes = scratch.bytes_mut();
-        let mut written = 0;
-        let mut current = offset;
-        while current < end && buf.remaining() > 0 {
-            let pn = (current / PAGE_SIZE as u64) as u32;
-            let page_start = pn as u64 * PAGE_SIZE as u64;
-            let page_offset = (current - page_start) as usize;
-            let chunk_len =
-                ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
-            let n = buf
-                .read(&mut bytes[..chunk_len])
-                .map_err(crate::io_error_to_vfs_error)?;
-            if n == 0 {
-                break;
-            }
-            self.shared.update_len_max(current + n as u64);
-
-            let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
-            self.with_page_or_insert(file, pn, read_backing, |page, _| {
-                page.data()[page_offset..page_offset + n].copy_from_slice(&bytes[..n]);
-                if !self.in_memory() {
-                    page.mark_dirty();
-                }
-            })?;
-            if !self.in_memory() {
-                update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
-            }
-
-            written += n;
-            current += n as u64;
-        }
-
-        Ok(written)
-    }
-
-    /// Writes `buf` to the file at `offset`.
-    pub fn write_at(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.write_at_with_completion(buf, offset, |_| Ok(()))
-    }
-
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn write_at_with_completion(
-        &self,
-        buf: impl Read + IoBuf,
-        offset: u64,
-        complete: impl FnOnce(usize) -> VfsResult<()>,
-    ) -> VfsResult<usize> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        let written = {
-            let _layout = self.shared.mapping_layout_lock.lock();
-            let mut update = self.shared.lock_for_update();
-            self.write_at_locked(buf, offset, &mut update)
-        }?;
-        complete(written)?;
-        Ok(written)
-    }
-
-    /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
-    pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_completion(buf, |_| Ok(()))
-    }
-
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn append_with_completion(
-        &self,
-        buf: impl Read + IoBuf,
-        complete: impl FnOnce(usize) -> VfsResult<()>,
-    ) -> VfsResult<(usize, u64)> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        let (written, end) = {
-            let _layout = self.shared.mapping_layout_lock.lock();
-            let mut update = self.shared.lock_for_update();
-            let len = self.shared.len();
-            self.write_at_locked(buf, len, &mut update)
-                .map(|written| (written, len + written as u64))
-        }?;
-        complete(written)?;
-        Ok((written, end))
     }
 
     /// Writes back all dirty pages and flushes the backing file.
@@ -1685,6 +1587,37 @@ pub(crate) struct PageCacheHost;
 
 #[cfg(feature = "native-block")]
 impl CacheHost for PageCacheHost {
+    fn writeback_filesystem_async(
+        &self,
+        id: FilesystemId,
+        mode: CacheWriteback,
+    ) -> axfs_ng_vfs::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move {
+            #[cfg(feature = "vfs")]
+            let files = reclaim::snapshot_cached_files()
+                .into_iter()
+                .filter(|file| file.filesystem_id == Some(id));
+            #[cfg(not(feature = "vfs"))]
+            let files: Vec<_> = CACHED_FILE_BY_INODE
+                .lock()
+                .range((id, InodeId::MIN)..=(id, InodeId::MAX))
+                .filter_map(|(_, cached)| cached.upgrade())
+                .collect();
+            let mut first_error = None;
+            for file in files {
+                if let Err(error) = file
+                    .flush_async(None, mode == CacheWriteback::Periodic)
+                    .await
+                {
+                    first_error.get_or_insert(error);
+                }
+            }
+            #[cfg(feature = "vfs")]
+            reclaim::prune_cached_files();
+            first_error.map_or(Ok(()), Err)
+        })
+    }
+
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()> {
         let writeback = match mode {
             CacheWriteback::Sync => CachedFileShared::writeback_dirty_for_global_sync,

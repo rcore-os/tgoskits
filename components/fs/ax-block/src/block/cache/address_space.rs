@@ -99,10 +99,10 @@ pub(crate) struct BlockAddressSpace {
     // Serialize misses only. Hits and unrelated folio writeback bypass it.
     insertion: Mutex<()>,
     // Direct requests exclude buffered access before flushing the range.
-    ranges: RangeLocks,
+    ranges: Arc<RangeLocks>,
     // Fills and writeback reserve overlapping I/O independently of buffered
     // access. Never acquire ranges or insertion while holding this reservation.
-    io_ranges: RangeLocks,
+    io_ranges: Arc<RangeLocks>,
 }
 
 impl BlockAddressSpace {
@@ -117,8 +117,8 @@ impl BlockAddressSpace {
             folios: Mutex::new_initialized(FolioCache::new(capacity)),
             budget: FrameBudget::new(capacity.get()),
             insertion: Mutex::new_initialized(()),
-            ranges: RangeLocks::new(),
-            io_ranges: RangeLocks::new(),
+            ranges: Arc::new(RangeLocks::new()),
+            io_ranges: Arc::new(RangeLocks::new()),
         }
     }
 
@@ -135,6 +135,70 @@ impl BlockAddressSpace {
                 self.pin(frame)
                     .is_some_and(|pin| pin.entry.data.lock().has_dirty_slots())
             })
+    }
+
+    pub(super) async fn reserve_async(
+        &self,
+        range: Option<(u64, u64)>,
+    ) -> BlockResult<(
+        super::range_locks::OwnedRange,
+        super::range_locks::OwnedRange,
+    )> {
+        let (lo, hi) = match range {
+            Some((first, count)) => self.frame_bounds(first, count)?,
+            None => (0, u64::MAX),
+        };
+        let access = self.ranges.reserve(lo, hi).await?;
+        let io = self.io_ranges.reserve(lo, hi).await?;
+        Ok((io, access))
+    }
+
+    /// Both range reservations exclude all writers. Clear dirty state only
+    /// after each physical write succeeds, retaining failed or cancelled runs.
+    pub(super) async fn prepare_async(
+        &self,
+        writeback: &dyn crate::AsyncBlockIo,
+        range: Option<(u64, u64)>,
+        invalidate: bool,
+    ) -> BlockResult {
+        let (lo, hi) = match range {
+            Some((first, count)) => self.frame_bounds(first, count)?,
+            None => (0, u64::MAX),
+        };
+        let frames = if lo == hi {
+            alloc::vec![lo]
+        } else {
+            self.frames()?
+        };
+        for frame in frames {
+            if frame < lo || frame > hi {
+                continue;
+            }
+            let Some(pin) = self.pin(frame) else { continue };
+            loop {
+                let (slot, count, data) = {
+                    let mut folio = pin.entry.data.lock();
+                    let Some((slot, count)) = folio.dirty_runs().next() else {
+                        if invalidate {
+                            folio.invalidate()
+                        }
+                        break;
+                    };
+                    // Keep the transfer buffer separate from cache frames.
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(count * self.geometry.block_size())
+                        .map_err(|_| BlockError::NoMemory)?;
+                    bytes.extend_from_slice(folio.slot_bytes_mut(slot, count));
+                    (slot, count, bytes)
+                };
+                writeback
+                    .write(self.geometry.frame_base_block(frame) + slot as u64, &data)
+                    .await?;
+                pin.entry.data.lock().clear_dirty_slots(slot, count);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_buffered<T: BlockDevice>(

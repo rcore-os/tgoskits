@@ -114,7 +114,7 @@ impl CachedPages {
 // Mutable access never escapes this guard, so all dirty transitions (including
 // rollback and redirty during writeback) are accounted before releasing the
 // cache index. Cell allows disjoint iterator entries to share the counter;
-// the enclosing page-cache mutex still serializes every access.
+// only the exclusive index editor can change dirty state.
 pub(super) struct CachedPageMut<'a> {
     page: &'a mut PageCache,
     dirty_count: &'a Cell<usize>,

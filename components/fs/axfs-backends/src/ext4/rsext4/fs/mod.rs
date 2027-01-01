@@ -454,6 +454,10 @@ impl Ext4Filesystem {
         u64::from(self.inode_metadata.block_size())
     }
 
+    pub(crate) fn max_file_size(&self, flags: rsext4::InodeFlags) -> rsext4::Ext4Result<u64> {
+        self.inode_metadata.max_file_size(flags)
+    }
+
     pub(crate) fn inode_access_state(&self, inode: InodeNumber) -> Arc<InodeAccessState> {
         // Registry lookup may nest under ext4 state, but never waits for an
         // inode lock. Content paths take inode exclusion before ext4 state.

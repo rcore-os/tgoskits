@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod cache;
+mod pending;
 mod transaction;
 use cache::DirectoryCache;
 pub use transaction::{
@@ -398,6 +399,25 @@ pub trait DirNodeOps: NodeOps {
     fn has_children_in(&self, _access: crate::NamespaceAccess<'_>) -> VfsResult<bool> {
         self.has_children()
     }
+    /// Asynchronous counterpart of [`Self::read_dir`].
+    fn read_dir_async<'a>(
+        &'a self,
+        cursor: DirectoryCursor,
+        sink: &'a mut dyn DirEntrySink,
+    ) -> crate::VfsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { self.read_dir(cursor, sink) })
+    }
+
+    /// Opt into asynchronous slot selection for permanent directory identities.
+    /// Implement all supported mutations on the same asynchronous backend.
+    fn supports_async_namespace(&self) -> bool {
+        false
+    }
+
+    /// Load one canonical child outside the namespace gate.
+    fn lookup_async<'a>(&'a self, _key: &'a NameKey) -> crate::VfsFuture<'a, DirEntry> {
+        Box::pin(async { Err(VfsError::OperationNotSupported) })
+    }
 }
 /// Inodes that may be created by an open operation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -420,6 +440,7 @@ impl From<OpenCreateKind> for CreateSpec<'static> {
 
 /// A directory node with cache state and an optional mountpoint attachment.
 pub struct DirNode {
+    pending: pending::PendingDirectory,
     permanently_empty: bool,
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
@@ -445,6 +466,7 @@ impl DirNode {
     /// Wraps `ops` with an empty dentry cache and no mountpoint.
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
+            pending: pending::PendingDirectory::new(),
             permanently_empty: ops.is_permanently_empty(),
             this: None,
             ops,
@@ -487,6 +509,16 @@ impl DirNode {
         sink: &mut dyn DirEntrySink,
     ) -> VfsResult<usize> {
         self.ops.read_dir(cursor, sink)
+    }
+
+    /// Reads a batch after any pending native name mutation has settled.
+    pub async fn read_dir_async(
+        &self,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        self.wait_available().await?;
+        self.ops.read_dir_async(cursor, sink).await
     }
 
     /// Creates filesystem-private state for one open directory description.

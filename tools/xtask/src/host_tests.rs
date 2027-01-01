@@ -24,11 +24,20 @@ pub(super) fn filesystem_images(root: &Path) -> anyhow::Result<()> {
             &["--features", "write-zeroes,reclaim"],
             &["--test", "partition_growth"],
         ),
-        ("axfs-backends", &[], &["--lib", "ext4::boot_tests::"]),
+        (
+            "axfs-backends",
+            &["--features", "rsext4"],
+            &["--lib", "ext4::boot_tests::"],
+        ),
+        (
+            "axfs-backends",
+            &["--features", "vfs,rsext4"],
+            &["--lib", "ext4::boot_tests::"],
+        ),
         (
             "axfs-backends",
             &["--features", "vfs"],
-            &["--lib", "ext4::boot_tests::"],
+            &["--lib", "ext4::"],
         ),
         (
             "starry-fatfs",

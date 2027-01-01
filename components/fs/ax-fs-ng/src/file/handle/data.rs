@@ -218,7 +218,8 @@ impl FileDataHandle {
         }
         Ok(match &self.backend {
             FileBackend::Cached(cache) => Some(cache.clone()),
-            FileBackend::Direct(_)
+            FileBackend::DirectRegular(_)
+            | FileBackend::Direct(_)
             | FileBackend::OpenedRegular { .. }
             | FileBackend::Opened { .. } => None,
         })
@@ -330,7 +331,7 @@ impl core::fmt::Debug for FileDataHandle {
 
 fn qualify(backend: &FileBackend) -> VfsResult<()> {
     let file = match backend {
-        FileBackend::Cached(cached) => {
+        FileBackend::Cached(cached) | FileBackend::DirectRegular(cached) => {
             if native_resident::native_io(backend).is_some() {
                 return Ok(());
             }

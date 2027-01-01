@@ -118,6 +118,8 @@ usb = ["linux", "ax-driver/usb", "dep:crab-usb", "dep:usb-serial"]
 ptrace-registers = ["linux"]
 nixos = ["linux"]
 dev-log = ["linux"]
+kext4 = ["ext4"]
+rsext4 = ["ext4", "ax-runtime/rsext4"]
 ext4 = ["linux", "ax-runtime/ext4fs"]
 fat = ["linux", "ax-runtime/fatfs"]
 memtrack = ["linux", "ax-alloc/tracking"]
@@ -302,6 +304,12 @@ name = "axtest_kernel"
 path = "src/axtest_kernel.rs"
 harness = false
 required-features = ["axtest"]
+
+[[test]]
+name = "axtest_kext4"
+path = "src/axtest_kext4.rs"
+harness = false
+required-features = ["axtest", "ext4"]
 
 [package.metadata.axtest]
 runtime = "starry"

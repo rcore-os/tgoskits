@@ -187,6 +187,7 @@ fn synchronous_inode_cached_mutations_hold_admission_until_commit() {
             assert_eq!(filesystem.cached_writes.active_count(), 0);
         }
 
+        let pin = cached.pin_page_or_insert(0).unwrap();
         assert_eq!(
             handle
                 .backend()
@@ -194,6 +195,7 @@ fn synchronous_inode_cached_mutations_hold_admission_until_commit() {
                 .operate_range(1, 4096, FileRangeOperation::InsertRange,),
             Err(axfs_ng_vfs::VfsError::InvalidInput)
         );
+        drop(pin);
         filesystem.cached_writes.close_and_drain().unwrap();
         filesystem.cached_writes.reopen();
     });

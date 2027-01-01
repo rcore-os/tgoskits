@@ -23,9 +23,12 @@ struct TestMappingEndpoint {
     callback: Arc<dyn Fn(CacheMappingEvent) -> CacheMappingResult + Send + Sync>,
 }
 
+mod asynchronous;
 mod fill;
 mod mapping;
 mod read;
+mod resize;
+mod write;
 mod writeback_batches;
 mod writeback_progress;
 
@@ -124,6 +127,7 @@ struct CacheTestFile {
     read_observer: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "vfs")]
     write_observer: std::sync::Mutex<Option<WriteObserver>>,
+    resize_zeroes_tail: AtomicBool,
     fail_next_set_len: AtomicBool,
     fail_next_write: AtomicBool,
     fail_next_range_operation: AtomicBool,
@@ -156,6 +160,7 @@ impl CacheTestFile {
             read_observer: std::sync::Mutex::new(None),
             #[cfg(feature = "vfs")]
             write_observer: std::sync::Mutex::new(None),
+            resize_zeroes_tail: AtomicBool::new(false),
             fail_next_set_len: AtomicBool::new(false),
             fail_next_write: AtomicBool::new(false),
             fail_next_range_operation: AtomicBool::new(false),
@@ -246,6 +251,50 @@ impl NodeOps for CacheTestFile {
 }
 
 impl RegularFileOps for CacheTestFile {
+    fn read_at_async<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> axfs_ng_vfs::VfsFuture<'a, usize> {
+        Box::pin(async move {
+            let count = self.read_at(buf, offset)?;
+            asynchronous::suspend_once().await;
+            Ok(count)
+        })
+    }
+
+    fn write_at_async<'a>(
+        &'a self,
+        buf: &'a [u8],
+        offset: u64,
+    ) -> axfs_ng_vfs::VfsFuture<'a, usize> {
+        Box::pin(async move {
+            asynchronous::suspend_once().await;
+            self.write_at(buf, offset)
+        })
+    }
+
+    fn operate_range_async(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> axfs_ng_vfs::VfsFuture<'_, ()> {
+        Box::pin(async move {
+            let result = self.operate_range(offset, len, operation);
+            asynchronous::suspend_once().await;
+            result
+        })
+    }
+
+    fn set_len_async(&self, len: u64) -> axfs_ng_vfs::VfsFuture<'_, ()> {
+        Box::pin(async move {
+            let result = self.set_len(len);
+            asynchronous::suspend_once().await;
+            result
+        })
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let observer = self.read_observer.lock().unwrap().clone();
         if let Some(observer) = observer {
@@ -319,6 +368,10 @@ impl RegularFileOps for CacheTestFile {
         Ok((written, (offset + written) as u64))
     }
 
+    fn resize_zeroes_tail(&self) -> bool {
+        self.resize_zeroes_tail.load(Ordering::Acquire)
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let before_set_len = self.before_set_len.lock().unwrap().take();
         if let Some(before_set_len) = before_set_len {
@@ -327,8 +380,13 @@ impl RegularFileOps for CacheTestFile {
         if self.fail_next_set_len.swap(false, Ordering::AcqRel) {
             return Err(VfsError::Io);
         }
-        self.state.lock().unwrap().logical_len =
-            usize::try_from(len).map_err(|_| VfsError::InvalidInput)?;
+        let len = usize::try_from(len).map_err(|_| VfsError::InvalidInput)?;
+        let mut state = self.state.lock().unwrap();
+        if self.resize_zeroes_tail() {
+            let boundary = state.logical_len.min(len);
+            state.physical_data.truncate(boundary);
+        }
+        state.logical_len = len;
         Ok(())
     }
 
@@ -375,7 +433,13 @@ impl RegularFileOps for CacheTestFile {
                 state.logical_len = state.logical_len.max(end);
                 Ok(())
             }
-            FileRangeOperation::Allocate(_) => Err(VfsError::OperationNotSupported),
+            FileRangeOperation::Allocate(PreallocationMode::ExtendSize) => {
+                state.logical_len = state.logical_len.max(end);
+                Ok(())
+            }
+            FileRangeOperation::Allocate(PreallocationMode::KeepSize) => {
+                Err(VfsError::OperationNotSupported)
+            }
         }
     }
 }
@@ -605,9 +669,12 @@ fn cached_hit_does_not_expose_failed_truncate_preparation() {
             // where an unguarded hit would copy bytes from a failed operation.
             let mut scratch = [0xcc; 16];
             let mut cursor = core::io::BorrowedBuf::from(&mut scratch[..]);
-            let copied = reader_file
-                .shared
-                .try_copy_cached_page(0, 32..48, cursor.unfilled());
+            let copied = reader_file.shared.try_copy_cached_page(
+                &mut super::index::ReadBatch::new(48),
+                0,
+                32..48,
+                cursor.unfilled(),
+            );
             *reader_observation.lock().unwrap() = Some((copied, scratch));
         }));
         backing.fail_next_set_len();
@@ -657,7 +724,10 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
         for (len, expected_pages) in [(0, 512), (4 * 1024 * 1024, 1024), (u64::MAX, 65536)] {
             let backing = FileNode::new(Arc::new(CacheTestFile::new(Vec::new())));
             let shared = CachedFileShared::new(
-                len,
+                axfs_ng_vfs::FileCacheLayout {
+                    size: len,
+                    max_size: u64::MAX,
+                },
                 backing,
                 #[cfg(feature = "vfs")]
                 Filesystem::new(
@@ -987,10 +1057,11 @@ fn partial_cached_write_reads_backing_without_cache_index_lock() {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
 
-        // Neither the input snapshot nor the candidate frame may survive
-        // a failed backing read. A retry must still populate the original page.
+        // A streaming input snapshot and candidate frame must both be
+        // released on a failed backing read. A slice retry sees the old page.
         backing.fail_next_read.store(true, Ordering::Release);
-        assert_eq!(cached.write_at(&[0xc3][..], 1), Err(VfsError::Io));
+        let stream = ax_io::BufReader::with_capacity(1, &[0xc3][..]);
+        assert_eq!(cached.write_at(stream, 1), Err(VfsError::Io));
         assert!(!cached.is_page_cached(0));
         assert_eq!(provider.alloc_count(), provider.dealloc_count());
 
@@ -1036,12 +1107,19 @@ fn partial_cached_write_reads_backing_without_cache_index_lock() {
 fn writeback_merges_contiguous_pages_with_a_bounded_snapshot() {
     const PAGE_COUNT: usize = 92;
 
-    with_test_page_provider(true, |_| {
+    with_test_page_provider(true, |provider| {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
         let cached = reopen_cached_file(backing.clone());
         let data = vec![0x5a; PAGE_COUNT * PAGE_SIZE];
 
+        let before = provider.alloc_count();
         assert_eq!(cached.write_at(data.as_slice(), 0).unwrap(), data.len());
+        assert_eq!(provider.alloc_count() - before, PAGE_COUNT);
+        let first = cached.pin_cached_page(0).unwrap();
+        assert_eq!(cached.write_at(&data[..PAGE_SIZE], 0), Ok(PAGE_SIZE));
+        assert_eq!(provider.alloc_count() - before, PAGE_COUNT);
+        assert_eq!(cached.pin_cached_page(0).unwrap().paddr(), first.paddr());
+        drop(first);
         cached.writeback().unwrap();
 
         let state = backing.state.lock().unwrap();
@@ -1212,15 +1290,39 @@ fn hard_watermark_makes_the_unmapped_writer_assist_to_low_watermark() {
     const HARD: usize = DIRTY_PAGE_HARD_WATERMARK;
 
     with_test_page_provider(true, |_| {
-        let backing = Arc::new(CacheTestFile::new(vec![0; HARD * PAGE_SIZE]));
+        let backing = Arc::new(CacheTestFile::new(vec![0; 2 * HARD * PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
         let data = vec![0x71; HARD * PAGE_SIZE];
 
+        // Keep a clean tail larger than the dirty set. A writer must
+        // not block on an existing round, even at the hard watermark.
+        let mut clean = vec![0; data.len()];
+        assert_eq!(
+            cached.read_at(&mut clean[..], data.len() as u64).unwrap(),
+            data.len()
+        );
         super::writeback_worker::tests::with_forced_worker_result(true, || {
+            let owner = cached.shared.writeback_lock.lock().unwrap();
             assert_eq!(cached.write_at(data.as_slice(), 0).unwrap(), data.len());
+            assert_eq!(cached.shared.dirty_page_count(), HARD);
+            assert!(backing.write_lengths().is_empty());
+            drop(owner);
+
+            // Promote page zero. The oldest dirty pages now start at one.
+            assert_eq!(cached.write_at(&data[..PAGE_SIZE], 0).unwrap(), PAGE_SIZE);
         });
 
         assert_eq!(cached.shared.dirty_page_count(), DIRTY_PAGE_LOW_WATERMARK);
+        let state = backing.state.lock().unwrap();
+        let end = (1 + HARD - DIRTY_PAGE_LOW_WATERMARK) * PAGE_SIZE;
+        assert!(
+            state.physical_data[..PAGE_SIZE]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert_eq!(&state.physical_data[PAGE_SIZE..end], &data[PAGE_SIZE..end]);
+        assert!(state.physical_data[end..].iter().all(|byte| *byte == 0));
+        drop(state);
         assert_eq!(
             backing.write_lengths().iter().sum::<usize>(),
             (HARD - DIRTY_PAGE_LOW_WATERMARK) * PAGE_SIZE
@@ -2175,6 +2277,24 @@ fn failed_shifted_backing_operation_restores_retired_cache_owners() {
             ),
             Err(VfsError::Io)
         );
+        // Repeat with cancellation after the backend rejected the shift.
+        // Settlement must restore the exact frames, not just their bytes.
+        let address = |pn| cached.pin_cached_page(pn).unwrap().paddr();
+        let original = [address(1), address(2)];
+        let epoch = cached.mapping_epoch();
+        backing.fail_next_range_operation();
+        {
+            let mut failed = core::pin::pin!(cached.operate_range_async(
+                PAGE_SIZE as u64,
+                PAGE_SIZE as u64,
+                FileRangeOperation::CollapseRange
+            ));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            assert!(failed.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(cached.settled_len(), Ok((PAGE_SIZE * 3) as u64));
+        assert_eq!([address(1), address(2)], original);
+        assert_eq!(cached.mapping_epoch(), epoch);
         assert!(cached.is_page_cached(1));
         assert!(cached.is_page_cached(2));
         assert_eq!(cached.len(), (PAGE_SIZE * 3) as u64);
