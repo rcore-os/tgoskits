@@ -203,7 +203,21 @@ struct QueuedEvent {
     name: Option<Arc<str>>,
 }
 
+fn normalized_event_name(name: Option<&str>) -> Option<&str> {
+    name.filter(|s| !s.is_empty())
+}
+
 impl QueuedEvent {
+    fn can_merge_with(&self, wd: i32, mask: u32, name: Option<&str>) -> bool {
+        // Match Linux event_compare() / inotify_merge(): only compare the
+        // unread tail by wd, full mask, and filename content, excluding
+        // IN_IGNORED and ignoring cookie.
+        self.mask & IN_IGNORED == 0
+            && self.wd == wd
+            && self.mask == mask
+            && normalized_event_name(self.name.as_deref()) == normalized_event_name(name)
+    }
+
     fn name_len(&self) -> usize {
         event_name_len(self.name.as_deref())
     }
@@ -763,18 +777,28 @@ impl Inotify {
         cookie: u32,
         name: Option<Arc<str>>,
     ) -> Option<QueuedEvent> {
+        let incoming = QueuedEvent {
+            wd,
+            mask,
+            cookie,
+            name,
+        };
+        // Match Linux inotify_merge() / event_compare(): coalesce consecutive
+        // identical events into the unread queue tail before capacity eviction,
+        // returning the discarded incoming record so the caller drops any
+        // Arc<str> outside the IRQ-save spinlock via `evicted`.
+        if queue.back().is_some_and(|tail| {
+            tail.can_merge_with(incoming.wd, incoming.mask, incoming.name.as_deref())
+        }) {
+            return Some(incoming);
+        }
         let evicted = if queue.len() >= MAX_QUEUED_EVENTS {
             queue.pop_front()
         } else {
             None
         };
         debug_assert!(queue.len() < queue.capacity());
-        queue.push_back(QueuedEvent {
-            wd,
-            mask,
-            cookie,
-            name,
-        });
+        queue.push_back(incoming);
         evicted
     }
 
@@ -2057,5 +2081,188 @@ mod tests {
                 (wd_dst, IN_MOVE_SELF, 0, None),
             ]
         );
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn tail_coalescing_matches_linux_and_preserves_oneshot_and_ignored() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir = InodeKey::new(fs_id, 120);
+        let file = InodeKey::new(fs_id, 121);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_file = inotify
+            .add_watch(file, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+        let wd_dir = inotify
+            .add_watch(dir, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+
+        // Consecutive identical unnamed events coalesce into one record; draining
+        // allows the next identical event to be queued again.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(decode_events(&inotify), vec![(wd_file, IN_ATTRIB, None)]);
+
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(decode_events(&inotify), vec![(wd_file, IN_ATTRIB, None)]);
+
+        // Intervening different mask prevents coalescing (only unread tail is compared).
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_MODIFY);
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_file, IN_ATTRIB, None),
+                (wd_file, IN_MODIFY, None),
+                (wd_file, IN_ATTRIB, None),
+            ]
+        );
+
+        // Full mask (including IN_ISDIR) must match.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_ATTRIB | IN_ISDIR);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_file, IN_ATTRIB, None),
+                (wd_file, IN_ATTRIB | IN_ISDIR, None),
+            ]
+        );
+
+        // Named events coalesce only when consecutive names match; non-tail duplicates stay.
+        let name_a: Arc<str> = Arc::from("a.txt");
+        let name_b: Arc<str> = Arc::from("b.txt");
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_b);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("a.txt"))),
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("b.txt"))),
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("a.txt"))),
+            ]
+        );
+
+        // Cookie is ignored during tail comparison, while IN_IGNORED never coalesces.
+        {
+            let mut state = inotify.state.lock_irqsave();
+            state.queue.reserve(4);
+            assert!(
+                Inotify::push_event(
+                    &mut state.queue,
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    11,
+                    Some(name_a.clone())
+                )
+                .is_none()
+            );
+            let merged = Inotify::push_event(
+                &mut state.queue,
+                wd_dir,
+                IN_MOVED_FROM,
+                22,
+                Some(name_a.clone()),
+            );
+            assert!(merged.is_some());
+            assert!(Inotify::push_event(&mut state.queue, wd_dir, IN_IGNORED, 0, None).is_none());
+            assert!(Inotify::push_event(&mut state.queue, wd_dir, IN_IGNORED, 0, None).is_none());
+        }
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    11,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (wd_dir, IN_IGNORED, 0, None),
+                (wd_dir, IN_IGNORED, 0, None),
+            ]
+        );
+
+        // A coalesced event on an IN_ONESHOT watch still retires the watch and queues IN_IGNORED.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify
+            .add_watch(file, None, parse_opts(IN_ATTRIB | IN_ONESHOT))
+            .unwrap();
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![(wd_file, IN_ATTRIB, None), (wd_file, IN_IGNORED, None)]
+        );
+        assert!(!inotify.state.lock_irqsave().watches.contains_key(&wd_file));
+        assert_index_bijection(&inotify);
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn full_queue_duplicate_coalesces_without_evicting_head_or_allocating() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir = InodeKey::new(fs_id, 130);
+
+        let inotify = Inotify::new().unwrap();
+        let wd = inotify
+            .add_watch(dir, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+
+        let head_name: Arc<str> = Arc::from("head-sentinel");
+        let mid_a: Arc<str> = Arc::from("mid-a");
+        let mid_b: Arc<str> = Arc::from("mid-b");
+        let tail_name: Arc<str> = Arc::from("tail-dup");
+        let overflow_name: Arc<str> = Arc::from("after-full");
+
+        inotify.notify_parent_event(dir, IN_ATTRIB, &head_name);
+        for i in 1..(MAX_QUEUED_EVENTS - 1) {
+            let name = if i % 2 == 0 { &mid_a } else { &mid_b };
+            inotify.notify_parent_event(dir, IN_MODIFY, name);
+        }
+        inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+
+        assert_eq!(inotify.state.lock_irqsave().queue.len(), MAX_QUEUED_EVENTS);
+
+        // Duplicate matching the unread tail must coalesce before eviction and
+        // perform zero heap allocations under the IRQ-save spinlock.
+        let allocs = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+            inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+        });
+        assert_eq!(
+            allocs, 0,
+            "coalescing duplicate on a full queue must not allocate"
+        );
+        {
+            let state = inotify.state.lock_irqsave();
+            assert_eq!(state.queue.len(), MAX_QUEUED_EVENTS);
+            let front = state.queue.front().unwrap();
+            assert_eq!(front.wd, wd);
+            assert_eq!(front.mask, IN_ATTRIB);
+            assert_eq!(front.name.as_deref(), Some("head-sentinel"));
+            let back = state.queue.back().unwrap();
+            assert_eq!(back.wd, wd);
+            assert_eq!(back.mask, IN_ATTRIB);
+            assert_eq!(back.name.as_deref(), Some("tail-dup"));
+        }
+
+        // A distinct event on a full queue still evicts the head and appends at the tail.
+        let allocs_evict = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_parent_event(dir, IN_ATTRIB, &overflow_name);
+        });
+        assert_eq!(allocs_evict, 0);
+        {
+            let state = inotify.state.lock_irqsave();
+            assert_eq!(state.queue.len(), MAX_QUEUED_EVENTS);
+            let front = state.queue.front().unwrap();
+            assert_eq!(front.name.as_deref(), Some("mid-b"));
+            let back = state.queue.back().unwrap();
+            assert_eq!(back.name.as_deref(), Some("after-full"));
+        }
     }
 }

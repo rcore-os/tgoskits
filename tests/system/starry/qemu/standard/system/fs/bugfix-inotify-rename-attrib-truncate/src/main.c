@@ -597,6 +597,110 @@ static void test_rename_and_exchange_events(const char *dir)
     require(close(fd) == 0, "close rename inotify fd");
 }
 
+static void test_tail_event_coalescing(const char *dir)
+{
+    char file_a[384];
+    char file_b[384];
+    snprintf(file_a, sizeof(file_a), "%s/coal_a.txt", dir);
+    snprintf(file_b, sizeof(file_b), "%s/coal_b.txt", dir);
+
+    int afd = open(file_a, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(afd >= 0, "create coal_a.txt");
+    require(write(afd, "abcd", 4) == 4, "write coal_a.txt");
+    require(close(afd) == 0, "close coal_a.txt");
+
+    int bfd = open(file_b, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(bfd >= 0, "create coal_b.txt");
+    require(close(bfd) == 0, "close coal_b.txt");
+
+    struct captured_event evs[16];
+    size_t n;
+
+    /* 1. Single-file IN_ATTRIB watch: two consecutive chmods without reading
+     *    coalesce into one event; after draining, another chmod is readable. */
+    int fd_file = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd_file >= 0, "inotify_init1 for file coalescing test");
+    int wd_file = inotify_add_watch(fd_file, file_a, IN_ATTRIB | IN_MODIFY);
+    require(wd_file >= 0, "watch coal_a.txt for coalescing");
+
+    require(chmod(file_a, 0600) == 0, "first chmod coal_a.txt");
+    require(chmod(file_a, 0644) == 0, "second consecutive chmod coal_a.txt");
+    n = drain_events(fd_file, evs, 16);
+    require(n == 1, "consecutive identical chmod events coalesce into one");
+    require(evs[0].wd == wd_file && evs[0].mask == IN_ATTRIB && evs[0].name[0] == '\0',
+            "coalesced file chmod event carries expected wd/mask/empty name");
+
+    require(chmod(file_a, 0640) == 0, "chmod coal_a.txt after draining queue");
+    n = drain_events(fd_file, evs, 16);
+    require(n == 1, "chmod after draining emits a fresh event");
+    require(evs[0].wd == wd_file && evs[0].mask == IN_ATTRIB && evs[0].name[0] == '\0',
+            "post-drain chmod event carries expected wd/mask/empty name");
+
+    /* 2. Intervening different mask prevents coalescing (only unread tail merges). */
+    require(chmod(file_a, 0600) == 0, "chmod before intervening truncate");
+    require(truncate(file_a, 2) == 0, "intervening truncate coal_a.txt");
+    require(chmod(file_a, 0644) == 0, "chmod after intervening truncate");
+    n = drain_events(fd_file, evs, 16);
+    require(n == 3, "intervening IN_MODIFY prevents IN_ATTRIB coalescing");
+    require(evs[0].wd == wd_file && evs[0].mask == IN_ATTRIB && evs[0].name[0] == '\0',
+            "first event before intervening mask is IN_ATTRIB");
+    require(evs[1].wd == wd_file && evs[1].mask == IN_MODIFY && evs[1].name[0] == '\0',
+            "intervening event is IN_MODIFY");
+    require(evs[2].wd == wd_file && evs[2].mask == IN_ATTRIB && evs[2].name[0] == '\0',
+            "third event after intervening mask is IN_ATTRIB");
+
+    require(close(fd_file) == 0, "close file coalescing inotify fd");
+
+    /* 3. Directory watch: consecutive identical named events coalesce, while
+     *    different names and intervening different masks do not coalesce. */
+    int fd_dir = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd_dir >= 0, "inotify_init1 for dir coalescing test");
+    int wd_dir = inotify_add_watch(fd_dir, dir, IN_ATTRIB | IN_MODIFY);
+    require(wd_dir >= 0, "watch dir for coalescing");
+
+    require(chmod(file_a, 0600) == 0, "dir watch first chmod coal_a.txt");
+    require(chmod(file_a, 0644) == 0, "dir watch second chmod coal_a.txt");
+    n = drain_events(fd_dir, evs, 16);
+    require(n == 1, "consecutive identical named dir events coalesce into one");
+    require(evs[0].wd == wd_dir && evs[0].mask == IN_ATTRIB &&
+                strcmp(evs[0].name, "coal_a.txt") == 0,
+            "coalesced dir event matches coal_a.txt");
+
+    require(chmod(file_a, 0600) == 0, "dir watch chmod coal_a.txt (1)");
+    require(chmod(file_b, 0600) == 0, "dir watch chmod coal_b.txt");
+    require(chmod(file_a, 0644) == 0, "dir watch chmod coal_a.txt (2)");
+    n = drain_events(fd_dir, evs, 16);
+    require(n == 3, "different filenames do not coalesce and non-tail duplicates remain");
+    require(evs[0].wd == wd_dir && evs[0].mask == IN_ATTRIB &&
+                strcmp(evs[0].name, "coal_a.txt") == 0,
+            "first distinct-name event is coal_a.txt");
+    require(evs[1].wd == wd_dir && evs[1].mask == IN_ATTRIB &&
+                strcmp(evs[1].name, "coal_b.txt") == 0,
+            "second distinct-name event is coal_b.txt");
+    require(evs[2].wd == wd_dir && evs[2].mask == IN_ATTRIB &&
+                strcmp(evs[2].name, "coal_a.txt") == 0,
+            "third distinct-name event is coal_a.txt");
+
+    require(chmod(file_a, 0600) == 0, "dir watch chmod before truncate");
+    require(truncate(file_a, 1) == 0, "dir watch intervening truncate coal_a.txt");
+    require(chmod(file_a, 0644) == 0, "dir watch chmod after truncate");
+    n = drain_events(fd_dir, evs, 16);
+    require(n == 3, "dir watch intervening IN_MODIFY prevents IN_ATTRIB coalescing");
+    require(evs[0].wd == wd_dir && evs[0].mask == IN_ATTRIB &&
+                strcmp(evs[0].name, "coal_a.txt") == 0,
+            "dir watch first event is IN_ATTRIB");
+    require(evs[1].wd == wd_dir && evs[1].mask == IN_MODIFY &&
+                strcmp(evs[1].name, "coal_a.txt") == 0,
+            "dir watch second event is IN_MODIFY");
+    require(evs[2].wd == wd_dir && evs[2].mask == IN_ATTRIB &&
+                strcmp(evs[2].name, "coal_a.txt") == 0,
+            "dir watch third event is IN_ATTRIB");
+
+    require(close(fd_dir) == 0, "close dir coalescing inotify fd");
+    require(unlink(file_a) == 0, "unlink coal_a.txt");
+    require(unlink(file_b) == 0, "unlink coal_b.txt");
+}
+
 int main(void)
 {
     TEST_START("bugfix-inotify-rename-attrib-truncate");
@@ -609,6 +713,7 @@ int main(void)
 
     test_metadata_and_truncate_events(dir);
     test_rename_and_exchange_events(dir);
+    test_tail_event_coalescing(dir);
 
     CHECK_CLEANUP(rmdir(dir) == 0, "rmdir ext4 test dir");
     if (__fail == 0 && __cleanup_failure == 0) {
