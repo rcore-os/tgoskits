@@ -1,6 +1,0 @@
-[mock] req#0 request tools=23 tool_results=0
-[mock] req#0 reply tools=1
-[mock] req#0 tool_call name=Bash id=d3-1 input="{\"command\":\"grep -rn \\\"harness_unique_symbol_9f3c\\\" .\"}"
-[mock] req#1 request tools=23 tool_results=1
-[mock] req#1 tool_result id=d3-1 error=false content="Wall time: 0.020 seconds\n./src/lib.rs:1:pub fn harness_unique_symbol_9f3c() {}\n"
-[mock] req#1 reply text
