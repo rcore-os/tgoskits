@@ -392,7 +392,9 @@ impl VirtIoVsock {
         for _ in 0..DEPTH {
             let hardware = self.hardware.as_mut().ok_or(Error::NotReady)?;
             let Some(event) = hardware.event.receive(EVENT_LEN, |bytes| {
-                u32::from_le_bytes(bytes.try_into().expect("fixed-size event"))
+                Some(u32::from_le_bytes(
+                    bytes.try_into().expect("fixed-size event"),
+                ))
             })?
             else {
                 break;
@@ -400,6 +402,7 @@ impl VirtIoVsock {
             notified = true;
             if event == EventId::TransportReset as u32 {
                 let new_cid = read_cid(&hardware.device)?;
+                hardware.rx.discard_deferred()?;
                 self.guest_cid = new_cid;
                 self.reset_connections();
             } else if self.events.is_empty() {
@@ -411,7 +414,7 @@ impl VirtIoVsock {
         if notified {
             let event = &self.hardware.as_ref().ok_or(Error::NotReady)?.event;
             event.notify();
-            if event.has_used() {
+            if event.can_progress(true) {
                 self.irq.more_work();
             }
         }
@@ -421,18 +424,17 @@ impl VirtIoVsock {
     fn poll_rx(&mut self) -> Result<()> {
         let mut notified = false;
         for _ in 0..DEPTH {
-            // Replies are staged independently of TX so RX can still make
-            // progress when the device has not returned any TX buffers.
-            if self.pending_control.len() == MAX_PENDING_CONTROL {
-                break;
-            }
+            // Inspect RX even when control TX is full: shutdown and data
+            // may need no response. A reply-dependent head waits for TX IRQ.
+            let can_reply = self.pending_control.len() < MAX_PENDING_CONTROL;
             let cid = self.guest_cid;
             let connections = &mut self.connections;
             let rx = &mut self.hardware.as_mut().ok_or(Error::NotReady)?.rx;
             let Some(action) = rx.receive(HEADER_LEN, |bytes| {
-                Packet::decode(cid, bytes).map_or_else(Action::default, |(packet, body)| {
-                    connections.receive(packet, body)
-                })
+                Packet::decode(cid, bytes).map_or_else(
+                    || Some(Action::default()),
+                    |(packet, body)| connections.try_receive(packet, body, can_reply),
+                )
             })?
             else {
                 break;
@@ -447,7 +449,7 @@ impl VirtIoVsock {
         if notified {
             let rx = &self.hardware.as_ref().ok_or(Error::NotReady)?.rx;
             rx.notify();
-            if rx.has_used() && self.pending_control.len() < MAX_PENDING_CONTROL {
+            if rx.can_progress(self.pending_control.len() < MAX_PENDING_CONTROL) {
                 self.irq.more_work();
             }
         }

@@ -139,7 +139,39 @@ impl Connections {
         core::mem::take(&mut self.streams).into_keys()
     }
 
-    pub fn receive(&mut self, packet: Packet, body: &[u8]) -> Action {
+    /// With no TX space, leave packets requiring a response in their
+    /// original RX slot. Validation must not mutate the stream on deferral.
+    pub fn try_receive(&mut self, packet: Packet, body: &[u8], can_reply: bool) -> Option<Action> {
+        if !can_reply && !self.local_only(packet, body) {
+            return None;
+        }
+        let action = self.receive_packet(packet, body, can_reply);
+        debug_assert!(can_reply || action.reply.is_none());
+        Some(action)
+    }
+
+    fn local_only(&self, packet: Packet, body: &[u8]) -> bool {
+        if packet.op == Op::Rst {
+            return true;
+        }
+        let Some(stream) = self.streams.get(&packet.id) else {
+            return false;
+        };
+        if packet.kind != STREAM
+            || !stream.valid_credit(packet.credit)
+            || (packet.op != Op::Rw && !body.is_empty())
+        {
+            return false;
+        }
+        match packet.op {
+            Op::Response => stream.phase == Phase::Connecting,
+            Op::Rw => stream.accepts_data(body.len()),
+            Op::Shutdown | Op::CreditUpdate => stream.phase != Phase::Connecting,
+            _ => false,
+        }
+    }
+
+    fn receive_packet(&mut self, packet: Packet, body: &[u8], can_reply: bool) -> Action {
         if packet.kind != STREAM {
             return Self::reject_unmatched(packet);
         }
@@ -163,11 +195,7 @@ impl Connections {
                 stream.phase = Phase::Established;
                 Action::event(VsockEvent::Connected(id))
             }
-            Op::Rw
-                if stream.phase != Phase::Connecting
-                    && stream.peer_shutdown & SHUTDOWN_SEND == 0
-                    && body.len() <= WINDOW as usize - stream.rx.len() =>
-            {
+            Op::Rw if stream.accepts_data(body.len()) => {
                 if body.is_empty() {
                     return Action::event(VsockEvent::CreditUpdate(id));
                 }
@@ -176,7 +204,7 @@ impl Connections {
             }
             Op::Shutdown if stream.phase != Phase::Connecting => {
                 stream.peer_shutdown |= packet.flags & SHUTDOWN_BOTH;
-                if stream.ready_to_close() {
+                if can_reply && stream.ready_to_close() {
                     self.reset_stream(id)
                 } else {
                     Action::event(
@@ -303,9 +331,19 @@ impl Stream {
             .saturating_sub(in_flight) as usize
     }
 
-    fn update_credit(&mut self, credit: Credit) -> bool {
+    fn accepts_data(&self, len: usize) -> bool {
+        self.phase != Phase::Connecting
+            && self.peer_shutdown & SHUTDOWN_SEND == 0
+            && len <= WINDOW as usize - self.rx.len()
+    }
+
+    fn valid_credit(&self, credit: Credit) -> bool {
         let in_flight = self.transmitted.wrapping_sub(self.peer_credit.forwarded);
-        if credit.forwarded.wrapping_sub(self.peer_credit.forwarded) > in_flight {
+        credit.forwarded.wrapping_sub(self.peer_credit.forwarded) <= in_flight
+    }
+
+    fn update_credit(&mut self, credit: Credit) -> bool {
+        if !self.valid_credit(credit) {
             return false;
         }
         if credit != self.peer_credit {
@@ -406,7 +444,14 @@ mod tests {
         connections.connect(ID).unwrap();
         connections.receive(peer(Op::Response, 0, 8, 0), &[]);
 
-        let shutdown = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[]);
+        // Control TX is already saturated when the shutdown arrives.
+        let shutdown = connections
+            .try_receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[], false)
+            .expect("a local shutdown does not need a reply slot");
+        let credit = peer(Op::CreditRequest, 0, 8, 0);
+        assert!(connections.try_receive(credit, &[], false).is_none());
+        let resumed = connections.try_receive(credit, &[], true).unwrap();
+        assert_eq!(resumed.reply.unwrap().op, Op::CreditUpdate);
         assert_eq!(
             shutdown.event,
             Some(VsockEvent::PeerShutdown {
@@ -561,5 +606,11 @@ mod tests {
                 forwarded,
             },
         )
+    }
+
+    impl Connections {
+        fn receive(&mut self, packet: Packet, body: &[u8]) -> Action {
+            self.try_receive(packet, body, true).unwrap()
+        }
     }
 }

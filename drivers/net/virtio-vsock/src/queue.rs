@@ -14,6 +14,8 @@ pub(super) struct Queue {
     slots: [Option<usize>; DEPTH],
     // A bit set means the corresponding payload is available to the CPU.
     free: u32,
+    // A reclaimed RX slot held by the CPU until reply space is available.
+    deferred: Option<(usize, usize)>,
 }
 
 pub(super) struct StagedQueue {
@@ -37,6 +39,7 @@ impl Queue {
             buffers: staged.buffers,
             slots: [None; DEPTH],
             free: (1 << DEPTH) - 1,
+            deferred: None,
         }
     }
 
@@ -59,15 +62,24 @@ impl Queue {
     pub fn receive<T>(
         &mut self,
         min_len: usize,
-        read: impl FnOnce(&[u8]) -> T,
+        read: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<T>> {
-        let Some((slot, len)) = self.reclaim(Some(self.buffers.len as u32))? else {
-            return Ok(None);
+        let (slot, len) = match self.deferred.take() {
+            Some(held) => held,
+            None => {
+                let Some(next) = self.reclaim(Some(self.buffers.len as u32))? else {
+                    return Ok(None);
+                };
+                next
+            }
         };
         if len < min_len {
             return Err(Error::BadQueue);
         }
-        let output = self.buffers.data[slot].read_with_cpu(len, read);
+        let Some(output) = self.buffers.data[slot].read_with_cpu(len, read) else {
+            self.deferred = Some((slot, len));
+            return Ok(None);
+        };
         self.post_rx(slot)?;
         Ok(Some(output))
     }
@@ -90,8 +102,20 @@ impl Queue {
         self.free.count_ones() as usize
     }
 
-    pub fn has_used(&self) -> bool {
+    pub fn can_progress(&self, can_reply: bool) -> bool {
+        if self.deferred.is_some() {
+            return can_reply;
+        }
         self.ring.used_count() != 0
+    }
+
+    /// A slot retained for a reply belongs to the old CID generation.
+    pub fn discard_deferred(&mut self) -> Result<()> {
+        if let Some((slot, _)) = self.deferred.take() {
+            self.post_rx(slot)?;
+            self.notify();
+        }
+        Ok(())
     }
 
     pub fn notify(&self) {
