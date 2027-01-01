@@ -41,7 +41,13 @@ pub(crate) use virtio::take_virtio_gpu_transport;
 pub(crate) use virtio::take_virtio_input_transport;
 #[cfg(feature = "virtio-net")]
 pub(crate) use virtio::take_virtio_net_transport;
-#[cfg(feature = "virtio")]
+#[cfg(any(
+    feature = "virtio-gpu-base",
+    feature = "virtio-input",
+    feature = "virtio-net",
+    feature = "virtio-snd",
+    feature = "virtio-socket",
+))]
 pub(crate) use virtio::virtio_endpoint_type;
 #[cfg(feature = "virtio")]
 pub use virtio::{VirtioPciIntxControl, take_virtio_transport_masked, virtio_intx_control};
