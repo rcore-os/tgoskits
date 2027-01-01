@@ -48,7 +48,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     }
     let pci_info = probe.info();
     let info = binding_info_from_pci(pci_info, PciIrqRequirement::Required)?;
-    super::require_direct_coherent_pci_dma(pci_info, "virtio-socket")?;
+    let _dma = super::require_direct_coherent_pci_dma(&probe, "virtio-socket")?;
     let transport =
         crate::pci::take_virtio_transport_masked(probe.endpoint_mut(), DeviceType::Socket)?;
     register_transport_with_info(probe.into_platform_device(), transport, info)
@@ -68,7 +68,7 @@ pub fn register_fdt_transport<T: Transport + 'static>(
     platform_device: PlatformDevice,
     transport: T,
 ) -> Result<(), OnProbeError> {
-    super::reject_conflicting_fdt_dma(info, "virtio-socket")?;
+    let _dma = super::require_direct_coherent_fdt_dma(info, "virtio-socket")?;
     register_transport_with_info(platform_device, transport, binding_info_from_fdt(info)?)
 }
 
