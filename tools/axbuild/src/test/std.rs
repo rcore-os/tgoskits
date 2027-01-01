@@ -510,10 +510,14 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
-        | "ax-net"
         | "dma-api"
         | "buddy-slab-allocator"
         | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
+        "ax-net" => Some(&[PackageFeatureProfile {
+            name: "host-test+vsock",
+            no_default_features: false,
+            features: &["host-test", "vsock"],
+        }]),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),

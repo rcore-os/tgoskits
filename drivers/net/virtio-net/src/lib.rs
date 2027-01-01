@@ -348,7 +348,16 @@ impl<L: NetLocks> IRxQueue for RxQueue<L> {
     }
 
     fn reclaim(&mut self) -> Option<RxCompletion> {
-        self.0.with_task(NetInner::reclaim_rx)
+        self.0.with_task(|inner| {
+            let was_running = inner.running();
+            let completion = inner.reclaim_rx();
+            if was_running && inner.state == RunState::Faulted {
+                // RX cannot return a fault through the completion interface.
+                // Stop here rather than waiting for a poll round to go idle.
+                let _ = self.0.stop_faulted(inner);
+            }
+            completion
+        })
     }
 }
 
@@ -356,9 +365,7 @@ struct IrqControl<L: NetLocks>(Arc<PollGroup<L>>);
 
 impl<L: NetLocks> NetPollIrqControl for IrqControl<L> {
     fn quiesce(&mut self) -> Result<(), NetError> {
-        // The runtime calls this before each poll round as well as at stop.
-        self.0.irq.notifications.mask();
-        Ok(())
+        self.0.quiesce()
     }
 
     fn shutdown(&mut self) -> Result<(), NetError> {
@@ -393,16 +400,23 @@ struct IrqHandler {
 
 impl NetHardIrqHandler for IrqHandler {
     fn handle_irq(&mut self) -> NetHardIrqResult {
-        if !self
-            .interrupt
-            .ack()
-            .contains(InterruptStatus::QUEUE_INTERRUPT)
-        {
+        let status = self.interrupt.ack();
+        let mut snapshot = NetIrqSnapshot::empty();
+        if status.contains(InterruptStatus::QUEUE_INTERRUPT) {
+            snapshot = NetIrqSnapshot::all_queue_work();
+        }
+        if status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
+            self.state
+                .configuration_changed
+                .store(true, Ordering::Release);
+            snapshot = snapshot.union(NetIrqSnapshot::ERROR);
+        }
+        if snapshot == NetIrqSnapshot::empty() {
             return NetHardIrqResult::Spurious;
         }
         self.state.notifications.mask();
         self.state.pending.store(true, Ordering::Release);
-        NetHardIrqResult::Schedule(NetIrqSnapshot::all_queue_work())
+        NetHardIrqResult::Schedule(snapshot)
     }
 }
 
@@ -411,6 +425,7 @@ impl NetHardIrqHandler for IrqHandler {
 struct IrqState {
     notifications: NotificationMask,
     pending: AtomicBool,
+    configuration_changed: AtomicBool,
     _ring_lifetime: Arc<dyn Send + Sync>,
 }
 
@@ -432,6 +447,7 @@ impl<L: NetLocks> PollGroup<L> {
         let irq = Arc::new(IrqState {
             notifications,
             pending: AtomicBool::new(false),
+            configuration_changed: AtomicBool::new(false),
             _ring_lifetime: task.clone(),
         });
         Arc::new(Self { irq, task })
@@ -456,16 +472,37 @@ impl<L: NetLocks> PollGroup<L> {
         })
     }
 
+    fn quiesce(&self) -> Result<(), NetError> {
+        // Called before the first queue operation of an owner round, even if
+        // the IRQ only reported a configuration change and no packets.
+        self.irq.notifications.mask();
+        self.with_task(|inner| {
+            if self.irq.configuration_changed.swap(false, Ordering::AcqRel) {
+                inner.check_device_status();
+            }
+            self.stop_faulted(inner)
+        })
+    }
+
+    fn stop_faulted(&self, inner: &mut NetInner) -> Result<(), NetError> {
+        if inner.state != RunState::Faulted {
+            return Ok(());
+        }
+        self.irq.notifications.mask();
+        // Any later hard IRQ owns only the ISR and atomic flag words. Their
+        // backing survives the reset and remains live until the IRQ is dropped.
+        inner.stop()?;
+        Err(NetError::Stopped)
+    }
+
     fn rearm_and_check(&self) -> Result<NetRearmResult, NetError> {
         self.with_task(|inner| {
-            let backing = inner.backing.as_ref().ok_or(NetError::Stopped)?;
             if !inner.running() {
                 return Err(NetError::Stopped);
             }
-            if backing.device.needs_reset() {
-                inner.state = RunState::Faulted;
-                return Err(NetError::Stopped);
-            }
+            inner.check_device_status();
+            self.stop_faulted(inner)?;
+            let backing = inner.backing.as_ref().ok_or(NetError::Stopped)?;
             Ok(self.arm_and_check(|| backing.rx.used_count() != 0 || backing.tx.used_count() != 0))
         })
     }
@@ -591,6 +628,18 @@ impl NetInner {
 
     fn running(&self) -> bool {
         self.state == RunState::Running
+    }
+
+    fn check_device_status(&mut self) {
+        if self.running()
+            && self
+                .backing
+                .as_ref()
+                .is_some_and(|backing| backing.device.needs_reset())
+        {
+            log::warn!("virtio-net: device status requires reset");
+            self.state = RunState::Faulted;
+        }
     }
 
     fn stop(&mut self) -> Result<(), NetError> {
@@ -773,22 +822,25 @@ impl NetInner {
         let backing = self.backing.as_mut()?;
         let rx = &mut backing.rx;
         let inflight = &backing.rx_inflight;
-        // Once the device returns a live head, consume that chain even if
-        // the packet is malformed. A bad length must not wedge the queue.
-        let (token, reported) = match rx.reclaim_next(None, |token| inflight.owns(token)) {
-            Ok(entry) => entry,
-            Err(Error::NotReady) => return None,
-            Err(error) => {
-                log::warn!("virtio-net: receive queue refused a completion: {error:?}");
-                self.state = RunState::Faulted;
-                return None;
-            }
-        };
+        // The used entry must describe a write inside the published descriptor.
+        // Reject an invalid completion before either the ring or the token
+        // table changes ownership. In-bounds malformed frames may be recycled.
+        let (token, reported) =
+            match rx.reclaim_next(Some(BUFFER_SIZE as u32), |token| inflight.owns(token)) {
+                Ok(entry) => entry,
+                Err(Error::NotReady) => return None,
+                Err(error) => {
+                    log::warn!("virtio-net: receive queue refused a completion: {error:?}");
+                    self.state = RunState::Faulted;
+                    return None;
+                }
+            };
         let mut buffer = backing.rx_inflight.take(token)?;
         // The device writes the header and payload. Finish this handoff
         // before reading the header or moving payload bytes in place.
-        // SAFETY: `reclaim_next` retired this RX descriptor chain from hardware ownership.
-        unsafe { buffer.complete_for_cpu(BUFFER_SIZE) };
+        // SAFETY: `reclaim_next` retired the chain and validated the written
+        // prefix against the published RX descriptor length.
+        unsafe { buffer.complete_for_cpu(reported as usize) };
         // The runtime expects the payload at offset zero. Only inspect
         // header fields covered by the completion, then strip the header.
         let packet_len = buffer.write_with_cpu(|bytes| {

@@ -206,8 +206,48 @@ fn rearm_never_consumes_isr_and_remasks_for_queue_work_or_a_racing_irq() {
 }
 
 #[test]
-fn failed_reset_keeps_published_packets_until_reset_readback() {
+fn config_only_irq_wakes_the_idle_owner_and_stops_a_reset_requested_device() {
+    let (net, _, hardware) = new_fake_device();
+    let group = Arc::clone(&net.group);
+    let mut parts = Box::new(net)
+        .into_parts()
+        .unwrap()
+        .poll_groups
+        .pop()
+        .unwrap();
+    parts.owner_startup.as_mut().unwrap().start(0).unwrap();
+    assert_eq!(
+        parts.irq_control.rearm_and_check(0).unwrap(),
+        NetRearmResult::Idle
+    );
+    hardware
+        .status
+        .fetch_or(DEVICE_NEEDS_RESET, Ordering::Relaxed);
+    hardware.pending.store(
+        InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT.bits(),
+        Ordering::Relaxed,
+    );
+
+    assert_eq!(
+        parts.irq_endpoints[0].handle_irq(),
+        NetHardIrqResult::Schedule(NetIrqSnapshot::ERROR)
+    );
+    assert_mask(&group, true);
+    assert_ne!(hardware.status.load(Ordering::Relaxed), 0);
+    // The first step of the scheduled poll handles the fault, not a second ISR
+    // read in task context or a later device teardown.
+    assert!(matches!(
+        parts.irq_control.quiesce(),
+        Err(NetError::Stopped)
+    ));
+    assert_eq!(hardware.status.load(Ordering::Relaxed), 0);
+    assert_eq!(hardware.acknowledgements.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn oversized_rx_completion_is_not_reclaimed_before_reset_readback() {
     let (net, dma, hardware) = new_fake_device();
+    let group = Arc::clone(&net.group);
     let mut parts = Box::new(net)
         .into_parts()
         .unwrap()
@@ -225,8 +265,44 @@ fn failed_reset_keeps_published_packets_until_reset_readback() {
     let packet = DmaBuffer::new(pool.alloc().unwrap(), BUFFER_SIZE).unwrap();
     parts.queues.rx.submit(packet).unwrap();
 
+    // A short, nonzero packet is malformed but within the descriptor, so its
+    // token is still recyclable and the next completion can use the same pool.
+    publish_rx_completion(&group, 0, 1);
+    assert!(parts.queues.rx.reclaim().is_none());
+    assert_eq!(
+        group
+            .task
+            .lock()
+            .unwrap()
+            .backing
+            .as_ref()
+            .unwrap()
+            .rx
+            .used_count(),
+        0
+    );
+
     hardware.hold_reset.store(true, Ordering::Relaxed);
-    parts.irq_control.quiesce().unwrap();
+    let reset_requests = hardware.reset_requests.load(Ordering::Relaxed);
+    publish_rx_completion(&group, 1, BUFFER_SIZE as u32 + 1);
+    assert!(parts.queues.rx.reclaim().is_none());
+    assert_eq!(
+        group
+            .task
+            .lock()
+            .unwrap()
+            .backing
+            .as_ref()
+            .unwrap()
+            .rx
+            .used_count(),
+        1
+    );
+    assert_eq!(
+        hardware.reset_requests.load(Ordering::Relaxed),
+        reset_requests + 1
+    );
+    assert!(pool.alloc().is_err());
     assert!(matches!(
         parts.irq_control.shutdown(),
         Err(NetError::DmaShutdownUnconfirmed)
@@ -243,6 +319,23 @@ fn failed_reset_keeps_published_packets_until_reset_readback() {
     parts.irq_control.shutdown().unwrap();
     assert!(pool.alloc().is_ok());
     assert_eq!(pool.stats().leaked_in_flight_drops, 0);
+}
+
+fn publish_rx_completion(group: &PollGroup<HostNetLocks>, slot: u16, len: u32) {
+    let owner = group.task.lock().unwrap();
+    let backing = owner.backing.as_ref().unwrap();
+    let token = (0..QUEUE_SIZE as u16)
+        .find(|token| backing.rx_inflight.owns(*token))
+        .expect("test has exactly one posted buffer");
+    // SAFETY: the fake is the only device writer, and slots 0 and 1 are within
+    // the live used-ring allocation. Publish the handoff after both fields.
+    unsafe {
+        let used = backing.rx.device_area();
+        let entry = used.add(4 + usize::from(slot) * 8).cast::<u32>();
+        entry.write_volatile(u32::from(token).to_le());
+        entry.add(1).write_volatile(len.to_le());
+        AtomicU16::from_ptr(used.cast::<u16>().add(1)).store((slot + 1).to_le(), Ordering::Release);
+    }
 }
 
 #[test]
@@ -341,12 +434,14 @@ fn test_dma() -> DeviceDma {
 }
 
 const DRIVER_OK: u8 = 4;
+const DEVICE_NEEDS_RESET: u8 = 64;
 
 #[derive(Default)]
 struct FakeHardware {
     status: AtomicU8,
     pending: AtomicU32,
     acknowledgements: AtomicUsize,
+    reset_requests: AtomicUsize,
     hold_reset: AtomicBool,
 }
 
@@ -358,6 +453,9 @@ impl Registers for FakeRegisters {
     }
 
     fn set_status(&mut self, value: u8) {
+        if value == 0 {
+            self.0.reset_requests.fetch_add(1, Ordering::Relaxed);
+        }
         if value != 0 || !self.0.hold_reset.load(Ordering::Relaxed) {
             self.0.status.store(value, Ordering::Relaxed);
         }

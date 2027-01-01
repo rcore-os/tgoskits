@@ -26,6 +26,7 @@ enum Phase {
 struct Stream {
     phase: Phase,
     peer_shutdown: u32,
+    reported_peer_shutdown: u32,
     peer_credit: Credit,
     transmitted: u32,
     forwarded: u32,
@@ -178,8 +179,11 @@ impl Connections {
                 if stream.ready_to_close() {
                     self.reset_stream(id)
                 } else {
-                    // Credit may have changed on a half-close packet.
-                    Action::event(VsockEvent::CreditUpdate(id))
+                    Action::event(
+                        stream
+                            .take_peer_shutdown(id)
+                            .unwrap_or(VsockEvent::CreditUpdate(id)),
+                    )
                 }
             }
             Op::CreditRequest if stream.phase != Phase::Connecting => {
@@ -197,19 +201,19 @@ impl Connections {
         }
     }
 
-    /// Returns one deferred credit advertisement or a close after RX drained.
+    /// Returns pending credit or a peer shutdown that can now be reported.
     pub fn maintenance(&mut self) -> Option<Action> {
-        let (&id, stream) = self
-            .streams
-            .iter_mut()
-            .find(|(_, stream)| stream.credit_dirty || stream.ready_to_close())?;
+        let (&id, stream) = self.streams.iter_mut().find(|(_, stream)| {
+            stream.credit_dirty || stream.ready_to_close() || stream.reportable_peer_shutdown() != 0
+        })?;
         if stream.ready_to_close() {
+            // The terminal disconnect reports both directions together.
             return Some(self.reset_stream(id));
         }
-        stream.credit_dirty = false;
         Some(Action {
-            reply: Some(stream.packet(id, Op::CreditUpdate, 0)),
-            event: None,
+            reply: core::mem::take(&mut stream.credit_dirty)
+                .then(|| stream.packet(id, Op::CreditUpdate, 0)),
+            event: stream.take_peer_shutdown(id),
         })
     }
 
@@ -257,6 +261,7 @@ impl Connections {
         Ok(Stream {
             phase,
             peer_shutdown: 0,
+            reported_peer_shutdown: 0,
             peer_credit: Credit::default(),
             transmitted: 0,
             forwarded: 0,
@@ -311,6 +316,30 @@ impl Stream {
 
     fn ready_to_close(&self) -> bool {
         self.peer_shutdown == SHUTDOWN_BOTH && self.rx.is_empty()
+    }
+
+    fn take_peer_shutdown(&mut self, id: VsockConnId) -> Option<VsockEvent> {
+        let flags = self.reportable_peer_shutdown();
+        if flags == 0 {
+            return None;
+        }
+        self.reported_peer_shutdown |= flags;
+        Some(VsockEvent::PeerShutdown {
+            id,
+            receive: flags & SHUTDOWN_RECEIVE != 0,
+            send: flags & SHUTDOWN_SEND != 0,
+        })
+    }
+
+    fn reportable_peer_shutdown(&self) -> u32 {
+        let flags = self.peer_shutdown & !self.reported_peer_shutdown;
+        if self.rx.is_empty() {
+            flags
+        } else {
+            // The peer's SEND bit becomes local EOF only after we have
+            // delivered all queued bytes. Its RECEIVE bit can stop TX now.
+            flags & !SHUTDOWN_SEND
+        }
     }
 }
 
@@ -371,6 +400,75 @@ mod tests {
     }
 
     #[test]
+    fn peer_send_shutdown_on_empty_rx_reports_eof_without_closing_tx() {
+        let mut connections = Connections::default();
+        connections.connect(ID).unwrap();
+        connections.receive(peer(Op::Response, 0, 8, 0), &[]);
+
+        let shutdown = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[]);
+        assert_eq!(
+            shutdown.event,
+            Some(VsockEvent::PeerShutdown {
+                id: ID,
+                receive: false,
+                send: true,
+            })
+        );
+        assert!(shutdown.reply.is_none());
+        assert_eq!(connections.capacity(ID).unwrap(), 8);
+        assert_eq!(connections.data_packet(ID).unwrap().op, Op::Rw);
+        let duplicate = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[]);
+        assert!(!matches!(
+            duplicate.event,
+            Some(VsockEvent::PeerShutdown { .. })
+        ));
+        assert!(connections.maintenance().is_none());
+    }
+
+    #[test]
+    fn peer_send_shutdown_waits_for_the_last_buffered_byte() {
+        let mut connections = Connections::default();
+        connections.connect(ID).unwrap();
+        connections.receive(peer(Op::Response, 0, 8, 0), &[]);
+        assert_eq!(
+            connections.receive(peer(Op::Rw, 0, 8, 0), b"abc").event,
+            Some(VsockEvent::Received(ID, 3))
+        );
+
+        let shutdown = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[]);
+        assert!(!matches!(
+            shutdown.event,
+            Some(VsockEvent::PeerShutdown { .. })
+        ));
+        assert!(connections.maintenance().is_none());
+        let mut first = [0; 1];
+        assert_eq!(connections.recv(ID, &mut first).unwrap(), 1);
+        assert_eq!(&first, b"a");
+        assert!(connections.maintenance().unwrap().event.is_none());
+        assert!(
+            connections.maintenance().is_none(),
+            "waiting for the reader is not work"
+        );
+
+        let mut rest = [0; 2];
+        assert_eq!(connections.recv(ID, &mut rest).unwrap(), 2);
+        assert_eq!(&rest, b"bc");
+        let drained = connections.maintenance().unwrap();
+        assert_eq!(
+            drained.event,
+            Some(VsockEvent::PeerShutdown {
+                id: ID,
+                receive: false,
+                send: true,
+            })
+        );
+        assert_eq!(drained.reply.unwrap().credit.forwarded, 3);
+        assert_eq!(connections.capacity(ID).unwrap(), 8);
+        assert_eq!(connections.data_packet(ID).unwrap().op, Op::Rw);
+        assert!(connections.maintenance().is_none());
+    }
+
+    #[test]
     fn peer_half_close_is_sticky_and_full_close_preserves_buffered_data() {
         let mut connections = Connections::default();
         connections.listen(ID.local_port);
@@ -390,7 +488,14 @@ mod tests {
         assert_eq!(credit.op, Op::CreditUpdate);
         assert_eq!(credit.credit.forwarded, 1);
         let closing = connections.receive(peer(Op::Shutdown, SHUTDOWN_RECEIVE, 8, 0), &[]);
-        assert!(!matches!(closing.event, Some(VsockEvent::Disconnected(_))));
+        assert_eq!(
+            closing.event,
+            Some(VsockEvent::PeerShutdown {
+                id: ID,
+                receive: true,
+                send: false,
+            })
+        );
         assert!(
             connections.maintenance().is_none(),
             "do not reset before the buffer drains"
