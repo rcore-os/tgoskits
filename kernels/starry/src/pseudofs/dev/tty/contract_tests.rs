@@ -15,8 +15,7 @@ use std::sync::Mutex as StdMutex;
 
 #[cfg(feature = "usb")]
 use axfs_ng_vfs::VfsError;
-use axpoll::{IoEvents, PollRegistrar, SharedObserver};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Role, Source};
 
 #[cfg(feature = "usb")]
 use super::usb_serial::{
@@ -48,7 +47,7 @@ trait ContractHarness {
     fn poll_write(&self) -> bool;
     fn tx_faulted(&self) -> bool;
     fn peer_closed(&self) -> bool;
-    fn tx_poll_source(&self) -> Arc<PollSet>;
+    fn tx_poll_source(&self) -> Arc<Source>;
     /// Fills the backend TX buffer completely until `room == 0`.
     fn fill_to_full(&self);
     /// Releases exactly `n` bytes from the hardware/peer consumer side and
@@ -114,7 +113,7 @@ impl ContractHarness for PtyContractHarness {
         self.slave_writer.peer_closed()
     }
 
-    fn tx_poll_source(&self) -> Arc<PollSet> {
+    fn tx_poll_source(&self) -> Arc<Source> {
         self.slave_writer.tx_poll_source().unwrap()
     }
 
@@ -159,7 +158,6 @@ impl ContractHarness for PtyContractHarness {
 
     fn inject_fault(&self) {
         self.master_writer.closing();
-        self.master_writer.close();
     }
 
     fn expects_pollout_after_fault(&self) -> bool {
@@ -256,7 +254,7 @@ impl ContractHarness for UsbContractHarness {
         self.writer.peer_closed()
     }
 
-    fn tx_poll_source(&self) -> Arc<PollSet> {
+    fn tx_poll_source(&self) -> Arc<Source> {
         self.writer.tx_poll_source().unwrap()
     }
 
@@ -315,9 +313,10 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
     //    ordinary char succeeds while OPOST|ONLCR '\n' still returns WouldBlock
     //    without emitting partial '\r'.
     let w_one = FlagWaker::new();
-    let waker1 = core::task::Waker::from(w_one.clone());
-    let mut reg1 = PollRegistrar::<SharedObserver>::new(&waker1);
-    unsafe { reg1.register(tx_source.as_ref(), IoEvents::OUT) };
+    let waker1 = Arc::new(core::task::Waker::from(w_one.clone()));
+    let _sub1 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker1)
+        .unwrap();
 
     assert_eq!(h.release_bytes(1).len(), 1);
     assert!(
@@ -341,9 +340,10 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
     //    blocked ONLCR newline writers!), and '\n' commits 1 input byte -> "\r\n".
     assert_eq!(h.release_bytes(1).len(), 1);
     let w_two = FlagWaker::new();
-    let waker2 = core::task::Waker::from(w_two.clone());
-    let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker2);
-    unsafe { reg2.register(tx_source.as_ref(), IoEvents::OUT) };
+    let waker2 = Arc::new(core::task::Waker::from(w_two.clone()));
+    let _sub2 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker2)
+        .unwrap();
 
     assert_eq!(h.release_bytes(1).len(), 1);
     assert!(
@@ -406,14 +406,22 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
     //    readiness flags, and rejects both empty and non-empty writes with EIO.
     let obs_a = FlagWaker::new();
     let obs_b = FlagWaker::new();
-    let wa = core::task::Waker::from(obs_a.clone());
-    let wb = core::task::Waker::from(obs_b.clone());
-    let mut ra = PollRegistrar::<SharedObserver>::new(&wa);
-    let mut rb = PollRegistrar::<SharedObserver>::new(&wb);
-    unsafe {
-        ra.register(tx_source.as_ref(), IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
-        rb.register(tx_source.as_ref(), IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
-    }
+    let wa = Arc::new(core::task::Waker::from(obs_a.clone()));
+    let wb = Arc::new(core::task::Waker::from(obs_b.clone()));
+    let _sa = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
+            Role::Shared,
+            wa,
+        )
+        .unwrap();
+    let _sb = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
+            Role::Shared,
+            wb,
+        )
+        .unwrap();
 
     h.inject_fault();
     assert!(

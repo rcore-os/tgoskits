@@ -59,15 +59,7 @@ printf 'CODEX_INPUT_%s\n' "$token" > input.txt
 git add input.txt
 git commit -qm baseline
 
-if [ "${1:-noninteractive}" = resume ]; then
-    # Three separate CLI processes share this fresh CODEX_HOME and repo:
-    # create session A, create session B, then restore A by its own ID.
-    marker_a=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
-    marker_b=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
-    test "${#marker_a}" = 40
-    test "${#marker_b}" = 40
-    test "$marker_a" != "$marker_b"
-    test ! -e resume-marker.txt
+if [ "${1:-}" = resume ] || [ "${1:-}" = before ] || [ "${1:-}" = after ]; then
     run_step() {
         name=$1
         shift
@@ -88,13 +80,59 @@ if [ "${1:-noninteractive}" = resume ]; then
             cat "$1" >&2
             exit 1
         fi
-        if [ "$(grep -Fc '"type":"turn.completed"' "$1")" != 1 ]; then
-            echo "expected exactly one turn.completed event in $1" >&2
+        if [ "$(grep -Fc '"type":"turn.completed"' "$1")" != "${2:-1}" ]; then
+            echo "expected ${2:-1} turn.completed event in $1" >&2
             cat "$1" >&2
             exit 1
         fi
         printf '%s\n' "$ids"
     }
+    if [ "$1" != resume ]; then
+        echo 1 > numbers
+        if [ "$1" = after ]; then touch permit; fi
+        cat > writer.sh <<'WRITER'
+set -eu
+# Tool dispatch and the session log writer can run concurrently. Never
+# infer that the call is on disk just because this shell has started.
+until grep -q '"type":"function_call".*"call_id":"append"' ../codex/sessions/*/*/*/*.jsonl 2>/dev/null; do
+    if [ ! -f waiting-for-history ]; then : > waiting-for-history; fi
+    sleep 0.1
+done
+if [ ! -f permit ]; then
+    : > checkpoint
+    while [ ! -f permit ]; do sleep 1; done
+fi
+echo 2 >> numbers
+: > checkpoint
+exec sleep 120
+WRITER
+        run_step crash "${CODEX_TEST_TUI_DRIVER:-/usr/libexec/codex-cli/codex-tui-drive}" "$codex_bin" crash
+        grep '^CODEX_CRASH_CHECKPOINT ' "$test_root/stderr-crash.log"
+        if [ -f waiting-for-history ]; then echo CODEX_CRASH_WAITED_FOR_HISTORY; fi
+        original=$(thread_id_of "$test_root/run-crash.jsonl" 0)
+        printf '1\n2\n' > "$test_root/expected.txt"
+        if [ "$1" = before ]; then
+            printf '1\n' | cmp - numbers
+        else
+            cmp "$test_root/expected.txt" numbers
+        fi
+        run_step resume "$codex_bin" exec resume --dangerously-bypass-approvals-and-sandbox \
+            --json "$original" 'Continue.'
+        restored=$(thread_id_of "$test_root/run-resume.jsonl")
+        printf 'CODEX_CRASH_IDS original=%s resumed=%s\n' "$original" "$restored"
+        test "$original" = "$restored"
+        cmp "$test_root/expected.txt" numbers
+        echo "CODEX_$(echo "$1" | tr a-z A-Z)_WORKSPACE_PASSED"
+        exit 0
+    fi
+    # Three separate CLI processes share this fresh CODEX_HOME and repo:
+    # create session A, create session B, then restore A by its own ID.
+    marker_a=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
+    marker_b=$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')
+    test "${#marker_a}" = 40
+    test "${#marker_b}" = 40
+    test "$marker_a" != "$marker_b"
+    test ! -e resume-marker.txt
     run_step a "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \
         --color never --json -C "$test_root/repo" "Remember $marker_a"
     run_step b "$codex_bin" exec --dangerously-bypass-approvals-and-sandbox \

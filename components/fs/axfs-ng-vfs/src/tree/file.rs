@@ -224,11 +224,9 @@ impl SimpleFile {
     /// documented width (e.g. `/dev/mqueue/<name>` = `FILENT_SIZE` 80), so
     /// `stat` matches Linux regardless of the current status-line length.
     ///
-    /// Stored on the node's metadata because `stat` reads the size through
-    /// [`SimpleFsNode::metadata`], which now honors a non-zero stored size
-    /// instead of always recomputing from the live content length.
+    /// Delegates to [`SimpleFsNode::set_fixed_size`].
     pub fn set_fixed_size(&self, size: u64) {
-        self.node.metadata.lock_irqsave().size = size;
+        self.node.set_fixed_size(size);
     }
 }
 
@@ -361,6 +359,15 @@ impl<T: DirectRwFsFileOps> SpecialFsFile<T> {
     pub fn new_regular_with_perm(fs: Arc<SimpleFs>, obj: T, perm: NodePermission) -> Arc<Self> {
         Self::new_with_perm(fs, NodeType::RegularFile, obj, perm)
     }
+
+    /// Reports a fixed `st_size` from `metadata()` and `len()` for special
+    /// pseudo files that mirror a fixed-length binary object (such as sysfs
+    /// binary attributes).
+    ///
+    /// Delegates to [`SimpleFsNode::set_fixed_size`].
+    pub fn set_fixed_size(&self, size: u64) {
+        self.node.set_fixed_size(size);
+    }
 }
 
 #[inherit_methods(from = "self.node")]
@@ -382,7 +389,7 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        Ok(0)
+        Ok(self.node.metadata.lock_irqsave().size)
     }
 
     fn flags(&self) -> NodeFlags {

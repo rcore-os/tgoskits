@@ -10,7 +10,6 @@ use alloc::{
 use core::fmt::Write;
 
 use ax_lazyinit::LazyInit;
-use ax_std::os::arceos::task::thread::ThreadState;
 use ax_time::monotonic_time;
 use axfs_ng_vfs::{
     DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, Reference, VfsError, VfsResult,
@@ -23,7 +22,9 @@ use symbols::read_kallsyms;
 use system::read_dt_root_property;
 #[cfg(feature = "usb")]
 use system::render_proc_bus_usb_devices;
-use system::{render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat};
+use system::{
+    ProcIomemFile, render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat,
+};
 use task::thread_directory;
 
 #[cfg(axtest_coverage)]
@@ -46,6 +47,7 @@ mod directory;
 #[cfg(all(test, not(axtest)))]
 mod host_tests;
 mod inode;
+mod loadavg;
 mod magic;
 mod memory;
 mod schema;
@@ -57,6 +59,17 @@ mod task;
 #[cfg(all(test, axtest))]
 mod tests;
 mod user_namespace;
+
+/// Boot hook: starts the `/proc/loadavg` sampler so the first read already
+/// observes load history accumulated since boot.
+pub(crate) fn spawn_loadavg_sampler() {
+    loadavg::spawn_sampler();
+}
+
+/// `sysinfo(2)` load averages in Q16, sharing the `/proc/loadavg` state.
+pub(crate) fn loadavg_loads_q16() -> [u64; 3] {
+    loadavg::loads_q16()
+}
 
 pub(crate) use magic::{ProcTerminal, StarryLinkResolver, starry_link_resolver};
 pub use symbols::KALLSYMS;
@@ -321,6 +334,10 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         proc_file(fs.clone(), 0o444, || Ok(render_diskstats())),
     );
     root.add(
+        "iomem",
+        SpecialFsFile::new_regular_with_perm(fs.clone(), ProcIomemFile::new(), mode(0o444)),
+    );
+    root.add(
         "meminfo",
         proc_file(fs.clone(), 0o444, || Ok(render_meminfo())),
     );
@@ -347,17 +364,9 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         "loadavg",
         proc_file(fs.clone(), 0o444, || {
             let all_tasks = tasks();
-            let running = all_tasks
-                .iter()
-                .filter(|task| {
-                    matches!(
-                        task.state(),
-                        ThreadState::New | ThreadState::Running | ThreadState::Waking
-                    )
-                })
-                .count();
-            let total = all_tasks.len();
-            Ok(format!("0.00 0.00 0.00 {running}/{total} 1\n"))
+            let running = loadavg::count_runnable(&all_tasks);
+            let total = all_tasks.len() as u64;
+            Ok(loadavg::render(running, total))
         }),
     );
     root.add(

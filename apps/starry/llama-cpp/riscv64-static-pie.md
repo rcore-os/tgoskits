@@ -1,3 +1,5 @@
+> **历史文档说明**：当前仓库 `kernels/starry/src/mm/loader.rs` 已实现 `apply_relocations()` 处理 `.rela.dyn` / `.rela.plt` 重定位；以下内容保留作为早期排查记录。
+
 # riscv64 static-pie segfault
 
 ## Reproduction

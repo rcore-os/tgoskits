@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use std::thread;
 
-use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+use axpoll::{IoEvents, Role};
 
 use super::fixture::{
     BulkInAction, FakeBlockingSession, FlagWaker, SequenceProvider, StdThreadSpawner, TestGate,
@@ -79,9 +79,10 @@ fn usb_echo_zero_progress_backpressure_does_not_leak_to_reopened_g2() {
     // Register an OUT observer to verify G2 open triggers OUT readiness.
     let out_source = writer.tx_poll_source().unwrap();
     let out_woke = FlagWaker::new();
-    let out_waker = core::task::Waker::from(out_woke.clone());
-    let mut out_reg = PollRegistrar::<SharedObserver>::new(&out_waker);
-    unsafe { out_reg.register(out_source.as_ref(), IoEvents::OUT) };
+    let out_waker = Arc::new(core::task::Waker::from(out_woke.clone()));
+    let _out_sub = out_source
+        .subscribe(IoEvents::OUT, Role::Shared, out_waker)
+        .unwrap();
 
     disconnect_g1_and_reopen_g2(&tty, &backend, &spawner, &session1, &session2);
     assert!(out_woke.is_set(), "reopening G2 must trigger OUT wake");
@@ -365,9 +366,10 @@ fn usb_echo_same_generation_backpressure_delivers_suffix_in_order_once() {
 
     let out_source = writer.tx_poll_source().unwrap();
     let out_woke = FlagWaker::new();
-    let out_waker = core::task::Waker::from(out_woke.clone());
-    let mut out_reg = PollRegistrar::<SharedObserver>::new(&out_waker);
-    unsafe { out_reg.register(out_source.as_ref(), IoEvents::OUT) };
+    let out_waker = Arc::new(core::task::Waker::from(out_woke.clone()));
+    let _out_sub = out_source
+        .subscribe(IoEvents::OUT, Role::Shared, out_waker)
+        .unwrap();
 
     // Release hardware: TX drains, wakes OUT, and driving ldisc sends the exact
     // remaining suffix once in order.

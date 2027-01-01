@@ -5,7 +5,7 @@ use std::{sync::Mutex as StdMutex, thread};
 
 use ax_fs_ng::file::{StagedWritePolicy, write_staged};
 use axfs_ng_vfs::VfsError;
-use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+use axpoll::{IoEvents, Role};
 
 use super::fixture::{
     BulkInAction, BulkOutAction, FakeBlockingSession, FlagWaker, SequenceProvider, SliceSrc,
@@ -124,14 +124,14 @@ fn usb_barrier_stale_tx_fault_before_commit_does_not_disrupt_reopened_g2() {
     let out_source = writer.tx_poll_source().unwrap();
     let in_hup_flag = FlagWaker::new();
     let out_hup_flag = FlagWaker::new();
-    let w_in = core::task::Waker::from(in_hup_flag.clone());
-    let w_out = core::task::Waker::from(out_hup_flag.clone());
-    let mut reg_in = PollRegistrar::<SharedObserver>::new(&w_in);
-    let mut reg_out = PollRegistrar::<SharedObserver>::new(&w_out);
-    unsafe {
-        reg_in.register(in_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
-        reg_out.register(out_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
-    }
+    let w_in = Arc::new(core::task::Waker::from(in_hup_flag.clone()));
+    let w_out = Arc::new(core::task::Waker::from(out_hup_flag.clone()));
+    let _sub_in = in_source
+        .subscribe(IoEvents::ERR | IoEvents::HUP, Role::Shared, w_in)
+        .unwrap();
+    let _sub_out = out_source
+        .subscribe(IoEvents::ERR | IoEvents::HUP, Role::Shared, w_out)
+        .unwrap();
 
     assert_eq!(write_tty_output(&writer, None, b"G2_TX_ONCE").unwrap(), 10);
     gate.release();
@@ -216,14 +216,14 @@ fn usb_barrier_closing_rejects_reopen_until_rx_cleanup_commits_then_g2_succeeds(
     let out_source = writer.tx_poll_source().unwrap();
     let in_hup_flag = FlagWaker::new();
     let out_hup_flag = FlagWaker::new();
-    let w_in = core::task::Waker::from(in_hup_flag.clone());
-    let w_out = core::task::Waker::from(out_hup_flag.clone());
-    let mut reg_in = PollRegistrar::<SharedObserver>::new(&w_in);
-    let mut reg_out = PollRegistrar::<SharedObserver>::new(&w_out);
-    unsafe {
-        reg_in.register(in_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
-        reg_out.register(out_source.as_ref(), IoEvents::ERR | IoEvents::HUP);
-    }
+    let w_in = Arc::new(core::task::Waker::from(in_hup_flag.clone()));
+    let w_out = Arc::new(core::task::Waker::from(out_hup_flag.clone()));
+    let _sub_in = in_source
+        .subscribe(IoEvents::ERR | IoEvents::HUP, Role::Shared, w_in)
+        .unwrap();
+    let _sub_out = out_source
+        .subscribe(IoEvents::ERR | IoEvents::HUP, Role::Shared, w_out)
+        .unwrap();
 
     session2.push_rx_action(BulkInAction::Data(b"FRESH_G2_RX".to_vec()));
     session2.wait_until_entered_bulk_in(2);

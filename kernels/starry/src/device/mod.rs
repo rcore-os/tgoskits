@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 
 use ax_fs_ng::vfs::OpenedFileIo;
 use axfs_ng_vfs::{NodeFlags, VfsResult};
-use axpoll::Pollable;
+use axpoll::Readiness;
 use inherit_methods_macro::inherit_methods;
 
 mod driver;
@@ -21,18 +21,8 @@ pub(crate) use self::{
 pub(crate) struct ScopedDriver(pub(crate) Arc<dyn DeviceDriver>);
 
 #[inherit_methods(from = "self.0")]
-impl Pollable for ScopedDriver {
-    fn poll(&self) -> axpoll::IoEvents;
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: axpoll::IoEvents,
-    );
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: axpoll::IoEvents,
-    );
+impl Readiness for ScopedDriver {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents;
 }
 
 /// An open driver reference, shared by descriptor duplicates and I/O owners.
@@ -70,16 +60,6 @@ impl OpenedFileIo for DeviceOpen {
 }
 
 #[inherit_methods(from = "self.driver")]
-impl Pollable for DeviceOpen {
-    fn poll(&self) -> axpoll::IoEvents;
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: axpoll::IoEvents,
-    );
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: axpoll::IoEvents,
-    );
+impl Readiness for DeviceOpen {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents;
 }

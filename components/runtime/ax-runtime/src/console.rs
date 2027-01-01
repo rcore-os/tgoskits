@@ -13,7 +13,7 @@ use core::{
 use ax_lazyinit::OnceLock;
 use ax_plat::console::SerialAddress;
 use ax_sync::Mutex;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 pub use crate::serial::RxItem;
 use crate::{
@@ -30,7 +30,7 @@ static TTY_NUMBERS: OnceLock<Box<[Option<usize>]>> = OnceLock::new();
 // lock, so early CPUs and interrupt context never touch task-owned state.
 static RAW_OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_HARDWARE_LOCK: RawSpinLock<()> = RawSpinLock::new(());
-static RAW_OUTPUT_SOURCE: OnceLock<Arc<PollSet>> = OnceLock::new();
+static RAW_OUTPUT_SOURCE: OnceLock<Arc<Source>> = OnceLock::new();
 
 /// Result of selecting the firmware console before secondary CPUs start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -254,6 +254,17 @@ fn inactive_console_error(activation: Option<ConsoleActivation>) -> RuntimeError
     }
 }
 
+/// Observe the active input queue without acquiring its unique consumer.
+pub fn poll_input(q: &mut Query<'_>) -> IoEvents {
+    if let Some(runtime) = serial::active_console() {
+        return runtime.poll_input(q);
+    }
+    match activation() {
+        Some(ConsoleActivation::RawHal(_)) => crate::raw_console::poll_input(q),
+        _ => IoEvents::ERR,
+    }
+}
+
 /// Takes the unique raw input capability for the active console.
 pub fn take_input() -> RuntimeResult<TaskConsoleInput> {
     if let Some(runtime) = serial::active_console() {
@@ -346,6 +357,15 @@ enum TaskConsoleInputInner {
     RawHal(RawConsoleInput),
 }
 
+impl Readiness for TaskConsoleInput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        match &self.inner {
+            TaskConsoleInputInner::Runtime(inner) => inner.poll_ready(q),
+            TaskConsoleInputInner::RawHal(inner) => inner.poll_ready(q),
+        }
+    }
+}
+
 impl TaskConsoleInput {
     /// Drains up to `out.len()` buffered raw receive items without blocking.
     ///
@@ -405,9 +425,9 @@ impl TaskConsoleInput {
         }
     }
 
-    /// Returns the poll set signalled when input becomes available or the
+    /// Returns the readiness source signalled when input becomes available or the
     /// input path reports a hangup or error.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         match &self.inner {
             TaskConsoleInputInner::Runtime(inner) => inner.poll_source(),
             TaskConsoleInputInner::RawHal(inner) => inner.poll_source(),
@@ -464,12 +484,6 @@ impl TaskConsoleInput {
     }
 }
 
-fn raw_output_source() -> Arc<PollSet> {
-    RAW_OUTPUT_SOURCE
-        .call_once(|| Arc::new(PollSet::new()))
-        .clone()
-}
-
 /// Cloneable output capability. All clones share one sleepable output lock.
 #[derive(Clone)]
 pub struct TaskConsoleOutput {
@@ -480,6 +494,15 @@ pub struct TaskConsoleOutput {
 enum TaskConsoleOutputInner {
     Runtime(serial::SerialTaskOutput),
     RawHal,
+}
+
+impl Readiness for TaskConsoleOutput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        match &self.inner {
+            TaskConsoleOutputInner::Runtime(inner) => inner.poll_ready(q),
+            TaskConsoleOutputInner::RawHal => IoEvents::OUT,
+        }
+    }
 }
 
 impl TaskConsoleOutput {
@@ -605,16 +628,22 @@ impl TaskConsoleOutput {
         }
     }
 
-    /// Returns the poll set used to observe output readiness.
+    /// Returns the readiness source used to observe output readiness.
     ///
     /// Runtime-backed outputs signal it when output space becomes available or
     /// the output path reports a hangup or error.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.poll_source(),
             TaskConsoleOutputInner::RawHal => raw_output_source(),
         }
     }
+}
+
+fn raw_output_source() -> Arc<Source> {
+    RAW_OUTPUT_SOURCE
+        .call_once(|| Arc::new(Source::new()))
+        .clone()
 }
 
 struct RawHalWriter;

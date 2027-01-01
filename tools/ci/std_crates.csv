@@ -117,3 +117,5 @@ tg-studio
 claude-code-runner
 starry-harness-terminal
 tg-xtask
+linux-ivshmem-subscriber
+tgos-ivshmem-zephyr

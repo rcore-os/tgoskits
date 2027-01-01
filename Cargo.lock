@@ -1332,7 +1332,6 @@ version = "0.1.0"
 dependencies = [
  "ax-sync",
  "axpoll",
- "axpoll-set",
  "bitflags 2.13.2",
  "log",
  "thiserror 2.0.21",
@@ -1389,7 +1388,6 @@ dependencies = [
  "ax-task",
  "ax-time",
  "axpoll",
- "axpoll-set",
  "bitflags 2.13.2",
  "cfg-if",
  "enum_dispatch",
@@ -1533,7 +1531,6 @@ dependencies = [
  "axpanic",
  "axplat-arch",
  "axpoll",
- "axpoll-set",
  "cfg-if",
  "chrono",
  "cpu-local",
@@ -1950,21 +1947,11 @@ dependencies = [
 
 [[package]]
 name = "axpoll"
-version = "0.7.0"
-dependencies = [
- "bitflags 2.13.2",
- "linux-raw-sys",
-]
-
-[[package]]
-name = "axpoll-set"
-version = "0.1.1"
+version = "0.8.0"
 dependencies = [
  "ax-lazyinit",
  "ax-sync",
- "axpoll",
- "futures",
- "tokio",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -5641,9 +5628,9 @@ dependencies = [
 
 [[package]]
 name = "loongArch64"
-version = "0.2.6"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "236e72a07bb26b68662f7cc9dcb58cea50cf5e3d8b698e1b51ff7c36d633dd92"
+checksum = "24d3f7a8c01113bf5eaff4fcfc239ae316b32d743f195b6cd278fb9caa8ccafb"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
@@ -5798,7 +5785,7 @@ dependencies = [
  "anyhow",
  "ax-media",
  "ax-sync",
- "axpoll-set",
+ "axpoll",
  "bitflags 2.13.2",
  "crab-usb",
  "log",
@@ -9058,7 +9045,6 @@ dependencies = [
  "axplat-arch",
  "axplat-dyn",
  "axpoll",
- "axpoll-set",
  "axtest",
  "axvm-execution",
  "axvm-types",
@@ -9118,6 +9104,7 @@ dependencies = [
  "sha2 0.10.9",
  "slab",
  "some-serial",
+ "someboot",
  "somehal",
  "static-keys",
  "strum 0.28.0",

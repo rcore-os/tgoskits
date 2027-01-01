@@ -12,7 +12,7 @@ use ax_runtime::{
 };
 use ax_sync::Mutex;
 use axfs_ng_vfs::{VfsError, VfsResult};
-use axpoll_set::PollSet;
+use axpoll::Source;
 
 use super::{
     Tty,
@@ -104,7 +104,7 @@ impl SerialInput {
         }
     }
 
-    fn poll_source(&self) -> Arc<PollSet> {
+    fn poll_source(&self) -> Arc<Source> {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),
@@ -412,7 +412,7 @@ impl TtyWrite for SerialWriter {
         self.backend.started.load(Ordering::Acquire) && self.backend.output.write_room() > 0
     }
 
-    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+    fn tx_poll_source(&self) -> Option<Arc<Source>> {
         Some(self.backend.output.poll_source())
     }
 

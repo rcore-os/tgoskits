@@ -24,8 +24,7 @@ use ax_driver::serial::SerialDevice;
 pub use ax_driver::serial::SerialDeviceInfo;
 use ax_lazyinit::OnceLock;
 use ax_sync::{Mutex as SleepMutex, MutexGuard as SleepMutexGuard};
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use rdif_serial::UartRegisterGate;
 pub use rdif_serial::{Config, ConfigError, DataBits, Parity, RxFlag, StopBits};
 
@@ -231,6 +230,7 @@ struct RuntimeShared {
     register_gate: Arc<rdif_serial::UartRegisterGate<dyn rdif_serial::UartEmergencyTx>>,
     ingress: TxIngress,
     log_mailbox: Arc<LogMailbox>,
+    rx_observer: spsc::Observer<RxItem>,
     rx_subscription: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     log_subscription_gate: RawSpinLock<OrderedOutput>,
     log_subscription_active: AtomicBool,
@@ -239,8 +239,8 @@ struct RuntimeShared {
     control: ControlQueue,
     bridge: Arc<RuntimeIrqBridge>,
     stats: Arc<SerialStatsAtomic>,
-    rx_source: Arc<PollSet>,
-    tx_source: Arc<PollSet>,
+    rx_source: Arc<Source>,
+    tx_source: Arc<Source>,
     rx_progress: WaitQueue,
     console_progress: WaitQueue,
     tx_progress: WaitQueue,
@@ -360,19 +360,14 @@ impl RuntimeShared {
         self.rx_progress.notify_all();
         self.console_progress.notify_all();
         self.tx_progress.notify_all();
-        // SAFETY: failed-closed state has been published and no PollSet lock is held.
-        unsafe {
-            self.rx_source.wake_all(IoEvents::ERR | IoEvents::HUP);
-            self.tx_source
-                .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-        }
+        self.rx_source.notify_all(IoEvents::ERR | IoEvents::HUP);
+        self.tx_source
+            .notify_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
     }
 
     fn publish_tx_space(&self) {
         self.tx_progress.notify_all();
-        // SAFETY: the maintenance task publishes queue space before waking
-        // task-context poll waiters.
-        unsafe { self.tx_source.wake(IoEvents::OUT) };
+        self.tx_source.notify(IoEvents::OUT);
     }
 
     fn enable_irq(&self) -> RuntimeResult {
@@ -508,6 +503,10 @@ impl SerialRuntimeHandle {
             1 => Some(false),
             _ => Some(true),
         }
+    }
+
+    pub(crate) fn poll_input(&self, q: &mut Query<'_>) -> IoEvents {
+        self.shared.poll_input(q)
     }
 
     /// Leases the only RX subscription.
@@ -938,9 +937,9 @@ impl Drop for TtyOutputGuard<'_> {
                 .tty_output_contended
                 .swap(false, Ordering::AcqRel);
         if wake && self.shared.ingress.write_room() > 0 {
-            // SAFETY: `tty_output_lock` has been released and queue room is
-            // visible before waking task-context TX waiters.
-            unsafe { self.shared.tx_source.wake(IoEvents::OUT) };
+            // `tty_output_lock` has been released and queue room is visible
+            // before waking task-context TX waiters.
+            self.shared.tx_source.notify(IoEvents::OUT);
         }
     }
 }
@@ -949,6 +948,22 @@ impl Drop for TtyOutputGuard<'_> {
 #[derive(Clone)]
 pub struct SerialTaskOutput {
     shared: Arc<RuntimeShared>,
+}
+
+impl Readiness for SerialTaskOutput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.shared.tx_source,
+            IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
+        );
+        if !self.shared.started() {
+            IoEvents::ERR | IoEvents::HUP
+        } else if self.shared.ingress.write_room() > 0 {
+            IoEvents::OUT
+        } else {
+            IoEvents::empty()
+        }
+    }
 }
 
 impl SerialTaskOutput {
@@ -1161,10 +1176,33 @@ impl SerialTaskOutput {
         Ok(())
     }
 
-    /// Returns the poll set notified when output space becomes available or
+    /// Returns the readiness source notified when output space becomes available or
     /// the runtime reports hangup or error events.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         self.shared.tx_source.clone()
+    }
+}
+
+impl Readiness for SerialRxSubscription {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.shared.poll_input(q)
+    }
+}
+
+impl RuntimeShared {
+    fn poll_input(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.rx_source,
+            IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
+        );
+        let mut events = IoEvents::empty();
+        if !self.rx_observer.is_empty() {
+            events |= IoEvents::IN;
+        }
+        if !self.started() {
+            events |= IoEvents::ERR | IoEvents::HUP;
+        }
+        events
     }
 }
 
@@ -1209,19 +1247,16 @@ impl SerialRxSubscription {
     /// Blocks until RX data is available or the runtime stops.
     pub fn wait_readable(&self) -> RuntimeResult {
         self.shared.ensure_started()?;
-        self.shared.rx_progress.wait_until(|| {
-            self.consumer
-                .lock()
-                .as_ref()
-                .is_some_and(|consumer| !consumer.is_empty())
-                || !self.shared.started()
-        });
-        self.consumer
-            .lock()
-            .as_ref()
-            .is_some_and(|consumer| !consumer.is_empty())
-            .then_some(())
-            .ok_or(RuntimeError::SerialNotStarted)
+        self.shared
+            .rx_progress
+            .wait_until(|| self.has_pending() || !self.shared.started());
+        // A concurrent reader can drain the queue after the wake. That is
+        // not a port shutdown; the caller retries the actual read.
+        if self.has_pending() {
+            Ok(())
+        } else {
+            self.shared.ensure_started()
+        }
     }
 
     /// Discards buffered receive items and asks the worker to clear hardware
@@ -1239,9 +1274,9 @@ impl SerialRxSubscription {
         result
     }
 
-    /// Returns the poll set notified with input readiness and runtime
+    /// Returns the readiness source notified with input readiness and runtime
     /// hangup/error events.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         self.shared.rx_source.clone()
     }
 
@@ -1259,10 +1294,7 @@ impl SerialRxSubscription {
     }
 
     fn has_pending(&self) -> bool {
-        self.consumer
-            .lock()
-            .as_ref()
-            .is_some_and(|consumer| !consumer.is_empty())
+        !self.shared.rx_observer.is_empty()
     }
 
     fn clear_pending(&self) {
@@ -1360,6 +1392,7 @@ fn build_runtime(
         register_gate: register_gate.clone(),
         ingress: TxIngress::new(),
         log_mailbox,
+        rx_observer: rx_output_consumer.observer(),
         rx_subscription: RawSpinLock::new(Some(rx_output_consumer)),
         log_subscription_gate: RawSpinLock::new(OrderedOutput::new(LOG_SUBSCRIPTION_CAPACITY)),
         log_subscription_active: AtomicBool::new(false),
@@ -1368,8 +1401,8 @@ fn build_runtime(
         control: ControlQueue::new(),
         bridge: bridge.clone(),
         stats: stats.clone(),
-        rx_source: Arc::new(PollSet::new()),
-        tx_source: Arc::new(PollSet::new()),
+        rx_source: Arc::new(Source::new()),
+        tx_source: Arc::new(Source::new()),
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),

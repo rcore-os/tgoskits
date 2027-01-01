@@ -38,6 +38,16 @@ use ax_sync::RawSpinLock;
 pub use self::aspace::RootEntryShare;
 #[cfg(target_arch = "aarch64")]
 pub use self::dma_memory::LoanablePages;
+/// Test-only entrypoint invoked by the ArceOS `paging` kernel test batch.
+///
+/// This item exists solely to let the cross-crate `arceos-cpu-tests` `paging`
+/// suite drive real kernel virtual allocation regressions. It is gated behind
+/// the opt-in `fault-injection` feature and hidden from docs, but enabling that
+/// feature on a normal or `--all-features` build does compile it. Do not rely
+/// on this symbol in production code; it is not part of the supported API.
+#[cfg(all(feature = "fault-injection", not(doc)))]
+#[doc(hidden)]
+pub use self::kernel_alloc::kernel_tests::run_kernel_virtual_paging_tests;
 pub use self::{
     aspace::AddrSpace,
     dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
@@ -144,7 +154,13 @@ pub(crate) fn kernel_aspace_initialized() -> bool {
     KERNEL_ASPACE.is_inited()
 }
 
-fn kernel_page_table_root() -> PhysAddr {
+/// Returns the physical root address of the permanent global kernel address space.
+///
+/// Unlike hardware register readers such as `ax_cpu::mmu::read_kernel_page_table()`,
+/// which return the calling CPU's active translation base (including any borrowed
+/// user MM on unified-root architectures like `x86_64` and `riscv64`), this always
+/// returns the permanent root owned by [`kernel_aspace`].
+pub fn kernel_page_table_root() -> PhysAddr {
     KERNEL_ASPACE.lock_irqsave().page_table_root()
 }
 
@@ -258,15 +274,7 @@ fn iomap_generic(addr: PhysAddr, size: usize, mem_flags: MappingFlags) -> MmResu
     let mut tb = kernel_aspace().lock_irqsave();
 
     let mapped = if tb.contains_range(virt_aligned, size_aligned) {
-        match tb.map_linear(virt_aligned, addr_aligned, size_aligned, flags) {
-            Err(MmError::AlreadyExists) => {
-                tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
-            }
-            Err(e) => {
-                return Err(e);
-            }
-            Ok(_) => {}
-        }
+        tb.map_linear_overwrite(virt_aligned, addr_aligned, size_aligned, flags)?;
         virt_aligned
     } else {
         // On platforms where `phys_to_virt()` is a hardware direct map outside
@@ -311,7 +319,13 @@ impl HandoffPageTable {
         let mut table = PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?;
         {
             let mut kernel = kernel_aspace().lock_irqsave();
-            let (base, size) = (kernel.base(), kernel.size());
+            let (base, mut size) = (kernel.base(), kernel.size());
+            // Flat kernel ranges can span multiple windows. Root indices
+            // repeat after one address window. Clone each root slot once.
+            let width = PageTableRef::valid_bits();
+            if base.as_usize() == 0 && width < usize::BITS as usize {
+                size = size.min(1usize << width);
+            }
             table
                 .clone_missing_root_entries_from(kernel.page_table_mut(), base, size)
                 .map_err(|error| match error {

@@ -14,7 +14,7 @@ use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
     PinnedLocation, VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::{
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
     ioctl::{FIONREAD, TIOCSCTTY},
@@ -225,10 +225,11 @@ enum FileOwner {
 
 /// File wrapper for `ax_fs_ng::fops::File`.
 pub struct File {
+    epoll_links: crate::file::EpollLinks,
     inner: ax_fs_ng::File,
     open_flags: u32,
     device: Option<Arc<DeviceOpen>>,
-    poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
+    poll_source: Option<Arc<dyn Readiness + Send + Sync>>,
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
@@ -301,13 +302,14 @@ impl File {
         inner: ax_fs_ng::File,
         open_flags: u32,
         device: Option<Arc<DeviceOpen>>,
-        poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
+        poll_source: Option<Arc<dyn Readiness + Send + Sync>>,
     ) -> VfsResult<Self> {
         let mount_use = match inner.mount_lease() {
             Some(pin) => pin.clone(),
             None => PinnedLocation::new(inner.location().clone())?,
         };
         Ok(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             inner,
             open_flags,
             device,
@@ -424,8 +426,7 @@ impl File {
         if let Ok(bytes) = result
             && bytes > 0
         {
-            let path = path_for(inner.location()).into_owned();
-            crate::file::inotify::notify_modify_path(&path);
+            crate::file::inotify::notify_modify_location(inner.location());
         }
         result
     }
@@ -463,7 +464,7 @@ impl File {
                 // `poll_io` drives readiness from actual `write_stream_once`
                 // results rather than `Tty::poll()` (which suppresses external
                 // `OUT` while this writer holds the endpoint write lock), and
-                // retries once after registering on the shared TX `PollSet`.
+                // retries once after registering on the shared TX `Source`.
                 block_on_user(
                     task,
                     poll_io(self, IoEvents::OUT, nonblocking, || {
@@ -517,6 +518,10 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 }
 
 impl FileLike for File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        self.poll_source.as_ref().map(|_| &self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Mounted(self.inner.location()))
     }
@@ -689,35 +694,11 @@ impl FileLike for File {
         Self::from_file_like(&get_file_like(fd)?)
     }
 }
-impl Pollable for File {
-    fn poll(&self) -> IoEvents {
+impl Readiness for File {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
         self.poll_source
             .as_deref()
-            .map_or(IoEvents::IN | IoEvents::OUT, Pollable::poll)
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(source) = &self.poll_source {
-            // SAFETY: the caller is in task or deferred context and the
-            // opened file owns its poll source.
-            unsafe { source.register_shared(sink, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(source) = &self.poll_source {
-            // SAFETY: the caller is in task or deferred context and the
-            // opened file owns its poll source.
-            unsafe { source.register_exclusive(sink, events) };
-        }
+            .map_or(IoEvents::IN | IoEvents::OUT, |source| source.poll_ready(q))
     }
 }
 
@@ -789,10 +770,6 @@ impl FileLike for Directory {
         Some(StatfsIdentity::Mounted(self.inner()))
     }
 
-    fn supports_epoll(&self) -> bool {
-        false
-    }
-
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::BadFileDescriptor)
     }
@@ -843,16 +820,9 @@ impl FileLike for Directory {
             .map_err(|_| StarryError::NotADirectory)
     }
 }
-impl Pollable for Directory {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Directory {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 #[cfg(all(test, not(axtest)))]
@@ -906,8 +876,7 @@ mod tests {
     use ax_fs_ng::file::{StagedWritePolicy, write_staged};
     use ax_io::{IoBuf, Read};
     use axfs_ng_vfs::VfsError;
-    use axpoll::{IoEvents, Pollable};
-    use axpoll_set::PollSet;
+    use axpoll::{IoEvents, Query, Readiness, Source};
 
     use super::StarryError;
     use crate::task::future::poll_io;
@@ -962,50 +931,37 @@ mod tests {
 
     use crate::task::future::FlagWaker;
 
-    type OnRegisterHook = alloc::boxed::Box<dyn FnMut(&PollSet) + Send>;
+    type OnRegisterHook = alloc::boxed::Box<dyn FnMut(&Source) + Send>;
 
     struct ControlledPollSource {
-        tx: Arc<PollSet>,
+        tx: Arc<Source>,
         on_register: std::sync::Mutex<Option<OnRegisterHook>>,
     }
 
     impl ControlledPollSource {
-        fn new(tx: Arc<PollSet>) -> Self {
+        fn new(tx: Arc<Source>) -> Self {
             Self {
                 tx,
                 on_register: std::sync::Mutex::new(None),
             }
         }
 
-        fn set_on_register(&self, hook: impl FnMut(&PollSet) + Send + 'static) {
+        fn set_on_register(&self, hook: impl FnMut(&Source) + Send + 'static) {
             *self.on_register.lock().unwrap() = Some(alloc::boxed::Box::new(hook));
         }
     }
 
-    impl Pollable for ControlledPollSource {
-        fn poll(&self) -> IoEvents {
+    impl Readiness for ControlledPollSource {
+        fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+            q.watch_shared(&self.tx, IoEvents::OUT);
+            if q.is_registering()
+                && let Some(hook) = self.on_register.lock().unwrap().as_mut()
+            {
+                hook(&self.tx);
+            }
             // Deliberately suppress external POLLOUT to mirror a writer that
             // currently holds the endpoint write lock.
             IoEvents::empty()
-        }
-
-        unsafe fn register_shared(
-            &self,
-            sink: &mut dyn axpoll::SharedRegistrationSink,
-            events: IoEvents,
-        ) {
-            unsafe { sink.register_shared(&self.tx, events) };
-        }
-
-        unsafe fn register_exclusive(
-            &self,
-            sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-            events: IoEvents,
-        ) {
-            unsafe { sink.as_shared().register_shared(&self.tx, events) };
-            if let Some(hook) = self.on_register.lock().unwrap().as_mut() {
-                hook(&self.tx);
-            }
         }
     }
 
@@ -1016,7 +972,7 @@ mod tests {
 
     #[test]
     fn write_staged_with_real_poll_io_covers_pre_and_post_registration_wakes() {
-        let tx = Arc::new(PollSet::new());
+        let tx = Arc::new(Source::new());
         let source = ControlledPollSource::new(tx.clone());
         let input: Vec<u8> = (0u8..16).collect();
         let mut src = CountingSrc::new(&input);
@@ -1037,7 +993,7 @@ mod tests {
                 if n == 0 {
                     // Wake before `poll_io` performs its post-registration recheck.
                     room_hook.store(3, Ordering::Release);
-                    unsafe { poll_set.wake(IoEvents::OUT) };
+                    poll_set.notify(IoEvents::OUT);
                 }
             });
         }
@@ -1068,14 +1024,14 @@ mod tests {
                         Poll::Ready(res) => return res,
                         Poll::Pending => {
                             // External `POLLOUT` is suppressed, yet a single
-                            // `tx.wake(OUT)` after space release must wake the
+                            // `tx.notify(OUT)` after space release must wake the
                             // waiter so the next poll commits the suffix.
-                            assert!(!source.poll().contains(IoEvents::OUT));
+                            assert!(!source.readiness().contains(IoEvents::OUT));
                             room.store(4, Ordering::Release);
-                            unsafe { tx.wake(IoEvents::OUT) };
+                            tx.notify(IoEvents::OUT);
                             assert!(
                                 flag.0.load(Ordering::Acquire),
-                                "PollSet::wake must notify registered poll_io waker"
+                                "Source::notify must notify registered poll_io waker"
                             );
                         }
                     }

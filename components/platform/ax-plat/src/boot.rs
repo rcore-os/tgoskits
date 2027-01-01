@@ -107,6 +107,12 @@ pub trait BootIf {
         None
     }
 
+    /// Returns the raw bytes of the platform's validated flattened device tree,
+    /// if present.
+    fn fdt_bytes() -> Option<&'static [u8]> {
+        None
+    }
+
     /// Returns entropy captured by the platform during boot, if available.
     fn boot_entropy() -> Option<[u8; 32]> {
         None
@@ -137,6 +143,14 @@ pub trait BootIf {
 
     /// Reports pages already transferred from the archive to the general allocator.
     fn reclaimed_initramfs() -> Option<PhysicalRange> {
+        None
+    }
+
+    /// Returns the unique device registration ID admitted for a userspace
+    /// kernel handoff. The platform must establish the boot source, fixed
+    /// topology and absence of unaccounted devices, including unbound ones.
+    /// The runtime separately verifies root ownership and shutdown capability.
+    fn uspace_handoff_device() -> Option<u64> {
         None
     }
 

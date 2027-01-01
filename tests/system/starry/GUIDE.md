@@ -77,7 +77,7 @@ starry/
 
 ### AArch64特殊执行环境
 
-AArch64 默认执行 13 个外层用例，共启动 QEMU 15 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
+AArch64 默认执行 17 个外层用例，共启动 QEMU 19 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
 
 ARM64 的 `qemu/pid1` 使用标准内核和四核 GICv3 环境。启动参数 `ax.exclusive_cpu=2` 仅为本次启动保留逻辑处理器 2。`test_child_affinity` 在安装信号处理程序前派生子进程，验证默认掩码为 `0xb`、混合请求只保留共享处理器、纯独占请求返回 `EINVAL` 且原掩码不变。父进程回收子进程后继续检查 PID 1 的信号、孤儿收养及线程退出。必须依次收到 `AFFINITY_PASSED` 和 `STARRY_PID1_PASSED`。原 `-c qemu/exclusive-affinity` 可定向运行完整批次。
 
@@ -815,6 +815,38 @@ cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ```
+
+## kexec 验证
+
+AArch64 和 RISC-V64 的 `qemu/kexec-abi` 与 `qemu/kexec-two-hop` 都使用单核 `virt` 和一个 NVMe 根盘。
+每次启动前，`qemu_preflight` 调用 [`verify_host.py`](qemu/verify_host.py)，检查根盘注入后的实际参数，包括
+`snapshot=on`、`-no-reboot`、CPU 拓扑、设备及控制通道。即使根文件系统缓存命中也要检查。
+通过 `cargo xtask` 的私有前台服务运行，不要指定外部 `OSTOOL_SERVICE_DIR`，否则服务无法继承本次核验的工具路径。
+
+宿主必须是 Linux。Nix 按 [`qemu-nix.lock.json`](qemu/qemu-nix.lock.json) 核对包装程序、实际模拟器和 RISC-V 固件摘要。
+未安装该固定输出时，仓库容器必须通过 [`check-qemu.sh --require-warm-handoff`](../../../tools/containers/check-qemu.sh)
+的安装收据和热切换能力检查；RISC-V 的 `-bios` 绑定同一软件包的 OpenSBI。只有版本横幅一致不能通过检查。
+CI Configuration 通过 `test_ci_*.py` 发现宿主负向回归，可在仓库根目录单独运行：
+
+```bash
+python3 -m unittest discover -s tools/ci -p 'test_ci_starry_qemu_host.py' -v
+```
+
+客户机测试按实际启动条件分开。ABI 用例需要登录 shell；两跳程序独占 PID 1 并替换内核；拒绝用例需要不同的设备拓扑。
+单独复现时使用 `cargo xtask starry test qemu --arch <arch> -c qemu/kexec-two-hop`，也可替换为其他公开用例 ID。
+
+- `qemu/kexec-abi` 检查直接系统调用的错误顺序、标志组合、已装入镜像的保留和命名空间权限。
+- `qemu/kexec-unsupported` 在 AArch64 增加驱动会绑定的 `virtio-net-pci`。RISC-V64 只在已核验的单核 PLIC 配置末尾增加 `pci-testdev`，用未绑定的 PCI 端点检验只查驱动列表会漏掉的设备。`--unbound-pci` 预检要求该端点存在，正向配置仍拒绝它。
+- `qemu/kexec-its` 在 AArch64 启用 GICv3 ITS。该用例与上述两个额外设备场景均要求装入返回 `EOPNOTSUPP`，卸载仍可用。
+- `qemu/kexec-two-hop` 在同一 QEMU 进程内执行 A → B → C。两个目标都必须在 `runtime_handoff_devices_stopped` 后从对应架构的热入口启动，输出各自的编译日志级别和非零的 `kexec admitted`，然后干净挂载 ext4。`Mount(Succeeded)` 不能抵消 `Recovery(Required)`。非零接纳量不等于旧页已再次分配。
+
+[`c/prepare-host.sh`](qemu/standard/kexec-two-hop/c/prepare-host.sh) 从标准配置构建 `axplat-dyn-starry` 的 `starry`，
+在 Cargo 目标目录下按 `AX_TARGET` 隔离编译缓存，避免覆盖冷启动内核 A。构建配置、B（Debug）、C（Trace）的不同 ELF 和首跳归档写入
+`AXBUILD_HOST_ASSETS`，在根文件系统缓存查询前参与摘要。目标使用 `Someboot` 的 `PT_NOTE` 声明热入口，不能用 Linux Image、PE 或普通 ELF 替代。
+
+B 解包首跳归档，在 NVMe 上核对迁移的 `/boot/config`，再保持共享可写映射发起第二跳。C 必须收到空命令行，
+不得再次领取归档；即使旧文件还在盘上，第二跳出现归档处理日志也判失败。只有 C 核对映射写入的内容、完成新的 NVMe 读写并输出
+`KEXEC_SECOND_HOP_OK` 才算通过。
 
 ## 维护注意事项
 

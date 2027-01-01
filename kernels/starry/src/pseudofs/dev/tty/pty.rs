@@ -1,8 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use linux_raw_sys::general::{
     EXTPROC, IXON, TIOCPKT_DOSTOP, TIOCPKT_FLUSHREAD, TIOCPKT_FLUSHWRITE, TIOCPKT_IOCTL,
     TIOCPKT_NOSTOP, VSTART, VSTOP,
@@ -77,23 +76,6 @@ impl PtyLinkState {
         self.slave_locked
     }
 
-    /// Linux pty_open() refuses a locked slave or one whose master is gone with `EIO`.
-    fn open(&mut self, master: bool) -> crate::StarryResult<()> {
-        if master {
-            self.master_creating = false;
-            self.master_opens += 1;
-        } else {
-            if self.slave_locked
-                || self.master_closed
-                || (self.master_opens == 0 && !self.master_creating)
-            {
-                return Err(crate::StarryError::Io);
-            }
-            self.slave_opens += 1;
-        }
-        Ok(())
-    }
-
     /// The ptmx open failed on its way to installing the master, so the index
     /// its creation reserved goes back exactly as a close would return it.
     fn abandon_creation(&mut self) -> SlotAction {
@@ -146,44 +128,24 @@ pub(crate) struct PtyLink {
     /// EOF/POLLHUP. Only ever written under `state`, together with the count.
     master_closed: Arc<AtomicBool>,
     slave_closed: Arc<AtomicBool>,
-    master_readable: Arc<PollSet>,
-}
-
-impl Drop for PtyLink {
-    /// Both writers hold the link, and the line discipline holds a copy of one
-    /// of them, so this is the first point at which nothing can open the pty
-    /// again: a creation whose master never opened gives its index back here.
-    fn drop(&mut self) {
-        let mut state = self.state.lock_irqsave();
-        let action = state.abandon_creation();
-        let Some((instance, index)) = state.slot.clone() else {
-            return;
-        };
-        let Some(instance) = instance.upgrade() else {
-            return;
-        };
-        match action {
-            SlotAction::Keep => {}
-            SlotAction::Hide => instance.hide_slave(index),
-            SlotAction::Release => {
-                drop(state);
-                instance.release_slave(index);
-            }
-        }
-    }
+    master_readable: Arc<Source>,
+    packet_pending: AtomicBool,
+    echo_pending: AtomicBool,
 }
 
 impl PtyLink {
     fn new(
         master_closed: Arc<AtomicBool>,
         slave_closed: Arc<AtomicBool>,
-        master_readable: Arc<PollSet>,
+        master_readable: Arc<Source>,
     ) -> Self {
         Self {
             state: RawSpinLock::new(PtyLinkState::creating()),
             master_closed,
             slave_closed,
             master_readable,
+            packet_pending: AtomicBool::new(false),
+            echo_pending: AtomicBool::new(false),
         }
     }
 
@@ -205,48 +167,6 @@ impl PtyLink {
 
     fn slave_locked(&self) -> bool {
         self.state.lock_irqsave().slave_locked()
-    }
-
-    /// Linux pty_open() clears TTY_OTHER_CLOSED on the peer, so an end that
-    /// opens again stops reading as hung up from the other side.
-    fn opening(&self, master: bool) -> crate::StarryResult<()> {
-        let mut state = self.state.lock_irqsave();
-        state.open(master)?;
-        self.end_closed(master).store(false, Ordering::Release);
-        Ok(())
-    }
-
-    fn closing(&self, master: bool) {
-        let mut state = self.state.lock_irqsave();
-        let action = state.close(master);
-        if state.opens(master) == 0 {
-            self.end_closed(master).store(true, Ordering::Release);
-        }
-        drop(state);
-        self.settle(action);
-    }
-
-    fn settle(&self, action: SlotAction) {
-        if matches!(action, SlotAction::Keep) {
-            return;
-        }
-        let mut state = self.state.lock_irqsave();
-        let Some((instance, index)) = state.slot.clone() else {
-            return;
-        };
-        let Some(instance) = instance.upgrade() else {
-            state.slot = None;
-            return;
-        };
-        match action {
-            SlotAction::Keep => {}
-            SlotAction::Hide => instance.hide_slave(index),
-            SlotAction::Release => {
-                state.slot = None;
-                drop(state);
-                instance.release_slave(index);
-            }
-        }
     }
 }
 
@@ -292,9 +212,7 @@ impl PtyLink {
             state.packet_status &= !((TIOCPKT_DOSTOP | TIOCPKT_NOSTOP) as u8);
         }
         state.packet_status |= flags as u8;
-        drop(state);
-        // Pending flags are published under the link lock before wakeup.
-        unsafe { self.master_readable.wake(IoEvents::IN | IoEvents::PRI) };
+        self.packet_pending.store(true, Ordering::Release);
     }
 }
 
@@ -308,9 +226,9 @@ enum PtySide {
 struct PtyEndpoint {
     link: Arc<PtyLink>,
     side: PtySide,
-    peer_readable: Arc<PollSet>,
-    self_writable: Arc<PollSet>,
-    peer_writable: Arc<PollSet>,
+    peer_readable: Arc<Source>,
+    self_writable: Arc<Source>,
+    peer_writable: Arc<Source>,
     peer_closed: Arc<AtomicBool>,
 }
 
@@ -360,12 +278,22 @@ impl PtyReader {
     }
 }
 
+impl Drop for PtyReader {
+    fn drop(&mut self) {
+        // The passive master owns a single reader. Waiting for the link's
+        // last reference would leave an unpublished master pinned by devpts.
+        if self.endpoint.master() && self.endpoint.link.abandon_master() {
+            self.endpoint.peer_readable.notify_all(IoEvents::HUP);
+        }
+    }
+}
+
 impl TtyRead for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let n = read_pty_buffer(&mut self.consumer.lock(), buf);
         if n > 0 {
             // Buffer space is released before waking any blocked peer writer.
-            unsafe { self.endpoint.peer_writable.wake(IoEvents::OUT) };
+            self.endpoint.peer_writable.notify(IoEvents::OUT);
         }
         n
     }
@@ -373,7 +301,7 @@ impl TtyRead for PtyReader {
     fn discard_input(&mut self) -> crate::StarryResult<()> {
         self.consumer.lock().clear();
         self.endpoint.notify_packet(TIOCPKT_FLUSHREAD);
-        unsafe { self.endpoint.peer_writable.wake(IoEvents::OUT) };
+        self.endpoint.peer_writable.notify(IoEvents::OUT);
         Ok(())
     }
 
@@ -435,7 +363,26 @@ impl TtyWrite for PtyWriter {
     }
 
     fn closing(&self) {
-        self.endpoint.link.closing(self.endpoint.master());
+        // Use the same count that publishes the peer's closed flag.
+        // Match Linux `pty_close()` (`drivers/tty/pty.c:66-67`): wake both
+        // `read_wait` and `write_wait` on the peer in BOTH directions.
+        // - Master final close is permanent (`EIO` for slave writers; wake with
+        //   `OUT|HUP` so all blocked slave writers exit with `EIO`).
+        // - Slave final close publishes `TTY_OTHER_CLOSED` (`POLLHUP`) on the
+        //   master while keeping master writable for a future slave reopen
+        //   (`slave->count` stays 1 in Linux UNIX98 PTYs); waking `peer_writable`
+        //   with `HUP` notifies TX-only poll/epoll observers immediately.
+        if self.endpoint.link.closing(self.endpoint.master()) {
+            self.endpoint
+                .peer_readable
+                .notify_all(IoEvents::IN | IoEvents::HUP);
+            let tx_events = if self.endpoint.master() {
+                IoEvents::OUT | IoEvents::HUP
+            } else {
+                IoEvents::HUP
+            };
+            self.endpoint.peer_writable.notify_all(tx_events);
+        }
     }
 
     fn with_tx<R>(
@@ -459,7 +406,7 @@ impl TtyWrite for PtyWriter {
         };
         if written > 0 {
             // PTY bytes are committed before waking the peer reader.
-            unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+            self.endpoint.peer_readable.notify(IoEvents::IN);
         }
         Ok(result)
     }
@@ -471,7 +418,7 @@ impl TtyWrite for PtyWriter {
         self.producer.lock().vacant_len() > 0
     }
 
-    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+    fn tx_poll_source(&self) -> Option<Arc<Source>> {
         Some(Arc::clone(&self.endpoint.self_writable))
     }
 
@@ -488,7 +435,17 @@ impl TtyWrite for PtyWriter {
         } else {
             &self.endpoint.self_writable
         };
-        unsafe { slave_tx.wake(IoEvents::OUT) };
+        slave_tx.notify(IoEvents::OUT);
+    }
+
+    fn publish_pending(&self) {
+        let link = &self.endpoint.link;
+        let echo = link.echo_pending.swap(false, Ordering::AcqRel);
+        if link.packet_pending.swap(false, Ordering::AcqRel) {
+            link.master_readable.notify(IoEvents::IN | IoEvents::PRI);
+        } else if echo {
+            link.master_readable.notify(IoEvents::IN);
+        }
     }
 
     fn discard_output(&self) -> crate::StarryResult<()> {
@@ -540,7 +497,7 @@ impl TtyWrite for PtyWriter {
             // context, after publication released its guard and without a
             // link, buffer or line-discipline lock that the waker can re-enter.
             // Leaving canonical mode must release an already-buffered line.
-            unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+            self.endpoint.peer_readable.notify(IoEvents::IN);
         }
         let standard_flow = |term: &Termios2| {
             term.has_iflag(IXON)
@@ -561,29 +518,88 @@ impl TtyWrite for PtyWriter {
         self.endpoint.notify_packet(flags);
         Ok(())
     }
+}
 
-    fn close(&self) {
-        // `Tty::close` invokes this only on the final close (`open_count` 1 -> 0),
-        // after `closing()` published hangup under `PtyLink`.
-        // Match Linux `pty_close()` (`drivers/tty/pty.c:66-67`): wake both
-        // `read_wait` and `write_wait` on the peer in BOTH directions.
-        // - Master final close is permanent (`EIO` for slave writers; wake with
-        //   `OUT|HUP` so all blocked slave writers exit with `EIO`).
-        // - Slave final close publishes `TTY_OTHER_CLOSED` (`POLLHUP`) on the
-        //   master while keeping master writable for a future slave reopen
-        //   (`slave->count` stays 1 in Linux UNIX98 PTYs); waking `peer_writable`
-        //   with `HUP` notifies TX-only poll/epoll observers immediately.
-        unsafe {
-            self.endpoint
-                .peer_readable
-                .wake_all(IoEvents::IN | IoEvents::HUP);
-            let tx_events = if self.endpoint.master() {
-                IoEvents::OUT | IoEvents::HUP
-            } else {
-                IoEvents::HUP
-            };
-            self.endpoint.peer_writable.wake_all(tx_events);
+impl PtyLink {
+    fn abandon_master(&self) -> bool {
+        let mut state = self.state.lock_irqsave();
+        let action = state.abandon_creation();
+        if action == SlotAction::Keep {
+            return false;
         }
+        self.master_closed.store(true, Ordering::Release);
+        drop(state);
+        self.settle(action);
+        true
+    }
+
+    /// Linux pty_open() clears TTY_OTHER_CLOSED on the peer, so an end that
+    /// opens again stops reading as hung up from the other side.
+    fn opening(&self, master: bool) -> crate::StarryResult<()> {
+        let mut state = self.state.lock_irqsave();
+        state.open(master)?;
+        self.end_closed(master).store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn closing(&self, master: bool) -> bool {
+        let mut state = self.state.lock_irqsave();
+        let action = state.close(master);
+        let last = state.opens(master) == 0;
+        if last {
+            self.end_closed(master).store(true, Ordering::Release);
+        }
+        drop(state);
+        self.settle(action);
+        last
+    }
+
+    fn settle(&self, action: SlotAction) {
+        if matches!(action, SlotAction::Keep) {
+            return;
+        }
+        let mut state = self.state.lock_irqsave();
+        let Some((instance, index)) = state.slot.clone() else {
+            return;
+        };
+        let Some(instance) = instance.upgrade() else {
+            state.slot = None;
+            return;
+        };
+        match action {
+            SlotAction::Keep => {}
+            SlotAction::Hide => {
+                instance.hide_slave(index);
+                drop(state);
+            }
+            SlotAction::Release => {
+                state.slot = None;
+                drop(state);
+                instance.release_slave(index);
+            }
+        }
+    }
+}
+
+impl PtyLinkState {
+    /// Linux pty_open() refuses a locked slave or one whose master is gone with `EIO`.
+    fn open(&mut self, master: bool) -> crate::StarryResult<()> {
+        if master {
+            if self.master_closed {
+                return Err(crate::StarryError::Io);
+            }
+            self.master_creating = false;
+            self.master_opens += 1;
+        } else {
+            if self.slave_locked
+                || self.master_closed
+                || (self.master_opens == 0 && !self.master_creating)
+            {
+                return Err(crate::StarryError::Io);
+            }
+            self.slave_opens += 1;
+        }
+        Ok(())
     }
 }
 
@@ -602,10 +618,10 @@ fn build_pty_pair_configs() -> (
 ) {
     let master_to_slave = Arc::new(HeapRb::new(PTY_BUF_SIZE));
     let slave_to_master = Arc::new(HeapRb::new(PTY_BUF_SIZE));
-    let poll_rx_slave = Arc::new(PollSet::new());
-    let poll_rx_master = Arc::new(PollSet::new());
-    let poll_tx_slave = Arc::new(PollSet::new());
-    let poll_tx_master = Arc::new(PollSet::new());
+    let poll_rx_slave = Arc::new(Source::new());
+    let poll_rx_master = Arc::new(Source::new());
+    let poll_tx_slave = Arc::new(Source::new());
+    let poll_tx_master = Arc::new(Source::new());
     // Each end's hangup flag is set by `PtyLink` when that end's last
     // descriptor closes; the peer reader observes it as POLLHUP / EOF.
     let master_closed = Arc::new(AtomicBool::new(false));
@@ -658,7 +674,7 @@ fn build_pty_pair_configs() -> (
         writer: PtyWriter::new(slave_to_master, slave_to_master_consumer, slave_endpoint),
         process_mode: ProcessMode::InterruptDriven {
             input: poll_rx_slave,
-            // Share the slave TX PollSet with the line-discipline worker so
+            // Share the slave TX Source with the line-discipline worker so
             // queued echo bytes resume draining as soon as master reads space.
             output: Some(poll_tx_slave),
         },
@@ -723,23 +739,23 @@ mod tests {
 
     #[test]
     fn slave_interrupt_mode_shares_tx_poll_source_and_wakes_on_master_drain() {
-        use axpoll::{ExclusiveConsumer, IoEvents, PollRegistrar, SharedObserver};
+        use axpoll::{IoEvents, Role};
         use crate::pseudofs::dev::tty::{ProcessMode, TtyRead, TtyWrite};
 
         let (mut master_cfg, slave_cfg, _link) = super::build_pty_pair_configs();
         let slave_tx = slave_cfg
             .writer
             .tx_poll_source()
-            .expect("slave PTY must expose a TX PollSet");
+            .expect("slave PTY must expose a TX Source");
         let output_source = match &slave_cfg.process_mode {
             ProcessMode::InterruptDriven { output, .. } => output
                 .as_ref()
-                .expect("slave PTY line discipline must wire the TX output PollSet"),
+                .expect("slave PTY line discipline must wire the TX output Source"),
             ProcessMode::Passive(_) => panic!("slave PTY must be InterruptDriven"),
         };
         assert!(
             Arc::ptr_eq(&slave_tx, output_source),
-            "slave line discipline must share the exact same TX PollSet as PtyWriter"
+            "slave line discipline must share the exact same TX Source as PtyWriter"
         );
 
         // Fill slave->master completely so subsequent echo writes experience backpressure.
@@ -762,14 +778,16 @@ mod tests {
         // Register both an exclusive consumer (like the ldisc worker) and a shared
         // observer (like poll/epoll or a blocked user writer) on the shared TX source.
         let worker_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let worker_waker = core::task::Waker::from(worker_flag.clone());
-        let mut worker_reg = PollRegistrar::<ExclusiveConsumer>::new(&worker_waker);
-        unsafe { worker_reg.register_exclusive(output_source, IoEvents::OUT) };
+        let worker_waker = Arc::new(core::task::Waker::from(worker_flag.clone()));
+        let _worker_sub = output_source
+            .subscribe(IoEvents::OUT, Role::Consumer, worker_waker)
+            .unwrap();
 
         let user_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let user_waker = core::task::Waker::from(user_flag.clone());
-        let mut user_reg = PollRegistrar::<SharedObserver>::new(&user_waker);
-        unsafe { user_reg.register(slave_tx.as_ref(), IoEvents::OUT) };
+        let user_waker = Arc::new(core::task::Waker::from(user_flag.clone()));
+        let _user_sub = slave_tx
+            .subscribe(IoEvents::OUT, Role::Shared, user_waker)
+            .unwrap();
 
         assert!(!worker_flag.0.load(Ordering::Acquire));
         assert!(!user_flag.0.load(Ordering::Acquire));
@@ -839,7 +857,7 @@ mod tests {
         PtyLink::new(
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(axpoll_set::PollSet::new()),
+            Arc::new(axpoll::Source::new()),
         )
     }
 
@@ -893,6 +911,7 @@ mod tests {
         state.open(true).unwrap();
         assert_eq!(state.close(true), SlotAction::Release);
         assert!(state.open(false).is_err());
+        assert!(state.open(true).is_err());
     }
 
     #[test]
@@ -919,7 +938,7 @@ mod tests {
     fn slave_final_close_wakes_master_tx_observers_and_preserves_reopen() {
         use core::task::Waker;
 
-        use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+        use axpoll::{IoEvents, Role};
 
         use super::{
             PTY_BUF_SIZE, build_pty_pair_configs,
@@ -933,14 +952,14 @@ mod tests {
 
         let master_tx = master_cfg.writer.tx_poll_source().unwrap();
         let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let waker = Waker::from(flag.clone());
-        let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-        unsafe { reg.register(master_tx.as_ref(), IoEvents::OUT | IoEvents::HUP) };
+        let waker = Arc::new(Waker::from(flag.clone()));
+        let _sub = master_tx
+            .subscribe(IoEvents::OUT | IoEvents::HUP, Role::Shared, waker.clone())
+            .unwrap();
 
         // Final slave close wakes master TX observers with HUP (matching Linux
         // `pty_close()` line 67) while preserving master buffering until reopen.
         slave_cfg.writer.closing();
-        slave_cfg.writer.close();
         assert!(flag.0.load(Ordering::Acquire));
         assert!(master_cfg.writer.peer_closed());
         assert!(master_cfg.writer.poll_write());
@@ -965,11 +984,11 @@ mod tests {
         );
         assert!(!master_cfg.writer.poll_write());
         flag.0.store(false, Ordering::Release);
-        let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker);
-        unsafe { reg2.register(master_tx.as_ref(), IoEvents::OUT | IoEvents::HUP) };
+        let _sub2 = master_tx
+            .subscribe(IoEvents::OUT | IoEvents::HUP, Role::Shared, waker)
+            .unwrap();
 
         slave_cfg.writer.closing();
-        slave_cfg.writer.close();
         assert!(flag.0.load(Ordering::Acquire));
         assert!(master_cfg.writer.peer_closed());
         assert!(!master_cfg.writer.poll_write());
@@ -984,5 +1003,64 @@ mod tests {
         let mut state = PtyLinkState::default();
         state.open(true).unwrap();
         assert_eq!(state.close(true), SlotAction::Release);
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod lifecycle_tests {
+    use alloc::sync::Arc;
+    use core::task::Waker;
+
+    use axpoll::{IoEvents, Query, Readiness, Role};
+
+    use crate::device::{DeviceDriver, DeviceOpen};
+
+    #[axtest::axtest]
+    fn slave_hangup_is_reversible_but_master_close_retires_the_pump() {
+        let (master, slave, link) = super::create_pty_pair();
+        let master_open = DeviceOpen::new(master.clone(), false).unwrap();
+        link.set_slave_locked(false);
+        let slave_open = DeviceOpen::new(slave.clone(), false).unwrap();
+        let mut leases = axpoll::Subscriptions::default();
+        for _ in 0..2 {
+            let mut q = Query::observe(
+                IoEvents::empty(),
+                Role::ExclusiveObserver,
+                false,
+                Arc::new(Waker::noop().clone()),
+                &mut leases,
+            );
+            assert!(!master.poll_ready(&mut q).contains(IoEvents::HUP));
+            q.finish().unwrap();
+        }
+        drop(slave_open);
+        assert_eq!(leases.iter().count(), 2);
+        assert!(leases.iter().all(|lease| lease.was_notified()));
+        let input = IoEvents::HUP | IoEvents::IN;
+        assert_eq!(master.readiness() & input, IoEvents::HUP);
+        let reopened = DeviceOpen::new(slave.clone(), false).unwrap();
+        assert!((master.readiness() & input).is_empty());
+        drop(leases);
+        assert_eq!(master.write_at(b"x\n", 0).unwrap(), 2);
+
+        // The slave stays open. After the master goes away only the worker
+        // owns its input source; final release proves it left the wait.
+        let input = Arc::downgrade(&master.writer.endpoint.peer_readable);
+        drop(master_open);
+        drop(master);
+        let deadline = ax_time::monotonic_time_nanos() + 2_000_000_000;
+        while input.strong_count() != 0 {
+            assert!(
+                ax_time::monotonic_time_nanos() < deadline,
+                "PTY worker retained its input"
+            );
+            crate::task::yield_now();
+        }
+        assert!(slave.readiness().contains(IoEvents::HUP | IoEvents::IN));
+        let mut data = [0; 2];
+        assert_eq!(slave.read_at(&mut data, 0).unwrap(), 2);
+        assert_eq!(&data, b"x\n");
+        assert_eq!(slave.read_at(&mut data, 0).unwrap(), 0);
+        drop(reopened);
     }
 }

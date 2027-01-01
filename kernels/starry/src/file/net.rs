@@ -19,7 +19,7 @@ use ax_net::{
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     poll_socket_io,
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     ioctl::{
@@ -65,6 +65,7 @@ const RTF_HOST: u16 = 0x0004;
 const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
 
 pub struct Socket {
+    epoll_links: crate::file::EpollLinks,
     network: NetNamespaceView,
     inner: SocketInner,
     inode: u64,
@@ -80,6 +81,7 @@ impl Socket {
 
     fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             network,
             inner,
             inode: allocate_socket_inode(),
@@ -266,7 +268,7 @@ fn wait_socket_io<P, F, T>(
     operation: F,
 ) -> StarryResult<T>
 where
-    P: Pollable + ?Sized,
+    P: Readiness + ?Sized,
     F: FnMut() -> ax_net::NetResult<T>,
 {
     match block_on_user_timeout(
@@ -816,6 +818,10 @@ impl Deref for Socket {
 }
 
 impl FileLike for Socket {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
     }
@@ -923,24 +929,8 @@ impl FileLike for Socket {
     }
 }
 
-impl Pollable for Socket {
-    fn poll(&self) -> IoEvents {
-        self.inner.poll()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.register_exclusive(sink, events) };
+impl Readiness for Socket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.inner.poll_ready(q)
     }
 }

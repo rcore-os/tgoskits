@@ -21,8 +21,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_io::SeekFrom;
 use ax_time::wall_time;
 use axfs_ng_vfs::FileTime;
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use linux_raw_sys::general::{
     O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, S_IFREG, SIGEV_NONE, SIGEV_SIGNAL,
     SIGEV_THREAD,
@@ -396,9 +395,10 @@ struct Inner {
 /// A POSIX message queue.
 ///
 /// Shared behind an `Arc` by every descriptor that opened the same name and by
-/// the name registry. `PollSet`s drive the blocking `mq_timedsend` /
+/// the name registry. `Source`s drive the blocking `mq_timedsend` /
 /// `mq_timedreceive` paths the same way `EventFd` does.
 pub struct MessageQueue {
+    epoll_links: crate::file::EpollLinks,
     /// Sleepable task-context state. Hard IRQ paths never inspect POSIX
     /// message queues; they publish into their own bounded endpoints instead.
     inner: Mutex<Inner>,
@@ -415,9 +415,9 @@ pub struct MessageQueue {
     /// Linux's `mq_bytes` recomputed identically in `mqueue_evict_inode`.
     charged_bytes: u64,
     /// Woken when a slot frees up (a message was received): unblocks senders.
-    poll_send: PollSet,
+    poll_send: Source,
     /// Woken when a message arrives: unblocks receivers.
-    poll_recv: PollSet,
+    poll_recv: Source,
 }
 
 impl MessageQueue {
@@ -438,6 +438,7 @@ impl MessageQueue {
         MQ_QUEUES_COUNT.fetch_add(1, Ordering::Relaxed);
         let now = current_file_time();
         Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             inner: Mutex::new(Inner {
                 buckets: BTreeMap::new(),
                 len: 0,
@@ -453,8 +454,8 @@ impl MessageQueue {
             gid,
             mode: mode & 0o777,
             charged_bytes,
-            poll_send: PollSet::new(),
-            poll_recv: PollSet::new(),
+            poll_send: Source::new(),
+            poll_recv: Source::new(),
         })
     }
 
@@ -575,9 +576,9 @@ impl MessageQueue {
             // The message (queued, or published into a waiter's slot) is visible
             // before receivers are woken. Wake-all is safe: the served waiter
             // takes its handed message; every other receiver re-checks, finds
-            // nothing for it, and re-parks (see `receive`). This coarse `PollSet`
+            // nothing for it, and re-parks (see `receive`). This coarse `Source`
             // wake plus the per-waiter slot achieve Linux's targeted `wake_q`.
-            unsafe { self.poll_recv.wake(IoEvents::IN) };
+            self.poll_recv.notify(IoEvents::IN);
             Ok(())
         };
 
@@ -633,7 +634,7 @@ impl MessageQueue {
                     drop(inner);
                     // A slot freed up: wake a blocked sender (Linux
                     // `pipelined_receive`, ipc/mqueue.c:1216).
-                    unsafe { self.poll_send.wake(IoEvents::OUT) };
+                    self.poll_send.notify(IoEvents::OUT);
                     Ok((msg.data, msg.priority))
                 }
                 None => {
@@ -1009,6 +1010,10 @@ fn notify_thread_teardown(n: &Notification) {
 }
 
 impl FileLike for MessageQueue {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::PseudoWithDevice {
             magic: MQUEUE_MAGIC,
@@ -1049,39 +1054,15 @@ impl FileLike for MessageQueue {
     }
 }
 
-impl Pollable for MessageQueue {
-    fn poll(&self) -> IoEvents {
+impl Readiness for MessageQueue {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&self.poll_recv, IoEvents::IN);
+        q.watch(&self.poll_send, IoEvents::OUT);
         let inner = self.inner.lock();
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, inner.len > 0);
         events.set(IoEvents::OUT, inner.len < inner.max_msg);
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_recv, IoEvents::IN) };
-        }
-        if events.contains(IoEvents::OUT) {
-            unsafe { sink.register_shared(&self.poll_send, IoEvents::OUT) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_recv, IoEvents::IN) };
-        }
-        if events.contains(IoEvents::OUT) {
-            unsafe { sink.register_exclusive(&self.poll_send, IoEvents::OUT) };
-        }
     }
 }
 
@@ -1093,6 +1074,7 @@ impl Pollable for MessageQueue {
 /// description carries its own `f_flags`: `mq_setattr` on one descriptor must
 /// not change `O_NONBLOCK` on another descriptor of the same queue.
 pub struct MqDescriptor {
+    epoll_links: crate::file::EpollLinks,
     queue: Arc<MessageQueue>,
     /// Per-open-file-description flags. The `O_ACCMODE` bits are fixed at open;
     /// `O_NONBLOCK` is the only bit `mq_setattr` may toggle. Atomic so a
@@ -1107,6 +1089,7 @@ pub struct MqDescriptor {
 impl MqDescriptor {
     pub fn new(queue: Arc<MessageQueue>, flags: u32) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             queue,
             flags: AtomicU32::new(flags),
             read_offset: Mutex::new(0),
@@ -1179,6 +1162,10 @@ impl MqDescriptor {
 }
 
 impl FileLike for MqDescriptor {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.queue.statfs_identity()
     }
@@ -1250,25 +1237,9 @@ impl FileLike for MqDescriptor {
     }
 }
 
-impl Pollable for MqDescriptor {
-    fn poll(&self) -> IoEvents {
-        self.queue.poll()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.queue.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.queue.register_exclusive(sink, events) };
+impl Readiness for MqDescriptor {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        self.queue.poll_ready(q)
     }
 }
 

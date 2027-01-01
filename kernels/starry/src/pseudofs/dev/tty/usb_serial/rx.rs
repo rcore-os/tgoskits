@@ -86,9 +86,7 @@ impl UsbSerialBackendState {
             }
         }
         if !bytes.is_empty() {
-            // SAFETY: `session` and `rx_queue` locks have been released and
-            // RX bytes are published before waking readers.
-            unsafe { self.input_source.wake(IoEvents::IN) };
+            self.input_source.notify(IoEvents::IN);
         }
         true
     }

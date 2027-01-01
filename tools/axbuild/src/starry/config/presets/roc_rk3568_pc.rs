@@ -16,6 +16,7 @@ pub(super) static ROC_RK3568_PC: StarryPreset = StarryPreset {
         "ax-driver/serial",
         "ax-driver/rockchip-soc",
         "ax-driver/rockchip-sdhci",
+        "ax-driver/rk3568-gmac",
     ]]),
     fit_its: None,
 };

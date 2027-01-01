@@ -303,6 +303,7 @@ impl SerialWorker {
             .store(false, core::sync::atomic::Ordering::Release);
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
+        self.shared.publish_tx_space();
         self.pending_rearm = SerialEventSet::RX;
         Ok(())
     }
@@ -336,6 +337,9 @@ impl SerialWorker {
         });
         self.irq_rx.clear();
         self.pending_rx = None;
+        let terminal = IoEvents::ERR | IoEvents::HUP;
+        self.shared.rx_source.notify_all(terminal);
+        self.shared.tx_source.notify_all(IoEvents::OUT | terminal);
         disabled
     }
 
@@ -363,18 +367,15 @@ impl SerialWorker {
         self.shared
             .faulted
             .store(true, core::sync::atomic::Ordering::Release);
-        // Fault notification must proceed even if IRQ disable is pending.
+        // Fault notification must proceed even if IRQ disable is pending or
+        // the port was already stopped before faulting.
         let _ = self.shutdown_port();
-        // SAFETY: the maintenance task is task context and publishes the
-        // faulted/stopped state before broadcasting to all poll waiters.
-        unsafe {
-            self.shared
-                .rx_source
-                .wake_all(IoEvents::ERR | IoEvents::HUP);
-            self.shared
-                .tx_source
-                .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-        }
+        self.shared
+            .rx_source
+            .notify_all(IoEvents::ERR | IoEvents::HUP);
+        self.shared
+            .tx_source
+            .notify_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
         self.shared.tx_progress.notify_all();
     }
 
@@ -510,9 +511,7 @@ impl SerialWorker {
         if published {
             self.shared.rx_progress.notify_all();
             self.shared.console_progress.notify_all();
-            // SAFETY: the worker Release-publishes ring entries before waking
-            // task-context waiters.
-            unsafe { self.shared.rx_source.wake(IoEvents::IN) };
+            self.shared.rx_source.notify(IoEvents::IN);
         }
 
         if path == RxPath::Port && source_drained {

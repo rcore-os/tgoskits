@@ -55,12 +55,11 @@ impl rdif_serial::UartPort for Port {
 #[test]
 fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
     let (runtime, mut worker, wire) = fixture();
-    let mut input = runtime
-        .shared
-        .rx_subscription
-        .lock_irqsave()
-        .take()
-        .unwrap();
+    for mask in [IoEvents::empty(), IoEvents::IN] {
+        assert!(runtime.poll_input(&mut Query::probe(mask)).is_empty());
+    }
+    let mut input = runtime.take_rx_subscription().unwrap();
+    assert!(runtime.take_rx_subscription().is_none());
     let (producer, consumer) = spsc::channel(4);
     worker.irq_rx = consumer;
     let mut irq = RuntimeIrqPublisher {
@@ -87,8 +86,15 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
             #[cfg(feature = "fault-injection")]
             false,
         );
+        assert_eq!(
+            runtime.poll_input(&mut Query::probe(IoEvents::IN)),
+            IoEvents::IN
+        );
+        assert_eq!(input.readiness(), IoEvents::IN);
         let mut chunk = [RxItem::default(); 4];
-        let count = input.drain(&mut chunk);
+        // This fixture drives both sides synchronously without a task runtime.
+        // Exclusive ownership lets us drain the real ring without a task lock.
+        let count = input.consumer.get_mut().as_mut().unwrap().drain(&mut chunk);
         for item in &chunk[..count] {
             match item {
                 RxItem::Byte { byte, .. } => received.push(*byte),
@@ -97,6 +103,11 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
         }
     }
     assert_eq!(received, b"virtual");
+    assert!(
+        runtime
+            .poll_input(&mut Query::probe(IoEvents::IN))
+            .is_empty()
+    );
     assert!(worker.pending_rx.is_none());
     assert!(worker.irq_rx.is_empty());
     assert!(wire.rx.lock().unwrap().is_empty());
@@ -137,6 +148,7 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         register_gate: Arc::new(UartRegisterGate::new(Emergency)),
         ingress: TxIngress::new(),
         log_mailbox: mailbox,
+        rx_observer: rx_input.observer(),
         rx_subscription: RawSpinLock::new(Some(rx_input)),
         log_subscription_gate: RawSpinLock::new(OrderedOutput::new(8)),
         log_subscription_active: AtomicBool::new(false),
@@ -145,8 +157,8 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         control: ControlQueue::new(),
         bridge: Arc::new(RuntimeIrqBridge::new()),
         stats: Arc::new(SerialStatsAtomic::new()),
-        rx_source: Arc::new(PollSet::new()),
-        tx_source: Arc::new(PollSet::new()),
+        rx_source: Arc::new(Source::new()),
+        tx_source: Arc::new(Source::new()),
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),
@@ -364,7 +376,7 @@ impl alloc::task::Wake for FlagWaker {
 
 #[test]
 fn task_output_tx_window_full_queue_irq_drain_and_wakes() {
-    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+    use axpoll::{IoEvents, Role};
 
     let (runtime, mut worker, wire) = fixture();
     let output = runtime.task_output();
@@ -392,9 +404,10 @@ fn task_output_tx_window_full_queue_irq_drain_and_wakes() {
 
     // Register a TX observer before the worker pops one frame on TX_SPACE IRQ.
     let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = core::task::Waker::from(flag.clone());
-    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-    unsafe { reg.register(tx_source.as_ref(), IoEvents::OUT) };
+    let waker = Arc::new(core::task::Waker::from(flag.clone()));
+    let _sub = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
     assert!(!flag.0.load(Ordering::Acquire));
 
     wire.room.store(64, Ordering::Relaxed);
@@ -428,7 +441,7 @@ fn task_output_tx_window_full_queue_irq_drain_and_wakes() {
 
 #[test]
 fn task_output_shared_console_wait_idle_and_reconfigure_serialize_and_wake() {
-    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+    use axpoll::{IoEvents, Role};
 
     let (runtime, mut worker, wire) = fixture();
     let output = runtime.task_output();
@@ -445,9 +458,10 @@ fn task_output_shared_console_wait_idle_and_reconfigure_serialize_and_wake() {
     // write_room() == 0, exposes room == 0 to try_with_tx_window, and arms a
     // wake on lock release.
     let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = core::task::Waker::from(flag.clone());
-    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-    unsafe { reg.register(tx_source.as_ref(), IoEvents::OUT) };
+    let waker = Arc::new(core::task::Waker::from(flag.clone()));
+    let _sub = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
 
     let held = output.lock_tty_output();
     assert_eq!(output.write_room(), 0);
@@ -490,9 +504,10 @@ fn task_output_shared_console_wait_idle_and_reconfigure_serialize_and_wake() {
     // Verify `SerialTaskOutput::reconfigure` publishes under `tty_output_lock`
     // and wakes TX observers upon releasing the lock.
     let flag2 = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker2 = core::task::Waker::from(flag2.clone());
-    let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker2);
-    unsafe { reg2.register(tx_source.as_ref(), IoEvents::OUT) };
+    let waker2 = Arc::new(core::task::Waker::from(flag2.clone()));
+    let _sub2 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker2)
+        .unwrap();
 
     let published = AtomicBool::new(false);
     output
@@ -508,7 +523,7 @@ fn task_output_shared_console_wait_idle_and_reconfigure_serialize_and_wake() {
 
 #[test]
 fn task_output_fault_broadcasts_all_waiters_and_rejects_empty_probe() {
-    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+    use axpoll::{IoEvents, Role};
 
     let (runtime, mut worker, _wire) = fixture();
     let output = runtime.task_output();
@@ -516,20 +531,22 @@ fn task_output_fault_broadcasts_all_waiters_and_rejects_empty_probe() {
 
     let w1 = Arc::new(FlagWaker(AtomicBool::new(false)));
     let w2 = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker1 = core::task::Waker::from(w1.clone());
-    let waker2 = core::task::Waker::from(w2.clone());
-    let mut reg1 = PollRegistrar::<SharedObserver>::new(&waker1);
-    let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker2);
-    unsafe {
-        reg1.register(
-            tx_source.as_ref(),
+    let waker1 = Arc::new(core::task::Waker::from(w1.clone()));
+    let waker2 = Arc::new(core::task::Waker::from(w2.clone()));
+    let _sub1 = tx_source
+        .subscribe(
             IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
-        );
-        reg2.register(
-            tx_source.as_ref(),
+            Role::Shared,
+            waker1,
+        )
+        .unwrap();
+    let _sub2 = tx_source
+        .subscribe(
             IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
-        );
-    }
+            Role::Shared,
+            waker2,
+        )
+        .unwrap();
 
     assert!(!output.is_faulted());
     assert!(output.write_room() > 0);
@@ -605,7 +622,7 @@ fn task_output_tx_window_unstarted_and_racing_ingress_exhaustion() {
 
 #[test]
 fn task_output_try_lock_contention_arms_wakeup_on_release() {
-    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+    use axpoll::{IoEvents, Role};
 
     let (handle, _worker, _wire) = fixture();
     let output = handle.task_output();
@@ -616,9 +633,10 @@ fn task_output_try_lock_contention_arms_wakeup_on_release() {
     let try_guard = output.try_lock_tty_output().expect("unlocked initially");
     assert_eq!(output.write_room(), 0);
     let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = core::task::Waker::from(obs.clone());
-    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-    unsafe { reg.register(source.as_ref(), IoEvents::OUT) };
+    let waker = Arc::new(core::task::Waker::from(obs.clone()));
+    let _sub = source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
 
     let room_while_contended = output.try_with_tx_window(|win| win.room()).unwrap();
     assert_eq!(room_while_contended, 0);
@@ -638,7 +656,7 @@ fn task_output_try_lock_contention_arms_wakeup_on_release() {
 
 #[test]
 fn task_output_write_room_only_poll_arms_wakeup_on_release() {
-    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+    use axpoll::{IoEvents, Role};
 
     let (handle, _worker, _wire) = fixture();
     let output = handle.task_output();
@@ -648,9 +666,10 @@ fn task_output_write_room_only_poll_arms_wakeup_on_release() {
 
     let try_guard = output.try_lock_tty_output().expect("unlocked initially");
     let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = core::task::Waker::from(obs.clone());
-    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-    unsafe { reg.register(source.as_ref(), IoEvents::OUT) };
+    let waker = Arc::new(core::task::Waker::from(obs.clone()));
+    let _sub = source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
 
     assert_eq!(output.write_room(), 0);
     assert!(

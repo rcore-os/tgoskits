@@ -104,8 +104,19 @@ async fn prepare_default_qemu_app_rootfs(
     let config = crate::image::config::ImageConfig::read_config(workspace_root, target_dir)?;
     let run = {
         let (base, _lock) =
-            rootfs::pull_locked_rootfs(workspace_root, arch, target, &config).await?;
-        create_default_app_rootfs_run(workspace_root, app, &base, rootfs_path)?
+            rootfs::pull_default_app_locked_rootfs(workspace_root, arch, target, &config).await?;
+        let run = create_default_app_rootfs_run(workspace_root, app, &base, rootfs_path)?;
+        // Cover cache hits where Storage reused an existing cached image without
+        // running the prepare callback. Refuse before the first offline write:
+        // the cached base is only reported here, never repaired or deleted.
+        rootfs::ensure_image_journal_recovered(&run.rootfs_path).with_context(|| {
+            format!(
+                "cached image {} copied to run copy {}",
+                base.display(),
+                run.rootfs_path.display()
+            )
+        })?;
+        run
     };
     // Both host prebuilds and guest-only apps need the selected mirror.
     rootfs::prepare_app_rootfs_image(workspace_root, &run.rootfs_path)?;

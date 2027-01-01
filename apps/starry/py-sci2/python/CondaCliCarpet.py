@@ -10,11 +10,13 @@
 # startup is heavy. To stay tractable we CONSOLIDATE: instead of one spawn per assertion,
 # a single rich `--json` invocation is PARSED for many assertions. Coverage (every
 # subcommand + every config/info/list field) is preserved; only the spawn COUNT drops.
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -61,10 +63,12 @@ def run(args, timeout=300):
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
-def run_split(args, timeout=300, *, keep_timeout_output=False):
+def run_split(args, timeout=300, *, keep_timeout_output=False, pkg_cache_dir=None):
     # separate stdout/stderr so JSON parsers only see stdout
     env = dict(os.environ)
     env.setdefault("CONDA_ALWAYS_YES", "1")
+    if pkg_cache_dir is not None:
+        env["CONDA_PKGS_DIRS"] = pkg_cache_dir
     try:
         r = subprocess.run([CONDA] + args, capture_output=True, text=True, env=env, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -361,12 +365,46 @@ chk(_rmj is not None or "PackagesNotFound" in serr or "not installed" in (sout +
 # ============================================================================
 # 8. conda clean  --  offline dry-run (deletes nothing) (1 spawn)
 # ============================================================================
-_clean_start = time.monotonic()
-rc, sout, serr = run_split(["clean", "--all", "--dry-run", "--json"], keep_timeout_output=True)
-_clean_seconds = time.monotonic() - _clean_start
-_clean = loadjson(sout)
-_clean_ok = (rc == 0 and isinstance(_clean, dict) and _clean.get("success") is True
-             and not ({"error", "exception_name", "exception_type"} & _clean.keys()))
+# Isolate the cache so Conda cannot scan an existing cache of arbitrary size.
+with tempfile.TemporaryDirectory(prefix="conda-clean-") as _cache:
+    _archive_name = "conda-clean-probe-1.0.0-0.tar.bz2"
+    _archive = os.path.join(_cache, _archive_name)
+    _index = json.dumps(
+        {
+            "name": "conda-clean-probe",
+            "version": "1.0.0",
+            "build": "0",
+            "build_number": 0,
+            "depends": [],
+        }
+    ).encode("utf-8")
+    with tarfile.open(_archive, "w:bz2") as _tar:
+        for _name, _data in (("info/index.json", _index), ("info/files", b"")):
+            _info = tarfile.TarInfo(_name)
+            _info.size = len(_data)
+            _tar.addfile(_info, io.BytesIO(_data))
+    with open(os.path.join(_cache, "urls.txt"), "w", encoding="utf-8"):
+        pass
+    _started = time.monotonic()
+    rc, sout, serr = run_split(
+        ["clean", "--all", "--dry-run", "--json"], keep_timeout_output=True, pkg_cache_dir=_cache
+    )
+    _clean_seconds = time.monotonic() - _started
+    _clean = loadjson(sout)
+    _tarballs = _clean.get("tarballs") if isinstance(_clean, dict) else None
+    _pkgs_dirs = _tarballs.get("pkgs_dirs") if isinstance(_tarballs, dict) else None
+    _files = _pkgs_dirs.get(_cache) if isinstance(_pkgs_dirs, dict) else None
+    _clean_ok = (
+        type(rc) is int
+        and rc == 0
+        and isinstance(_clean, dict)
+        and _clean.get("success") is True
+        and not any(k in _clean for k in ("error", "exception_name", "exception_type"))
+        and isinstance(_files, list)
+        and all(isinstance(x, str) for x in _files)
+        and _archive_name in _files
+        and os.path.isfile(_archive)
+    )
 _clean_label = "conda clean --all --dry-run --json machine-readable dict"
 if not _clean_ok:
     # The outer harness forwards FAIL lines, but not their following lines.

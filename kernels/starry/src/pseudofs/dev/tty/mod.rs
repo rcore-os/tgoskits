@@ -18,11 +18,11 @@ use alloc::{
 use core::{
     any::Any,
     ops::Deref,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness, Source};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
@@ -109,12 +109,12 @@ pub struct Tty<R, W> {
     this: Weak<Self>,
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
+    input_source: Arc<Source>,
     writer: W,
     write_lock: Mutex<()>,
     active_write_session: AtomicU64,
     is_ptm: bool,
     origin: TtyOrigin,
-    open_count: AtomicUsize,
     binding: RawSpinLock<Option<Weak<dyn Any + Send + Sync>>>,
 }
 
@@ -122,17 +122,17 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
     fn new(terminal: Arc<Terminal>, origin: TtyOrigin, config: TtyConfig<R, W>) -> Arc<Self> {
         let writer = config.writer.clone();
         let is_ptm = matches!(&config.process_mode, ProcessMode::Passive(_));
-        let ldisc = Mutex::new(LineDiscipline::new(terminal.clone(), config));
+        let ldisc = LineDiscipline::new(terminal.clone(), config);
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             terminal,
-            ldisc,
+            input_source: ldisc.rx_poll_source(),
+            ldisc: Mutex::new(ldisc),
             writer,
             write_lock: Mutex::new(()),
             active_write_session: AtomicU64::new(TxWriteSession::ANY.to_raw()),
             is_ptm,
             origin,
-            open_count: AtomicUsize::new(0),
             binding: RawSpinLock::new(None),
         })
     }
@@ -272,12 +272,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
-        // The writer accounts for the open before the count moves: a pty refuses
-        // an open whose peer is already gone, and a refused open must not count.
+        // The PTY link owns both endpoints' counts and the last-close transition.
         self.writer.opened().map_err(VfsError::from)?;
-        self.open_count.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = self.writer.open() {
-            self.open_count.fetch_sub(1, Ordering::AcqRel);
             self.writer.closing();
             return Err(error.into());
         }
@@ -286,18 +283,6 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn close(&self, _exclusive: bool) {
         self.writer.closing();
-        // On the last fd close, notify the writer side so the peer reader can
-        // observe POLLHUP / EOF. Without this, a PTY master/slave close never
-        // wakes the peer and poll()/read() hang.
-        if self
-            .open_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok_and(|old| old == 1)
-        {
-            self.writer.close();
-        }
     }
 
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -316,7 +301,15 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     buf[0] = status;
                     Ok(1)
                 }
-                None => ldisc.read(buf).map_err(VfsError::from),
+                None => {
+                    let read = ldisc.read(buf).map_err(VfsError::from)?;
+                    if read != 0 {
+                        let worker = ldisc.worker_source();
+                        drop(ldisc);
+                        worker.notify(IoEvents::OUT);
+                    }
+                    Ok(read)
+                }
             }
         } else {
             Err(VfsError::WouldBlock)
@@ -359,7 +352,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
@@ -374,7 +372,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TIOCGPGRP => {
                     let foreground = self
@@ -452,10 +455,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         _ => return Err(StarryError::InvalidInput),
                     };
                     if wake_tx && let Some(source) = self.writer.tx_poll_source() {
-                        // SAFETY: Neither `ldisc` nor any backend output lock
-                        // is held, satisfying `PollSet::wake`'s re-entrancy
-                        // safety contract.
-                        unsafe { source.wake(IoEvents::OUT) };
+                        source.notify(IoEvents::OUT);
                     }
                 }
                 TIOCPKT => {
@@ -541,10 +541,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             }
             Ok(0)
         };
-        operation().map_err(VfsError::from)
+        let result = operation();
+        self.writer.publish_pending();
+        result.map_err(VfsError::from)
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -654,7 +656,7 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
         {
             // `write_lock` has already been released; wake `poll`/`epoll`
             // observers that saw `!OUT` while another write held the lock.
-            unsafe { source.wake(IoEvents::OUT) };
+            source.notify(IoEvents::OUT);
         }
     }
 }
@@ -695,9 +697,25 @@ fn apply_termios_update<W: TtyWrite>(
     Ok(())
 }
 
-impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
-    fn poll(&self) -> IoEvents {
-        let mut events = self.terminal.job_control.poll();
+impl<R: TtyRead, W: TtyWrite> Readiness for Tty<R, W> {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(
+            &self.input_source,
+            IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR,
+        );
+        if let Some(tx_source) = self.writer.tx_poll_source() {
+            // Register TX waiters non-exclusively (matching Linux `n_tty_write`'s
+            // shared `write_wait` queue) so a wake is never lost if one woken
+            // waiter needs 2 bytes under `OPOST|ONLCR` or is cancelled by signal.
+            q.watch_shared(&tx_source, IoEvents::OUT);
+        }
+        let foreground = self.is_ptm
+            || self
+                .terminal
+                .job_control
+                .poll_ready(q)
+                .contains(IoEvents::IN);
+        let mut events = self.ldisc.lock().input_events(foreground);
         // Match Linux `n_tty_poll()` (`tty_write_room() > 0 && !tty_is_writelocked()`):
         // suppress `OUT` while a staged write holds `write_lock` so an event loop
         // polling `POLLOUT` does not busy-spin on `EAGAIN` (for example when a
@@ -707,9 +725,6 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
             IoEvents::OUT,
             self.writer.poll_write() && !self.write_lock.is_locked(),
         );
-        if self.is_ptm || events.contains(IoEvents::IN) {
-            events.set(IoEvents::IN, self.ldisc.lock().poll_read());
-        }
         if self
             .writer
             .packet_mode()
@@ -726,74 +741,6 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         events
     }
 
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if !self.is_ptm {
-            // SAFETY: Caller upholds `Pollable::register_shared`'s task/deferred-context
-            // precondition; no TTY lock is held across registration.
-            unsafe { self.terminal.job_control.register_shared(sink, events) };
-        }
-        let rx_events = events & (IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR);
-        if !rx_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // SAFETY: Caller upholds task/deferred-context registration; `ldisc` lock
-            // has been released, `source` is an `Arc<PollSet>` owned by the TTY reader,
-            // and readiness is recomputed by `Tty::poll()` after wakeup.
-            unsafe { sink.register_shared(&source, rx_events | IoEvents::HUP | IoEvents::ERR) };
-        }
-        let tx_events = events & (IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
-        if !tx_events.is_empty()
-            && let Some(source) = self.writer.tx_poll_source()
-        {
-            // SAFETY: Caller upholds task/deferred-context registration; no TTY lock is
-            // held, `source` is an `Arc<PollSet>` owned by the TTY writer, and readiness
-            // is recomputed by `Tty::poll()` after wakeup.
-            unsafe { sink.register_shared(&source, tx_events | IoEvents::HUP | IoEvents::ERR) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if !self.is_ptm {
-            // SAFETY: Caller upholds `Pollable::register_exclusive`'s task/deferred-context
-            // precondition; no TTY lock is held across registration.
-            unsafe {
-                self.terminal
-                    .job_control
-                    .register_shared(sink.as_shared(), events)
-            };
-        }
-        let rx_events = events & (IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR);
-        if !rx_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // SAFETY: Caller upholds task/deferred-context registration; `ldisc` lock
-            // has been released, `source` is an `Arc<PollSet>` owned by the TTY reader,
-            // and readiness is recomputed by `Tty::poll()` after wakeup.
-            unsafe { sink.register_exclusive(&source, rx_events | IoEvents::HUP | IoEvents::ERR) };
-        }
-        let tx_events = events & (IoEvents::OUT | IoEvents::HUP | IoEvents::ERR);
-        if !tx_events.is_empty()
-            && let Some(source) = self.writer.tx_poll_source()
-        {
-            // Register TX waiters non-exclusively (matching Linux `n_tty_write`'s
-            // shared `write_wait` queue) so a wake is never lost if one woken
-            // waiter needs 2 bytes under `OPOST|ONLCR` or is cancelled by signal.
-            //
-            // SAFETY: Caller upholds task/deferred-context registration; no TTY lock is
-            // held, `source` is an `Arc<PollSet>` owned by the TTY writer, and readiness
-            // is recomputed by `Tty::poll()` after wakeup.
-            unsafe {
-                sink.as_shared()
-                    .register_shared(&source, tx_events | IoEvents::HUP | IoEvents::ERR)
-            };
-        }
-    }
 }
 
 pub struct CurrentTty;

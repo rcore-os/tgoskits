@@ -12,8 +12,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::any::Any;
 
 use ax_sync::Mutex;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 
 use super::{
     allocator::VbMemOps,
@@ -38,7 +37,7 @@ pub(crate) struct VbPoolInner {
 /// `ready_queue` 存放 `Ready`/`Active` 缓冲索引，`done_queue` 存放 `Done`/`Error`。
 pub struct VbPool<M: VbMemOps> {
     pub(crate) state: Mutex<VbPoolInner>,
-    pub(crate) poll_set: Arc<PollSet>,
+    pub(crate) poll_set: Arc<Source>,
     allocator: M,
     monotonic_nanos: fn() -> u64,
     min_buffers: u32,
@@ -64,7 +63,7 @@ impl<M: VbMemOps> VbPool<M> {
             }),
             allocator: alloc,
             monotonic_nanos,
-            poll_set: Arc::new(PollSet::new()),
+            poll_set: Arc::new(Source::new()),
             min_buffers,
             max_buffers,
         }
@@ -108,9 +107,9 @@ impl<M: VbMemOps> VbPool<M> {
     }
 
     // ── poll ───────────────────────────────────────────────────────
-    /// Returns the poll set notified when buffers complete or stream errors
+    /// Returns the readiness source notified when buffers complete or stream errors
     /// occur.
-    pub fn vb_poll_set(&self) -> &Arc<PollSet> {
+    pub fn vb_poll_set(&self) -> &Arc<Source> {
         &self.poll_set
     }
 
@@ -133,7 +132,7 @@ impl<M: VbMemOps> VbPool<M> {
     /// Signal an error while preserving ownership of every live frame lease.
     pub fn set_error(&self) {
         self.state.lock().error = true;
-        unsafe { self.poll_set.wake(IoEvents::ERR) };
+        self.poll_set.notify_all(IoEvents::ERR);
     }
 
     // ── 驱动侧：VbPoolLease ─────────────────────────────────────────────
@@ -194,7 +193,7 @@ impl<M: VbMemOps> VbPool<M> {
         inner.buffers[frame.buffer_index as usize].sequence = inner.sequence;
         inner.done_queue.push_back(frame.buffer_index);
         drop(inner);
-        unsafe { self.poll_set.wake(IoEvents::IN | IoEvents::ERR) };
+        self.poll_set.notify(IoEvents::IN | IoEvents::ERR);
     }
 }
 
@@ -340,6 +339,13 @@ impl<M: VbMemOps> VbPool<M> {
     /// Invalidates outstanding leases, clears any recorded stream error, and
     /// wakes pollers so pending operations observe the stopped state.
     pub fn streamoff(&self) {
+        self.reset_stream();
+        self.poll_set.notify_all(IoEvents::IN | IoEvents::ERR);
+    }
+
+    /// Reset under a driver lock. The device must broadcast the stop after
+    /// releasing its driver and session locks.
+    pub fn reset_stream(&self) {
         let mut inner = self.state.lock();
         inner.generation = inner.generation.wrapping_add(1);
         for vb in &mut inner.buffers {
@@ -351,8 +357,6 @@ impl<M: VbMemOps> VbPool<M> {
         inner.error = false;
         inner.ready_queue.clear();
         inner.done_queue.clear();
-        drop(inner);
-        unsafe { self.poll_set.wake(IoEvents::IN | IoEvents::ERR) };
     }
 
     /// Returns a copy of the metadata for buffer `index`, if it exists.

@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 
 use ax_net::{InterfaceKind, TunShared};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Notify, Readiness, Receipt, Role, Source, Subscription};
 use bytemuck::{Pod, Zeroable};
 use linux_raw_sys::general::{CAP_NET_ADMIN, O_EXCL};
 
@@ -81,7 +81,28 @@ struct Attachment {
 
 pub(super) struct TunFile {
     network: NetNamespaceView,
-    attachment: RawSpinLock<Option<Attachment>>,
+    attachment: RawSpinLock<Option<(Attachment, Subscription)>>,
+    ready: Arc<TunReady>,
+}
+
+// A file may already be watched when TUNSETIFF installs the queue.
+struct TunReady(Source);
+
+impl Notify for TunReady {
+    fn notify(&self, mut events: IoEvents, sync: bool) -> Receipt {
+        if events.contains(IoEvents::IN) {
+            events |= IoEvents::RDNORM;
+        }
+        if events.contains(IoEvents::OUT) {
+            events |= IoEvents::WRNORM;
+        }
+        if sync {
+            self.0.notify_sync(events);
+        } else {
+            self.0.notify(events);
+        }
+        Receipt::Delivered
+    }
 }
 
 /// The inode names a clone device; attachments belong to its open descriptions.
@@ -117,6 +138,7 @@ impl TunFile {
         Self {
             network: NetNamespaceView::current(),
             attachment: RawSpinLock::new(None),
+            ready: Arc::new(TunReady(Source::new())),
         }
     }
 
@@ -124,7 +146,8 @@ impl TunFile {
         // Linux answers EBADFD, which the VFS error set cannot express.
         self.attachment
             .lock_irqsave()
-            .clone()
+            .as_ref()
+            .map(|(attachment, _)| attachment.clone())
             .ok_or(VfsError::BadFileDescriptor)
     }
 
@@ -138,9 +161,24 @@ impl TunFile {
             return Err(VfsError::OperationNotSupported);
         }
         let attachment = attach(current, &self.network, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
-        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let Some(interface) = ax_net::tun_interface(&attachment.shared) else {
+            detach(&attachment.shared);
+            return Err(VfsError::NoSuchDevice);
+        };
         set_ifreq_name(&mut ifr, &interface.name);
-        *self.attachment.lock_irqsave() = Some(attachment);
+        let Ok(link) = attachment.shared.readers().subscribe(
+            IoEvents::all(),
+            Role::Shared,
+            self.ready.clone(),
+        ) else {
+            detach(&attachment.shared);
+            return Err(VfsError::NoMemory);
+        };
+        *self.attachment.lock_irqsave() = Some((attachment, link));
+        drop(_control);
+        self.ready
+            .0
+            .notify_all(IoEvents::IN | IoEvents::RDNORM | IoEvents::OUT | IoEvents::WRNORM);
         // As in Linux, a fault while copying the name back keeps the attachment.
         UserPtr::<Ifreq>::from(arg).write(current, ifr)?;
         Ok(0)
@@ -227,6 +265,14 @@ fn attach(
         kind,
         features: flags & TUN_FEATURES,
     })
+}
+
+fn detach(shared: &Arc<TunShared>) {
+    shared.detach();
+    if !shared.is_persistent() {
+        shared.mark_dying();
+        ax_net::destroy_tun(shared);
+    }
 }
 
 /// The name `__tun_chr_ioctl` sees after terminating it at `IFNAMSIZ - 1`.
@@ -332,7 +378,7 @@ impl DeviceDriver for TunFile {
         }
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -342,20 +388,19 @@ impl DeviceDriver for TunFile {
 
     fn close(&self, _exclusive: bool) {
         let _control = TUN_CONTROL.lock();
-        let Some(attachment) = self.attachment.lock_irqsave().take() else {
+        let Some((attachment, link)) = self.attachment.lock_irqsave().take() else {
             return;
         };
-        let shared = attachment.shared;
-        shared.detach();
-        if !shared.is_persistent() {
-            shared.mark_dying();
-            ax_net::destroy_tun(&shared);
-        }
+        detach(&attachment.shared);
+        drop(_control);
+        drop(link);
+        self.ready.0.notify_all(IoEvents::ERR);
     }
 }
 
-impl Pollable for TunFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for TunFile {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&self.ready.0, IoEvents::all());
         let Ok(attachment) = self.attached() else {
             return IoEvents::ERR;
         };
@@ -363,24 +408,6 @@ impl Pollable for TunFile {
         events.set(IoEvents::IN | IoEvents::RDNORM, attachment.shared.has_tx());
         events.set(IoEvents::OUT | IoEvents::WRNORM, attachment.shared.is_up());
         events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        let Ok(attachment) = self.attached() else {
-            return;
-        };
-        let wanted = events & (IoEvents::IN | IoEvents::OUT);
-        if wanted.is_empty() {
-            return;
-        }
-        // One poll set for both directions, like the socket wait queue Linux
-        // tun_chr_poll() parks every poller on.
-        let readers = attachment.shared.readers();
-        unsafe { sink.register_shared(readers, wanted) };
-        if attachment.shared.has_tx() {
-            // SAFETY: the queued frame is published and no lock is held.
-            unsafe { readers.wake(IoEvents::IN) };
-        }
     }
 }
 

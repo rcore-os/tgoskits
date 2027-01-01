@@ -5,6 +5,7 @@ pub(super) fn apply_axtest_qemu_markers(qemu: &mut QemuConfig) {
     ensure_regex(&mut qemu.fail_regex, AXTEST_SUITE_FAIL);
     ensure_regex(&mut qemu.fail_regex, AXTEST_CASE_FAIL);
     require_final_suite_gate(&mut qemu.shell_check_steps);
+    ensure_qemu_no_reboot(qemu);
 }
 
 pub(super) fn suite_gate_regex() -> String {
@@ -54,6 +55,30 @@ pub(super) fn apply_ktest_timeout(qemu: &mut QemuConfig, runtime: KtestRuntime, 
         (KtestRuntime::Starry | KtestRuntime::Axvisor, true) => 360,
         (KtestRuntime::Board, _) => return,
     });
+}
+
+pub(super) fn ensure_qemu_no_reboot(qemu: &mut QemuConfig) {
+    if has_qemu_reboot_policy(&qemu.args) {
+        return;
+    }
+    qemu.args.push("-no-reboot".to_string());
+}
+
+fn has_qemu_reboot_policy(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-no-reboot" {
+            return true;
+        }
+        if arg == "-action"
+            && iter
+                .next()
+                .is_some_and(|value| value.split(',').any(|item| item.starts_with("reboot=")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn ensure_regex(regexes: &mut Vec<String>, regex: &str) {

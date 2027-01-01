@@ -13,8 +13,7 @@ use std::{
 use ax_fs_ng::file::{StagedWritePolicy, write_staged};
 use ax_io::{IoBuf, Read};
 use axfs_ng_vfs::VfsError;
-use axpoll::{IoEvents, PollRegistrar, SharedObserver};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Role, Source};
 
 use super::super::{
     ProcessMode, Terminal, Tty, TtyConfig, UsbSerialBackendState, UsbSerialPortProvider,
@@ -458,7 +457,7 @@ pub(super) fn staged_user_write(tty: &UsbSerialTtyDriver, payload: &[u8]) -> Sta
 /// waiting until the observer is woken before retrying.
 pub(super) fn run_staged_write_with_retry_barrier(
     tty: Arc<UsbSerialTtyDriver>,
-    tx_source: Arc<PollSet>,
+    tx_source: Arc<Source>,
     payload: Vec<u8>,
     retry_gate: Arc<TestGate>,
 ) -> StarryResult<usize> {
@@ -478,14 +477,14 @@ pub(super) fn run_staged_write_with_retry_barrier(
                     Ok(n) => return Ok(n),
                     Err(VfsError::WouldBlock) => {
                         let woke = FlagWaker::new();
-                        let waker = core::task::Waker::from(woke.clone());
-                        let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
-                        unsafe {
-                            reg.register(
-                                tx_source.as_ref(),
+                        let waker = Arc::new(core::task::Waker::from(woke.clone()));
+                        let _sub = tx_source
+                            .subscribe(
                                 IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
-                            );
-                        }
+                                Role::Shared,
+                                waker,
+                            )
+                            .unwrap();
                         if !barrier_used {
                             barrier_used = true;
                             retry_gate.arrive_and_wait();

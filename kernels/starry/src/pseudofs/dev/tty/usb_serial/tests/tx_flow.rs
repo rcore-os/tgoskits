@@ -10,7 +10,7 @@ use std::thread;
 
 use ax_fs_ng::file::{StagedWritePolicy, write_staged};
 use axfs_ng_vfs::VfsError;
-use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+use axpoll::{IoEvents, Role};
 
 use super::fixture::{
     BulkOutAction, FakeBlockingSession, FlagWaker, SequenceProvider, SliceSrc, StdThreadSpawner,
@@ -98,20 +98,22 @@ fn usb_fail_after_two_256b_chunks_preserves_accepted_count_and_wakes_all_waiters
     let tx_source = writer.tx_poll_source().unwrap();
     let obs1 = FlagWaker::new();
     let obs2 = FlagWaker::new();
-    let w1 = core::task::Waker::from(obs1.clone());
-    let w2 = core::task::Waker::from(obs2.clone());
-    let mut r1 = PollRegistrar::<SharedObserver>::new(&w1);
-    let mut r2 = PollRegistrar::<SharedObserver>::new(&w2);
-    unsafe {
-        r1.register(
-            tx_source.as_ref(),
+    let w1 = Arc::new(core::task::Waker::from(obs1.clone()));
+    let w2 = Arc::new(core::task::Waker::from(obs2.clone()));
+    let _s1 = tx_source
+        .subscribe(
             IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
-        );
-        r2.register(
-            tx_source.as_ref(),
+            Role::Shared,
+            w1,
+        )
+        .unwrap();
+    let _s2 = tx_source
+        .subscribe(
             IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
-        );
-    }
+            Role::Shared,
+            w2,
+        )
+        .unwrap();
 
     let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
     let mut src = SliceSrc {
@@ -155,14 +157,14 @@ fn usb_zero_transfer_triggers_fault_and_wakes_all_waiters() {
 
     let tx_source = writer.tx_poll_source().unwrap();
     let obs = FlagWaker::new();
-    let w = core::task::Waker::from(obs.clone());
-    let mut reg = PollRegistrar::<SharedObserver>::new(&w);
-    unsafe {
-        reg.register(
-            tx_source.as_ref(),
+    let w = Arc::new(core::task::Waker::from(obs.clone()));
+    let _sub = tx_source
+        .subscribe(
             IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
-        );
-    }
+            Role::Shared,
+            w,
+        )
+        .unwrap();
 
     assert_eq!(write_tty_output(&writer, None, b"hello").unwrap(), 5);
     wait_until(|| writer.tx_faulted(), "zero transfer must publish fault");
@@ -303,9 +305,10 @@ fn usb_flush_and_reconfigure_serialize_with_in_flight_and_pause_queue() {
     ));
     let tx_source = writer.tx_poll_source().unwrap();
     let resume_obs = FlagWaker::new();
-    let resume_w = core::task::Waker::from(resume_obs.clone());
-    let mut resume_reg = PollRegistrar::<SharedObserver>::new(&resume_w);
-    unsafe { resume_reg.register(tx_source.as_ref(), IoEvents::OUT) };
+    let resume_w = Arc::new(core::task::Waker::from(resume_obs.clone()));
+    let _resume_sub = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, resume_w)
+        .unwrap();
 
     session.set_blocked(false);
     reconf_thread.join().unwrap().unwrap();

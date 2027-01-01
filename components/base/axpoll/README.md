@@ -13,89 +13,47 @@
 
 English | [中文](README_CN.md)
 
-# Introduction
+# Readiness queries and subscriptions
 
-`axpoll` is the pure `no_std` readiness API used by TGOSKits. It defines event
-bits, readiness sources, owned registration leases, and typed shared-observer
-and exclusive-consumer registration. It deliberately does not own a wait queue,
-scheduler, lock implementation, or hard-IRQ wake path.
-
-Use [`axpoll-set`](../axpoll-set) when a task/deferred-context registration queue
-with Linux waitqueue selection semantics is required. An OS runtime composes
-that queue with its task blocking and IRQ-to-task delivery mechanisms; VFS and
-device interfaces continue to depend only on this crate's readiness contracts.
-
-## Quick Start
-
-### Installation
-
-Add this crate to your `Cargo.toml`:
-
-```toml
-[dependencies]
-axpoll = "0.5.4"
-```
-
-### Run Check and Test
-
-```bash
-# Enter the crate directory
-cd components/base/axpoll
-
-# Format code
-cargo fmt --all
-
-# Run clippy
-cargo clippy --all-targets --all-features
-
-# Run tests
-cargo test --all-features
-
-# Build documentation
-cargo doc --no-deps
-```
-
-## Integration
-
-### Example contract
+`axpoll` is a `no_std` + `alloc` library. A `Readiness` implementation registers
+stable sources **before** inspecting the state it owns. `readiness()` is a
+snapshot; `Query::observe` additionally collects cancellable subscriptions.
+Keep the returned leases until the wait or watch ends. Check `Query::finish`
+and release partial registrations on failure. Always revalidate a notification:
+it is not evidence that an operation will still succeed.
 
 ```rust
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness, Source};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-struct ReadableObject;
+struct Input {
+    changed: Source,
+    available: AtomicBool,
+}
 
-impl Pollable for ReadableObject {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN
+impl Readiness for Input {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.changed, IoEvents::IN);
+        if self.available.load(Ordering::Acquire) {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
     }
+}
 
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-        // A stateful source registers an owned lease in task/deferred context.
+impl Input {
+    fn publish(&self) {
+        self.available.store(true, Ordering::Release);
+        self.changed.notify(IoEvents::IN);
     }
 }
 ```
 
-### Documentation
+A `Source` notifies shared observers, competing observers and direct consumers
+with separate budgets. Publish state first, drop producer locks, then notify in
+task or deferred context. Do not dispatch callbacks in hard IRQ context. The
+runtime supplies `ax-sync` lock providers, parking and clocks. `mux::ReadyQueue`
+holds candidate identities, not file references or cached results.
 
-Generate and view API documentation:
-
-```bash
-cargo doc --no-deps --open
-```
-
-Online documentation: [docs.rs/axpoll](https://docs.rs/axpoll)
-
-# Contributing
-
-1. Fork the repository and create a branch
-2. Run local format and checks
-3. Run local tests relevant to this crate
-4. Submit a PR and ensure CI passes
-
-# License
-
-Licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) for details.
+See the [design and migration notes](../../../docs/design/axpoll-linux-waitqueue.md).

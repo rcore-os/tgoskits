@@ -1,0 +1,31 @@
+# Exercise the same admitted virt/PLIC platform with one unbound function.
+# The 1b36:0005 test driver is only registered with arm-smmu-v3.
+qemu_preflight = ["python3", "-I", "tests/system/starry/qemu/verify_host.py", "--unbound-pci"]
+args = [
+    "-no-user-config", "-nodefaults",
+    "-machine", "virt,aia=none,acpi=off",
+    "-accel", "tcg",
+    "-cpu", "rv64",
+    "-smp", "cpus=1,maxcpus=1",
+    "-m", "512M",
+    "-display", "none",
+    "-monitor", "none",
+    "-serial", "stdio",
+    "-nic", "none",
+    "-no-reboot",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-bios", "@firmware@",
+    "-device", "pci-testdev",
+]
+uefi = false
+to_bin = true
+cmdline = "root=/dev/nvme0n1 rw kexec console=ttyS0"
+shell_check_steps = [
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/kexec-abi --unsupported", success_regex = ["(?m)^KEXEC_ABI_UNSUPPORTED_PASSED\\s*$"], timeout = 180 },
+]
+fail_regex = ["KEXEC_ABI_FAILED", "(?i)panic", "(?m)^lockdep fatal violation\\s*$"]
+timeout = 300
+
+[axbuild]
+requires = ["../kexec-abi/c/src/main.c", "../kexec-abi/c/tools/make_target.py"]

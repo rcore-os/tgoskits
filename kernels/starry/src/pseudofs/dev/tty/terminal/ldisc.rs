@@ -1,13 +1,16 @@
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
-    future::poll_fn,
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
 };
 
-use axpoll::{ExclusiveConsumer, IoEvents, PollRegistrar};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use linux_raw_sys::general::{
     ECHOCTL, ECHOK, ICRNL, IGNCR, ISIG, ONLCR, OPOST, VEOF, VERASE, VKILL, VMIN, VTIME,
 };
@@ -21,7 +24,10 @@ use crate::{
     StarryError, StarryResult,
     signal::SignalInfo,
     sync::Mutex,
-    task::{future::block_on, send_signal_to_process_group},
+    task::{
+        future::{block_on, try_poll_shared},
+        send_signal_to_process_group,
+    },
 };
 
 const BUF_SIZE: usize = 4096;
@@ -35,14 +41,14 @@ pub enum ProcessMode {
     /// Spawns task for processing inputs, relying on an external event source
     /// to wake it up.
     InterruptDriven {
-        input: Arc<PollSet>,
-        output: Option<Arc<PollSet>>,
+        input: Arc<Source>,
+        output: Option<Arc<Source>>,
     },
     /// Do not process inputs.
     ///
     /// This is only used by the master side of pseudo tty. The argument is the
-    /// [`PollSet`] for incoming data.
-    Passive(Arc<PollSet>),
+    /// [`Source`] for incoming data.
+    Passive(Arc<Source>),
 }
 
 pub struct TtyConfig<R, W> {
@@ -73,8 +79,8 @@ pub trait TtyRead: Send + Sync + 'static {
     fn discard_input(&mut self) -> StarryResult<()>;
 
     /// Whether the writer peer has been fully closed (last fd dropped).
-    /// Default: never closed. Lets a Passive reader report hangup
-    /// (POLLHUP / read EOF) once the writer side is gone.
+    /// A passive master can observe a later reopen. An interrupt-driven
+    /// reader reports closure only when its input stream ends permanently.
     fn closed(&self) -> bool {
         false
     }
@@ -176,12 +182,8 @@ pub trait TtyWrite: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Called for every close of this side, before the last-close [`Self::close`].
+    /// Account for each close and publish the last-close transition.
     fn closing(&self) {}
-
-    /// Called when the last fd referencing this writer side is closed, so the
-    /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
-    fn close(&self) {}
 
     /// Captures the backend's current write-session identity before waiting on
     /// `Tty::write_lock`; the captured snapshot is published only after
@@ -231,16 +233,17 @@ pub trait TtyWrite: Send + Sync + 'static {
         true
     }
 
-    /// Poll source notified whenever output buffer space is released (including
-    /// `1 -> 2` transitions needed by `OPOST | ONLCR` newline writers), output
-    /// is flushed, reconfigure resumes, `termios` relaxes newline width,
-    /// `Tty::write_lock` unlocks, or a terminal close/fault occurs.
-    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+    /// Readiness source notified whenever output buffer space is released
+    /// (including `1 -> 2` transitions needed by `OPOST | ONLCR` newline
+    /// writers), output is flushed, reconfigure resumes, `termios` relaxes
+    /// newline width, `Tty::write_lock` unlocks, or a terminal close/fault
+    /// occurs.
+    fn tx_poll_source(&self) -> Option<Arc<Source>> {
         None
     }
 
     /// Returns whether the peer end of this terminal has closed (Linux
-    /// `TTY_OTHER_CLOSED`), so `Tty::poll()` reports `IoEvents::HUP`.
+    /// `TTY_OTHER_CLOSED`), so `Tty::poll_ready()` reports `IoEvents::HUP`.
     fn peer_closed(&self) -> bool {
         false
     }
@@ -255,10 +258,12 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// byte count (for example disabling `OPOST | ONLCR` from 2 bytes to 1).
     fn notify_output_threshold_relaxed(&self) {
         if let Some(source) = self.tx_poll_source() {
-            // SAFETY: called after termios publication released backend locks.
-            unsafe { source.wake(IoEvents::OUT) };
+            source.notify(IoEvents::OUT);
         }
     }
+
+    /// Publish peer events after the input or ioctl locks have been released.
+    fn publish_pending(&self) {}
 
     fn flush_echo_before_input(&self) -> bool {
         false
@@ -646,19 +651,17 @@ struct EchoQueue<W> {
     writer: W,
     segments: VecDeque<EchoSegment>,
     total_bytes: usize,
-    wake_source: Arc<PollSet>,
     dropped: usize,
     #[cfg(all(test, not(axtest), feature = "usb"))]
     before_submit: Option<EchoSubmitHook>,
 }
 
 impl<W: TtyWrite> EchoQueue<W> {
-    fn new(writer: W, wake_source: Arc<PollSet>) -> Self {
+    fn new(writer: W) -> Self {
         Self {
             writer,
             segments: VecDeque::new(),
             total_bytes: 0,
-            wake_source,
             dropped: 0,
             #[cfg(all(test, not(axtest), feature = "usb"))]
             before_submit: None,
@@ -700,7 +703,6 @@ impl<W: TtyWrite> EchoQueue<W> {
         if queued < bytes.len() {
             self.dropped += bytes.len() - queued;
         }
-        unsafe { self.wake_source.wake(IoEvents::OUT) };
     }
 
     fn max_sync_bytes(&self) -> usize {
@@ -829,75 +831,40 @@ impl<R: TtyRead> SimpleReader<R> {
 
 enum Processor<R, W> {
     InterruptDriven(Arc<Mutex<InputReader<R, W>>>),
-    Passive(Box<SimpleReader<R>>, Arc<PollSet>),
+    Passive(Box<SimpleReader<R>>, Arc<Source>),
 }
 
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
-    input_ready: Arc<PollSet>,
-    worker_source: Arc<PollSet>,
+    input_ready: Arc<Source>,
+    worker_source: Arc<Source>,
+    input_ended: Arc<AtomicBool>,
     eof_ready: Arc<AtomicBool>,
     processor: Processor<R, W>,
 }
 
-impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
-    fn drive_input_locked(reader: &mut InputReader<R, W>, input_ready: &PollSet) -> bool {
-        let mut progressed = false;
-        progressed |= reader.echo.drain_available();
-        while reader.drain_source_into_line_buffer() {
-            progressed = true;
-            reader.echo.drain_available();
-            // New line-discipline input is visible before waking readers.
-            unsafe { input_ready.wake(IoEvents::IN) };
+impl<R, W> Drop for LineDiscipline<R, W> {
+    fn drop(&mut self) {
+        // A slave may be reopened. Only retirement of the owner, not the
+        // transient last slave close, cancels its input worker here.
+        if matches!(self.processor, Processor::InterruptDriven(_)) {
+            self.input_ended.store(true, Ordering::Release);
+            self.worker_source.notify_all(IoEvents::HUP);
         }
-        progressed |= reader.echo.drain_available();
-        progressed
     }
+}
 
-    fn drive_input(reader: &Mutex<InputReader<R, W>>, input_ready: &PollSet) -> bool {
-        let mut reader = reader.lock();
-        Self::drive_input_locked(&mut reader, input_ready)
-    }
-
-    fn spawn_interrupt_driven_reader(
-        reader: Arc<Mutex<InputReader<R, W>>>,
-        input_source: Arc<PollSet>,
-        output_source: Option<Arc<PollSet>>,
-        input_ready: Arc<PollSet>,
-        worker_source: Arc<PollSet>,
-    ) {
-        crate::task::kernel_thread_builder("tty-reader".into())
-            .spawn(move || {
-                let mut registrar = None::<PollRegistrar<ExclusiveConsumer>>;
-                block_on(poll_fn(|cx| {
-                    if let Some(registrar) = registrar.as_mut() {
-                        registrar.reset(cx.waker());
-                    }
-                    Self::drive_input(&reader, input_ready.as_ref());
-                    let registrar = registrar.get_or_insert_with(|| PollRegistrar::new(cx.waker()));
-                    unsafe { registrar.register_exclusive(&input_source, IoEvents::IN) };
-                    if let Some(output_source) = output_source.as_ref() {
-                        unsafe { registrar.register_exclusive(output_source, IoEvents::OUT) };
-                    }
-                    unsafe { registrar.register_exclusive(&worker_source, IoEvents::OUT) };
-
-                    // Close the check/register race. block_on's stable AxWaker
-                    // remembers a concurrent source wake before it parks.
-                    Self::drive_input(&reader, input_ready.as_ref());
-                    Poll::<()>::Pending
-                }))
-            })
-            .expect("failed to spawn kernel thread");
-    }
-
+impl<R: TtyRead, W: TtyWrite + Clone> LineDiscipline<R, W> {
     pub fn new(terminal: Arc<Terminal>, config: TtyConfig<R, W>) -> Self {
         let (buf_tx, buf_rx) = ReadBuf::default().split();
 
         let eof_ready = Arc::new(AtomicBool::new(false));
-        let input_ready = Arc::new(PollSet::new());
-        let worker_source = Arc::new(PollSet::new());
-        let echo = EchoQueue::new(config.writer, worker_source.clone());
+        let input_ready = Arc::new(Source::new());
+        let worker_source = Arc::new(Source::new());
+        let input_ended = Arc::new(AtomicBool::new(false));
+        let worker_writer = config.writer.clone();
+        let echo = EchoQueue::new(config.writer);
         let reader = InputReader {
             terminal: terminal.clone(),
 
@@ -918,11 +885,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             ProcessMode::InterruptDriven { input, output } => {
                 let reader = Arc::new(Mutex::new(reader));
                 Self::spawn_interrupt_driven_reader(
-                    reader.clone(),
+                    Arc::downgrade(&reader),
+                    worker_writer,
                     input,
                     output,
                     input_ready.clone(),
                     worker_source.clone(),
+                    input_ended.clone(),
                 );
                 Processor::InterruptDriven(reader)
             }
@@ -943,9 +912,92 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             buf_rx,
             input_ready,
             worker_source,
+            input_ended,
             eof_ready,
             processor,
         }
+    }
+
+    fn spawn_interrupt_driven_reader(
+        reader: Weak<Mutex<InputReader<R, W>>>,
+        writer: W,
+        input_source: Arc<Source>,
+        output_source: Option<Arc<Source>>,
+        input_ready: Arc<Source>,
+        worker_source: Arc<Source>,
+        input_ended: Arc<AtomicBool>,
+    ) {
+        crate::task::kernel_thread_builder("tty-reader".into())
+            .spawn(move || {
+                loop {
+                    let result = block_on(try_poll_shared(
+                        || Self::pump_input(&reader, &writer, &input_ready, &input_ended),
+                        |q| {
+                            q.watch(&input_source, IoEvents::IN | IoEvents::HUP);
+                            if let Some(output) = &output_source {
+                                q.watch(output, IoEvents::OUT);
+                            }
+                            q.watch(&worker_source, IoEvents::OUT | IoEvents::HUP);
+                        },
+                    ));
+                    if result.is_ok() {
+                        break;
+                    }
+                    // A worker has no caller to report ENOMEM to.
+                    crate::task::yield_now();
+                }
+            })
+            .expect("failed to spawn kernel thread");
+    }
+
+    fn pump_input(
+        reader: &Weak<Mutex<InputReader<R, W>>>,
+        writer: &W,
+        input_ready: &Source,
+        input_ended: &AtomicBool,
+    ) -> Poll<()> {
+        if input_ended.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        let Some(reader) = reader.upgrade() else {
+            return Poll::Ready(());
+        };
+        let (progressed, closed) = {
+            let mut reader = reader.lock();
+            // Only the slave has a PTY worker. Its master cannot reopen.
+            // Sample closure before draining so a racing final write is seen.
+            let closed = reader.reader.closed();
+            let progressed = Self::drive_input_locked(&mut reader);
+            (progressed, closed)
+        };
+        if input_ended.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        writer.publish_pending();
+        if closed {
+            input_ended.store(true, Ordering::Release);
+            input_ready.notify_all(IoEvents::HUP);
+            return Poll::Ready(());
+        }
+        if progressed {
+            input_ready.notify(IoEvents::IN);
+        }
+        Poll::Pending
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
+    fn drive_input_locked(reader: &mut InputReader<R, W>) -> bool {
+        // Echo is queued only by this pump. Drain it here rather than waking
+        // ourselves under the reader lock; backend OUT signals resume retries.
+        let mut progressed = false;
+        reader.echo.drain_available();
+        while reader.drain_source_into_line_buffer() {
+            progressed = true;
+            reader.echo.drain_available();
+        }
+        reader.echo.drain_available();
+        progressed
     }
 
     pub fn drain_input(&mut self) -> StarryResult<()> {
@@ -972,16 +1024,6 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
     }
 
-    fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {
-        Self::drive_input_locked(reader, self.input_ready.as_ref());
-        let term = self.terminal.load_termios();
-        let noncanon_zero_vmin =
-            !term.canonical() && term.special_char(VMIN) == 0 && term.special_char(VTIME) == 0;
-        if self.poll_read() || noncanon_zero_vmin {
-            unsafe { self.input_ready.wake(IoEvents::IN) };
-        }
-    }
-
     /// Synchronizes line-discipline input state after a termios update
     /// (`TCSETS*` and `TCSETS*2`).
     ///
@@ -989,29 +1031,49 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// before returning to userspace, and lowering `VMIN` (including down to
     /// `VMIN=0, VTIME=0` with an empty buffer) or releasing buffered bytes
     /// must wake waiting readers immediately.
-    pub fn on_termios_updated(&mut self) {
+    pub fn on_termios_updated(&mut self) -> Option<Arc<Source>> {
         let Processor::InterruptDriven(reader) = &self.processor else {
-            return;
+            return None;
         };
-        let reader = Arc::clone(reader);
-        let mut reader = reader.lock();
-        self.sync_termios_update_locked(&mut reader);
+        let reader = reader.clone();
+        self.sync_termios_update_locked(&mut reader.lock())
     }
 
-    pub fn poll_read(&mut self) -> bool {
-        // Peer writer fully closed (Passive mode) → report readable so poll()
-        // wakes and the caller's read() observes EOF / POLLHUP instead of
-        // blocking forever after the last fd to the writer side is dropped.
-        let writer_closed = match &self.processor {
-            Processor::Passive(reader, _) => reader.closed(),
-            _ => false,
-        };
+    fn sync_termios_update_locked(
+        &mut self,
+        reader: &mut InputReader<R, W>,
+    ) -> Option<Arc<Source>> {
+        let progressed = Self::drive_input_locked(reader);
+        let term = self.terminal.load_termios();
+        let noncanon_zero_vmin =
+            !term.canonical() && term.special_char(VMIN) == 0 && term.special_char(VTIME) == 0;
+        (progressed || self.poll_read() || noncanon_zero_vmin).then(|| self.input_ready.clone())
+    }
+
+    pub fn input_events(&mut self, foreground: bool) -> IoEvents {
+        let mut events = IoEvents::empty();
         if let Processor::Passive(reader, _) = &mut self.processor {
+            // A last close is independent of queued data. Reopening the
+            // slave clears the hangup without replacing the master's source.
+            events.set(IoEvents::HUP, reader.closed());
             reader.poll();
+            events.set(IoEvents::IN, !self.buf_rx.is_empty());
+        } else {
+            let ended = self.input_ended.load(Ordering::Acquire);
+            events.set(IoEvents::HUP, ended);
+            if foreground {
+                let readable = if ended {
+                    !self.buf_rx.is_empty()
+                } else {
+                    self.poll_read()
+                };
+                events.set(IoEvents::IN, readable);
+            }
         }
-        if writer_closed {
-            return true;
-        }
+        events
+    }
+
+    fn poll_read(&self) -> bool {
         let term = self.terminal.termios.lock_irqsave().clone();
         if term.canonical() {
             return self.eof_ready.load(Ordering::Acquire) || !self.buf_rx.is_empty();
@@ -1024,7 +1086,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         !self.buf_rx.is_empty() && (vmin == 0 || self.buf_rx.occupied_len() >= vmin)
     }
 
-    pub fn rx_poll_source(&self) -> Arc<PollSet> {
+    pub fn rx_poll_source(&self) -> Arc<Source> {
         match &self.processor {
             Processor::InterruptDriven(_) => Arc::clone(&self.input_ready),
             Processor::Passive(_, set) => Arc::clone(set),
@@ -1045,6 +1107,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             return Ok(0);
         }
         if let Processor::Passive(reader, _) = &mut self.processor {
+            let closed = reader.closed();
             reader.poll();
             if !self.buf_rx.is_empty() {
                 let prefix_len = if let Some(prefix) = prefix {
@@ -1064,7 +1127,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 return Ok(prefix_len + consumed);
             }
             // An empty stream has no data header, including at EOF.
-            return if reader.closed() {
+            return if closed {
                 Ok(0)
             } else {
                 Err(StarryError::WouldBlock)
@@ -1072,6 +1135,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
         if prefix.is_some() {
             return Err(StarryError::NotATty);
+        }
+        if self.input_ended.load(Ordering::Acquire) {
+            // No future input can satisfy a minimum read size.
+            return Ok(self.buf_rx.pop_slice(buf));
         }
 
         let term = self.terminal.termios.lock_irqsave().clone();
@@ -1103,10 +1170,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             return Err(StarryError::WouldBlock);
         }
 
-        let read = self.buf_rx.pop_slice(buf);
-        // Buffer space was freed before waking the input pump.
-        unsafe { self.worker_source.wake(IoEvents::OUT) };
-        Ok(read)
+        Ok(self.buf_rx.pop_slice(buf))
+    }
+
+    pub fn worker_source(&self) -> Arc<Source> {
+        self.worker_source.clone()
     }
 }
 
@@ -1117,8 +1185,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
 pub(crate) struct TestInterruptLdisc<R: TtyRead, W: TtyWrite> {
     reader: InputReader<R, W>,
     buf_rx: CachingCons<ReadBuf>,
-    input_ready: Arc<PollSet>,
-    worker_source: Arc<PollSet>,
+    input_ready: Arc<Source>,
+    worker_source: Arc<Source>,
 }
 
 #[cfg(all(test, not(axtest), feature = "usb"))]
@@ -1141,9 +1209,9 @@ impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
 
     pub(crate) fn new(terminal: Arc<Terminal>, reader: R, writer: W) -> Self {
         let (buf_tx, buf_rx) = ReadBuf::default().split();
-        let input_ready = Arc::new(PollSet::new());
-        let worker_source = Arc::new(PollSet::new());
-        let echo = EchoQueue::new(writer, worker_source.clone());
+        let input_ready = Arc::new(Source::new());
+        let worker_source = Arc::new(Source::new());
+        let echo = EchoQueue::new(writer);
         let reader = InputReader {
             terminal,
             reader,
@@ -1165,7 +1233,13 @@ impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
     }
 
     pub(crate) fn drive_once(&mut self) -> bool {
-        LineDiscipline::drive_input_locked(&mut self.reader, self.input_ready.as_ref())
+        let mut echo_progressed = self.reader.echo.drain_available();
+        let input_progressed = LineDiscipline::drive_input_locked(&mut self.reader);
+        echo_progressed |= self.reader.echo.drain_available();
+        if input_progressed {
+            self.input_ready.notify(IoEvents::IN);
+        }
+        input_progressed || echo_progressed
     }
 
     pub(crate) fn drain_input_only(&mut self) -> bool {
@@ -1198,7 +1272,7 @@ impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
             }
             out.extend_from_slice(&tmp[..n]);
         }
-        unsafe { self.worker_source.wake(IoEvents::OUT) };
+        self.worker_source.notify(IoEvents::OUT);
         out
     }
 }
@@ -1208,7 +1282,7 @@ mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use axpoll_set::PollSet;
+    use axpoll::Source;
     use ringbuf::traits::{Observer, Split};
 
     use super::{
@@ -1292,6 +1366,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct MockWriter;
     impl TtyWrite for MockWriter {
         fn with_tx<R>(
@@ -1429,7 +1504,7 @@ mod tests {
         let reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(data),
-            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            echo: EchoQueue::new(MockWriter),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1485,13 +1560,10 @@ mod tests {
         let mut reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(b"hello\n".to_vec()),
-            echo: EchoQueue::new(
-                CountingWriter {
-                    calls: calls.clone(),
-                    bytes: bytes.clone(),
-                },
-                Arc::new(PollSet::new()),
-            ),
+            echo: EchoQueue::new(CountingWriter {
+                calls: calls.clone(),
+                bytes: bytes.clone(),
+            }),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1519,13 +1591,10 @@ mod tests {
         let mut reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(b"echo marker\n".to_vec()),
-            echo: EchoQueue::new(
-                OrderedEchoWriter {
-                    calls: calls.clone(),
-                    bytes: bytes.clone(),
-                },
-                Arc::new(PollSet::new()),
-            ),
+            echo: EchoQueue::new(OrderedEchoWriter {
+                calls: calls.clone(),
+                bytes: bytes.clone(),
+            }),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1549,14 +1618,11 @@ mod tests {
         let mut reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(b"echo marker\n".to_vec()),
-            echo: EchoQueue::new(
-                LimitedEchoWriter {
-                    calls: calls.clone(),
-                    bytes: bytes.clone(),
-                    limit: 64,
-                },
-                Arc::new(PollSet::new()),
-            ),
+            echo: EchoQueue::new(LimitedEchoWriter {
+                calls: calls.clone(),
+                bytes: bytes.clone(),
+                limit: 64,
+            }),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1582,14 +1648,11 @@ mod tests {
         let mut reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(input),
-            echo: EchoQueue::new(
-                LimitedEchoWriter {
-                    calls: calls.clone(),
-                    bytes: bytes.clone(),
-                    limit: 64,
-                },
-                Arc::new(PollSet::new()),
-            ),
+            echo: EchoQueue::new(LimitedEchoWriter {
+                calls: calls.clone(),
+                bytes: bytes.clone(),
+                limit: 64,
+            }),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1615,7 +1678,7 @@ mod tests {
         let mut reader = InputReader {
             terminal: Arc::new(Terminal::default()),
             reader: MockReader::new(b"burst\n".to_vec()),
-            echo: EchoQueue::new(PanicWriter, Arc::new(PollSet::new())),
+            echo: EchoQueue::new(PanicWriter),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1638,15 +1701,12 @@ mod tests {
         let output = Arc::new(std::sync::Mutex::new(Vec::new()));
         let budget = Arc::new(AtomicUsize::new(1));
         let would_block = Arc::new(AtomicBool::new(false));
-        let mut echo = EchoQueue::new(
-            BackpressuredWriter {
-                calls: calls.clone(),
-                output: output.clone(),
-                budget: budget.clone(),
-                would_block: would_block.clone(),
-            },
-            Arc::new(PollSet::new()),
-        );
+        let mut echo = EchoQueue::new(BackpressuredWriter {
+            calls: calls.clone(),
+            output: output.clone(),
+            budget: budget.clone(),
+            would_block: would_block.clone(),
+        });
 
         echo.write_now(TxWriteSession::ANY, b"abc");
         assert_eq!(*output.lock().unwrap(), b"a");
@@ -1702,13 +1762,18 @@ mod tests {
             TtyConfig {
                 reader: MockReader::closed(payload.to_vec()),
                 writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+                process_mode: ProcessMode::Passive(Arc::new(Source::new())),
             },
         );
 
+        assert_eq!(
+            ldisc.input_events(true),
+            axpoll::IoEvents::IN | axpoll::IoEvents::HUP
+        );
         let mut buf = [0; 15];
         assert_eq!(ldisc.read(&mut buf).unwrap(), payload.len());
         assert_eq!(&buf, payload);
+        assert_eq!(ldisc.input_events(true), axpoll::IoEvents::HUP);
         assert_eq!(ldisc.read(&mut buf).unwrap(), 0);
     }
 
@@ -1722,7 +1787,7 @@ mod tests {
             TtyConfig {
                 reader: MockReader::closed(payload.clone()),
                 writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+                process_mode: ProcessMode::Passive(Arc::new(Source::new())),
             },
         );
         let mut received = Vec::new();
@@ -1787,7 +1852,7 @@ mod tests {
         let mut reader = InputReader {
             terminal: terminal.clone(),
             reader: ChunkedReader::new(&[b"echo \"SQLITE"]),
-            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            echo: EchoQueue::new(MockWriter),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1825,7 +1890,7 @@ mod tests {
         let mut reader = InputReader {
             terminal: terminal.clone(),
             reader: ChunkedReader::new(&[b"prefix-data"]),
-            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            echo: EchoQueue::new(MockWriter),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1867,19 +1932,18 @@ mod tests {
         assert_eq!(&scratch[..n], b"ix-data");
     }
 
-    use crate::task::future::FlagWaker;
 
     #[test]
-    fn on_termios_updated_flushes_line_buf_and_wakes_vmin_zero() {
+    fn termios_changes_request_input_notification_for_partial_lines_and_zero_vmin() {
         let terminal = Arc::new(Terminal::default());
         let (buf_tx, buf_rx) = ReadBuf::default().split();
         let eof_ready = Arc::new(AtomicBool::new(false));
-        let input_ready = Arc::new(PollSet::new());
-        let worker_source = Arc::new(PollSet::new());
+        let input_ready = Arc::new(Source::new());
+        let worker_source = Arc::new(Source::new());
         let mut reader = InputReader {
             terminal: terminal.clone(),
             reader: ChunkedReader::new(&[b"pending-prefix"]),
-            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            echo: EchoQueue::new(MockWriter),
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1895,7 +1959,7 @@ mod tests {
         let placeholder = Arc::new(crate::sync::Mutex::new(InputReader {
             terminal: terminal.clone(),
             reader: ChunkedReader::new(&[]),
-            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            echo: EchoQueue::new(MockWriter),
             buf_tx: dummy_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
@@ -1907,8 +1971,9 @@ mod tests {
         let mut ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
-            input_ready: input_ready.clone(),
+            input_ready,
             worker_source,
+            input_ended: Arc::new(AtomicBool::new(false)),
             eof_ready,
             processor: super::Processor::InterruptDriven(placeholder),
         };
@@ -1917,42 +1982,30 @@ mod tests {
         assert!(reader.drain_source_into_line_buffer());
         assert!(!ldisc.poll_read());
 
-        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let waker = core::task::Waker::from(flag.clone());
-        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
-        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
-
-        // Leave ICANON and synchronize: prefix is flushed and waiter wakes.
+        // The caller publishes the returned source after dropping the locks.
         *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
-        ldisc.sync_termios_update_locked(&mut reader);
-        assert!(flag.0.swap(false, Ordering::AcqRel));
+        let ready = ldisc.sync_termios_update_locked(&mut reader).unwrap();
+        assert!(Arc::ptr_eq(&ready, &ldisc.rx_poll_source()));
         let mut out = [0u8; 32];
         let n = ldisc.read(&mut out).unwrap();
         assert_eq!(&out[..n], b"pending-prefix");
 
-        // Re-register on empty buffer, lower VMIN to 0: blocked reader wakes.
-        registrar.reset(&waker);
-        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+        // With no data, only a zero VMIN/VTIME makes the read complete.
+        assert!(ldisc.sync_termios_update_locked(&mut reader).is_none());
         *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(0, 0));
-        ldisc.sync_termios_update_locked(&mut reader);
-        assert!(flag.0.load(Ordering::Acquire));
+        let ready = ldisc.sync_termios_update_locked(&mut reader).unwrap();
+        assert!(Arc::ptr_eq(&ready, &ldisc.rx_poll_source()));
         assert_eq!(ldisc.read(&mut out).unwrap(), 0);
 
-        // Passive line disciplines must ignore on_termios_updated without waking input_ready.
-        let passive_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let passive_waker = core::task::Waker::from(passive_flag.clone());
         let mut passive_ldisc = LineDiscipline::new(
             Arc::new(Terminal::default()),
             TtyConfig {
                 reader: MockReader::new(b"abc".to_vec()),
                 writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+                process_mode: ProcessMode::Passive(Arc::new(Source::new())),
             },
         );
-        let mut passive_reg = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&passive_waker);
-        unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
-        passive_ldisc.on_termios_updated();
-        assert!(!passive_flag.0.load(Ordering::Acquire));
+        assert!(passive_ldisc.on_termios_updated().is_none());
     }
 
     #[test]
@@ -2031,12 +2084,12 @@ mod tests {
             TtyConfig {
                 reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
                 writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+                process_mode: ProcessMode::Passive(Arc::new(Source::new())),
             },
         );
 
         // Pre-fill upper buf_rx completely; 64 bytes remain in lower reader.
-        assert!(ldisc.poll_read());
+        assert!(ldisc.input_events(true).contains(axpoll::IoEvents::IN));
         assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
 
         // A single 16-byte read must return 16 bytes and immediately refill 16
@@ -2069,11 +2122,11 @@ mod tests {
             TtyConfig {
                 reader: TrackingReader::new(payload.clone(), pos.clone(), calls.clone()),
                 writer: MockWriter,
-                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+                process_mode: ProcessMode::Passive(Arc::new(Source::new())),
             },
         );
 
-        assert!(ldisc.poll_read());
+        assert!(ldisc.input_events(true).contains(axpoll::IoEvents::IN));
         assert_eq!(pos.load(Ordering::Acquire), BUF_SIZE);
         let calls_before_hdr = calls.load(Ordering::Relaxed);
 

@@ -132,7 +132,7 @@ impl Drop for TxPauseGuard<'_> {
             // unpaused state is published, and neither `Tty::ldisc` nor any
             // lock re-entered by `Tty::poll()` or a TX waker is held
             // (`Terminal::termios_update` is only used to serialize `TCSETS*`).
-            unsafe { self.backend.output_source.wake(IoEvents::OUT) };
+            self.backend.output_source.notify(IoEvents::OUT);
         }
     }
 }
@@ -258,9 +258,7 @@ impl UsbSerialBackendState {
 
             // Popping freed FIFO space; notify waiting writers immediately
             // before entering synchronous `bulk_out`.
-            // SAFETY: `tx_queue` lock has been dropped; `output_lock` is never
-            // acquired by `with_tx` or `Tty::poll`.
-            unsafe { self.output_source.wake(IoEvents::OUT) };
+            self.output_source.notify(IoEvents::OUT);
 
             let mut offset = 0usize;
             while offset < len {
@@ -401,7 +399,7 @@ impl UsbSerialBackendState {
             }
         }
         if !out.is_empty() {
-            unsafe { self.output_source.wake(IoEvents::OUT) };
+            self.output_source.notify(IoEvents::OUT);
         }
         out
     }

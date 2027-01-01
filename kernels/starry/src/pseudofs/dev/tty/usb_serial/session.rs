@@ -136,8 +136,8 @@ impl UsbSerialBackendState {
             st.queue.clear();
         }
         drop(state);
-        // SAFETY: session and queue locks are released; new session is ready.
-        unsafe { self.output_source.wake(IoEvents::OUT) };
+        // Session and queue locks are released; new session is ready.
+        self.output_source.notify(IoEvents::OUT);
         Ok(new_session)
     }
 
@@ -227,14 +227,10 @@ impl UsbSerialBackendState {
         match action {
             TeardownAction::Stale => {}
             TeardownAction::DeferredToRx => {
-                // SAFETY: `session` and `tx_queue` locks have been released and
-                // fault/closing state is published before broadcasting.
-                unsafe {
-                    self.input_source
-                        .wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
-                    self.output_source
-                        .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-                }
+                self.input_source
+                    .notify_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
+                self.output_source
+                    .notify_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
             }
             TeardownAction::FinishNow(dropped_session) => {
                 // Drop hardware session reference outside all locks while
@@ -336,14 +332,10 @@ impl UsbSerialBackendState {
             }
         };
         if finalized {
-            // SAFETY: `session`, `rx_queue`, and `tx_queue` locks are released
-            // and `Detached` + fault state has been committed.
-            unsafe {
-                self.input_source
-                    .wake_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
-                self.output_source
-                    .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-            }
+            self.input_source
+                .notify_all(IoEvents::IN | IoEvents::ERR | IoEvents::HUP);
+            self.output_source
+                .notify_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
         }
         finalized
     }
@@ -366,7 +358,7 @@ impl UsbSerialBackendState {
     }
 
     #[cfg(all(test, not(axtest)))]
-    pub(super) fn input_source_for_test(&self) -> Arc<axpoll_set::PollSet> {
+    pub(super) fn input_source_for_test(&self) -> Arc<axpoll::Source> {
         Arc::clone(&self.input_source)
     }
 

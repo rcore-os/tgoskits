@@ -212,7 +212,7 @@ fn clippy_preserves_target_and_dependency_compilation_boundaries() {
 #[test]
 fn incremental_selection_checks_changed_packages_and_affected_os_roots_only() {
     let selected = incremental_clippy_selections(
-        vec!["shared".into()],
+        vec!["shared".into(), "ax-std".into()],
         vec![
             "app".into(),
             "ax-std".into(),
@@ -224,7 +224,10 @@ fn incremental_selection_checks_changed_packages_and_affected_os_roots_only() {
 
     assert_eq!(
         selected,
-        vec!["shared".to_string(), "ax-std".into(), "starry".into()]
+        (
+            vec!["ax-std".into(), "shared".into()],
+            vec!["starry".into()]
+        )
     );
 }
 
@@ -235,11 +238,11 @@ fn incremental_selection_keeps_changed_unsupported_package_for_filtering() {
         vec!["axvisor".into(), "axvm".into()],
     );
 
-    assert_eq!(selected, vec!["axvisor"]);
+    assert_eq!(selected, (vec!["axvisor".into()], vec![]));
 }
 
 #[test]
-fn incremental_os_roots_expand_full_clippy_matrix_with_no_deps() {
+fn incremental_os_roots_check_defaults_per_target_unless_changed() {
     let packages = vec![
         pkg(
             "alpha",
@@ -252,6 +255,7 @@ fn incremental_os_roots_expand_full_clippy_matrix_with_no_deps() {
             "starry 0.1.0 (path+file:///tmp/starry)",
             &[("feat-b", &[])],
             serde_json::json!({
+                "docs.rs": {"targets": ["aarch64-unknown-none-softfloat", "x86_64-unknown-none"]},
                 "clippy": {
                     "configurations": [{
                         "name": "aarch64-system",
@@ -263,34 +267,39 @@ fn incremental_os_roots_expand_full_clippy_matrix_with_no_deps() {
     ];
     let metadata =
         metadata_with_resolve(packages.clone(), &[("alpha", &[]), ("starry", &["alpha"])]);
-    let selections =
-        incremental_clippy_selections(vec!["alpha".into()], vec!["alpha".into(), "starry".into()])
-            .into_iter()
-            .map(|name| {
-                packages
-                    .iter()
-                    .find(|package| package.name == name)
-                    .cloned()
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-    let checks =
-        crate::checks::clippy::expand::expand_clippy_checks(&selections, &metadata).unwrap();
-
+    let checks = crate::checks::clippy::expand::expand_clippy_checks(
+        &packages[..1],
+        &packages[1..],
+        &metadata,
+    )
+    .unwrap();
+    assert_eq!(checks.len(), 4);
     assert_eq!(
-        checks.iter().map(|check| check.label()).collect::<Vec<_>>(),
-        vec![
-            "alpha (base)",
-            "alpha (feature: feat-a)",
-            "starry (base)",
-            "starry (feature: feat-b)",
-            "starry (configuration: aarch64-system, features: , target: \
-             aarch64-unknown-none-softfloat)",
-        ]
+        checks[0].cargo_args(),
+        ["clippy", "--no-deps", "-p", "alpha", "--", "-D", "warnings"]
     );
+    assert!(checks[1].cargo_args().contains(&"feat-a".into()));
+    for (check, target) in checks[2..]
+        .iter()
+        .zip(["aarch64-unknown-none-softfloat", "x86_64-unknown-none"])
+    {
+        assert_eq!(
+            check.cargo_args(),
+            ["check", "-p", "starry", "--target", target]
+        );
+        let invocation = check.cargo_invocation();
+        assert_eq!(
+            invocation.args[4],
+            format!("tools/targets/bare/{target}.json")
+        );
+        assert!(invocation.args.contains(&"build-std=core,alloc".into()));
+        assert!(!invocation.args.iter().any(|arg| arg == "--"));
+    }
+
+    let direct = expand(&packages[1..]);
+    assert_eq!(direct.len(), 5);
     assert!(
-        checks
+        direct
             .iter()
             .all(|check| check.cargo_args().contains(&"--no-deps".into()))
     );

@@ -13,7 +13,7 @@
 //!    and RX worker ownership; never held across hardware drop or `wake_all`)
 //! 5. `UsbSerialBackendState::rx_queue` / `UsbSerialBackendState::tx_queue`
 //!    (innermost leaf spinlocks; never nested with each other, and never held
-//!    across USB I/O, heap allocation, or `PollSet::wake`)
+//!    across USB I/O, heap allocation, or `Source::notify`)
 
 mod backend;
 mod rx;
@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 use ax_lazyinit::LazyLock;
 use ax_sync::Mutex;
-use axpoll_set::PollSet;
+use axpoll::Source;
 
 use self::{
     backend::{UsbSerialPortInfo, find_usb_serial_port},
@@ -168,8 +168,8 @@ pub(super) struct UsbSerialBackendState {
     rx_queue: RawSpinLock<RxQueueState>,
     tx_queue: RawSpinLock<TxQueueState>,
     dropped_rx: AtomicUsize,
-    input_source: Arc<PollSet>,
-    output_source: Arc<PollSet>,
+    input_source: Arc<Source>,
+    output_source: Arc<Source>,
     output_lock: Mutex<()>,
     #[cfg(all(test, not(axtest)))]
     on_before_fail_tx: std::sync::Mutex<Option<session::SessionHook>>,
@@ -215,8 +215,8 @@ fn new_usb_serial_backend(
         rx_queue: RawSpinLock::new(RxQueueState::new()),
         tx_queue: RawSpinLock::new(TxQueueState::new(queue_cap)),
         dropped_rx: AtomicUsize::new(0),
-        input_source: Arc::new(PollSet::new()),
-        output_source: Arc::new(PollSet::new()),
+        input_source: Arc::new(Source::new()),
+        output_source: Arc::new(Source::new()),
         output_lock: Mutex::new_initialized(()),
         #[cfg(all(test, not(axtest)))]
         on_before_fail_tx: std::sync::Mutex::new(None),
@@ -317,7 +317,7 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.poll_write()
     }
 
-    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+    fn tx_poll_source(&self) -> Option<Arc<Source>> {
         Some(Arc::clone(&self.backend.output_source))
     }
 
