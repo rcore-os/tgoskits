@@ -540,6 +540,11 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
                 no_default_features: false,
                 features: &["rknpu", "jpeg", "rga"],
             },
+            PackageFeatureProfile {
+                name: "kvm",
+                no_default_features: false,
+                features: &["kvm"],
+            },
         ]),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
         "crab-usb" => Some(CRAB_USB_FEATURE_PROFILES),
