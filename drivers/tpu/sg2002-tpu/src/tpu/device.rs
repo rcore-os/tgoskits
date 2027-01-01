@@ -128,11 +128,13 @@ impl Sg2002Tpu {
         if !buffer.belongs_to(dma) {
             return Err(TpuError::InvalidDmabuf);
         }
-        let len = buffer.mapped_len();
+        Self::check_dma_range(buffer.dma_addr().as_u64(), buffer.mapped_len())
+    }
+
+    fn check_dma_range(addr: u64, len: usize) -> Result<(), TpuError> {
         if len == 0 {
             return Err(TpuError::InvalidDmabuf);
         }
-        let addr = buffer.dma_addr().as_u64();
         if (addr & (TPU_DMA_ALIGN as u64 - 1)) != 0 {
             return Err(TpuError::DmabufNotAligned);
         }
@@ -651,36 +653,29 @@ mod tests {
             Err(TpuError::InvalidDmabuf)
         );
 
-        let high_dma = DeviceDma::new(info, &HIGH_ADDR_BACKEND);
-        let high_tpu = unsafe {
-            Sg2002Tpu::with_dma(
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                high_dma.clone(),
-            )
-        };
-        let high_buf = IonHeapManager::new(high_dma)
-            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
-            .unwrap();
+        // DeviceDma validates returned addresses before exposing a handle.
+        // Neither bad backend can produce a buffer to pass to `check_buffer`.
+        for backend in [&HIGH_ADDR_BACKEND, &UNALIGNED_BACKEND] {
+            let heap = IonHeapManager::new(DeviceDma::new(info, backend));
+            assert!(
+                heap.alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
+                    .is_err()
+            );
+        }
+        // Check the independent descriptor constraints without fabricating
+        // an invalid safe buffer or weakening the allocation contract.
         assert_eq!(
-            high_tpu.check_buffer(&high_buf),
+            Sg2002Tpu::check_dma_range(HIGH_ADDR_BACKEND.0, 4096),
             Err(TpuError::InvalidDmabuf)
         );
-
-        let unaligned_dma = DeviceDma::new(info, &UNALIGNED_BACKEND);
-        let unaligned_tpu = unsafe {
-            Sg2002Tpu::with_dma(
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                unaligned_dma.clone(),
-            )
-        };
-        let unaligned_buf = IonHeapManager::new(unaligned_dma)
-            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
-            .unwrap();
         assert_eq!(
-            unaligned_tpu.check_buffer(&unaligned_buf),
+            Sg2002Tpu::check_dma_range(UNALIGNED_BACKEND.0, 4096),
             Err(TpuError::DmabufNotAligned)
+        );
+        assert_eq!(Sg2002Tpu::check_dma_range(0xffff_f000, 4096), Ok(()));
+        assert_eq!(
+            Sg2002Tpu::check_dma_range(0xffff_f000, 4097),
+            Err(TpuError::InvalidDmabuf)
         );
     }
 }
