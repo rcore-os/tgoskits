@@ -426,8 +426,12 @@ impl DwMmc {
             }
         };
         let dma_addr = backing.dma_addr().as_u64();
-        let in_flight = unsafe { backing.prepare_for_device().into_in_flight() };
-        self.submit_idmac_transfer_mapped(transfer, dma_addr)?;
+        let prepared = backing.prepare_for_device();
+        let desc_dma = self.prepare_idmac_transfer(transfer, dma_addr)?;
+        // SAFETY: Publication is now infallible. Only completion or verified
+        // reset may hand this buffer back to the CPU.
+        let in_flight = unsafe { prepared.into_in_flight() };
+        self.publish_idmac_transfer(transfer, desc_dma);
         Ok(data_request(
             transfer,
             id,
@@ -455,25 +459,29 @@ impl DwMmc {
         let Some(dma_addr) = buffer.single_dma_addr() else {
             return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
         };
-        match self.submit_idmac_transfer_mapped(transfer, dma_addr.as_u64()) {
-            Ok(()) => {}
+        let desc_dma = match self.prepare_idmac_transfer(transfer, dma_addr.as_u64()) {
+            Ok(desc_dma) => desc_dma,
             Err(error) => return Err(PreparedDmaSubmitError::new(error, buffer)),
-        }
+        };
+        // SAFETY: No error path after this point can return a prepared
+        // buffer that has already been exposed to IDMAC.
         let buffer = unsafe { buffer.into_in_flight() };
+        self.publish_idmac_transfer(transfer, desc_dma);
         Ok(data_request(transfer, id, DmaRequestBuffer::Owned(buffer)))
     }
 
-    fn submit_idmac_transfer_mapped(
+    fn prepare_idmac_transfer(
         &mut self,
         transfer: DmaDataTransfer,
         buffer_dma: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
+        self.check_command_ready()?;
         let phase = transfer.phase();
         if self.idmac_ring.is_none() {
             return Err(Error::UnsupportedCommand);
         }
 
-        self.clear_all_int_status();
+        self.prepare_irq_for_request();
         self.regs.idsts().write(IDMAC_INT_CLR);
         self.irq.state.clear(u32::MAX);
         self.program_data_phase(transfer.block_size, transfer.block_count);
@@ -484,16 +492,11 @@ impl DwMmc {
             return Err(err);
         }
 
-        let mut ring = self.idmac_ring.take().ok_or(Error::UnsupportedCommand)?;
-        let desc_dma = match ring.prepare(buffer_dma, transfer.byte_count.get()) {
-            Ok(desc_dma) => desc_dma,
-            Err(err) => {
-                self.idmac_ring = Some(ring);
-                return Err(err);
-            }
-        };
-        self.idmac_ring = Some(ring);
+        self.idmac_ring.as_mut().ok_or(Error::UnsupportedCommand)?
+            .prepare(buffer_dma, transfer.byte_count.get())
+    }
 
+    fn publish_idmac_transfer(&mut self, transfer: DmaDataTransfer, desc_dma: u32) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.regs.dbaddr().write(desc_dma);
         self.regs.ctrl().update(|r| {
@@ -513,17 +516,7 @@ impl DwMmc {
         self.data_blocks_remaining = transfer.block_count;
         self.controller_data_complete = false;
         self.idmac_data_complete = false;
-        match self.submit_command(&transfer.command) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.disable_idmac();
-                if self.recover_after_idmac_error(phase).is_err() {
-                    self.poison_dma();
-                }
-                self.clear_all_int_status();
-                Err(err)
-            }
-        }
+        self.start_checked_command(&transfer.command);
     }
 
     fn finish_block_request(

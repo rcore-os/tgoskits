@@ -14,7 +14,6 @@
 //! `starfive,jh7100-ccache` is intentionally rejected because Linux flags it
 //! with `QUIRK_NONSTANDARD_CACHE_OPS`.
 
-use ax_cpu::mmu::{SatpMode, read_satp};
 use ax_lazyinit::OnceLock;
 use mmio_api::MmioAddr;
 use rdrive::probe::fdt::NodeType;
@@ -27,7 +26,6 @@ const DEFAULT_ADDRESS_CELLS: u32 = 2;
 const DEFAULT_SIZE_CELLS: u32 = 1;
 const MIN_LINE_LOG2: u32 = 3; // 8 bytes
 const MAX_LINE_LOG2: u32 = 12; // 4096 bytes
-const PPN_MASK: u64 = (1u64 << 44) - 1;
 const PAGE_SIZE_4K: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -246,95 +244,19 @@ fn flush_virtual_range(controller: CcacheController, start_va: usize, size: usiz
     // Order prior CPU memory accesses before the first L2 flush command.
     io_barrier();
     while remaining != 0 {
-        let (pa, page_left) = translate_mapped_page(current_va)
-            .unwrap_or_else(|| panic!("sifive-ccache: unmapped VA {current_va:#x}"));
-        let chunk = remaining.min(page_left);
-        if !is_cacheable_phys_range(pa, chunk as u64, memory_map) {
-            panic!("sifive-ccache: refusing to flush non-cacheable PA {pa:#x} len {chunk:#x}");
-        }
+        // DMA pages use the stable boot map. Never walk a live, possibly
+        // changing page-table root or dereference a firmware-provided PTE.
+        let pa = someboot::mem::try_virt_to_phys(current_va as *const u8)
+            .expect("sifive-ccache: DMA buffer outside boot RAM") as u64;
+        let chunk = remaining.min(PAGE_SIZE_4K - current_va % PAGE_SIZE_4K);
+        assert!(is_cacheable_phys_range(pa, chunk as u64, memory_map),
+            "sifive-ccache: DMA buffer outside normal RAM");
         flush_phys_lines(controller.base_va, controller.line_size, pa, chunk as u64);
         current_va = current_va
             .checked_add(chunk)
             .expect("sifive-ccache: virtual cursor overflows");
         remaining -= chunk;
     }
-}
-
-fn translate_mapped_page(va: usize) -> Option<(u64, usize)> {
-    let satp = read_satp();
-    let levels = match satp.mode() {
-        SatpMode::Bare => {
-            let pa = va as u64;
-            let page_left = PAGE_SIZE_4K - (va & (PAGE_SIZE_4K - 1));
-            return Some((pa, page_left));
-        }
-        SatpMode::Sv39 => 3,
-        SatpMode::Sv48 => 4,
-        SatpMode::Sv57 => 5,
-        SatpMode::Sv64 => return None,
-    };
-    if !is_canonical_va(va as u64, levels) {
-        return None;
-    }
-    let mut table_pa = (satp.ppn() as u64) << 12;
-    let mut level = levels;
-    while level > 0 {
-        level -= 1;
-        let shift = 12 + level * 9;
-        let vpn = (va >> shift) & 0x1ff;
-        let table_va = somehal::mem::phys_to_virt(usize::try_from(table_pa).ok()?);
-        if table_va.is_null() {
-            return None;
-        }
-        // SAFETY: `table_pa` comes from the live `satp` root or a validated
-        // non-leaf PTE, and `vpn` is masked to 0..512 within a 4 KiB table.
-        let pte = unsafe { (table_va.cast::<u64>()).add(vpn).read_volatile() };
-        match decode_page_entry(pte, va as u64, level)? {
-            PageWalkStep::NextTable(next_pa) => table_pa = next_pa,
-            PageWalkStep::Leaf(pa, page_left) => return Some((pa, page_left)),
-        }
-    }
-    None
-}
-
-enum PageWalkStep {
-    NextTable(u64),
-    Leaf(u64, usize),
-}
-
-fn is_canonical_va(va: u64, levels: usize) -> bool {
-    let va_bits = 12 + levels * 9;
-    let sign_shift = 64 - va_bits;
-    ((va as i64) << sign_shift >> sign_shift) as u64 == va
-}
-
-fn decode_page_entry(pte: u64, va: u64, level: usize) -> Option<PageWalkStep> {
-    if pte & 1 == 0 {
-        return None;
-    }
-    let rwx = (pte >> 1) & 0x7;
-    let ppn = (pte >> 10) & PPN_MASK;
-    if rwx == 0 {
-        if level == 0 {
-            return None;
-        }
-        return Some(PageWalkStep::NextTable(ppn << 12));
-    }
-    // Reject reserved encodings (W=1, R=0).
-    if rwx == 0b010 || rwx == 0b110 {
-        return None;
-    }
-    let low_ppn_bits = level * 9;
-    let low_ppn_mask = (1u64 << low_ppn_bits) - 1;
-    if ppn & low_ppn_mask != 0 {
-        return None;
-    }
-    let page_size = (PAGE_SIZE_4K as u64) << low_ppn_bits;
-    let offset_mask = page_size - 1;
-    let page_offset = va & offset_mask;
-    let pa = (ppn << 12) | page_offset;
-    let page_left = usize::try_from(page_size - page_offset).ok()?;
-    Some(PageWalkStep::Leaf(pa, page_left))
 }
 
 fn is_cacheable_phys_range(start: u64, len: u64, memory_map: &[MemoryDescriptor]) -> bool {
@@ -443,6 +365,9 @@ mod tests {
                 executable: false,
             },
         }];
+        assert!(is_cacheable_phys_range(0x4fff_fff0, 16, &ram));
+        assert!(!is_cacheable_phys_range(0x4fff_fff0, 17, &ram));
+        assert!(!is_cacheable_phys_range(u64::MAX, 2, &ram));
         assert!(validate_reg_window(0x0201_0000, 0x4000, &ram).is_ok());
         assert!(validate_reg_window(0x0201_0000, 0x200, &ram).is_err());
         assert!(validate_reg_window(0x0201_0004, 0x4000, &ram).is_err());
@@ -462,21 +387,5 @@ mod tests {
         );
         assert_eq!(align_flush_range(u64::MAX - 3, 8, 64), None);
         assert_eq!(align_flush_range(0x8000_0000, 0, 64), None);
-    }
-
-    #[test]
-    fn page_entry_decoder_validates_leaves_and_superpages() {
-        // 4 KiB RW leaf at PA 0x8000_1000, VA offset 0x234.
-        let pte_4k = ((0x8000_1000u64 >> 12) << 10) | 0b0111;
-        assert!(matches!(
-            decode_page_entry(pte_4k, 0x234, 0),
-            Some(PageWalkStep::Leaf(0x8000_1234, 4096 - 0x234))
-        ));
-        // Invalid entry (V=0).
-        assert!(decode_page_entry(0, 0, 0).is_none());
-        // Reserved encoding (W=1, R=0).
-        assert!(decode_page_entry(((0x8000_1000u64 >> 12) << 10) | 0b0101, 0, 0).is_none());
-        // Misaligned 2 MiB leaf (PPN low 9 bits non-zero).
-        assert!(decode_page_entry(((0x8000_1000u64 >> 12) << 10) | 0b0111, 0, 1).is_none());
     }
 }

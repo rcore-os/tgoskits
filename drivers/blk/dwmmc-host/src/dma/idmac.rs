@@ -156,7 +156,6 @@ impl IdmacRing {
         descriptors.write_with_cpu(IDMAC_RING_DESC_COUNT, |slice| {
             slice.fill(IdmacDesc::default());
         });
-        descriptors.prepare_for_device(0..descriptors.bytes_len());
         self.used = 0;
         self.device_owned = false;
     }
