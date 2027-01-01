@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use bytemuck::{Pod, Zeroable};
 use dma_api::{CoherentArray, DmaDirection};
 use mbarrier::mb;
 use xhci::ring::trb::event::Allowed;
@@ -8,12 +9,23 @@ use super::ring::{Ring, TRBS_PER_SEGMENT};
 use crate::{err::*, osal::Kernel};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 struct EventRingSte {
     addr: u64,
     size: u16,
     _reserved: [u8; 6],
 }
+
+const _: () = {
+    assert_pod::<EventRingSte>();
+    assert!(core::mem::size_of::<EventRingSte>() == 16);
+    assert!(core::mem::align_of::<EventRingSte>() == 8);
+    assert!(core::mem::offset_of!(EventRingSte, addr) == 0);
+    assert!(core::mem::offset_of!(EventRingSte, size) == 8);
+    assert!(core::mem::offset_of!(EventRingSte, _reserved) == 10);
+};
+
+const fn assert_pod<T: Pod + Zeroable>() {}
 
 pub(crate) struct EventRing {
     segments: Vec<Ring>,
@@ -133,4 +145,26 @@ pub(crate) struct EventRingInfo {
     pub(crate) erstz: u16,
     pub(crate) erdp: u64,
     pub(crate) erstba: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EventRingSte;
+
+    #[test]
+    fn event_ring_ste_pod_layout_and_roundtrip() {
+        let entry = EventRingSte {
+            addr: 0x0010_2040,
+            size: 256,
+            _reserved: [0; 6],
+        };
+        let bytes = bytemuck::bytes_of(&entry);
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(&bytes[10..16], &[0; 6]);
+        assert_eq!(bytemuck::pod_read_unaligned::<EventRingSte>(bytes), entry);
+
+        let dirty = [0x5au8; 16];
+        let parsed = bytemuck::pod_read_unaligned::<EventRingSte>(&dirty);
+        assert_eq!(bytemuck::bytes_of(&parsed), &dirty);
+    }
 }

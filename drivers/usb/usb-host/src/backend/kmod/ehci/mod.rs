@@ -7,6 +7,7 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
+use bytemuck::{Pod, Zeroable};
 use dma_api::{CoherentArray, CoherentBox, DeviceDma};
 use futures::{
     FutureExt,
@@ -618,14 +619,17 @@ fn ehci_qh_link(addr: u32) -> u32 {
     (addr & !0x1f) | EHCI_QH_LINK_TYPE_QH
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C, align(32))]
 struct QueueHead {
     horizontal_link: u32,
     endpoint_chars: u32,
     endpoint_caps: u32,
     current_qtd: u32,
-    overlay: QueueTransferDescriptor,
+    // EHCI 1.0 section 3.6 places the transfer overlay at byte offset 0x10.
+    overlay: QtdOverlay,
+    // Explicit zero-initialized tail to keep 32-byte alignment stride without implicit padding.
+    _reserved: [u32; 7],
 }
 
 impl QueueHead {
@@ -635,7 +639,8 @@ impl QueueHead {
             endpoint_chars: (1 << 15) | (64 << 16),
             endpoint_caps: 1 << 30,
             current_qtd: 0,
-            overlay: QueueTransferDescriptor::terminated(),
+            overlay: QtdOverlay::terminated(),
+            _reserved: [0; 7],
         }
     }
 
@@ -660,7 +665,8 @@ impl QueueHead {
                     0
                 },
             current_qtd: 0,
-            overlay: QueueTransferDescriptor::terminated(),
+            overlay: QtdOverlay::terminated(),
+            _reserved: [0; 7],
         }
     }
 
@@ -671,9 +677,34 @@ impl QueueHead {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C, align(32))]
 struct QueueTransferDescriptor {
+    overlay: QtdOverlay,
+    // Explicit zero-initialized tail to pad the 52-byte hardware qTD to 32-byte alignment.
+    _reserved: [u32; 3],
+}
+
+impl QueueTransferDescriptor {
+    fn new(token: QtdToken, dma_addr: u64, len: usize) -> Self {
+        Self {
+            overlay: QtdOverlay::new(token, dma_addr, len),
+            _reserved: [0; 3],
+        }
+    }
+
+    fn token(&self) -> QtdToken {
+        self.overlay.token()
+    }
+
+    fn set_next(&mut self, next: Option<u32>) {
+        self.overlay.set_next(next);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+struct QtdOverlay {
     next_qtd: u32,
     alt_next_qtd: u32,
     token: u32,
@@ -681,7 +712,7 @@ struct QueueTransferDescriptor {
     ext_buffer: [u32; 5],
 }
 
-impl QueueTransferDescriptor {
+impl QtdOverlay {
     const fn terminated() -> Self {
         Self {
             next_qtd: EHCI_LINK_TERMINATE,
@@ -726,6 +757,36 @@ impl QueueTransferDescriptor {
         self.next_qtd = next.map(|addr| addr & !0x1f).unwrap_or(EHCI_LINK_TERMINATE);
     }
 }
+
+const _: () = {
+    assert_pod::<QtdOverlay>();
+    assert_pod::<QueueTransferDescriptor>();
+    assert_pod::<QueueHead>();
+
+    assert!(core::mem::size_of::<QtdOverlay>() == 52);
+    assert!(core::mem::align_of::<QtdOverlay>() == 4);
+    assert!(core::mem::offset_of!(QtdOverlay, next_qtd) == 0x00);
+    assert!(core::mem::offset_of!(QtdOverlay, alt_next_qtd) == 0x04);
+    assert!(core::mem::offset_of!(QtdOverlay, token) == 0x08);
+    assert!(core::mem::offset_of!(QtdOverlay, buffer) == 0x0c);
+    assert!(core::mem::offset_of!(QtdOverlay, ext_buffer) == 0x20);
+
+    assert!(core::mem::size_of::<QueueTransferDescriptor>() == 64);
+    assert!(core::mem::align_of::<QueueTransferDescriptor>() == 32);
+    assert!(core::mem::offset_of!(QueueTransferDescriptor, overlay) == 0x00);
+    assert!(core::mem::offset_of!(QueueTransferDescriptor, _reserved) == 0x34);
+
+    assert!(core::mem::size_of::<QueueHead>() == 96);
+    assert!(core::mem::align_of::<QueueHead>() == 32);
+    assert!(core::mem::offset_of!(QueueHead, horizontal_link) == 0x00);
+    assert!(core::mem::offset_of!(QueueHead, endpoint_chars) == 0x04);
+    assert!(core::mem::offset_of!(QueueHead, endpoint_caps) == 0x08);
+    assert!(core::mem::offset_of!(QueueHead, current_qtd) == 0x0c);
+    assert!(core::mem::offset_of!(QueueHead, overlay) == 0x10);
+    assert!(core::mem::offset_of!(QueueHead, _reserved) == 0x44);
+};
+
+const fn assert_pod<T: Pod + Zeroable>() {}
 
 #[derive(Clone)]
 struct TransferWakeups {
@@ -1640,7 +1701,7 @@ impl EhciEndpoint {
             let mut submitted = self.inflight.take()?;
             self.qh.modify_cpu(|qh| {
                 qh.current_qtd = 0;
-                qh.overlay = QueueTransferDescriptor::terminated();
+                qh.overlay = QtdOverlay::terminated();
             });
             mb();
             if submitted.cancelled {
@@ -1793,7 +1854,7 @@ impl crate::backend::ty::ep::EndpointOp for EhciEndpoint {
             let _ = self.schedule.detach(qh_addr, self.transfer_type);
             self.qh.modify_cpu(|qh| {
                 qh.current_qtd = 0;
-                qh.overlay = QueueTransferDescriptor::terminated();
+                qh.overlay = QtdOverlay::terminated();
             });
             mb();
             Ok(())
@@ -1896,10 +1957,10 @@ mod tests {
 
     use super::{
         AsyncSchedule, ControlTdPlan, EHCI_DMA_MASK, EhciEventHandler, EhciPortStatus,
-        EhciRegisters, FRINDEX, PERIODIC_UNLINK_SAFE_UFRAMES, QtdPid, QtdToken, QueueHead,
-        TransferWakeups, USBINTR, USBINTR_ASYNC_ADVANCE, USBINTR_PORT_CHANGE, USBINTR_USBERRINT,
-        USBINTR_USBINT, USBSTS, USBSTS_USBINT, UnlinkBoundary, build_control_td_plan,
-        split_bulk_lengths,
+        EhciRegisters, FRINDEX, PERIODIC_UNLINK_SAFE_UFRAMES, QtdOverlay, QtdPid, QtdToken,
+        QueueHead, QueueTransferDescriptor, TransferWakeups, USBINTR, USBINTR_ASYNC_ADVANCE,
+        USBINTR_PORT_CHANGE, USBINTR_USBERRINT, USBINTR_USBINT, USBSTS, USBSTS_USBINT,
+        UnlinkBoundary, build_control_td_plan, split_bulk_lengths,
     };
     use crate::{
         backend::{
@@ -2229,5 +2290,48 @@ mod tests {
         assert_eq!(core::mem::offset_of!(QueueHead, endpoint_caps), 0x08);
         assert_eq!(core::mem::offset_of!(QueueHead, current_qtd), 0x0c);
         assert_eq!(core::mem::offset_of!(QueueHead, overlay), 0x10);
+    }
+
+    #[test]
+    fn ehci_qtd_and_queue_head_pod_layout_and_roundtrip() {
+        assert_eq!(core::mem::size_of::<QtdOverlay>(), 52);
+        assert_eq!(core::mem::align_of::<QtdOverlay>(), 4);
+        assert_eq!(core::mem::offset_of!(QtdOverlay, next_qtd), 0x00);
+        assert_eq!(core::mem::offset_of!(QtdOverlay, alt_next_qtd), 0x04);
+        assert_eq!(core::mem::offset_of!(QtdOverlay, token), 0x08);
+        assert_eq!(core::mem::offset_of!(QtdOverlay, buffer), 0x0c);
+        assert_eq!(core::mem::offset_of!(QtdOverlay, ext_buffer), 0x20);
+
+        assert_eq!(core::mem::size_of::<QueueTransferDescriptor>(), 64);
+        assert_eq!(core::mem::align_of::<QueueTransferDescriptor>(), 32);
+        assert_eq!(core::mem::offset_of!(QueueTransferDescriptor, _reserved), 0x34);
+
+        assert_eq!(core::mem::size_of::<QueueHead>(), 96);
+        assert_eq!(core::mem::align_of::<QueueHead>(), 32);
+        assert_eq!(core::mem::offset_of!(QueueHead, _reserved), 0x44);
+
+        let token = QtdToken::new(QtdPid::Out, 512).with_active(true);
+        let qtd = QueueTransferDescriptor::new(token, 0x1234_5000, 512);
+        assert_eq!(qtd._reserved, [0; 3]);
+        let qtd_bytes = bytemuck::bytes_of(&qtd);
+        assert_eq!(qtd_bytes.len(), 64);
+        assert_eq!(bytemuck::pod_read_unaligned::<QueueTransferDescriptor>(qtd_bytes), qtd);
+        assert_eq!(&qtd_bytes[0x34..0x40], &[0; 12]);
+
+        let mut qh = QueueHead::endpoint(5, 2, EndpointType::Bulk, 512);
+        qh.set_next_qtd(0x2000_0020);
+        assert_eq!(qh._reserved, [0; 7]);
+        let qh_bytes = bytemuck::bytes_of(&qh);
+        assert_eq!(qh_bytes.len(), 96);
+        assert_eq!(bytemuck::pod_read_unaligned::<QueueHead>(qh_bytes), qh);
+        assert_eq!(
+            u32::from_ne_bytes(qh_bytes[0x10..0x14].try_into().unwrap()),
+            0x2000_0020
+        );
+        assert_eq!(&qh_bytes[0x44..0x60], &[0; 28]);
+
+        let dirty = [0xa5u8; 96];
+        let dirty_qh = bytemuck::pod_read_unaligned::<QueueHead>(&dirty);
+        assert_eq!(bytemuck::bytes_of(&dirty_qh), &dirty);
     }
 }
