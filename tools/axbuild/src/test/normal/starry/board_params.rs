@@ -198,9 +198,11 @@ pub(super) fn resolve_dtb_override(path: &Path) -> anyhow::Result<ResolvedDtbOve
     })
 }
 
-/// Applies the resolved `--dtb-file` override uniformly to a board run config.
-pub(super) fn apply_dtb_override(config: &mut BoardRunConfig, dtb: &ResolvedDtbOverride) {
-    config.dtb_file = Some(dtb.canonical_path.to_string_lossy().into_owned());
+/// Without `--dtb-file`, keep the loaded DTB path independent of the case directory.
+pub(super) fn apply_dtb_override(config: &mut BoardRunConfig, dtb: Option<&ResolvedDtbOverride>) {
+    if let Some(dtb) = dtb {
+        config.dtb_file = Some(dtb.canonical_path.to_string_lossy().into_owned());
+    }
 }
 
 fn validate_param_key(key: &str) -> anyhow::Result<()> {
@@ -275,20 +277,6 @@ mod tests {
 
     use super::*;
     use crate::test::normal::starry::board_batch;
-
-    fn sample_config(cmd: &str) -> BoardRunConfig {
-        BoardRunConfig {
-            board_type: "fixture-board".into(),
-            timeout: Some(60),
-            shell_check_steps: vec![ShellCheckStep {
-                shell_prefix: Some("root>".into()),
-                shell_cmd: Some(cmd.into()),
-                success_regex: Some(vec!["^OK$".into()]),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn cli_params_reject_duplicates_malformed_pairs_and_unsafe_chars() {
@@ -447,11 +435,37 @@ timeout = 60
 
         let mut left = sample_config("first");
         let mut right = sample_config("second");
-        right.dtb_file = Some("other.dtb".into());
+        let configured = "platforms/fixture.dtb";
+        left.dtb_file = Some(configured.into());
+        right.dtb_file = Some(configured.into());
+        apply_dtb_override(&mut left, None);
+        apply_dtb_override(&mut right, None);
+        assert!(board_batch::compatible(&left, &right));
+        assert_eq!(left.dtb_file.as_deref(), Some(configured));
+
+        right.dtb_file = None;
         assert!(!board_batch::compatible(&left, &right));
 
-        apply_dtb_override(&mut left, &dtb);
-        apply_dtb_override(&mut right, &dtb);
+        apply_dtb_override(&mut left, Some(&dtb));
+        apply_dtb_override(&mut right, Some(&dtb));
+        assert_eq!(
+            left.dtb_file.as_deref().map(Path::new),
+            Some(dtb.canonical_path.as_path())
+        );
         assert!(board_batch::compatible(&left, &right));
+    }
+
+    fn sample_config(cmd: &str) -> BoardRunConfig {
+        BoardRunConfig {
+            board_type: "fixture-board".into(),
+            timeout: Some(60),
+            shell_check_steps: vec![ShellCheckStep {
+                shell_prefix: Some("root>".into()),
+                shell_cmd: Some(cmd.into()),
+                success_regex: Some(vec!["^OK$".into()]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
     }
 }
