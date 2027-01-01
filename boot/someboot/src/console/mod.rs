@@ -505,6 +505,18 @@ impl EarlySerial {
     }
 
     pub fn try_write(&mut self, bytes: &[u8]) -> usize {
+        // The port driver sets the batch limit from the FIFO enable bits and
+        // latches receive errors on status reads. The caller retries short writes.
+        #[cfg(target_arch = "x86_64")]
+        if let EarlySerialRaw::Ns16550Port(port) = &mut self.raw {
+            let written = port.try_write(bytes);
+            if written != 0 {
+                self.tx_state
+                    .remove(SerialEvent::TX_READY | SerialEvent::TX_ERROR);
+            }
+            return written;
+        }
+
         let mut written = 0;
         while written < bytes.len() {
             self.refresh_status();
