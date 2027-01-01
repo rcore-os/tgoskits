@@ -241,3 +241,15 @@ fn controller_and_idmac_completion_must_both_arrive() {
         BlockProgress::Complete
     );
 }
+
+#[test]
+fn failed_dma_recovery_poisons_controller() {
+    let mut mmio = [0u32; 256];
+    let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
+    let mut host = unsafe { DwMmc::new(base) };
+    // Leave FIFO/DMA reset bits latched so recovery cannot confirm hardware stopped.
+    host.regs.ctrl().update(|r| r.with_dma_reset(true));
+
+    assert!(host.recover_after_idmac_error(Phase::DataRead).is_err());
+    assert!(host.check_not_poisoned().is_err());
+}

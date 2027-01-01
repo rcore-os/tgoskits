@@ -34,9 +34,10 @@
 //!   `dma-coherent`, `dma-ranges`, and `zicbom`; JH7110 masters are non-coherent
 //!   unless routed via a coherent port and use SiFive `ccache` (`sifive,ccache0`
 //!   at `0x2010000`) in Linux (`RISCV_NONSTANDARD_CACHE_OPS`). Because
-//!   `someboot` lacks SiFive `ccache` maintenance and `Svpbmt` NC RAM,
-//!   `DirectDma::require_cache_maintenance` gates `dwmmc-host` IDMAC WB paths
-//!   instead of failing wholesale here.
+//!   `axplat-dyn` wires `sifive,ccache0` flush maintenance for write-back DMA
+//!   (non-cacheable `Svpbmt` RAM remains unavailable), while
+//!   `DirectDma::require_cache_maintenance` still gates WB paths whenever no
+//!   maintenance controller is initialized.
 //! - **Phytium PE2204**: repository `phytiumpi_firefly.dtb` declares
 //!   `dma-coherent` on `/soc` with no `dma-ranges`; leave coherency to firmware.
 //! - **Loongson 2K1000**: Linux v6.12 `loongson-2k1000.dtsi:101` and

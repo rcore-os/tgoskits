@@ -15,6 +15,8 @@ impl InitIf for Initialization {
 
     fn init_later(_cpu_id: usize, _dtb: usize) {
         somehal::post_paging();
+        #[cfg(all(target_arch = "riscv64", not(feature = "thead-mae")))]
+        crate::sifive_ccache::init_from_fdt();
         // Publish the built-in direct DMA capability before the post-kernel
         // probes start: `rdrive` already holds the device tree here, and no
         // device can ask for DMA until probing begins.

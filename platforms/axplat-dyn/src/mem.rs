@@ -199,6 +199,10 @@ impl MemIf for Memory {
     }
 
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize) {
+        #[cfg(all(target_arch = "riscv64", not(feature = "thead-mae")))]
+        if crate::sifive_ccache::flush_range(addr.as_usize(), size) {
+            return;
+        }
         somehal::cache::dcache_range(to_somehal_dcache_op(op), addr.as_usize() as *const u8, size);
     }
 
@@ -210,11 +214,18 @@ impl MemIf for Memory {
     }
 
     fn has_dma_cache_maintenance() -> bool {
-        // Other platforms only perform a fence for these maintenance requests.
-        cfg!(any(
-            target_arch = "aarch64",
-            all(target_arch = "riscv64", feature = "thead-mae")
-        ))
+        #[cfg(all(target_arch = "riscv64", not(feature = "thead-mae")))]
+        {
+            return crate::sifive_ccache::is_ready();
+        }
+        #[cfg(not(all(target_arch = "riscv64", not(feature = "thead-mae"))))]
+        {
+            // Other platforms only perform a fence for these maintenance requests.
+            cfg!(any(
+                target_arch = "aarch64",
+                all(target_arch = "riscv64", feature = "thead-mae")
+            ))
+        }
     }
 }
 
