@@ -271,7 +271,7 @@ dma-api = { workspace = true, optional = true }
 sg200x-jpu = { workspace = true, optional = true }
 # 0.10 to match sg200x-bsp 0.7.x's internal tock-registers; the Writeable trait
 # must come from the same version as sg200x-bsp's ReadWrite types.
-tock-registers = { workspace = true, optional = true }
+tock-registers = { version = "0.10", optional = true }
 ax-tracepoint = { workspace = true, optional = true }
 kbpf-basic = { version = "0.6", optional = true }
 rbpf = { optional = true, version = "0.4", default-features = false }
