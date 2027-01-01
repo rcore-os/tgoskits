@@ -24,6 +24,18 @@ fn missing_tables_allow_requesters_and_return_none_for_smmuv3() {
     assert!(system.check_pci_dma_route(dev, &[]).is_ok());
     assert!(system.check_device_dma_route(r"\_SB.DEV0").is_ok());
     assert_eq!(system.pci_smmuv3_route(dev, &[]).unwrap(), None);
+    assert_eq!(system.dma_platform_oem(), None);
+}
+
+#[test]
+fn platform_default_requires_agreeing_firmware_identities() {
+    let mut fadt = sdt(b"FACP", &[0; 240]);
+    let same = AcpiFixture::new(&[&fadt]).system();
+    assert_eq!(same.dma_platform_oem(), Some((*b"TEST  ", *b"DMAREMAP")));
+    fadt[10..16].copy_from_slice(b"OTHER ");
+    checksum(&mut fadt, 9);
+    let other = AcpiFixture::new(&[&fadt]).system();
+    assert_eq!(other.dma_platform_oem(), None);
 }
 
 #[test]

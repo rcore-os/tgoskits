@@ -47,7 +47,6 @@
 //!   ACPI**: return [`BusDmaDefaults::default()`].
 
 use alloc::format;
-use core::mem::size_of;
 
 use ax_driver::platform_dma::{BusDmaDefaults, DmaBus, DmaCoherency, install_bus_dma};
 use rdrive::probe::{
@@ -59,14 +58,6 @@ use rdrive::probe::{
 use super::direct_dma::{declares_compatible, identity_windows, is_enabled, root_of};
 
 const FW_CFG_COMPATIBLE: &str = "qemu,fw-cfg-mmio";
-const ACPI_RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
-const ACPI_XSDT_SIGNATURE: &[u8; 4] = b"XSDT";
-const ACPI_RSDT_SIGNATURE: &[u8; 4] = b"RSDT";
-const ACPI_FADT_SIGNATURE: &[u8; 4] = b"FACP";
-const QEMU_ACPI_OEM_ID: &[u8; 6] = b"BOCHS ";
-const QEMU_ACPI_OEM_TABLE_ID: &[u8; 8] = b"BXPC    ";
-const ACPI_SDT_HEADER_LEN: usize = 36;
-const ACPI_MAX_TABLE_LEN: usize = 1 << 20;
 const LOONGARCH_NODE_ID_SHIFT: u64 = 44;
 
 /// Proven bus-level defaults for one matched platform and bus scope.
@@ -252,11 +243,9 @@ fn acpi_bus_defaults(
         }
         None => format!("acpi:{bus_label}"),
     };
-    let is_qemu_acpi = somehal::rsdp_addr_phys().is_some_and(|rsdp| {
-        // SAFETY: `somehal::rsdp_addr_phys` points at the retained firmware
-        // RSDP mapped via `someboot::mem::phys_to_virt`.
-        unsafe { is_qemu_acpi_tables(rsdp, |addr| someboot::mem::phys_to_virt(addr).cast_const()) }
-    });
+    let is_qemu_acpi = cfg!(target_arch = "loongarch64")
+        && rdrive::probe::acpi::with_acpi(|system| system.dma_platform_oem()).flatten()
+            == Some((*b"BOCHS ", *b"BXPC    "));
     let single_node_ram = is_single_node_linear_ram(ax_plat::mem::phys_ram_ranges());
     let policy = resolve_acpi_policy(current_target_arch(), is_qemu_acpi, single_node_ram);
     let windows = if policy.identity_ram {
@@ -307,122 +296,6 @@ fn is_single_node_linear_ram(ranges: impl Iterator<Item = (usize, usize)>) -> bo
     saw_any
 }
 
-/// Checks whether the ACPI root table and FADT both carry QEMU's default OEM
-/// identity (`BOCHS ` / `BXPC    `) with valid checksums.
-///
-/// # Safety
-/// `to_virt` must map the firmware RSDP, its RSDT/XSDT, and the referenced FADT
-/// as readable, immutable memory for their declared lengths.
-unsafe fn is_qemu_acpi_tables(rsdp_phys: usize, to_virt: impl Fn(usize) -> *const u8) -> bool {
-    if rsdp_phys == 0 {
-        return false;
-    }
-    let Some((root_phys, entry_size)) = (unsafe { read_rsdp_root(rsdp_phys, &to_virt) }) else {
-        return false;
-    };
-    let expected_sig = if entry_size == 8 {
-        ACPI_XSDT_SIGNATURE
-    } else {
-        ACPI_RSDT_SIGNATURE
-    };
-    let Some(root_bytes) = (unsafe { read_validated_sdt(root_phys, expected_sig, &to_virt) })
-    else {
-        return false;
-    };
-    if !has_qemu_oem(root_bytes) {
-        return false;
-    }
-    let entries = &root_bytes[ACPI_SDT_HEADER_LEN..];
-    if !entries.len().is_multiple_of(entry_size) {
-        return false;
-    }
-    for chunk in entries.chunks_exact(entry_size) {
-        let addr = if entry_size == 8 {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(chunk);
-            u64::from_le_bytes(buf) as usize
-        } else {
-            let mut buf = [0u8; 4];
-            buf.copy_from_slice(chunk);
-            u32::from_le_bytes(buf) as usize
-        };
-        if let Some(fadt_bytes) =
-            unsafe { read_validated_sdt(addr, ACPI_FADT_SIGNATURE, &to_virt) }
-        {
-            return has_qemu_oem(fadt_bytes);
-        }
-    }
-    false
-}
-
-unsafe fn read_rsdp_root(
-    rsdp_phys: usize,
-    to_virt: &impl Fn(usize) -> *const u8,
-) -> Option<(usize, usize)> {
-    let base = to_virt(rsdp_phys);
-    if base.is_null() {
-        return None;
-    }
-    let prefix = unsafe { core::slice::from_raw_parts(base, 20) };
-    if &prefix[..8] != ACPI_RSDP_SIGNATURE || !valid_checksum(prefix) {
-        return None;
-    }
-    let revision = prefix[15];
-    if revision >= 2 {
-        let ext = unsafe { core::slice::from_raw_parts(base, 36) };
-        let length = u32::from_le_bytes(ext[20..24].try_into().ok()?) as usize;
-        if length < 36 || length > ACPI_MAX_TABLE_LEN {
-            return None;
-        }
-        let full = unsafe { core::slice::from_raw_parts(base, length) };
-        if !valid_checksum(full) {
-            return None;
-        }
-        let xsdt = u64::from_le_bytes(ext[24..32].try_into().ok()?);
-        if xsdt != 0 {
-            return usize::try_from(xsdt).ok().map(|addr| (addr, 8));
-        }
-    }
-    let rsdt = u32::from_le_bytes(prefix[16..20].try_into().ok()?) as usize;
-    (rsdt != 0).then_some((rsdt, size_of::<u32>()))
-}
-
-unsafe fn read_validated_sdt<'a>(
-    phys: usize,
-    expected_sig: &[u8; 4],
-    to_virt: &impl Fn(usize) -> *const u8,
-) -> Option<&'a [u8]> {
-    if phys == 0 {
-        return None;
-    }
-    let base = to_virt(phys);
-    if base.is_null() {
-        return None;
-    }
-    let header = unsafe { core::slice::from_raw_parts(base, ACPI_SDT_HEADER_LEN) };
-    if &header[..4] != expected_sig {
-        return None;
-    }
-    let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-    if !(ACPI_SDT_HEADER_LEN..=ACPI_MAX_TABLE_LEN).contains(&length) {
-        return None;
-    }
-    // Check address arithmetic cannot wrap before forming slice.
-    let _ = phys.checked_add(length - 1)?;
-    let table = unsafe { core::slice::from_raw_parts(base, length) };
-    valid_checksum(table).then_some(table)
-}
-
-fn has_qemu_oem(sdt_bytes: &[u8]) -> bool {
-    sdt_bytes.len() >= ACPI_SDT_HEADER_LEN
-        && &sdt_bytes[10..16] == QEMU_ACPI_OEM_ID
-        && &sdt_bytes[16..24] == QEMU_ACPI_OEM_TABLE_ID
-}
-
-fn valid_checksum(bytes: &[u8]) -> bool {
-    bytes.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0
-}
-
 fn current_target_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "aarch64"
@@ -440,10 +313,6 @@ fn current_target_arch() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn checksum(bytes: &[u8]) -> u8 {
-        bytes.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b))
-    }
 
     fn base_scope(arch: &'static str) -> FdtBusScope<'static> {
         FdtBusScope {
@@ -503,39 +372,6 @@ mod tests {
         assert!(is_single_node_linear_ram([(0x9000_0000, 0x2000_0000)].into_iter()));
         assert!(!is_single_node_linear_ram([(1 << 44, 0x1000)].into_iter()));
         assert!(!is_single_node_linear_ram([].into_iter()));
-    }
-
-    #[test]
-    fn qemu_acpi_header_check_rejects_foreign_oem() {
-        let mut fadt = [0u8; 36];
-        fadt[..4].copy_from_slice(ACPI_FADT_SIGNATURE);
-        fadt[4..8].copy_from_slice(&36u32.to_le_bytes());
-        fadt[10..16].copy_from_slice(QEMU_ACPI_OEM_ID);
-        fadt[16..24].copy_from_slice(QEMU_ACPI_OEM_TABLE_ID);
-        fadt[9] = checksum(&fadt);
-
-        let mut xsdt = [0u8; 44];
-        xsdt[..4].copy_from_slice(ACPI_XSDT_SIGNATURE);
-        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
-        xsdt[10..16].copy_from_slice(QEMU_ACPI_OEM_ID);
-        xsdt[16..24].copy_from_slice(QEMU_ACPI_OEM_TABLE_ID);
-        xsdt[36..44].copy_from_slice(&(fadt.as_ptr() as u64).to_le_bytes());
-        xsdt[9] = checksum(&xsdt);
-
-        let mut rsdp = [0u8; 36];
-        rsdp[..8].copy_from_slice(ACPI_RSDP_SIGNATURE);
-        rsdp[15] = 2;
-        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
-        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
-        rsdp[8] = checksum(&rsdp[..20]);
-        rsdp[32] = checksum(&rsdp);
-
-        assert!(unsafe { is_qemu_acpi_tables(rsdp.as_ptr() as usize, |a| a as *const u8) });
-
-        fadt[10..16].copy_from_slice(b"LOONGS");
-        fadt[9] = 0;
-        fadt[9] = checksum(&fadt);
-        assert!(!unsafe { is_qemu_acpi_tables(rsdp.as_ptr() as usize, |a| a as *const u8) });
     }
 
     #[test]

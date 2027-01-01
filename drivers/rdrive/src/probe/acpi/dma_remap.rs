@@ -13,7 +13,7 @@ mod tests;
 use alloc::{format, string::String, vec::Vec};
 use core::{fmt, mem::size_of};
 
-use acpi::{AcpiTables, PhysicalMapping, sdt::SdtHeader};
+use acpi::{AcpiTables, PhysicalMapping, rsdp::Rsdp, sdt::SdtHeader};
 use log::warn;
 
 use self::{
@@ -64,6 +64,7 @@ impl fmt::Debug for AcpiSmmuV3Route {
 /// Parsed ACPI DMA remapping state retained by [`System`].
 #[derive(Debug, Default)]
 pub(super) struct AcpiDmaRemap {
+    platform_oem: Option<([u8; 6], [u8; 8])>,
     dmar: Option<DmarTable>,
     iort: Option<IortTable>,
     unsupported: Vec<UnsupportedTable>,
@@ -138,6 +139,12 @@ enum AcpiDmaRoute {
 }
 
 impl System {
+    /// OEM and table IDs when the validated root and FADT agree. A BSP
+    /// can use these facts without mapping firmware pointers a second time.
+    pub fn dma_platform_oem(&self) -> Option<([u8; 6], [u8; 8])> {
+        self.dma_remap.as_ref().ok()?.platform_oem
+    }
+
     /// Checks whether a PCI endpoint requires ACPI DMA remapping.
     ///
     /// Returns `Ok(())` only when all present remapping tables are valid and
@@ -278,11 +285,23 @@ pub(super) fn parse_tables(
     handler: &AcpiHandler,
 ) -> Result<AcpiDmaRemap, DmaRemapError> {
     let mut remap = AcpiDmaRemap::default();
+    let root_oem = validate_root(handler)?;
+    let mut fadt_seen = false;
     for phys_address in tables.table_entries() {
         let Some(signature) = read_signature(phys_address, handler)? else {
             continue;
         };
         match signature {
+            [b'F', b'A', b'C', b'P'] => {
+                if fadt_seen {
+                    return Err(DmaRemapError::new("FADT", "duplicate", "multiple fixed tables"));
+                }
+                fadt_seen = true;
+                let oem = with_validated_sdt("FADT", phys_address, handler, |bytes| {
+                    Ok(table_oem(bytes))
+                })?;
+                remap.platform_oem = (root_oem == oem).then_some(oem);
+            }
             DMAR_SIG => {
                 if remap.dmar.is_some() {
                     return Err(DmaRemapError::new(
@@ -322,6 +341,37 @@ pub(super) fn parse_tables(
         }
     }
     Ok(remap)
+}
+
+fn validate_root(handler: &AcpiHandler) -> Result<([u8; 6], [u8; 8]), DmaRemapError> {
+    // SAFETY: System retains the same permanent RSDP mapping used to
+    // construct AcpiTables. The ACPI library checks a fixed 20 or 36 bytes.
+    let rsdp = unsafe {
+        PhysicalMapping::<_, Rsdp>::new(handler.root.rsdp, size_of::<Rsdp>(), handler)
+    };
+    rsdp.validate().map_err(|_| DmaRemapError::new("RSDP", "header", "invalid root pointer"))?;
+    let (address, signature, stride) = if rsdp.revision() > 1 && rsdp.xsdt_address() != 0 {
+        let address = usize::try_from(rsdp.xsdt_address())
+            .map_err(|_| DmaRemapError::new("XSDT", "header", "root address too large"))?;
+        (address, b"XSDT", 8)
+    } else {
+        (rsdp.rsdt_address() as usize, b"RSDT", 4)
+    };
+    with_validated_sdt("RSDT/XSDT", address, handler, |bytes| {
+        if !bytes.starts_with(signature) || !(bytes.len() - size_of::<SdtHeader>()).is_multiple_of(stride) {
+            return Err(DmaRemapError::new("RSDT/XSDT", "header", "invalid table directory"));
+        }
+        Ok(table_oem(bytes))
+    })
+}
+
+fn table_oem(bytes: &[u8]) -> ([u8; 6], [u8; 8]) {
+    // with_validated_sdt has established the full fixed header.
+    let mut oem = [0; 6];
+    let mut table = [0; 8];
+    oem.copy_from_slice(&bytes[10..16]);
+    table.copy_from_slice(&bytes[16..24]);
+    (oem, table)
 }
 
 fn to_smmuv3_route(
@@ -463,7 +513,7 @@ fn with_validated_sdt<T>(
         unsafe { PhysicalMapping::<_, SdtHeader>::new(phys_address, header_len, handler) };
     let length = header_map.length as usize;
     drop(header_map);
-    if length < header_len || length > isize::MAX as usize || phys_address.checked_add(length).is_none()
+    if !(header_len..=16 * 1024 * 1024).contains(&length) || phys_address.checked_add(length).is_none()
     {
         return Err(DmaRemapError::new(table, "header", "invalid SDT length"));
     }
