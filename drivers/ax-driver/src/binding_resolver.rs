@@ -176,7 +176,7 @@ pub(crate) fn fdt_device_dma_for_node(
     if let Some((windows, coherency)) =
         resolve_direct_dma_inputs(&requester.path(), ranges, declared, defaults)?
     {
-        return bind_direct_windows(requester, windows, coherency, constraints);
+        return bind_direct_windows(&requester.path(), windows, coherency, constraints);
     }
     if requester.id() == info.node.id()
         && let Some(dma) = crate::platform_dma::fdt_direct_dma(info)?
@@ -286,8 +286,14 @@ fn validate_fdt_direct_chain(
                 )));
             }
         }
-        let coherent = node.as_node().get_property("dma-coherent").is_some();
-        let non_coherent = node.as_node().get_property("dma-noncoherent").is_some();
+        let flag = |name: &str| match node.as_node().get_property(name) {
+            Some(property) if !property.data.is_empty() => Err(OnProbeError::other(format!(
+                "[{}] malformed boolean {name} on {}", requester.path(), node.path()
+            ))),
+            property => Ok(property.is_some()),
+        };
+        let coherent = flag("dma-coherent")?;
+        let non_coherent = flag("dma-noncoherent")?;
         if coherent && non_coherent {
             return Err(OnProbeError::other(format!(
                 "[{}] declares both dma-coherent and dma-noncoherent on {}",
@@ -311,8 +317,8 @@ fn validate_fdt_direct_chain(
 }
 
 /// Binds a proven window set narrowed by `constraints`.
-fn bind_direct_windows(
-    requester: rdrive::probe::fdt::NodeType<'_>,
+pub(crate) fn bind_direct_windows(
+    requester: &str,
     windows: dma_api::DirectWindows,
     coherency: DmaCoherency,
     constraints: dma_api::DmaConstraints,
@@ -324,8 +330,7 @@ fn bind_direct_windows(
     // only narrows those windows.
     unsafe { axklib::dma::bind_direct(windows, coherency, ceiling) }.map_err(|error| {
         OnProbeError::other(format!(
-            "[{}] direct DMA binding failed: {error}",
-            requester.path()
+            "[{requester}] direct DMA binding failed: {error}"
         ))
     })
 }
@@ -419,7 +424,7 @@ fn bind_windows(
     windows: dma_api::DirectWindows,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
     let constraints = window_constraint_ceiling(&windows);
-    bind_direct_windows(info.node, windows, DmaCoherency::Coherent, constraints)
+    bind_direct_windows(&info.node.path(), windows, DmaCoherency::Coherent, constraints)
 }
 
 /// What the device tree proves about coherency along one DMA path.

@@ -458,13 +458,15 @@ fn map_phandle_reg(
 }
 
 fn map_reg(reg: RegFixed) -> Result<NonNull<u8>, OnProbeError> {
-    let size = align_up_4k((reg.size.unwrap_or(0x1000) as usize).max(1));
-    iomap(reg.address as usize, size)
-}
-
-fn align_up_4k(size: usize) -> usize {
-    const MASK: usize = 0xfff;
-    (size + MASK) & !MASK
+    let start = usize::try_from(reg.address)
+        .map_err(|_| OnProbeError::other("unrepresentable DWC3 register base"))?;
+    let size = usize::try_from(reg.size.unwrap_or(0x1000))
+        .ok()
+        .filter(|size| *size != 0)
+        .and_then(|size| size.checked_next_multiple_of(0x1000))
+        .filter(|size| start.checked_add(*size).is_some())
+        .ok_or_else(|| OnProbeError::other("invalid DWC3 register extent"))?;
+    iomap(start, size)
 }
 
 /// Resolves the actual DMA requester node for a DWC3 core node.
@@ -474,12 +476,12 @@ fn align_up_4k(size: usize) -> usize {
 fn dma_requester_node<'a>(
     info: &FdtInfo<'a>,
 ) -> Result<rdrive::probe::fdt::NodeType<'a>, OnProbeError> {
-    if info
-        .node
-        .as_node()
-        .get_property("linux,sysdev_is_parent")
-        .is_some()
-    {
+    if let Some(flag) = info.node.as_node().get_property("linux,sysdev_is_parent") {
+        if !flag.data.is_empty() {
+            return Err(OnProbeError::other(format!(
+                "[{}] invalid linux,sysdev_is_parent flag", info.node.path()
+            )));
+        }
         return info.node.parent().ok_or_else(|| {
             OnProbeError::other(format!(
                 "[{}] declares linux,sysdev_is_parent without a parent node",
@@ -498,8 +500,9 @@ fn read_dwc3_dma_mask(
     path: &str,
 ) -> Result<u64, OnProbeError> {
     let min_bytes = DWC3_GHWPARAMS0_OFFSET + core::mem::size_of::<u32>();
-    let mapped_bytes = align_up_4k((reg.size.unwrap_or(0x1000) as usize).max(1));
-    if mapped_bytes < min_bytes {
+    // Page padding is not part of the controller's register window.
+    let mapped_bytes = reg.size.unwrap_or(0);
+    if mapped_bytes < min_bytes as u64 || !ctrl.as_ptr().cast::<u32>().is_aligned() {
         return Err(OnProbeError::other(format!(
             "[{path}] DWC3 register window ({mapped_bytes:#x} bytes) does not cover GHWPARAMS0 at \
              {DWC3_GHWPARAMS0_OFFSET:#x}"

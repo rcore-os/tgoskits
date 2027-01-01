@@ -12,7 +12,7 @@ use rdrive::probe::{
 };
 
 use crate::{
-    binding_resolver::window_constraint_ceiling,
+    binding_resolver::bind_direct_windows,
     platform_dma::{BusDmaDefaults, DmaBus, bus_defaults},
 };
 
@@ -31,13 +31,7 @@ pub fn acpi_device_dma(
     }
     let (windows, coherency) = resolve(config, || bus_defaults(DmaBus::Acpi(info.path)))
         .map_err(|reason| OnProbeError::other(format!("ACPI {}: {reason}", info.path)))?;
-    let ceiling = window_constraint_ceiling(&windows).intersect(constraints);
-    // SAFETY: This namespace device has no required translation. Its inherited
-    // _DMA or platform-confirmed bus rule proves the ranges; the caller's
-    // hardware constraints can only narrow them.
-    unsafe { axklib::dma::bind_direct(windows, coherency, ceiling) }.map_err(|error| {
-        OnProbeError::other(format!("ACPI {}: DMA binding failed: {error}", info.path))
-    })
+    bind_direct_windows(info.path, windows, coherency, constraints)
 }
 
 #[cfg(any(
@@ -126,9 +120,9 @@ mod tests {
         };
         let (windows, policy) = resolve(config, || panic!("unexpected fallback")).unwrap();
         assert_eq!(policy, DmaCoherency::NonCoherent);
-        let constraints = window_constraint_ceiling(&windows);
-        let translate = |pa, bytes| windows.map_range(
-            DmaPhysAddr::new(pa), NonZeroU64::new(bytes).unwrap(), constraints
+        let dma = bind_direct_windows("test", windows, policy, DmaConstraints::new(0x2fff)).unwrap();
+        let translate = |pa, bytes| dma.translate_direct_range(
+            DmaPhysAddr::new(pa), NonZeroU64::new(bytes).unwrap()
         );
         assert_eq!(translate(0x9000, 0x1000).unwrap().as_u64(), 0x1000);
         assert_eq!(translate(0xcfff, 1).unwrap().as_u64(), 0x2fff);

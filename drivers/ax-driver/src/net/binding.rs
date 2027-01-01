@@ -114,20 +114,17 @@ impl PlatformDeviceNet for rdrive::PlatformDevice {
 }
 
 pub trait ProbeFdtNet {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    /// Retain the same capability used to initialize the device's queues.
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
 impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = crate::fdt_device_dma(
-            self.info(),
-            dma_api::DmaConstraints::new(u64::MAX),
-        )?;
         let info = binding_info_from_fdt(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }
