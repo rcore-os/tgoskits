@@ -9,9 +9,18 @@ use rdrive::{
 
 use crate::{BindingInfo, BindingIrq};
 
-#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
-pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
-    chain_coherency(info.node, &|phandle| info.get_by_phandle(phandle))
+#[cfg(any(test, feature = "pci"))]
+pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> Result<DmaCoherency, OnProbeError> {
+    // A PCI root can have translated and direct requesters at the same time.
+    // Validate the path here, then classify each RID during enumeration.
+    let declared = fdt_chain_coherency(info.node, &|phandle| info.get_by_phandle(phandle), false)?;
+    if let Some(cache) = declared {
+        return Ok(cache);
+    }
+    let defaults = crate::platform_dma::bus_defaults(crate::platform_dma::DmaBus::Fdt(info.node))?;
+    Ok(defaults
+        .coherency
+        .unwrap_or_else(platform_default_dma_coherency))
 }
 
 /// Returns the next hop of the DMA path of one device tree node.
@@ -65,38 +74,12 @@ pub(crate) fn dma_mem_interconnect_phandle<'a>(
 }
 
 /// Reports the cache coherency the architecture assumes for an undeclared path.
-#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
+#[cfg(any(test, feature = "pci", feature = "virtio-gpu-base"))]
 pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     if cfg!(target_arch = "aarch64") {
         DmaCoherency::NonCoherent
     } else {
         DmaCoherency::Coherent
-    }
-}
-
-/// Reports what the DMA path of one node declares about coherency.
-///
-/// An explicit `dma-coherent` wins over a `dma-noncoherent` on the same node, and a
-/// path without any declaration falls back to the architecture default. A caller
-/// that needs a proven coherency compares this with the flag the firmware
-/// description published instead of assuming either of them.
-#[cfg(any(test, feature = "pci", virtio_dev, feature = "virtio-gpu-base"))]
-pub(crate) fn chain_coherency<'a>(
-    start: rdrive::probe::fdt::NodeType<'a>,
-    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
-) -> DmaCoherency {
-    let mut node = start;
-    loop {
-        if node.as_node().get_property("dma-coherent").is_some() {
-            return DmaCoherency::Coherent;
-        }
-        if node.as_node().get_property("dma-noncoherent").is_some() {
-            return DmaCoherency::NonCoherent;
-        }
-        let Some(parent) = next_dma_parent(by_phandle, node) else {
-            return platform_default_dma_coherency();
-        };
-        node = parent;
     }
 }
 
@@ -212,7 +195,7 @@ fn fdt_device_dma_with_lookup<'a>(
     constraints: dma_api::DmaConstraints,
     probe_info: Option<&FdtInfo<'_>>,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
-    let declared = validate_fdt_direct_chain(requester, by_phandle)?;
+    let declared = fdt_chain_coherency(requester, by_phandle, true)?;
     let ranges = crate::dma_windows::fdt_dma_ranges(requester, by_phandle)?;
     let needs_defaults =
         !matches!(ranges, crate::dma_windows::FdtDmaRanges::Windows(_)) || declared.is_none();
@@ -309,9 +292,10 @@ fn resolve_direct_dma_inputs(
 }
 
 /// Walks an FDT requester's DMA chain strictly without guessing coherency.
-fn validate_fdt_direct_chain<'a>(
+fn fdt_chain_coherency<'a>(
     requester: rdrive::probe::fdt::NodeType<'a>,
     by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
+    require_direct: bool,
 ) -> Result<Option<DmaCoherency>, OnProbeError> {
     let mut visited = Vec::new();
     let mut declared = None;
@@ -326,7 +310,7 @@ fn validate_fdt_direct_chain<'a>(
         }
         visited.push(node.id());
         for property in ["iommus", "iommu-map", "iommu-map-mask"] {
-            if node.as_node().get_property(property).is_some() {
+            if require_direct && node.as_node().get_property(property).is_some() {
                 return Err(OnProbeError::other(format!(
                     "[{}] declares {property} on {}, so its DMA addresses are routed through an \
                      IOMMU",
@@ -975,10 +959,19 @@ mod dma_coherency_fdt_tests {
     }];
 
     fn capture_dma_coherency(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
-        CAPTURED_COHERENCY.lock().unwrap().push((
-            String::from(probe.info().node.name()),
-            super::dma_coherency_from_fdt(probe.info()),
-        ));
+        let name = probe.info().node.name();
+        let cache = super::dma_coherency_from_fdt(probe.info());
+        if name == "both-properties" {
+            assert!(
+                cache.is_err(),
+                "conflicting declarations must not authorize DMA"
+            );
+            return Ok(());
+        }
+        CAPTURED_COHERENCY
+            .lock()
+            .unwrap()
+            .push((String::from(name), cache?));
         Ok(())
     }
 
@@ -1118,7 +1111,6 @@ mod dma_coherency_fdt_tests {
         let captured = CAPTURED_COHERENCY.lock().unwrap();
         assert_captured(&captured, "explicit-coherent", DmaCoherency::Coherent);
         assert_captured(&captured, "explicit-noncoherent", DmaCoherency::NonCoherent);
-        assert_captured(&captured, "both-properties", DmaCoherency::Coherent);
         assert_captured(&captured, "parent-coherent", DmaCoherency::Coherent);
         assert_captured(&captured, "parent-noncoherent", DmaCoherency::NonCoherent);
         assert_captured(&captured, "dma-mem-over-parent", DmaCoherency::NonCoherent);

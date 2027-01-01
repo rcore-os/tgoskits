@@ -216,7 +216,7 @@ impl MemIf for Memory {
     fn has_dma_cache_maintenance() -> bool {
         #[cfg(all(target_arch = "riscv64", not(feature = "thead-mae")))]
         {
-            return crate::sifive_ccache::is_ready();
+            crate::sifive_ccache::is_ready()
         }
         #[cfg(not(all(target_arch = "riscv64", not(feature = "thead-mae"))))]
         {

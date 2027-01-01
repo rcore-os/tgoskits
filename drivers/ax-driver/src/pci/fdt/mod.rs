@@ -83,7 +83,7 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut drv = PcieController::new(driver);
     drv.set_bus_range(bus_start, bus_end);
     drv.set_dma_coherent(matches!(
-        dma_coherency_from_fdt(&info),
+        dma_coherency_from_fdt(&info)?,
         dma_api::DmaCoherency::Coherent
     ));
     if let Some(map) = pci_iommu_map(&info)? {

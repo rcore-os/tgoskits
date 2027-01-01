@@ -289,7 +289,7 @@ pub(super) fn probe_rk3588(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let mut drv = PcieController::new(host);
     drv.set_dma_coherent(matches!(
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
+        crate::binding_resolver::dma_coherency_from_fdt(&info)?,
         dma_api::DmaCoherency::Coherent
     ));
     for range in &resources.ranges {

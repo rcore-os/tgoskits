@@ -176,7 +176,7 @@ fn validate_reg_window(
     if size < MIN_REG_BYTES {
         return Err("ccache reg window too small for CONFIG and FLUSH64");
     }
-    if base % core::mem::size_of::<u64>() as u64 != 0 {
+    if !base.is_multiple_of(core::mem::size_of::<u64>() as u64) {
         return Err("ccache reg base is not 8-byte aligned");
     }
     let end = base
@@ -229,7 +229,8 @@ fn decode_ccache_config(raw_cfg: u32, dt_line_size: Option<usize>) -> Result<usi
 }
 
 fn is_valid_line_size(size: usize) -> bool {
-    size.is_power_of_two() && size >= (1usize << MIN_LINE_LOG2) && size <= (1usize << MAX_LINE_LOG2)
+    size.is_power_of_two()
+        && ((1usize << MIN_LINE_LOG2)..=(1usize << MAX_LINE_LOG2)).contains(&size)
 }
 
 fn flush_virtual_range(controller: CcacheController, start_va: usize, size: usize) {
