@@ -201,7 +201,7 @@ impl Registers for ResetFaultRegisters {
             Fault::DelayReset(reads)
                 if reset_requested
                     && reads
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                             left.checked_sub(1)
                         })
                         .is_ok() =>

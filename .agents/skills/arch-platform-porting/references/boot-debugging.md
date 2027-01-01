@@ -119,7 +119,7 @@ SVM 当前对 guest 隐藏 MTRR、EXTAPIC 和 IBS。`setup_msr_bitmap()` 拦截 
 | 启动加载器 | `boot/someboot/src/**` | 入口二进制接口、重定位、内存映射、分页、陷阱、对称多处理、电源 |
 | 处理器运行时 | `components/arch/ax-cpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
 | 动态平台 | `platforms/{axplat-dyn,somehal}/**` | 从固件取得的运行时内存、中断、定时器和电源事实 |
-| 驱动 | `drivers/**`、`patches/virtio-drivers/**` | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
+| 驱动 | `drivers/**`（VirtIO 探测见 `drivers/ax-driver/`，传输见 `drivers/virtio-transport/`） | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
 
 高层出现启动失败时仍要审计低层契约。例如 Starry 根文件系统失败可能由外围部件互连总线命令位造成，Axvisor 挂起也可能来自 someboot 退出固件服务后的交接。
 
