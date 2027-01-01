@@ -303,6 +303,9 @@ path = "src/axtest_kernel.rs"
 harness = false
 required-features = ["axtest"]
 
+[package.metadata.axbuild]
+std_test_features = ["kvm"]
+
 [package.metadata.axtest]
 runtime = "starry"
 
