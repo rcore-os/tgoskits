@@ -1,3 +1,4 @@
+mod counters;
 mod storage;
 
 use alloc::{sync::Arc, vec::Vec};
