@@ -1,19 +1,18 @@
-//! Strict Intel DMA Remapping (DMAR) table parser and matcher.
+//! Strict Intel DMA Remapping (DMAR) parser and matcher.
 //!
-//! Layout and matching rules follow the Intel VT-d specification (DRHD, RMRR,
-//! ATSR, RHSA, ANDD, SATC, SIDP, and Device Scope entries) and Linux v6.12
-//! `drivers/iommu/intel/dmar.c` scope semantics, without ignoring malformed
-//! entries.
+//! Conforms to the Intel VT-d specification (DRHD, RMRR, ATSR, RHSA, ANDD,
+//! SATC, SIDP, Device Scope) and Linux v6.12 scope matching semantics. No raw
+//! physical/virtual addresses are retained in match results or error messages.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use super::{
-    DmaRemapError, normalize_acpi_path, read_nul_terminated_ascii, read_u8, read_u16, read_u64,
+    DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u64,
 };
 use crate::probe::pci::PciAddress;
 
 const DMAR_HEADER_LEN: usize = 48;
-const DMAR_SUBTABLE_HEADER_LEN: usize = 4;
+const SUBTABLE_HEADER_LEN: usize = 4;
 const DRHD_MIN_LEN: usize = 16;
 const RMRR_MIN_LEN: usize = 24;
 const ATSR_MIN_LEN: usize = 8;
@@ -21,17 +20,19 @@ const RHSA_LEN: usize = 20;
 const ANDD_MIN_LEN: usize = 9;
 const SATC_MIN_LEN: usize = 8;
 const SIDP_MIN_LEN: usize = 8;
-const DEVICE_SCOPE_HEADER_LEN: usize = 6;
+const SCOPE_HEADER_LEN: usize = 6;
 
-const DMAR_TYPE_DRHD: u16 = 0;
-const DMAR_TYPE_RMRR: u16 = 1;
-const DMAR_TYPE_ATSR: u16 = 2;
-const DMAR_TYPE_RHSA: u16 = 3;
-const DMAR_TYPE_ANDD: u16 = 4;
-const DMAR_TYPE_SATC: u16 = 5;
-const DMAR_TYPE_SIDP: u16 = 6;
+const TYPE_DRHD: u16 = 0;
+const TYPE_RMRR: u16 = 1;
+const TYPE_ATSR: u16 = 2;
+const TYPE_RHSA: u16 = 3;
+const TYPE_ANDD: u16 = 4;
+const TYPE_SATC: u16 = 5;
+const TYPE_SIDP: u16 = 6;
 
-const DRHD_FLAG_INCLUDE_PCI_ALL: u8 = 1;
+const DRHD_INCLUDE_PCI_ALL: u8 = 1;
+const ATSR_ALL_PORTS: u8 = 1;
+const SATC_ATC_REQUIRED: u8 = 1;
 
 const SCOPE_ENDPOINT: u8 = 1;
 const SCOPE_BRIDGE: u8 = 2;
@@ -39,31 +40,20 @@ const SCOPE_IOAPIC: u8 = 3;
 const SCOPE_HPET: u8 = 4;
 const SCOPE_NAMESPACE: u8 = 5;
 
-const PAGE_OFFSET_MASK: u64 = 0xfff;
+const PAGE_MASK: u64 = 0xfff;
 
-/// Parsed and validated Intel DMAR table.
+/// Parsed Intel DMAR routing table (address-free summary).
 #[derive(Debug, Default)]
 pub(super) struct DmarTable {
-    host_address_width: u8,
     drhds: Vec<DrhdUnit>,
-    rmrrs: Vec<RmrrUnit>,
     andds: BTreeMap<u8, String>,
     andd_paths: Vec<String>,
 }
 
 #[derive(Debug)]
 struct DrhdUnit {
-    offset: usize,
     segment: u16,
-    register_base_address: u64,
     include_all: bool,
-    scopes: Vec<DeviceScope>,
-}
-
-#[derive(Debug)]
-struct RmrrUnit {
-    offset: usize,
-    segment: u16,
     scopes: Vec<DeviceScope>,
 }
 
@@ -75,261 +65,181 @@ struct DeviceScope {
     path: Vec<(u8, u8)>,
 }
 
-/// Matched Intel DMAR DRHD facts returned for backend handoff.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DmarMatch {
-    /// Host address width advertised by DMAR (bits minus one).
-    pub(crate) host_address_width: u8,
-    /// PCI segment group covered by the matched DRHD.
-    pub(crate) segment: u16,
-    /// Page-aligned physical MMIO base address of the VT-d unit.
-    pub(crate) register_base_address: u64,
-    /// True when matched via `INCLUDE_PCI_ALL` rather than an explicit scope.
-    pub(crate) include_all: bool,
-    /// How the requester matched this DRHD unit.
-    pub(crate) scope: DmarMatchScope,
-    /// Number of RMRR regions in the same segment that match this requester.
-    pub(crate) rmrr_count: usize,
+/// Matched Intel DMAR scope summary without physical addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DmarMatch {
+    pub(super) segment: u16,
+    pub(super) scope: DmarMatchScope,
 }
 
-/// Kind of DMAR scope that matched a requester.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DmarMatchScope {
+pub(super) enum DmarMatchScope {
     IncludePciAll,
     PciEndpoint,
     PciBridgeSubHierarchy,
-    AcpiNamespaceDevice { device_number: u8 },
+    AcpiNamespaceDevice,
 }
 
 impl DmarTable {
-    /// Matches a PCI requester chain `[bridges..., endpoint]` against DRHD units.
+    /// Matches a validated PCI chain `[bridges..., endpoint]` against DRHDs.
     pub(super) fn match_pci(
         &self,
         address: PciAddress,
-        full_chain: &[PciAddress],
+        chain: &[PciAddress],
         known_root_buses: &[u8],
     ) -> Result<Option<DmarMatch>, DmaRemapError> {
-        let mut explicit_match: Option<(usize, DmarMatchScope)> = None;
+        let mut explicit: Option<(usize, DmarMatchScope)> = None;
         for (idx, drhd) in self.drhds.iter().enumerate() {
             if drhd.segment != address.segment() {
                 continue;
             }
-            if let Some(scope_kind) = match_drhd_pci_scopes(drhd, full_chain) {
-                if let Some((prev_idx, _)) = explicit_match
-                    && prev_idx != idx
-                {
+            if let Some(scope) = match_drhd_pci_scopes(drhd, chain) {
+                if explicit.is_some_and(|(prev, _)| prev != idx) {
                     return Err(DmaRemapError::new(
                         "DMAR",
-                        Some(drhd.offset),
-                        format!(
-                            "PCI {address} matches multiple DRHD units ({:#x} and {:#x})",
-                            self.drhds[prev_idx].register_base_address, drhd.register_base_address
-                        ),
+                        "conflict",
+                        "PCI requester matches multiple DRHD units",
                     ));
                 }
-                explicit_match = Some((idx, scope_kind));
+                explicit = Some((idx, scope));
             }
         }
-
-        if let Some((idx, scope)) = explicit_match {
-            let drhd = &self.drhds[idx];
+        if let Some((_, scope)) = explicit {
             return Ok(Some(DmarMatch {
-                host_address_width: self.host_address_width,
-                segment: drhd.segment,
-                register_base_address: drhd.register_base_address,
-                include_all: false,
+                segment: address.segment(),
                 scope,
-                rmrr_count: self.count_matching_pci_rmrr(address.segment(), full_chain),
             }));
         }
 
-        let start_bus = full_chain[0].bus();
-        if !known_root_buses.contains(&start_bus) {
-            for drhd in &self.drhds {
-                if drhd.segment != address.segment() {
-                    continue;
-                }
-                for scope in &drhd.scopes {
-                    if matches!(scope.scope_type, SCOPE_ENDPOINT | SCOPE_BRIDGE)
-                        && scope.start_bus < start_bus
-                    {
-                        return Err(DmaRemapError::new(
-                            "DMAR",
-                            Some(drhd.offset),
-                            format!(
-                                "incomplete PCI bridge path for {address}: root bus {start_bus} \
-                                 is unconfirmed and DRHD has scope starting at bus {}",
-                                scope.start_bus
-                            ),
-                        ));
-                    }
-                }
-            }
+        let start_bus = chain[0].bus();
+        if !known_root_buses.contains(&start_bus)
+            && self.drhds.iter().any(|drhd| {
+                drhd.segment == address.segment()
+                    && drhd.scopes.iter().any(|s| {
+                        matches!(s.scope_type, SCOPE_ENDPOINT | SCOPE_BRIDGE)
+                            && s.start_bus < start_bus
+                    })
+            })
+        {
+            return Err(DmaRemapError::new(
+                "DMAR",
+                "bridge_path",
+                "incomplete PCI bridge path cannot rule out lower-bus DRHD scope",
+            ));
         }
 
-        if let Some(drhd) = self
+        if self
             .drhds
             .iter()
-            .find(|drhd| drhd.segment == address.segment() && drhd.include_all)
+            .any(|drhd| drhd.segment == address.segment() && drhd.include_all)
         {
             return Ok(Some(DmarMatch {
-                host_address_width: self.host_address_width,
-                segment: drhd.segment,
-                register_base_address: drhd.register_base_address,
-                include_all: true,
+                segment: address.segment(),
                 scope: DmarMatchScope::IncludePciAll,
-                rmrr_count: self.count_matching_pci_rmrr(address.segment(), full_chain),
             }));
         }
         Ok(None)
     }
 
-    /// Matches a normalized absolute ACPI namespace device path against DRHD
-    /// `ACPI_NAMESPACE_DEVICE` scopes resolved through ANDD entries.
-    pub(super) fn match_device(
-        &self,
-        normalized_path: &str,
-    ) -> Result<Option<DmarMatch>, DmaRemapError> {
-        let mut matched: Option<(usize, u8)> = None;
+    /// Matches a normalized ACPI namespace path against DRHD namespace scopes.
+    pub(super) fn match_device(&self, path: &str) -> Result<Option<DmarMatch>, DmaRemapError> {
+        let mut matched: Option<usize> = None;
         for (idx, drhd) in self.drhds.iter().enumerate() {
-            for scope in &drhd.scopes {
-                if scope.scope_type != SCOPE_NAMESPACE {
-                    continue;
-                }
-                let Some(andd_path) = self.andds.get(&scope.enumeration_id) else {
-                    continue;
-                };
-                if andd_path != normalized_path {
-                    continue;
-                }
-                if let Some((prev_idx, _)) = matched
-                    && prev_idx != idx
-                {
-                    return Err(DmaRemapError::new(
-                        "DMAR",
-                        Some(drhd.offset),
-                        format!(
-                            "ACPI device {normalized_path} matches multiple DRHD units ({:#x} \
-                             and {:#x})",
-                            self.drhds[prev_idx].register_base_address, drhd.register_base_address
-                        ),
-                    ));
-                }
-                matched = Some((idx, scope.enumeration_id));
+            let hit = drhd.scopes.iter().any(|s| {
+                s.scope_type == SCOPE_NAMESPACE
+                    && self.andds.get(&s.enumeration_id).is_some_and(|p| p == path)
+            });
+            if !hit {
+                continue;
             }
+            if matched.is_some_and(|prev| prev != idx) {
+                return Err(DmaRemapError::new(
+                    "DMAR",
+                    "conflict",
+                    "ACPI device matches multiple DRHD units",
+                ));
+            }
+            matched = Some(idx);
         }
-        let Some((idx, device_number)) = matched else {
-            return Ok(None);
-        };
-        let drhd = &self.drhds[idx];
-        let rmrr_count = self
-            .rmrrs
-            .iter()
-            .filter(|rmrr| {
-                rmrr.scopes.iter().any(|scope| {
-                    scope.scope_type == SCOPE_NAMESPACE
-                        && self
-                            .andds
-                            .get(&scope.enumeration_id)
-                            .is_some_and(|path| path == normalized_path)
-                })
-            })
-            .count();
-        Ok(Some(DmarMatch {
-            host_address_width: self.host_address_width,
-            segment: drhd.segment,
-            register_base_address: drhd.register_base_address,
-            include_all: false,
-            scope: DmarMatchScope::AcpiNamespaceDevice { device_number },
-            rmrr_count,
+        Ok(matched.map(|idx| DmarMatch {
+            segment: self.drhds[idx].segment,
+            scope: DmarMatchScope::AcpiNamespaceDevice,
         }))
-    }
-
-    fn count_matching_pci_rmrr(&self, segment: u16, full_chain: &[PciAddress]) -> usize {
-        self.rmrrs
-            .iter()
-            .filter(|rmrr| {
-                rmrr.segment == segment
-                    && rmrr
-                        .scopes
-                        .iter()
-                        .any(|scope| scope_matches_pci(scope, full_chain))
-            })
-            .count()
     }
 }
 
-/// Parses and validates an entire DMAR table byte slice.
+/// Parses and validates a DMAR table directly from its borrowed slice.
 pub(super) fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, DmaRemapError> {
     if bytes.len() < DMAR_HEADER_LEN {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(0),
-            format!(
-                "table length {} is shorter than DMAR header ({DMAR_HEADER_LEN})",
-                bytes.len()
-            ),
+            "truncated",
+            "table shorter than DMAR header",
         ));
     }
 
-    let mut table = DmarTable {
-        host_address_width: read_u8("DMAR", bytes, 36)?,
-        ..DmarTable::default()
-    };
-    let mut include_all_segments: Vec<u16> = Vec::new();
+    let mut table = DmarTable::default();
+    let mut include_all_segments = Vec::new();
+    let mut rmrr_ns_refs = Vec::new();
     let mut offset = DMAR_HEADER_LEN;
 
     while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        if remaining < DMAR_SUBTABLE_HEADER_LEN {
+        if bytes.len() - offset < SUBTABLE_HEADER_LEN {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset),
-                format!("trailing {remaining} byte(s) cannot hold a DMAR subtable header"),
+                "truncated",
+                "trailing bytes cannot hold subtable header",
             ));
         }
         let sub_type = read_u16("DMAR", bytes, offset)?;
         let sub_len = usize::from(read_u16("DMAR", bytes, offset + 2)?);
-        if sub_len < DMAR_SUBTABLE_HEADER_LEN {
-            return Err(DmaRemapError::new(
-                "DMAR",
-                Some(offset),
-                format!("subtable type {sub_type} length {sub_len} is shorter than header"),
-            ));
-        }
         let end = offset
             .checked_add(sub_len)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| {
-                DmaRemapError::new(
-                    "DMAR",
-                    Some(offset),
-                    format!("subtable type {sub_type} length {sub_len} extends past table end"),
-                )
-            })?;
+            .filter(|&end| sub_len >= SUBTABLE_HEADER_LEN && end <= bytes.len())
+            .ok_or_else(|| DmaRemapError::new("DMAR", "bounds", "invalid subtable length"))?;
 
         match sub_type {
-            DMAR_TYPE_DRHD => {
+            TYPE_DRHD => {
                 parse_drhd(bytes, offset, end, &mut table.drhds, &mut include_all_segments)?
             }
-            DMAR_TYPE_RMRR => parse_rmrr(bytes, offset, end, &mut table.rmrrs)?,
-            DMAR_TYPE_ATSR => parse_atsr(bytes, offset, end)?,
-            DMAR_TYPE_RHSA => parse_rhsa(bytes, offset, end)?,
-            DMAR_TYPE_ANDD => parse_andd(bytes, offset, end, &mut table)?,
-            DMAR_TYPE_SATC => parse_satc(bytes, offset, end)?,
-            DMAR_TYPE_SIDP => parse_sidp(bytes, offset, end)?,
+            TYPE_RMRR => parse_rmrr(bytes, offset, end, &mut rmrr_ns_refs)?,
+            TYPE_ATSR => parse_flagged_scopes(bytes, offset, end, ATSR_MIN_LEN, ATSR_ALL_PORTS)?,
+            TYPE_RHSA => parse_rhsa(bytes, offset, end)?,
+            TYPE_ANDD => parse_andd(bytes, offset, end, &mut table)?,
+            TYPE_SATC => parse_flagged_scopes(bytes, offset, end, SATC_MIN_LEN, SATC_ATC_REQUIRED)?,
+            TYPE_SIDP => parse_flagged_scopes(bytes, offset, end, SIDP_MIN_LEN, 0)?,
             _ => {
                 return Err(DmaRemapError::new(
                     "DMAR",
-                    Some(offset),
-                    format!("unknown DMAR subtable type {sub_type}"),
+                    "unknown",
+                    "unknown DMAR subtable type",
                 ));
             }
         }
         offset = end;
     }
 
-    validate_andd_references(&table)?;
+    for drhd in &table.drhds {
+        for scope in &drhd.scopes {
+            if scope.scope_type == SCOPE_NAMESPACE && !table.andds.contains_key(&scope.enumeration_id)
+            {
+                return Err(DmaRemapError::new(
+                    "DMAR",
+                    "reference",
+                    "DRHD namespace scope references missing ANDD entry",
+                ));
+            }
+        }
+    }
+    for enum_id in rmrr_ns_refs {
+        if !table.andds.contains_key(&enum_id) {
+            return Err(DmaRemapError::new(
+                "DMAR",
+                "reference",
+                "RMRR namespace scope references missing ANDD entry",
+            ));
+        }
+    }
     Ok(table)
 }
 
@@ -341,55 +251,43 @@ fn parse_drhd(
     include_all_segments: &mut Vec<u16>,
 ) -> Result<(), DmaRemapError> {
     if end - offset < DRHD_MIN_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            "DRHD subtable is truncated",
-        ));
+        return Err(DmaRemapError::new("DMAR", "truncated", "DRHD truncated"));
     }
     let flags = read_u8("DMAR", bytes, offset + 4)?;
-    if flags & !DRHD_FLAG_INCLUDE_PCI_ALL != 0 {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset + 4),
-            format!("DRHD has reserved flag bits set ({flags:#x})"),
-        ));
+    if flags & !DRHD_INCLUDE_PCI_ALL != 0 {
+        return Err(DmaRemapError::new("DMAR", "flags", "DRHD reserved flag set"));
     }
-    let size = read_u8("DMAR", bytes, offset + 5)?;
-    if size >= 64 {
+    if read_u8("DMAR", bytes, offset + 5)? >= 64 {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset + 5),
-            format!("DRHD register size exponent {size} is out of range"),
+            "field",
+            "DRHD size exponent out of range",
         ));
     }
     let segment = read_u16("DMAR", bytes, offset + 6)?;
-    let register_base_address = read_u64("DMAR", bytes, offset + 8)?;
-    if register_base_address == 0 || register_base_address & PAGE_OFFSET_MASK != 0 {
+    let base = read_u64("DMAR", bytes, offset + 8)?;
+    if base == 0 || base & PAGE_MASK != 0 {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset + 8),
-            format!("DRHD register base address {register_base_address:#x} is not non-zero 4K-aligned"),
+            "alignment",
+            "DRHD register base must be non-zero and 4K-aligned",
         ));
     }
-    let include_all = flags & DRHD_FLAG_INCLUDE_PCI_ALL != 0;
+    let include_all = flags & DRHD_INCLUDE_PCI_ALL != 0;
     if include_all {
         if include_all_segments.contains(&segment) {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset),
-                format!("duplicate INCLUDE_PCI_ALL DRHD for PCI segment {segment}"),
+                "conflict",
+                "duplicate INCLUDE_PCI_ALL DRHD in segment",
             ));
         }
         include_all_segments.push(segment);
     }
-    let scopes = parse_device_scopes(bytes, offset + DRHD_MIN_LEN, end)?;
     drhds.push(DrhdUnit {
-        offset,
         segment,
-        register_base_address,
         include_all,
-        scopes,
+        scopes: parse_scopes(bytes, offset + DRHD_MIN_LEN, end)?,
     });
     Ok(())
 }
@@ -398,60 +296,59 @@ fn parse_rmrr(
     bytes: &[u8],
     offset: usize,
     end: usize,
-    rmrrs: &mut Vec<RmrrUnit>,
+    ns_refs: &mut Vec<u8>,
 ) -> Result<(), DmaRemapError> {
     if end - offset < RMRR_MIN_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            "RMRR subtable is truncated",
-        ));
+        return Err(DmaRemapError::new("DMAR", "truncated", "RMRR truncated"));
     }
-    let segment = read_u16("DMAR", bytes, offset + 6)?;
     let base = read_u64("DMAR", bytes, offset + 8)?;
     let limit = read_u64("DMAR", bytes, offset + 16)?;
-    if base > limit || base & PAGE_OFFSET_MASK != 0 || limit & PAGE_OFFSET_MASK != PAGE_OFFSET_MASK {
+    if base > limit || base & PAGE_MASK != 0 || limit & PAGE_MASK != PAGE_MASK {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset + 8),
-            format!("RMRR range {base:#x}..={limit:#x} is invalid or not 4K-aligned"),
+            "range",
+            "RMRR range invalid or not 4K-aligned",
         ));
     }
-    let scopes = parse_device_scopes(bytes, offset + RMRR_MIN_LEN, end)?;
-    rmrrs.push(RmrrUnit {
-        offset,
-        segment,
-        scopes,
-    });
+    for scope in parse_scopes(bytes, offset + RMRR_MIN_LEN, end)? {
+        if scope.scope_type == SCOPE_NAMESPACE {
+            ns_refs.push(scope.enumeration_id);
+        }
+    }
     Ok(())
 }
 
-fn parse_atsr(bytes: &[u8], offset: usize, end: usize) -> Result<(), DmaRemapError> {
-    if end - offset < ATSR_MIN_LEN {
+fn parse_flagged_scopes(
+    bytes: &[u8],
+    offset: usize,
+    end: usize,
+    min_len: usize,
+    allowed_flags: u8,
+) -> Result<(), DmaRemapError> {
+    if end - offset < min_len {
+        return Err(DmaRemapError::new("DMAR", "truncated", "subtable truncated"));
+    }
+    if allowed_flags != 0 && read_u8("DMAR", bytes, offset + 4)? & !allowed_flags != 0 {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset),
-            "ATSR subtable is truncated",
+            "flags",
+            "DMAR subtable reserved flag set",
         ));
     }
-    let _ = parse_device_scopes(bytes, offset + ATSR_MIN_LEN, end)?;
+    let _ = parse_scopes(bytes, offset + min_len, end)?;
     Ok(())
 }
 
 fn parse_rhsa(bytes: &[u8], offset: usize, end: usize) -> Result<(), DmaRemapError> {
     if end - offset != RHSA_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            format!("RHSA subtable length {} must equal {RHSA_LEN}", end - offset),
-        ));
+        return Err(DmaRemapError::new("DMAR", "bounds", "invalid RHSA length"));
     }
     let base = read_u64("DMAR", bytes, offset + 8)?;
-    if base == 0 || base & PAGE_OFFSET_MASK != 0 {
+    if base == 0 || base & PAGE_MASK != 0 {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset + 8),
-            format!("RHSA register base address {base:#x} is not non-zero 4K-aligned"),
+            "alignment",
+            "RHSA register base must be non-zero and 4K-aligned",
         ));
     }
     Ok(())
@@ -464,33 +361,17 @@ fn parse_andd(
     table: &mut DmarTable,
 ) -> Result<(), DmaRemapError> {
     if end - offset < ANDD_MIN_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            "ANDD subtable is truncated",
-        ));
+        return Err(DmaRemapError::new("DMAR", "truncated", "ANDD truncated"));
     }
     let device_number = read_u8("DMAR", bytes, offset + 7)?;
-    let (raw_name, _) = read_nul_terminated_ascii("DMAR", bytes, offset + 8, end)?;
-    let normalized = normalize_acpi_path(&raw_name).map_err(|reason| {
-        DmaRemapError::new(
-            "DMAR",
-            Some(offset + 8),
-            format!("invalid ANDD ACPI object name '{raw_name}': {reason}"),
-        )
-    })?;
-    if table.andds.contains_key(&device_number) {
+    let (raw_name, _) = read_cstr_ascii("DMAR", bytes, offset + 8, end)?;
+    let normalized = normalize_acpi_path(raw_name)
+        .map_err(|_| DmaRemapError::new("DMAR", "string", "invalid ANDD ACPI path"))?;
+    if table.andds.contains_key(&device_number) || table.andd_paths.contains(&normalized) {
         return Err(DmaRemapError::new(
             "DMAR",
-            Some(offset + 7),
-            format!("duplicate ANDD device number {device_number}"),
-        ));
-    }
-    if table.andd_paths.contains(&normalized) {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset + 8),
-            format!("duplicate ANDD ACPI object path '{normalized}'"),
+            "duplicate",
+            "duplicate ANDD device number or ACPI path",
         ));
     }
     table.andd_paths.push(normalized.clone());
@@ -498,53 +379,29 @@ fn parse_andd(
     Ok(())
 }
 
-fn parse_satc(bytes: &[u8], offset: usize, end: usize) -> Result<(), DmaRemapError> {
-    if end - offset < SATC_MIN_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            "SATC subtable is truncated",
-        ));
-    }
-    let _ = parse_device_scopes(bytes, offset + SATC_MIN_LEN, end)?;
-    Ok(())
-}
-
-fn parse_sidp(bytes: &[u8], offset: usize, end: usize) -> Result<(), DmaRemapError> {
-    if end - offset < SIDP_MIN_LEN {
-        return Err(DmaRemapError::new(
-            "DMAR",
-            Some(offset),
-            "SIDP subtable is truncated",
-        ));
-    }
-    let _ = parse_device_scopes(bytes, offset + SIDP_MIN_LEN, end)?;
-    Ok(())
-}
-
-fn parse_device_scopes(
+fn parse_scopes(
     bytes: &[u8],
     mut offset: usize,
     end: usize,
 ) -> Result<Vec<DeviceScope>, DmaRemapError> {
     let mut scopes = Vec::new();
     while offset < end {
-        if end - offset < DEVICE_SCOPE_HEADER_LEN {
+        if end - offset < SCOPE_HEADER_LEN {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset),
-                "device scope header is truncated",
+                "truncated",
+                "device scope header truncated",
             ));
         }
         let scope_type = read_u8("DMAR", bytes, offset)?;
         let scope_len = usize::from(read_u8("DMAR", bytes, offset + 1)?);
         let enumeration_id = read_u8("DMAR", bytes, offset + 4)?;
         let start_bus = read_u8("DMAR", bytes, offset + 5)?;
-        if scope_len < DEVICE_SCOPE_HEADER_LEN || offset + scope_len > end {
+        if scope_len < SCOPE_HEADER_LEN || offset + scope_len > end {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset),
-                format!("device scope length {scope_len} is out of bounds"),
+                "bounds",
+                "device scope length out of bounds",
             ));
         }
         if !matches!(
@@ -553,29 +410,28 @@ fn parse_device_scopes(
         ) {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset),
-                format!("unsupported or reserved DMAR device scope type {scope_type}"),
+                "unknown",
+                "reserved or unknown device scope type",
             ));
         }
-        let path_bytes = scope_len - DEVICE_SCOPE_HEADER_LEN;
+        let path_bytes = scope_len - SCOPE_HEADER_LEN;
         if path_bytes == 0 || path_bytes % 2 != 0 {
             return Err(DmaRemapError::new(
                 "DMAR",
-                Some(offset + 1),
-                format!("device scope type {scope_type} has invalid path byte length {path_bytes}"),
+                "bounds",
+                "invalid device scope path length",
             ));
         }
-        let path_len = path_bytes / 2;
-        let mut path = Vec::with_capacity(path_len);
-        for step in 0..path_len {
-            let entry_offset = offset + DEVICE_SCOPE_HEADER_LEN + step * 2;
-            let device = read_u8("DMAR", bytes, entry_offset)?;
-            let function = read_u8("DMAR", bytes, entry_offset + 1)?;
+        let mut path = Vec::with_capacity(path_bytes / 2);
+        for step in 0..(path_bytes / 2) {
+            let entry = offset + SCOPE_HEADER_LEN + step * 2;
+            let device = read_u8("DMAR", bytes, entry)?;
+            let function = read_u8("DMAR", bytes, entry + 1)?;
             if device >= 32 || function >= 8 {
                 return Err(DmaRemapError::new(
                     "DMAR",
-                    Some(entry_offset),
-                    format!("device scope path contains invalid dev:fn {device:#x}.{function}"),
+                    "field",
+                    "invalid device/function in scope path",
                 ));
             }
             path.push((device, function));
@@ -591,41 +447,10 @@ fn parse_device_scopes(
     Ok(scopes)
 }
 
-fn validate_andd_references(table: &DmarTable) -> Result<(), DmaRemapError> {
-    for drhd in &table.drhds {
-        validate_scope_andd_refs("DRHD", drhd.offset, &drhd.scopes, &table.andds)?;
-    }
-    for rmrr in &table.rmrrs {
-        validate_scope_andd_refs("RMRR", rmrr.offset, &rmrr.scopes, &table.andds)?;
-    }
-    Ok(())
-}
-
-fn validate_scope_andd_refs(
-    kind: &str,
-    offset: usize,
-    scopes: &[DeviceScope],
-    andds: &BTreeMap<u8, String>,
-) -> Result<(), DmaRemapError> {
-    for scope in scopes {
-        if scope.scope_type == SCOPE_NAMESPACE && !andds.contains_key(&scope.enumeration_id) {
-            return Err(DmaRemapError::new(
-                "DMAR",
-                Some(offset),
-                format!(
-                    "{kind} namespace scope references unknown ANDD device number {}",
-                    scope.enumeration_id
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn match_drhd_pci_scopes(drhd: &DrhdUnit, full_chain: &[PciAddress]) -> Option<DmarMatchScope> {
+fn match_drhd_pci_scopes(drhd: &DrhdUnit, chain: &[PciAddress]) -> Option<DmarMatchScope> {
     let mut matched = None;
     for scope in &drhd.scopes {
-        if !scope_matches_pci(scope, full_chain) {
+        if !scope_matches_pci(scope, chain) {
             continue;
         }
         match scope.scope_type {
@@ -637,24 +462,19 @@ fn match_drhd_pci_scopes(drhd: &DrhdUnit, full_chain: &[PciAddress]) -> Option<D
     matched
 }
 
-fn scope_matches_pci(scope: &DeviceScope, full_chain: &[PciAddress]) -> bool {
-    if scope.start_bus != full_chain[0].bus() {
+fn scope_matches_pci(scope: &DeviceScope, chain: &[PciAddress]) -> bool {
+    if scope.start_bus != chain[0].bus() {
         return false;
     }
-    match scope.scope_type {
-        SCOPE_ENDPOINT => {
-            scope.path.len() == full_chain.len() && path_prefix_matches(&scope.path, full_chain)
-        }
-        SCOPE_BRIDGE => {
-            scope.path.len() <= full_chain.len() && path_prefix_matches(&scope.path, full_chain)
-        }
+    let len_ok = match scope.scope_type {
+        SCOPE_ENDPOINT => scope.path.len() == chain.len(),
+        SCOPE_BRIDGE => scope.path.len() <= chain.len(),
         _ => false,
-    }
-}
-
-fn path_prefix_matches(scope_path: &[(u8, u8)], full_chain: &[PciAddress]) -> bool {
-    scope_path
-        .iter()
-        .zip(full_chain.iter())
-        .all(|(&(device, function), addr)| addr.device() == device && addr.function() == function)
+    };
+    len_ok
+        && scope
+            .path
+            .iter()
+            .zip(chain.iter())
+            .all(|(&(dev, fun), addr)| addr.device() == dev && addr.function() == fun)
 }

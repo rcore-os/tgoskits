@@ -1,13 +1,8 @@
-//! ACPI DMA remapping table validation and per-requester route matching.
+//! Strict ACPI DMA remapping validation and per-requester route matching.
 //!
-//! This module parses Intel DMAR and ARM IORT tables strictly, records the
-//! result once during [`System`] initialization, and refuses to downgrade
-//! corrupted, conflicting, or unsupported remapping routes to direct DMA.
-//!
-//! Present ACPI remapping tables whose matching or driver support is not yet
-//! implemented (IVRS, VIOT, RIMT, IOVT) are validated at the SDT header and
-//! checksum level and reported as [`OnProbeError::Unsupported`] rather than
-//! silently accepted as untranslated.
+//! Tables are validated directly from borrowed firmware mappings once during
+//! [`System`] initialization without copying whole tables or logging raw
+//! physical/virtual addresses.
 
 mod dmar;
 mod iort;
@@ -15,11 +10,7 @@ mod iort;
 #[cfg(test)]
 mod tests;
 
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{format, string::String, vec::Vec};
 use core::{fmt, mem::size_of};
 
 use acpi::{AcpiTables, PhysicalMapping, sdt::SdtHeader};
@@ -27,70 +18,122 @@ use log::warn;
 
 use self::{
     dmar::{DmarMatch, DmarTable},
-    iort::{IortMatch, IortSmmuKind, IortTable},
+    iort::{IortMatch, IortSmmuKind, IortTable, SMMU_V3_GENERIC_MODEL, SMMU_V3_MMIO_SIZE},
 };
 use super::{AcpiHandler, System};
 use crate::probe::{OnProbeError, pci::PciAddress};
 
-const DMAR_SIGNATURE: [u8; 4] = *b"DMAR";
-const IORT_SIGNATURE: [u8; 4] = *b"IORT";
-const IVRS_SIGNATURE: [u8; 4] = *b"IVRS";
-const VIOT_SIGNATURE: [u8; 4] = *b"VIOT";
-const RIMT_SIGNATURE: [u8; 4] = *b"RIMT";
-const IOVT_SIGNATURE: [u8; 4] = *b"IOVT";
+const DMAR_SIG: [u8; 4] = *b"DMAR";
+const IORT_SIG: [u8; 4] = *b"IORT";
+const IVRS_SIG: [u8; 4] = *b"IVRS";
+const VIOT_SIG: [u8; 4] = *b"VIOT";
+const RIMT_SIG: [u8; 4] = *b"RIMT";
+const IOVT_SIG: [u8; 4] = *b"IOVT";
+
+/// Validated ACPI IORT facts for a PCI endpoint routed to a generic Arm SMMUv3.
+///
+/// Physical addresses are redacted from [`fmt::Debug`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AcpiSmmuV3Route {
+    /// Page-aligned MMIO register base address (at least `0x2_0000` bytes).
+    pub base_address: u64,
+    /// Output StreamID produced by the PCI Root Complex mapping.
+    pub stream_id: u32,
+    /// True when IORT `Flags.COHACC_OVERRIDE` (bit 0) guarantees coherent table
+    /// walks regardless of `IDR0.COHACC`. When false, the backend must verify
+    /// `IDR0.COHACC` in hardware before assuming coherent walks.
+    pub coherent_walk: bool,
+    /// True when the PCI Root Complex `MemoryProperties.CacheCoherency` is 1.
+    pub coherent_dma: bool,
+    /// PCI Root Complex `MemoryAddressLimit` in bits (`1..=64`).
+    pub address_bits: u8,
+}
+
+impl fmt::Debug for AcpiSmmuV3Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpiSmmuV3Route")
+            .field("base_address", &"<redacted>")
+            .field("stream_id", &self.stream_id)
+            .field("coherent_walk", &self.coherent_walk)
+            .field("coherent_dma", &self.coherent_dma)
+            .field("address_bits", &self.address_bits)
+            .finish()
+    }
+}
 
 /// Parsed ACPI DMA remapping state retained by [`System`].
 #[derive(Debug, Default)]
 pub(super) struct AcpiDmaRemap {
     dmar: Option<DmarTable>,
     iort: Option<IortTable>,
-    unsupported_tables: Vec<UnsupportedRemapTable>,
+    unsupported: Vec<UnsupportedTable>,
 }
 
-/// Metadata for a present remapping table whose format is not yet supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnsupportedRemapTable {
-    signature: [u8; 4],
-    revision: u8,
-    phys_address: usize,
-    length: u32,
+enum UnsupportedTable {
+    Ivrs,
+    Viot,
+    Rimt,
+    Iovt,
+}
+
+impl UnsupportedTable {
+    fn from_sig(sig: [u8; 4]) -> Option<Self> {
+        match sig {
+            IVRS_SIG => Some(Self::Ivrs),
+            VIOT_SIG => Some(Self::Viot),
+            RIMT_SIG => Some(Self::Rimt),
+            IOVT_SIG => Some(Self::Iovt),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ivrs => "IVRS",
+            Self::Viot => "VIOT",
+            Self::Rimt => "RIMT",
+            Self::Iovt => "IOVT",
+        }
+    }
+
+    fn unsupported_message(self) -> &'static str {
+        match self {
+            Self::Ivrs => "ACPI IVRS table is present, but AMD-Vi routing is not supported",
+            Self::Viot => "ACPI VIOT table is present, but VirtIO IOMMU ACPI routing is not supported",
+            Self::Rimt => "ACPI RIMT table is present, but RISC-V IOMMU ACPI routing is not supported",
+            Self::Iovt => "ACPI IOVT table is present, but LoongArch IOMMU ACPI routing is not supported",
+        }
+    }
 }
 
 /// Validation failure reported while parsing ACPI DMA remapping tables.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DmaRemapError {
     table: &'static str,
-    offset: Option<usize>,
-    detail: String,
+    kind: &'static str,
+    detail: &'static str,
 }
 
 impl DmaRemapError {
-    fn new(table: &'static str, offset: Option<usize>, detail: impl Into<String>) -> Self {
+    pub(super) const fn new(table: &'static str, kind: &'static str, detail: &'static str) -> Self {
         Self {
             table,
-            offset,
-            detail: detail.into(),
+            kind,
+            detail,
         }
     }
 }
 
 impl fmt::Display for DmaRemapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.offset {
-            Some(offset) => write!(f, "ACPI {}+{offset:#x}: {}", self.table, self.detail),
-            None => write!(f, "ACPI {}: {}", self.table, self.detail),
-        }
+        write!(f, "ACPI {} [{}]: {}", self.table, self.kind, self.detail)
     }
 }
 
-/// Resolved ACPI DMA remapping requirement for a single requester.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AcpiDmaRoute {
-    /// No present ACPI remapping table matches this requester.
+enum AcpiDmaRoute {
     NotTranslated,
-    /// The requester falls under an Intel DMAR DRHD unit.
     Dmar(DmarMatch),
-    /// The requester maps to an ARM IORT SMMU node.
     Iort(IortMatch),
 }
 
@@ -98,48 +141,46 @@ impl System {
     /// Checks whether a PCI endpoint requires ACPI DMA remapping.
     ///
     /// Returns `Ok(())` only when all present remapping tables are valid and
-    /// none of them covers `address` (given its `bridges` path from the root
-    /// bus down to the immediate parent bridge).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OnProbeError::Other`] when a remapping table is corrupt or
-    /// conflicting, when `address`/`bridges` are malformed, or when missing
-    /// bridge context prevents ruling out a DMAR sub-hierarchy scope.
-    ///
-    /// Returns [`OnProbeError::Unsupported`] when the requester requires
-    /// translation (or an unsupported remapping table is present) and no
-    /// ACPI IOMMU backend is available for it.
+    /// none covers `address` along `bridges` (root bus down to parent bridge).
     pub fn check_pci_dma_route(
         &self,
         address: PciAddress,
         bridges: &[PciAddress],
     ) -> Result<(), OnProbeError> {
         let route = self.resolve_pci_dma_route(address, bridges)?;
-        require_untranslated_or_backend(&format_args!("PCI {address}"), &route)
+        require_untranslated(&format_args!("PCI {address}"), &route)
     }
 
-    /// Checks whether a platform device identified by its full ACPI namespace
-    /// `path` requires ACPI DMA remapping.
+    /// Checks whether an ACPI namespace device requires ACPI DMA remapping.
     ///
     /// Returns `Ok(())` only when all present remapping tables are valid and
-    /// none of them covers `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OnProbeError::Other`] when a remapping table is corrupt or
-    /// conflicting, or when `path` is not a valid absolute ACPI namespace path.
-    ///
-    /// Returns [`OnProbeError::Unsupported`] when the requester requires
-    /// translation (or an unsupported remapping table is present) and no
-    /// ACPI IOMMU backend is available for it.
+    /// none covers `path`.
     pub fn check_device_dma_route(&self, path: &str) -> Result<(), OnProbeError> {
         let route = self.resolve_device_dma_route(path)?;
-        require_untranslated_or_backend(&format_args!("ACPI device {path}"), &route)
+        require_untranslated(&format_args!("ACPI device {path}"), &route)
     }
 
-    /// Resolves the firmware DMA remapping facts for a PCI endpoint.
-    pub(crate) fn resolve_pci_dma_route(
+    /// Resolves a PCI endpoint's ACPI IORT route to a generic Arm SMMUv3
+    /// suitable for the existing stage-1 backend.
+    ///
+    /// Returns `Ok(None)` only when no translation is required. Returns `Err`
+    /// for corrupt/conflicting tables, unsupported translation tables/models,
+    /// or ambiguous root-complex address limits.
+    pub fn pci_smmuv3_route(
+        &self,
+        address: PciAddress,
+        bridges: &[PciAddress],
+    ) -> Result<Option<AcpiSmmuV3Route>, OnProbeError> {
+        match self.resolve_pci_dma_route(address, bridges)? {
+            AcpiDmaRoute::NotTranslated => Ok(None),
+            AcpiDmaRoute::Dmar(_) => Err(OnProbeError::Unsupported(
+                "ACPI DMAR translation is not supported by the Arm SMMUv3 backend",
+            )),
+            AcpiDmaRoute::Iort(matched) => to_smmuv3_route(address, matched),
+        }
+    }
+
+    fn resolve_pci_dma_route(
         &self,
         address: PciAddress,
         bridges: &[PciAddress],
@@ -148,36 +189,31 @@ impl System {
             .dma_remap
             .as_ref()
             .map_err(|err| OnProbeError::other(format!("PCI {address}: {err}")))?;
-        let full_chain = validate_pci_chain(address, bridges)?;
+        let chain = validate_pci_chain(address, bridges)?;
         let rid = pci_requester_id(address);
         let root_buses = self.known_root_buses(address.segment());
 
-        let dmar_match = match &remap.dmar {
-            Some(dmar) => dmar
-                .match_pci(address, &full_chain, &root_buses)
-                .map_err(|err| OnProbeError::other(format!("PCI {address} (RID {rid:#06x}): {err}")))?,
+        let dmar = match &remap.dmar {
+            Some(table) => table
+                .match_pci(address, &chain, &root_buses)
+                .map_err(|err| OnProbeError::other(format!("PCI {address}: {err}")))?,
             None => None,
         };
-        let iort_match = match &remap.iort {
-            Some(iort) => iort
+        let iort = match &remap.iort {
+            Some(table) => table
                 .match_pci(address.segment(), rid)
-                .map_err(|err| OnProbeError::other(format!("PCI {address} (RID {rid:#06x}): {err}")))?,
+                .map_err(|err| OnProbeError::other(format!("PCI {address}: {err}")))?,
             None => None,
         };
-
         select_route(
-            &format_args!("PCI {address} (RID {rid:#06x})"),
-            dmar_match,
-            iort_match,
-            &remap.unsupported_tables,
+            &format_args!("PCI {address}"),
+            dmar,
+            iort,
+            &remap.unsupported,
         )
     }
 
-    /// Resolves the firmware DMA remapping facts for an ACPI namespace device.
-    pub(crate) fn resolve_device_dma_route(
-        &self,
-        path: &str,
-    ) -> Result<AcpiDmaRoute, OnProbeError> {
+    fn resolve_device_dma_route(&self, path: &str) -> Result<AcpiDmaRoute, OnProbeError> {
         let remap = self
             .dma_remap
             .as_ref()
@@ -186,24 +222,23 @@ impl System {
             OnProbeError::other(format!("invalid ACPI device path '{path}': {reason}"))
         })?;
 
-        let dmar_match = match &remap.dmar {
-            Some(dmar) => dmar
+        let dmar = match &remap.dmar {
+            Some(table) => table
                 .match_device(&normalized)
                 .map_err(|err| OnProbeError::other(format!("ACPI device {path}: {err}")))?,
             None => None,
         };
-        let iort_match = match &remap.iort {
-            Some(iort) => iort
+        let iort = match &remap.iort {
+            Some(table) => table
                 .match_device(&normalized)
                 .map_err(|err| OnProbeError::other(format!("ACPI device {path}: {err}")))?,
             None => None,
         };
-
         select_route(
             &format_args!("ACPI device {path}"),
-            dmar_match,
-            iort_match,
-            &remap.unsupported_tables,
+            dmar,
+            iort,
+            &remap.unsupported,
         )
     }
 
@@ -225,61 +260,101 @@ impl System {
     }
 }
 
-/// Parses and validates all DMA remapping tables found in `tables`.
+/// Parses and validates all present ACPI DMA remapping tables in place.
 pub(super) fn parse_tables(
     tables: &AcpiTables<AcpiHandler>,
     handler: &AcpiHandler,
 ) -> Result<AcpiDmaRemap, DmaRemapError> {
     let mut remap = AcpiDmaRemap::default();
     for phys_address in tables.table_entries() {
-        if phys_address == 0 {
+        let Some(signature) = read_signature(phys_address, handler)? else {
             continue;
-        }
-        // SAFETY: `phys_address` comes from the active RSDT/XSDT entry list,
-        // and `handler` provides permanent immutable firmware mappings.
-        let sig_map = unsafe { PhysicalMapping::<_, [u8; 4]>::new(phys_address, 4, handler) };
-        let signature = *sig_map;
-        drop(sig_map);
+        };
         match signature {
-            DMAR_SIGNATURE => {
+            DMAR_SIG => {
                 if remap.dmar.is_some() {
                     return Err(DmaRemapError::new(
                         "DMAR",
-                        None,
+                        "duplicate",
                         "duplicate DMAR table is not allowed",
                     ));
                 }
-                let bytes = read_sdt_bytes("DMAR", phys_address, handler)?;
-                remap.dmar = Some(dmar::parse_dmar(&bytes)?);
+                remap.dmar = Some(with_validated_sdt(
+                    "DMAR",
+                    phys_address,
+                    handler,
+                    dmar::parse_dmar,
+                )?);
             }
-            IORT_SIGNATURE => {
+            IORT_SIG => {
                 if remap.iort.is_some() {
                     return Err(DmaRemapError::new(
                         "IORT",
-                        None,
+                        "duplicate",
                         "duplicate IORT table is not allowed",
                     ));
                 }
-                let bytes = read_sdt_bytes("IORT", phys_address, handler)?;
-                remap.iort = Some(iort::parse_iort(&bytes)?);
-            }
-            IVRS_SIGNATURE | VIOT_SIGNATURE | RIMT_SIGNATURE | IOVT_SIGNATURE => {
-                let name = signature_name(signature);
-                let bytes = read_sdt_bytes(name, phys_address, handler)?;
-                remap.unsupported_tables.push(UnsupportedRemapTable {
-                    signature,
-                    revision: bytes[8],
+                remap.iort = Some(with_validated_sdt(
+                    "IORT",
                     phys_address,
-                    length: bytes.len() as u32,
-                });
+                    handler,
+                    iort::parse_iort,
+                )?);
             }
-            _ => {}
+            sig => {
+                if let Some(table) = UnsupportedTable::from_sig(sig) {
+                    with_validated_sdt(table.name(), phys_address, handler, |_| Ok(()))?;
+                    remap.unsupported.push(table);
+                }
+            }
         }
     }
     Ok(remap)
 }
 
-fn require_untranslated_or_backend(
+fn to_smmuv3_route(
+    address: PciAddress,
+    matched: IortMatch,
+) -> Result<Option<AcpiSmmuV3Route>, OnProbeError> {
+    if matched.smmu_kind != IortSmmuKind::SmmuV3 {
+        return Err(OnProbeError::Unsupported(
+            "ACPI IORT SMMUv1/v2 requires translation, but only generic SMMUv3 is supported",
+        ));
+    }
+    if matched.model != SMMU_V3_GENERIC_MODEL {
+        warn!("PCI {address}: unsupported IORT SMMUv3 model {}", matched.model);
+        return Err(OnProbeError::Unsupported(
+            "ACPI IORT SMMUv3 model is not supported by the generic stage-1 backend",
+        ));
+    }
+    let Some(address_bits) = matched.address_bits else {
+        return Err(OnProbeError::other(format!(
+            "PCI {address}: IORT PCI Root Complex lacks MemoryAddressLimit"
+        )));
+    };
+    if address_bits == 0 || address_bits > 64 {
+        return Err(OnProbeError::other(format!(
+            "PCI {address}: invalid IORT MemoryAddressLimit {address_bits}"
+        )));
+    }
+    if matched.base_address == 0
+        || matched.base_address & 0xfff != 0
+        || matched.base_address.checked_add(SMMU_V3_MMIO_SIZE).is_none()
+    {
+        return Err(OnProbeError::other(format!(
+            "PCI {address}: invalid IORT SMMUv3 register window"
+        )));
+    }
+    Ok(Some(AcpiSmmuV3Route {
+        base_address: matched.base_address,
+        stream_id: matched.output_id,
+        coherent_walk: matched.coherent_walk,
+        coherent_dma: matched.coherent_dma,
+        address_bits,
+    }))
+}
+
+fn require_untranslated(
     requester: &fmt::Arguments<'_>,
     route: &AcpiDmaRoute,
 ) -> Result<(), OnProbeError> {
@@ -287,14 +362,8 @@ fn require_untranslated_or_backend(
         AcpiDmaRoute::NotTranslated => Ok(()),
         AcpiDmaRoute::Dmar(matched) => {
             warn!(
-                "{requester} matches ACPI DMAR DRHD (segment={}, reg_base={:#x}, include_all={}, \
-                 scope={:?}, rmrr_count={}, haw={})",
-                matched.segment,
-                matched.register_base_address,
-                matched.include_all,
-                matched.scope,
-                matched.rmrr_count,
-                matched.host_address_width
+                "{requester}: matched ACPI DMAR DRHD (segment={}, scope={:?})",
+                matched.segment, matched.scope
             );
             Err(OnProbeError::Unsupported(
                 "ACPI DMAR requires DMA translation, but no Intel VT-d driver is available",
@@ -302,19 +371,8 @@ fn require_untranslated_or_backend(
         }
         AcpiDmaRoute::Iort(matched) => {
             warn!(
-                "{requester} matches ACPI IORT {:?} (node_offset={:#x}, model={}, base={:#x}, \
-                 output_id={:#x}, id_count={}, single_mapping={}, mem_props={:#x}, \
-                 addr_limit={}, smmu_flags={:#x})",
-                matched.smmu_kind,
-                matched.node_offset,
-                matched.model,
-                matched.base_address,
-                matched.output_id,
-                matched.id_count,
-                matched.single_mapping,
-                matched.memory_properties,
-                matched.memory_address_limit,
-                matched.smmu_flags
+                "{requester}: matched ACPI IORT {:?} (model={}, coherent_walk={}, coherent_dma={})",
+                matched.smmu_kind, matched.model, matched.coherent_walk, matched.coherent_dma
             );
             match matched.smmu_kind {
                 IortSmmuKind::SmmuV3 => Err(OnProbeError::Unsupported(
@@ -332,98 +390,81 @@ fn require_untranslated_or_backend(
 
 fn select_route(
     requester: &fmt::Arguments<'_>,
-    dmar_match: Option<DmarMatch>,
-    iort_match: Option<IortMatch>,
-    unsupported_tables: &[UnsupportedRemapTable],
+    dmar: Option<DmarMatch>,
+    iort: Option<IortMatch>,
+    unsupported: &[UnsupportedTable],
 ) -> Result<AcpiDmaRoute, OnProbeError> {
-    if let (Some(_), Some(_)) = (&dmar_match, &iort_match) {
+    if dmar.is_some() && iort.is_some() {
         return Err(OnProbeError::other(format!(
-            "{requester} matches both DMAR and IORT translation routes"
+            "{requester}: matches both DMAR and IORT translation routes"
         )));
     }
-    if let Some(matched) = dmar_match {
+    if let Some(matched) = dmar {
         return Ok(AcpiDmaRoute::Dmar(matched));
     }
-    if let Some(matched) = iort_match {
+    if let Some(matched) = iort {
         return Ok(AcpiDmaRoute::Iort(matched));
     }
-    if let Some(table) = unsupported_tables.first() {
-        let name = signature_name(table.signature);
-        warn!(
-            "{requester} cannot be proved untranslated while ACPI {name} (rev={}, phys={:#x}, \
-             len={}) is present",
-            table.revision, table.phys_address, table.length
-        );
-        return Err(OnProbeError::Unsupported(unsupported_table_message(
-            table.signature,
-        )));
+    if let Some(&table) = unsupported.first() {
+        warn!("{requester}: blocked by present ACPI {} table", table.name());
+        return Err(OnProbeError::Unsupported(table.unsupported_message()));
     }
     Ok(AcpiDmaRoute::NotTranslated)
 }
 
-fn unsupported_table_message(signature: [u8; 4]) -> &'static str {
-    match &signature {
-        b"IVRS" => "ACPI IVRS table is present, but AMD-Vi routing and driver are not supported",
-        b"VIOT" => "ACPI VIOT table is present, but VirtIO IOMMU ACPI routing is not supported",
-        b"RIMT" => "ACPI RIMT table is present, but RISC-V IOMMU ACPI routing is not supported",
-        b"IOVT" => "ACPI IOVT table is present, but LoongArch IOMMU ACPI routing is not supported",
-        _ => "unsupported ACPI DMA remapping table is present",
+fn read_signature(
+    phys_address: usize,
+    handler: &AcpiHandler,
+) -> Result<Option<[u8; 4]>, DmaRemapError> {
+    if phys_address == 0 {
+        return Ok(None);
     }
+    if phys_address.checked_add(size_of::<SdtHeader>()).is_none() {
+        return Err(DmaRemapError::new(
+            "SDT",
+            "header",
+            "table header address range overflows",
+        ));
+    }
+    // SAFETY: `phys_address` is non-null from RSDT/XSDT, the header span does
+    // not overflow, and `handler` returns a permanent immutable mapping.
+    let map = unsafe { PhysicalMapping::<_, [u8; 4]>::new(phys_address, 4, handler) };
+    Ok(Some(*map))
 }
 
-fn read_sdt_bytes(
+fn with_validated_sdt<T>(
     table: &'static str,
     phys_address: usize,
     handler: &AcpiHandler,
-) -> Result<Vec<u8>, DmaRemapError> {
+    parse: impl FnOnce(&[u8]) -> Result<T, DmaRemapError>,
+) -> Result<T, DmaRemapError> {
     let header_len = size_of::<SdtHeader>();
-    // SAFETY: `phys_address` is non-null and references an SDT header backed
-    // by immutable firmware memory mapped through `handler`.
+    if phys_address == 0 || phys_address.checked_add(header_len).is_none() {
+        return Err(DmaRemapError::new(
+            table,
+            "header",
+            "invalid SDT header address range",
+        ));
+    }
+    // SAFETY: `phys_address` is non-null, covers `SdtHeader` without overflow,
+    // and is backed by immutable firmware memory through `handler`.
     let header_map =
         unsafe { PhysicalMapping::<_, SdtHeader>::new(phys_address, header_len, handler) };
     let length = header_map.length as usize;
     drop(header_map);
-    if phys_address == 0 {
-        return Err(DmaRemapError::new(
-            table,
-            None,
-            "table physical address is null",
-        ));
-    }
     if length < header_len || length > isize::MAX as usize || phys_address.checked_add(length).is_none()
     {
-        return Err(DmaRemapError::new(
-            table,
-            Some(4),
-            format!("invalid SDT length {length}"),
-        ));
+        return Err(DmaRemapError::new(table, "header", "invalid SDT length"));
     }
-    // SAFETY: `phys_address` comes from the validated RSDT/XSDT entry list, the
-    // checked extent fits a Rust slice without wrapping, and `handler` provides
-    // permanent immutable firmware mappings for the duration of this copy.
+    // SAFETY: `length` is validated to include the header, fit a Rust slice,
+    // and stay within address bounds for the lifetime of `mapping`.
     let mapping = unsafe { PhysicalMapping::<_, u8>::new(phys_address, length, handler) };
     // SAFETY: `mapping` covers `length` initialized bytes with byte alignment.
-    let slice = unsafe { core::slice::from_raw_parts(mapping.as_ptr(), length) };
-    let bytes = slice.to_vec();
-    let checksum = bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
-    if checksum != 0 {
-        return Err(DmaRemapError::new(
-            table,
-            Some(9),
-            format!("invalid ACPI checksum (sum={checksum:#04x})"),
-        ));
+    let bytes = unsafe { core::slice::from_raw_parts(mapping.as_ptr(), length) };
+    if bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0 {
+        return Err(DmaRemapError::new(table, "checksum", "invalid ACPI checksum"));
     }
-    Ok(bytes)
-}
-
-fn signature_name(signature: [u8; 4]) -> &'static str {
-    match signature {
-        IVRS_SIGNATURE => "IVRS",
-        VIOT_SIGNATURE => "VIOT",
-        RIMT_SIGNATURE => "RIMT",
-        IOVT_SIGNATURE => "IOVT",
-        _ => "UNKNOWN",
-    }
+    parse(bytes)
 }
 
 fn validate_pci_chain(
@@ -433,16 +474,16 @@ fn validate_pci_chain(
     validate_pci_bdf(address, "endpoint")?;
     let mut chain = Vec::with_capacity(bridges.len() + 1);
     let mut seen_buses = Vec::with_capacity(bridges.len() + 1);
-    for (index, &bridge) in bridges.iter().enumerate() {
+    for &bridge in bridges {
         validate_pci_bdf(bridge, "bridge")?;
         if bridge.segment() != address.segment() {
             return Err(OnProbeError::other(format!(
-                "PCI bridge[{index}] {bridge} segment does not match endpoint {address}"
+                "PCI {address}: bridge segment does not match endpoint segment"
             )));
         }
         if seen_buses.contains(&bridge.bus()) {
             return Err(OnProbeError::other(format!(
-                "PCI bridge path for {address} repeats bus {}",
+                "PCI {address}: bridge path repeats bus {}",
                 bridge.bus()
             )));
         }
@@ -451,7 +492,7 @@ fn validate_pci_chain(
     }
     if seen_buses.contains(&address.bus()) {
         return Err(OnProbeError::other(format!(
-            "PCI bridge path for {address} repeats endpoint bus {}",
+            "PCI {address}: bridge path repeats endpoint bus {}",
             address.bus()
         )));
     }
@@ -489,7 +530,11 @@ pub(super) fn normalize_acpi_path(raw: &str) -> Result<String, &'static str> {
             return Err("segment length must be between 1 and 4 characters");
         }
         let bytes = segment.as_bytes();
-        if !is_acpi_lead_char(bytes[0]) || !bytes[1..].iter().copied().all(is_acpi_name_char) {
+        let lead_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+        let tail_ok = bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+        if !lead_ok || !tail_ok {
             return Err("segment contains invalid ACPI name characters");
         }
         if index > 0 {
@@ -505,95 +550,82 @@ pub(super) fn normalize_acpi_path(raw: &str) -> Result<String, &'static str> {
     Ok(normalized)
 }
 
-fn is_acpi_lead_char(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_acpi_name_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-pub(super) fn read_u8(
-    table: &'static str,
-    bytes: &[u8],
-    offset: usize,
-) -> Result<u8, DmaRemapError> {
+pub(super) fn read_u8(table: &'static str, bytes: &[u8], off: usize) -> Result<u8, DmaRemapError> {
     bytes
-        .get(offset)
+        .get(off)
         .copied()
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "unexpected end of table"))
+        .ok_or_else(|| DmaRemapError::new(table, "truncated", "unexpected end of table"))
 }
 
 pub(super) fn read_u16(
     table: &'static str,
     bytes: &[u8],
-    offset: usize,
+    off: usize,
 ) -> Result<u16, DmaRemapError> {
-    let end = offset
+    let end = off
         .checked_add(2)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "offset overflow"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "unexpected end of table"))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+        .ok_or_else(|| DmaRemapError::new(table, "bounds", "offset overflow"))?;
+    let s = bytes
+        .get(off..end)
+        .ok_or_else(|| DmaRemapError::new(table, "truncated", "unexpected end of table"))?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 pub(super) fn read_u32(
     table: &'static str,
     bytes: &[u8],
-    offset: usize,
+    off: usize,
 ) -> Result<u32, DmaRemapError> {
-    let end = offset
+    let end = off
         .checked_add(4)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "offset overflow"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "unexpected end of table"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        .ok_or_else(|| DmaRemapError::new(table, "bounds", "offset overflow"))?;
+    let s = bytes
+        .get(off..end)
+        .ok_or_else(|| DmaRemapError::new(table, "truncated", "unexpected end of table"))?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 pub(super) fn read_u64(
     table: &'static str,
     bytes: &[u8],
-    offset: usize,
+    off: usize,
 ) -> Result<u64, DmaRemapError> {
-    let end = offset
+    let end = off
         .checked_add(8)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "offset overflow"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| DmaRemapError::new(table, Some(offset), "unexpected end of table"))?;
+        .ok_or_else(|| DmaRemapError::new(table, "bounds", "offset overflow"))?;
+    let s = bytes
+        .get(off..end)
+        .ok_or_else(|| DmaRemapError::new(table, "truncated", "unexpected end of table"))?;
     Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
 }
 
-pub(super) fn read_nul_terminated_ascii(
+pub(super) fn read_cstr_ascii<'a>(
     table: &'static str,
-    bytes: &[u8],
+    bytes: &'a [u8],
     start: usize,
     limit: usize,
-) -> Result<(String, usize), DmaRemapError> {
+) -> Result<(&'a str, usize), DmaRemapError> {
     let region = bytes
         .get(start..limit)
-        .ok_or_else(|| DmaRemapError::new(table, Some(start), "string out of bounds"))?;
-    let Some(nul_offset) = region.iter().position(|&byte| byte == 0) else {
+        .ok_or_else(|| DmaRemapError::new(table, "bounds", "string out of bounds"))?;
+    let Some(nul) = region.iter().position(|&b| b == 0) else {
         return Err(DmaRemapError::new(
             table,
-            Some(start),
-            "missing NUL terminator in ASCII string",
+            "string",
+            "missing NUL terminator in ACPI name",
         ));
     };
-    let text = &region[..nul_offset];
+    let text = &region[..nul];
     if text.is_empty() || !text.is_ascii() {
         return Err(DmaRemapError::new(
             table,
-            Some(start),
-            "ACPI object name must be non-empty ASCII",
+            "string",
+            "ACPI name must be non-empty ASCII",
         ));
     }
-    let string = core::str::from_utf8(text)
-        .map_err(|_| DmaRemapError::new(table, Some(start), "invalid UTF-8 in ASCII string"))?
-        .to_string();
-    Ok((string, start + nul_offset + 1))
+    let s = core::str::from_utf8(text)
+        .map_err(|_| DmaRemapError::new(table, "string", "invalid UTF-8 in ACPI name"))?;
+    Ok((s, start + nul + 1))
 }

@@ -1,19 +1,19 @@
 //! Strict ARM I/O Remapping Table (IORT) parser and matcher.
 //!
-//! Layout and ID-mapping rules follow ARM DEN 0049E.f (aligned with the
-//! repository's ACPICA `actbl2.h` definitions) and Linux v6.12
-//! `drivers/acpi/arm64/iort.c`, without ignoring malformed entries.
+//! Layout and flags follow ARM DEN 0049E.f (matching ACPICA `actbl2.h`) and
+//! Linux v6.12 `drivers/acpi/arm64/iort.c`. Raw physical addresses are excluded
+//! from error messages and `Debug` output.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use core::fmt;
 
 use super::{
-    DmaRemapError, normalize_acpi_path, read_nul_terminated_ascii, read_u8, read_u16, read_u32,
-    read_u64,
+    DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u32, read_u64,
 };
 
 const IORT_HEADER_LEN: usize = 48;
-const IORT_NODE_HEADER_LEN: usize = 16;
-const IORT_ID_MAPPING_LEN: usize = 20;
+const NODE_HEADER_LEN: usize = 16;
+const ID_MAP_LEN: usize = 20;
 
 const NODE_ITS_GROUP: u8 = 0x00;
 const NODE_NAMED_COMPONENT: u8 = 0x01;
@@ -24,24 +24,32 @@ const NODE_PMCG: u8 = 0x05;
 const NODE_RMR: u8 = 0x06;
 const NODE_IWB: u8 = 0x07;
 
-const ID_MAPPING_FLAG_SINGLE: u32 = 1;
-const SMMU_V3_FLAG_DEVICEID_VALID: u32 = 1 << 4;
+const ID_MAP_SINGLE: u32 = 1;
+const MEM_COHERENT: u32 = 1;
+const MEM_HINTS_MASK: u8 = 0x0f;
+const MEM_FLAGS_MASK: u8 = 0x07;
+const NC_FLAGS_MASK: u32 = 0x3f;
 
-const ITS_GROUP_MIN_LEN: usize = 20;
-const NAMED_COMPONENT_MIN_LEN: usize = 30;
-const NAMED_COMPONENT_NAME_OFFSET: usize = 29;
-const ROOT_COMPLEX_REV0_MIN_LEN: usize = 32;
-const ROOT_COMPLEX_REV1_MIN_LEN: usize = 36;
+const SMMU_V3_COHACC_OVERRIDE: u32 = 1 << 0;
+const SMMU_V3_HTTU_SHIFT: u32 = 1;
+const SMMU_V3_PXM_VALID: u32 = 1 << 3;
+const SMMU_V3_DEVICEID_VALID: u32 = 1 << 4;
+const SMMU_V3_FLAGS_MASK: u32 = 0x1f;
+
+pub(super) const SMMU_V3_GENERIC_MODEL: u32 = 0;
+pub(super) const SMMU_V3_MMIO_SIZE: u64 = 0x2_0000;
+const PAGE_MASK: u64 = 0xfff;
+
+const ITS_MIN_LEN: usize = 20;
+const NC_MIN_LEN: usize = 30;
+const NC_NAME_OFF: usize = 29;
+const RC_REV0_MIN_LEN: usize = 32;
+const RC_REV1_MIN_LEN: usize = 36;
 const SMMU_MIN_LEN: usize = 60;
-const SMMU_GSI_LEN: usize = 16;
-const SMMU_INTERRUPT_LEN: usize = 8;
-const SMMU_MAX_MODEL: u32 = 5;
 const SMMU_V3_MIN_LEN: usize = 68;
-const SMMU_V3_MAX_MODEL: u32 = 2;
 const PMCG_REV0_MIN_LEN: usize = 32;
 const PMCG_REV1_MIN_LEN: usize = 40;
 const RMR_MIN_LEN: usize = 28;
-const RMR_DESC_LEN: usize = 20;
 const IWB_MIN_LEN: usize = 27;
 
 /// Parsed and validated ARM IORT table.
@@ -56,30 +64,29 @@ pub(super) struct IortTable {
 #[derive(Debug)]
 struct IortNode {
     offset: u32,
-    kind: IortNodeKind,
-    mappings: Vec<IortIdMapping>,
+    kind: NodeKind,
+    mappings: Vec<IdMapping>,
 }
 
-#[derive(Debug)]
-enum IortNodeKind {
+enum NodeKind {
     ItsGroup,
     NamedComponent {
-        memory_properties: u64,
-        memory_address_limit: u8,
+        coherent_dma: bool,
+        address_bits: Option<u8>,
     },
     PciRootComplex {
-        memory_properties: u64,
-        memory_address_limit: u8,
+        coherent_dma: bool,
+        address_bits: Option<u8>,
     },
     SmmuV1V2 {
         base_address: u64,
         model: u32,
-        flags: u32,
+        coherent_walk: bool,
     },
     SmmuV3 {
         base_address: u64,
         model: u32,
-        flags: u32,
+        coherent_walk: bool,
     },
     Pmcg {
         node_reference: u32,
@@ -88,9 +95,53 @@ enum IortNodeKind {
     Iwb,
 }
 
+impl fmt::Debug for NodeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ItsGroup => f.write_str("ItsGroup"),
+            Self::NamedComponent {
+                coherent_dma,
+                address_bits,
+            } => f
+                .debug_struct("NamedComponent")
+                .field("coherent_dma", coherent_dma)
+                .field("address_bits", address_bits)
+                .finish(),
+            Self::PciRootComplex {
+                coherent_dma,
+                address_bits,
+            } => f
+                .debug_struct("PciRootComplex")
+                .field("coherent_dma", coherent_dma)
+                .field("address_bits", address_bits)
+                .finish(),
+            Self::SmmuV1V2 {
+                model,
+                coherent_walk,
+                ..
+            } => f
+                .debug_struct("SmmuV1V2")
+                .field("model", model)
+                .field("coherent_walk", coherent_walk)
+                .finish(),
+            Self::SmmuV3 {
+                model,
+                coherent_walk,
+                ..
+            } => f
+                .debug_struct("SmmuV3")
+                .field("model", model)
+                .field("coherent_walk", coherent_walk)
+                .finish(),
+            Self::Pmcg { .. } => f.write_str("Pmcg"),
+            Self::Rmr => f.write_str("Rmr"),
+            Self::Iwb => f.write_str("Iwb"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-struct IortIdMapping {
-    offset: usize,
+struct IdMapping {
     input_base: u32,
     id_count: u32,
     output_base: u32,
@@ -98,125 +149,109 @@ struct IortIdMapping {
     single_mapping: bool,
 }
 
-/// Translation controller architecture referenced by an IORT ID mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IortSmmuKind {
+pub(super) enum IortSmmuKind {
     SmmuV1V2,
     SmmuV3,
 }
 
-/// Matched ARM IORT SMMU facts returned for backend handoff.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IortMatch {
-    /// SMMU architecture (v1/v2 or v3).
-    pub(crate) smmu_kind: IortSmmuKind,
-    /// Byte offset of the target SMMU node inside the IORT table.
-    pub(crate) node_offset: u32,
-    /// Hardware implementation model value from the SMMU node.
-    pub(crate) model: u32,
-    /// Physical MMIO base address of the SMMU control registers.
-    pub(crate) base_address: u64,
-    /// Raw SMMU node flags field.
-    pub(crate) smmu_flags: u32,
-    /// Output StreamID (base value for multi-ID named component mappings).
-    pub(crate) output_id: u32,
-    /// IORT `IdCount` value (span minus one).
-    pub(crate) id_count: u32,
-    /// True when the requester matched a `SINGLE_MAPPING` entry.
-    pub(crate) single_mapping: bool,
-    /// Requester node `MemoryProperties` (coherency, hints, flags).
-    pub(crate) memory_properties: u64,
-    /// Requester node `MemoryAddressLimit` in bits (0 when absent on rev 0 RC).
-    pub(crate) memory_address_limit: u8,
+/// Matched ARM IORT SMMU route facts (address redacted from `Debug`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct IortMatch {
+    pub(super) smmu_kind: IortSmmuKind,
+    pub(super) model: u32,
+    pub(super) base_address: u64,
+    pub(super) output_id: u32,
+    pub(super) coherent_walk: bool,
+    pub(super) coherent_dma: bool,
+    pub(super) address_bits: Option<u8>,
+}
+
+impl fmt::Debug for IortMatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IortMatch")
+            .field("smmu_kind", &self.smmu_kind)
+            .field("model", &self.model)
+            .field("output_id", &self.output_id)
+            .field("coherent_walk", &self.coherent_walk)
+            .field("coherent_dma", &self.coherent_dma)
+            .field("address_bits", &self.address_bits)
+            .finish()
+    }
 }
 
 impl IortTable {
     /// Matches a PCI requester `(segment, rid)` against `PCI_ROOT_COMPLEX` nodes.
-    pub(super) fn match_pci(&self, segment: u16, rid: u16) -> Result<Option<IortMatch>, DmaRemapError> {
-        let Some(&node_idx) = self.pci_segments.get(&u32::from(segment)) else {
-            return Ok(None);
-        };
-        let node = &self.nodes[node_idx];
-        let IortNodeKind::PciRootComplex {
-            memory_properties,
-            memory_address_limit,
-        } = node.kind
-        else {
-            return Err(DmaRemapError::new(
-                "IORT",
-                Some(node.offset as usize),
-                "internal PCI segment index does not point to a root complex node",
-            ));
-        };
-
-        let rid_u32 = u32::from(rid);
-        let mut matched: Option<IortMatch> = None;
-        for mapping in &node.mappings {
-            let Some(output_id) = map_id(*mapping, rid_u32) else {
-                continue;
-            };
-            let target = self.resolve_node(mapping.output_reference, mapping.offset)?;
-            let Some(candidate) = smmu_match_for_target(
-                target,
-                *mapping,
-                output_id,
-                memory_properties,
-                memory_address_limit,
-            )?
-            else {
-                continue;
-            };
-            if matched.is_some() {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(mapping.offset),
-                    format!("PCI segment {segment} RID {rid:#06x} matches multiple SMMU mappings"),
-                ));
-            }
-            matched = Some(candidate);
-        }
-        Ok(matched)
-    }
-
-    /// Matches a normalized absolute ACPI namespace path against `NAMED_COMPONENT` nodes.
-    pub(super) fn match_device(
+    pub(super) fn match_pci(
         &self,
-        normalized_path: &str,
+        segment: u16,
+        rid: u16,
     ) -> Result<Option<IortMatch>, DmaRemapError> {
-        let Some(&node_idx) = self.named_components.get(normalized_path) else {
+        let Some(&idx) = self.pci_segments.get(&u32::from(segment)) else {
             return Ok(None);
         };
-        let node = &self.nodes[node_idx];
-        let IortNodeKind::NamedComponent {
-            memory_properties,
-            memory_address_limit,
+        let node = &self.nodes[idx];
+        let NodeKind::PciRootComplex {
+            coherent_dma,
+            address_bits,
         } = node.kind
         else {
             return Err(DmaRemapError::new(
                 "IORT",
-                Some(node.offset as usize),
-                "internal named component index does not point to a named component node",
+                "internal",
+                "PCI segment index does not reference root complex",
             ));
         };
+        self.match_mappings(&node.mappings, Some(u32::from(rid)), coherent_dma, address_bits)
+    }
 
-        let mut matched: Option<IortMatch> = None;
-        for mapping in &node.mappings {
-            let target = self.resolve_node(mapping.output_reference, mapping.offset)?;
-            let Some(candidate) = smmu_match_for_target(
-                target,
-                *mapping,
-                mapping.output_base,
-                memory_properties,
-                memory_address_limit,
-            )?
-            else {
+    /// Matches a normalized ACPI namespace path against `NAMED_COMPONENT` nodes.
+    pub(super) fn match_device(&self, path: &str) -> Result<Option<IortMatch>, DmaRemapError> {
+        let Some(&idx) = self.named_components.get(path) else {
+            return Ok(None);
+        };
+        let node = &self.nodes[idx];
+        let NodeKind::NamedComponent {
+            coherent_dma,
+            address_bits,
+        } = node.kind
+        else {
+            return Err(DmaRemapError::new(
+                "IORT",
+                "internal",
+                "component index does not reference named component",
+            ));
+        };
+        self.match_mappings(&node.mappings, None, coherent_dma, address_bits)
+    }
+
+    fn match_mappings(
+        &self,
+        mappings: &[IdMapping],
+        input_id: Option<u32>,
+        coherent_dma: bool,
+        address_bits: Option<u8>,
+    ) -> Result<Option<IortMatch>, DmaRemapError> {
+        let mut matched = None;
+        for &mapping in mappings {
+            let output_id = match input_id {
+                Some(id) => {
+                    let Some(out) = map_id(mapping, id) else {
+                        continue;
+                    };
+                    out
+                }
+                None => mapping.output_base,
+            };
+            let target = self.resolve_node(mapping.output_reference)?;
+            let Some(candidate) = smmu_match(target, output_id, coherent_dma, address_bits)? else {
                 continue;
             };
             if matched.is_some() {
                 return Err(DmaRemapError::new(
                     "IORT",
-                    Some(mapping.offset),
-                    format!("ACPI device {normalized_path} matches multiple SMMU mappings"),
+                    "conflict",
+                    "requester matches multiple SMMU mappings",
                 ));
             }
             matched = Some(candidate);
@@ -224,53 +259,42 @@ impl IortTable {
         Ok(matched)
     }
 
-    fn resolve_node(
-        &self,
-        reference: u32,
-        from_offset: usize,
-    ) -> Result<&IortNode, DmaRemapError> {
-        let Some(&idx) = self.offset_to_index.get(&reference) else {
-            return Err(DmaRemapError::new(
-                "IORT",
-                Some(from_offset),
-                format!("output reference {reference:#x} does not point to any IORT node"),
-            ));
-        };
+    fn resolve_node(&self, reference: u32) -> Result<&IortNode, DmaRemapError> {
+        let &idx = self
+            .offset_to_index
+            .get(&reference)
+            .ok_or_else(|| DmaRemapError::new("IORT", "reference", "dangling node reference"))?;
         Ok(&self.nodes[idx])
     }
 }
 
-/// Parses and validates an entire IORT table byte slice.
+/// Parses and validates an IORT table directly from its borrowed slice.
 pub(super) fn parse_iort(bytes: &[u8]) -> Result<IortTable, DmaRemapError> {
     if bytes.len() < IORT_HEADER_LEN {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(0),
-            format!(
-                "table length {} is shorter than IORT header ({IORT_HEADER_LEN})",
-                bytes.len()
-            ),
+            "truncated",
+            "table shorter than IORT header",
         ));
     }
-
     let node_count = usize::try_from(read_u32("IORT", bytes, 36)?)
-        .map_err(|_| DmaRemapError::new("IORT", Some(36), "node count exceeds address space"))?;
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "node count overflow"))?;
     let node_offset = usize::try_from(read_u32("IORT", bytes, 40)?)
-        .map_err(|_| DmaRemapError::new("IORT", Some(40), "node offset exceeds address space"))?;
-    if node_count > 0 && (node_offset < IORT_HEADER_LEN || node_offset >= bytes.len() || node_offset % 4 != 0)
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "node offset overflow"))?;
+    if node_count > 0
+        && (node_offset < IORT_HEADER_LEN || node_offset >= bytes.len() || node_offset % 4 != 0)
     {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(40),
-            format!("invalid IORT node array offset {node_offset:#x}"),
+            "bounds",
+            "invalid node array offset",
         ));
     }
 
     let mut table = IortTable::default();
     let mut cursor = node_offset;
     for _ in 0..node_count {
-        let node = parse_node(bytes, cursor, &mut table)?;
-        let node_len = usize::from(read_u16("IORT", bytes, cursor + 1)?);
+        let (node, node_len) = parse_node(bytes, cursor, &mut table)?;
         let idx = table.nodes.len();
         table.offset_to_index.insert(node.offset, idx);
         table.nodes.push(node);
@@ -285,395 +309,417 @@ fn parse_node(
     bytes: &[u8],
     offset: usize,
     table: &mut IortTable,
-) -> Result<IortNode, DmaRemapError> {
+) -> Result<(IortNode, usize), DmaRemapError> {
     if offset % 4 != 0 {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset),
-            "IORT node is not 4-byte aligned",
+            "alignment",
+            "node is not 4-byte aligned",
         ));
     }
-    if bytes.len().saturating_sub(offset) < IORT_NODE_HEADER_LEN {
+    if bytes.len().saturating_sub(offset) < NODE_HEADER_LEN {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset),
-            "IORT node header is truncated",
+            "truncated",
+            "node header truncated",
         ));
     }
     let node_type = read_u8("IORT", bytes, offset)?;
     let node_len = usize::from(read_u16("IORT", bytes, offset + 1)?);
     let revision = read_u8("IORT", bytes, offset + 3)?;
-    let mapping_count = read_u32("IORT", bytes, offset + 8)?;
-    let mapping_offset = read_u32("IORT", bytes, offset + 12)?;
-    if node_len < IORT_NODE_HEADER_LEN {
-        return Err(DmaRemapError::new(
-            "IORT",
-            Some(offset),
-            format!("IORT node type {node_type} length {node_len} is shorter than header"),
-        ));
-    }
+    let map_count = read_u32("IORT", bytes, offset + 8)?;
+    let map_off = read_u32("IORT", bytes, offset + 12)?;
     let end = offset
         .checked_add(node_len)
-        .filter(|&end| end <= bytes.len())
-        .ok_or_else(|| {
-            DmaRemapError::new(
-                "IORT",
-                Some(offset),
-                format!("IORT node type {node_type} length {node_len} extends past table end"),
-            )
-        })?;
-    let node_offset_u32 = u32::try_from(offset)
-        .map_err(|_| DmaRemapError::new("IORT", Some(offset), "node offset exceeds u32"))?;
+        .filter(|&end| node_len >= NODE_HEADER_LEN && end <= bytes.len())
+        .ok_or_else(|| DmaRemapError::new("IORT", "bounds", "invalid node length"))?;
+    let node_off_u32 = u32::try_from(offset)
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "node offset exceeds u32"))?;
 
-    let (fixed_min, mappings_start) =
-        checked_mappings_start(offset, node_len, mapping_count, mapping_offset)?;
+    let map_start = checked_mappings_start(node_len, map_count, map_off)?;
     let kind = match node_type {
-        NODE_ITS_GROUP => {
-            if node_len < ITS_GROUP_MIN_LEN || mapping_count != 0 {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "invalid ITS Group node length or non-zero mapping count",
-                ));
-            }
-            let its_count = usize::try_from(read_u32("IORT", bytes, offset + 16)?).map_err(|_| {
-                DmaRemapError::new("IORT", Some(offset + 16), "ITS count exceeds address space")
-            })?;
-            let array_bytes = its_count.checked_mul(4).ok_or_else(|| {
-                DmaRemapError::new("IORT", Some(offset + 16), "ITS array length overflow")
-            })?;
-            if ITS_GROUP_MIN_LEN
-                .checked_add(array_bytes)
-                .is_none_or(|len| len > node_len)
-            {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset + 16),
-                    "ITS identifier array extends past node end",
-                ));
-            }
-            IortNodeKind::ItsGroup
-        }
-        NODE_NAMED_COMPONENT => {
-            if node_len < NAMED_COMPONENT_MIN_LEN || fixed_min < NAMED_COMPONENT_MIN_LEN {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "Named Component node is truncated or overlaps mappings",
-                ));
-            }
-            let memory_properties = read_u64("IORT", bytes, offset + 20)?;
-            let memory_address_limit = read_u8("IORT", bytes, offset + 28)?;
-            let (raw_name, name_end) = read_nul_terminated_ascii(
-                "IORT",
-                bytes,
-                offset + NAMED_COMPONENT_NAME_OFFSET,
-                offset + mappings_start,
-            )?;
-            let normalized = normalize_acpi_path(&raw_name).map_err(|reason| {
-                DmaRemapError::new(
-                    "IORT",
-                    Some(offset + NAMED_COMPONENT_NAME_OFFSET),
-                    format!("invalid Named Component path '{raw_name}': {reason}"),
-                )
-            })?;
-            if name_end > offset + mappings_start {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset + 12),
-                    "Named Component device name overlaps ID mappings",
-                ));
-            }
-            if table.named_components.contains_key(&normalized) {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    format!("duplicate Named Component path '{normalized}'"),
-                ));
-            }
-            let idx = table.nodes.len();
-            table.named_components.insert(normalized, idx);
-            IortNodeKind::NamedComponent {
-                memory_properties,
-                memory_address_limit,
-            }
-        }
+        NODE_ITS_GROUP => parse_its_group(bytes, offset, node_len, map_count)?,
+        NODE_NAMED_COMPONENT => parse_named_component(bytes, offset, node_len, map_start, table)?,
         NODE_PCI_ROOT_COMPLEX => {
-            let min_len = if revision == 0 {
-                ROOT_COMPLEX_REV0_MIN_LEN
-            } else {
-                ROOT_COMPLEX_REV1_MIN_LEN
-            };
-            if node_len < min_len || fixed_min < min_len {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "PCI Root Complex node is truncated or overlaps mappings",
-                ));
-            }
-            let memory_properties = read_u64("IORT", bytes, offset + 16)?;
-            let segment = read_u32("IORT", bytes, offset + 28)?;
-            let memory_address_limit = if revision >= 1 {
-                read_u8("IORT", bytes, offset + 32)?
-            } else {
-                0
-            };
-            if table.pci_segments.contains_key(&segment) {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset + 28),
-                    format!("duplicate PCI Root Complex node for segment {segment}"),
-                ));
-            }
-            let idx = table.nodes.len();
-            table.pci_segments.insert(segment, idx);
-            IortNodeKind::PciRootComplex {
-                memory_properties,
-                memory_address_limit,
-            }
+            parse_root_complex(bytes, offset, revision, node_len, map_start, table)?
         }
-        NODE_SMMU => parse_smmu_v1v2_node(bytes, offset, node_len, fixed_min, mappings_start)?,
-        NODE_SMMU_V3 => parse_smmu_v3_node(bytes, offset, revision, node_len, fixed_min, mapping_count)?,
-        NODE_PMCG => {
-            let min_len = if revision == 0 {
-                PMCG_REV0_MIN_LEN
-            } else {
-                PMCG_REV1_MIN_LEN
-            };
-            if node_len < min_len || fixed_min < min_len {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "PMCG node is truncated or overlaps mappings",
-                ));
-            }
-            let node_reference = read_u32("IORT", bytes, offset + 28)?;
-            IortNodeKind::Pmcg { node_reference }
-        }
-        NODE_RMR => {
-            if node_len < RMR_MIN_LEN || fixed_min < RMR_MIN_LEN {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "RMR node is truncated or overlaps mappings",
-                ));
-            }
-            let rmr_count = read_u32("IORT", bytes, offset + 20)?;
-            let rmr_offset = read_u32("IORT", bytes, offset + 24)?;
-            validate_subarray(offset, RMR_MIN_LEN, mappings_start, rmr_offset, rmr_count, RMR_DESC_LEN, "RMR descriptor array")?;
-            IortNodeKind::Rmr
-        }
-        NODE_IWB => {
-            if node_len < IWB_MIN_LEN || fixed_min < IWB_MIN_LEN {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(offset),
-                    "IWB node is truncated or overlaps mappings",
-                ));
-            }
-            let _ = read_nul_terminated_ascii("IORT", bytes, offset + 26, offset + mappings_start)?;
-            IortNodeKind::Iwb
-        }
+        NODE_SMMU => parse_smmu_v1v2(bytes, offset, node_len, map_start)?,
+        NODE_SMMU_V3 => parse_smmu_v3(bytes, offset, revision, node_len, map_start, map_count)?,
+        NODE_PMCG => parse_pmcg(bytes, offset, revision, node_len, map_start)?,
+        NODE_RMR => parse_rmr(bytes, offset, node_len, map_start)?,
+        NODE_IWB => parse_iwb(bytes, offset, node_len, map_start)?,
         _ => {
             return Err(DmaRemapError::new(
                 "IORT",
-                Some(offset),
-                format!("unknown IORT node type {node_type}"),
+                "unknown",
+                "unknown IORT node type",
             ));
         }
     };
-
-    let mappings = parse_id_mappings(
-        bytes,
-        offset,
-        end,
-        node_type,
-        mapping_count,
-        mapping_offset,
-    )?;
-    Ok(IortNode {
-        offset: node_offset_u32,
-        kind,
-        mappings,
-    })
+    let mappings = parse_id_mappings(bytes, offset, end, node_type, map_count, map_off)?;
+    Ok((
+        IortNode {
+            offset: node_off_u32,
+            kind,
+            mappings,
+        },
+        node_len,
+    ))
 }
 
-fn parse_smmu_v1v2_node(
+fn parse_its_group(
     bytes: &[u8],
     offset: usize,
     node_len: usize,
-    fixed_min: usize,
-    mappings_start: usize,
-) -> Result<IortNodeKind, DmaRemapError> {
-    if node_len < SMMU_MIN_LEN || fixed_min < SMMU_MIN_LEN {
+    map_count: u32,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < ITS_MIN_LEN || map_count != 0 {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset),
-            "SMMUv1/v2 node is truncated or overlaps mappings",
+            "field",
+            "invalid ITS Group length or mapping count",
+        ));
+    }
+    let count = usize::try_from(read_u32("IORT", bytes, offset + 16)?)
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "ITS count overflow"))?;
+    let array_len = count
+        .checked_mul(4)
+        .ok_or_else(|| DmaRemapError::new("IORT", "bounds", "ITS array overflow"))?;
+    if ITS_MIN_LEN.checked_add(array_len).is_none_or(|n| n > node_len) {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "bounds",
+            "ITS identifier array out of node bounds",
+        ));
+    }
+    Ok(NodeKind::ItsGroup)
+}
+
+fn parse_named_component(
+    bytes: &[u8],
+    offset: usize,
+    node_len: usize,
+    map_start: usize,
+    table: &mut IortTable,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < NC_MIN_LEN || map_start < NC_MIN_LEN {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "Named Component truncated or overlaps mappings",
+        ));
+    }
+    if read_u32("IORT", bytes, offset + 16)? & !NC_FLAGS_MASK != 0 {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "flags",
+            "Named Component reserved flag set",
+        ));
+    }
+    let coherent_dma = parse_memory_properties(bytes, offset + 20)?;
+    let limit = read_u8("IORT", bytes, offset + 28)?;
+    let (raw_name, _) = read_cstr_ascii("IORT", bytes, offset + NC_NAME_OFF, offset + map_start)?;
+    let normalized = normalize_acpi_path(raw_name)
+        .map_err(|_| DmaRemapError::new("IORT", "string", "invalid Named Component path"))?;
+    if table.named_components.contains_key(&normalized) {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "duplicate",
+            "duplicate Named Component path",
+        ));
+    }
+    table.named_components.insert(normalized, table.nodes.len());
+    Ok(NodeKind::NamedComponent {
+        coherent_dma,
+        address_bits: (limit != 0).then_some(limit),
+    })
+}
+
+fn parse_root_complex(
+    bytes: &[u8],
+    offset: usize,
+    revision: u8,
+    node_len: usize,
+    map_start: usize,
+    table: &mut IortTable,
+) -> Result<NodeKind, DmaRemapError> {
+    let min_len = if revision == 0 {
+        RC_REV0_MIN_LEN
+    } else {
+        RC_REV1_MIN_LEN
+    };
+    if node_len < min_len || map_start < min_len {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "PCI Root Complex truncated or overlaps mappings",
+        ));
+    }
+    let coherent_dma = parse_memory_properties(bytes, offset + 16)?;
+    let segment = read_u32("IORT", bytes, offset + 28)?;
+    let address_bits = if revision >= 1 {
+        Some(read_u8("IORT", bytes, offset + 32)?)
+    } else {
+        None
+    };
+    if table.pci_segments.contains_key(&segment) {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "duplicate",
+            "duplicate PCI Root Complex segment",
+        ));
+    }
+    table.pci_segments.insert(segment, table.nodes.len());
+    Ok(NodeKind::PciRootComplex {
+        coherent_dma,
+        address_bits,
+    })
+}
+
+fn parse_smmu_v1v2(
+    bytes: &[u8],
+    offset: usize,
+    node_len: usize,
+    map_start: usize,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < SMMU_MIN_LEN || map_start < SMMU_MIN_LEN {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "SMMUv1/v2 truncated or overlaps mappings",
         ));
     }
     let base_address = read_u64("IORT", bytes, offset + 16)?;
     let span = read_u64("IORT", bytes, offset + 24)?;
     let model = read_u32("IORT", bytes, offset + 32)?;
     let flags = read_u32("IORT", bytes, offset + 36)?;
-    if base_address == 0 || span == 0 {
+    if base_address == 0 || span == 0 || model > 5 {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset + 16),
-            "SMMUv1/v2 base address and span must be non-zero",
+            "field",
+            "invalid SMMUv1/v2 base, span, or model",
         ));
     }
-    if model > SMMU_MAX_MODEL {
-        return Err(DmaRemapError::new(
-            "IORT",
-            Some(offset + 32),
-            format!("unknown SMMUv1/v2 model {model}"),
-        ));
+    let gsi_off = read_u32("IORT", bytes, offset + 40)?;
+    if gsi_off != 0 {
+        validate_subarray(SMMU_MIN_LEN, map_start, gsi_off, 1, 16)?;
     }
-    let global_irq_offset = read_u32("IORT", bytes, offset + 40)?;
-    if global_irq_offset != 0 {
-        validate_subarray(
-            offset,
-            SMMU_MIN_LEN,
-            mappings_start,
-            global_irq_offset,
-            1,
-            SMMU_GSI_LEN,
-            "SMMU global interrupt structure",
-        )?;
-    }
-    let ctx_count = read_u32("IORT", bytes, offset + 44)?;
-    let ctx_offset = read_u32("IORT", bytes, offset + 48)?;
     validate_subarray(
-        offset,
         SMMU_MIN_LEN,
-        mappings_start,
-        ctx_offset,
-        ctx_count,
-        SMMU_INTERRUPT_LEN,
-        "SMMU context interrupt array",
+        map_start,
+        read_u32("IORT", bytes, offset + 48)?,
+        read_u32("IORT", bytes, offset + 44)?,
+        8,
     )?;
-    let pmu_count = read_u32("IORT", bytes, offset + 52)?;
-    let pmu_offset = read_u32("IORT", bytes, offset + 56)?;
     validate_subarray(
-        offset,
         SMMU_MIN_LEN,
-        mappings_start,
-        pmu_offset,
-        pmu_count,
-        SMMU_INTERRUPT_LEN,
-        "SMMU PMU interrupt array",
+        map_start,
+        read_u32("IORT", bytes, offset + 56)?,
+        read_u32("IORT", bytes, offset + 52)?,
+        8,
     )?;
-    Ok(IortNodeKind::SmmuV1V2 {
+    Ok(NodeKind::SmmuV1V2 {
         base_address,
         model,
-        flags,
+        coherent_walk: flags & (1 << 1) != 0,
     })
 }
 
-fn parse_smmu_v3_node(
+fn parse_smmu_v3(
     bytes: &[u8],
     offset: usize,
     revision: u8,
     node_len: usize,
-    fixed_min: usize,
-    mapping_count: u32,
-) -> Result<IortNodeKind, DmaRemapError> {
-    if node_len < SMMU_V3_MIN_LEN || fixed_min < SMMU_V3_MIN_LEN {
+    map_start: usize,
+    map_count: u32,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < SMMU_V3_MIN_LEN || map_start < SMMU_V3_MIN_LEN {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset),
-            "SMMUv3 node is truncated or overlaps mappings",
+            "truncated",
+            "SMMUv3 truncated or overlaps mappings",
         ));
     }
     let base_address = read_u64("IORT", bytes, offset + 16)?;
     let flags = read_u32("IORT", bytes, offset + 24)?;
     let model = read_u32("IORT", bytes, offset + 40)?;
-    if base_address == 0 {
-        return Err(DmaRemapError::new(
-            "IORT",
-            Some(offset + 16),
-            "SMMUv3 base address must be non-zero",
-        ));
-    }
-    if model > SMMU_V3_MAX_MODEL {
-        return Err(DmaRemapError::new(
-            "IORT",
-            Some(offset + 40),
-            format!("unknown SMMUv3 model {model}"),
-        ));
-    }
-    if revision >= 1 && flags & SMMU_V3_FLAG_DEVICEID_VALID != 0 {
-        let id_mapping_index = read_u32("IORT", bytes, offset + 64)?;
-        if id_mapping_index >= mapping_count {
-            return Err(DmaRemapError::new(
-                "IORT",
-                Some(offset + 64),
-                format!(
-                    "SMMUv3 id_mapping_index {id_mapping_index} >= mapping_count {mapping_count}"
-                ),
-            ));
-        }
-    }
-    Ok(IortNodeKind::SmmuV3 {
-        base_address,
-        model,
-        flags,
-    })
-}
-
-fn checked_mappings_start(
-    offset: usize,
-    node_len: usize,
-    mapping_count: u32,
-    mapping_offset: u32,
-) -> Result<(usize, usize), DmaRemapError> {
-    if mapping_count == 0 {
-        return Ok((node_len, node_len));
-    }
-    let start = usize::try_from(mapping_offset)
-        .map_err(|_| DmaRemapError::new("IORT", Some(offset + 12), "mapping offset overflow"))?;
-    let count = usize::try_from(mapping_count)
-        .map_err(|_| DmaRemapError::new("IORT", Some(offset + 8), "mapping count overflow"))?;
-    let bytes_len = count.checked_mul(IORT_ID_MAPPING_LEN).ok_or_else(|| {
-        DmaRemapError::new("IORT", Some(offset + 8), "ID mapping array length overflow")
-    })?;
-    if start < IORT_NODE_HEADER_LEN || start % 4 != 0 || start.checked_add(bytes_len).is_none_or(|end| end > node_len)
+    if base_address == 0
+        || base_address & PAGE_MASK != 0
+        || base_address.checked_add(SMMU_V3_MMIO_SIZE).is_none()
     {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(offset + 12),
-            format!("ID mapping array ({start:#x}, count={count}) is invalid for node length {node_len}"),
+            "alignment",
+            "SMMUv3 register window must be non-zero, 4K-aligned, and non-overflowing",
         ));
     }
-    Ok((start, start))
+    if model > 2 {
+        return Err(DmaRemapError::new("IORT", "field", "unknown SMMUv3 model"));
+    }
+    if flags & !SMMU_V3_FLAGS_MASK != 0 || (flags >> SMMU_V3_HTTU_SHIFT) & 3 == 3 {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "flags",
+            "invalid or reserved SMMUv3 flags",
+        ));
+    }
+    if revision == 0 && flags & (SMMU_V3_PXM_VALID | SMMU_V3_DEVICEID_VALID) != 0 {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "flags",
+            "rev 0 SMMUv3 cannot set PXM_VALID or DEVICEID_VALID",
+        ));
+    }
+    if revision >= 1
+        && flags & SMMU_V3_DEVICEID_VALID != 0
+        && read_u32("IORT", bytes, offset + 64)? >= map_count
+    {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "reference",
+            "SMMUv3 DeviceID mapping index out of range",
+        ));
+    }
+    Ok(NodeKind::SmmuV3 {
+        base_address,
+        model,
+        coherent_walk: flags & SMMU_V3_COHACC_OVERRIDE != 0,
+    })
+}
+
+fn parse_pmcg(
+    bytes: &[u8],
+    offset: usize,
+    revision: u8,
+    node_len: usize,
+    map_start: usize,
+) -> Result<NodeKind, DmaRemapError> {
+    let min_len = if revision == 0 {
+        PMCG_REV0_MIN_LEN
+    } else {
+        PMCG_REV1_MIN_LEN
+    };
+    if node_len < min_len || map_start < min_len {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "PMCG truncated or overlaps mappings",
+        ));
+    }
+    Ok(NodeKind::Pmcg {
+        node_reference: read_u32("IORT", bytes, offset + 28)?,
+    })
+}
+
+fn parse_rmr(
+    bytes: &[u8],
+    offset: usize,
+    node_len: usize,
+    map_start: usize,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < RMR_MIN_LEN || map_start < RMR_MIN_LEN {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "RMR truncated or overlaps mappings",
+        ));
+    }
+    validate_subarray(
+        RMR_MIN_LEN,
+        map_start,
+        read_u32("IORT", bytes, offset + 24)?,
+        read_u32("IORT", bytes, offset + 20)?,
+        20,
+    )?;
+    Ok(NodeKind::Rmr)
+}
+
+fn parse_iwb(
+    bytes: &[u8],
+    offset: usize,
+    node_len: usize,
+    map_start: usize,
+) -> Result<NodeKind, DmaRemapError> {
+    if node_len < IWB_MIN_LEN || map_start < IWB_MIN_LEN {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "truncated",
+            "IWB truncated or overlaps mappings",
+        ));
+    }
+    let _ = read_cstr_ascii("IORT", bytes, offset + 26, offset + map_start)?;
+    Ok(NodeKind::Iwb)
+}
+
+fn parse_memory_properties(bytes: &[u8], offset: usize) -> Result<bool, DmaRemapError> {
+    let cache_coherency = read_u32("IORT", bytes, offset)?;
+    if cache_coherency > MEM_COHERENT {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "field",
+            "invalid MemoryProperties CacheCoherency value",
+        ));
+    }
+    let hints = read_u8("IORT", bytes, offset + 4)?;
+    let mem_flags = read_u8("IORT", bytes, offset + 7)?;
+    if hints & !MEM_HINTS_MASK != 0 || mem_flags & !MEM_FLAGS_MASK != 0 {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "flags",
+            "reserved bits set in MemoryProperties",
+        ));
+    }
+    Ok(cache_coherency == MEM_COHERENT)
+}
+
+fn checked_mappings_start(
+    node_len: usize,
+    map_count: u32,
+    map_off: u32,
+) -> Result<usize, DmaRemapError> {
+    if map_count == 0 {
+        return Ok(node_len);
+    }
+    let start = usize::try_from(map_off)
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "mapping offset overflow"))?;
+    let bytes_len = usize::try_from(map_count)
+        .ok()
+        .and_then(|c| c.checked_mul(ID_MAP_LEN))
+        .ok_or_else(|| DmaRemapError::new("IORT", "bounds", "ID mapping array overflow"))?;
+    if start < NODE_HEADER_LEN
+        || start % 4 != 0
+        || start.checked_add(bytes_len).is_none_or(|e| e > node_len)
+    {
+        return Err(DmaRemapError::new(
+            "IORT",
+            "bounds",
+            "ID mapping array out of node bounds or unaligned",
+        ));
+    }
+    Ok(start)
 }
 
 fn validate_subarray(
-    node_offset: usize,
-    min_offset: usize,
+    min_off: usize,
     limit: usize,
-    sub_offset: u32,
+    sub_off: u32,
     count: u32,
     elem_len: usize,
-    label: &str,
 ) -> Result<(), DmaRemapError> {
     if count == 0 {
         return Ok(());
     }
-    let start = usize::try_from(sub_offset)
-        .map_err(|_| DmaRemapError::new("IORT", Some(node_offset), format!("{label} offset overflow")))?;
+    let start = usize::try_from(sub_off)
+        .map_err(|_| DmaRemapError::new("IORT", "bounds", "subarray offset overflow"))?;
     let len = usize::try_from(count)
         .ok()
-        .and_then(|count| count.checked_mul(elem_len))
-        .ok_or_else(|| {
-            DmaRemapError::new("IORT", Some(node_offset), format!("{label} length overflow"))
-        })?;
-    if start < min_offset || start.checked_add(len).is_none_or(|end| end > limit) {
+        .and_then(|c| c.checked_mul(elem_len))
+        .ok_or_else(|| DmaRemapError::new("IORT", "bounds", "subarray length overflow"))?;
+    if start < min_off || start.checked_add(len).is_none_or(|e| e > limit) {
         return Err(DmaRemapError::new(
             "IORT",
-            Some(node_offset),
-            format!("{label} ({start:#x}, len={len}) is out of node bounds"),
+            "bounds",
+            "subarray out of node bounds",
         ));
     }
     Ok(())
@@ -684,25 +730,24 @@ fn parse_id_mappings(
     node_offset: usize,
     node_end: usize,
     node_type: u8,
-    mapping_count: u32,
-    mapping_offset: u32,
-) -> Result<Vec<IortIdMapping>, DmaRemapError> {
-    let mut mappings = Vec::with_capacity(mapping_count as usize);
-    for idx in 0..mapping_count {
-        let entry_offset = node_offset + mapping_offset as usize + (idx as usize) * IORT_ID_MAPPING_LEN;
-        if entry_offset + IORT_ID_MAPPING_LEN > node_end {
+    map_count: u32,
+    map_off: u32,
+) -> Result<Vec<IdMapping>, DmaRemapError> {
+    let mut mappings = Vec::with_capacity(map_count as usize);
+    for idx in 0..map_count {
+        let entry = node_offset + map_off as usize + (idx as usize) * ID_MAP_LEN;
+        if entry + ID_MAP_LEN > node_end {
             return Err(DmaRemapError::new(
                 "IORT",
-                Some(entry_offset),
+                "bounds",
                 "ID mapping extends past node end",
             ));
         }
-        let input_base = read_u32("IORT", bytes, entry_offset)?;
-        let id_count = read_u32("IORT", bytes, entry_offset + 4)?;
-        let output_base = read_u32("IORT", bytes, entry_offset + 8)?;
-        let output_reference = read_u32("IORT", bytes, entry_offset + 12)?;
-        let flags = read_u32("IORT", bytes, entry_offset + 16)?;
-        let single_mapping = flags & ID_MAPPING_FLAG_SINGLE != 0;
+        let input_base = read_u32("IORT", bytes, entry)?;
+        let id_count = read_u32("IORT", bytes, entry + 4)?;
+        let output_base = read_u32("IORT", bytes, entry + 8)?;
+        let output_reference = read_u32("IORT", bytes, entry + 12)?;
+        let single_mapping = read_u32("IORT", bytes, entry + 16)? & ID_MAP_SINGLE != 0;
         if single_mapping {
             if !matches!(
                 node_type,
@@ -710,28 +755,20 @@ fn parse_id_mappings(
             ) {
                 return Err(DmaRemapError::new(
                     "IORT",
-                    Some(entry_offset + 16),
-                    format!("SINGLE_MAPPING flag is invalid on IORT node type {node_type}"),
+                    "flags",
+                    "SINGLE_MAPPING invalid on this node type",
                 ));
             }
-        } else {
-            if input_base.checked_add(id_count).is_none() {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(entry_offset),
-                    "ID mapping input range overflows u32",
-                ));
-            }
-            if output_base.checked_add(id_count).is_none() {
-                return Err(DmaRemapError::new(
-                    "IORT",
-                    Some(entry_offset + 8),
-                    "ID mapping output range overflows u32",
-                ));
-            }
+        } else if input_base.checked_add(id_count).is_none()
+            || output_base.checked_add(id_count).is_none()
+        {
+            return Err(DmaRemapError::new(
+                "IORT",
+                "overflow",
+                "ID mapping range overflows u32",
+            ));
         }
-        mappings.push(IortIdMapping {
-            offset: entry_offset,
+        mappings.push(IdMapping {
             input_base,
             id_count,
             output_base,
@@ -748,86 +785,74 @@ fn validate_references(table: &IortTable) -> Result<(), DmaRemapError> {
             if mapping.output_reference == node.offset {
                 return Err(DmaRemapError::new(
                     "IORT",
-                    Some(mapping.offset + 12),
+                    "reference",
                     "ID mapping references its own node",
                 ));
             }
-            let _ = table.resolve_node(mapping.output_reference, mapping.offset + 12)?;
+            let _ = table.resolve_node(mapping.output_reference)?;
         }
-        if let IortNodeKind::Pmcg { node_reference } = node.kind {
+        if let NodeKind::Pmcg { node_reference } = node.kind {
             if node_reference == node.offset {
                 return Err(DmaRemapError::new(
                     "IORT",
-                    Some(node.offset as usize + 28),
-                    "PMCG node reference points to itself",
+                    "reference",
+                    "PMCG references its own node",
                 ));
             }
-            let _ = table.resolve_node(node_reference, node.offset as usize + 28)?;
+            let _ = table.resolve_node(node_reference)?;
         }
     }
     Ok(())
 }
 
-fn map_id(mapping: IortIdMapping, input_id: u32) -> Option<u32> {
+fn map_id(mapping: IdMapping, input_id: u32) -> Option<u32> {
     if mapping.single_mapping {
         return Some(mapping.output_base);
     }
     let end = mapping.input_base.checked_add(mapping.id_count)?;
-    if (mapping.input_base..=end).contains(&input_id) {
-        let delta = input_id - mapping.input_base;
-        return mapping.output_base.checked_add(delta);
-    }
-    None
+    (mapping.input_base..=end)
+        .contains(&input_id)
+        .then(|| mapping.output_base.checked_add(input_id - mapping.input_base))?
 }
 
-fn smmu_match_for_target(
+fn smmu_match(
     target: &IortNode,
-    mapping: IortIdMapping,
     output_id: u32,
-    memory_properties: u64,
-    memory_address_limit: u8,
+    coherent_dma: bool,
+    address_bits: Option<u8>,
 ) -> Result<Option<IortMatch>, DmaRemapError> {
     match target.kind {
-        IortNodeKind::ItsGroup => Ok(None),
-        IortNodeKind::SmmuV1V2 {
+        NodeKind::ItsGroup => Ok(None),
+        NodeKind::SmmuV1V2 {
             base_address,
             model,
-            flags,
+            coherent_walk,
         } => Ok(Some(IortMatch {
             smmu_kind: IortSmmuKind::SmmuV1V2,
-            node_offset: target.offset,
             model,
             base_address,
-            smmu_flags: flags,
             output_id,
-            id_count: mapping.id_count,
-            single_mapping: mapping.single_mapping,
-            memory_properties,
-            memory_address_limit,
+            coherent_walk,
+            coherent_dma,
+            address_bits,
         })),
-        IortNodeKind::SmmuV3 {
+        NodeKind::SmmuV3 {
             base_address,
             model,
-            flags,
+            coherent_walk,
         } => Ok(Some(IortMatch {
             smmu_kind: IortSmmuKind::SmmuV3,
-            node_offset: target.offset,
             model,
             base_address,
-            smmu_flags: flags,
             output_id,
-            id_count: mapping.id_count,
-            single_mapping: mapping.single_mapping,
-            memory_properties,
-            memory_address_limit,
+            coherent_walk,
+            coherent_dma,
+            address_bits,
         })),
         _ => Err(DmaRemapError::new(
             "IORT",
-            Some(mapping.offset + 12),
-            format!(
-                "unsupported ID mapping target node at offset {:#x}",
-                target.offset
-            ),
+            "reference",
+            "unsupported ID mapping target node type",
         )),
     }
 }
