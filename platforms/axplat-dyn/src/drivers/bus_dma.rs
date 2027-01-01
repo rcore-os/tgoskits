@@ -1,61 +1,78 @@
 //! Platform default DMA bus facts for requesters lacking explicit firmware maps.
 //!
-//! This module complements firmware routing (`iommus`, `iommu-map`,
-//! `dma-ranges`, `dma-coherent`, `dma-noncoherent`, ACPI `_DMA`/`_CCA`). It
+//! This module supplies only missing bus-level defaults after `ax-driver` has
+//! already walked the real firmware DMA chain (including `dma-mem`
+//! interconnects, IOMMU properties, and contradictory coherency flags). It
 //! never replaces strict device-specific providers in [`super::direct_dma`] and
-//! never authorizes unconditional identity mapping or silent degradation when
-//! required data-cache maintenance is unavailable.
+//! never blanket-rejects `DmaCoherency::NonCoherent` at provider time:
+//! `DirectDma::require_cache_maintenance` enforces cache maintenance only on
+//! cacheable write-back/streaming paths so genuine NC mappings remain usable.
 //!
 //! # Evidence summary
 //!
-//! - **QEMU AArch64 `virt`**: `hw/arm/virt.c` forwards GPEX/platform DMA into
-//!   guest RAM (`address_space_memory`) with `dma-coherent`; offset 0.
-//! - **QEMU RISC-V `virt`**: `hw/riscv/virt.c` forwards GPEX/platform DMA into
-//!   guest RAM without translation or non-coherent cache maintenance.
-//! - **Rockchip RK3588 / RK3568 / RK3576**: upstream Linux v6.12
-//!   `rk3588-base.dtsi`, `rk3568.dtsi`, and v6.15 `rk3576.dtsi` declare no root
-//!   `dma-ranges` or root `dma-coherent`; ARM64 direct SoC masters use offset 0
-//!   and default to non-coherent with real `maintain_dcache_to_poc` support.
-//!   Explicit per-node `dma-coherent` (for example RK3576 USB) is preserved.
-//! - **Cvitek / Sophgo CV181x / SG2002**: upstream Linux v6.12 `cv18xx.dtsi`
-//!   line 55 and repository DTBs declare `dma-noncoherent` with no
-//!   `dma-ranges`. Offset 0, non-coherent; requires `feature = "thead-mae"`.
-//! - **Canaan K230**: upstream Linux `master` `k230.dtsi` lines 73-74 declare
-//!   `dma-noncoherent` and `ranges` under `/soc` with no `dma-ranges`.
-//!   Offset 0, non-coherent; requires `feature = "thead-mae"` under `someboot`.
-//! - **StarFive JH7110 / VisionFive 2**: upstream Linux v6.12 `jh7110.dtsi`
-//!   declares no `dma-coherent`, no `dma-ranges`, and no `zicbom`. Direct bus
-//!   access defaults to non-coherent, which `somehal`/`someboot` cannot yet
-//!   maintain on SiFive U74 cores; non-coherent requesters therefore fail
-//!   explicitly instead of degrading to a fence.
+//! - **QEMU AArch64 / RISC-V `virt`**: `hw/arm/virt.c` and `hw/riscv/virt.c`
+//!   forward GPEX/platform DMA linearly into guest RAM. Matching requires both
+//!   root `compatible` and an enabled `qemu,fw-cfg-mmio` child (not `model`
+//!   alone), scoped to root/bus children.
+//! - **QEMU LoongArch64 `virt` (ACPI/UEFI)**: `hw/loongarch/virt.c` and
+//!   `include/hw/acpi/aml-build.h` emit `BOCHS ` / `BXPC    ` ACPI headers and
+//!   expose linear single-node RAM via GPEX. Linux v6.12
+//!   `arch/loongarch/kernel/dma.c` only uses `acpi_dma_get_range` without a
+//!   multi-node `node_id_offset` shift; high-node RAM (`pa >> 44 != 0`) and
+//!   non-QEMU OEM tables are conservatively rejected.
+//! - **Rockchip RK3588 / RK3568 / RK3576**: Linux v6.12 `rk3588-base.dtsi`,
+//!   `rk3568.dtsi`, v6.15 `rk3576.dtsi`, and repository DTBs place direct SoC
+//!   masters under `/` with offset 0 and ARM64's default non-coherent policy
+//!   (real `maintain_dcache_to_poc` is present on `aarch64`).
+//! - **Cvitek / Sophgo CV181x / SG2002**: Linux v6.12 `cv18xx.dtsi:55` and
+//!   repository DTBs declare `dma-noncoherent` with no `dma-ranges`. Offset 0.
+//! - **Canaan K230**: Linux `master` `k230.dtsi:73-74` declares
+//!   `dma-noncoherent` and `ranges` under `/soc`. Starry's `k230` target
+//!   enables `thead-mae`, supplying both 64B T-Head `dcache.*` maintenance and
+//!   `SUPPORTS_UNCACHED_RAM`. Upstream silicon also advertises `zicbom`/`svpbmt`.
+//! - **StarFive JH7110 / VisionFive 2**: Linux v6.12 `jh7110.dtsi` omits
+//!   `dma-coherent`, `dma-ranges`, and `zicbom`; JH7110 masters are non-coherent
+//!   unless routed via a coherent port and use SiFive `ccache` (`sifive,ccache0`
+//!   at `0x2010000`) in Linux (`RISCV_NONSTANDARD_CACHE_OPS`). Because
+//!   `someboot` lacks SiFive `ccache` maintenance and `Svpbmt` NC RAM,
+//!   `DirectDma::require_cache_maintenance` gates `dwmmc-host` IDMAC WB paths
+//!   instead of failing wholesale here.
 //! - **Phytium PE2204**: repository `phytiumpi_firefly.dtb` declares
-//!   `dma-coherent` on `/soc` and `arm,smmu-v3` with no `dma-ranges`. This
-//!   provider supplies only the allocatable-RAM identity window and leaves
-//!   coherency to firmware declarations.
-//! - **Loongson 2K1000**: upstream Linux v6.12 `loongson-2k1000.dtsi` line 101
-//!   and repository `jl-lsgd2k10.dtb` line 92 declare `dma-coherent` on the SoC
-//!   bus with no `dma-ranges`. Coherent identity applies only under that bus.
-//! - **x86_64 PCI/ACPI**: architectural snooped RAM DMA uses offset 0 and is
-//!   coherent when no IOMMU remaps the requester.
-//! - **Unknown platforms & non-x86_64 ACPI**: [`DmaBus::Acpi`] and
-//!   [`DmaBus::PciAcpi`] carry no firmware machine identity, so unproven buses
-//!   return [`BusDmaDefaults::default()`].
+//!   `dma-coherent` on `/soc` with no `dma-ranges`; leave coherency to firmware.
+//! - **Loongson 2K1000**: Linux v6.12 `loongson-2k1000.dtsi:101` and
+//!   `jl-lsgd2k10.dtb:92` declare `dma-coherent` on the SoC bus (`ls,nbus` /
+//!   PCI host) with no `dma-ranges`.
+//! - **x86_64 PCI/ACPI**: architectural snooped RAM DMA (offset 0, coherent).
+//! - **Unknown platforms (including `bst,a1000b`) and non-QEMU non-x86_64
+//!   ACPI**: return [`BusDmaDefaults::default()`].
 
-use alloc::{format, string::String};
+use alloc::format;
+use core::mem::size_of;
 
-use ax_driver::platform_dma::{
-    BusDmaDefaults, DmaBus, DmaCoherency, install_bus_dma,
+use ax_driver::platform_dma::{BusDmaDefaults, DmaBus, DmaCoherency, install_bus_dma};
+use rdrive::probe::{
+    OnProbeError,
+    fdt::{NodeType, child_nodes},
+    pci::PciAddress,
 };
-use rdrive::probe::{OnProbeError, fdt::NodeType, pci::PciAddress};
 
-use super::direct_dma::{declares_compatible, identity_windows, root_of};
+use super::direct_dma::{declares_compatible, identity_windows, is_enabled, root_of};
 
-/// Proven bus-level defaults for one matched platform and bus.
+const FW_CFG_COMPATIBLE: &str = "qemu,fw-cfg-mmio";
+const ACPI_RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+const ACPI_XSDT_SIGNATURE: &[u8; 4] = b"XSDT";
+const ACPI_RSDT_SIGNATURE: &[u8; 4] = b"RSDT";
+const ACPI_FADT_SIGNATURE: &[u8; 4] = b"FACP";
+const QEMU_ACPI_OEM_ID: &[u8; 6] = b"BOCHS ";
+const QEMU_ACPI_OEM_TABLE_ID: &[u8; 8] = b"BXPC    ";
+const ACPI_SDT_HEADER_LEN: usize = 36;
+const ACPI_MAX_TABLE_LEN: usize = 1 << 20;
+const LOONGARCH_NODE_ID_SHIFT: u64 = 44;
+
+/// Proven bus-level defaults for one matched platform and bus scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BusPolicy {
-    /// Whether the platform proves offset-0 access over allocatable RAM.
     identity_ram: bool,
-    /// Default cache policy when firmware omits `dma-coherent`/`dma-noncoherent`.
     default_coherency: Option<DmaCoherency>,
 }
 
@@ -66,12 +83,22 @@ impl BusPolicy {
     };
 }
 
+/// FDT bus facts extracted without duplicating `dma-mem` parent walks.
+#[derive(Clone, Copy)]
+struct FdtBusScope<'a> {
+    arch: &'a str,
+    is_pci_host: bool,
+    on_root_or_simple_bus: bool,
+    on_ls2k_bus: bool,
+    has_fw_cfg_child: bool,
+}
+
 /// Installs the platform bus-default DMA provider before device probing.
 pub(crate) fn install_builtin_bus_dma() {
     // SAFETY: Each matched policy is backed by primary firmware, QEMU, Linux,
     // or architecture evidence documented above. Unproven buses return empty
-    // defaults, contradictions return errors, and non-coherent policies reject
-    // builds that lack real data-cache maintenance.
+    // defaults; cache maintenance for write-back paths is enforced by
+    // `DirectDma::require_cache_maintenance`.
     match unsafe { install_bus_dma(provider) } {
         Ok(()) => info!("axplat-dyn: installed the platform bus DMA defaults provider"),
         Err(error) => {
@@ -95,78 +122,305 @@ fn fdt_bus_defaults(
     node: NodeType<'_>,
     pci_addr: Option<PciAddress>,
 ) -> Result<BusDmaDefaults, OnProbeError> {
-    let requester = format_fdt_requester(node, pci_addr);
-    let explicit = inspect_chain_coherency(node, &requester)?;
-    let policy = match_fdt_bus_policy(node, pci_addr.is_some());
-    let effective = explicit.or(policy.default_coherency);
-    validate_coherency(&requester, effective, has_dma_cache_maintenance())?;
-
+    let requester = match pci_addr {
+        Some(addr) => format!("{} [pci {addr}]", node.path()),
+        None => node.path(),
+    };
+    let root = root_of(node);
+    let is_pci_host = pci_addr.is_some();
+    let parent = node.parent();
+    let on_root_or_simple_bus = is_pci_host
+        || parent.is_none_or(|p| {
+            p.id() == root.id()
+                || declares_compatible(p, "simple-bus")
+                || declares_compatible(p, "qemu,platform")
+        });
+    let on_ls2k_bus = is_pci_host
+        || declares_compatible(node, "ls,nbus")
+        || declares_compatible(node, "loongson,ls2k1000-pci")
+        || declares_compatible(node, "loongson,ls2k-pci")
+        || parent.is_some_and(|p| {
+            declares_compatible(p, "ls,nbus")
+                || declares_compatible(p, "loongson,ls2k1000-pci")
+                || declares_compatible(p, "loongson,ls2k-pci")
+        });
+    let scope = FdtBusScope {
+        arch: current_target_arch(),
+        is_pci_host,
+        on_root_or_simple_bus,
+        on_ls2k_bus,
+        has_fw_cfg_child: has_qemu_fw_cfg_child(root),
+    };
+    let policy = resolve_fdt_bus_policy(scope, |compatible| declares_compatible(root, compatible));
     let windows = if policy.identity_ram {
         Some(identity_windows(&requester)?)
     } else {
         None
     };
-    let coherency = if explicit.is_some() {
-        None
-    } else {
-        policy.default_coherency
-    };
-    Ok(BusDmaDefaults { windows, coherency })
+    Ok(BusDmaDefaults {
+        windows,
+        coherency: policy.default_coherency,
+    })
 }
 
-fn format_fdt_requester(node: NodeType<'_>, pci_addr: Option<PciAddress>) -> String {
-    match pci_addr {
-        Some(addr) => format!("{} [pci {addr}]", node.path()),
-        None => node.path(),
-    }
+fn has_qemu_fw_cfg_child(root: NodeType<'_>) -> bool {
+    child_nodes(root)
+        .into_iter()
+        .any(|child| is_enabled(child) && declares_compatible(child, FW_CFG_COMPATIBLE))
 }
 
-/// Validates that no node on the chain declares both coherency properties and
-/// returns the nearest explicit declaration, if any.
-fn inspect_chain_coherency(
-    start: NodeType<'_>,
-    requester: &str,
-) -> Result<Option<DmaCoherency>, OnProbeError> {
-    let mut nearest = None;
-    let mut current = Some(start);
-    while let Some(node) = current {
-        let props = node.as_node();
-        let coherent = props.get_property("dma-coherent").is_some();
-        let non_coherent = props.get_property("dma-noncoherent").is_some();
-        if coherent && non_coherent {
-            return Err(OnProbeError::other(format!(
-                "[{requester}] declares both dma-coherent and dma-noncoherent on {}",
-                node.path()
-            )));
-        }
-        if nearest.is_none() {
-            if coherent {
-                nearest = Some(DmaCoherency::Coherent);
-            } else if non_coherent {
-                nearest = Some(DmaCoherency::NonCoherent);
+fn resolve_fdt_bus_policy(
+    scope: FdtBusScope<'_>,
+    has_root_compatible: impl Fn(&str) -> bool,
+) -> BusPolicy {
+    match scope.arch {
+        "aarch64" => {
+            if has_root_compatible("linux,dummy-virt")
+                && scope.has_fw_cfg_child
+                && scope.on_root_or_simple_bus
+            {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: Some(DmaCoherency::Coherent),
+                }
+            } else if scope.on_root_or_simple_bus
+                && (has_root_compatible("rockchip,rk3588")
+                    || has_root_compatible("rockchip,rk3568")
+                    || has_root_compatible("rockchip,rk3576"))
+            {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: Some(DmaCoherency::NonCoherent),
+                }
+            } else if scope.on_root_or_simple_bus && has_root_compatible("phytium,pe2204") {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: None,
+                }
+            } else {
+                BusPolicy::UNPROVEN
             }
         }
-        current = node.parent();
+        "riscv64" => {
+            if has_root_compatible("riscv-virtio")
+                && scope.has_fw_cfg_child
+                && scope.on_root_or_simple_bus
+            {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: Some(DmaCoherency::Coherent),
+                }
+            } else if scope.on_root_or_simple_bus
+                && (has_root_compatible("cvitek,cv181x")
+                    || has_root_compatible("sophgo,cv1800b")
+                    || has_root_compatible("sophgo,cv18xx")
+                    || has_root_compatible("canaan,k230")
+                    || has_root_compatible("starfive,jh7110"))
+            {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: Some(DmaCoherency::NonCoherent),
+                }
+            } else {
+                BusPolicy::UNPROVEN
+            }
+        }
+        "loongarch64" => {
+            if (has_root_compatible("loongson,ls2k")
+                || has_root_compatible("loongson,loongson-2k1000"))
+                && (scope.on_ls2k_bus || scope.is_pci_host)
+            {
+                BusPolicy {
+                    identity_ram: true,
+                    default_coherency: Some(DmaCoherency::Coherent),
+                }
+            } else {
+                BusPolicy::UNPROVEN
+            }
+        }
+        _ => BusPolicy::UNPROVEN,
     }
-    Ok(nearest)
 }
 
-fn match_fdt_bus_policy(node: NodeType<'_>, is_pci_host: bool) -> BusPolicy {
-    let root = root_of(node);
-    let model = root
-        .as_node()
-        .get_property("model")
-        .and_then(|property| property.as_str());
-    let has_ls2k_bus = has_ancestor_compatible(node, "ls,nbus")
-        || has_ancestor_compatible(node, "loongson,ls2k1000-pci")
-        || has_ancestor_compatible(node, "loongson,ls2k-pci");
-    resolve_bus_policy(
-        current_target_arch(),
-        model,
-        |compatible| declares_compatible(root, compatible),
-        has_ls2k_bus,
-        is_pci_host,
-    )
+fn acpi_bus_defaults(
+    bus_label: &str,
+    pci_addr: Option<(PciAddress, bool)>,
+) -> Result<BusDmaDefaults, OnProbeError> {
+    let requester = match pci_addr {
+        Some((addr, aml_available)) => {
+            format!("acpi:{bus_label} [pci {addr}, aml={aml_available}]")
+        }
+        None => format!("acpi:{bus_label}"),
+    };
+    let is_qemu_acpi = somehal::rsdp_addr_phys().is_some_and(|rsdp| {
+        // SAFETY: `somehal::rsdp_addr_phys` points at the retained firmware
+        // RSDP mapped via `someboot::mem::phys_to_virt`.
+        unsafe { is_qemu_acpi_tables(rsdp, |addr| someboot::mem::phys_to_virt(addr).cast_const()) }
+    });
+    let single_node_ram = is_single_node_linear_ram(ax_plat::mem::phys_ram_ranges());
+    let policy = resolve_acpi_policy(current_target_arch(), is_qemu_acpi, single_node_ram);
+    let windows = if policy.identity_ram {
+        Some(identity_windows(&requester)?)
+    } else {
+        None
+    };
+    Ok(BusDmaDefaults {
+        windows,
+        coherency: policy.default_coherency,
+    })
+}
+
+fn resolve_acpi_policy(arch: &str, is_qemu_acpi: bool, single_node_ram: bool) -> BusPolicy {
+    match arch {
+        // x86_64 PCI/ACPI system-RAM DMA is architecturally cache-coherent and
+        // identity-addressed when no IOMMU remaps the requester.
+        "x86_64" => BusPolicy {
+            identity_ram: true,
+            default_coherency: Some(DmaCoherency::Coherent),
+        },
+        // QEMU LoongArch64 `virt` uses GPEX linear DMA over single-node RAM
+        // with no Loongson `node_id_offset` bits in `[47:44]`.
+        "loongarch64" if is_qemu_acpi && single_node_ram => BusPolicy {
+            identity_ram: true,
+            default_coherency: Some(DmaCoherency::Coherent),
+        },
+        _ => BusPolicy::UNPROVEN,
+    }
+}
+
+/// Rejects physical RAM ranges that carry multi-node Loongson node-ID bits.
+fn is_single_node_linear_ram(ranges: impl Iterator<Item = (usize, usize)>) -> bool {
+    let mut saw_any = false;
+    for (start, size) in ranges {
+        if size == 0 {
+            continue;
+        }
+        let start = start as u64;
+        let Some(last) = start.checked_add(size as u64 - 1) else {
+            return false;
+        };
+        if (start >> LOONGARCH_NODE_ID_SHIFT) != 0 || (last >> LOONGARCH_NODE_ID_SHIFT) != 0 {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
+}
+
+/// Checks whether the ACPI root table and FADT both carry QEMU's default OEM
+/// identity (`BOCHS ` / `BXPC    `) with valid checksums.
+///
+/// # Safety
+/// `to_virt` must map the firmware RSDP, its RSDT/XSDT, and the referenced FADT
+/// as readable, immutable memory for their declared lengths.
+unsafe fn is_qemu_acpi_tables(rsdp_phys: usize, to_virt: impl Fn(usize) -> *const u8) -> bool {
+    if rsdp_phys == 0 {
+        return false;
+    }
+    let Some((root_phys, entry_size)) = (unsafe { read_rsdp_root(rsdp_phys, &to_virt) }) else {
+        return false;
+    };
+    let expected_sig = if entry_size == 8 {
+        ACPI_XSDT_SIGNATURE
+    } else {
+        ACPI_RSDT_SIGNATURE
+    };
+    let Some(root_bytes) = (unsafe { read_validated_sdt(root_phys, expected_sig, &to_virt) })
+    else {
+        return false;
+    };
+    if !has_qemu_oem(root_bytes) {
+        return false;
+    }
+    let entries = &root_bytes[ACPI_SDT_HEADER_LEN..];
+    if !entries.len().is_multiple_of(entry_size) {
+        return false;
+    }
+    for chunk in entries.chunks_exact(entry_size) {
+        let addr = if entry_size == 8 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(chunk);
+            u64::from_le_bytes(buf) as usize
+        } else {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(chunk);
+            u32::from_le_bytes(buf) as usize
+        };
+        if let Some(fadt_bytes) =
+            unsafe { read_validated_sdt(addr, ACPI_FADT_SIGNATURE, &to_virt) }
+        {
+            return has_qemu_oem(fadt_bytes);
+        }
+    }
+    false
+}
+
+unsafe fn read_rsdp_root(
+    rsdp_phys: usize,
+    to_virt: &impl Fn(usize) -> *const u8,
+) -> Option<(usize, usize)> {
+    let base = to_virt(rsdp_phys);
+    if base.is_null() {
+        return None;
+    }
+    let prefix = unsafe { core::slice::from_raw_parts(base, 20) };
+    if &prefix[..8] != ACPI_RSDP_SIGNATURE || !valid_checksum(prefix) {
+        return None;
+    }
+    let revision = prefix[15];
+    if revision >= 2 {
+        let ext = unsafe { core::slice::from_raw_parts(base, 36) };
+        let length = u32::from_le_bytes(ext[20..24].try_into().ok()?) as usize;
+        if length < 36 || length > ACPI_MAX_TABLE_LEN {
+            return None;
+        }
+        let full = unsafe { core::slice::from_raw_parts(base, length) };
+        if !valid_checksum(full) {
+            return None;
+        }
+        let xsdt = u64::from_le_bytes(ext[24..32].try_into().ok()?);
+        if xsdt != 0 {
+            return usize::try_from(xsdt).ok().map(|addr| (addr, 8));
+        }
+    }
+    let rsdt = u32::from_le_bytes(prefix[16..20].try_into().ok()?) as usize;
+    (rsdt != 0).then_some((rsdt, size_of::<u32>()))
+}
+
+unsafe fn read_validated_sdt<'a>(
+    phys: usize,
+    expected_sig: &[u8; 4],
+    to_virt: &impl Fn(usize) -> *const u8,
+) -> Option<&'a [u8]> {
+    if phys == 0 {
+        return None;
+    }
+    let base = to_virt(phys);
+    if base.is_null() {
+        return None;
+    }
+    let header = unsafe { core::slice::from_raw_parts(base, ACPI_SDT_HEADER_LEN) };
+    if &header[..4] != expected_sig {
+        return None;
+    }
+    let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    if !(ACPI_SDT_HEADER_LEN..=ACPI_MAX_TABLE_LEN).contains(&length) {
+        return None;
+    }
+    // Check address arithmetic cannot wrap before forming slice.
+    let _ = phys.checked_add(length - 1)?;
+    let table = unsafe { core::slice::from_raw_parts(base, length) };
+    valid_checksum(table).then_some(table)
+}
+
+fn has_qemu_oem(sdt_bytes: &[u8]) -> bool {
+    sdt_bytes.len() >= ACPI_SDT_HEADER_LEN
+        && &sdt_bytes[10..16] == QEMU_ACPI_OEM_ID
+        && &sdt_bytes[16..24] == QEMU_ACPI_OEM_TABLE_ID
+}
+
+fn valid_checksum(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0
 }
 
 fn current_target_arch() -> &'static str {
@@ -183,236 +437,129 @@ fn current_target_arch() -> &'static str {
     }
 }
 
-fn has_ancestor_compatible(start: NodeType<'_>, compatible: &str) -> bool {
-    let mut current = Some(start);
-    while let Some(node) = current {
-        if declares_compatible(node, compatible) {
-            return true;
-        }
-        current = node.parent();
-    }
-    false
-}
-
-fn resolve_bus_policy(
-    arch: &str,
-    root_model: Option<&str>,
-    has_root_compatible: impl Fn(&str) -> bool,
-    has_ls2k_bus: bool,
-    is_pci_host: bool,
-) -> BusPolicy {
-    match arch {
-        "aarch64" => {
-            if has_root_compatible("linux,dummy-virt") && root_model == Some("linux,dummy-virt") {
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::Coherent),
-                }
-            } else if has_root_compatible("rockchip,rk3588")
-                || has_root_compatible("rockchip,rk3568")
-                || has_root_compatible("rockchip,rk3576")
-            {
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::NonCoherent),
-                }
-            } else if has_root_compatible("phytium,pe2204") {
-                // `/soc` explicitly declares `dma-coherent`; leave coherency
-                // to firmware so nodes outside `/soc` are never assumed coherent.
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: None,
-                }
-            } else {
-                BusPolicy::UNPROVEN
-            }
-        }
-        "riscv64" => {
-            if has_root_compatible("riscv-virtio") && root_model == Some("riscv-virtio,qemu") {
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::Coherent),
-                }
-            } else if has_root_compatible("cvitek,cv181x")
-                || has_root_compatible("sophgo,cv1800b")
-                || has_root_compatible("sophgo,cv18xx")
-                || has_root_compatible("canaan,k230")
-                || has_root_compatible("starfive,jh7110")
-            {
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::NonCoherent),
-                }
-            } else {
-                BusPolicy::UNPROVEN
-            }
-        }
-        "loongarch64" => {
-            if (has_root_compatible("loongson,ls2k")
-                || has_root_compatible("loongson,loongson-2k1000"))
-                && (has_ls2k_bus || is_pci_host)
-            {
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::Coherent),
-                }
-            } else {
-                BusPolicy::UNPROVEN
-            }
-        }
-        _ => BusPolicy::UNPROVEN,
-    }
-}
-
-fn validate_coherency(
-    requester: &str,
-    effective: Option<DmaCoherency>,
-    has_maintenance: bool,
-) -> Result<(), OnProbeError> {
-    if effective == Some(DmaCoherency::NonCoherent) && !has_maintenance {
-        return Err(OnProbeError::other(format!(
-            "[{requester}] requires non-coherent DMA cache maintenance, \
-             but this build's somehal/someboot backend only emits a fence"
-        )));
-    }
-    Ok(())
-}
-
-/// Mirrors `ax_plat::mem::MemIf::has_dma_cache_maintenance` for this platform.
-fn has_dma_cache_maintenance() -> bool {
-    cfg!(any(
-        target_arch = "aarch64",
-        all(target_arch = "riscv64", feature = "thead-mae")
-    ))
-}
-
-fn acpi_bus_defaults(
-    bus_label: &str,
-    pci_addr: Option<(PciAddress, bool)>,
-) -> Result<BusDmaDefaults, OnProbeError> {
-    let requester = match pci_addr {
-        Some((addr, aml_available)) => {
-            format!("acpi:{bus_label} [pci {addr}, aml={aml_available}]")
-        }
-        None => format!("acpi:{bus_label}"),
-    };
-    resolve_acpi_policy(current_target_arch(), &requester)
-}
-
-fn resolve_acpi_policy(arch: &str, requester: &str) -> Result<BusDmaDefaults, OnProbeError> {
-    match arch {
-        // x86_64 PCI/ACPI system-RAM DMA is architecturally cache-coherent and
-        // identity-addressed when no IOMMU remaps the requester.
-        "x86_64" => Ok(BusDmaDefaults {
-            windows: Some(identity_windows(requester)?),
-            coherency: Some(DmaCoherency::Coherent),
-        }),
-        // Non-x86_64 ACPI calls carry no OEM/table machine identity yet, so
-        // this provider refuses to fabricate identity windows or coherency.
-        _ => Ok(BusDmaDefaults::default()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn unknown_and_unverified_boards_stay_unproven() {
-        assert_eq!(
-            resolve_bus_policy(
-                "aarch64",
-                Some("BST A1000B FAD-A"),
-                |c| c == "bst,a1000b",
-                false,
-                false,
-            ),
-            BusPolicy::UNPROVEN
-        );
-        assert_eq!(
-            resolve_bus_policy(
-                "riscv64",
-                Some("Unknown Board"),
-                |c| c == "vendor,unknown",
-                false,
-                false,
-            ),
-            BusPolicy::UNPROVEN
-        );
-        assert_eq!(
-            resolve_bus_policy(
-                "aarch64",
-                Some("linux,dummy-virt"),
-                |c| c == "riscv-virtio",
-                false,
-                false,
-            ),
-            BusPolicy::UNPROVEN
-        );
+    fn checksum(bytes: &[u8]) -> u8 {
+        bytes.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b))
+    }
+
+    fn base_scope(arch: &'static str) -> FdtBusScope<'static> {
+        FdtBusScope {
+            arch,
+            is_pci_host: false,
+            on_root_or_simple_bus: true,
+            on_ls2k_bus: false,
+            has_fw_cfg_child: false,
+        }
     }
 
     #[test]
-    fn ls2k1000_requires_soc_or_pci_bus_scope() {
+    fn qemu_requires_fw_cfg_and_bus_scope_not_model_only() {
+        let no_fw_cfg = base_scope("aarch64");
         assert_eq!(
-            resolve_bus_policy(
-                "loongarch64",
-                Some("LS2K1000-DP-V10"),
-                |c| c == "loongson,ls2k",
-                false,
-                false,
-            ),
+            resolve_fdt_bus_policy(no_fw_cfg, |c| c == "linux,dummy-virt"),
             BusPolicy::UNPROVEN
         );
+        let with_fw_cfg = FdtBusScope {
+            has_fw_cfg_child: true,
+            ..no_fw_cfg
+        };
         assert_eq!(
-            resolve_bus_policy(
-                "loongarch64",
-                Some("LS2K1000-DP-V10"),
-                |c| c == "loongson,ls2k",
-                true,
-                false,
-            ),
+            resolve_fdt_bus_policy(with_fw_cfg, |c| c == "linux,dummy-virt"),
             BusPolicy {
                 identity_ram: true,
                 default_coherency: Some(DmaCoherency::Coherent),
             }
         );
-    }
-
-    #[test]
-    fn non_coherent_without_maintenance_is_rejected() {
-        assert!(validate_coherency("/soc/mmc", Some(DmaCoherency::NonCoherent), false).is_err());
-        assert!(validate_coherency("/soc/mmc", Some(DmaCoherency::NonCoherent), true).is_ok());
-        assert!(validate_coherency("/soc/usb", Some(DmaCoherency::Coherent), false).is_ok());
-        assert!(validate_coherency("/soc/unknown", None, false).is_ok());
-    }
-
-    #[test]
-    fn phytium_pe2204_leaves_coherency_to_firmware() {
+        let off_bus = FdtBusScope {
+            on_root_or_simple_bus: false,
+            ..with_fw_cfg
+        };
         assert_eq!(
-            resolve_bus_policy(
-                "aarch64",
-                Some("Phytium Pi Board"),
-                |c| c == "phytium,pe2204",
-                false,
-                false,
-            ),
-            BusPolicy {
-                identity_ram: true,
-                default_coherency: None,
-            }
+            resolve_fdt_bus_policy(off_bus, |c| c == "linux,dummy-virt"),
+            BusPolicy::UNPROVEN
         );
     }
 
     #[test]
-    fn jh7110_and_k230_and_cv181x_default_non_coherent() {
-        for compat in ["starfive,jh7110", "canaan,k230", "cvitek,cv181x"] {
-            assert_eq!(
-                resolve_bus_policy("riscv64", None, |c| c == compat, false, false),
-                BusPolicy {
-                    identity_ram: true,
-                    default_coherency: Some(DmaCoherency::NonCoherent),
-                }
-            );
-        }
+    fn loongarch_acpi_accepts_only_qemu_single_node_linear_ram() {
+        assert_eq!(
+            resolve_acpi_policy("loongarch64", true, true),
+            BusPolicy {
+                identity_ram: true,
+                default_coherency: Some(DmaCoherency::Coherent),
+            }
+        );
+        assert_eq!(
+            resolve_acpi_policy("loongarch64", false, true),
+            BusPolicy::UNPROVEN
+        );
+        assert_eq!(
+            resolve_acpi_policy("loongarch64", true, false),
+            BusPolicy::UNPROVEN
+        );
+        assert!(is_single_node_linear_ram([(0x9000_0000, 0x2000_0000)].into_iter()));
+        assert!(!is_single_node_linear_ram([(1 << 44, 0x1000)].into_iter()));
+        assert!(!is_single_node_linear_ram([].into_iter()));
+    }
+
+    #[test]
+    fn qemu_acpi_header_check_rejects_foreign_oem() {
+        let mut fadt = [0u8; 36];
+        fadt[..4].copy_from_slice(ACPI_FADT_SIGNATURE);
+        fadt[4..8].copy_from_slice(&36u32.to_le_bytes());
+        fadt[10..16].copy_from_slice(QEMU_ACPI_OEM_ID);
+        fadt[16..24].copy_from_slice(QEMU_ACPI_OEM_TABLE_ID);
+        fadt[9] = checksum(&fadt);
+
+        let mut xsdt = [0u8; 44];
+        xsdt[..4].copy_from_slice(ACPI_XSDT_SIGNATURE);
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[10..16].copy_from_slice(QEMU_ACPI_OEM_ID);
+        xsdt[16..24].copy_from_slice(QEMU_ACPI_OEM_TABLE_ID);
+        xsdt[36..44].copy_from_slice(&(fadt.as_ptr() as u64).to_le_bytes());
+        xsdt[9] = checksum(&xsdt);
+
+        let mut rsdp = [0u8; 36];
+        rsdp[..8].copy_from_slice(ACPI_RSDP_SIGNATURE);
+        rsdp[15] = 2;
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+        rsdp[8] = checksum(&rsdp[..20]);
+        rsdp[32] = checksum(&rsdp);
+
+        assert!(unsafe { is_qemu_acpi_tables(rsdp.as_ptr() as usize, |a| a as *const u8) });
+
+        fadt[10..16].copy_from_slice(b"LOONGS");
+        fadt[9] = 0;
+        fadt[9] = checksum(&fadt);
+        assert!(!unsafe { is_qemu_acpi_tables(rsdp.as_ptr() as usize, |a| a as *const u8) });
+    }
+
+    #[test]
+    fn soc_defaults_stay_scoped_and_unknown_unproven() {
+        assert_eq!(
+            resolve_fdt_bus_policy(base_scope("aarch64"), |c| c == "bst,a1000b"),
+            BusPolicy::UNPROVEN
+        );
+        assert_eq!(
+            resolve_fdt_bus_policy(base_scope("riscv64"), |c| c == "starfive,jh7110"),
+            BusPolicy {
+                identity_ram: true,
+                default_coherency: Some(DmaCoherency::NonCoherent),
+            }
+        );
+        assert_eq!(
+            resolve_fdt_bus_policy(
+                FdtBusScope {
+                    on_root_or_simple_bus: false,
+                    ..base_scope("aarch64")
+                },
+                |c| c == "rockchip,rk3588"
+            ),
+            BusPolicy::UNPROVEN
+        );
     }
 }
