@@ -124,11 +124,10 @@ impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
     where
         T: NetDevice + 'static,
     {
-        let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            crate::binding_resolver::dma_coherency_from_fdt(self.info()),
+        let dma = crate::binding_resolver::fdt_direct_dma_or_legacy(
+            self.info(),
             dma_api::DmaConstraints::new(u64::MAX),
-        ));
+        )?;
         let info = binding_info_from_fdt(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }

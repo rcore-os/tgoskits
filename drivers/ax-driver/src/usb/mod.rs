@@ -8,7 +8,7 @@ use crab_usb::{EventHandler, USBHost, usb_if::Speed};
     feature = "sg2002-dwc2",
     feature = "xhci-mmio"
 ))]
-use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
+use dma_api::{DeviceDma, DmaConstraints};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
@@ -74,12 +74,10 @@ pub(crate) use runtime::usb_runtime;
     feature = "sg2002-dwc2",
     feature = "xhci-mmio"
 ))]
-pub(crate) fn usb_device_dma(coherency: DmaCoherency) -> DeviceDma {
-    axklib::dma::device(DmaDeviceInfo::new(
-        DmaDomainId::Direct,
-        coherency,
-        DmaConstraints::new(u64::MAX),
-    ))
+pub(crate) fn usb_device_dma(
+    info: &rdrive::register::FdtInfo<'_>,
+) -> Result<DeviceDma, OnProbeError> {
+    crate::binding_resolver::fdt_direct_dma_or_legacy(info, DmaConstraints::new(u64::MAX))
 }
 
 /// Registered USB host controller and its interrupt binding.

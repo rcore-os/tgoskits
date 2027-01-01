@@ -106,7 +106,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let ctrl = map_reg(resources.ctrl, DWC2_MMIO_DEFAULT_SIZE)?;
     let host = USBHost::new_dwc2(Dwc2NewParams {
         mmio: ctrl,
-        dma: usb_device_dma(crate::binding_resolver::dma_coherency_from_fdt(info)),
+        dma: usb_device_dma(info)?,
         kernel: usb_runtime(),
         params: resources.params,
     })
