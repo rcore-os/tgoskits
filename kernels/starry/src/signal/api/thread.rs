@@ -492,7 +492,9 @@ impl ThreadSignalManager {
         registers: &mut B::Registers,
     ) -> SignalResult<B::RestoredFp> {
         let frame = backend.restore(vm, registers)?;
-        *self.blocked.lock_irqsave() = frame.blocked;
+        // Commit the frame mask through the shared path so unmaskable
+        // signals stay deliverable, matching Linux set_current_blocked.
+        self.set_blocked(frame.blocked);
         if frame.used_alternate_stack {
             self.leave_stack();
         }

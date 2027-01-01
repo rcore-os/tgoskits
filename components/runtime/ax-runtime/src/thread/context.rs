@@ -643,7 +643,11 @@ pub(super) fn replace_current_user_fp_state(
 }
 
 pub(super) fn reset_current_user_fp_state() -> Result<(), TaskError> {
-    #[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "native-uspace"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        feature = "fp-simd",
+        feature = "native-uspace"
+    ))]
     {
         if !ax_plat::arch::interrupt::irqs_enabled() || ax_irq::in_irq_context() {
             return Err(TaskError::UnsafeContext);
@@ -665,7 +669,11 @@ pub(super) fn reset_current_user_fp_state() -> Result<(), TaskError> {
         ax_plat::arch::interrupt::enable_irqs();
         result
     }
-    #[cfg(not(all(target_arch = "x86_64", feature = "fp-simd", feature = "native-uspace")))]
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        feature = "fp-simd",
+        feature = "native-uspace"
+    )))]
     {
         Ok(())
     }

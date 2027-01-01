@@ -26,7 +26,7 @@ pub use memory::{
 
 #[cfg(feature = "native-abi")]
 pub use crate::signal::arch::{
-    NativeSignalFrame, SignalFpRestore, SignalFpState, signal_trampoline_address,
+    NativeSignalFrame, SignalFpRestore, SignalFpState, UContext, signal_trampoline_address,
 };
 pub use crate::signal::{
     RestoredSignalFrame, SeccompSignal, SignalAction, SignalActionFlags, SignalDisposition,
