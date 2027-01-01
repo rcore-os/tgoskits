@@ -8606,7 +8606,6 @@ version = "0.4.1"
 dependencies = [
  "ax-memory-addr",
  "ax-sync",
- "axklib",
  "bytemuck",
  "dma-api",
  "log",

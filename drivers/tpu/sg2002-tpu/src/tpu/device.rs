@@ -80,7 +80,7 @@ pub struct Sg2002Tpu {
 
 /// 等待 TDMA 完成时每轮睡眠让出的时长（微秒）。
 ///
-/// `run_one` 每隔该间隔被唤醒检查一次中断标志/硬件状态；注入了阻塞等待
+/// `run_one_buffer` 每隔该间隔被唤醒检查一次中断标志/硬件状态；注入了阻塞等待
 /// 函数后这段时间睡眠让出 CPU，而非空转自旋。
 const WAIT_POLL_INTERVAL_US: u64 = 100;
 
@@ -232,7 +232,7 @@ impl Sg2002Tpu {
 
     /// 注册阻塞等待函数（由 OS glue 注入，见 [`WaitIrqFn`]）。
     ///
-    /// 注入后 `run_one` 等待 TDMA 完成时会调用它睡眠让出 CPU，而非忙等自旋；
+    /// 注入后 `run_one_buffer` 等待 TDMA 完成时会调用它睡眠让出 CPU，而非忙等自旋；
     /// 未注入时退化为 `spin_loop`。
     pub fn set_wait_irq_fn(&self, wait_fn: WaitIrqFn) {
         self.wait_fn.store(wait_fn as usize, Ordering::Release);
@@ -319,42 +319,10 @@ impl Sg2002Tpu {
         self.seq_counter.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// 阻塞执行一次推理。**由 OS glue 的 worker 线程调用**。
-    ///
-    /// 调用方需先将 ioctl 中的 fd 解析为 `(vaddr, paddr)`。本函数会一直阻塞
-    /// 到该 dmabuf 推理完成（内部可能多段 fire→等中断→检查），其间等待硬件
-    /// 时通过注入的 [`WaitIrqFn`] 睡眠让出 CPU。
-    ///
-    /// 不在等待硬件期间持有 `inner` 自旋锁：依赖单 worker 串行访问硬件这一
-    /// 前提，寄存器从 `tdma_vaddr`/`tiu_vaddr` 局部重建（同 `handle_irq`），
-    /// 运行时状态放栈上，仅在状态翻转/读回调时短暂持锁。
-    /// Runs one validated ION buffer owned by this TPU's DMA capability.
+    /// Runs one ION buffer on the OS worker, without holding the state lock
+    /// across waits. The buffer must belong to this TPU's DMA capability.
     pub fn run_one_buffer(&self, seq_no: u32, buffer: &IonBuffer) -> Result<(), TpuError> {
         self.check_buffer(buffer)?;
-        self.run_one_with_len(
-            seq_no,
-            buffer.cpu_ptr().as_ptr() as usize,
-            buffer.dma_addr().as_u64(),
-            Some(buffer.mapped_len()),
-        )
-    }
-
-    pub fn run_one(
-        &self,
-        seq_no: u32,
-        dmabuf_vaddr: usize,
-        dmabuf_paddr: u64,
-    ) -> Result<(), TpuError> {
-        self.run_one_with_len(seq_no, dmabuf_vaddr, dmabuf_paddr, None)
-    }
-
-    fn run_one_with_len(
-        &self,
-        seq_no: u32,
-        dmabuf_vaddr: usize,
-        dmabuf_paddr: u64,
-        dmabuf_len: Option<usize>,
-    ) -> Result<(), TpuError> {
         debug!("[TPU] run_one: seq_no={}", seq_no);
 
         // 仅短暂持锁：校验/翻转状态并取出 TIU 回调，随后立即释放，
@@ -425,18 +393,14 @@ impl Sg2002Tpu {
             next > timeout_limit
         };
 
-        let result = unsafe {
-            super::platform::run_dmabuf_with_len(
-                &tdma,
-                &tiu,
-                dmabuf_vaddr as *const u8,
-                dmabuf_paddr,
-                dmabuf_len,
-                &mut runtime,
-                wait_irq,
-                timeout_checker,
-            )
-        };
+        let result = super::platform::run_dmabuf(
+            &tdma,
+            &tiu,
+            buffer,
+            &mut runtime,
+            wait_irq,
+            timeout_checker,
+        );
 
         {
             let mut inner = self.inner.lock();
