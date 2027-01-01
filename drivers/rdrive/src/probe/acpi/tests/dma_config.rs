@@ -22,156 +22,6 @@ use super::{
 };
 use crate::probe::pci::PciAddress;
 
-fn append_addr_space(
-    buf: &mut Vec<u8>,
-    tag: u8,
-    width: usize,
-    resource_type: u8,
-    general_flags: u8,
-    type_flags: u8,
-    granularity: u64,
-    min: u64,
-    max: u64,
-    tra: u64,
-    len: u64,
-) {
-    let payload_len = 3 + 5 * width;
-    buf.push(0x80 | tag);
-    buf.extend_from_slice(&(payload_len as u16).to_le_bytes());
-    buf.push(resource_type);
-    buf.push(general_flags);
-    buf.push(type_flags);
-    for value in [granularity, min, max, tra, len] {
-        buf.extend_from_slice(&value.to_le_bytes()[..width]);
-    }
-}
-
-fn append_ext_addr_space(
-    buf: &mut Vec<u8>,
-    resource_type: u8,
-    general_flags: u8,
-    type_flags: u8,
-    granularity: u64,
-    min: u64,
-    max: u64,
-    tra: u64,
-    len: u64,
-    att: u64,
-) {
-    buf.push(0x8b);
-    buf.extend_from_slice(&53u16.to_le_bytes());
-    buf.push(resource_type);
-    buf.push(general_flags);
-    buf.push(type_flags);
-    buf.push(1);
-    buf.push(0);
-    for value in [granularity, min, max, tra, len, att] {
-        buf.extend_from_slice(&value.to_le_bytes());
-    }
-}
-
-fn finish_template(buf: &mut Vec<u8>, with_checksum: bool) {
-    buf.push(0x79);
-    if with_checksum {
-        let sum = buf.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
-        buf.push(sum.wrapping_neg());
-    } else {
-        buf.push(0x00);
-    }
-}
-
-fn empty_crs() -> Vec<u8> {
-    vec![0x79, 0x00]
-}
-
-fn bus_range_crs(start: u8, end: u8) -> Vec<u8> {
-    let mut buf = Vec::new();
-    append_addr_space(
-        &mut buf,
-        0x08,
-        2,
-        2,
-        0x0c,
-        0,
-        0,
-        u64::from(start),
-        u64::from(end),
-        0,
-        u64::from(end - start) + 1,
-    );
-    finish_template(&mut buf, true);
-    buf
-}
-
-fn qword_dma_buffer(dma_start: u64, tra: u64, len: u64) -> Vec<u8> {
-    let mut buf = Vec::new();
-    append_addr_space(
-        &mut buf,
-        0x0a,
-        8,
-        0,
-        0x0c,
-        0,
-        0,
-        dma_start,
-        dma_start + len - 1,
-        tra,
-        len,
-    );
-    finish_template(&mut buf, true);
-    buf
-}
-
-fn add_device(interpreter: &Interpreter<AcpiHandler>, path: &str) -> AmlName {
-    let name = AmlName::from_str(path).unwrap();
-    interpreter
-        .namespace
-        .lock()
-        .add_level(name.clone(), NamespaceLevelKind::Device)
-        .unwrap();
-    name
-}
-
-fn set_obj(interpreter: &Interpreter<AcpiHandler>, parent: &AmlName, child: &str, obj: Object) {
-    let full = AmlName::from_str(child).unwrap().resolve(parent).unwrap();
-    interpreter
-        .namespace
-        .lock()
-        .insert(full, obj.wrap())
-        .unwrap();
-}
-
-fn new_interpreter() -> (AcpiHandler, Interpreter<AcpiHandler>) {
-    let handler = AcpiHandler::new(AcpiRoot::identity(0x1000), Vec::new());
-    let interpreter = Interpreter::new(handler.clone(), 2, test_fixed_registers(&handler), None);
-    (handler, interpreter)
-}
-
-fn system_from_interpreter(handler: AcpiHandler, interpreter: Interpreter<AcpiHandler>) -> System {
-    let pci = read_pci_namespace(&interpreter).unwrap();
-    System {
-        ecam_regions: Vec::new(),
-        routing: AcpiRouting::new(),
-        interpreter: Some(interpreter),
-        handler,
-        pci: Some(pci),
-        pci_error: None,
-        dma_remap: Ok(Default::default()),
-        probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
-        populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
-        populated_resources: RawSpinLock::new_initialized(BTreeMap::new()),
-    }
-}
-
-fn info_for<'a>(system: &'a System, path: &'a str) -> AcpiInfo<'a> {
-    AcpiInfo {
-        root: system,
-        path,
-        irq_route: None,
-        device: None,
-    }
-}
-
 #[test]
 fn disabled_aml_reports_unloaded_without_using_mcfg() {
     let handler = AcpiHandler::new(AcpiRoot::identity(0x1000), Vec::new());
@@ -257,48 +107,33 @@ fn dma_decodes_word_dword_qword_and_extended_address_spaces() {
     let dev = add_device(&interpreter, "\\_SB.DMA0");
     let mut dma = Vec::new();
     append_addr_space(
-        &mut dma, 0x08, 2, 0, 0x0c, 0, 0, 0x1000, 0x1fff, 0x0100, 0x1000,
+        &mut dma,
+        0x08,
+        2,
+        [0, 0x0c, 0],
+        [0, 0x1000, 0x1fff, 0x0100, 0x1000],
     );
     append_addr_space(
         &mut dma,
         0x07,
         4,
-        0,
-        0x0c,
-        0,
-        0xfff,
-        0x2000_0000,
-        0x200f_ffff,
-        0x1000_0000,
-        0x0010_0000,
+        [0, 0x0c, 0],
+        [0xfff, 0x2000_0000, 0x200f_ffff, 0x1000_0000, 0x0010_0000],
     );
     append_addr_space(
         &mut dma,
         0x0a,
         8,
-        0,
-        0x0c,
-        0,
-        0,
-        0x8000_0000,
-        0x8fff_ffff,
-        0x2_0000_0000,
-        0x1000_0000,
+        [0, 0x0c, 0],
+        [0, 0x8000_0000, 0x8fff_ffff, 0x2_0000_0000, 0x1000_0000],
     );
     append_ext_addr_space(
         &mut dma,
-        0,
-        0x0c,
-        0,
-        0,
-        0x4_0000_0000,
-        0x4_0000_ffff,
-        0x8_0000_0000,
-        0x1_0000,
-        0,
+        [0, 0x0c, 0],
+        [0, 0x4_0000_0000, 0x4_0000_ffff, 0x8_0000_0000, 0x1_0000, 0],
     );
     // Non-memory bus number range is ignored for DMA windows.
-    append_addr_space(&mut dma, 0x08, 2, 2, 0x0c, 0, 0, 0, 1, 0, 2);
+    append_addr_space(&mut dma, 0x08, 2, [2, 0x0c, 0], [0, 0, 1, 0, 2]);
     finish_template(&mut dma, true);
 
     set_obj(&interpreter, &dev, "_DMA", Object::Buffer(dma));
@@ -340,14 +175,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut consumer,
         0x0a,
         8,
-        0,
-        0x0d,
-        0,
-        0,
-        0x1000,
-        0x1fff,
-        0,
-        0x1000,
+        [0, 0x0d, 0],
+        [0, 0x1000, 0x1fff, 0, 0x1000],
     );
     finish_template(&mut consumer, false);
 
@@ -356,14 +185,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut type_translated,
         0x0a,
         8,
-        0,
-        0x0c,
-        0x20,
-        0,
-        0x1000,
-        0x1fff,
-        0,
-        0x1000,
+        [0, 0x0c, 0x20],
+        [0, 0x1000, 0x1fff, 0, 0x1000],
     );
     finish_template(&mut type_translated, false);
 
@@ -372,14 +195,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut non_fixed,
         0x0a,
         8,
-        0,
-        0x04,
-        0,
-        0,
-        0x1000,
-        0x1fff,
-        0,
-        0x1000,
+        [0, 0x04, 0],
+        [0, 0x1000, 0x1fff, 0, 0x1000],
     );
     finish_template(&mut non_fixed, false);
 
@@ -388,19 +205,19 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut reserved_type,
         0x0a,
         8,
-        3,
-        0x0c,
-        0,
-        0,
-        0x1000,
-        0x1fff,
-        0,
-        0x1000,
+        [3, 0x0c, 0],
+        [0, 0x1000, 0x1fff, 0, 0x1000],
     );
     finish_template(&mut reserved_type, false);
 
     let mut zero_len = Vec::new();
-    append_addr_space(&mut zero_len, 0x0a, 8, 0, 0x0c, 0, 0, 0x1000, 0x1000, 0, 0);
+    append_addr_space(
+        &mut zero_len,
+        0x0a,
+        8,
+        [0, 0x0c, 0],
+        [0, 0x1000, 0x1000, 0, 0],
+    );
     finish_template(&mut zero_len, false);
 
     let mut bad_len = Vec::new();
@@ -408,14 +225,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut bad_len,
         0x0a,
         8,
-        0,
-        0x0c,
-        0,
-        0,
-        0x1000,
-        0x1fff,
-        0,
-        0x2000,
+        [0, 0x0c, 0],
+        [0, 0x1000, 0x1fff, 0, 0x2000],
     );
     finish_template(&mut bad_len, false);
 
@@ -424,14 +235,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut tra_overflow,
         0x0a,
         8,
-        0,
-        0x0c,
-        0,
-        0,
-        u64::MAX - 0x10,
-        u64::MAX,
-        0x20,
-        0x11,
+        [0, 0x0c, 0],
+        [0, u64::MAX - 0x10, u64::MAX, 0x20, 0x11],
     );
     finish_template(&mut tra_overflow, false);
 
@@ -440,14 +245,8 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
         &mut cpu_end_overflow,
         0x0a,
         8,
-        0,
-        0x0c,
-        0,
-        0,
-        0x1000,
-        0x1fff,
-        u64::MAX - 0x1000,
-        0x1000,
+        [0, 0x0c, 0],
+        [0, 0x1000, 0x1fff, u64::MAX - 0x1000, 0x1000],
     );
     finish_template(&mut cpu_end_overflow, false);
 
@@ -460,7 +259,13 @@ fn dma_rejects_malformed_flags_overflows_corrupt_buffers_and_bad_cca() {
     let truncated = vec![0x8a, 0x2b, 0x00, 0x00, 0x0c];
     let missing_end = {
         let mut buf = Vec::new();
-        append_addr_space(&mut buf, 0x0a, 8, 0, 0x0c, 0, 0, 0x1000, 0x1fff, 0, 0x1000);
+        append_addr_space(
+            &mut buf,
+            0x0a,
+            8,
+            [0, 0x0c, 0],
+            [0, 0x1000, 0x1fff, 0, 0x1000],
+        );
         buf
     };
 
@@ -681,4 +486,123 @@ fn pci_dma_config_matches_segment_root_bus_and_bridge_path() {
             .pci_dma_config(PciAddress::new(0, 0, 0, 0), &[])
             .is_err()
     );
+}
+
+fn finish_template(buf: &mut Vec<u8>, with_checksum: bool) {
+    buf.push(0x79);
+    if with_checksum {
+        let sum = buf.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+        buf.push(sum.wrapping_neg());
+    } else {
+        buf.push(0x00);
+    }
+}
+
+fn empty_crs() -> Vec<u8> {
+    vec![0x79, 0x00]
+}
+
+fn bus_range_crs(start: u8, end: u8) -> Vec<u8> {
+    let mut buf = Vec::new();
+    append_addr_space(
+        &mut buf,
+        0x08,
+        2,
+        [2, 0x0c, 0],
+        [
+            0,
+            u64::from(start),
+            u64::from(end),
+            0,
+            u64::from(end - start) + 1,
+        ],
+    );
+    finish_template(&mut buf, true);
+    buf
+}
+
+fn qword_dma_buffer(dma_start: u64, tra: u64, len: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    append_addr_space(
+        &mut buf,
+        0x0a,
+        8,
+        [0, 0x0c, 0],
+        [0, dma_start, dma_start + len - 1, tra, len],
+    );
+    finish_template(&mut buf, true);
+    buf
+}
+
+fn add_device(interpreter: &Interpreter<AcpiHandler>, path: &str) -> AmlName {
+    let name = AmlName::from_str(path).unwrap();
+    interpreter
+        .namespace
+        .lock()
+        .add_level(name.clone(), NamespaceLevelKind::Device)
+        .unwrap();
+    name
+}
+
+fn set_obj(interpreter: &Interpreter<AcpiHandler>, parent: &AmlName, child: &str, obj: Object) {
+    let full = AmlName::from_str(child).unwrap().resolve(parent).unwrap();
+    interpreter
+        .namespace
+        .lock()
+        .insert(full, obj.wrap())
+        .unwrap();
+}
+
+fn new_interpreter() -> (AcpiHandler, Interpreter<AcpiHandler>) {
+    let handler = AcpiHandler::new(AcpiRoot::identity(0x1000), Vec::new());
+    let interpreter = Interpreter::new(handler.clone(), 2, test_fixed_registers(&handler), None);
+    (handler, interpreter)
+}
+
+fn system_from_interpreter(handler: AcpiHandler, interpreter: Interpreter<AcpiHandler>) -> System {
+    let pci = read_pci_namespace(&interpreter).unwrap();
+    System {
+        ecam_regions: Vec::new(),
+        routing: AcpiRouting::new(),
+        interpreter: Some(interpreter),
+        handler,
+        pci: Some(pci),
+        pci_error: None,
+        dma_remap: Ok(Default::default()),
+        probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
+        populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
+        populated_resources: RawSpinLock::new_initialized(BTreeMap::new()),
+    }
+}
+
+fn info_for<'a>(system: &'a System, path: &'a str) -> AcpiInfo<'a> {
+    AcpiInfo {
+        root: system,
+        path,
+        irq_route: None,
+        device: None,
+    }
+}
+
+// Resource type, general flags, type-specific flags; then granularity,
+// minimum, maximum, translation offset and length in AML wire order.
+fn append_addr_space(buf: &mut Vec<u8>, tag: u8, width: usize, flags: [u8; 3], fields: [u64; 5]) {
+    let payload_len = flags.len() + fields.len() * width;
+    buf.push(0x80 | tag);
+    buf.extend_from_slice(&(payload_len as u16).to_le_bytes());
+    buf.extend_from_slice(&flags);
+    for value in fields {
+        buf.extend_from_slice(&value.to_le_bytes()[..width]);
+    }
+}
+
+// Extended descriptors append a sixth field for type-specific attributes.
+fn append_ext_addr_space(buf: &mut Vec<u8>, flags: [u8; 3], fields: [u64; 6]) {
+    buf.push(0x8b);
+    buf.extend_from_slice(&53u16.to_le_bytes());
+    buf.extend_from_slice(&flags);
+    buf.extend_from_slice(&[1, 0]);
+    for value in fields {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
 }
