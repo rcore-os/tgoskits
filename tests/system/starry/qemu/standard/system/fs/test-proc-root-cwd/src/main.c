@@ -1246,6 +1246,7 @@ static int check_seq_file_seek_semantics(void)
 {
     int failed = 1;
     int maps_fd = -1, devices_fd = -1, tmp_fd = -1, maps_fd2 = -1, maps_dup = -1;
+    int tp_id_fd = -1, tp_fmt_fd = -1;
     void *mmap_addr = MAP_FAILED;
     static char maps_buf[65536];
     char buf[4096];
@@ -1351,10 +1352,28 @@ static int check_seq_file_seek_semantics(void)
     pos = lseek(tmp_fd, 0, SEEK_END);
     FIXTURE_CHECK(pos == 11);
 
+    /* 6. debugfs tracepoint events/<sys>/<event>/{id,format}:
+     *    id uses default_llseek (st_size == 0 -> SEEK_END(0) == 0), while
+     *    format uses seq_lseek (SEEK_END -> EINVAL). */
+    tp_id_fd = open("/sys/kernel/debug/tracing/events/raw_syscalls/sys_enter/id", O_RDONLY);
+    FIXTURE_CHECK(tp_id_fd >= 0);
+    FIXTURE_CHECK(lseek(tp_id_fd, 0, SEEK_END) == 0);
+    n = read(tp_id_fd, buf, sizeof(buf) - 1);
+    FIXTURE_CHECK(n > 0);
+    buf[n] = '\0';
+    FIXTURE_CHECK(strtol(buf, NULL, 10) > 0);
+
+    tp_fmt_fd = open("/sys/kernel/debug/tracing/events/raw_syscalls/sys_enter/format", O_RDONLY);
+    FIXTURE_CHECK(tp_fmt_fd >= 0);
+    errno = 0;
+    FIXTURE_CHECK(lseek(tp_fmt_fd, 0, SEEK_END) == -1 && errno == EINVAL);
+
     failed = 0;
     printf("INFO: seq_file seek semantics verified\n");
 
 cleanup:
+    if (tp_fmt_fd >= 0) close(tp_fmt_fd);
+    if (tp_id_fd >= 0) close(tp_id_fd);
     if (maps_dup >= 0) close(maps_dup);
     if (maps_fd2 >= 0) close(maps_fd2);
     if (tmp_fd >= 0) close(tmp_fd);

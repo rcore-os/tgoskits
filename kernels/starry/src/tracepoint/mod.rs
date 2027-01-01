@@ -823,17 +823,14 @@ fn init_events(fs: Arc<SimpleFs>) -> DirMaker {
             )
         });
 
-        event_root.add("id", {
-            let seq_obj = SeqObject::new({
-                let id_file = TracePointIdFile::new(tp);
-                move || Ok(id_file.read())
-            });
+        event_root.add(
+            "id",
             SpecialFsFile::new_regular_with_perm(
                 fs.clone(),
-                seq_obj,
+                control::EventIdObj::new(tp),
                 NodePermission::from_bits_truncate(0o440),
-            )
-        });
+            ),
+        );
         event_root.add(
             "filter",
             SpecialFsFile::new_regular_with_perm(
