@@ -38,10 +38,9 @@ impl BlockConfig {
                 ..DeviceInfo::new(capacity_blocks, BLOCK_SIZE)
             },
             limits: QueueLimits {
-                dma: dma.info().with_constraints(DmaConstraints {
-                    align: current.align.max(BLOCK_SIZE),
-                    ..current
-                }),
+                dma: dma.info().with_constraints(
+                    current.intersect(DmaConstraints::new(u64::MAX).with_align(BLOCK_SIZE)),
+                ),
                 dma_length_alignment: BLOCK_SIZE,
                 max_inflight: 1,
                 max_submit_batch: 1,
@@ -54,12 +53,13 @@ impl BlockConfig {
         }
     }
 
-    /// Replaces the device-visible DMA address mask.
+    /// Restricts the device-visible inclusive maximum DMA address.
     pub fn with_dma_mask(mut self, dma_mask: u64) -> Self {
-        let constraints = DmaConstraints {
-            addr_mask: dma_mask,
-            ..self.limits.dma.constraints()
-        };
+        let constraints = self
+            .limits
+            .dma
+            .constraints()
+            .intersect(DmaConstraints::new(dma_mask));
         self.limits.dma = self.limits.dma.with_constraints(constraints);
         self
     }
@@ -76,7 +76,7 @@ impl BlockConfig {
             .limits
             .dma
             .constraints()
-            .with_max_segment_size(max_segment_size);
+            .intersect(DmaConstraints::new(u64::MAX).with_max_segment_size(max_segment_size));
         self.limits.dma = self.limits.dma.with_constraints(constraints);
         self
     }
@@ -87,7 +87,7 @@ impl BlockConfig {
             .limits
             .dma
             .constraints()
-            .with_boundary(segment_boundary);
+            .intersect(DmaConstraints::new(u64::MAX).with_boundary(segment_boundary));
         self.limits.dma = self.limits.dma.with_constraints(constraints);
         self
     }

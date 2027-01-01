@@ -14,7 +14,7 @@ pub enum ConfigSpaceLayout {
 }
 
 impl ConfigSpaceLayout {
-    /// Returns a byte offset from the controller's bus-zero configuration base.
+    /// Returns a byte offset from the controller's local bus-zero configuration base.
     /// Hidden functions and registers outside the PCIe 4 KiB space are absent.
     pub fn register_offset(self, address: PciAddress, register: u16) -> Option<usize> {
         if register >= 4096 {

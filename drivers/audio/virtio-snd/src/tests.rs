@@ -664,3 +664,32 @@ fn pci_probe_uses_assigned_bars_without_writing_config_space() {
     assert_eq!(config.writes, 0);
     assert_eq!(config.words, words);
 }
+
+#[test]
+fn select_pci_features_rejects_access_platform_and_legacy() {
+    use virtio_drivers::device::common::Feature;
+
+    use crate::transport::select_pci_features;
+
+    let version_1 = Feature::VERSION_1.bits();
+    let order_platform = Feature::ORDER_PLATFORM.bits();
+    let access_platform = Feature::ACCESS_PLATFORM.bits();
+
+    assert!(matches!(
+        select_pci_features(version_1 | access_platform),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        select_pci_features(version_1 | order_platform | access_platform),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        select_pci_features(order_platform),
+        Err(Error::Unsupported)
+    ));
+    assert_eq!(select_pci_features(version_1).unwrap(), Feature::VERSION_1);
+    assert_eq!(
+        select_pci_features(version_1 | order_platform).unwrap(),
+        Feature::VERSION_1 | Feature::ORDER_PLATFORM
+    );
+}

@@ -145,6 +145,7 @@ dependencies = [
 name = "ahci-driver"
 version = "0.2.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mmio-api",
@@ -725,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "arm-smmu-v3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rdif-iommu",
 ]
@@ -1120,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "ax-driver"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "ahci-driver",
  "aic8800",
@@ -1132,6 +1133,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-sync",
+ "ax-task",
  "ax-virtio-queue",
  "axklib",
  "bitflags 2.13.2",
@@ -1177,6 +1179,7 @@ dependencies = [
  "realtek-rtl8125",
  "riscv_goldfish",
  "rk3588-pci",
+ "rockchip-iommu",
  "rockchip-jpeg",
  "rockchip-npu",
  "rockchip-pm",
@@ -1355,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "ax-mm"
-version = "0.8.4"
+version = "0.9.0"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
@@ -1367,6 +1370,7 @@ dependencies = [
  "ax-plat",
  "ax-runtime",
  "ax-sync",
+ "axklib",
  "dma-api",
  "log",
  "page-table-generic",
@@ -3015,6 +3019,7 @@ dependencies = [
  "ax-crate-interface",
  "ax-sync",
  "bitflags 2.13.2",
+ "bytemuck",
  "crossbeam",
  "crossbeam-skiplist",
  "dma-api",
@@ -3598,15 +3603,13 @@ dependencies = [
 
 [[package]]
 name = "dma-api"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
- "aarch64-cpu-ext",
  "ax-crate-interface",
  "ax-sync",
- "cfg-if",
+ "bytemuck",
  "derive_more",
  "log",
- "mbarrier",
  "thiserror 2.0.21",
 ]
 
@@ -3670,6 +3673,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "dwmac"
 version = "0.1.0"
 dependencies = [
+ "ax-runtime",
  "dma-api",
  "log",
  "mbarrier",
@@ -3683,6 +3687,7 @@ name = "dwmmc-host"
 version = "0.4.2"
 dependencies = [
  "bitfield-struct",
+ "bytemuck",
  "dma-api",
  "embedded-hal",
  "log",
@@ -3873,8 +3878,10 @@ dependencies = [
 name = "eth-intel"
 version = "0.2.4"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
+ "mbarrier",
  "mmio-api",
  "rdif-eth",
  "thiserror 2.0.21",
@@ -4977,6 +4984,7 @@ dependencies = [
 name = "intel-hda"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "mmio-api",
  "rdif-audio",
@@ -5921,6 +5929,7 @@ dependencies = [
 name = "motorcomm-yt6801"
 version = "0.1.0"
 dependencies = [
+ "ax-runtime",
  "dma-api",
  "log",
  "mbarrier",
@@ -6281,6 +6290,7 @@ dependencies = [
 name = "nvme-driver"
 version = "0.8.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -6774,6 +6784,7 @@ name = "phytium-mci-host"
 version = "0.4.2"
 dependencies = [
  "bitfield-struct",
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -7432,7 +7443,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-block"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "dma-api",
  "rdif-base",
@@ -7474,7 +7485,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-eth"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ax-runtime",
  "dma-api",
@@ -7515,7 +7526,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-iommu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rdif-base",
 ]
@@ -7640,8 +7651,9 @@ dependencies = [
 name = "realtek-rtl8125"
 version = "0.3.3"
 dependencies = [
- "ax-crate-interface",
+ "ax-runtime",
  "ax-sync",
+ "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
@@ -7902,6 +7914,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rockchip-iommu"
+version = "0.1.1"
+dependencies = [
+ "rdif-iommu",
+]
+
+[[package]]
 name = "rockchip-jpeg"
 version = "0.2.0"
 dependencies = [
@@ -7912,15 +7931,13 @@ dependencies = [
 
 [[package]]
 name = "rockchip-npu"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
- "aarch64-cpu-ext",
  "bitflags 2.13.2",
  "bytemuck",
  "dma-api",
  "log",
  "mbarrier",
- "num-align",
  "rdif-base",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
@@ -8375,6 +8392,7 @@ dependencies = [
 name = "sdhci-host"
 version = "0.5.2"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "log",
  "mmio-api",
@@ -8588,7 +8606,6 @@ version = "0.4.1"
 dependencies = [
  "ax-memory-addr",
  "ax-sync",
- "axklib",
  "bytemuck",
  "dma-api",
  "log",
@@ -8599,6 +8616,7 @@ dependencies = [
 name = "sg200x-audio"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "dma-api",
  "mbarrier",
  "mmio-api",

@@ -31,7 +31,7 @@ use super::{
     phy::{init_phys, parse_phys},
     register_fdt_legacy_irq,
     windows::{
-        align_up_4k, bus_range_info, config_window, is_config_range, live_fdt, log_direct_endpoint,
+        align_up_4k, config_window, is_config_range, live_fdt, log_direct_endpoint,
         log_resource_summary, program_memory_windows, prop_phandle, set_rk3588_bar_range,
     },
 };
@@ -231,6 +231,8 @@ pub(super) fn probe_rk3588(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         return Err(OnProbeError::NotMatch);
     };
 
+    let segment = super::super::pci_segment(info.node)?;
+    let iommu_map = super::super::pci_iommu_map(&info)?;
     let resources = parse_host_resources(&info, NodeType::Pci(node))?;
     if !claim_host_probe(resources.apb.address) {
         return Err(OnProbeError::NotMatch);
@@ -285,11 +287,18 @@ pub(super) fn probe_rk3588(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         host.apb_phys()
     );
     log_direct_endpoint(&host);
-    register_fdt_legacy_irq(&info, resources.logical_bus_end);
 
     let mut drv = PcieController::new(host);
+    drv.set_segment(segment);
+    drv.set_bus_range(
+        resources.bus_base,
+        resources.bus_base + resources.logical_bus_end,
+    );
+    if let Some(map) = iommu_map {
+        drv.set_iommu_map(map);
+    }
     drv.set_dma_coherent(matches!(
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
+        crate::binding_resolver::dma_coherency_from_fdt(&info)?,
         dma_api::DmaCoherency::Coherent
     ));
     for range in &resources.ranges {
@@ -309,6 +318,7 @@ pub(super) fn probe_rk3588(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         resources.bus_base.saturating_add(resources.logical_bus_end),
         resources.logical_bus_end
     );
+    register_fdt_legacy_irq(&info, &drv);
     plat_dev.register_pcie(drv);
     Ok(())
 }
@@ -400,7 +410,13 @@ fn parse_host_resources<'a>(
         .ok_or_else(|| OnProbeError::other(format!("{node_name} has no DBI register")))?;
     let ranges = node.ranges().unwrap_or_default();
     let (cfg_phys, cfg_size) = config_window(&regs, &ranges)?;
-    let (bus_base, logical_bus_end) = bus_range_info(node.bus_range());
+    let (bus_base, bus_end) = super::super::pci_bus_range(node.bus_range())?;
+    let logical_bus_end = bus_end - bus_base;
+    if logical_bus_end == 0 {
+        return Err(OnProbeError::other(
+            "RK3588 PCI host lacks a downstream bus",
+        ));
+    }
 
     Ok(HostResources {
         name: node_name,

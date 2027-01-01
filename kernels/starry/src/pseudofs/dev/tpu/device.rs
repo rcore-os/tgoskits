@@ -73,13 +73,9 @@ struct TpuTask {
     task_id: ThreadId,
     /// 序列号，submit / wait 通过 `(task_id, seq_no)` 配对结果。
     seq_no: u32,
-    /// DMA buffer 虚拟地址。
-    vaddr: usize,
-    /// DMA buffer 物理地址。
-    paddr: u64,
     /// 持有底层 Ion buffer 的强引用，保证 worker 跑硬件、结果被取走之前，
     /// 即使用户提前 close fd，物理 DMA 页也不会被回收（防 use-after-free）。
-    _buffer: Arc<IonBuffer>,
+    buffer: Arc<IonBuffer>,
     /// 执行结果（0 成功，-1 失败），由 worker 回填。
     ret: i32,
 }
@@ -112,6 +108,7 @@ static HW_PTR: AtomicPtr<Sg2002Tpu> = AtomicPtr::new(core::ptr::null_mut());
 pub struct TpuDevice {
     /// 硬件层
     hw: Arc<Sg2002Tpu>,
+    dma: dma_api::DeviceDma,
     resource: TpuResource,
     /// TDMA IRQ action registration.
     irq_registration: Option<IrqRegistration>,
@@ -126,6 +123,7 @@ const TPU_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 struct TpuResource {
+    node_id: rdrive::probe::fdt::NodeId,
     tdma_paddr: usize,
     tdma_size: usize,
     tiu_paddr: usize,
@@ -137,28 +135,33 @@ impl TpuResource {
     fn probe() -> Option<Self> {
         let resource = Self::from_fdt();
         if resource.is_none() {
-            warn!("[TPU] cvitek,tpu node not found or invalid in FDT");
+            warn!("[TPU] unique enabled cvitek,tpu node not found or invalid in FDT");
         }
         resource
     }
 
     fn from_fdt() -> Option<Self> {
         rdrive::with_fdt(|fdt| {
-            fdt.find_compatible(TPU_COMPATIBLES)
+            let mut enabled = fdt
+                .find_compatible(TPU_COMPATIBLES)
                 .into_iter()
-                .find_map(Self::from_fdt_node)
+                .filter(|node| {
+                    !matches!(
+                        node.as_node().status(),
+                        Some(rdrive::probe::fdt::Status::Disabled)
+                    )
+                });
+            let node = enabled.next()?;
+            if enabled.next().is_some() {
+                warn!("[TPU] multiple enabled cvitek,tpu nodes found in FDT");
+                return None;
+            }
+            Self::from_fdt_node(node)
         })
         .flatten()
     }
 
     fn from_fdt_node(node: rdrive::probe::fdt::NodeType<'_>) -> Option<Self> {
-        if matches!(
-            node.as_node().status(),
-            Some(rdrive::probe::fdt::Status::Disabled)
-        ) {
-            return None;
-        }
-
         let mut regs = node.regs().into_iter();
         let tdma = regs.next()?;
         let tiu = regs.next()?;
@@ -171,6 +174,7 @@ impl TpuResource {
         };
 
         Some(Self {
+            node_id: node.id(),
             tdma_paddr: tdma.address as usize,
             tdma_size: tdma.size.unwrap_or(TPU_DEFAULT_MMIO_SIZE as u64) as usize,
             tiu_paddr: tiu.address as usize,
@@ -197,8 +201,8 @@ fn map_tpu_mmio(resource: TpuResource) -> Option<(*mut u8, *mut u8)> {
         Ok(vaddr) => vaddr.as_mut_ptr(),
         Err(err) => {
             warn!(
-                "[TPU] failed to map TDMA MMIO at {:#x}+{:#x}: {err:?}",
-                resource.tdma_paddr, resource.tdma_size
+                "[TPU] failed to map TDMA MMIO ({:#x} bytes): {err:?}",
+                resource.tdma_size
             );
             return None;
         }
@@ -207,8 +211,8 @@ fn map_tpu_mmio(resource: TpuResource) -> Option<(*mut u8, *mut u8)> {
         Ok(vaddr) => vaddr.as_mut_ptr(),
         Err(err) => {
             warn!(
-                "[TPU] failed to map TIU MMIO at {:#x}+{:#x}: {err:?}",
-                resource.tiu_paddr, resource.tiu_size
+                "[TPU] failed to map TIU MMIO ({:#x} bytes): {err:?}",
+                resource.tiu_size
             );
             return None;
         }
@@ -312,7 +316,7 @@ fn tpu_worker(hw: Arc<Sg2002Tpu>) {
 
         // 跑硬件：内部等待 TDMA 完成时经注入的 tpu_wait_irq 睡眠让出 CPU。
         task.ret = hw
-            .run_one(task.seq_no, task.vaddr, task.paddr)
+            .run_one_buffer(task.seq_no, &task.buffer)
             .map_or(-1, |_| 0);
 
         // 入队完成结果并唤醒等待者。若提交线程从不 wait（或 wait 前退出），其
@@ -339,26 +343,39 @@ fn tpu_worker(hw: Arc<Sg2002Tpu>) {
 impl TpuDevice {
     pub fn probe() -> Option<Self> {
         let resource = TpuResource::probe()?;
+        let node = rdrive::probe::fdt::node_by_id(resource.node_id)?;
+        let dma = match ax_driver::fdt_device_dma_for_active_node(
+            node,
+            sg2002_tpu::tpu::tpu_dma_constraints(),
+        ) {
+            Ok(dma) => dma,
+            Err(err) => {
+                warn!("[TPU] failed to bind DMA for cvitek,tpu: {err:?}");
+                return None;
+            }
+        };
         let hw = {
             let (tdma, tiu) = map_tpu_mmio(resource)?;
-            Arc::new(unsafe { Sg2002Tpu::from_vaddr(tdma, tiu) })
+            Arc::new(unsafe { Sg2002Tpu::with_dma(tdma, tiu, dma.clone()) })
         };
-        Some(Self::setup(hw, resource))
+        Some(Self::setup(hw, dma, resource))
+    }
+
+    /// Returns the DMA capability bound to the SG2002 TPU requester.
+    pub fn dma(&self) -> &dma_api::DeviceDma {
+        &self.dma
     }
 
     /// 公共初始化：注入等待函数、注册中断、启动 worker 线程。
-    fn setup(hw: Arc<Sg2002Tpu>, resource: TpuResource) -> Self {
+    fn setup(hw: Arc<Sg2002Tpu>, dma: dma_api::DeviceDma, resource: TpuResource) -> Self {
         hw.set_wait_irq_fn(tpu_wait_irq);
         if let Err(err) = hw.init() {
             warn!("[TPU] init failed: {:?}", err);
         }
         let irq_registration = register_tpu_irq(resource.irq, &hw);
         info!(
-            "[TPU] resource tdma=[{:#x}, +{:#x}) tiu=[{:#x}, +{:#x}) irq={:?} irq_wait={} \
-             source=fdt",
-            resource.tdma_paddr,
+            "[TPU] resource tdma_size={:#x} tiu_size={:#x} irq={:?} irq_wait={} source=fdt",
             resource.tdma_size,
-            resource.tiu_paddr,
             resource.tiu_size,
             resource.irq,
             irq_registration.is_some(),
@@ -378,6 +395,7 @@ impl TpuDevice {
 
         Self {
             hw,
+            dma,
             resource,
             irq_registration,
         }
@@ -402,35 +420,17 @@ impl TpuDevice {
             warn!("[TPU] TDMA IRQ {:?} not registered", self.resource.irq);
         }
 
-        // 从文件描述符获取 IonBufferFile
-        let fd = submit_arg.fd;
-        let file = get_file_like(fd).map_err(|_| {
-            error!("[TPU] Failed to get file for fd={}", fd);
-            TpuError::InvalidDmabuf
-        })?;
-
-        // 尝试转换为 IonBufferFile (使用 downcast_arc)
-        let ion_file: Arc<IonBufferFile> = file.downcast_arc::<IonBufferFile>().map_err(|_| {
-            error!("[TPU] fd={} is not an IonBufferFile", fd);
-            TpuError::InvalidDmabuf
-        })?;
-
-        // 获取底层 Ion buffer。clone 一份 Arc 强引用随任务存活，确保 worker
-        // 访问 DMA 内存期间（即使用户已 close fd）物理页不被回收。
-        let buffer = ion_file.buffer().clone();
+        let buffer = self.lookup_ion_buffer(submit_arg.fd)?;
         debug!(
-            "[TPU] dmabuf info: handle={}, size={}, paddr=0x{:x}",
+            "[TPU] dmabuf info: handle={}, size={}",
             buffer.handle.as_u32(),
-            buffer.size,
-            buffer.dma_addr().as_u64()
+            buffer.size
         );
 
         let task = TpuTask {
             task_id: current.id(),
             seq_no: submit_arg.seq_no,
-            vaddr: buffer.cpu_ptr().as_ptr() as usize,
-            paddr: buffer.dma_addr().as_u64(),
-            _buffer: buffer,
+            buffer,
             ret: 0,
         };
 
@@ -495,62 +495,77 @@ impl TpuDevice {
         result
     }
 
-    /// 刷新 DMA buffer 缓存 (通过物理地址)
+    /// Synchronizes a bound DMA buffer range before device access.
     fn cache_flush(
         &self,
         current: &crate::task::UserTaskRef,
         arg: usize,
     ) -> Result<usize, TpuError> {
-        // SAFETY: the ioctl record contains only integer fields.
-        let flush_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
-            .map_err(|_| TpuError::InvalidDmabuf)?;
-        self.hw.cache_flush_paddr(flush_arg.paddr, flush_arg.size)?;
-        Ok(0)
+        self.sync_cache_op(current, arg, true)
     }
 
-    /// 无效化 DMA buffer 缓存 (通过物理地址)
+    /// Synchronizes a bound DMA buffer range after device access.
     fn cache_invalidate(
         &self,
         current: &crate::task::UserTaskRef,
         arg: usize,
     ) -> Result<usize, TpuError> {
+        self.sync_cache_op(current, arg, false)
+    }
+
+    /// Resolves and synchronizes a `CviCacheOpArg` range.
+    ///
+    /// Upstream `cvi_tpu_interface.c` ignores `dma_fd` and passes only
+    /// `(paddr, size)`. When `dma_fd < 0`, match the requested range against a
+    /// live registered ION buffer owned by this TPU instead of accepting an
+    /// arbitrary address.
+    fn sync_cache_op(
+        &self,
+        current: &crate::task::UserTaskRef,
+        arg: usize,
+        for_device: bool,
+    ) -> Result<usize, TpuError> {
         // SAFETY: the ioctl record contains only integer fields.
-        let invalidate_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
+        let op_arg = unsafe { UserConstPtr::<CviCacheOpArg>::from(arg).read_abi(current) }
             .map_err(|_| TpuError::InvalidDmabuf)?;
+        let buffer = if op_arg.dma_fd >= 0 {
+            self.lookup_ion_buffer(op_arg.dma_fd)?
+        } else {
+            let buffer = crate::pseudofs::dev::ion::global_ion_buffer_manager()
+                .find_by_dma_range(op_arg.paddr, op_arg.size)
+                .ok_or(TpuError::InvalidDmabuf)?;
+            self.hw.check_buffer(&buffer)?;
+            buffer
+        };
         self.hw
-            .cache_invalidate_paddr(invalidate_arg.paddr, invalidate_arg.size)?;
+            .check_cache_op_range(&buffer, op_arg.paddr, op_arg.size)?;
+        if for_device {
+            self.hw.sync_buffer_for_device(&buffer)?;
+        } else {
+            self.hw.sync_buffer_for_cpu(&buffer)?;
+        }
         Ok(0)
     }
 
-    /// 刷新 DMA buffer 缓存 (通过 fd)
+    /// Synchronizes a bound DMA buffer by fd before device access.
     fn dmabuf_flush_fd(&self, arg: usize) -> Result<usize, TpuError> {
         let fd = arg as i32;
         debug!("TPU dmabuf flush fd: {}", fd);
         let buffer = self.lookup_ion_buffer(fd)?;
-        let paddr = buffer.dma_addr().as_u64();
-        let size = buffer.size as u64;
-        self.hw.cache_flush_paddr(paddr, size)?;
-        debug!("Flushed buffer: paddr=0x{:x}, size={}", paddr, size);
+        self.hw.sync_buffer_for_device(&buffer)?;
         Ok(0)
     }
 
-    /// 无效化 DMA buffer 缓存 (通过 fd)
+    /// Synchronizes a bound DMA buffer by fd after device access.
     fn dmabuf_invld_fd(&self, arg: usize) -> Result<usize, TpuError> {
         let fd = arg as i32;
         debug!("TPU dmabuf invalidate fd: {}", fd);
         let buffer = self.lookup_ion_buffer(fd)?;
-        let paddr = buffer.dma_addr().as_u64();
-        let size = buffer.size as u64;
-        self.hw.cache_invalidate_paddr(paddr, size)?;
+        self.hw.sync_buffer_for_cpu(&buffer)?;
         Ok(0)
     }
 
-    /// 把用户传入的 fd 解析为底层 [`sg2002_tpu::ion::IonBuffer`]。
-    ///
-    /// fd（由 `add_file_like` 分配的文件描述符）与 Ion 内部 handle（来自
-    /// `IonHandle` 的全局递增计数）属于两个独立的编号空间，不能直接互相替代。
-    /// 因此这里走和 `submit_dmabuf` 一致的路径：fd → `IonBufferFile` →
-    /// 持有的 `Arc<IonBuffer>`。
+    /// Resolves `fd` to an [`IonBuffer`] owned by this TPU's DMA capability.
     fn lookup_ion_buffer(&self, fd: i32) -> Result<Arc<IonBuffer>, TpuError> {
         let file = get_file_like(fd).map_err(|err| {
             error!("[TPU] failed to get file for fd={}: {:?}", fd, err);
@@ -560,7 +575,9 @@ impl TpuDevice {
             error!("[TPU] fd={} is not an IonBufferFile", fd);
             TpuError::InvalidDmabuf
         })?;
-        Ok(ion_file.buffer().clone())
+        let buffer = ion_file.buffer().clone();
+        self.hw.check_buffer(&buffer)?;
+        Ok(buffer)
     }
 }
 

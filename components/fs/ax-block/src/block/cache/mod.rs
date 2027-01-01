@@ -22,7 +22,8 @@
 //!
 //! * Calls remain synchronous, but independent endpoints can progress in
 //!   parallel. A short index lock pins entries; each folio owns I/O and data
-//!   exclusion. Immutable writeback snapshots permit concurrent redirty.
+//!   exclusion. Writeback snapshots share frame bytes read-only and detach
+//!   only on the first concurrent mutation, keeping redirty independent.
 //! * Resident and in-flight frames share a 1024-frame budget. With no spare
 //!   frame, writeback locks only its folio's data until I/O completes.
 //! * A short active-range index excludes overlapping direct and buffered

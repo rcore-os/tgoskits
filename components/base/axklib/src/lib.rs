@@ -122,6 +122,17 @@ pub trait Klib {
     /// Translates a kernel virtual address to the corresponding physical address.
     fn mem_virt_to_phys(addr: VirtAddr) -> PhysAddr;
 
+    /// Proves that `[addr, addr + size)` is backed by one contiguous write-back
+    /// RAM run directly addressable by the kernel linear map.
+    ///
+    /// Implementations must be non-blocking, allocation-free, and non-recursive.
+    /// Returning `None` rejects in-place streaming DMA and forces a constrained
+    /// bounce buffer instead.
+    #[doc(hidden)]
+    fn dma_prove_contiguous_wb_ram(_addr: VirtAddr, _size: usize) -> Option<PhysAddr> {
+        None
+    }
+
     /// Cleans a CPU cache range before device ownership.
     fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
 

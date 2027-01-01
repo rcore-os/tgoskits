@@ -25,7 +25,7 @@ pub const IDMAC_MAX_BLOCKS: u32 = (IDMAC_MAX_TRANSFER_SIZE / BLOCK_SIZE) as u32;
 pub(crate) const IDMAC_BUFFER_ALIGN: u64 = 4;
 
 #[repr(C, align(32))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IdmacDesc {
     attribute: u32,
     reserved0: u32,
@@ -36,6 +36,20 @@ pub struct IdmacDesc {
     desc_lo: u32,
     desc_hi: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<IdmacDesc>() == 32);
+    assert!(align_of::<IdmacDesc>() == 32);
+    assert!(offset_of!(IdmacDesc, attribute) == 0);
+    assert!(offset_of!(IdmacDesc, reserved0) == 4);
+    assert!(offset_of!(IdmacDesc, len) == 8);
+    assert!(offset_of!(IdmacDesc, reserved1) == 12);
+    assert!(offset_of!(IdmacDesc, addr_lo) == 16);
+    assert!(offset_of!(IdmacDesc, addr_hi) == 20);
+    assert!(offset_of!(IdmacDesc, desc_lo) == 24);
+    assert!(offset_of!(IdmacDesc, desc_hi) == 28);
+};
 
 pub(crate) struct IdmacRing {
     descriptors: CoherentArray<IdmacDesc>,

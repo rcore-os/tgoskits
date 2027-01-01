@@ -1,81 +1,232 @@
-//! Matrix-multiplication operation with DMA-backed input, weight, and output.
+//! Matrix-multiplication register commands and hardware tensor layout.
 
-use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
+use dma_api::DmaAddr;
 
 use super::super::def::*;
 use crate::{
+    RknpuError,
     cna::{NpuCnaDesc, NpuCoreDesc},
     dpu::NpuDpuDesc,
     op::{Operation, OperationTrait, Precision},
 };
 
-/// DMA-backed matrix multiplication of an `m x k` input by a `k x n` weight.
-pub struct MatMul<T: Sized + Copy, O: Sized + Copy> {
+/// Encodes an `m x k` by `k x n` signed 8-bit multiplication with signed 32-bit output.
+pub struct MatMul {
     m: u16,
     k: u16,
     n: u16,
-    input: ContiguousArray<T>,
-    weight: ContiguousArray<T>,
-    output: ContiguousArray<O>,
+    input: u32,
+    weight: u32,
+    output: u32,
 }
 
-impl<T: Sized + Copy, O: Sized + Copy> MatMul<T, O> {
-    /// Allocates zeroed DMA buffers for an `m x k` by `k x n` multiplication.
+impl MatMul {
+    /// Creates a command encoder using caller-owned device buffers.
     ///
-    /// Each dimension must fit in `u16`. Panics if a contiguous DMA allocation
-    /// fails.
-    pub fn new(dma: &DeviceDma, m: usize, k: usize, n: usize) -> Self {
-        Self {
-            m: m as _,
-            k: k as _,
-            n: n as _,
-            input: dma
-                .contiguous_array_zero_with_align::<T>(
-                    m * k * size_of::<T>(),
-                    0x1000,
-                    DmaDirection::Bidirectional,
-                )
-                .unwrap(),
-            weight: dma
-                .contiguous_array_zero_with_align::<T>(
-                    k * n * size_of::<T>(),
-                    0x1000,
-                    DmaDirection::Bidirectional,
-                )
-                .unwrap(),
-            output: dma
-                .contiguous_array_zero_with_align::<O>(
-                    m * n * size_of::<O>(),
-                    0x1000,
-                    DmaDirection::Bidirectional,
-                )
-                .unwrap(),
+    /// The caller provides suitably sized buffers in the NPU tensor layout,
+    /// and is responsible for keeping them accessible during hardware use.
+    pub fn new_i8(
+        m: u16,
+        k: u16,
+        n: u16,
+        input: DmaAddr,
+        weight: DmaAddr,
+        output: DmaAddr,
+    ) -> Result<Operation, RknpuError> {
+        let bank_size = u32::from(NPU_CBUF_BANK_SIZE);
+        let feature_banks = (u32::from(m) * u32::from(k)).div_ceil(bank_size);
+        if m == 0
+            || k == 0
+            || n == 0
+            || m >= 0x3ff
+            || u32::from(k) > bank_size
+            || n > 0x3fff
+            || feature_banks >= u32::from(NPU_CBUF_BANKS)
+        {
+            return Err(RknpuError::InvalidParameter);
         }
+        let (input, weight, output) = (
+            u32::try_from(input.as_u64()).map_err(|_| RknpuError::InvalidParameter)?,
+            u32::try_from(weight.as_u64()).map_err(|_| RknpuError::InvalidParameter)?,
+            u32::try_from(output.as_u64()).map_err(|_| RknpuError::InvalidParameter)?,
+        );
+        Ok(Operation::MatMulu8(Self {
+            m,
+            k,
+            n,
+            input,
+            weight,
+            output,
+        }))
     }
 
-    /// Loads a row-major `m x k` input matrix into the device tensor layout.
-    ///
-    /// The input is repacked into the feature layout expected by the NPU command
-    /// and flushed for device access.
+    /// Packs row-major input into a caller-supplied NPU tensor.
     ///
     /// # Panics
-    ///
-    /// Panics if `a.len()` is not exactly `m * k`.
-    pub fn set_a(&mut self, a: &[T]) {
-        assert_eq!(a.len(), self.m as usize * self.k as usize);
-
-        let m = self.m as i32;
-        let k = self.k as i32;
+    /// Panics if `input` has the wrong element count or `tensor` is too short.
+    pub fn pack_input(&self, tensor: &mut [i8], input: &[i8]) {
+        assert_eq!(input.len(), self.m as usize * self.k as usize);
+        let m = i32::from(self.m);
+        let k = i32::from(self.k);
         for mm in 1..=m {
             for kk in 1..=k {
-                let idx = feature_data(k, m, 1, 16, kk, mm, 1) as usize;
+                let dst = feature_data(m, 16, kk, mm);
                 let src = ((mm - 1) * k + (kk - 1)) as usize;
-                self.input.set_cpu(idx, a[src]);
+                tensor[dst] = input[src];
             }
         }
-        self.input.prepare_for_device(0..self.input.bytes_len());
     }
 
+    /// Packs kernel-major weights into a caller-supplied NPU tensor.
+    ///
+    /// # Panics
+    /// Panics if `weights` has the wrong element count or `tensor` is too short.
+    pub fn pack_weights(&self, tensor: &mut [i8], weights: &[i8]) {
+        assert_eq!(weights.len(), self.k as usize * self.n as usize);
+        let k = i32::from(self.k);
+        let n = i32::from(self.n);
+        for nn in 1..=n {
+            for kk in 1..=k {
+                let dst = weight_int8(k, nn, kk) as usize;
+                let src = ((nn - 1) * k + (kk - 1)) as usize;
+                tensor[dst] = weights[src];
+            }
+        }
+    }
+
+    /// Reads one signed 32-bit output from a caller-supplied CPU-visible tensor.
+    /// `m` and `n` are the one-based row and column.
+    pub fn output_at(&self, tensor: &[i32], m: u16, n: u16) -> Option<i32> {
+        if m == 0 || m > self.m || n == 0 || n > self.n {
+            return None;
+        }
+        tensor
+            .get(feature_data(self.m.into(), 4, n.into(), m.into()))
+            .copied()
+    }
+}
+
+impl OperationTrait for MatMul {
+    fn fill_regcmd(&self, regcmd: &mut [u64]) {
+        let mut cna_desc = NpuCnaDesc::default();
+        let mut core_desc = NpuCoreDesc::default();
+        let mut dpu_desc = NpuDpuDesc::default();
+
+        debug!(
+            "Generating matmul task: M={}, K={}, N={}",
+            self.m, self.k, self.n
+        );
+        cna_desc.conv_mode = DIRECT_CONVOLUTION;
+        cna_desc.in_precision = Precision::Int8 as u8;
+        cna_desc.proc_precision = Precision::Int8 as u8;
+
+        cna_desc.kernel_groups = 0;
+        cna_desc.feature_grains = self.m + 1;
+        cna_desc.conv_x_stride = 1;
+        cna_desc.conv_y_stride = 1;
+
+        cna_desc.datain_width = 1;
+        cna_desc.datain_height = self.m;
+        cna_desc.datain_channel = self.k;
+        cna_desc.dataout_width = 1;
+        cna_desc.dataout_height = self.m;
+        cna_desc.dataout_atomics = cna_desc.dataout_width as u32 * cna_desc.dataout_height as u32;
+
+        cna_desc.weight_width = 1;
+        cna_desc.weight_height = 1;
+        cna_desc.weight_kernels = self.n;
+        cna_desc.weight_bytes_per_kernel = cna_desc.weight_width as u32
+            * cna_desc.weight_height as u32
+            * cna_desc.datain_channel as u32
+            * size_of::<u8>() as u32;
+        cna_desc.weight_bytes = cna_desc.weight_bytes_per_kernel * cna_desc.weight_kernels as u32;
+
+        let fd_bytes = u32::from(self.m) * u32::from(self.k);
+        let fd_banks = fd_bytes.div_ceil(u32::from(NPU_CBUF_BANK_SIZE));
+        cna_desc.weight_bank = (u32::from(NPU_CBUF_BANKS) - fd_banks) as _;
+        cna_desc.data_bank = fd_banks as _;
+        cna_desc.data_entries = (cna_desc.datain_width * cna_desc.datain_channel) / 64;
+        cna_desc.data_entries = if (cna_desc.datain_width * cna_desc.datain_channel) % 64 == 0 {
+            cna_desc.data_entries
+        } else {
+            cna_desc.data_entries + 1
+        };
+        cna_desc.data_sign = 0x1;
+        cna_desc.cvt_type = 0x1;
+        cna_desc.cvt_bypass = 0x1;
+        cna_desc.cvt_scale0 = 0x1;
+        cna_desc.cvt_scale1 = 0x1;
+        cna_desc.cvt_scale2 = 0x1;
+        cna_desc.cvt_scale3 = 0x1;
+        cna_desc.fc_skip_en = 0;
+        cna_desc.data_offset = 0x0;
+        cna_desc.pad_left = 0;
+        cna_desc.pad_top = 0;
+        cna_desc.feature_base_addr = self.input;
+        cna_desc.weight_offset = 0;
+        cna_desc.weight_burst_len = 0xf;
+        cna_desc.data_burst_len = 0xf;
+        cna_desc.line_stride = cna_desc.datain_width as u32 * 4;
+        let mut surf_stride =
+            cna_desc.line_stride as i32 * ((cna_desc.datain_height as i32 / 4) - 1);
+        surf_stride = if surf_stride < 0 {
+            surf_stride + 1
+        } else {
+            surf_stride
+        };
+        cna_desc.surf_stride = surf_stride;
+        cna_desc.dma_width = cna_desc.datain_width;
+        cna_desc.dma_height = cna_desc.datain_height;
+        cna_desc.dma_channel = cna_desc.datain_channel;
+        cna_desc.decompress_addr0 = self.weight;
+
+        core_desc.proc_precision = Precision::Int8 as u8;
+        core_desc.qd_en = 0;
+        core_desc.dataout_height = cna_desc.dataout_height - 1;
+        core_desc.dataout_width = cna_desc.dataout_width - 1;
+        core_desc.dataout_channel = cna_desc.weight_kernels - 1;
+
+        dpu_desc.burst_len = 0xf;
+        dpu_desc.conv_mode = DIRECT_CONVOLUTION;
+        dpu_desc.output_mode = 0x2;
+        dpu_desc.flying_mode = 0x0;
+        dpu_desc.out_precision = Precision::Int32 as u8;
+        dpu_desc.in_precision = Precision::Int8 as u8;
+        dpu_desc.proc_precision = Precision::Int8 as u8;
+        dpu_desc.dst_base_addr = self.output;
+        dpu_desc.dst_surf_stride = cna_desc.dataout_height as u32 * cna_desc.dataout_width as u32;
+        dpu_desc.width = core_desc.dataout_width;
+        dpu_desc.height = core_desc.dataout_height;
+        dpu_desc.channel = core_desc.dataout_channel;
+        dpu_desc.bs_bypass = 1;
+        dpu_desc.bs_alu_bypass = 1;
+        dpu_desc.bs_mul_bypass = 1;
+        dpu_desc.bs_relu_bypass = 1;
+        dpu_desc.bn_bypass = 1;
+        dpu_desc.bn_alu_bypass = 1;
+        dpu_desc.bn_mul_bypass = 1;
+        dpu_desc.bn_relu_bypass = 1;
+        dpu_desc.ew_bypass = 1;
+        dpu_desc.ew_op_bypass = 1;
+        dpu_desc.ew_lut_bypass = 1;
+        dpu_desc.ew_op_cvt_bypass = 1;
+        dpu_desc.ew_relu_bypass = 1;
+        dpu_desc.fp32tofp16_en = 0;
+        dpu_desc.out_cvt_scale = 1;
+        dpu_desc.size_e_2 = 7;
+        dpu_desc.size_e_1 = 7;
+        dpu_desc.size_e_0 = 7;
+        dpu_desc.od_bypass = 1;
+        dpu_desc.width_wdma = core_desc.dataout_width;
+        dpu_desc.height_wdma = core_desc.dataout_height;
+        dpu_desc.channel_wdma = core_desc.dataout_channel;
+        dpu_desc.surf_add = dpu_desc.dst_surf_stride * 8;
+
+        self.gen_matul(regcmd, &cna_desc, &core_desc, &dpu_desc);
+    }
+}
+
+impl MatMul {
     fn gen_matul(
         &self,
         reg_cmds: &mut [u64],
@@ -272,208 +423,10 @@ impl<T: Sized + Copy, O: Sized + Copy> MatMul<T, O> {
     }
 }
 
-impl OperationTrait for MatMul<i8, i32> {
-    fn fill_regcmd(&self, regcmd: &mut [u64]) {
-        let mut cna_desc = NpuCnaDesc::default();
-        let mut core_desc = NpuCoreDesc::default();
-        let mut dpu_desc = NpuDpuDesc::default();
-
-        debug!(
-            "Generating matmul task: M={}, K={}, N={}",
-            self.m, self.k, self.n
-        );
-        debug!(
-            "Input feature address: {:#x}",
-            self.input.dma_addr().as_u64()
-        );
-        debug!("Weight address: {:#x}", self.weight.dma_addr().as_u64());
-        debug!("Output address: {:#x}", self.output.dma_addr().as_u64());
-
-        cna_desc.conv_mode = DIRECT_CONVOLUTION;
-        cna_desc.in_precision = Precision::Int8 as u8;
-        cna_desc.proc_precision = Precision::Int8 as u8;
-
-        cna_desc.kernel_groups = 0;
-        cna_desc.feature_grains = self.m + 1;
-        cna_desc.conv_x_stride = 1;
-        cna_desc.conv_y_stride = 1;
-
-        cna_desc.datain_width = 1;
-        cna_desc.datain_height = self.m;
-        cna_desc.datain_channel = self.k;
-        cna_desc.dataout_width = 1;
-        cna_desc.dataout_height = self.m;
-        cna_desc.dataout_atomics = cna_desc.dataout_width as u32 * cna_desc.dataout_height as u32;
-
-        cna_desc.weight_width = 1;
-        cna_desc.weight_height = 1;
-        cna_desc.weight_kernels = self.n;
-        cna_desc.weight_bytes_per_kernel = cna_desc.weight_width as u32
-            * cna_desc.weight_height as u32
-            * cna_desc.datain_channel as u32
-            * size_of::<u8>() as u32;
-        cna_desc.weight_bytes = cna_desc.weight_bytes_per_kernel * cna_desc.weight_kernels as u32;
-
-        let fd_bytes = cna_desc.datain_width
-            * cna_desc.datain_height
-            * cna_desc.datain_channel
-            * size_of::<u8>() as u16;
-        let mut fd_banks = fd_bytes / NPU_CBUF_BANK_SIZE;
-        fd_banks = if fd_bytes.is_multiple_of(NPU_CBUF_BANK_SIZE) {
-            fd_banks
-        } else {
-            fd_banks + 1
-        };
-        let weight_banks = if fd_banks > NPU_CBUF_BANKS - 1 {
-            panic!("Input feature data size exceed cbuf size");
-        } else if cna_desc.weight_bytes_per_kernel <= NPU_CBUF_BANK_SIZE as u32 {
-            NPU_CBUF_BANKS as u32 - fd_banks as u32
-        } else {
-            panic!("Weight data size exceed cbuf size");
-        };
-
-        cna_desc.weight_bank = weight_banks as _;
-        cna_desc.data_bank = fd_banks as _;
-        cna_desc.data_entries = (cna_desc.datain_width * cna_desc.datain_channel) / 64;
-        cna_desc.data_entries = if (cna_desc.datain_width * cna_desc.datain_channel) % 64 == 0 {
-            cna_desc.data_entries
-        } else {
-            cna_desc.data_entries + 1
-        };
-        cna_desc.data_sign = 0x1;
-        cna_desc.cvt_type = 0x1;
-        cna_desc.cvt_bypass = 0x1;
-        cna_desc.cvt_scale0 = 0x1;
-        cna_desc.cvt_scale1 = 0x1;
-        cna_desc.cvt_scale2 = 0x1;
-        cna_desc.cvt_scale3 = 0x1;
-        cna_desc.fc_skip_en = 0;
-        cna_desc.data_offset = 0x0;
-        cna_desc.pad_left = 0;
-        cna_desc.pad_top = 0;
-        cna_desc.feature_base_addr = self.input.dma_addr().as_u64() as u32;
-        cna_desc.weight_offset = 0;
-        cna_desc.weight_burst_len = 0xf;
-        cna_desc.data_burst_len = 0xf;
-        cna_desc.line_stride = cna_desc.datain_width as u32 * 4;
-        let mut surf_stride =
-            cna_desc.line_stride as i32 * ((cna_desc.datain_height as i32 / 4) - 1);
-        surf_stride = if surf_stride < 0 {
-            surf_stride + 1
-        } else {
-            surf_stride
-        };
-        cna_desc.surf_stride = surf_stride;
-        cna_desc.dma_width = cna_desc.datain_width;
-        cna_desc.dma_height = cna_desc.datain_height;
-        cna_desc.dma_channel = cna_desc.datain_channel;
-        cna_desc.decompress_addr0 = self.weight.dma_addr().as_u64() as _;
-
-        core_desc.proc_precision = Precision::Int8 as u8;
-        core_desc.qd_en = 0;
-        core_desc.dataout_height = cna_desc.dataout_height - 1;
-        core_desc.dataout_width = cna_desc.dataout_width - 1;
-        core_desc.dataout_channel = cna_desc.weight_kernels - 1;
-
-        dpu_desc.burst_len = 0xf;
-        dpu_desc.conv_mode = DIRECT_CONVOLUTION;
-        dpu_desc.output_mode = 0x2;
-        dpu_desc.flying_mode = 0x0;
-        dpu_desc.out_precision = Precision::Int32 as u8;
-        dpu_desc.in_precision = Precision::Int8 as u8;
-        dpu_desc.proc_precision = Precision::Int8 as u8;
-        dpu_desc.dst_base_addr = self.output.dma_addr().as_u64() as _;
-        dpu_desc.dst_surf_stride = cna_desc.dataout_height as u32 * cna_desc.dataout_width as u32;
-        dpu_desc.width = core_desc.dataout_width;
-        dpu_desc.height = core_desc.dataout_height;
-        dpu_desc.channel = core_desc.dataout_channel;
-        dpu_desc.bs_bypass = 1;
-        dpu_desc.bs_alu_bypass = 1;
-        dpu_desc.bs_mul_bypass = 1;
-        dpu_desc.bs_relu_bypass = 1;
-        dpu_desc.bn_bypass = 1;
-        dpu_desc.bn_alu_bypass = 1;
-        dpu_desc.bn_mul_bypass = 1;
-        dpu_desc.bn_relu_bypass = 1;
-        dpu_desc.ew_bypass = 1;
-        dpu_desc.ew_op_bypass = 1;
-        dpu_desc.ew_lut_bypass = 1;
-        dpu_desc.ew_op_cvt_bypass = 1;
-        dpu_desc.ew_relu_bypass = 1;
-        dpu_desc.fp32tofp16_en = 0;
-        dpu_desc.out_cvt_scale = 1;
-        dpu_desc.size_e_2 = 7;
-        dpu_desc.size_e_1 = 7;
-        dpu_desc.size_e_0 = 7;
-        dpu_desc.od_bypass = 1;
-        dpu_desc.width_wdma = core_desc.dataout_width;
-        dpu_desc.height_wdma = core_desc.dataout_height;
-        dpu_desc.channel_wdma = core_desc.dataout_channel;
-        dpu_desc.surf_add = dpu_desc.dst_surf_stride * 8;
-
-        self.gen_matul(regcmd, &cna_desc, &core_desc, &dpu_desc);
-    }
-}
-
-impl MatMul<i8, i32> {
-    /// Creates a signed 8-bit matrix multiplication with signed 32-bit output.
-    pub fn new_i8(dma: &DeviceDma, m: usize, k: usize, n: usize) -> Operation {
-        Operation::MatMulu8(MatMul::<i8, i32>::new(dma, m, k, n))
-    }
-
-    /// Loads a row-major `k x n` signed 8-bit weight matrix into device layout.
-    ///
-    /// The weights are repacked into the layout expected by the NPU command and
-    /// flushed for device access.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `b.len()` is not exactly `k * n`.
-    pub fn set_b(&mut self, b: &[i8]) {
-        assert_eq!(b.len(), self.k as usize * self.n as usize);
-
-        let k = self.k as i32;
-        let n = self.n as i32;
-        for nn in 1..=n {
-            for kk in 1..=k {
-                let idx = weight_int8(k, nn, kk) as usize;
-                let src = ((nn - 1) * k + (kk - 1)) as usize;
-                self.weight.set_cpu(idx, b[src]);
-            }
-        }
-        self.weight.prepare_for_device(0..self.weight.bytes_len());
-    }
-
-    /// Reads one signed 32-bit output at one-based row `m` and column `n`.
-    ///
-    /// Callers must keep `m` within `1..=M` and `n` within `1..=N`.
-    pub fn get_output(&self, m: usize, n: usize) -> i32 {
-        self.output.read_from_device(self.output.len(), |output| {
-            output[feature_data(self.n as _, self.m as _, 1, 4, n as _, m as _, 1) as usize]
-        })
-    }
-
-    /// Completes DMA synchronization and returns the full CPU-visible output.
-    pub fn output_buffer(&self) -> &[i32] {
-        self.output.complete_for_cpu(0..self.output.bytes_len());
-        self.output.as_slice_cpu()
-    }
-}
-
-fn feature_data(
-    _channel: i32,
-    height: i32,
-    width: i32,
-    channel_group: i32,
-    c: i32,
-    h: i32,
-    w: i32,
-) -> i32 {
+fn feature_data(height: i32, channel_group: i32, c: i32, h: i32) -> usize {
     let plane = (c - 1) / channel_group;
-    let src_offset = plane * height * width * channel_group;
     let channel_offset = (c - 1) % channel_group;
-
-    src_offset + channel_group * ((h - 1) * width + (w - 1)) + channel_offset
+    (plane * height * channel_group + channel_group * (h - 1) + channel_offset) as usize
 }
 
 fn weight_int8(channel: i32, kernel: i32, c: i32) -> i32 {
@@ -482,4 +435,32 @@ fn weight_int8(channel: i32, kernel: i32, c: i32) -> i32 {
     let mut dst = (channel_page * 32) * 32 + (kernel_page * 32 * channel);
     dst += (c - 1) % 32 + ((kernel - 1) % 32) * 32;
     dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matmul_encodes_caller_device_addresses_without_truncation() {
+        let addresses = [0x1020_3040u32, 0x5060_7080, 0x90a0_b0c0];
+        let [input, weight, output] = addresses.map(|addr| DmaAddr::from(u64::from(addr)));
+        let op = MatMul::new_i8(2, 32, 16, input, weight, output).unwrap();
+        let mut commands = [0u64; 112];
+        op.fill_regcmd(&mut commands);
+
+        let registers = [CNA_FEATURE_DATA_ADDR, CNA_DCOMP_ADDR0, DPU_DST_BASE_ADD];
+        for (register, expected) in registers.into_iter().zip(addresses) {
+            let command = commands
+                .iter()
+                .find(|&&word| word as u16 == register as u16)
+                .unwrap();
+            assert_eq!((command >> 16) as u32, expected);
+        }
+
+        assert!(matches!(
+            MatMul::new_i8(2, 32, 16, DmaAddr::from(1u64 << 32), weight, output),
+            Err(RknpuError::InvalidParameter)
+        ));
+    }
 }

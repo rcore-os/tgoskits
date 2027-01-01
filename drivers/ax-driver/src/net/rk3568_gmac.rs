@@ -256,11 +256,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             reg.address
         ))
     })?;
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(info),
-        dma_api::DmaConstraints::new(u64::MAX),
-    ));
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u64::MAX))?;
     let init_start_ns = axklib::time::monotonic_nanos();
     let device = Dwmac::new(
         mmio_addr,

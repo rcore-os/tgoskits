@@ -63,6 +63,7 @@ nvme-driver
 dwmac
 pcie
 realtek-rtl8125
+rockchip-iommu
 rockchip-jpeg
 rockchip-npu
 rockchip-pwm

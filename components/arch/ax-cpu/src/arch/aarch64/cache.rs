@@ -30,21 +30,49 @@ pub unsafe fn maintain_dcache_to_poc(
     if range.is_empty() {
         return;
     }
-    range.for_each_line(dcache_line_size_from_ctr(), |line| {
-        // SAFETY: the caller retains every complete intersected line and the
-        // checked range iterator cannot wrap into an unrelated address region.
-        unsafe {
-            match operation {
-                DataCacheOperation::Clean => core::arch::asm!("dc cvac, {}", in(reg) line),
-                DataCacheOperation::Invalidate => core::arch::asm!("dc ivac, {}", in(reg) line),
-                DataCacheOperation::CleanInvalidate => {
-                    core::arch::asm!("dc civac, {}", in(reg) line)
+    let line_size = dcache_line_size_from_ctr();
+    if operation == DataCacheOperation::Invalidate {
+        // Clean-invalidate unaligned edge lines so adjacent dirty bytes sharing
+        // those cache lines are preserved; invalidate aligned interior lines only.
+        for region in range.plan_invalidate(line_size).into_iter().flatten() {
+            let line_op = match region.action {
+                crate::cache::InvalidateAction::Invalidate => DataCacheOperation::Invalidate,
+                crate::cache::InvalidateAction::CleanInvalidate => {
+                    DataCacheOperation::CleanInvalidate
                 }
-            }
+            };
+            let Ok(sub) = crate::cache::CacheRange::new(
+                crate::VirtAddr::from_usize(region.start),
+                region.len,
+            ) else {
+                continue;
+            };
+            sub.for_each_line(line_size, |line| {
+                // SAFETY: `region` stays within the caller-owned range and
+                // every edge line is clean-invalidated rather than discarded.
+                unsafe { maintain_dcache_line(line_op, line) };
+            });
         }
-    });
+    } else {
+        range.for_each_line(line_size, |line| {
+            // SAFETY: the caller retains every complete intersected line and the
+            // checked range iterator cannot wrap into an unrelated address region.
+            unsafe { maintain_dcache_line(operation, line) };
+        });
+    }
     // SAFETY: complete the cache operations before returning ownership.
     unsafe { core::arch::asm!("dsb sy; isb", options(nostack)) };
+}
+
+unsafe fn maintain_dcache_line(operation: DataCacheOperation, line: usize) {
+    // SAFETY: caller ensures `line` is mapped, owned, and valid for `operation`.
+    unsafe {
+        match operation {
+            DataCacheOperation::Clean => core::arch::asm!("dc cvac, {}", in(reg) line),
+            DataCacheOperation::Invalidate => core::arch::asm!("dc ivac, {}", in(reg) line),
+            DataCacheOperation::CleanInvalidate => core::arch::asm!("dc civac, {}", in(reg) line),
+        }
+    }
 }
 
 /// Cleans the checked range to the point of unification and completes the writes.

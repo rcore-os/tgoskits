@@ -310,101 +310,24 @@ impl<T: Transport + 'static> VsockPollIrqControl for VirtIoVsockIrqControl<T> {
 
 #[cfg(test)]
 mod tests {
-    use virtio_drivers::Error as VirtIoError;
-
     use super::*;
+    use crate::virtio::tests::TestTransport;
 
-    #[derive(Default)]
-    struct TestTransport {
-        interrupt: InterruptStatus,
-        status: DeviceStatus,
-    }
-
-    impl TestTransport {
-        fn publish_queue_interrupt(&mut self) {
-            self.interrupt |= InterruptStatus::QUEUE_INTERRUPT;
-        }
-    }
-
-    impl Transport for TestTransport {
-        fn device_type(&self) -> DeviceType {
-            DeviceType::Socket
-        }
-
-        fn read_device_features(&mut self) -> u64 {
-            0
-        }
-
-        fn write_driver_features(&mut self, _driver_features: u64) {}
-
-        fn max_queue_size(&mut self, _queue: u16) -> u32 {
-            256
-        }
-
-        fn notify(&mut self, _queue: u16) {}
-
-        fn get_status(&self) -> DeviceStatus {
-            self.status
-        }
-
-        fn set_status(&mut self, status: DeviceStatus) {
-            self.status = status;
-        }
-
-        fn set_guest_page_size(&mut self, _guest_page_size: u32) {}
-
-        fn requires_legacy_layout(&self) -> bool {
-            false
-        }
-
-        fn queue_set(
-            &mut self,
-            _queue: u16,
-            _size: u32,
-            _descriptors: PhysAddr,
-            _driver_area: PhysAddr,
-            _device_area: PhysAddr,
-        ) {
-        }
-
-        fn queue_unset(&mut self, _queue: u16) {}
-
-        fn queue_used(&mut self, _queue: u16) -> bool {
-            false
-        }
-
-        fn ack_interrupt(&mut self) -> InterruptStatus {
-            core::mem::take(&mut self.interrupt)
-        }
-
-        fn read_config_generation(&self) -> u32 {
-            0
-        }
-
-        fn read_config_space<U: FromBytes + IntoBytes>(&self, _offset: usize) -> VirtIoResult<U> {
-            Err(VirtIoError::Unsupported)
-        }
-
-        fn write_config_space<U: IntoBytes + Immutable>(
-            &mut self,
-            _offset: usize,
-            _value: U,
-        ) -> VirtIoResult<()> {
-            Err(VirtIoError::Unsupported)
-        }
+    fn publish_queue_interrupt(transport: &mut TestTransport) {
+        transport.interrupt |= InterruptStatus::QUEUE_INTERRUPT;
     }
 
     #[test]
     fn hard_irq_and_worker_recheck_close_every_wakeup_window() {
-        let cell = VsockTransportCell::new(TestTransport::default());
+        let cell = VsockTransportCell::new(TestTransport::new(DeviceType::Socket, false, 0));
 
-        cell.with_task(TestTransport::publish_queue_interrupt);
+        cell.with_task(publish_queue_interrupt);
         assert_eq!(cell.handle_irq(), VsockHardIrqResult::Schedule);
         cell.quiesce();
         assert_eq!(cell.rearm_and_check(), VsockRearmResult::Idle);
 
         cell.quiesce();
-        cell.with_task(TestTransport::publish_queue_interrupt);
+        cell.with_task(publish_queue_interrupt);
         assert_eq!(cell.handle_irq(), VsockHardIrqResult::Handled);
         assert_eq!(cell.rearm_and_check(), VsockRearmResult::WorkPending);
         assert_eq!(cell.rearm_and_check(), VsockRearmResult::Idle);

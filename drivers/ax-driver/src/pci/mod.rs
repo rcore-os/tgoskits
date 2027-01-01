@@ -5,44 +5,17 @@ use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 use dma_api::DeviceDma;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
-use dma_api::DmaCoherency;
 #[cfg(feature = "arm-smmu-v3")]
-use dma_api::DmaOp;
+use dma_api::DmaBinding;
+#[cfg(feature = "arm-smmu-v3")]
+use dma_api::DmaCoherency;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 use rdrive::probe::pci::ProbePci;
 #[cfg(virtio_dev)]
 use rdrive::probe::pci::{Endpoint, EndpointRc};
@@ -68,20 +41,9 @@ use crate::BindingIrq;
 use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 mod endpoint_dma;
 mod fdt;
-#[cfg(feature = "arm-smmu-v3")]
-mod iommu_dma;
 #[cfg(feature = "ivshmem-pci")]
 pub mod ivshmem;
 /// PCI MSI and MSI-X target discovery and vector allocation leases.
@@ -92,9 +54,10 @@ mod smmu;
 mod testdev;
 pub(crate) use acpi::acpi_irq_for_endpoint;
 pub(crate) use fdt::fdt_irq_for_endpoint;
-#[cfg(feature = "iommu-dma-test")]
-pub use iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
 pub use msi::{PciIrqLease, PciMsiTarget, PciMsixAllocation};
+
+#[cfg(feature = "iommu-dma-test")]
+pub use crate::iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
 
 const MAX_PCIE_LEGACY_IRQS: usize = 8;
 #[cfg(virtio_dev)]
@@ -107,16 +70,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 }
 const PCI_INTX_LINES: usize = 4;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
@@ -129,17 +83,7 @@ pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDm
             info.address
         )));
     }
-    // A firmware view that proves this requester's own windows binds them. A view
-    // that proves nothing keeps the existing binding below, and a view that
-    // contradicts itself is an error instead of a silent fallback.
-    if let Some(dma) = endpoint_dma::direct_dma(probe.route(), info, dma_mask)? {
-        return Ok(dma);
-    }
-    Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        dma_coherency(info),
-        dma_api::DmaConstraints::new(dma_mask),
-    )))
+    endpoint_dma::direct_dma(probe.route(), info, dma_mask)
 }
 
 /// One published DMA binding of a translated PCI requester.
@@ -155,7 +99,7 @@ struct PciRequesterDma {
     /// Domain instance that owns this requester's translations.
     domain: Arc<dyn rdif_iommu::IommuDomain>,
     /// IOVA allocator and mapping backend shared inside the requester.
-    backend: Arc<iommu_dma::IommuDma>,
+    backend: Arc<crate::iommu_dma::IommuDma>,
     /// First published capability; every later request derives from it.
     capability: DeviceDma,
 }
@@ -236,11 +180,11 @@ static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
 #[cfg(feature = "arm-smmu-v3")]
 fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
     let address = info.address;
-    if info.iommu.is_none() {
-        return Err(OnProbeError::other(format!(
+    let route = info.iommu.ok_or_else(|| {
+        OnProbeError::other(format!(
             "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
-        )));
-    }
+        ))
+    })?;
     // Resolve the live binding before taking the record lock, so revalidating a
     // published record never nests another registry lookup inside it.
     let domain = bound_domain(address)?;
@@ -249,7 +193,7 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         binding.verify(info, &domain)?;
         return Ok(binding.clone());
     }
-    let backend = Arc::new(iommu_dma::IommuDma::new(
+    let backend = Arc::new(crate::iommu_dma::IommuDma::new(
         domain.clone(),
         dma_coherency(info),
     ));
@@ -257,7 +201,7 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         .device(dma_api::DmaDeviceInfo::new(
             backend.domain_id(),
             dma_coherency(info),
-            dma_api::DmaConstraints::new(u64::MAX),
+            dma_api::DmaConstraints::new(route.dma_mask),
         ))
         .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))?;
     let binding = Arc::new(PciRequesterDma {
@@ -272,7 +216,9 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
 
 /// Shares the IOVA backend of `info` with its MSI-X doorbell mappings.
 #[cfg(feature = "arm-smmu-v3")]
-pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
+pub(crate) fn iommu_backend(
+    info: PciInfo,
+) -> Result<Arc<crate::iommu_dma::IommuDma>, OnProbeError> {
     Ok(requester_dma(info)?.backend.clone())
 }
 
@@ -321,16 +267,7 @@ pub struct DirectBindingFacts {
 
 /// Lists the immutable facts of the PCI requesters bound from their own tagged
 /// root `dma-ranges`.
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
     endpoint_dma::published_bindings()
 }
@@ -341,19 +278,7 @@ pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
 /// names the address it handed out. This is the in-kernel test seam for the window
 /// scope: the request runs inside the owner, the capability is never returned, and
 /// the probe-free caller only learns the verdict.
-#[cfg(all(
-    feature = "pci-direct-dma-test",
-    any(
-        all(feature = "net", feature = "pci"),
-        feature = "ahci",
-        feature = "arm-smmu-v3",
-        feature = "intel-hda",
-        feature = "intel-net",
-        feature = "nvme",
-        feature = "realtek-rtl8125",
-        feature = "xhci-pci",
-    )
-))]
+#[cfg(all(feature = "pci-direct-dma-test", pci_dma))]
 pub fn require_direct_window_refusal(
     address: PciAddress,
     dma_mask: u64,
@@ -405,16 +330,7 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 #[cfg(feature = "arm-smmu-v3")]
 pub use testdev::iommu_testdev_endpoint;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(feature = "arm-smmu-v3")]
 pub(crate) const fn dma_coherency(info: PciInfo) -> DmaCoherency {
     if info.dma_coherent {
         DmaCoherency::Coherent
@@ -454,6 +370,7 @@ impl LegacyIrq {
 
 #[derive(Clone)]
 struct LegacyIrqRoute {
+    segment: u16,
     bus_start: u8,
     bus_end: u8,
     irqs: ArrayVec<LegacyIrq, PCI_INTX_LINES>,
@@ -465,10 +382,15 @@ impl LegacyIrqRoute {
         for irq in irq_list.iter().take(PCI_INTX_LINES) {
             irqs.push(LegacyIrq::try_legacy(*irq)?).ok()?;
         }
-        Self::from_legacy_irqs(bus_start, bus_end, &irqs)
+        Self::from_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn from_legacy_irqs(bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> Option<Self> {
+    fn from_legacy_irqs(
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> Option<Self> {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
         if irq_count == 0 {
             return None;
@@ -479,6 +401,7 @@ impl LegacyIrqRoute {
             irqs.push(irq.clone()).ok()?;
         }
         Some(Self {
+            segment,
             bus_start,
             bus_end,
             irqs,
@@ -495,19 +418,27 @@ impl LegacyIrqRoute {
                 return false;
             }
         }
-        self.matches_legacy_irqs(bus_start, bus_end, &irqs)
+        self.matches_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn matches_legacy_irqs(&self, bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> bool {
+    fn matches_legacy_irqs(
+        &self,
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> bool {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
-        self.bus_start == bus_start
+        self.segment == segment
+            && self.bus_start == bus_start
             && self.bus_end == bus_end
             && self.irqs.len() == irq_count
             && self.irqs.iter().eq(irq_list[..irq_count].iter())
     }
     fn native_binding_for(&self, info: PciInfo) -> Option<BindingIrq> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -527,7 +458,8 @@ impl LegacyIrqRoute {
 
     fn irq_for(&self, info: PciInfo) -> Option<usize> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -1496,24 +1428,36 @@ pub fn register_native_legacy_irq_route(
     irq: BindingIrq,
     raw_irq: Option<usize>,
 ) {
+    register_segment_legacy_irq_route(0, bus_start, bus_end, irq, raw_irq);
+}
+
+fn register_segment_legacy_irq_route(
+    segment: u16,
+    bus_start: u8,
+    bus_end: u8,
+    irq: BindingIrq,
+    raw_irq: Option<usize>,
+) {
     let irq = LegacyIrq::native(irq, raw_irq);
     let Some(route) =
-        LegacyIrqRoute::from_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq))
+        LegacyIrqRoute::from_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
     else {
         return;
     };
 
     let mut routes = raw_lock(&LEGACY_IRQ_ROUTES);
-    if routes
-        .iter()
-        .any(|route| route.matches_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq)))
-    {
+    if routes.iter().any(|route| {
+        route.matches_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
+    }) {
         return;
     }
     if routes.push(route).is_err() {
         log::warn!("too many PCIe native legacy IRQ routes; dropping IRQ {irq:?}");
     } else {
-        log::info!("PCIe native legacy IRQ route: logical bus {bus_start}..={bus_end} -> {irq:?}");
+        log::info!(
+            "PCIe native legacy IRQ route: segment {segment}, bus {bus_start}..={bus_end} -> \
+             {irq:?}"
+        );
     }
 }
 
@@ -1598,6 +1542,30 @@ fn take_virtio_transport_with_intx_policy(
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
     let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected)?;
+    open_virtio_transport(bdf, config_access, mask_intx_after_match)
+}
+
+/// Only the network driver constructs its queues from the already attached
+/// requester and negotiates ACCESS_PLATFORM before allocating DMA memory.
+/// VirtIoHalImpl maps the BAR here, but does not allocate the network queues.
+#[cfg(feature = "virtio-net")]
+pub(crate) fn take_virtio_net_transport(
+    endpoint: &mut EndpointRc,
+) -> Result<impl Transport + 'static, OnProbeError> {
+    if virtio_endpoint_type(endpoint) != Some(DeviceType::Network) {
+        return Err(OnProbeError::NotMatch);
+    }
+    let bdf = as_device_function(endpoint.address());
+    let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
+    open_virtio_transport(bdf, config_access, false).map(|(transport, _)| transport)
+}
+
+#[cfg(virtio_dev)]
+fn open_virtio_transport(
+    bdf: DeviceFunction,
+    config_access: EndpointConfigAccess,
+    mask_intx_after_match: bool,
+) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
     config_access.update_command(|mut command| {
         command.insert(
             CommandRegister::IO_ENABLE

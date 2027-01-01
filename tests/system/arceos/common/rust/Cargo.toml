@@ -96,10 +96,13 @@ nvme-qemu = [
     "dep:ax-block",
 ]
 iommu-dma = [
+    "dep:ax-fs-ng",
+    "dep:ax-block",
     "ax-std",
     "ax-driver/nvme",
     "ax-driver/arm-smmu-v3",
     "ax-driver/iommu-dma-test",
+    "dep:ax-mm",
     "ax-std/alloc",
     "ax-std/fatfs",
     "dep:dma-api",

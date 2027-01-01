@@ -5,8 +5,8 @@ use alloc::{
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+    DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 
 use super::*;
@@ -14,7 +14,7 @@ use crate::Config;
 
 struct TestDmaOp;
 
-impl DmaOp for TestDmaOp {
+unsafe impl DmaAllocation for TestDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -23,35 +23,35 @@ impl DmaOp for TestDmaOp {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: `layout` is valid and the returned allocation is owned by the test DMA handle.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         // SAFETY: `ptr` names the allocation above for exactly `layout` bytes in this direct domain.
-        Some(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: the DMA contract returns the same live allocation and layout produced above.
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: coherent test allocations use the same ownership contract as contiguous ones.
         unsafe { self.alloc_contiguous(constraints, layout) }
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: `handle` was allocated by the matching coherent allocation method.
-        unsafe { self.dealloc_contiguous(handle) };
-        Ok(())
+        unsafe { self.dealloc_contiguous(handle) }
     }
+}
 
+unsafe impl DmaStreaming for TestDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -68,8 +68,14 @@ impl DmaOp for TestDmaOp {
         )
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 }
+
+impl DmaBinding for TestDmaOp {}
+
+impl DmaCache for TestDmaOp {}
 
 fn test_dma() -> DeviceDma {
     static OP: TestDmaOp = TestDmaOp;

@@ -114,7 +114,9 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
 fn setup_error(error: crate::Error) -> Error {
     match error {
         crate::Error::Dma(dma_api::DmaError::NoMemory) => Error::NoMemory,
-        crate::Error::DmaAddress | crate::Error::Unsupported => Error::Unsupported,
+        crate::Error::Dma(dma_api::DmaError::Unsupported(_))
+        | crate::Error::DmaAddress
+        | crate::Error::Unsupported => Error::Unsupported,
         _ => Error::Device,
     }
 }

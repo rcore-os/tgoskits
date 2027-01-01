@@ -1,14 +1,6 @@
 extern crate alloc;
 
 use crab_usb::{EventHandler, USBHost, usb_if::Speed};
-#[cfg(any(
-    test,
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
-))]
-use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
@@ -67,20 +59,6 @@ mod runtime {
     feature = "xhci-pci"
 ))]
 pub(crate) use runtime::usb_runtime;
-
-#[cfg(any(
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
-))]
-pub(crate) fn usb_device_dma(coherency: DmaCoherency) -> DeviceDma {
-    axklib::dma::device(DmaDeviceInfo::new(
-        DmaDomainId::Direct,
-        coherency,
-        DmaConstraints::new(u64::MAX),
-    ))
-}
 
 /// Registered USB host controller and its interrupt binding.
 pub struct PlatformUsbHost {
@@ -372,13 +350,17 @@ mod tests {
     use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use crab_usb::{Dwc2HostParams, Dwc2NewParams, USBHost, usb_if::Speed};
-    use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp};
+    use dma_api::{
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
+    };
 
     use super::*;
 
     struct TestUsbKernel;
 
-    impl DmaOp for TestUsbKernel {
+    unsafe impl DmaAllocation for TestUsbKernel {
         fn page_size(&self) -> usize {
             4096
         }
@@ -387,24 +369,28 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
+        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestUsbKernel {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -415,8 +401,14 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for TestUsbKernel {}
+
+    impl DmaCache for TestUsbKernel {}
 
     impl crab_usb::KernelOp for TestUsbKernel {
         fn delay(&self, _duration: core::time::Duration) {}

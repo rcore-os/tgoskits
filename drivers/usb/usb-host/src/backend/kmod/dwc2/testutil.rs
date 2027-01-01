@@ -20,8 +20,8 @@ use core::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    CacheOps, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 
 use super::{
@@ -34,7 +34,7 @@ pub struct TestKernel;
 
 static TEST_DMA_ADDR: AtomicU64 = AtomicU64::new(0x1000);
 
-impl DmaOp for TestKernel {
+unsafe impl DmaAllocation for TestKernel {
     fn page_size(&self) -> usize {
         4096
     }
@@ -43,29 +43,29 @@ impl DmaOp for TestKernel {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: The test kernel models contiguous DMA with the same
         // heap-backed allocation used for coherent DMA below.
         unsafe { self.alloc_coherent(constraints, layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: Handles returned by `alloc_contiguous` are created by
         // `alloc_coherent`, so they must be released through the same mock
         // deallocation path.
-        unsafe { self.dealloc_coherent(handle) }.expect("test coherent DMA release must succeed")
+        unsafe { self.dealloc_coherent(handle) }
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: Unit tests request valid `Layout` values. The returned
         // pointer is either null or points to a heap allocation owned by the
         // DMA handle until `dealloc_coherent` consumes it.
         let ptr = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr)?;
+        let ptr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
         let align = constraints.align.max(layout.align()).max(1) as u64;
         let size = layout.size().max(1) as u64;
         let current = TEST_DMA_ADDR.fetch_add(size + align, AtomicOrdering::Relaxed);
@@ -73,7 +73,7 @@ impl DmaOp for TestKernel {
         // SAFETY: `ptr` and `layout` describe the allocation above, and
         // `dma_addr` is a deterministic fake bus address used only by unit
         // tests that never reaches real hardware.
-        Some(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, dma_addr.into(), layout) })
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
@@ -83,7 +83,9 @@ impl DmaOp for TestKernel {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+unsafe impl DmaStreaming for TestKernel {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -98,7 +100,25 @@ impl DmaOp for TestKernel {
         Ok(unsafe { DmaMapHandle::new(addr, (addr.as_ptr() as u64).into(), layout, None) })
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
+
+impl DmaBinding for TestKernel {}
+
+impl DmaCache for TestKernel {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(self)
+    }
+}
+
+// Host unit tests model a non-coherent DWC2 controller on unified host memory
+// without issuing hardware DMA, so simulated cache maintenance is a no-op.
+impl CacheOps for TestKernel {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
 }
 
 impl KernelOp for TestKernel {

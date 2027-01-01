@@ -206,7 +206,7 @@ resvg = { version = "0.45", default-features = false }
 embedded-graphics = { version = "0.8.2", default-features = false }
 kvm-uapi = { version = "0.1", path = "drivers/interface/kvm-uapi" }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
-ax-driver = { version = "0.18", path = "drivers/ax-driver" }
+ax-driver = { version = "0.19", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
@@ -227,7 +227,7 @@ ax-log = { version = "0.6", path = "components/diagnostics/ax-log" }
 ax-memory-addr = { version = "0.7", path = "components/memory/memory_addr" }
 ax-memory-set = { version = "0.8", path = "components/memory/memory_set" }
 axpanic = { version = "0.1", path = "components/diagnostics/axpanic" }
-ax-mm = { version = "0.8", path = "components/memory/ax-mm" }
+ax-mm = { version = "0.9", path = "components/memory/ax-mm" }
 ax-net = { version = "0.13", path = "components/net/ax-net" }
 ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
 ax-percpu-macros = { version = "0.4", path = "components/sync/percpu/percpu_macros" }
@@ -290,7 +290,7 @@ rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2.1", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
 rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
-rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
+rdif-block = { version = "0.14", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
@@ -298,13 +298,14 @@ rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
 rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
 simple-display = { version = "0.1", path = "drivers/display/simple-display" }
-rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
+rdif-eth = { version = "0.7", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }
 rdif-msi = { version = "0.3", path = "drivers/interface/rdif-msi" }
-rdif-iommu = { version = "0.1", path = "drivers/interface/rdif-iommu" }
+rdif-iommu = { version = "0.1.1", path = "drivers/interface/rdif-iommu" }
 rdif-pcie = { version = "0.3", path = "drivers/interface/rdif-pcie" }
-arm-smmu-v3 = { version = "0.1", path = "drivers/iommu/arm-smmu-v3" }
+arm-smmu-v3 = { version = "0.1.1", path = "drivers/iommu/arm-smmu-v3" }
+rockchip-iommu = { version = "0.1.1", path = "drivers/iommu/rockchip-iommu" }
 rdif-pinctrl = { version = "0.2", path = "drivers/interface/rdif-pinctrl" }
 rdif-pwm = { version = "0.2", path = "drivers/interface/rdif-pwm" }
 rdif-power = { version = "0.9", path = "drivers/interface/rdif-power" }
@@ -312,7 +313,7 @@ rdif-reset = { version = "0.2", path = "drivers/interface/rdif-reset" }
 rdif-serial = { version = "0.10", path = "drivers/interface/rdif-serial" }
 rdif-vsock = { version = "0.3", path = "drivers/interface/rdif-vsock" }
 rk3588-pci = { version = "0.2", path = "drivers/pci/rk3588-pci" }
-rockchip-npu = { version = "0.7", path = "drivers/npu/rockchip-npu" }
+rockchip-npu = { version = "0.8", path = "drivers/npu/rockchip-npu" }
 rockchip-rga = { version = "0.3", path = "drivers/gpu/rockchip-rga" }
 rockchip-jpeg = { version = "0.2", path = "drivers/vpu/rockchip-jpeg" }
 cv181x-clock = { version = "0.1", path = "drivers/soc/cv181x-clock" }
@@ -420,7 +421,7 @@ sha2 = { version = "0.10", default-features = false }
 syn = "3.0.3"
 subtle = { version = "2.6.1", default-features = false }
 toml = { version = "1", default-features = false }
-dma-api = { version = "0.10", path = "components/memory/dma-api" }
+dma-api = { version = "0.11.0", path = "components/memory/dma-api" }
 mmio-api = { version = "0.3", path = "components/memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }

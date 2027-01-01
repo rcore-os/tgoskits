@@ -12,6 +12,7 @@ name = "riscv64"
 target = "riscv64gc-unknown-none-elf"
 
 [dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
 dma-api.workspace = true
 mmio-api.workspace = true
 mbarrier.workspace = true

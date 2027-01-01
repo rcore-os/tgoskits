@@ -30,8 +30,9 @@ use core::ptr::NonNull;
 
 use dma_api::DeviceDma;
 
+#[cfg(test)]
+use crate::parser::JpegInfo;
 use crate::{
-    parser::JpegInfo,
     registers::offset,
     status::{DecodeError, DecodeStatus},
 };
@@ -51,8 +52,12 @@ pub struct RawMmio {
 }
 
 impl RawMmio {
-    /// Wrap a register base pointer.
-    pub fn new(base: NonNull<u8>) -> Self {
+    /// Wrap a register base pointer owned by the caller.
+    ///
+    /// # Safety
+    /// `base` must point to a mapped, aligned JPEG register block covering all
+    /// `registers::REG_COUNT` 32-bit registers for the lifetime of this value.
+    unsafe fn new(base: NonNull<u8>) -> Self {
         Self { base }
     }
 }
@@ -160,7 +165,7 @@ impl<M: JpuMmio> JpuCore<M> {
     /// Write all configuration/address registers, then start the decoder by
     /// writing `SWREG1` (the enable bit) last, so the engine never starts before
     /// its inputs are programmed. `SWREG0` (read-only id) is skipped.
-    pub fn program_and_start(&mut self, regs: &[u32; registers::REG_COUNT]) {
+    fn program_and_start(&mut self, regs: &[u32; registers::REG_COUNT]) {
         for (i, &val) in regs.iter().enumerate().skip(2) {
             self.mmio.write32(offset(i), val);
         }
@@ -201,7 +206,8 @@ impl<M: JpuMmio> JpuCore<M> {
     /// Build the register array for `info`, patch in the buffer addresses, start
     /// the decode and wait for completion. A failed recovery returns
     /// [`JpuError::ResetTimeout`] even if the decode itself timed out.
-    pub fn decode<C: FnMut() -> u64>(
+    #[cfg(test)]
+    fn decode<C: FnMut() -> u64>(
         &mut self,
         info: &JpegInfo,
         addrs: DecodeAddrs,
@@ -223,7 +229,15 @@ impl<M: JpuMmio> JpuCore<M> {
     /// enable bit already in `SWREG1`): program, start, wait for done-or-error,
     /// then copy the whole register file into `readback`. On timeout, `readback`
     /// is still populated for diagnostics before the error is returned.
-    pub fn run_raw<C: FnMut() -> u64>(
+    ///
+    /// # Safety
+    ///
+    /// Every DMA address register in `regs` must name a valid, mapped buffer
+    /// belonging to this decoder's DMA binding, covering the full register-
+    /// derived byte range with matching access permissions. The caller must
+    /// keep every backing pinned and leased until this method returns a
+    /// terminal status or a subsequent reset confirms stop.
+    pub unsafe fn run_raw<C: FnMut() -> u64>(
         &mut self,
         regs: &[u32; registers::REG_COUNT],
         readback: &mut [u32; registers::REG_COUNT],
@@ -294,9 +308,15 @@ pub struct RockchipJpeg {
 
 impl RockchipJpeg {
     /// Build a device over the mapped register `base` and a DMA capability.
-    pub fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
+    ///
+    /// # Safety
+    /// `base` must point to a powered, exclusively mapped JPEG decoder register
+    /// block covering all `registers::REG_COUNT` 32-bit registers for the
+    /// lifetime of this device.
+    pub unsafe fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
+        // SAFETY: caller guarantees `base` covers the mapped register file.
         Self {
-            core: JpuCore::new(RawMmio::new(base)),
+            core: JpuCore::new(unsafe { RawMmio::new(base) }),
             dma,
         }
     }
@@ -306,9 +326,28 @@ impl RockchipJpeg {
         &self.dma
     }
 
-    /// Access the underlying hardware engine.
-    pub fn core(&mut self) -> &mut JpuCore<RawMmio> {
-        &mut self.core
+    /// Soft-reset the decoder and wait until it reports idle.
+    pub fn soft_reset<C: FnMut() -> u64>(
+        &mut self,
+        clock: &mut C,
+        timeout: u64,
+    ) -> Result<(), JpuError> {
+        self.core.soft_reset(clock, timeout)
+    }
+
+    /// Run a pre-built register array over hardware MMIO and capture readback.
+    ///
+    /// # Safety
+    /// Same requirements as [`JpuCore::run_raw`].
+    pub unsafe fn run_raw<C: FnMut() -> u64>(
+        &mut self,
+        regs: &[u32; registers::REG_COUNT],
+        readback: &mut [u32; registers::REG_COUNT],
+        clock: &mut C,
+        timeout: u64,
+    ) -> Result<DecodeStatus, JpuError> {
+        // SAFETY: caller upholds `JpuCore::run_raw` DMA address and lifetime invariants.
+        unsafe { self.core.run_raw(regs, readback, clock, timeout) }
     }
 
     /// Read the hardware ID register (upper half is `prod_num`).
@@ -512,9 +551,8 @@ mod tests {
         regs[REG_QTBL_BASE] = 0x1000_0000;
         regs[REG_INT] = INT_DEC_E;
         let mut readback = [0u32; REG_COUNT];
-        let st = core
-            .run_raw(&regs, &mut readback, &mut clock, 1000)
-            .unwrap();
+        // SAFETY: `FakeMmio` performs no real DMA.
+        let st = unsafe { core.run_raw(&regs, &mut readback, &mut clock, 1000) }.unwrap();
         assert!(st.is_success());
         assert_eq!(readback[REG_PIC_SIZE], 0x002f_003f);
         assert_eq!(readback[REG_QTBL_BASE], 0x1000_0000);
@@ -527,9 +565,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
-        let st = core
-            .run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 1000)
-            .unwrap();
+        // SAFETY: `FakeMmio` performs no real DMA.
+        let st =
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 1000) }.unwrap();
         assert_eq!(st.error(), Some(DecodeError::StreamError));
         assert_eq!(readback[REG_INT], INT_ERROR_STA);
     }
@@ -540,8 +578,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
+        // SAFETY: `FakeMmio` performs no real DMA.
         assert_eq!(
-            core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5) },
             Err(JpuError::DecodeTimeout)
         );
     }
@@ -554,8 +593,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
+        // SAFETY: `FakeMmio` performs no real DMA.
         assert_eq!(
-            core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5) },
             Err(JpuError::ResetTimeout)
         );
         assert_eq!(core.mmio.reg(REG_INT), INT_SOFTRESET);

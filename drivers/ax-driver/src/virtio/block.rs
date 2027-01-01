@@ -205,10 +205,12 @@ impl<T: Transport> RawBlock<T> {
         // A read moves data into the caller's buffer, a write moves it out.
         let payload = match (pending.op, pending.data.as_ref()) {
             (RequestOp::Read, Some(data)) => {
-                Some(Buffer::new(data.dma_addr(), data.len().get(), true)?)
+                let segment = data.single_segment().ok_or(VirtIoError::InvalidParam)?;
+                Some(Buffer::new(segment.addr, segment.len.get(), true)?)
             }
             (RequestOp::Write, Some(data)) => {
-                Some(Buffer::new(data.dma_addr(), data.len().get(), false)?)
+                let segment = data.single_segment().ok_or(VirtIoError::InvalidParam)?;
+                Some(Buffer::new(segment.addr, segment.len.get(), false)?)
             }
             (RequestOp::Flush, None) => None,
             _ => return Err(VirtIoError::InvalidParam),
@@ -303,8 +305,8 @@ pub unsafe fn register_fdt_transport<T: Transport + Send + 'static>(
     // The probe binds the direct DMA capability before any ring byte exists, so
     // every later allocation is made under the identity the firmware proved.
     use crate::binding_resolver::{VirtioAddressing, bind_virtio_mmio_dma};
-    // RawBlock never negotiates ACCESS_PLATFORM. Its modern queues contain
-    // guest physical addresses. Legacy PFNs retain platform-specific limits.
+    // RawBlock rejects ACCESS_PLATFORM before publishing queues. Its modern
+    // queues contain guest physical addresses; legacy PFNs retain platform limits.
     let addressing = if transport.requires_legacy_layout() {
         VirtioAddressing::Platform
     } else {
@@ -534,7 +536,15 @@ fn begin_init_after_confirmed_reset(
     supported: BlockFeatures,
 ) -> Result<BlockFeatures, VirtIoError> {
     transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
-    let device_features = BlockFeatures::from_bits_truncate(transport.read_device_features());
+    let raw_features = transport.read_device_features();
+    if !transport.requires_legacy_layout() && raw_features & super::FEATURE_ACCESS_PLATFORM != 0 {
+        // VirtIO 1.2 section 6.1 guarantees guest-physical addressing only when
+        // ACCESS_PLATFORM is absent. Refuse before programming any queue.
+        transport
+            .set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FAILED);
+        return Err(VirtIoError::Unsupported);
+    }
+    let device_features = BlockFeatures::from_bits_truncate(raw_features);
     let negotiated = device_features & supported;
     transport.write_driver_features(negotiated.bits());
     transport
@@ -723,9 +733,7 @@ impl<T: Transport + Send + 'static> HardwareQueue for VirtioBlockQueue<T> {
                 // visible, so this backing was never exposed to the device.
                 request.data = request_pending.data.take().map(|data| {
                     // SAFETY: no descriptor names this backing yet.
-                    unsafe { data.complete_after_quiesce() }
-                        .into_cpu_buffer()
-                        .prepare_for_device()
+                    unsafe { data.rollback_unpublished() }
                 });
                 requests.push_front(request);
                 let disposition = if error == VirtIoError::QueueFull {
@@ -874,8 +882,8 @@ pub(super) mod test_support {
     };
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+        DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
     };
     use virtio_drivers::{
         Error as VirtIoError,
@@ -909,7 +917,7 @@ pub(super) mod test_support {
         }
     }
 
-    impl DmaOp for ReservedWindowDma {
+    unsafe impl DmaAllocation for ReservedWindowDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -918,33 +926,36 @@ pub(super) mod test_support {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
             // The host heap is far above the address space a legacy page frame
             // number can express, and the device side of a real window is a
             // translation rather than the CPU pointer, so the fake publishes its
             // own device range while the bytes stay where the allocator put them.
             let device = self.reserve(layout.size());
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(device), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for ReservedWindowDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -955,8 +966,14 @@ pub(super) mod test_support {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for ReservedWindowDma {}
+
+    impl DmaCache for ReservedWindowDma {}
 
     /// Coherent backend whose device window starts at 1 GiB.
     static TEST_DMA: ReservedWindowDma = ReservedWindowDma::new(0x1000_0000);
@@ -1077,6 +1094,8 @@ pub(super) mod test_support {
         reset_reads: u32,
         /// Whether the device keeps the FEATURES_OK bit it was given.
         accepts_features: bool,
+        /// Feature bits advertised by the device.
+        offered_features: u64,
         /// Capacity the config space reports, in sectors.
         capacity_sectors: u64,
         log: Rc<RefCell<TransportLog>>,
@@ -1099,6 +1118,7 @@ pub(super) mod test_support {
                 confirms_reset: true,
                 reset_reads: 0,
                 accepts_features: true,
+                offered_features: 1 << 32,
                 capacity_sectors: 2048,
                 log: Rc::new(RefCell::new(TransportLog::new())),
                 max_queue_size: 16,
@@ -1134,6 +1154,14 @@ pub(super) mod test_support {
             }
         }
 
+        /// Overrides the feature bits advertised by the device.
+        pub(super) fn with_features(self, offered_features: u64) -> Self {
+            Self {
+                offered_features,
+                ..self
+            }
+        }
+
         /// Handle the test keeps to inspect what the device observed.
         pub(super) fn log(&self) -> Rc<RefCell<TransportLog>> {
             Rc::clone(&self.log)
@@ -1146,7 +1174,7 @@ pub(super) mod test_support {
         }
 
         fn read_device_features(&mut self) -> u64 {
-            1 << 32
+            self.offered_features
         }
 
         fn write_driver_features(&mut self, features: u64) {
@@ -1508,6 +1536,24 @@ mod tests {
         assert_eq!(log.guest_page_size, None);
         drop(log);
         assert_eq!(unconfirmed_init_allocations(), 0);
+    }
+
+    #[test]
+    fn modern_access_platform_is_rejected_without_queue_setup() {
+        let transport = FakeTransport::new(false)
+            .with_features(BlockFeatures::VERSION_1.bits() | super::super::FEATURE_ACCESS_PLATFORM);
+        let log = transport.log();
+        let before = unconfirmed_init_allocations();
+        assert_eq!(
+            RawBlock::<FakeTransport>::new(transport, &unconfirmed_init_dma()).err(),
+            Some(VirtIoError::Unsupported)
+        );
+        let log = log.borrow();
+        assert!(log.status.contains(DeviceStatus::FAILED));
+        assert_eq!(log.driver_features, None);
+        assert_eq!(log.queue_sets, 0);
+        drop(log);
+        assert_eq!(unconfirmed_init_allocations(), before);
     }
 
     #[test]

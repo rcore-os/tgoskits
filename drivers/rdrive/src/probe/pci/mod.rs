@@ -110,6 +110,8 @@ pub struct PciIommuRoute {
     pub provider: crate::DeviceId,
     /// IOMMU stream ID associated with the endpoint's requester ID.
     pub stream_id: StreamId,
+    /// Inclusive address limit imposed upstream of the translation domain.
+    pub dma_mask: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,19 +188,25 @@ impl<'a> PciRoot<'a> {
 /// The DMA route one endpoint was enumerated through.
 ///
 /// The enumerating controller is the only source of these facts: its own
-/// [`PciRoot`] identity and the bridge distance the enumeration walked. The
-/// fields stay private and every constructor is private to this module, so code
-/// outside PCI discovery can read a route it was handed but cannot assemble one
-/// for a requester it never saw.
+/// [`PciRoot`] identity, the bridge distance the enumeration walked, and the
+/// traversed bridge addresses from root side to parent bridge (excluding the
+/// endpoint itself). The fields stay private and every constructor is private
+/// to this module, so code outside PCI discovery can read a route it was
+/// handed but cannot assemble one for a requester it never saw.
 #[derive(Debug, Clone, Copy)]
 pub struct PciProbeRoute<'a> {
     root: PciRoot<'a>,
     bridge_depth: u8,
+    bridges: &'a [PciAddress],
 }
 
 impl<'a> PciProbeRoute<'a> {
-    fn new(root: PciRoot<'a>, bridge_depth: u8) -> Self {
-        Self { root, bridge_depth }
+    fn new(root: PciRoot<'a>, bridge_depth: u8, bridges: &'a [PciAddress]) -> Self {
+        Self {
+            root,
+            bridge_depth,
+            bridges,
+        }
     }
 
     /// Returns the controller that enumerated this endpoint.
@@ -209,6 +217,12 @@ impl<'a> PciProbeRoute<'a> {
     /// Returns the number of PCI-to-PCI bridges the enumeration crossed.
     pub fn bridge_depth(&self) -> u8 {
         self.bridge_depth
+    }
+
+    /// Returns the PCI-to-PCI bridges traversed from the root side to the
+    /// endpoint's immediate parent bridge, excluding the endpoint itself.
+    pub fn bridges(&self) -> &'a [PciAddress] {
+        self.bridges
     }
 }
 
@@ -426,18 +440,25 @@ impl PcieEnumterator {
     ) -> Result<(), ProbeError> {
         let intx_route = endpoint.intx_route;
         let bridge_depth = endpoint.bridge_depth;
+        let bridges = endpoint.bridges;
         let endpoint = endpoint.endpoint;
         let address = endpoint.address();
+        validate_bridge_path(address, bridge_depth, &bridges)?;
         if self.probed.contains_key(&address) {
             return Ok(());
         }
         // The enumerated endpoint and its root are the same controller, so the
         // identity comes from this controller's own descriptor rather than from
         // the endpoint or another registered root.
-        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth);
+        let route = PciProbeRoute::new(PciRoot::of(&self.ctrl), bridge_depth, &bridges);
 
         let mut endpoint = EndpointRc::new(endpoint);
-        if iommu_map.is_some() {
+        let acpi = if route.root().fdt_node().is_none() {
+            super::acpi::try_system()
+        } else {
+            None
+        };
+        if iommu_map.is_some() || acpi.is_some() {
             // No endpoint may keep firmware-enabled bus mastering while its
             // requester ID is still being resolved or its stream is attached.
             endpoint.update_command(|mut command| {
@@ -445,6 +466,7 @@ impl PcieEnumterator {
                 command
             });
         }
+        let mut dma_coherent = dma_coherent;
         let iommu = match iommu_map {
             Some(map) => {
                 let rid = (u16::from(address.bus()) << 8)
@@ -466,12 +488,22 @@ impl PcieEnumterator {
                     Some(PciIommuRoute {
                         provider,
                         stream_id: StreamId(target.stream_id),
+                        dma_mask: u64::MAX,
                     })
                 } else {
                     None
                 }
             }
-            None => None,
+            None => match acpi {
+                Some(system) => {
+                    let bound = acpi_iommu_route(system, address, &bridges)?;
+                    if let Some((_, coherent)) = bound {
+                        dma_coherent = coherent;
+                    }
+                    bound.map(|(route, _)| route)
+                }
+                None => None,
+            },
         };
 
         if let Some(route) = iommu
@@ -543,4 +575,70 @@ impl PcieEnumterator {
 
         Ok(())
     }
+}
+
+pub(super) fn acpi_iommu_route(
+    system: &super::acpi::System,
+    address: PciAddress,
+    bridges: &[PciAddress],
+) -> Result<Option<(PciIommuRoute, bool)>, OnProbeError> {
+    let Some(route) = system.pci_smmuv3_route(address, bridges)? else {
+        return Ok(None);
+    };
+    let config = system.pci_dma_config(address, bridges)?;
+    if config.coherent.is_some_and(|cca| cca != route.coherent_dma) {
+        return Err(OnProbeError::other(format!(
+            "PCI {address}: _CCA conflicts with IORT coherency"
+        )));
+    }
+    if config.ranges.is_some() {
+        return Err(OnProbeError::Unsupported(
+            "SMMUv3 does not support composing a separate _DMA window with IOVA mappings",
+        ));
+    }
+    let resource = super::acpi::AcpiResourceAddress::memory(route.base_address);
+    let provider = system
+        .resource_address_to_device_id(resource)
+        .ok_or_else(|| {
+            OnProbeError::other(format!("PCI {address}: IORT SMMUv3 provider unavailable"))
+        })?;
+    // The parser rejects missing limits and widths outside 1..=64.
+    let route_info = PciIommuRoute {
+        provider,
+        stream_id: StreamId(route.stream_id),
+        dma_mask: u64::MAX >> (64 - route.address_bits),
+    };
+    Ok(Some((route_info, route.coherent_dma)))
+}
+
+fn validate_bridge_path(
+    address: PciAddress,
+    bridge_depth: u8,
+    bridges: &[PciAddress],
+) -> Result<(), ProbeError> {
+    if bridges.len() != usize::from(bridge_depth) {
+        return Err(ProbeError::from(OnProbeError::other(format!(
+            "PCI endpoint {address} reported bridge depth {bridge_depth}, but path has {} \
+             bridge(s)",
+            bridges.len()
+        ))));
+    }
+    for (index, bridge) in bridges.iter().enumerate() {
+        if bridge.segment() != address.segment() {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge {bridge} segment does not match endpoint {address}"
+            ))));
+        }
+        if *bridge == address {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge path for {address} must exclude the endpoint itself"
+            ))));
+        }
+        if bridges[..index].contains(bridge) {
+            return Err(ProbeError::from(OnProbeError::other(format!(
+                "PCI bridge path for {address} repeats bridge {bridge}"
+            ))));
+        }
+    }
+    Ok(())
 }

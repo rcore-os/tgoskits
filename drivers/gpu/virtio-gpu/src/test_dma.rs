@@ -17,7 +17,7 @@ pub(crate) fn test_dma() -> Result<dma_api::DeviceDma, crate::Error> {
     ))
 }
 
-impl dma_api::DmaOp for TestDma {
+unsafe impl dma_api::DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         PAGE_SIZE
     }
@@ -26,12 +26,13 @@ impl dma_api::DmaOp for TestDma {
         &self,
         _: dma_api::DmaConstraints,
         layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         // SAFETY: DMA allocations have a nonzero layout. The test host reads
         // the same address as the driver until dealloc_contiguous.
         unsafe {
-            let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
-            Some(dma_api::DmaAllocHandle::new(
+            let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))
+                .ok_or(dma_api::DmaError::NoMemory)?;
+            Ok(dma_api::DmaAllocHandle::new(
                 ptr,
                 ptr,
                 (ptr.as_ptr() as u64).into(),
@@ -40,23 +41,29 @@ impl dma_api::DmaOp for TestDma {
         }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(
+        &self,
+        handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
         // SAFETY: this is the original allocation, released after queue reset.
         unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) }
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _: dma_api::DmaConstraints,
         _: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         unreachable!("test host is coherent")
     }
 
     unsafe fn dealloc_coherent(&self, _: dma_api::DmaAllocHandle) -> Result<(), dma_api::DmaError> {
         unreachable!("test host is coherent")
     }
+}
 
+unsafe impl dma_api::DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _: dma_api::DmaConstraints,
@@ -67,7 +74,11 @@ impl dma_api::DmaOp for TestDma {
         Err(dma_api::DmaError::MappingFailed)
     }
 
-    unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {
+    unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) -> Result<(), dma_api::DmaError> {
         unreachable!()
     }
 }
+
+impl dma_api::DmaBinding for TestDma {}
+
+impl dma_api::DmaCache for TestDma {}

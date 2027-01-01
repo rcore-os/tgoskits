@@ -68,6 +68,12 @@ impl ITxQueue for AicTxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         if buffer.capacity() < self.config.buf_size {
             return Err(SubmitError::new(buffer, NetError::InvalidParts));
         }
@@ -91,6 +97,12 @@ impl IRxQueue for AicRxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         if buffer.capacity() < self.config.buf_size {
             return Err(SubmitError::new(buffer, NetError::InvalidParts));
         }

@@ -1,13 +1,17 @@
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering, fence};
+use core::{
+    mem::ManuallyDrop,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering, fence},
+};
 
 use ax_sync::RawSpinLock;
-use dma_api::CoherentArray;
+use dma_api::{CoherentArray, DeviceDma};
 use log::{Level, debug, info, warn};
 use mbarrier::wmb;
 use rdif_eth::{
-    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
-    TxChecksumCapabilities, TxNotify, TxSubmitOptions,
+    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, QueueStopState, RxCompletion,
+    SubmitError, TxChecksumCapabilities, TxNotify, TxSubmitOptions,
 };
 
 use crate::{
@@ -52,12 +56,16 @@ pub(crate) struct QueueStartState {
     pub(crate) rx_base: Option<u64>,
     pub(crate) rx_ready: bool,
     pub(crate) started: bool,
+    pub(crate) stopped: bool,
 }
 
 pub(crate) struct Rtl8125TxQueue {
     pub(crate) regs: Regs,
-    pub(crate) desc: CoherentArray<TxDesc>,
+    pub(crate) desc: ManuallyDrop<CoherentArray<TxDesc>>,
+    pub(crate) dma: DeviceDma,
     pub(crate) dma_mask: u64,
+    pub(crate) start: QueueStart,
+    pub(crate) stop: QueueStopState,
     pub(crate) buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     pub(crate) next_submit: usize,
     pub(crate) next_reclaim: usize,
@@ -66,6 +74,18 @@ pub(crate) struct Rtl8125TxQueue {
     pub(crate) submitted: u64,
     pub(crate) reclaimed: u64,
     pub(crate) notification: TxNotificationState,
+}
+
+impl Drop for Rtl8125TxQueue {
+    fn drop(&mut self) {
+        drop_ring(
+            RingKind::Tx,
+            &mut self.desc,
+            &mut self.buffers,
+            &self.start,
+            &self.stop,
+        );
+    }
 }
 
 impl ITxQueue for Rtl8125TxQueue {
@@ -99,6 +119,10 @@ impl ITxQueue for Rtl8125TxQueue {
     }
 
     fn flush(&mut self) {
+        if !self.stop.is_running() {
+            let _ = self.notification.take_pending();
+            return;
+        }
         if self.notification.take_pending() {
             self.notify_device();
         }
@@ -112,8 +136,11 @@ impl ITxQueue for Rtl8125TxQueue {
             return None;
         }
 
+        acquire_dma_descriptor();
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         let buffer = self.buffers[idx].take()?;
+        // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`.
+        unsafe { buffer.complete_tx() };
         self.reclaimed = self.reclaimed.saturating_add(1);
         if let Some(level) = packet_progress_log_level(self.reclaimed, TX_RECLAIM_LOG_INTERVAL) {
             log::log!(
@@ -135,11 +162,23 @@ impl Rtl8125TxQueue {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> core::result::Result<(), SubmitError> {
-        if buffer.len() > MAX_PACKET {
+        if !self.stop.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        let len = buffer.len();
+        if len == 0 || len > MAX_PACKET {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            len,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::ToDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
+        }
 
-        if !self.observe_link_before_tx(buffer.len()) {
+        if !self.observe_link_before_tx(len) {
             self.link_down_drops = self.link_down_drops.saturating_add(1);
             return Err(SubmitError::new(buffer, NetError::LinkDown));
         }
@@ -151,11 +190,13 @@ impl Rtl8125TxQueue {
         }
 
         let ring_end = idx == QUEUE_SIZE - 1;
-        let len = buffer.len();
         let Some(desc) = TxDesc::new_cpu_owned(buffer.bus_addr(), len, ring_end, options.checksum)
         else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
         self.desc.set_cpu(idx, desc.release_to_hw());
@@ -217,9 +258,11 @@ impl Rtl8125TxQueue {
 
 pub(crate) struct Rtl8125RxQueue {
     pub(crate) regs: Regs,
-    pub(crate) desc: CoherentArray<RxDesc>,
+    pub(crate) desc: ManuallyDrop<CoherentArray<RxDesc>>,
+    pub(crate) dma: DeviceDma,
     pub(crate) dma_mask: u64,
     pub(crate) start: QueueStart,
+    pub(crate) stop: QueueStopState,
     pub(crate) filter: Arc<RxFilter>,
     pub(crate) buffers: [Option<DmaBuffer>; QUEUE_SIZE],
     pub(crate) next_submit: usize,
@@ -229,6 +272,18 @@ pub(crate) struct Rtl8125RxQueue {
     pub(crate) submitted: usize,
     pub(crate) reclaimed: u64,
     pub(crate) rx_errors: u64,
+}
+
+impl Drop for Rtl8125RxQueue {
+    fn drop(&mut self) {
+        drop_ring(
+            RingKind::Rx,
+            &mut self.desc,
+            &mut self.buffers,
+            &self.start,
+            &self.stop,
+        );
+    }
 }
 
 impl IRxQueue for Rtl8125RxQueue {
@@ -246,8 +301,19 @@ impl IRxQueue for Rtl8125RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
+        if !self.stop.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         if buffer.len() < RX_BUF_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
+        }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            RX_BUF_SIZE,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::FromDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
         }
 
         if self.submitted >= RX_START_THRESHOLD {
@@ -258,6 +324,9 @@ impl IRxQueue for Rtl8125RxQueue {
         let next = (idx + 1) % QUEUE_SIZE;
         if self.buffers[idx].is_some() {
             return Err(SubmitError::new(buffer, NetError::Retry));
+        }
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
         }
 
         let ring_end = idx == QUEUE_SIZE - 1;
@@ -298,8 +367,9 @@ impl IRxQueue for Rtl8125RxQueue {
         let desc = self.desc.read_cpu(idx)?;
         if desc.is_owned_by_hw() {
             self.idle_polls = self.idle_polls.saturating_add(1);
-            if self.idle_polls.saturating_sub(self.last_rx_rearm_idle)
-                >= RX_OVERFLOW_REARM_IDLE_POLLS
+            if self.stop.is_running()
+                && self.idle_polls.saturating_sub(self.last_rx_rearm_idle)
+                    >= RX_OVERFLOW_REARM_IDLE_POLLS
                 && irq_has_rx_overflow(self.regs.read_interrupt_status())
             {
                 self.last_rx_rearm_idle = self.idle_polls;
@@ -347,8 +417,12 @@ impl IRxQueue for Rtl8125RxQueue {
                 self.rx_errors,
                 read_status(self.regs),
             );
-            return Some(RxCompletion::from_dma(buffer, 0));
+            // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`;
+            // invalidate the full posted RX buffer range because an error frame has no trusted length.
+            unsafe { buffer.complete_for_cpu(RX_BUF_SIZE.min(buffer.len())) };
+            return Some(RxCompletion::from_cpu(buffer, 0));
         }
+        let dma_len = desc.dma_written_len().min(buffer.len());
         let len = desc.packet_len();
         self.reclaimed = self.reclaimed.saturating_add(1);
         if let Some(level) = packet_progress_log_level(self.reclaimed, RX_RECLAIM_LOG_INTERVAL) {
@@ -360,7 +434,10 @@ impl IRxQueue for Rtl8125RxQueue {
                 read_status(self.regs),
             );
         }
-        Some(RxCompletion::from_dma(buffer, len))
+        // SAFETY: descriptor OWN bit was observed cleared and ordered by `acquire_dma_descriptor()`;
+        // `dma_len` covers the raw DMA-written bytes including FCS before delivering `len`.
+        unsafe { buffer.complete_for_cpu(dma_len) };
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 
@@ -380,6 +457,9 @@ impl Rtl8125RxQueue {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         let ring_end = idx == QUEUE_SIZE - 1;
         let desc = RxDesc::new_cpu_owned(buffer.bus_addr(), RX_BUF_SIZE, ring_end);
         self.desc.set_cpu(idx, desc);
@@ -404,7 +484,7 @@ pub(crate) fn try_start_queues(regs: Regs, dma_mask: u64, start: &QueueStart, fi
     let (tx_base, rx_base) = {
         // SAFETY: queue initialization is serialized before publication.
         let mut start = unsafe { start.lock_raw() };
-        if start.started || !start.rx_ready {
+        if start.started || start.stopped || !start.rx_ready {
             return;
         }
         let (Some(tx_base), Some(rx_base)) = (start.tx_base, start.rx_base) else {
@@ -438,11 +518,73 @@ pub(crate) fn boxed_rx(queue: Rtl8125RxQueue) -> Box<dyn IRxQueue> {
     Box::new(queue)
 }
 
+enum RingKind {
+    Tx,
+    Rx,
+}
+
+fn drop_ring<D: dma_api::DmaPod>(
+    kind: RingKind,
+    desc: &mut ManuallyDrop<CoherentArray<D>>,
+    buffers: &mut [Option<DmaBuffer>; QUEUE_SIZE],
+    start: &QueueStart,
+    stop: &QueueStopState,
+) {
+    let reachable = if stop.is_stopped() {
+        false
+    } else {
+        // SAFETY: queue teardown excludes local re-entry; the raw lock
+        // serializes start-state transitions with `try_start_queues` and `shutdown`.
+        let mut state = unsafe { start.lock_raw() };
+        if state.started {
+            true
+        } else {
+            match kind {
+                RingKind::Tx => state.tx_base = None,
+                RingKind::Rx => {
+                    state.rx_base = None;
+                    state.rx_ready = false;
+                }
+            }
+            false
+        }
+    };
+
+    if reachable {
+        for buffer in buffers.iter().flatten() {
+            buffer.quarantine();
+        }
+        return;
+    }
+
+    for buffer in buffers.iter_mut().filter_map(Option::take) {
+        // SAFETY: either the ring was never programmed into hardware (and its
+        // staged base was cleared under `start`), or `shutdown()` confirmed
+        // the controller reset completed.
+        unsafe { buffer.complete_from_cpu_after_stop() };
+    }
+    // SAFETY: see the retirement safety invariant above.
+    unsafe { ManuallyDrop::drop(desc) };
+}
+
 #[cfg(test)]
 mod tests {
-    use rdif_eth::TxNotify;
+    extern crate ax_runtime as _;
+    use alloc::sync::Arc;
+    use core::mem::ManuallyDrop;
 
-    use super::TxNotificationState;
+    use ax_sync::RawSpinLock;
+    use dma_api::host::CountingDma;
+    use rdif_eth::{QueueStopState, TxNotify};
+
+    use super::{
+        QUEUE_SIZE, QueueStart, QueueStartState, RingKind, TxNotificationState, drop_ring,
+    };
+    use crate::descriptor::RxDesc;
+
+    fn new_queue_start() -> QueueStart {
+        Arc::new(RawSpinLock::new(QueueStartState::default()))
+    }
 
     #[test]
     fn deferred_descriptors_share_one_device_notification() {
@@ -454,5 +596,82 @@ mod tests {
         assert!(!notification.take_pending());
         assert!(notification.descriptor_submitted(TxNotify::Immediate));
         assert!(!notification.take_pending());
+    }
+
+    #[test]
+    fn drop_ring_frees_prestart_ring_and_clears_staged_base() {
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
+        let before = DMA.live();
+        let start = new_queue_start();
+        let stop = QueueStopState::new();
+        let mut desc = ManuallyDrop::new(
+            dma.coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 256)
+                .unwrap(),
+        );
+        {
+            // SAFETY: single-threaded unit test owns `start`.
+            let mut state = unsafe { start.lock_raw() };
+            state.rx_base = Some(desc.dma_addr().as_u64());
+            state.rx_ready = true;
+        }
+        let mut buffers = core::array::from_fn(|_| None);
+        drop_ring(RingKind::Rx, &mut desc, &mut buffers, &start, &stop);
+        assert_eq!(DMA.live(), before);
+        // SAFETY: single-threaded unit test owns `start`.
+        let state = unsafe { start.lock_raw() };
+        assert_eq!(state.rx_base, None);
+        assert!(!state.rx_ready);
+    }
+
+    #[test]
+    fn drop_ring_retains_started_ring_until_stop_is_confirmed() {
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
+        let before = DMA.live();
+
+        // Started ring without stop proof must remain allocated.
+        let start_unconfirmed = new_queue_start();
+        {
+            // SAFETY: single-threaded unit test owns `start_unconfirmed`.
+            unsafe { start_unconfirmed.lock_raw() }.started = true;
+        }
+        let stop_failed = QueueStopState::new();
+        stop_failed.begin_shutdown();
+        let mut desc_unconfirmed = ManuallyDrop::new(
+            dma.coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 256)
+                .unwrap(),
+        );
+        let mut buffers = core::array::from_fn(|_| None);
+        drop_ring(
+            RingKind::Rx,
+            &mut desc_unconfirmed,
+            &mut buffers,
+            &start_unconfirmed,
+            &stop_failed,
+        );
+        assert_eq!(DMA.live(), before + 1);
+
+        // Started ring with confirmed stop proof must be released.
+        let start_confirmed = new_queue_start();
+        {
+            // SAFETY: single-threaded unit test owns `start_confirmed`.
+            unsafe { start_confirmed.lock_raw() }.started = true;
+        }
+        let stop_ok = QueueStopState::new();
+        stop_ok.begin_shutdown();
+        stop_ok.confirm_stopped();
+        let mut desc_confirmed = ManuallyDrop::new(
+            dma.coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, 256)
+                .unwrap(),
+        );
+        drop_ring(
+            RingKind::Rx,
+            &mut desc_confirmed,
+            &mut buffers,
+            &start_confirmed,
+            &stop_ok,
+        );
+        assert_eq!(DMA.live(), before + 1);
     }
 }

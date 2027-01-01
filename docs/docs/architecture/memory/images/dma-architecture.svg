@@ -6,7 +6,7 @@
   <rect x="110" y="215" width="340" height="110" rx="16" class="api"/><text x="280" y="249" text-anchor="middle" class="t">DeviceDma</text><text x="280" y="276" text-anchor="middle" class="s">地址空间、掩码、对齐、边界</text><text x="280" y="299" text-anchor="middle" class="s">校验系统实现返回的完整范围</text>
   <rect x="600" y="215" width="340" height="110" rx="16" class="api"/><text x="770" y="249" text-anchor="middle" class="t">直接访存资源所有者</text><text x="770" y="276" text-anchor="middle" class="s">一致缓冲、连续缓冲、临时映射</text><text x="770" y="299" text-anchor="middle" class="s">状态转换与单次释放</text>
   <path d="M475 150L280 215M575 150L770 215M450 270H600" class="l"/>
-  <rect x="355" y="390" width="340" height="85" rx="16" class="plat"/><text x="525" y="423" text-anchor="middle" class="t">axklib::dma / KlibDma</text><text x="525" y="450" text-anchor="middle" class="s">页申请、地址转换与缓存策略</text>
+  <rect x="355" y="390" width="340" height="85" rx="16" class="plat"/><text x="525" y="423" text-anchor="middle" class="t">axklib::dma / DirectPagePlan</text><text x="525" y="450" text-anchor="middle" class="s">页申请、地址转换与缓存策略</text>
   <path d="M770 325V360H525V390" class="l"/>
   <rect x="80" y="540" width="250" height="75" rx="14" class="mem"/><text x="205" y="570" text-anchor="middle" class="t">普通内存页</text><text x="205" y="595" text-anchor="middle" class="s">设备地址超过 32 位</text>
   <rect x="400" y="540" width="250" height="75" rx="14" class="mem"/><text x="525" y="570" text-anchor="middle" class="t">低地址内存页</text><text x="525" y="595" text-anchor="middle" class="s">完整范围低于 4 吉字节</text>

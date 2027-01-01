@@ -519,6 +519,7 @@ fn map_access_error(error: DmaAccessError) -> DisplayError {
         DmaAccessError::Dma(DmaError::NoMemory | DmaError::NoIova)
         | DmaAccessError::IdExhausted => DisplayError::OutOfMemory,
         DmaAccessError::Closed | DmaAccessError::Quarantined => DisplayError::DeviceLost,
+        DmaAccessError::Dma(DmaError::Unsupported(_)) => DisplayError::Unsupported,
         _ => DisplayError::InvalidImage,
     }
 }
