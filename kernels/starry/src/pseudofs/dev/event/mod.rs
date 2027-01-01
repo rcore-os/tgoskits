@@ -3,7 +3,6 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_input::{ErasedInputDevice, EventType, InputDevice, InputError};
 use ax_irq::IrqId;
@@ -37,10 +36,6 @@ mod ioctl;
 
 use client::{EventClient, EventTimes};
 pub(crate) use info::InputDeviceInfo;
-
-const IRQ_SERVICE_STOPPED: u8 = 0;
-const IRQ_SERVICE_STARTING: u8 = 1;
-const IRQ_SERVICE_STARTED: u8 = 2;
 
 struct Inner {
     #[cfg(feature = "local-terminal")]
@@ -121,9 +116,8 @@ struct EventDevice {
     /// IRQ domain id the runtime resolved for the underlying driver.
     irq: Option<IrqId>,
     irq_handle: OnceLock<ax_irq::IrqHandle>,
-    irq_notify: IrqWaitCell,
+    irq_notify: Arc<IrqWaitCell>,
     irq_service_park: WaitQueue,
-    irq_service_state: AtomicU8,
     info: Arc<InputDeviceInfo>,
 }
 
@@ -141,9 +135,8 @@ impl EventDevice {
             }),
             irq,
             irq_handle: OnceLock::new(),
-            irq_notify: IrqWaitCell::new(),
+            irq_notify: Arc::new(IrqWaitCell::new()),
             irq_service_park: WaitQueue::new(),
-            irq_service_state: AtomicU8::new(IRQ_SERVICE_STOPPED),
             info,
         }
     }
@@ -152,62 +145,59 @@ impl EventDevice {
         let Some(irq) = self.irq else {
             return;
         };
-        let event_dev = Arc::clone(self);
-        let request = ax_irq::IrqRequest::new(move |_| event_dev.handle_irq())
-            .share_mode(ax_irq::ShareMode::Shared)
-            .auto_enable(ax_irq::AutoEnable::No);
-        match ax_irq::request_irq(irq, request) {
-            Ok(handle) => {
-                if !self.start_irq_service() {
-                    warn!("failed to start evdev IRQ service for irq {irq:?}");
-                    return;
-                }
-                self.irq_handle.call_once(|| handle);
-                // Keep shared IRQ callbacks from acknowledging queued input
-                // before the device's software and hardware gates are enabled.
-                let mut inner = self.inner.lock_irqsave();
-                if let Err(err) = ax_irq::enable_irq(handle) {
-                    warn!("failed to enable evdev irq handler for irq {irq:?}: {err:?}");
-                    return;
-                }
-                // A configuration query can leave a pending PCI INTx. Publish
-                // the enabled action before unmasking the device, including
-                // when another device already enabled the shared IRQ line.
-                inner.device.enable_irq();
+        let Some(mut acknowledge) = self.inner.lock_irqsave().device.take_irq_handler() else {
+            warn!("evdev device has no IRQ endpoint for {irq:?}");
+            return;
+        };
+        let notify = Arc::clone(&self.irq_notify);
+        // The non-reentrant action owns the only destructive status reader.
+        // It never borrows the device, the client list or the task's queue.
+        let request = ax_irq::IrqRequest::new(move |_| {
+            let event = acknowledge();
+            if event.input_ready {
+                let _ = notify.notify();
+                ax_irq::IrqReturn::Wake
+            } else if event.handled {
+                ax_irq::IrqReturn::Handled
+            } else {
+                ax_irq::IrqReturn::Unhandled
             }
+        })
+        .share_mode(ax_irq::ShareMode::Shared)
+        .auto_enable(ax_irq::AutoEnable::No);
+        let handle = match ax_irq::request_irq(irq, request) {
+            Ok(handle) => handle,
             Err(err) => {
                 warn!("failed to register evdev irq handler for irq {irq:?}: {err:?}");
-                self.inner.lock_irqsave().device.disable_irq();
+                return;
             }
+        };
+        if !self.start_irq_service(handle) {
+            if let Err(err) = ax_irq::retire_irq(handle) {
+                warn!("failed to retire evdev irq handler for irq {irq:?}: {err:?}");
+            }
+            return;
         }
+        self.irq_handle.call_once(|| handle);
+        // An input completion or config change may have preceded INTx unmask.
+        // Recheck once in task context; later passes are interrupt driven.
+        self.inner.lock_irqsave().device.enable_irq();
+        let _ = self.irq_notify.notify();
     }
 
-    fn start_irq_service(self: &Arc<Self>) -> bool {
-        if self
-            .irq_service_state
-            .compare_exchange(
-                IRQ_SERVICE_STOPPED,
-                IRQ_SERVICE_STARTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return self.irq_service_state.load(Ordering::Acquire) == IRQ_SERVICE_STARTED;
+    fn start_irq_service(self: &Arc<Self>, handle: ax_irq::IrqHandle) -> bool {
+        // Delivery at the device is still gated. Publish the shared action
+        // before unmasking the function, even if the line is already live.
+        if let Err(err) = ax_irq::enable_irq(handle) {
+            warn!("failed to enable evdev irq handler: {err:?}");
+            return false;
         }
-
         let event_dev = Arc::clone(self);
         match crate::task::kernel_thread_builder("evdev-irq-service".into())
             .spawn(move || event_dev.run_irq_service())
         {
-            Ok(_service) => {
-                self.irq_service_state
-                    .store(IRQ_SERVICE_STARTED, Ordering::Release);
-                true
-            }
+            Ok(_) => true,
             Err(error) => {
-                self.irq_service_state
-                    .store(IRQ_SERVICE_STOPPED, Ordering::Release);
                 warn!("failed to spawn evdev IRQ service: {error}");
                 false
             }
@@ -249,25 +239,6 @@ impl EventDevice {
         }
     }
 
-    fn handle_irq(&self) -> ax_irq::IrqReturn {
-        // Use `lock()` rather than `try_lock()` so the virtio ISR is always
-        // acknowledged. `RawSpinLock` guarantees the holder has local IRQs
-        // disabled, so this IRQ can only fire on a different CPU. Without the
-        // ack, a level-triggered shared IRQ line stays asserted and can starve
-        // other devices on the same line.
-        let mut inner = self.inner.lock_irqsave();
-        let event = inner.device.handle_irq();
-        drop(inner);
-        if event.input_ready {
-            let _result = self.irq_notify.notify();
-            return ax_irq::IrqReturn::Wake;
-        }
-        if event.handled {
-            ax_irq::IrqReturn::Handled
-        } else {
-            ax_irq::IrqReturn::Unhandled
-        }
-    }
 }
 
 struct EventIrqWaiter {

@@ -52,7 +52,7 @@ flowchart LR
 
 ### 2.1 网络与 VirtIO
 
-VirtIO 网络、显示、输入和 socket 开关都组合 `virtio` 与 `pci`；`virtio` 是 `virtio-core` 的别名。不能凭命名惯例编造当前 Cargo 文件没有定义的 `virtio-gpu-mmio` 或 `virtio-gpu-pci` feature。
+VirtIO 网络、显示、输入和 socket 开关都组合 `virtio` 与 `pci`；`virtio` 只启用共享传输与发现能力，具体前端各自引入对应驱动。不能凭命名惯例编造当前 Cargo 文件没有定义的 `virtio-gpu-mmio` 或 `virtio-gpu-pci` feature。
 
 | feature | 关键依赖或组合 |
 | --- | --- |

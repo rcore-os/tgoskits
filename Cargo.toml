@@ -105,9 +105,11 @@ members = [
     "drivers/ax-driver",
     "drivers/blk/*",
     "drivers/display/*",
+    "drivers/entropy/virtio-rng",
     "drivers/examples/*",
     "drivers/firmware/*",
     "drivers/gpu/*",
+    "drivers/input/virtio-input",
     "drivers/intc/*",
     "drivers/interface/*",
     "drivers/iommu/*",
@@ -132,6 +134,7 @@ members = [
     "drivers/usb/utils/*",
     "drivers/usb/uvc-if",
     "drivers/virtio-queue",
+    "drivers/virtio-transport",
     "drivers/vpu/*",
     "drivers/watchdog/intel-itco",
 
@@ -207,8 +210,14 @@ embedded-graphics = { version = "0.8.2", default-features = false }
 kvm-uapi = { version = "0.1", path = "drivers/interface/kvm-uapi" }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.19", path = "drivers/ax-driver" }
-virtio-drivers = { version = "0.13.0", default-features = false }
+virtio-spec = { version = "0.5", default-features = false }
+ax-virtio-blk = { version = "0.1", path = "drivers/blk/virtio-blk" }
+ax-virtio-input = { version = "0.1", path = "drivers/input/virtio-input" }
+ax-virtio-net = { version = "0.1", path = "drivers/net/virtio-net" }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
+ax-virtio-rng = { version = "0.1", path = "drivers/entropy/virtio-rng" }
+ax-virtio-transport = { version = "0.1", path = "drivers/virtio-transport" }
+ax-virtio-vsock = { version = "0.1", path = "drivers/net/virtio-vsock" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "components/fs/ax-block" }
 ax-newc = { version = "0.1", path = "components/fs/ax-newc" }

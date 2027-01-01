@@ -126,6 +126,13 @@ impl VsockIrqRuntime {
             }
         };
 
+        // The worker's first quiesce may unmask the PCI function. The
+        // pinned action must already be live before we let it do so.
+        if let Err(error) = registration.enable() {
+            let synchronized = release_registration(registration);
+            stop_worker(&control, worker, synchronized);
+            return Err(error.into());
+        }
         control.command.store(COMMAND_START, Ordering::Release);
         control.notify.notify();
         wait_status(&control.startup_status);
@@ -133,12 +140,6 @@ impl VsockIrqRuntime {
             let synchronized = release_registration(registration);
             stop_worker(&control, worker, synchronized);
             return Err(VsockRuntimeError::WorkerStartup);
-        }
-
-        if let Err(error) = registration.enable() {
-            let synchronized = release_registration(registration);
-            stop_worker(&control, worker, synchronized);
-            return Err(error.into());
         }
 
         Ok(Self {

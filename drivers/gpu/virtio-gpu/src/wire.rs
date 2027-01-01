@@ -5,36 +5,16 @@
 //! workspace issues are defined here.
 
 use bitflags::bitflags;
-use virtio_drivers::config::{ReadOnly, WriteOnly};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{Error, GpuBox, Rect};
 
-/// Device configuration space (`struct virtio_gpu_config`).
-///
-/// The fields are kept in wire order so the offsets of the registers this
-/// driver reads match the device layout. `num_capsets` is present only to
-/// pin the offset of `blob_alignment` (linux master `struct
-/// virtio_gpu_config` field order): this driver never iterates capsets by
-/// count, and `blob_alignment` is read only when
-/// [`Features::BLOB_ALIGNMENT`] was negotiated, so legacy devices never
-/// observe a stray register read.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes)]
-pub(crate) struct Config {
-    /// Events the device has signalled and not yet seen cleared.
-    pub(crate) events_read: ReadOnly<u32>,
-    /// Registers the driver writes to clear pending events.
-    pub(crate) events_clear: WriteOnly<u32>,
-    /// Number of scanouts the device supports.
-    pub(crate) num_scanouts: ReadOnly<u32>,
-    /// Number of capability sets (kept for offset fidelity, never read).
-    pub(crate) num_capsets: ReadOnly<u32>,
-    /// Blob alignment requirement, valid only after
-    /// [`Features::BLOB_ALIGNMENT`] was negotiated: blob sizes and
-    /// `RESOURCE_MAP_BLOB` offsets must be multiples of it (power of two).
-    pub(crate) blob_alignment: ReadOnly<u32>,
-}
+// Byte offsets in `struct virtio_gpu_config` (VirtIO 1.2 section 5.7).
+pub(crate) const CONFIG_EVENTS_READ: usize = 0;
+pub(crate) const CONFIG_EVENTS_CLEAR: usize = 4;
+pub(crate) const CONFIG_NUM_SCANOUTS: usize = 8;
+// The feature-gated alignment field follows num_capsets at offset 12.
+pub(crate) const CONFIG_BLOB_ALIGNMENT: usize = 16;
 
 /// `VIRTIO_GPU_EVENT_DISPLAY`: the display configuration changed.
 ///
@@ -61,8 +41,6 @@ bitflags! {
 
         const RING_INDIRECT_DESC = 1 << 28;
         const RING_EVENT_IDX = 1 << 29;
-        const VERSION_1 = 1 << 32;
-        const ACCESS_PLATFORM = 1 << 33;
     }
 }
 
@@ -73,7 +51,6 @@ bitflags! {
 /// `EDID` is absent too, because this driver never issues `GET_EDID`.
 pub(crate) const SUPPORTED_FEATURES: Features = Features::RING_EVENT_IDX
     .union(Features::RING_INDIRECT_DESC)
-    .union(Features::VERSION_1)
     .union(Features::VIRGL)
     .union(Features::CONTEXT_INIT)
     .union(Features::RESOURCE_BLOB)

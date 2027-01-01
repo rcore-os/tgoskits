@@ -449,10 +449,13 @@ dependencies = [
  "ax-std",
  "ax-sync",
  "ax-time",
+ "ax-virtio-rng",
+ "ax-virtio-transport",
+ "axklib",
  "axplat-dyn",
+ "dma-api",
  "rdrive",
  "somehal",
- "virtio-drivers",
 ]
 
 [[package]]
@@ -611,6 +614,7 @@ dependencies = [
  "ax-sync",
  "ax-task",
  "ax-time",
+ "ax-virtio-transport",
  "axbacktrace",
  "axfs-ng-vfs",
  "axfs-ramfs",
@@ -626,8 +630,6 @@ dependencies = [
  "someboot",
  "somehal",
  "toml",
- "virtio-drivers",
- "zerocopy",
 ]
 
 [[package]]
@@ -659,10 +661,13 @@ dependencies = [
 name = "arceos-virtio-blk-test"
 version = "0.1.0"
 dependencies = [
- "ax-driver",
  "ax-plat",
  "ax-std",
- "virtio-drivers",
+ "ax-virtio-blk",
+ "ax-virtio-transport",
+ "axklib",
+ "dma-api",
+ "rdif-block",
 ]
 
 [[package]]
@@ -1134,9 +1139,12 @@ dependencies = [
  "ax-memory-addr",
  "ax-sync",
  "ax-task",
- "ax-virtio-queue",
+ "ax-virtio-blk",
+ "ax-virtio-input",
+ "ax-virtio-net",
+ "ax-virtio-transport",
+ "ax-virtio-vsock",
  "axklib",
- "bitflags 2.13.2",
  "cqhci-host",
  "crab-usb",
  "cv181x-clock",
@@ -1199,11 +1207,9 @@ dependencies = [
  "starfive-jh7110-dwmmc",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
- "virtio-drivers",
  "virtio-gpu",
  "virtio-snd",
  "x86",
- "zerocopy",
 ]
 
 [[package]]
@@ -1641,12 +1647,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
+ "rdif-block",
+]
+
+[[package]]
+name = "ax-virtio-input"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
+ "log",
+ "mbarrier",
+ "rdif-input",
+]
+
+[[package]]
+name = "ax-virtio-net"
+version = "0.1.0"
+dependencies = [
+ "ax-crate-interface",
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
+ "log",
+ "mbarrier",
+ "rdif-eth",
+]
+
+[[package]]
 name = "ax-virtio-queue"
 version = "0.1.0"
 dependencies = [
+ "ax-virtio-transport",
  "dma-api",
  "mbarrier",
- "virtio-drivers",
+ "virtio-spec",
+]
+
+[[package]]
+name = "ax-virtio-rng"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
+]
+
+[[package]]
+name = "ax-virtio-transport"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "dma-api",
+ "mmio-api",
+ "thiserror 2.0.21",
+ "virtio-spec",
+]
+
+[[package]]
+name = "ax-virtio-vsock"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
+ "log",
+ "rdif-vsock",
+ "virtio-spec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -3782,6 +3857,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
+name = "endian-num"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b4a54dfedecb1dc004776a597db0c858cf6c31579296734511309291b8399ce"
+dependencies = [
+ "bitflags 2.13.2",
+ "zerocopy",
+ "zerocopy-derive",
+]
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3818,17 +3904,6 @@ name = "enumflags2_derive"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "enumn"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f9ed6b3789237c8a0c1c505af1c7eb2c560df6186f01b098c3a1064ea532f38"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8264,15 +8339,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "safe-mmio"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e885ed64c91774b671612cb99dda2ede3738b0aa2d39a85a1471b20bf09eabe0"
-dependencies = [
- "zerocopy",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10654,32 +10720,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "virtio-drivers"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfdc1c628cdd8ce7c3b9e65a8ed550d0338e9ef9f911e729666f1cce097de2f7"
-dependencies = [
- "bitflags 2.13.2",
- "enumn",
- "log",
- "safe-mmio",
- "thiserror 2.0.21",
- "zerocopy",
-]
-
-[[package]]
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
  "ax-virtio-queue",
+ "ax-virtio-transport",
  "bitflags 2.13.2",
  "dma-api",
  "log",
+ "mbarrier",
  "rdif-base",
  "rdif-display",
  "rdif-image",
  "thiserror 2.0.21",
- "virtio-drivers",
  "zerocopy",
 ]
 
@@ -10687,11 +10740,26 @@ dependencies = [
 name = "virtio-snd"
 version = "0.2.0"
 dependencies = [
- "mbarrier",
- "mmio-api",
+ "ax-virtio-queue",
+ "ax-virtio-transport",
+ "dma-api",
  "rdif-audio",
- "virtio-drivers",
+]
+
+[[package]]
+name = "virtio-spec"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0df6f38e83cdb18e07de7d61ffea30878745834d10664b8a77c362683f2d84b"
+dependencies = [
+ "bitfield-struct",
+ "bitflags 2.13.2",
+ "endian-num",
+ "num_enum",
+ "volatile 0.6.1",
+ "volatile-macro",
  "zerocopy",
+ "zerocopy-derive",
 ]
 
 [[package]]

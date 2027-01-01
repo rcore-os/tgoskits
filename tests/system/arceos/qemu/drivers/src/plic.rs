@@ -2,11 +2,9 @@ use ax_irq::{
     self as host_irq, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode,
 };
 use ax_plat::irq::ControllerIrqTrigger;
+use ax_virtio_rng::Rng;
+use ax_virtio_transport::{DeviceType, InterruptStatus};
 use somehal::irq::{self, IrqAffinity, IrqDomainKind, rdif_intc::IrqTranslation};
-use virtio_drivers::{
-    device::rng::VirtIORng,
-    transport::{DeviceType, InterruptStatus, Transport, mmio::MmioTransport},
-};
 
 use crate::guest;
 
@@ -143,7 +141,7 @@ fn verify_retirement(
     domain: ax_plat::irq::IrqDomainId,
     controller: &rdrive::Device<irq::rdif_intc::Intc>,
 ) {
-    let (address, banks, source, transport) = rdrive::with_fdt(|tree| {
+    let (address, banks, source, transport, node_id) = rdrive::with_fdt(|tree| {
         let plics = tree.find_compatible(&["riscv,plic0", "sifive,plic-1.0.0"]);
         let plic = plics.first()?;
         let address = plic.regs()[0].address as usize;
@@ -153,22 +151,30 @@ fn verify_retirement(
             .find_map(|node| {
                 let reg = node.regs().into_iter().next()?;
                 let size = reg.size? as usize;
-                let base = ax_mm::iomap((reg.address as usize).into(), size).ok()?;
-                let header = core::ptr::NonNull::new(base.as_mut_ptr())?;
-                // SAFETY: The QEMU DTB provides the mapped VirtIO transport window.
-                let transport = unsafe { MmioTransport::new(header.cast(), size) }.ok()?;
+                let mapping = axklib::mmio::ioremap((reg.address as usize).into(), size).ok()?;
+                // SAFETY: this fixture exclusively owns the entropy transport
+                // from QEMU's DTB. The Device retains its mapping and endpoints.
+                let transport = unsafe { ax_virtio_transport::mmio::probe(mapping) }.ok()?;
                 if transport.device_type() != DeviceType::EntropySource {
                     return None;
                 }
                 let source = node.as_node().get_property("interrupts")?.get_u32()?;
-                Some((address, sources.div_ceil(32), source, transport))
+                Some((address, sources.div_ceil(32), source, transport, node.id()))
             })
     })
     .unwrap()
     .unwrap();
-    let mut rng = VirtIORng::<ax_driver::virtio::VirtIoHalImpl, _>::new(transport).unwrap();
+    let node = rdrive::probe::fdt::node_by_id(node_id).unwrap();
+    let dma =
+        ax_driver::fdt_device_dma_for_active_node(node, dma_api::DmaConstraints::new(u64::MAX))
+            .unwrap();
+    // SAFETY: the requester is the same QEMU entropy node that supplied the
+    // MMIO window. Its direct DMA path addresses coherent guest RAM.
+    let mut rng = unsafe { Rng::new(transport, dma) }.unwrap();
+    // The fixture is the only interrupt consumer; no task reads a global ISR
+    // as evidence of completion. Every DMA request is reclaimed from its ring.
+    let mut interrupt = rng.take_interrupt().unwrap();
     let base = ax_mm::iomap(address.into(), 0x210000).unwrap().as_usize();
-    rng.enable_interrupts();
     guest::pin_to_boot_cpu();
     let cpu = arceos::percpu::this_cpu_id();
     let mut assigned = guest::activate(domain, &[(source, None)], cpu).unwrap();
@@ -189,7 +195,7 @@ fn verify_retirement(
             core::hint::spin_loop();
         }
     };
-    assert_eq!(rng.request_entropy(&mut [0]).unwrap(), 1);
+    rng.submit(1).unwrap();
     wait_pending();
     let id = IrqId::new(domain, HwIrq(source));
     assert_eq!(
@@ -200,10 +206,8 @@ fn verify_retirement(
         Some(id)
     );
     assert!(!guest::is_empty());
-    assert!(
-        rng.ack_interrupt()
-            .contains(InterruptStatus::QUEUE_INTERRUPT)
-    );
+    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
+    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
 
     let device = controller.lock().unwrap();
     let enable_reg = |context: usize| (base + 0x2000 + context * 0x80) as *mut u32;
@@ -247,7 +251,7 @@ fn verify_retirement(
             claim.read_volatile()
         }
     };
-    assert_eq!(rng.request_entropy(&mut [0]).unwrap(), 1);
+    rng.submit(1).unwrap();
     wait_pending();
     {
         let (_device, saved) = isolate();
@@ -279,25 +283,21 @@ fn verify_retirement(
         source,
         "retirement left the first hardware claim outstanding"
     );
-    assert!(
-        rng.ack_interrupt()
-            .contains(InterruptStatus::QUEUE_INTERRUPT)
-    );
+    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
+    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
     assert!(
         guest::is_empty(),
         "the previous completion token was reusable"
     );
-    assert_eq!(rng.request_entropy(&mut [0]).unwrap(), 1);
+    rng.submit(1).unwrap();
     wait_pending();
     assert_eq!(
         read_claim(),
         0,
         "a stale completion released a later hardware claim"
     );
-    assert!(
-        rng.ack_interrupt()
-            .contains(InterruptStatus::QUEUE_INTERRUPT)
-    );
+    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
+    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
     let finish_claim = || {
         // SAFETY: The fixture owns the current claim in this context.
         unsafe { claim.write_volatile(source) };
@@ -313,4 +313,6 @@ fn verify_retirement(
         guest::activate(domain, &[(source, None)], cpu).err(),
         Some(IrqError::Busy)
     );
+    drop(interrupt);
+    rng.shutdown().unwrap();
 }

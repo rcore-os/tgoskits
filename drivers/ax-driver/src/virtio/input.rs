@@ -1,16 +1,23 @@
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, format, string::String};
-
-use rdif_input::{AbsInfo, Event, EventType, InputDeviceId, InputError, InputEvent};
-use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
-use virtio_drivers::{
-    Error as VirtIoError,
-    device::input::{InputConfigSelect, VirtIOInput},
-    transport::{InterruptStatus, Transport},
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, sync::Arc};
+use core::{
+    hint::spin_loop,
+    mem,
+    sync::atomic::{AtomicU8, Ordering},
 };
 
-use crate::{BindingInfo, input::PlatformDeviceInput, virtio::VirtIoHalImpl};
+use ax_virtio_input::Input;
+#[cfg(feature = "pci")]
+use ax_virtio_transport::DeviceType;
+use ax_virtio_transport::{Device, Error as VirtIoError, Interrupt, InterruptStatus};
+use dma_api::DeviceDma;
+use rdif_input::{
+    AbsInfo, Event, EventType, HardIrqHandler, InputDeviceId, InputError, InputEvent,
+};
+use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
+
+use crate::{BindingInfo, input::PlatformDeviceInput};
 #[cfg(feature = "pci")]
 use crate::{PciIrqRequirement, binding_info_from_pci};
 
@@ -24,86 +31,81 @@ crate::model_register!(
     }],
 );
 
+const IRQ_ENABLED: u8 = 1;
+const IRQ_ACTIVE: u8 = 2;
+
 #[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
-    if crate::pci::virtio_endpoint_type(probe.endpoint())
-        != Some(virtio_drivers::transport::DeviceType::Input)
-    {
+    if crate::pci::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Input) {
         return Err(OnProbeError::NotMatch);
     }
-    let pci_info = probe.info();
-    let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
-    let _dma = super::require_direct_coherent_pci_dma(&probe, "virtio-input")?;
-    // Linux installs the PCI IRQ action before querying input capabilities and
-    // setting DRIVER_OK. VirtIOInput::new completes device initialization here,
-    // so keep INTx masked until the OS has installed and enabled its action.
-    let (transport, intx) = crate::pci::take_virtio_input_transport(probe.endpoint_mut())?;
-    let mut dev = VirtIoInputDevice::new(transport).map_err(|err| {
-        OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
-    })?;
+    let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
+    let dma = super::require_direct_coherent_pci_dma(&probe, "virtio-input")?;
+    // INTx remains masked until the runtime has installed and enabled its action.
+    let (device, intx) = crate::pci::take_virtio_input_transport(probe.endpoint_mut())?;
+    let mut dev = VirtIoInputDevice::new(device, &dma).map_err(probe_error)?;
     dev.intx = Some(intx);
-    let irq = probe
-        .into_platform_device()
-        .register_input_with_info(dev, info);
-    log::info!("registered virtio input device irq={irq:?}");
+    register(probe.into_platform_device(), dev, info);
     Ok(())
 }
 
-/// Registers a VirtIO input transport with no pre-resolved interrupt binding.
+/// Registers a VirtIO input device with no pre-resolved interrupt binding.
 ///
 /// # Errors
 ///
 /// Returns [`OnProbeError`] if the VirtIO input device cannot be initialized.
-pub fn register_transport<T: Transport + 'static>(
+pub fn register_transport(
     plat_dev: PlatformDevice,
-    transport: T,
+    device: Device,
+    dma: DeviceDma,
 ) -> Result<(), OnProbeError> {
-    register_transport_with_info(plat_dev, transport, BindingInfo::empty())
+    register_transport_with_info(plat_dev, device, BindingInfo::empty(), dma)
 }
 
-/// Registers a VirtIO input transport with explicit interrupt binding metadata.
+/// Registers a VirtIO input device with explicit interrupt binding metadata.
 ///
 /// # Errors
 ///
 /// Returns [`OnProbeError`] if the VirtIO input device cannot be initialized.
-pub fn register_transport_with_info<T: Transport + 'static>(
+pub fn register_transport_with_info(
     plat_dev: PlatformDevice,
-    transport: T,
+    device: Device,
     info: BindingInfo,
+    dma: DeviceDma,
 ) -> Result<(), OnProbeError> {
-    let dev = VirtIoInputDevice::new(transport).map_err(|err| {
-        OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
-    })?;
+    let dev = VirtIoInputDevice::new(device, &dma).map_err(probe_error)?;
+    register(plat_dev, dev, info);
+    Ok(())
+}
+
+fn register(plat_dev: PlatformDevice, dev: VirtIoInputDevice, info: BindingInfo) {
     let irq = plat_dev.register_input_with_info(dev, info);
     log::info!("registered virtio input device irq={irq:?}");
-    Ok(())
 }
 
-struct VirtIoInputDevice<T: Transport + 'static> {
-    // Drop masks the function before the raw driver's queues are released.
+fn probe_error(err: VirtIoError) -> OnProbeError {
+    OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
+}
+
+struct VirtIoInputDevice {
+    #[cfg(feature = "pci")]
     intx: Option<crate::pci::VirtioPciIntxControl>,
-    raw: VirtIOInput<VirtIoHalImpl, T>,
+    raw: Option<Input>,
+    interrupt: Option<Interrupt>,
+    irq_state: Arc<AtomicU8>,
     device_id: InputDeviceId,
     name: String,
     physical_location: String,
     unique_id: String,
-    irq_enabled: bool,
 }
 
-unsafe impl<T: Transport + 'static> Send for VirtIoInputDevice<T> {}
-
-impl<T: Transport + 'static> VirtIoInputDevice<T> {
-    fn new(mut transport: T) -> Result<Self, VirtIoError> {
-        super::reject_access_platform(&mut transport)?;
-        let mut raw = VirtIOInput::new(transport)?;
+impl VirtIoInputDevice {
+    fn new(device: Device, dma: &DeviceDma) -> Result<Self, VirtIoError> {
+        // SAFETY: probe provides the exclusive device and binds coherent,
+        // untranslated DMA for the same requester before registration.
+        let mut raw = unsafe { Input::new(device, dma) }?;
         let name = raw.name().unwrap_or_else(|_| "<unknown>".to_owned());
-        let id = raw.ids()?;
-        let device_id = InputDeviceId {
-            bus_type: id.bustype,
-            vendor: id.vendor,
-            product: id.product,
-            version: id.version,
-        };
+        let device_id = raw.ids()?;
         let physical_location = format!(
             "virtio-input/{:04x}:{:04x}:{:04x}:{:04x}",
             device_id.bus_type, device_id.vendor, device_id.product, device_id.version
@@ -112,31 +114,28 @@ impl<T: Transport + 'static> VirtIoInputDevice<T> {
             "virtio-{:04x}-{:04x}-{:04x}-{:04x}-{}",
             device_id.bus_type, device_id.vendor, device_id.product, device_id.version, name
         );
-        // Creating the event queue can raise an interrupt before the
-        // OS-specific evdev layer has installed its shared IRQ action.
-        // Acknowledge only the transport ISR here; queued input events remain
-        // in the virtqueue for the first reader to drain.
-        let _ = raw.ack_interrupt();
-
+        let interrupt = raw.take_interrupt()?;
         Ok(Self {
+            #[cfg(feature = "pci")]
             intx: None,
-            raw,
+            raw: Some(raw),
+            interrupt: Some(interrupt),
+            irq_state: Arc::new(AtomicU8::new(0)),
             device_id,
             name,
             physical_location,
             unique_id,
-            irq_enabled: false,
         })
     }
 }
 
-impl<T: Transport + 'static> DriverGeneric for VirtIoInputDevice<T> {
+impl DriverGeneric for VirtIoInputDevice {
     fn name(&self) -> &str {
         &self.name
     }
 }
 
-impl<T: Transport + 'static> rdif_input::Interface for VirtIoInputDevice<T> {
+impl rdif_input::Interface for VirtIoInputDevice {
     fn device_id(&self) -> InputDeviceId {
         self.device_id
     }
@@ -151,69 +150,121 @@ impl<T: Transport + 'static> rdif_input::Interface for VirtIoInputDevice<T> {
 
     fn get_event_bits(&mut self, ty: EventType, out: &mut [u8]) -> Result<bool, InputError> {
         self.raw
-            .query_config_select(InputConfigSelect::EvBits, ty as u8, out)
-            .map(|read| read != 0)
+            .as_mut()
+            .ok_or(InputError::NotAvailable)?
+            .event_bits(ty as u8, out)
             .map_err(map_input_err)
     }
 
     fn read_event(&mut self) -> Result<InputEvent, InputError> {
-        self.raw.ack_interrupt();
-        let event = self.raw.pop_pending_event().ok_or(InputError::Again)?;
-        Ok(InputEvent {
-            event_type: event.event_type,
-            code: event.code,
-            value: event.value as i32,
-        })
+        let event = self
+            .raw
+            .as_mut()
+            .ok_or(InputError::NotAvailable)?
+            .read_event();
+        if !matches!(event, Ok(_) | Err(VirtIoError::NotReady)) {
+            self.stop();
+        }
+        event.map_err(map_input_err)
     }
 
     fn get_prop_bits(&mut self, out: &mut [u8]) -> Result<usize, InputError> {
-        let bits = self.raw.prop_bits().map_err(map_input_err)?;
-        let len = bits.len().min(out.len());
-        out[..len].copy_from_slice(&bits[..len]);
-        Ok(len)
+        self.raw
+            .as_mut()
+            .ok_or(InputError::NotAvailable)?
+            .prop_bits(out)
+            .map_err(map_input_err)
     }
 
     fn get_abs_info(&mut self, axis: u8) -> Result<AbsInfo, InputError> {
-        let info = self.raw.abs_info(axis).map_err(map_input_err)?;
-        Ok(AbsInfo {
-            min: info.min as i32,
-            max: info.max as i32,
-            fuzz: info.fuzz as i32,
-            flat: info.flat as i32,
-            res: info.res as i32,
-        })
+        self.raw
+            .as_mut()
+            .ok_or(InputError::NotAvailable)?
+            .abs_info(axis)
+            .map_err(map_input_err)
     }
 
     fn enable_irq(&mut self) {
-        self.irq_enabled = true;
-        // The OS action must already be enabled: config queries and queued
-        // input may have left a pending ISR while this function was masked.
+        let Some(raw) = &self.raw else {
+            return;
+        };
+        if self.interrupt.is_some() {
+            return;
+        }
+        self.irq_state.fetch_or(IRQ_ENABLED, Ordering::Release);
+        raw.set_event_notifications(true);
+        // The runtime must already have enabled the action and will recheck
+        // the event ring for completions that preceded re-enabling delivery.
+        #[cfg(feature = "pci")]
         if let Some(intx) = &mut self.intx {
             intx.enable();
         }
     }
 
     fn disable_irq(&mut self) {
-        if let Some(intx) = &mut self.intx {
-            intx.disable();
-        }
-        self.irq_enabled = false;
+        self.mask_irq();
     }
 
-    fn is_irq_enabled(&self) -> bool {
-        self.irq_enabled
-    }
-
-    fn handle_irq(&mut self) -> Event {
-        let status = self.raw.ack_interrupt();
-        input_irq_event(self.irq_enabled, status)
+    fn take_irq_handler(&mut self) -> Option<HardIrqHandler> {
+        let mut interrupt = self.interrupt.take()?;
+        let state = Arc::clone(&self.irq_state);
+        Some(Box::new(move || handle_irq(&state, &mut interrupt)))
     }
 }
 
-fn input_irq_event(irq_enabled: bool, status: InterruptStatus) -> Event {
-    if !irq_enabled {
+impl Drop for VirtIoInputDevice {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl VirtIoInputDevice {
+    fn stop(&mut self) {
+        self.mask_irq();
+        if let Some(raw) = self.raw.take() {
+            // The action owns its endpoint. Closing the gate excludes new
+            // acknowledgements; wait for any active acknowledgement to leave.
+            // No IRQ callback takes the task lock or touches queue backing.
+            for _ in 0..10_000 {
+                if self.irq_state.load(Ordering::Acquire) & IRQ_ACTIVE == 0 {
+                    if let Err(error) = raw.shutdown() {
+                        log::error!("virtio-input reset failed; DMA quarantined: {error:?}");
+                    }
+                    return;
+                }
+                spin_loop();
+            }
+            log::error!("virtio-input IRQ did not quiesce; device and DMA quarantined");
+            mem::forget(raw);
+        }
+    }
+
+    fn mask_irq(&mut self) {
+        self.irq_state.fetch_and(!IRQ_ENABLED, Ordering::AcqRel);
+        #[cfg(feature = "pci")]
+        if let Some(intx) = &mut self.intx {
+            intx.disable();
+        }
+        if let Some(raw) = &self.raw {
+            raw.set_event_notifications(false);
+        }
+    }
+}
+
+fn handle_irq(state: &AtomicU8, interrupt: &mut Interrupt) -> Event {
+    if state
+        .compare_exchange(
+            IRQ_ENABLED,
+            IRQ_ENABLED | IRQ_ACTIVE,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
         return Event::none();
     }
+    let status = interrupt.ack();
+    state.fetch_and(!IRQ_ACTIVE, Ordering::Release);
     Event {
         handled: !status.is_empty(),
         input_ready: status.contains(InterruptStatus::QUEUE_INTERRUPT),
@@ -224,49 +275,9 @@ fn map_input_err(err: VirtIoError) -> InputError {
     match err {
         VirtIoError::Unsupported => InputError::NotSupported,
         VirtIoError::NotReady => InputError::Again,
-        _ => InputError::Other(alloc::boxed::Box::new(err)),
+        _ => InputError::Other(Box::new(err)),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_irq_is_ignored_until_driver_enables_it() {
-        let status =
-            InterruptStatus::QUEUE_INTERRUPT | InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT;
-
-        assert_eq!(input_irq_event(false, status), Event::none());
-    }
-
-    #[test]
-    fn input_irq_queue_interrupt_makes_input_ready() {
-        assert_eq!(
-            input_irq_event(true, InterruptStatus::QUEUE_INTERRUPT),
-            Event {
-                handled: true,
-                input_ready: true,
-            }
-        );
-    }
-
-    #[test]
-    fn input_irq_configuration_interrupt_is_claimed_without_input_ready() {
-        assert_eq!(
-            input_irq_event(true, InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT),
-            Event {
-                handled: true,
-                input_ready: false,
-            }
-        );
-    }
-
-    #[test]
-    fn input_irq_empty_status_is_not_claimed() {
-        assert_eq!(
-            input_irq_event(true, InterruptStatus::empty()),
-            Event::none()
-        );
-    }
-}
+mod tests;

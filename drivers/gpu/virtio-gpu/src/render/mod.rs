@@ -187,7 +187,7 @@ pub struct GpuIrqEvent {
 /// for [`RenderDevice::service_pending`] in task context.
 pub trait GpuIrqEndpoint: Send + Sync {
     /// Acknowledges the interrupt source and reports work for task context.
-    fn handle_irq(&self) -> GpuIrqEvent;
+    fn handle_irq(&mut self) -> GpuIrqEvent;
 }
 
 /// Device capabilities and DMA domain advertised by a GPU backend.

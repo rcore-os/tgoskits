@@ -1,7 +1,6 @@
 //! One VirtIO owner for rendering and display.
 
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::ToString,
     vec::Vec,
@@ -14,13 +13,12 @@ use core::{
 use dma_api::{
     DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping, DmaSegment,
 };
-use virtio_drivers::transport::Transport;
 
 use super::{
     BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle, DriverVersion,
-    GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
+    GpuError, GpuIdentity, GpuIrqEndpoint, GpuIrqEvent, PixelFormat, Resource3d,
 };
-use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
+use crate::{BlobMemory, Error, GpuInterrupt, Resource2dFormat, VirtIoGpu};
 
 mod commands;
 mod render_access;
@@ -72,30 +70,6 @@ struct OutputSnapshot {
     size: Option<(u32, u32)>,
 }
 
-// GET_DISPLAY_INFO returns every scanout in one response. Do not combine
-// snapshots from different host configurations during a resize.
-fn read_outputs<T: Transport>(raw: &mut VirtIoGpu<T>) -> Result<Vec<OutputSnapshot>, Error> {
-    let count = raw.output_count() as usize;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let info = raw.display_info()?;
-    Ok(info.pmodes[..count]
-        .iter()
-        .map(|mode| {
-            let connected = mode.enabled != 0;
-            let (width, height) = (mode.rect.width, mode.rect.height);
-            OutputSnapshot {
-                connected,
-                size: (connected
-                    && (1..=0xffff).contains(&width)
-                    && (1..=0xffff).contains(&height))
-                .then_some((width, height)),
-            }
-        })
-        .collect())
-}
-
 fn scanout_format(format: PixelFormat) -> Option<Resource2dFormat> {
     match format {
         PixelFormat::Xrgb8888 => Some(Resource2dFormat::B8G8R8X8Unorm),
@@ -120,8 +94,8 @@ fn new_token() -> Result<NonZeroU64, GpuError> {
 /// The adapter is independent of any OS allocator or lock. The caller supplies
 /// device-domain DMA backing and serializes mutable access. The transport and
 /// backing remain owned until the device confirms detach/unref or is reset.
-pub struct VirtIoGpuDevice<T: Transport> {
-    raw: VirtIoGpu<T>,
+pub struct VirtIoGpuDevice {
+    raw: VirtIoGpu,
     identity: GpuIdentity,
     next_resource: u32,
     next_context: u32,
@@ -129,7 +103,7 @@ pub struct VirtIoGpuDevice<T: Transport> {
     contexts: BTreeMap<u64, u32>,
     attachments: BTreeSet<(u64, u64)>,
     outputs: Vec<OutputSnapshot>,
-    irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
+    irq_endpoint: Option<GpuInterrupt>,
     lost: bool,
     transactions: Option<transaction::Engine>,
     display_dma: DmaAccessPool,
@@ -142,7 +116,17 @@ pub struct VirtIoGpuDevice<T: Transport> {
     teardowns: Vec<teardown::Teardown>,
 }
 
-impl<T: Transport> Drop for VirtIoGpuDevice<T> {
+impl GpuIrqEndpoint for GpuInterrupt {
+    fn handle_irq(&mut self) -> GpuIrqEvent {
+        let pending = !self.ack().is_empty();
+        GpuIrqEvent {
+            handled: pending,
+            work_pending: pending,
+        }
+    }
+}
+
+impl Drop for VirtIoGpuDevice {
     fn drop(&mut self) {
         if self.display_dma.records().len() != 0 || self.render_dma.records().len() != 0 {
             // Preserve the raw owner's blocking-reset contract on drop.
@@ -154,17 +138,14 @@ impl<T: Transport> Drop for VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     /// Uses the transport's DMA capability for all display imports and uploads.
-    pub fn new(
-        mut raw: VirtIoGpu<T>,
-        mut identity: GpuIdentity,
-        irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
-    ) -> Result<Self, Error> {
+    pub fn new(mut raw: VirtIoGpu, mut identity: GpuIdentity) -> Result<Self, Error> {
         let display_dma = DmaAccessPool::new(raw.dma().clone(), transaction::DISPLAY_LEASE_LIMIT)
             .map_err(|_| Error::DmaError)?;
         let render_dma = DmaAccessPool::new_growing(raw.dma().clone());
         let outputs = read_outputs(&mut raw)?;
+        let irq_endpoint = Some(raw.take_interrupt()?);
         identity.driver_name = "virtio_gpu".to_string();
         if identity.device_name.is_empty() {
             identity.device_name = "virtio-gpu0".to_string();
@@ -398,7 +379,31 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     }
 }
 
-pub(super) fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
+// GET_DISPLAY_INFO returns every scanout in one response. Do not combine
+// snapshots from different host configurations during a resize.
+fn read_outputs(raw: &mut VirtIoGpu) -> Result<Vec<OutputSnapshot>, Error> {
+    let count = raw.output_count() as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let info = raw.display_info()?;
+    Ok(info.pmodes[..count]
+        .iter()
+        .map(|mode| {
+            let connected = mode.enabled != 0;
+            let (width, height) = (mode.rect.width, mode.rect.height);
+            OutputSnapshot {
+                connected,
+                size: (connected
+                    && (1..=0xffff).contains(&width)
+                    && (1..=0xffff).contains(&height))
+                .then_some((width, height)),
+            }
+        })
+        .collect())
+}
+
+pub(super) fn retire_stopped_pool(raw: &VirtIoGpu, pool: &mut DmaAccessPool) {
     if !raw.is_reset() {
         return;
     }
@@ -468,10 +473,10 @@ fn map_error(error: Error) -> GpuError {
         Error::DeviceRejected(0x1202 | 0x1205) => GpuError::InvalidArgument,
         Error::DeviceRejected(0x1203 | 0x1204) => GpuError::InvalidHandle,
         Error::DmaError => GpuError::OutOfMemory,
-        Error::VirtIo(virtio_drivers::Error::DmaError) => GpuError::OutOfMemory,
-        Error::VirtIo(virtio_drivers::Error::QueueFull | virtio_drivers::Error::AlreadyUsed) => {
-            GpuError::Busy
-        }
+        Error::VirtIo(ax_virtio_transport::Error::DmaError) => GpuError::OutOfMemory,
+        Error::VirtIo(
+            ax_virtio_transport::Error::QueueFull | ax_virtio_transport::Error::AlreadyUsed,
+        ) => GpuError::Busy,
         // The async control queue reports its own exhaustion (ring and parking
         // FIFO full, host not draining) instead of blocking.
         Error::QueueBusy => GpuError::Busy,

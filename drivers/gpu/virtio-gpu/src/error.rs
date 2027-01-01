@@ -67,17 +67,17 @@ pub enum Error {
     QueueBroken,
     /// Failure reported by the underlying virtio transport or driver.
     #[error("virtio error: {0}")]
-    VirtIo(virtio_drivers::Error),
+    VirtIo(ax_virtio_transport::Error),
 }
 
-impl From<virtio_drivers::Error> for Error {
-    fn from(err: virtio_drivers::Error) -> Self {
+impl From<ax_virtio_transport::Error> for Error {
+    fn from(err: ax_virtio_transport::Error) -> Self {
         // Keep the domain meaning of the failures callers branch on and wrap
         // everything else unchanged.
         match err {
-            virtio_drivers::Error::Unsupported => Error::Unsupported,
-            virtio_drivers::Error::NotReady => Error::NotReady,
-            virtio_drivers::Error::InvalidParam => Error::InvalidParam,
+            ax_virtio_transport::Error::Unsupported => Error::Unsupported,
+            ax_virtio_transport::Error::NotReady => Error::NotReady,
+            ax_virtio_transport::Error::InvalidParam => Error::InvalidParam,
             other => Error::VirtIo(other),
         }
     }

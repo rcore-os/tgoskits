@@ -1,0 +1,12 @@
+[package]
+name = "ax-virtio-rng"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Portable device-scoped VirtIO entropy source"
+
+[dependencies]
+ax-virtio-queue.workspace = true
+ax-virtio-transport.workspace = true
+dma-api.workspace = true

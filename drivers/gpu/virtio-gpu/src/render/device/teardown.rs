@@ -3,8 +3,6 @@
 use alloc::boxed::Box;
 use core::fmt;
 
-use virtio_drivers::transport::Transport;
-
 use super::{GuestAccess, Resource, ResourceKind, VirtIoGpuDevice};
 use crate::{
     ControlToken, Error, ResetUnconfirmed, VirtIoGpu,
@@ -97,7 +95,7 @@ pub(super) struct Teardown {
     progress: Progress,
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     /// Accepts retirement on this owner without issuing a command or waiting.
     ///
     /// A rejection returns the original request (including its reservation);
@@ -278,11 +276,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
 
 // Shared with display service, which already pumps controlq and handles
 // device-wide stop. No guard destructor runs during advancement.
-pub(super) fn advance<T: Transport>(
-    teardowns: &mut [Teardown],
-    raw: &mut VirtIoGpu<T>,
-    lost: &mut bool,
-) {
+pub(super) fn advance(teardowns: &mut [Teardown], raw: &mut VirtIoGpu, lost: &mut bool) {
     if teardowns.is_empty() || *lost {
         return;
     }
@@ -304,7 +298,7 @@ pub(super) fn advance<T: Transport>(
 }
 
 impl Teardown {
-    fn advance<T: Transport>(&mut self, raw: &mut VirtIoGpu<T>) -> Result<(), Error> {
+    fn advance(&mut self, raw: &mut VirtIoGpu) -> Result<(), Error> {
         let step = match self.progress {
             Progress::Reclaimable(_) => return Ok(()),
             Progress::Ready(step) => step,

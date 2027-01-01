@@ -1,25 +1,27 @@
 //! The virtio-gpu control device.
 
-use alloc::vec::Vec;
-use core::{hint::spin_loop, mem::size_of};
-
-use virtio_drivers::{
-    PAGE_SIZE, read_config,
-    transport::{DeviceStatus, InterruptStatus, Transport},
-    write_config,
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    hint::spin_loop,
+    mem::size_of,
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+use ax_virtio_transport::{Device, DeviceType, Interrupt, InterruptStatus};
+use dma_api::{DeviceDma, DmaCoherency, DmaDomainId};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
     BLOB_FLAG_USE_CROSS_DEVICE, BLOB_FLAG_USE_MASK, BLOB_MEM_GUEST, BLOB_MEM_HOST3D,
     BLOB_MEM_HOST3D_GUEST, BlobMemory, CapsetInfo, CursorCommand, CursorSubmission, Error,
-    IrqEvent, MAP_CACHE_MASK, OutputInfo, Rect, Resource2dFormat, ResourceCreate3d,
-    ResourceCreateBlob, Transfer3d,
+    MAP_CACHE_MASK, OutputInfo, Rect, Resource2dFormat, ResourceCreate3d, ResourceCreateBlob,
+    Transfer3d,
     ctrl::ControlQueue,
-    cursor::{CURSOR_QUEUE, CursorQueue},
+    cursor::CursorQueue,
     wire::{
+        CONFIG_BLOB_ALIGNMENT, CONFIG_EVENTS_CLEAR, CONFIG_EVENTS_READ, CONFIG_NUM_SCANOUTS,
         CmdCtxCreate, CmdCtxResource, CmdGetCapset, CmdGetCapsetInfo, CmdResourceCreate3D,
-        CmdResourceCreateBlob, CmdResourceMapBlob, CmdSubmit3D, CmdTransferHost3D, Command, Config,
+        CmdResourceCreateBlob, CmdResourceMapBlob, CmdSubmit3D, CmdTransferHost3D, Command,
         CtrlHeader, Features, GPU_FLAG_FENCE, MemEntry, ResourceAttachBacking, ResourceCreate2D,
         ResourceFlush, RespCapsetInfo, RespDisplayInfo, RespMapInfo, SUPPORTED_FEATURES,
         SetScanout, SetScanoutBlob, TransferToHost2D, VIRTIO_GPU_EVENT_DISPLAY,
@@ -27,17 +29,13 @@ use crate::{
 };
 
 const CONTROL_QUEUE: u16 = 0;
-const RESET_READ_LIMIT: usize = 100_000;
 
 /// A device reset was requested, but status zero has not been observed.
 ///
 /// Keep DMA and display resources alive; retry via [`VirtIoGpu::try_stop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("virtio-gpu reset has not been confirmed (status {status:?})")]
-pub struct ResetUnconfirmed {
-    /// Last transport status observed.
-    pub status: DeviceStatus,
-}
+#[error("virtio-gpu reset has not been confirmed")]
+pub struct ResetUnconfirmed;
 
 /// A device shared-memory region backing mappable blob resources.
 ///
@@ -103,7 +101,7 @@ pub enum DisplayControl {
     },
 }
 
-/// A virtio-gpu device driven over any [`Transport`].
+/// A VirtIO GPU with task-owned control and queue endpoints.
 ///
 /// The driver covers the 2D display path and the virgl 3D path. Capabilities
 /// that the device did not negotiate are rejected with [`Error::Unsupported`]
@@ -116,9 +114,10 @@ pub enum DisplayControl {
 /// matching successful response. A failed untracked command stops the
 /// stream because later commands can depend on it. Blocking queries use
 /// dedicated storage and may complete out of order with rendering.
-pub struct VirtIoGpu<T: Transport> {
-    transport: T,
-    dma: dma_api::DeviceDma,
+pub struct VirtIoGpu {
+    device: Device,
+    dma: DeviceDma,
+    config_pending: Arc<AtomicBool>,
     /// Queue carrying control commands, with the async submission state.
     pub(crate) ctrl: ControlQueue,
     cursor: Option<CursorQueue>,
@@ -144,8 +143,8 @@ pub struct VirtIoGpu<T: Transport> {
     hostmem: Option<HostMemRegion>,
 }
 
-impl<T: Transport> VirtIoGpu<T> {
-    /// Initialises the device over `transport` and negotiates the feature set.
+impl VirtIoGpu {
+    /// Initialises the VirtIO `device` and negotiates the feature set.
     ///
     /// `clock` must return monotonically increasing nanoseconds (for example
     /// a platform monotonic-time reader). It bounds the driver's blocking
@@ -158,76 +157,41 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Request cursorq only when the adapter routes queue 1 notifications and
     /// completions. Queue support alone does not guarantee cursor image retirement.
     pub fn new(
-        mut transport: T,
+        mut device: Device,
         clock: fn() -> u64,
         setup_cursor: bool,
-        bind_dma: impl FnOnce() -> Result<dma_api::DeviceDma, Error>,
+        bind_dma: impl FnOnce() -> Result<DeviceDma, Error>,
     ) -> Result<Self, Error> {
-        // Unlike Transport::begin_init, wait for reset to be acknowledged
-        // before setting ACKNOWLEDGE and starting a new ring lifetime.
-        transport.set_status(DeviceStatus::empty());
-        if !read_reset(&transport).is_empty() {
-            return Err(Error::NotReady);
+        if device.device_type() != DeviceType::GPU {
+            return Err(ax_virtio_transport::Error::InvalidDevice.into());
         }
-        let initial = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
-        transport.set_status(initial);
-        let offered = Features::from_bits_truncate(transport.read_device_features());
-        // VirtIO 1.2 section 6.1 guarantees guest-physical addressing only
-        // when ACCESS_PLATFORM is absent. Reject before publishing any queue.
-        if offered.contains(Features::ACCESS_PLATFORM) {
-            transport.set_status(initial | DeviceStatus::FAILED);
-            return Err(Error::Unsupported);
-        }
-        let negotiated = offered & SUPPORTED_FEATURES;
-        transport.write_driver_features(negotiated.bits());
-        transport.set_status(initial | DeviceStatus::FEATURES_OK);
-        transport.set_guest_page_size(PAGE_SIZE as u32);
-
-        if negotiated.contains(Features::VERSION_1)
-            && !transport.get_status().contains(DeviceStatus::FEATURES_OK)
-        {
-            return Err(Error::NotReady);
-        }
+        // Do not negotiate ACCESS_PLATFORM: backing uses coherent guest-physical addresses.
+        let negotiated =
+            Features::from_bits_truncate(device.negotiate(SUPPORTED_FEATURES.bits(), 0)?);
         let dma = bind_dma()?;
-        if dma.info().domain() != dma_api::DmaDomainId::Direct
-            || dma.info().coherency() != dma_api::DmaCoherency::Coherent
+        if dma.info().domain() != DmaDomainId::Direct
+            || dma.info().coherency() != DmaCoherency::Coherent
         {
             return Err(Error::Unsupported);
         }
-        let events_read = read_config!(transport, Config, events_read)?;
-        let num_scanouts = read_config!(transport, Config, num_scanouts)?;
-        log::debug!(
-            "virtio-gpu config: events_read={events_read:#x}, num_scanouts={num_scanouts:#x}"
-        );
-
+        let num_scanouts = device.read_consistent(|device| device.read_u32(CONFIG_NUM_SCANOUTS))?;
         let has_virgl = negotiated.contains(Features::VIRGL);
         let has_resource_blob = negotiated.contains(Features::RESOURCE_BLOB);
         let has_context_init = negotiated.contains(Features::CONTEXT_INIT);
-        // The alignment register only exists once the feature was
-        // negotiated; reading it from a legacy device is undefined.
+        // The alignment register only exists once the feature was negotiated.
         let blob_alignment = negotiated
             .contains(Features::BLOB_ALIGNMENT)
-            .then(|| read_config!(transport, Config, blob_alignment))
+            .then(|| device.read_consistent(|device| device.read_u32(CONFIG_BLOB_ALIGNMENT)))
             .transpose()?;
         let event_idx = negotiated.contains(Features::RING_EVENT_IDX);
-        let cursor = if setup_cursor
-            && num_scanouts != 0
-            && negotiated.contains(Features::VERSION_1)
-            && !transport.requires_legacy_layout()
-        {
-            let size = transport.max_queue_size(CURSOR_QUEUE);
-            if size == 0 {
-                None
-            } else if transport.queue_used(CURSOR_QUEUE) {
-                return Err(Error::NotReady);
-            } else {
-                Some(CursorQueue::allocate(&dma, size, event_idx)?)
-            }
+        let cursor = if setup_cursor && num_scanouts != 0 && !device.legacy() {
+            CursorQueue::allocate(&mut device, &dma, event_idx)?
         } else {
             None
         };
+        let config_pending = Arc::new(AtomicBool::new(false));
         let ctrl = ControlQueue::new(
-            &mut transport,
+            &mut device,
             CONTROL_QUEUE,
             &dma,
             negotiated.contains(Features::RING_INDIRECT_DESC),
@@ -241,8 +205,9 @@ impl<T: Transport> VirtIoGpu<T> {
         );
 
         let mut gpu = Self {
-            transport,
+            device,
             dma,
+            config_pending,
             ctrl,
             cursor,
             next_wire_fence: 1,
@@ -257,22 +222,21 @@ impl<T: Transport> VirtIoGpu<T> {
             hostmem: None,
         };
         if let Some(cursor) = &gpu.cursor {
-            cursor.publish(&mut gpu.transport)?;
-            if !gpu.transport.queue_used(CURSOR_QUEUE) {
-                // Drop rolls back both publications. It cannot free either
-                // queue if whole-device reset readback fails.
-                return Err(Error::NotReady);
-            }
+            // SAFETY: the cursor was prepared on this device before either
+            // queue was published, and the GPU retains its page until reset.
+            unsafe { cursor.publish(&mut gpu.device) };
         }
-        gpu.transport.finish_init();
-        if gpu.cursor.is_some() && !gpu.transport_ready() {
-            return Err(Error::NotReady);
+        if let Err(error) = gpu.device.finish() {
+            // A published queue cannot be released without stop proof, even
+            // when initialization fails before handing the GPU to a caller.
+            gpu.discard_unpublished();
+            return Err(error.into());
         }
         Ok(gpu)
     }
 
     /// DMA capability bound to this device before either queue was published.
-    pub fn dma(&self) -> &dma_api::DeviceDma {
+    pub fn dma(&self) -> &DeviceDma {
         &self.dma
     }
 
@@ -302,77 +266,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.num_scanouts
     }
 
-    /// Stops all host DMA before returning to a caller that releases backing.
-    ///
-    /// Legacy callers rely on return as stop proof. This waits indefinitely
-    /// if hardware never acknowledges reset. New owners should use
-    /// [`Self::try_stop`] and retain DMA on failure.
-    pub fn reset(&mut self) {
-        if let Err(error) = self.try_stop() {
-            log::error!("virtio-gpu: {error}; holding DMA until reset completes");
-            while !self.transport.get_status().is_empty() {
-                spin_loop();
-            }
-            self.finish_reset();
-        }
-    }
-
-    /// Requests whole-device reset and checks for status zero with a bounded
-    /// number of reads. Both queues stop accepting work immediately, but a
-    /// returned error is not hardware stop proof.
-    ///
-    /// Only `Ok(())` proves reset. On failure, keep this device and external
-    /// backing alive and retry. Unresolved display controls report
-    /// [`Error::DeviceLost`] via [`Self::take_display_result`] even if reset
-    /// is unconfirmed. Pending cursor commands are not reported consumed.
-    /// This owner cannot restart, including after a successful reset.
-    pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
-        self.stop_with(read_reset)
-    }
-
-    /// Like `try_stop`, but reads status at most once so a task can retry
-    /// without waiting under the owner lock.
-    #[cfg(feature = "render")]
-    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
-        self.stop_with(Transport::get_status)
-    }
-
-    fn stop_with(
-        &mut self,
-        read_status: impl FnOnce(&T) -> DeviceStatus,
-    ) -> Result<(), ResetUnconfirmed> {
-        if self.reset_done {
-            return Ok(());
-        }
-        if !self.reset_requested {
-            self.reset_requested = true;
-            self.ctrl.block();
-            self.transport.set_status(DeviceStatus::empty());
-        }
-        let status = read_status(&self.transport);
-        if !status.is_empty() {
-            return Err(ResetUnconfirmed { status });
-        }
-        self.finish_reset();
-        Ok(())
-    }
-
-    fn finish_reset(&mut self) {
-        if self.cursor.is_some() {
-            self.transport.queue_unset(CURSOR_QUEUE);
-        }
-        self.transport.queue_unset(CONTROL_QUEUE);
-        self.cursor = None;
-        self.ctrl.invalidate();
-        self.reset_done = true;
-    }
-
-    fn transport_ready(&self) -> bool {
-        let status = self.transport.get_status();
-        status.contains(DeviceStatus::DRIVER_OK | DeviceStatus::FEATURES_OK)
-            && !status.intersects(DeviceStatus::DEVICE_NEEDS_RESET | DeviceStatus::FAILED)
-    }
-
     /// Reports whether this owner can currently submit cursorq commands.
     pub fn has_cursor_queue(&self) -> bool {
         !self.reset_requested
@@ -386,11 +279,10 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Reclaim completions and retry in task context.
     pub fn cursor_submit(&mut self, command: CursorCommand) -> Result<CursorSubmission, Error> {
         self.check_cursor_transport()?;
-        self.cursor.as_mut().ok_or(Error::Unsupported)?.submit(
-            &mut self.transport,
-            command,
-            self.num_scanouts,
-        )
+        self.cursor
+            .as_mut()
+            .ok_or(Error::Unsupported)?
+            .submit(command, self.num_scanouts)
     }
 
     /// Reclaims one consumed cursor descriptor in task context.
@@ -402,19 +294,6 @@ impl<T: Transport> VirtIoGpu<T> {
     pub fn cursor_reclaim(&mut self) -> Result<Option<CursorSubmission>, Error> {
         self.check_cursor_transport()?;
         self.cursor.as_mut().ok_or(Error::Unsupported)?.reclaim()
-    }
-
-    fn check_cursor_transport(&self) -> Result<(), Error> {
-        if self.reset_requested {
-            return Err(Error::DeviceLost);
-        }
-        if self.cursor.is_none() {
-            return Err(Error::Unsupported);
-        }
-        if !self.transport_ready() {
-            return Err(Error::DeviceLost);
-        }
-        Ok(())
     }
 
     #[cfg(feature = "render")]
@@ -435,47 +314,32 @@ impl<T: Transport> VirtIoGpu<T> {
         })
     }
 
-    /// Acknowledges the pending interrupt and reports what it carried.
+    /// Transfers the sole destructive interrupt reader to an IRQ handler.
+    pub fn take_interrupt(&mut self) -> Result<GpuInterrupt, Error> {
+        Ok(GpuInterrupt {
+            interrupt: self.device.take_interrupt()?,
+            config_pending: Arc::clone(&self.config_pending),
+        })
+    }
+
+    /// Handles a configuration hint in task context without re-reading the ISR.
     ///
-    /// A device-configuration interrupt is read out of the config space, as
-    /// Linux does in `virtio_gpu_config_changed_work_func()`: only the pending
-    /// `VIRTIO_GPU_EVENT_DISPLAY` bit sets `display_changed`, and it is cleared
-    /// through `events_clear`. Config-space reads and writes cannot fail the
-    /// interrupt: an unreadable `events_read` conservatively reports
-    /// `display_changed`, a failed clear is ignored, and the configuration
-    /// interrupt stays reported as handled either way, because the status bit
-    /// was already acknowledged.
-    pub fn ack_interrupt(&mut self) -> IrqEvent {
-        let status = self.transport.ack_interrupt();
-        let queue = status.contains(InterruptStatus::QUEUE_INTERRUPT);
-        let configuration = status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT);
-        let mut display_changed = false;
-        if configuration {
-            match read_config!(self.transport, Config, events_read) {
-                Ok(events) => {
-                    if events & VIRTIO_GPU_EVENT_DISPLAY != 0 {
-                        display_changed = true;
-                        // A failed clear is not fatal: the event stays
-                        // reported and a later interrupt re-reads the same
-                        // register.
-                        let _ = write_config!(
-                            self.transport,
-                            Config,
-                            events_clear,
-                            VIRTIO_GPU_EVENT_DISPLAY
-                        );
-                    }
-                }
-                // The events register is unreadable, so the pending event
-                // cannot be classified. Report a display change rather than
-                // dropping the interrupt.
-                Err(_) => display_changed = true,
-            }
+    /// Only `VIRTIO_GPU_EVENT_DISPLAY` is cleared. An unreadable event register
+    /// conservatively reports a display change, and a clear failure does not
+    /// suppress the event.
+    pub fn take_display_change(&mut self) -> bool {
+        if !self.config_pending.swap(false, Ordering::AcqRel) {
+            return false;
         }
-        IrqEvent {
-            queue,
-            configuration,
-            display_changed,
+        match self.device.read_u32(CONFIG_EVENTS_READ) {
+            Ok(events) if events & VIRTIO_GPU_EVENT_DISPLAY != 0 => {
+                let _ = self
+                    .device
+                    .write_u32(CONFIG_EVENTS_CLEAR, VIRTIO_GPU_EVENT_DISPLAY);
+                true
+            }
+            Ok(_) => false,
+            Err(_) => true,
         }
     }
 
@@ -568,26 +432,6 @@ impl<T: Transport> VirtIoGpu<T> {
                 })
             }
         }
-    }
-
-    /// Each token retains the result of its own wire command.
-    fn enqueue_display_fenced<Req: IntoBytes + Immutable>(
-        &mut self,
-        command: Command,
-        data: Option<&[u8]>,
-        request: impl FnOnce(CtrlHeader) -> Req,
-    ) -> Result<crate::ControlToken, Error> {
-        let wire = self.wire_fence()?;
-        let req = request(CtrlHeader::with_fence(command, 0, wire));
-        let token = self.ctrl.enqueue_tracked(&mut self.transport, &req, data)?;
-        self.next_wire_fence = wire + 1;
-        Ok(token)
-    }
-
-    /// Take the terminal result once, or return `Ok(None)` if still pending.
-    /// Failure does not establish that the device stopped accessing memory.
-    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
-        self.ctrl.take_control_result(token)
     }
 
     /// Attaches device-visible ranges to a resource in their supplied order.
@@ -694,37 +538,6 @@ impl<T: Transport> VirtIoGpu<T> {
         !self.reset_requested && self.transport_ready()
     }
 
-    fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
-        self.ctrl_notify();
-        loop {
-            let progress = self.pump_completions();
-            let result = self.take_display_result(token)?;
-            if result.is_some() {
-                return Ok(());
-            }
-            progress?;
-            spin_loop();
-        }
-    }
-
-    /// Issues a local ticket only after acceptance. Commands with a wire
-    /// fence also consume the ID used to build the request, including when
-    /// accepted into the parking FIFO. Neither counter advances on rejection.
-    fn enqueue_render<Req: IntoBytes + Immutable>(
-        &mut self,
-        req: &Req,
-        data: Option<&[u8]>,
-        wire: u64,
-    ) -> Result<u64, Error> {
-        let completion = self.next_render_ticket;
-        let next = completion.checked_add(1).ok_or(Error::Overflow)?;
-        self.ctrl
-            .enqueue(&mut self.transport, req, data, completion)?;
-        self.next_render_ticket = next;
-        self.next_wire_fence = wire + 1;
-        Ok(completion)
-    }
-
     // --- 3D (virgl) commands ---
 
     /// Whether the device negotiated virgl 3D support.
@@ -750,18 +563,6 @@ impl<T: Transport> VirtIoGpu<T> {
     /// `has_virgl`.
     pub fn has_context_init(&self) -> bool {
         self.has_context_init
-    }
-
-    /// Rejects 3D commands when virgl was not negotiated.
-    ///
-    /// Every 3D command is undefined without the feature and the host would
-    /// reject it, so the driver fails early with a domain error.
-    fn require_virgl(&self) -> Result<(), Error> {
-        if self.has_virgl {
-            Ok(())
-        } else {
-            Err(Error::Unsupported)
-        }
     }
 
     /// Queries capset metadata by index, starting at 0.
@@ -841,9 +642,7 @@ impl<T: Transport> VirtIoGpu<T> {
         let nlen = bytes.len().min(cmd.debug_name.len());
         cmd.debug_name[..nlen].copy_from_slice(&bytes[..nlen]);
         cmd.nlen = nlen as u32;
-        self.ctrl
-            .enqueue(&mut self.transport, &cmd, None, 0)
-            .map(|_| ())
+        self.ctrl.enqueue(&cmd, None, 0).map(|_| ())
     }
 
     /// Destroys a 3D rendering context. Fire-and-forget (Linux
@@ -852,7 +651,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.require_virgl()?;
         self.ctrl
             .enqueue(
-                &mut self.transport,
                 &CtrlHeader::with_type_and_ctx(Command::CTX_DESTROY, ctx_id),
                 None,
                 0,
@@ -867,7 +665,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.require_virgl()?;
         self.ctrl
             .enqueue(
-                &mut self.transport,
                 &CmdCtxResource {
                     header: CtrlHeader::with_type_and_ctx(Command::CTX_ATTACH_RESOURCE, ctx_id),
                     resource_id,
@@ -890,9 +687,7 @@ impl<T: Transport> VirtIoGpu<T> {
             resource_id,
             _padding: 0,
         };
-        let token = self
-            .ctrl
-            .enqueue_tracked(&mut self.transport, &request, None)?;
+        let token = self.ctrl.enqueue_tracked(&request, None)?;
         self.next_wire_fence = wire + 1;
         self.wait_display_resource(token)
     }
@@ -905,7 +700,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.require_virgl()?;
         self.ctrl
             .enqueue(
-                &mut self.transport,
                 &CmdResourceCreate3D {
                     header: CtrlHeader::with_type_and_ctx(
                         Command::RESOURCE_CREATE_3D,
@@ -1158,7 +952,6 @@ impl<T: Transport> VirtIoGpu<T> {
 
         self.ctrl
             .enqueue(
-                &mut self.transport,
                 &CmdResourceCreateBlob {
                     header: CtrlHeader::with_type_and_ctx(
                         Command::RESOURCE_CREATE_BLOB,
@@ -1189,7 +982,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// obligation, discharged by their end-of-ioctl `virtio_gpu_notify()`).
     /// No-op when nothing has accumulated.
     pub fn ctrl_notify(&mut self) {
-        self.ctrl.notify(&mut self.transport);
+        self.ctrl.notify();
     }
 
     /// Pop and reclaim every used control-queue entry currently available.
@@ -1205,7 +998,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// Returns [`Error::QueueBroken`] after the device was reset or the queue
     /// observed a foreign completion; the queue is then unusable.
     pub fn pump_completions(&mut self) -> Result<(), Error> {
-        self.ctrl.pump_completions(&mut self.transport)
+        self.ctrl.pump_completions()
     }
 
     /// Block until the response for `fence_id` has been popped from the
@@ -1217,7 +1010,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// yet (the consumer's boundary [`VirtIoGpu::ctrl_notify`] may not have
     /// run).
     pub fn wait_fence(&mut self, fence_id: u64) -> Result<(), Error> {
-        self.ctrl.wait_fence(&mut self.transport, fence_id)
+        self.ctrl.wait_fence(fence_id)
     }
 
     /// Block until every enqueued command — fire-and-forget and synchronous
@@ -1230,7 +1023,7 @@ impl<T: Transport> VirtIoGpu<T> {
     /// device that is still (or was never) done — callers that cannot accept
     /// that race must reset the device instead (see [`VirtIoGpu::reset`]).
     pub fn wait_idle(&mut self) -> Result<(), Error> {
-        self.ctrl.wait_idle(&mut self.transport)
+        self.ctrl.wait_idle()
     }
 
     /// Non-blocking fence query: has the response for `fence_id` been popped?
@@ -1245,6 +1038,93 @@ impl<T: Transport> VirtIoGpu<T> {
     /// `virtio_gpu_wait_ioctl` (virtgpu_ioctl.c).
     pub fn fence_completed(&self, fence_id: u64) -> bool {
         self.ctrl.fence_completed(fence_id)
+    }
+
+    fn check_cursor_transport(&self) -> Result<(), Error> {
+        if self.reset_requested {
+            return Err(Error::DeviceLost);
+        }
+        if self.cursor.is_none() {
+            return Err(Error::Unsupported);
+        }
+        if !self.transport_ready() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
+    }
+
+    fn transport_ready(&self) -> bool {
+        self.device.is_running()
+    }
+
+    /// Each token retains the result of its own wire command.
+    fn enqueue_display_fenced<Req: IntoBytes + Immutable>(
+        &mut self,
+        command: Command,
+        data: Option<&[u8]>,
+        request: impl FnOnce(CtrlHeader) -> Req,
+    ) -> Result<crate::ControlToken, Error> {
+        let wire = self.wire_fence()?;
+        let req = request(CtrlHeader::with_fence(command, 0, wire));
+        let token = self.ctrl.enqueue_tracked(&req, data)?;
+        self.next_wire_fence = wire + 1;
+        Ok(token)
+    }
+
+    fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
+        self.ctrl_notify();
+        loop {
+            let progress = self.pump_completions();
+            let result = self.take_display_result(token)?;
+            if result.is_some() {
+                return Ok(());
+            }
+            progress?;
+            spin_loop();
+        }
+    }
+
+    /// Take the terminal result once, or return `Ok(None)` if still pending.
+    /// Failure does not establish that the device stopped accessing memory.
+    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
+        self.ctrl.take_control_result(token)
+    }
+
+    /// Rejects 3D commands when virgl was not negotiated.
+    ///
+    /// Every 3D command is undefined without the feature and the host would
+    /// reject it, so the driver fails early with a domain error.
+    fn require_virgl(&self) -> Result<(), Error> {
+        if self.has_virgl {
+            Ok(())
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+
+    /// Issues a local ticket only after acceptance. Commands with a wire
+    /// fence also consume the ID used to build the request, including when
+    /// accepted into the parking FIFO. Neither counter advances on rejection.
+    fn enqueue_render<Req: IntoBytes + Immutable>(
+        &mut self,
+        req: &Req,
+        data: Option<&[u8]>,
+        wire: u64,
+    ) -> Result<u64, Error> {
+        let completion = self.next_render_ticket;
+        let next = completion.checked_add(1).ok_or(Error::Overflow)?;
+        self.ctrl.enqueue(req, data, completion)?;
+        self.next_render_ticket = next;
+        self.next_wire_fence = wire + 1;
+        Ok(completion)
+    }
+
+    /// `GET_DISPLAY_INFO`, validated.
+    pub(crate) fn display_info(&mut self) -> Result<RespDisplayInfo, Error> {
+        let info: RespDisplayInfo =
+            self.request(CtrlHeader::with_type(Command::GET_DISPLAY_INFO))?;
+        info.header.check_type(Command::OK_DISPLAY_INFO)?;
+        Ok(info)
     }
 
     // --- Command plumbing ---
@@ -1271,7 +1151,7 @@ impl<T: Transport> VirtIoGpu<T> {
         Rsp: FromBytes,
     {
         let (req_len, fence_id) = self.prepare_request(&req)?;
-        let used_len = match self.ctrl.request_sync(&mut self.transport, req_len) {
+        let used_len = match self.ctrl.request_sync(req_len) {
             Ok(len) => len as usize,
             Err(_) => {
                 // A query borrows only the queue buffers. Block reuse now,
@@ -1285,26 +1165,6 @@ impl<T: Transport> VirtIoGpu<T> {
         self.next_wire_fence = fence_id + 1;
         let response = self.finish_request(used_len, fence_id)?;
         Ok((response, used_len))
-    }
-
-    fn finish_request<Rsp: FromBytes>(
-        &mut self,
-        used_len: usize,
-        fence_id: u64,
-    ) -> Result<Rsp, Error> {
-        let header = match self.check_fence_response(used_len, fence_id) {
-            Ok(header) => header,
-            Err(_) => {
-                // A used descriptor alone does not prove that a control
-                // command has stopped accessing its backing.
-                let _ = self.try_stop();
-                return Err(Error::DeviceLost);
-            }
-        };
-        if let Some(error) = header.rejection() {
-            return Err(error);
-        }
-        self.parse_response(used_len)
     }
 
     fn prepare_request<Req: IntoBytes + Immutable>(
@@ -1325,6 +1185,26 @@ impl<T: Transport> VirtIoGpu<T> {
         self.ctrl.sync_request()?[4..8].copy_from_slice(&GPU_FLAG_FENCE.to_le_bytes());
         self.ctrl.sync_request()?[8..16].copy_from_slice(&fence_id.to_le_bytes());
         Ok((req_len, fence_id))
+    }
+
+    fn finish_request<Rsp: FromBytes>(
+        &mut self,
+        used_len: usize,
+        fence_id: u64,
+    ) -> Result<Rsp, Error> {
+        let header = match self.check_fence_response(used_len, fence_id) {
+            Ok(header) => header,
+            Err(_) => {
+                // A used descriptor alone does not prove that a control
+                // command has stopped accessing its backing.
+                let _ = self.try_stop();
+                return Err(Error::DeviceLost);
+            }
+        };
+        if let Some(error) = header.rejection() {
+            return Err(error);
+        }
+        self.parse_response(used_len)
     }
 
     /// The classic virgl callback only reports a uint32_t. Keep even IDs
@@ -1368,16 +1248,96 @@ impl<T: Transport> VirtIoGpu<T> {
         Ok(response)
     }
 
-    /// `GET_DISPLAY_INFO`, validated.
-    pub(crate) fn display_info(&mut self) -> Result<RespDisplayInfo, Error> {
-        let info: RespDisplayInfo =
-            self.request(CtrlHeader::with_type(Command::GET_DISPLAY_INFO))?;
-        info.header.check_type(Command::OK_DISPLAY_INFO)?;
-        Ok(info)
+    // No external backing has been attached. If reset fails, isolate the
+    // whole unpublished owner, including its register mapping and both queues.
+    fn discard_unpublished(mut self) {
+        if let Err(error) = self.try_stop() {
+            log::error!("virtio-gpu: {error}; retaining unpublished DMA");
+            core::mem::forget(self);
+        }
+    }
+
+    /// Stops all host DMA before returning to a caller that releases backing.
+    ///
+    /// Legacy callers rely on return as stop proof. This waits indefinitely
+    /// if hardware never acknowledges reset. New owners should use
+    /// [`Self::try_stop`] and retain DMA on failure.
+    pub fn reset(&mut self) {
+        if let Err(error) = self.try_stop() {
+            log::error!("virtio-gpu: {error}; holding DMA until reset completes");
+            while !self.device.reset_complete() {
+                spin_loop();
+            }
+            self.finish_reset();
+        }
+    }
+
+    /// Requests whole-device reset and checks for status zero with a bounded
+    /// number of reads. Both queues stop accepting work immediately, but a
+    /// returned error is not hardware stop proof.
+    ///
+    /// Only `Ok(())` proves reset. On failure, keep this device and external
+    /// backing alive and retry. Unresolved display controls report
+    /// [`Error::DeviceLost`] via [`Self::take_display_result`] even if reset
+    /// is unconfirmed. Pending cursor commands are not reported consumed.
+    /// This owner cannot restart, including after a successful reset.
+    pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(|device| device.reset().is_ok())
+    }
+
+    /// Like `try_stop`, but reads status at most once so a task can retry
+    /// without waiting under the owner lock.
+    #[cfg(feature = "render")]
+    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(Device::reset_complete)
+    }
+
+    fn stop_with(
+        &mut self,
+        confirm: impl FnOnce(&mut Device) -> bool,
+    ) -> Result<(), ResetUnconfirmed> {
+        if self.reset_done {
+            return Ok(());
+        }
+        if !self.reset_requested {
+            self.reset_requested = true;
+            self.ctrl.block();
+            self.device.request_reset();
+        }
+        if !confirm(&mut self.device) {
+            return Err(ResetUnconfirmed);
+        }
+        self.finish_reset();
+        Ok(())
+    }
+
+    fn finish_reset(&mut self) {
+        self.cursor = None;
+        self.ctrl.invalidate();
+        self.reset_done = true;
     }
 }
 
-impl<T: Transport> Drop for VirtIoGpu<T> {
+/// Sole GPU interrupt reader, independent of the control and queue owners.
+pub struct GpuInterrupt {
+    interrupt: Interrupt,
+    config_pending: Arc<AtomicBool>,
+}
+
+impl GpuInterrupt {
+    /// Acknowledges this source once and records any configuration hint.
+    ///
+    /// The returned status is a work hint, not evidence of command completion.
+    pub fn ack(&mut self) -> InterruptStatus {
+        let status = self.interrupt.ack();
+        if status.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
+            self.config_pending.store(true, Ordering::Release);
+        }
+        status
+    }
+}
+
+impl Drop for VirtIoGpu {
     fn drop(&mut self) {
         // Confirm that the device stopped DMA before dropping queue memory
         // and any backing retained by the RDIF owner. The reset also
@@ -1417,18 +1377,6 @@ fn encode_backing_segments(segments: &[BlobMemory]) -> Result<(u32, Vec<u8>), Er
         );
     }
     Ok((nr_entries, data))
-}
-
-/// Return the last status read, which is zero only on actual stop proof.
-fn read_reset(transport: &impl Transport) -> DeviceStatus {
-    for _ in 0..RESET_READ_LIMIT {
-        let status = transport.get_status();
-        if status.is_empty() {
-            return status;
-        }
-        spin_loop();
-    }
-    transport.get_status()
 }
 
 /// Copies `req` into `buf` and returns the length of the request, which is the

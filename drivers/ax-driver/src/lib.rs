@@ -139,7 +139,7 @@ pub mod time;
 #[cfg(feature = "usb")]
 /// USB host controller discovery, registration, and IRQ handling.
 pub mod usb;
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio")]
 /// Virtio MMIO transport discovery and device registration.
 pub mod virtio;
 

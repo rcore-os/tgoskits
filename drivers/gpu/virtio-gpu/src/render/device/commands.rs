@@ -3,7 +3,6 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use dma_api::{DmaDirection, DmaMapping};
-use virtio_drivers::transport::Transport;
 
 use super::{
     GuestAccess, ReclaimedResource, Resource, ResourceKind, ResourceTeardownRequest,
@@ -18,13 +17,13 @@ use crate::{
     },
 };
 
-impl<T: Transport + Send + 'static> DriverGeneric for VirtIoGpuDevice<T> {
+impl DriverGeneric for VirtIoGpuDevice {
     fn name(&self) -> &str {
         &self.identity.device_name
     }
 }
 
-impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
+impl RenderDevice for VirtIoGpuDevice {
     fn identity(&self) -> GpuIdentity {
         self.identity.clone()
     }
@@ -159,7 +158,9 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 
     fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
-        self.irq_endpoint.take()
+        self.irq_endpoint
+            .take()
+            .map(|endpoint| Box::new(endpoint) as Box<dyn GpuIrqEndpoint>)
     }
 
     fn service_pending(&mut self) -> Result<(), GpuError> {
@@ -174,7 +175,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         self.pump_render_completions()?;
         if self.transactions.is_none() {
             // The display service owns configuration interrupts once selected.
-            self.raw.ack_interrupt();
+            self.raw.take_display_change();
         }
         Ok(())
     }
@@ -184,7 +185,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
+impl VirtGpuRender for VirtIoGpuDevice {
     fn command_resource_id(&self, resource: BufferHandle) -> Result<u32, GpuError> {
         self.resource_id(resource)
     }
@@ -591,7 +592,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     fn pump_render_completions(&mut self) -> Result<(), GpuError> {
         let result = self.raw.pump_completions();
         self.reap_render_completions();

@@ -14,8 +14,8 @@ use core::{
 };
 
 use ax_virtio_queue::{Buffer, DESCRIPTOR_SIZE, SplitRing};
+use ax_virtio_transport::{Device, PAGE_SIZE};
 use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
-use virtio_drivers::{PAGE_SIZE, transport::Transport};
 use zerocopy::FromBytes;
 
 use super::wire::CtrlHeader;
@@ -103,7 +103,6 @@ pub(crate) struct ControlQueue {
     sync_cmd: ContiguousArray<u8>,
     sync_resp: ContiguousArray<u8>,
     /// Virtqueue index of the control queue on this device.
-    queue_idx: u16,
     /// Preallocated result slots. A slot stays reserved until its owner
     /// consumes the terminal result, independently of descriptor recycling.
     tracked: Box<[Option<ControlRecord>]>,
@@ -150,7 +149,7 @@ impl ControlQueue {
     /// the blocking waits so a stalled host unwedges the caller (see
     /// [`WAIT_TIMEOUT_NS`]).
     pub(crate) fn new(
-        transport: &mut impl Transport,
+        device: &mut Device,
         queue_idx: u16,
         dma: &DeviceDma,
         indirect: bool,
@@ -166,7 +165,7 @@ impl ControlQueue {
         let sync_resp = allocate(PAGE_SIZE, DmaDirection::FromDevice)?;
         // SAFETY: this is the negotiated GPU transport's own binding. The
         // protocol owner resets it before releasing either queue or its slots.
-        let queue = unsafe { SplitRing::new(transport, queue_idx, dma)? };
+        let queue = unsafe { SplitRing::new(device, queue_idx, dma)? };
         Ok(Self {
             queue,
             dma: dma.clone(),
@@ -175,7 +174,6 @@ impl ControlQueue {
             slots,
             sync_cmd,
             sync_resp,
-            queue_idx,
             tracked: core::iter::repeat_with(|| None)
                 .take(MAX_INFLIGHT)
                 .collect(),
@@ -230,17 +228,15 @@ impl ControlQueue {
     /// or `None` if it was parked. Callers must not wait on a parked command.
     pub(crate) fn enqueue<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
         &mut self,
-        transport: &mut impl Transport,
         req: &Req,
         data: Option<&[u8]>,
         fence_id: u64,
     ) -> Result<Option<u16>, Error> {
-        self.enqueue_inner(transport, req, data, fence_id, None)
+        self.enqueue_inner(req, data, fence_id, None)
     }
 
     pub(crate) fn enqueue_tracked<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
         &mut self,
-        transport: &mut impl Transport,
         req: &Req,
         data: Option<&[u8]>,
     ) -> Result<ControlToken, Error> {
@@ -263,7 +259,7 @@ impl ControlQueue {
             deadline,
             result: None,
         });
-        if let Err(error) = self.enqueue_inner(transport, req, data, 0, Some(slot)) {
+        if let Err(error) = self.enqueue_inner(req, data, 0, Some(slot)) {
             self.tracked[slot] = None;
             return Err(error);
         }
@@ -284,9 +280,105 @@ impl ControlQueue {
         result.expect("checked terminal result").map(Some)
     }
 
+    pub(crate) fn sync_request(&mut self) -> Result<&mut [u8], Error> {
+        if self.broken || self.sync_token.is_some() {
+            return Err(Error::QueueBroken);
+        }
+        // SAFETY: a single command owns this page and none is outstanding.
+        Ok(unsafe { self.sync_cmd.as_mut_slice_cpu() })
+    }
+
+    pub(crate) fn sync_response(&self) -> &[u8] {
+        assert!(self.sync_token.is_none());
+        self.sync_resp.as_slice_cpu()
+    }
+
+    pub(crate) fn request_sync(&mut self, len: usize) -> Result<u32, Error> {
+        let token = self.add_sync(len)?;
+        self.wait_sync(token)
+    }
+
+    /// Discards all in-flight state only after reset readback proves that
+    /// the device can no longer reach any of the pending buffers. Terminal
+    /// results remain available until consumed by their owners.
+    pub(crate) fn invalidate(&mut self) {
+        self.block();
+        let in_flight = self.pending_commands.len()
+            + self.pending.iter().filter(|entry| entry.is_some()).count()
+            + usize::from(self.sync_token.is_some());
+        self.pending = [const { None }; { CTRL_QUEUE_SIZE as usize }];
+        self.pending_commands.clear();
+        self.vbuf_free.clear();
+        self.ctrl_pending = 0;
+        self.sync_token = None;
+        if in_flight != 0 {
+            log::warn!(
+                "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
+            );
+        }
+    }
+
+    /// Blocks until the matching response for `fence_id` has been popped.
+    ///
+    /// Delivers the fire-and-forget commands accumulated since the last kick
+    /// before waiting: the fenced entry itself may still be sitting in the
+    /// kick accumulator, so a wait must force delivery (the same invariant
+    /// Linux guarantees with its `virtio_gpu_notify()` before
+    /// `virtio_gpu_wait_ioctl`).
+    ///
+    /// The wait busy-polls with `spin_loop`, like
+    /// [`ControlQueue::request_sync`], and is bounded by
+    /// [`WAIT_TIMEOUT_NS`]: a stalled host returns [`Error::TimedOut`] with
+    /// the queue still usable instead of wedging the caller (which holds its
+    /// global lock with IRQs disabled) forever.
+    pub(crate) fn wait_fence(&mut self, fence_id: u64) -> Result<(), Error> {
+        let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
+        while !self.fence_completed(fence_id) {
+            // Force a kick decision: the fenced entry may not have been
+            // delivered to the host yet (the consumer's boundary notify may
+            // from a full ring, `enqueue` performs no kick on its own).
+            self.notify();
+            self.pump_completions()?;
+            if self.fence_completed(fence_id) {
+                break;
+            }
+            if (self.clock)() >= deadline {
+                return Err(Error::TimedOut);
+            }
+            spin_loop();
+        }
+        Ok(())
+    }
+
+    /// Waits for every submitted reply, bounded by the queue deadline.
+    /// A drain alone cannot establish that device DMA has stopped.
+    pub(crate) fn wait_idle(&mut self) -> Result<(), Error> {
+        let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
+        loop {
+            self.notify();
+            self.pump_completions()?;
+            let drained = self.pending_commands.is_empty()
+                && self.pending.iter().all(|entry| entry.is_none())
+                && self.queue.used_count() == 0;
+            if drained {
+                return Ok(());
+            }
+            if (self.clock)() >= deadline {
+                return Err(Error::TimedOut);
+            }
+            spin_loop();
+        }
+    }
+
+    /// Query only results already reclaimed by the task owner.
+    pub(crate) fn fence_completed(&self, fence_id: u64) -> bool {
+        let index = self.completed.partition_point(|&(_, end)| end < fence_id);
+        self.completed
+            .get(index)
+            .is_some_and(|&(start, _)| start <= fence_id)
+    }
     fn enqueue_inner<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
         &mut self,
-        transport: &mut impl Transport,
         req: &Req,
         data: Option<&[u8]>,
         fence_id: u64,
@@ -297,7 +389,7 @@ impl ControlQueue {
         }
         // Put any parked commands onto the virtqueue first, so strict
         // submission order is preserved relative to this command.
-        self.flush_pending(transport)?;
+        self.flush_pending()?;
 
         let cmd_bytes = req.as_bytes();
         if cmd_bytes.len() > INLINE_CMD_SIZE {
@@ -325,8 +417,8 @@ impl ControlQueue {
                 // exhaustion if that frees nothing. Spinning here would hold
                 // the consumer's lock (and IRQs) for as long as the host
                 // stays stalled — see [`Error::QueueBusy`].
-                self.pump_completions(transport)?;
-                self.notify(transport);
+                self.pump_completions()?;
+                self.notify();
                 let Some(slot) = self.vbuf_free.pop() else {
                     return Err(Error::QueueBusy);
                 };
@@ -356,7 +448,7 @@ impl ControlQueue {
                 // Never busy-spin on host drain: reclaim finished entries and
                 // try once more, then either park the owned command in the
                 // FIFO or report exhaustion.
-                if let Err(error) = self.pump_completions(transport) {
+                if let Err(error) = self.pump_completions() {
                     self.vbuf_free.push(entry.slot);
                     return Err(error);
                 }
@@ -372,7 +464,7 @@ impl ControlQueue {
                     {
                         // Park only after delivering everything queued so
                         // far (Linux's queue-full `virtio_gpu_notify`).
-                        self.notify(transport);
+                        self.notify();
                         self.pending_commands.push_back(entry);
                         Ok(None)
                     }
@@ -395,41 +487,7 @@ impl ControlQueue {
         }
     }
 
-    /// The caller owns a free or already reclaimed slot.
-    unsafe fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
-        assert!(slot < MAX_INFLIGHT);
-        // SAFETY: this index selects exactly one bounded, exclusive slot.
-        unsafe {
-            core::slice::from_raw_parts_mut(
-                self.slots.as_ptr().as_ptr().add(slot * SLOT_SIZE),
-                SLOT_SIZE,
-            )
-        }
-    }
-
-    pub(crate) fn sync_request(&mut self) -> Result<&mut [u8], Error> {
-        if self.broken || self.sync_token.is_some() {
-            return Err(Error::QueueBroken);
-        }
-        // SAFETY: a single command owns this page and none is outstanding.
-        Ok(unsafe { self.sync_cmd.as_mut_slice_cpu() })
-    }
-
-    pub(crate) fn sync_response(&self) -> &[u8] {
-        assert!(self.sync_token.is_none());
-        self.sync_resp.as_slice_cpu()
-    }
-
-    pub(crate) fn request_sync(
-        &mut self,
-        transport: &mut impl Transport,
-        len: usize,
-    ) -> Result<u32, Error> {
-        let token = self.add_sync(transport, len)?;
-        self.wait_sync(token, transport)
-    }
-
-    fn add_sync(&mut self, transport: &mut impl Transport, len: usize) -> Result<u16, Error> {
+    fn add_sync(&mut self, len: usize) -> Result<u16, Error> {
         if self.broken || self.sync_token.is_some() || len > self.sync_cmd.len() {
             return Err(Error::InvalidParam);
         }
@@ -439,19 +497,17 @@ impl ControlQueue {
         ];
         let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
         loop {
-            self.flush_pending(transport)?;
+            self.flush_pending()?;
             if self.pending_commands.is_empty() && self.queue.available_desc() >= chain.len() {
                 // SAFETY: the queue owns both pages until this token retires
                 // or reset is confirmed, including on timeout.
                 let token = unsafe { self.queue.add(&chain)? };
                 self.sync_token = Some(token);
-                self.queue.order_before_notify();
-                transport.notify(self.queue_idx);
+                self.queue.notify();
                 return Ok(token);
             }
-            self.queue.order_before_notify();
-            transport.notify(self.queue_idx);
-            self.pump_completions(transport)?;
+            self.queue.notify();
+            self.pump_completions()?;
             if (self.clock)() >= deadline {
                 return Err(self.mark_broken("control queue did not drain"));
             }
@@ -459,10 +515,10 @@ impl ControlQueue {
         }
     }
 
-    fn wait_sync(&mut self, token: u16, transport: &mut impl Transport) -> Result<u32, Error> {
+    fn wait_sync(&mut self, token: u16) -> Result<u32, Error> {
         let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
         loop {
-            self.pump_completions(transport)?;
+            self.pump_completions()?;
             if self.queue.next_used_id() == Some(u32::from(token)) {
                 let len = self
                     .queue
@@ -481,57 +537,11 @@ impl ControlQueue {
         }
     }
 
-    fn add_pending(&mut self, entry: &PendingSubmit) -> Result<u16, Error> {
-        let offset = entry.slot * SLOT_SIZE;
-        let addr = self
-            .slots
-            .dma_addr()
-            .as_u64()
-            .checked_add(offset as u64)
-            .ok_or(Error::Overflow)?;
-        let cmd = Buffer::new(addr.into(), entry.cmd_len, false)?;
-        let resp = Buffer::new((addr + RESPONSE as u64).into(), RESP_SIZE, true)?;
-        let chain;
-        let buffers = if let Some(data) = &entry.data {
-            chain = [cmd, Buffer::new(data.dma_addr(), data.len(), false)?, resp];
-            &chain[..]
-        } else {
-            &[cmd, resp][..]
-        };
-        // SAFETY: this unpublished slot is exclusive. The pending record
-        // retains the payload and the slot until reclaim or confirmed reset.
-        unsafe {
-            if self.indirect {
-                let table = core::slice::from_raw_parts_mut(
-                    self.slots.as_ptr().as_ptr().add(offset + INDIRECT),
-                    SLOT_SIZE - INDIRECT,
-                );
-                Ok(self
-                    .queue
-                    .add_indirect(buffers, (addr + INDIRECT as u64).into(), table)?)
-            } else {
-                Ok(self.queue.add(buffers)?)
-            }
-        }
-    }
-
-    /// Kick once per nonempty batch. A parked command is counted only
-    /// when it actually enters the ring.
-    pub(crate) fn notify(&mut self, transport: &mut impl Transport) {
-        if self.broken || self.ctrl_pending == 0 {
-            return;
-        }
-        self.ctrl_pending = 0;
-        // An extra kick is legal even when the host suppresses notifications.
-        self.queue.order_before_notify();
-        transport.notify(self.queue_idx);
-    }
-
     /// Pops and reclaims every used control-queue entry currently available.
     ///
     /// Leave a synchronous entry for its waiter. Only the task owner drains
     /// completions, so no other consumer can move the ring in between.
-    pub(crate) fn pump_completions(&mut self, transport: &mut impl Transport) -> Result<(), Error> {
+    pub(crate) fn pump_completions(&mut self) -> Result<(), Error> {
         if self.broken {
             return Err(Error::QueueBroken);
         }
@@ -597,54 +607,7 @@ impl ControlQueue {
         // submission order (this drains the FIFO as the host makes progress,
         // even when the guest is between transactions — e.g. driven by the IRQ
         // path).
-        self.flush_pending(transport)
-    }
-
-    /// Stops queue progress and publishes terminal errors without touching DMA
-    /// buffers. A terminal error is not evidence that the device stopped DMA.
-    pub(crate) fn block(&mut self) {
-        if self.broken {
-            return;
-        }
-        self.broken = true;
-        for record in self.tracked.iter_mut().flatten() {
-            if record.result.is_none() {
-                record.result = Some(Err(Error::DeviceLost));
-            }
-        }
-    }
-
-    /// Discards all in-flight state only after reset readback proves that
-    /// the device can no longer reach any of the pending buffers. Terminal
-    /// results remain available until consumed by their owners.
-    pub(crate) fn invalidate(&mut self) {
-        self.block();
-        let in_flight = self.pending_commands.len()
-            + self.pending.iter().filter(|entry| entry.is_some()).count()
-            + usize::from(self.sync_token.is_some());
-        self.pending = [const { None }; { CTRL_QUEUE_SIZE as usize }];
-        self.pending_commands.clear();
-        self.vbuf_free.clear();
-        self.ctrl_pending = 0;
-        self.sync_token = None;
-        if in_flight != 0 {
-            log::warn!(
-                "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
-            );
-        }
-    }
-
-    /// Records a queue fault and returns [`Error::QueueBroken`]. The first
-    /// fault is logged, and queue progress cannot resume after it.
-    fn mark_broken(&mut self, cause: impl core::fmt::Debug) -> Error {
-        if !self.broken {
-            self.block();
-            log::error!(
-                "virtio-gpu: control queue broken ({cause:?}); all further operations fail until \
-                 the device is reset"
-            );
-        }
-        Error::QueueBroken
+        self.flush_pending()
     }
 
     /// Moves parked commands onto the ring in strict FIFO order, as long as
@@ -654,7 +617,7 @@ impl ControlQueue {
     /// one notify at the end delivers them (the host may be idle between
     /// transactions and nothing else would kick). No-op when the FIFO is
     /// empty.
-    fn flush_pending(&mut self, transport: &mut impl Transport) -> Result<(), Error> {
+    fn flush_pending(&mut self) -> Result<(), Error> {
         let mut re_added = false;
         while let Some(cmd) = self.pending_commands.pop_front() {
             // `cmd` is moved out of the FIFO first, so no borrow of
@@ -678,65 +641,79 @@ impl ControlQueue {
             }
         }
         if re_added {
-            self.notify(transport);
+            self.notify();
         }
         Ok(())
     }
 
-    /// Blocks until the matching response for `fence_id` has been popped.
-    ///
-    /// Delivers the fire-and-forget commands accumulated since the last kick
-    /// before waiting: the fenced entry itself may still be sitting in the
-    /// kick accumulator, so a wait must force delivery (the same invariant
-    /// Linux guarantees with its `virtio_gpu_notify()` before
-    /// `virtio_gpu_wait_ioctl`).
-    ///
-    /// The wait busy-polls with `spin_loop`, like
-    /// [`ControlQueue::request_sync`], and is bounded by
-    /// [`WAIT_TIMEOUT_NS`]: a stalled host returns [`Error::TimedOut`] with
-    /// the queue still usable instead of wedging the caller (which holds its
-    /// global lock with IRQs disabled) forever.
-    pub(crate) fn wait_fence(
-        &mut self,
-        transport: &mut impl Transport,
-        fence_id: u64,
-    ) -> Result<(), Error> {
-        let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
-        while !self.fence_completed(fence_id) {
-            // Force a kick decision: the fenced entry may not have been
-            // delivered to the host yet (the consumer's boundary notify may
-            // from a full ring, `enqueue` performs no kick on its own).
-            self.notify(transport);
-            self.pump_completions(transport)?;
-            if self.fence_completed(fence_id) {
-                break;
-            }
-            if (self.clock)() >= deadline {
-                return Err(Error::TimedOut);
-            }
-            spin_loop();
+    /// Kick once per nonempty batch. A parked command is counted only
+    /// when it actually enters the ring.
+    pub(crate) fn notify(&mut self) {
+        if self.broken || self.ctrl_pending == 0 {
+            return;
         }
-        Ok(())
+        self.ctrl_pending = 0;
+        // An extra kick is legal even when the host suppresses notifications.
+        self.queue.notify();
     }
 
-    /// Waits for every submitted reply, bounded by the queue deadline.
-    /// A drain alone cannot establish that device DMA has stopped.
-    pub(crate) fn wait_idle(&mut self, transport: &mut impl Transport) -> Result<(), Error> {
-        let deadline = (self.clock)().saturating_add(WAIT_TIMEOUT_NS);
-        loop {
-            self.notify(transport);
-            self.pump_completions(transport)?;
-            let drained = self.pending_commands.is_empty()
-                && self.pending.iter().all(|entry| entry.is_none())
-                && self.queue.used_count() == 0;
-            if drained {
-                return Ok(());
-            }
-            if (self.clock)() >= deadline {
-                return Err(Error::TimedOut);
-            }
-            spin_loop();
+    /// The caller owns a free or already reclaimed slot.
+    unsafe fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
+        assert!(slot < MAX_INFLIGHT);
+        // SAFETY: this index selects exactly one bounded, exclusive slot.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.slots.as_ptr().as_ptr().add(slot * SLOT_SIZE),
+                SLOT_SIZE,
+            )
         }
+    }
+
+    fn add_pending(&mut self, entry: &PendingSubmit) -> Result<u16, Error> {
+        let offset = entry.slot * SLOT_SIZE;
+        let addr = self
+            .slots
+            .dma_addr()
+            .as_u64()
+            .checked_add(offset as u64)
+            .ok_or(Error::Overflow)?;
+        let cmd = Buffer::new(addr.into(), entry.cmd_len, false)?;
+        let resp = Buffer::new((addr + RESPONSE as u64).into(), RESP_SIZE, true)?;
+        let chain;
+        let buffers = if let Some(data) = &entry.data {
+            chain = [cmd, Buffer::new(data.dma_addr(), data.len(), false)?, resp];
+            &chain[..]
+        } else {
+            &[cmd, resp][..]
+        };
+        // SAFETY: this unpublished slot is exclusive. The pending record
+        // retains the payload and the slot until reclaim or confirmed reset.
+        unsafe {
+            if self.indirect {
+                let table = core::slice::from_raw_parts_mut(
+                    self.slots.as_ptr().as_ptr().add(offset + INDIRECT),
+                    SLOT_SIZE - INDIRECT,
+                );
+                Ok(self
+                    .queue
+                    .add_indirect(buffers, (addr + INDIRECT as u64).into(), table)?)
+            } else {
+                Ok(self.queue.add(buffers)?)
+            }
+        }
+    }
+
+    /// Records a queue fault and returns [`Error::QueueBroken`]. The first
+    /// fault is logged, and queue progress cannot resume after it.
+    fn mark_broken(&mut self, cause: impl core::fmt::Debug) -> Error {
+        if !self.broken {
+            self.block();
+            log::error!(
+                "virtio-gpu: control queue broken ({cause:?}); all further operations fail until \
+                 the device is reset"
+            );
+        }
+        Error::QueueBroken
     }
 
     fn record_completion(&mut self, ticket: u64) {
@@ -762,19 +739,25 @@ impl ControlQueue {
         }
     }
 
-    /// Query only results already reclaimed by the task owner.
-    pub(crate) fn fence_completed(&self, fence_id: u64) -> bool {
-        let index = self.completed.partition_point(|&(_, end)| end < fence_id);
-        self.completed
-            .get(index)
-            .is_some_and(|&(start, _)| start <= fence_id)
+    /// Stops queue progress and publishes terminal errors without touching DMA
+    /// buffers. A terminal error is not evidence that the device stopped DMA.
+    pub(crate) fn block(&mut self) {
+        if self.broken {
+            return;
+        }
+        self.broken = true;
+        for record in self.tracked.iter_mut().flatten() {
+            if record.result.is_none() {
+                record.result = Some(Err(Error::DeviceLost));
+            }
+        }
     }
 }
 
 /// Whether `err` is the virtqueue's ring-full condition, which the submission
 /// paths treat as flow control rather than failure.
 fn is_queue_full(err: &Error) -> bool {
-    matches!(err, Error::VirtIo(virtio_drivers::Error::QueueFull))
+    matches!(err, Error::VirtIo(ax_virtio_transport::Error::QueueFull))
 }
 
 #[cfg(test)]
@@ -783,28 +766,426 @@ mod tests {
     use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    use virtio_drivers::{
-        PhysAddr,
-        transport::{DeviceStatus, DeviceType, InterruptStatus},
+    use ax_virtio_transport::{
+        Config, DeviceType, Doorbell, Error as TransportError, InterruptSource, InterruptStatus,
+        Notify, QueueAddresses, Registers, Result as TransportResult, VERSION_1,
     };
-    use zerocopy::{Immutable, IntoBytes};
+    use zerocopy::IntoBytes;
 
     use super::*;
-    use crate::wire::Command;
+    use crate::wire::{Command, Features};
 
     const Q: u16 = 0;
     const QSIZE: usize = CTRL_QUEUE_SIZE as usize;
     const RSP: u32 = RESP_SIZE as u32;
 
+    // --- Tests ---
+
+    #[test]
+    fn enqueued_commands_stay_undelivered_until_the_boundary_notify() {
+        // Linux `virtio_gpu_notify()` semantics: enqueue only bumps the
+        // pending counter; the transaction boundary's notify delivers the
+        // whole batch with one kick; a second notify with an empty counter
+        // must NOT kick.
+        let (mut ctrl, state) = make_ctrl();
+
+        for i in 0..8 {
+            ctrl.enqueue(&command(i), None, 0).unwrap();
+        }
+        assert!(!poll_queue_notified(&state));
+
+        // The boundary notify delivers the whole batch with one kick.
+        ctrl.notify();
+        assert!(poll_queue_notified(&state));
+
+        // The counter was cleared: a notify with an empty accumulator does
+        // not kick.
+        ctrl.notify();
+        assert!(!poll_queue_notified(&state));
+
+        // The host drains one command; nothing new to notify until the next
+        // enqueue.
+        assert!(complete_one(&state, ok_responder));
+        ctrl.pump_completions().unwrap();
+        assert!(!poll_queue_notified(&state));
+    }
+
+    #[test]
+    fn notify_delivers_accumulated_batch_early() {
+        // A transaction-boundary consumer: notify after a small batch delivers
+        // it immediately, well before the threshold.
+        let (mut ctrl, state) = make_ctrl();
+
+        for i in 0..3 {
+            ctrl.enqueue(&command(i), None, 0).unwrap();
+        }
+        assert!(!poll_queue_notified(&state));
+        ctrl.notify();
+        assert!(poll_queue_notified(&state));
+    }
+
+    #[test]
+    fn empty_payload_enqueues_header_only() {
+        // Virtio forbids zero-length buffers: a size-0 SUBMIT_3D (the venus
+        // ring kick) must not add a data descriptor, matching Linux
+        // `virtio_gpu_queue_fenced_ctrl_buffer` with `data_size == 0`. A real
+        // device rejects the whole chain otherwise and the submit is silently
+        // lost with its fence never retiring.
+        let (mut ctrl, state) = make_ctrl();
+
+        ctrl.enqueue(&command(0), Some(&[]), 1).unwrap();
+        ctrl.notify();
+
+        let st = state.lock().unwrap();
+        let (desc_addr, driver_addr, device_addr) = {
+            let q = &st.queues[Q as usize];
+            (q.descriptors, q.driver_area, q.device_area)
+        };
+        // SAFETY: the queue areas were allocated and zeroed by the test DMA backend and
+        // registered via `enable_queue`; only this fn (under the lock) and the
+        // driver's atomically-ordered ring accesses touch them.
+        unsafe {
+            let avail = driver_addr as *const AvailRing;
+            let used = device_addr as *const UsedRing;
+            let descs = desc_addr as *const Desc;
+            let slot = (*used).idx.load(Ordering::Acquire) & (QSIZE as u16 - 1);
+            let head = *descs.add((*avail).ring[slot as usize] as usize);
+            // cmd + resp exceeds one buffer, so the chain rides an indirect
+            // table: the walk must inspect the table entries, where a
+            // zero-length payload descriptor would have landed.
+            assert_eq!(head.flags & DESC_INDIRECT, DESC_INDIRECT);
+            let table = core::slice::from_raw_parts(
+                head.addr as *const Desc,
+                head.len as usize / size_of::<Desc>(),
+            );
+            for d in table {
+                assert_ne!(d.len, 0, "zero-length descriptor in the chain");
+            }
+            // Exactly the command header and the response buffer — no data
+            // descriptor for the empty payload.
+            assert_eq!(table.len(), 2);
+        }
+    }
+
+    #[test]
+    fn sync_request_uses_owned_pages_until_completion() {
+        let (mut ctrl, state) = make_ctrl();
+
+        let req = [7u8; 16];
+        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
+        let token = ctrl.add_sync(req.len()).unwrap();
+
+        // A response is owed, so the add kicks unconditionally.
+        assert!(poll_queue_notified(&state));
+
+        // The device reads the command bytes (shared copy) and writes the
+        // response into the shared copy of `resp`.
+        assert!(complete_one(&state, |input| {
+            assert_eq!(&input[..16], &[7u8; 16]);
+            let mut out = vec![0u8; RESP_SIZE];
+            out[0] = 0xAA;
+            out
+        }));
+
+        let used_len = ctrl.wait_sync(token).unwrap();
+        assert_eq!(used_len, RSP);
+        assert_eq!(ctrl.sync_response()[0], 0xAA);
+    }
+
+    #[test]
+    fn out_of_order_retirement_keeps_gaps_and_coalesces_completed_runs() {
+        let (mut ctrl, state) = make_ctrl();
+
+        // A missed completion separates two runs until its own used entry.
+        for id in [1, 3, 4, 2] {
+            ctrl.enqueue(&command(id), None, u64::from(id)).unwrap();
+            assert!(!ctrl.fence_completed(u64::from(id)));
+            assert!(complete_one(&state, ok_responder));
+            ctrl.pump_completions().unwrap();
+            assert!(ctrl.fence_completed(u64::from(id)));
+            assert_eq!(ctrl.fence_completed(2), id == 2);
+        }
+        assert_eq!(ctrl.completed, [(1, 4)]);
+        assert!(!ctrl.fence_completed(5));
+    }
+
+    #[test]
+    fn wait_fence_returns_once_the_host_completes_the_entry() {
+        let (mut ctrl, state) = make_ctrl();
+
+        ctrl.enqueue(&command(1), None, 9).unwrap();
+        assert!(complete_one(&state, ok_responder));
+        ctrl.wait_fence(9).unwrap();
+        assert!(ctrl.fence_completed(9));
+    }
+
+    #[test]
+    fn rejected_or_mismatched_reply_never_completes_a_render_ticket() {
+        for reply in [
+            CtrlHeader::with_fence(Command::ERR_UNSPEC, 1, 7),
+            CtrlHeader::with_fence(Command::OK_NODATA, 1, 8),
+        ] {
+            let (mut ctrl, state) = make_ctrl();
+            let request = CtrlHeader::with_fence(Command::SUBMIT_3D, 1, 7);
+            ctrl.enqueue(&request, None, 9).unwrap();
+            assert!(complete_one(&state, |_| reply.as_bytes().to_vec()));
+            assert!(ctrl.wait_fence(9).is_err());
+            assert!(!ctrl.fence_completed(9));
+        }
+    }
+
+    #[test]
+    fn queue_full_parks_commands_in_fifo_order() {
+        let (mut ctrl, state) = make_ctrl();
+
+        // Fill the whole ring; none delivered yet (below the kick threshold
+        // and the host has not drained).
+        for i in 0..(CTRL_QUEUE_SIZE as u32) {
+            ctrl.enqueue(&command(i), None, 0).unwrap();
+        }
+        // The ring is full: these two park in the FIFO.
+        ctrl.enqueue(&command(64), None, 0).unwrap();
+        ctrl.enqueue(&command(65), None, 0).unwrap();
+
+        // Drain the ring; each pump re-adds parked commands in order.
+        for _ in 0..(CTRL_QUEUE_SIZE + 2) {
+            assert!(complete_one(&state, ok_responder));
+            ctrl.pump_completions().unwrap();
+        }
+        assert_eq!(
+            state.lock().unwrap().processed,
+            (0..=65).collect::<Vec<u32>>()
+        );
+    }
+
+    /// Regression (single-vCPU guest freeze): with the ring and the parking
+    /// FIFO both full and the host stalled, `enqueue` must fail in bounded
+    /// time instead of spinning forever under the consumer's global lock. The
+    /// predecessor of this fix wedged the whole guest here. After the failure
+    /// the queue must recover without losing or reordering the parked
+    /// commands as soon as the host drains.
+    #[test]
+    fn enqueue_returns_busy_when_every_slot_is_live_and_host_is_stalled() {
+        let (mut ctrl, state) = make_ctrl();
+        let capacity = CTRL_QUEUE_SIZE as u32 + PENDING_FIFO_CAP as u32;
+
+        // Saturate the ring, then the parking FIFO. The fake device never
+        // completes anything, so no slot is reclaimed along the way.
+        for seq in 0..capacity {
+            ctrl.enqueue(&command(seq), None, 0).unwrap();
+        }
+
+        // One past total capacity with a stalled host: a bounded, typed
+        // failure — never an infinite spin.
+        let err = ctrl.enqueue(&command(capacity), None, 0).unwrap_err();
+        assert!(
+            matches!(err, Error::QueueBusy),
+            "expected QueueBusy, got {err:?}"
+        );
+
+        // The queue recovers: drain the host side until everything (including
+        // the parked FIFO) has been processed, then submissions work again.
+        for _ in 0..capacity {
+            if !complete_one(&state, ok_responder) {
+                break;
+            }
+            ctrl.pump_completions().unwrap();
+        }
+        assert_eq!(
+            state.lock().unwrap().processed,
+            (0..capacity).collect::<Vec<u32>>()
+        );
+
+        ctrl.enqueue(&command(capacity), None, 0).unwrap();
+        assert!(complete_one(&state, ok_responder));
+        ctrl.pump_completions().unwrap();
+        assert_eq!(
+            state.lock().unwrap().processed,
+            (0..=capacity).collect::<Vec<u32>>()
+        );
+    }
+
+    /// Regression (stalled-host wedge): a bounded wait must fail in bounded
+    /// time when the host never completes the fenced entry, and the queue
+    /// must remain usable afterwards — a timeout is not a broken queue.
+    #[test]
+    fn wait_fence_times_out_when_the_host_never_completes() {
+        let (mut ctrl, state) = make_ctrl_with(ticking_clock);
+
+        ctrl.enqueue(&command(1), None, 9).unwrap();
+
+        let err = ctrl.wait_fence(9).unwrap_err();
+        assert!(
+            matches!(err, Error::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
+
+        // Once the host resumes, the fence completes and the queue keeps
+        // working: wait_fence's failure did not poison it.
+        assert!(complete_one(&state, ok_responder));
+        ctrl.pump_completions().unwrap();
+        assert!(ctrl.fence_completed(9));
+
+        ctrl.enqueue(&command(2), None, 0).unwrap();
+        assert!(complete_one(&state, ok_responder));
+        ctrl.pump_completions().unwrap();
+        assert_eq!(state.lock().unwrap().processed, vec![1, 2]);
+    }
+
+    /// A synchronous request whose host never answers must fail in bounded
+    /// time and break the queue: the used-ring entry still references the
+    /// caller's frame, so no later operation may trust the ring — the
+    /// caller's failure path resets the device.
+    #[test]
+    fn sync_request_timeout_breaks_the_queue() {
+        let (mut ctrl, _state) = make_ctrl_with(ticking_clock);
+
+        let req = [1u8; 16];
+        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
+        let token = ctrl.add_sync(req.len()).unwrap();
+
+        let err = ctrl.wait_sync(token).unwrap_err();
+        assert!(
+            matches!(err, Error::QueueBroken),
+            "expected QueueBroken, got {err:?}"
+        );
+
+        // Every further operation fails fast instead of trusting the ring.
+        assert!(matches!(
+            ctrl.enqueue(&command(1), None, 0),
+            Err(Error::QueueBroken)
+        ));
+    }
+
+    /// The queue-full retry of a synchronous add is bounded too: a host that
+    /// never drains the ring breaks the queue instead of spinning forever
+    /// under the caller's lock.
+    #[test]
+    fn sync_request_queue_full_timeout_breaks_the_queue() {
+        let (mut ctrl, _state) = make_ctrl_with(ticking_clock);
+        let capacity = CTRL_QUEUE_SIZE as u32 + PENDING_FIFO_CAP as u32;
+
+        // Saturate the ring and the parking FIFO with a stalled host.
+        for seq in 0..capacity {
+            ctrl.enqueue(&command(seq), None, 0).unwrap();
+        }
+
+        let req = [1u8; 16];
+        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
+        let err = ctrl.add_sync(req.len()).unwrap_err();
+        assert!(
+            matches!(err, Error::QueueBroken),
+            "expected QueueBroken, got {err:?}"
+        );
+    }
+
+    /// Regression (silent wedge / index panic): a used entry whose id is
+    /// outside the descriptor table can never be consumed, so the queue must
+    /// fail fast and loudly instead of wedging every later pump.
+    #[test]
+    fn foreign_used_entry_outside_the_table_breaks_the_queue() {
+        let (mut ctrl, state) = make_ctrl();
+
+        // 200 is beyond the 64-entry pending table; the predecessor of this
+        // fix indexed `pending` with it (panic) or wedged on it forever.
+        inject_used_entry(&state, 200);
+
+        let err = ctrl.pump_completions().unwrap_err();
+        assert!(
+            matches!(err, Error::QueueBroken),
+            "expected QueueBroken, got {err:?}"
+        );
+
+        // Every further operation reports the same typed error.
+        assert!(matches!(ctrl.pump_completions(), Err(Error::QueueBroken)));
+        assert!(matches!(
+            ctrl.enqueue(&command(1), None, 0),
+            Err(Error::QueueBroken)
+        ));
+    }
+
+    /// Same foreign-completion condition with an in-range id that carries no
+    /// pending record and no in-flight blocking request.
+    #[test]
+    fn foreign_used_entry_inside_the_table_breaks_the_queue() {
+        let (mut ctrl, state) = make_ctrl();
+
+        // Nothing is in flight, so no in-range id can be a legitimate
+        // completion (a blocking request would own the token it waits on).
+        inject_used_entry(&state, 5);
+
+        let err = ctrl.pump_completions().unwrap_err();
+        assert!(
+            matches!(err, Error::QueueBroken),
+            "expected QueueBroken, got {err:?}"
+        );
+    }
+
+    /// A blocking request's own used entry must be left for its waiter, not
+    /// treated as a foreign completion.
+    #[test]
+    fn pump_leaves_the_blocking_requests_entry_for_its_waiter() {
+        let (mut ctrl, state) = make_ctrl();
+
+        let req = [7u8; 16];
+        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
+
+        // A fire-and-forget command, then a blocking request whose entry sits
+        // behind it on the used ring.
+        ctrl.enqueue(&command(1), None, 0).unwrap();
+        let token = ctrl.add_sync(req.len()).unwrap();
+        // The fake device completes both entries in order.
+        assert!(complete_one(&state, ok_responder));
+        assert!(complete_one(&state, ok_responder));
+        ctrl.pump_completions().unwrap();
+        // The pump observed the async completion and stopped at the sync
+        // entry without consuming it.
+        assert_eq!(ctrl.queue.next_used_id(), Some(u32::from(token)));
+
+        // The waiter still pops its own entry.
+        let used_len = ctrl.wait_sync(token).unwrap();
+        assert_eq!(used_len, RSP);
+    }
+
+    /// D3 reset×async guard: after the device reset invalidates the queue,
+    /// every further operation must fail fast (or no-op for `notify`) instead
+    /// of programming the unregistered virtqueue. Without the broken gate an
+    /// enqueue would reuse freed descriptor bookkeeping or write the notify
+    /// register of a device whose queues were already unset.
+    #[test]
+    fn invalidated_queue_fails_every_operation_fast() {
+        let (mut ctrl, state) = make_ctrl();
+        ctrl.enqueue(&command(1), None, 3).unwrap();
+
+        ctrl.invalidate();
+
+        assert!(matches!(
+            ctrl.enqueue(&command(2), None, 0),
+            Err(Error::QueueBroken)
+        ));
+        assert!(matches!(ctrl.pump_completions(), Err(Error::QueueBroken)));
+        assert!(matches!(ctrl.wait_fence(3), Err(Error::QueueBroken)));
+        assert!(matches!(ctrl.wait_idle(), Err(Error::QueueBroken)));
+        // notify is infallible: it must silently no-op, never kick the reset
+        // device (the fake doorbell would still record the kick).
+        ctrl.notify();
+        assert!(!poll_queue_notified(&state));
+        // The fence of the dropped command never completes: the high-water
+        // mark is frozen and a poll reports "not done" rather than pretending.
+        assert!(!ctrl.fence_completed(3));
+
+        // Invalidate is idempotent and needs no doorbell access.
+        ctrl.invalidate();
+    }
+
     fn command(sequence: u32) -> CtrlHeader {
         CtrlHeader::with_type(Command(sequence))
     }
 
-    // --- Fake device plumbing (virtio-drivers 0.13.0 keeps its own fakes
-    // behind `#[cfg(test)]`, so this crate ships a minimal equivalent). ---
+    // --- In-process split-ring device endpoints. ---
 
     /// Split-ring layouts the driver writes; replicated here so the fake
-    /// device can walk the rings through the addresses `queue_set` reported.
+    /// device can walk the rings through the addresses `enable_queue` reported.
     #[repr(C)]
     struct AvailRing {
         _flags: u16,
@@ -842,9 +1223,9 @@ mod tests {
 
     #[derive(Default)]
     struct QueueStatus {
-        descriptors: PhysAddr,
-        driver_area: PhysAddr,
-        device_area: PhysAddr,
+        descriptors: u64,
+        driver_area: u64,
+        device_area: u64,
         notified: bool,
     }
 
@@ -856,110 +1237,35 @@ mod tests {
         last_input: Vec<u8>,
     }
 
-    struct FakeTransport {
-        state: Arc<Mutex<State>>,
+    fn make_ctrl() -> (ControlQueue, Arc<Mutex<State>>) {
+        // A frozen clock never reaches the wait deadline.
+        make_ctrl_with(|| 0)
     }
 
-    impl virtio_drivers::transport::Transport for FakeTransport {
-        fn device_type(&self) -> DeviceType {
-            DeviceType::GPU
-        }
-
-        fn read_device_features(&mut self) -> u64 {
-            0
-        }
-
-        fn write_driver_features(&mut self, _driver_features: u64) {}
-
-        fn max_queue_size(&mut self, _queue: u16) -> u32 {
-            QSIZE as u32
-        }
-
-        fn notify(&mut self, queue: u16) {
-            self.state.lock().unwrap().queues[queue as usize].notified = true;
-        }
-
-        fn get_status(&self) -> DeviceStatus {
-            DeviceStatus::empty()
-        }
-
-        fn set_status(&mut self, _status: DeviceStatus) {}
-
-        fn set_guest_page_size(&mut self, _guest_page_size: u32) {}
-
-        fn requires_legacy_layout(&self) -> bool {
-            false
-        }
-
-        fn queue_set(
-            &mut self,
-            queue: u16,
-            _size: u32,
-            descriptors: PhysAddr,
-            driver_area: PhysAddr,
-            device_area: PhysAddr,
-        ) {
-            let q = &mut self.state.lock().unwrap().queues[queue as usize];
-            q.descriptors = descriptors;
-            q.driver_area = driver_area;
-            q.device_area = device_area;
-        }
-
-        fn queue_unset(&mut self, queue: u16) {
-            let q = &mut self.state.lock().unwrap().queues[queue as usize];
-            *q = QueueStatus::default();
-        }
-
-        fn queue_used(&mut self, queue: u16) -> bool {
-            self.state.lock().unwrap().queues[queue as usize].descriptors != 0
-        }
-
-        fn ack_interrupt(&mut self) -> InterruptStatus {
-            InterruptStatus::empty()
-        }
-
-        fn read_config_generation(&self) -> u32 {
-            0
-        }
-
-        fn read_config_space<T: FromBytes>(
-            &self,
-            _offset: usize,
-        ) -> Result<T, virtio_drivers::Error> {
-            Ok(T::new_zeroed())
-        }
-
-        fn write_config_space<T: Immutable + IntoBytes>(
-            &mut self,
-            _offset: usize,
-            _value: T,
-        ) -> Result<(), virtio_drivers::Error> {
-            Ok(())
-        }
-    }
-
-    fn make_ctrl() -> (ControlQueue, Arc<Mutex<State>>, FakeTransport) {
-        // A frozen clock never reaches the wait deadline, so the bounded
-        // waits behave exactly like the historical unbounded ones.
-        make_ctrl_with(frozen_clock)
-    }
-
-    /// Clock that never advances: the wait deadline is never reached.
-    fn frozen_clock() -> u64 {
-        0
-    }
-
-    fn make_ctrl_with(clock: fn() -> u64) -> (ControlQueue, Arc<Mutex<State>>, FakeTransport) {
+    fn make_ctrl_with(clock: fn() -> u64) -> (ControlQueue, Arc<Mutex<State>>) {
         let state = Arc::new(Mutex::new(State {
             queues: vec![QueueStatus::default()],
             processed: Vec::new(),
             last_input: Vec::new(),
         }));
-        let mut transport = FakeTransport {
-            state: state.clone(),
+        // SAFETY: all endpoints belong to this fixture. The doorbell only
+        // records notifications; tests synchronously drive any DMA accesses,
+        // and cannot access the queue after its owner is dropped.
+        let mut device = unsafe {
+            Device::new(
+                DeviceType::GPU,
+                false,
+                Box::new(FakeRegisters {
+                    state: Arc::clone(&state),
+                    status: 0,
+                }),
+                Box::new(NoInterrupt),
+            )
         };
+        let features = Features::RING_INDIRECT_DESC.bits();
+        device.negotiate(features, features).unwrap();
         let ctrl = ControlQueue::new(
-            &mut transport,
+            &mut device,
             Q,
             &crate::test_dma::test_dma().unwrap(),
             true,
@@ -967,7 +1273,74 @@ mod tests {
             clock,
         )
         .unwrap();
-        (ctrl, state, transport)
+        device.finish().unwrap();
+        (ctrl, state)
+    }
+
+    struct FakeRegisters {
+        state: Arc<Mutex<State>>,
+        status: u8,
+    }
+
+    impl Registers for FakeRegisters {
+        fn status(&self) -> u8 {
+            self.status
+        }
+
+        fn set_status(&mut self, value: u8) {
+            self.status = value;
+        }
+
+        fn features(&mut self) -> u64 {
+            VERSION_1 | Features::RING_INDIRECT_DESC.bits()
+        }
+
+        fn set_features(&mut self, _features: u64) {}
+
+        fn generation(&self) -> u32 {
+            0
+        }
+
+        fn read(&self, _offset: usize, _width: Config) -> TransportResult<u32> {
+            Err(TransportError::ConfigSpaceMissing)
+        }
+
+        fn write(&mut self, _offset: usize, _width: Config, _value: u32) -> TransportResult<()> {
+            Err(TransportError::ConfigSpaceMissing)
+        }
+
+        fn prepare_queue(&mut self, index: u16, size: u16) -> TransportResult<Doorbell> {
+            if index != Q || usize::from(size) != QSIZE {
+                return Err(TransportError::BadQueue);
+            }
+            if self.state.lock().unwrap().queues[usize::from(index)].descriptors != 0 {
+                return Err(TransportError::AlreadyUsed);
+            }
+            Ok(Box::new(FakeDoorbell(Arc::clone(&self.state))))
+        }
+
+        unsafe fn enable_queue(&mut self, index: u16, _size: u16, addresses: QueueAddresses) {
+            let q = &mut self.state.lock().unwrap().queues[usize::from(index)];
+            q.descriptors = addresses.descriptors.as_u64();
+            q.driver_area = addresses.driver.as_u64();
+            q.device_area = addresses.device.as_u64();
+        }
+    }
+
+    struct FakeDoorbell(Arc<Mutex<State>>);
+
+    impl Notify for FakeDoorbell {
+        fn notify(&self) {
+            self.0.lock().unwrap().queues[usize::from(Q)].notified = true;
+        }
+    }
+
+    struct NoInterrupt;
+
+    impl InterruptSource for NoInterrupt {
+        fn ack(&mut self) -> InterruptStatus {
+            InterruptStatus::empty()
+        }
     }
 
     /// Monotonic clock advancing one second per read, for deterministic
@@ -983,7 +1356,7 @@ mod tests {
         let st = state.lock().unwrap();
         let device_addr = st.queues[Q as usize].device_area;
         // SAFETY: the device area was allocated and zeroed by the test DMA backend and
-        // registered via `queue_set`; only this fn (under the lock) and the
+        // registered via `enable_queue`; only this fn (under the lock) and the
         // driver's atomically-ordered ring accesses touch it.
         unsafe {
             let used = device_addr as *mut UsedRing;
@@ -1007,7 +1380,7 @@ mod tests {
             (q.descriptors, q.driver_area, q.device_area)
         };
         // SAFETY: the queue areas were allocated and zeroed by the test DMA backend and
-        // registered via `queue_set`; only this fn (under the lock) and the
+        // registered via `enable_queue`; only this fn (under the lock) and the
         // driver's atomically-ordered ring accesses touch them.
         unsafe {
             let avail = driver_addr as *const AvailRing;
@@ -1093,423 +1466,5 @@ mod tests {
     fn poll_queue_notified(state: &Mutex<State>) -> bool {
         let mut st = state.lock().unwrap();
         core::mem::take(&mut st.queues[Q as usize].notified)
-    }
-
-    // --- Tests ---
-
-    #[test]
-    fn enqueued_commands_stay_undelivered_until_the_boundary_notify() {
-        // Linux `virtio_gpu_notify()` semantics: enqueue only bumps the
-        // pending counter; the transaction boundary's notify delivers the
-        // whole batch with one kick; a second notify with an empty counter
-        // must NOT kick.
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        for i in 0..8 {
-            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
-        }
-        assert!(!poll_queue_notified(&state));
-
-        // The boundary notify delivers the whole batch with one kick.
-        ctrl.notify(&mut transport);
-        assert!(poll_queue_notified(&state));
-
-        // The counter was cleared: a notify with an empty accumulator does
-        // not kick.
-        ctrl.notify(&mut transport);
-        assert!(!poll_queue_notified(&state));
-
-        // The host drains one command; nothing new to notify until the next
-        // enqueue.
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert!(!poll_queue_notified(&state));
-    }
-
-    #[test]
-    fn notify_delivers_accumulated_batch_early() {
-        // A transaction-boundary consumer: notify after a small batch delivers
-        // it immediately, well before the threshold.
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        for i in 0..3 {
-            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
-        }
-        assert!(!poll_queue_notified(&state));
-        ctrl.notify(&mut transport);
-        assert!(poll_queue_notified(&state));
-    }
-
-    #[test]
-    fn empty_payload_enqueues_header_only() {
-        // Virtio forbids zero-length buffers: a size-0 SUBMIT_3D (the venus
-        // ring kick) must not add a data descriptor, matching Linux
-        // `virtio_gpu_queue_fenced_ctrl_buffer` with `data_size == 0`. A real
-        // device rejects the whole chain otherwise and the submit is silently
-        // lost with its fence never retiring.
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        ctrl.enqueue(&mut transport, &command(0), Some(&[]), 1)
-            .unwrap();
-        ctrl.notify(&mut transport);
-
-        let st = state.lock().unwrap();
-        let (desc_addr, driver_addr, device_addr) = {
-            let q = &st.queues[Q as usize];
-            (q.descriptors, q.driver_area, q.device_area)
-        };
-        // SAFETY: the queue areas were allocated and zeroed by the test DMA backend and
-        // registered via `queue_set`; only this fn (under the lock) and the
-        // driver's atomically-ordered ring accesses touch them.
-        unsafe {
-            let avail = driver_addr as *const AvailRing;
-            let used = device_addr as *const UsedRing;
-            let descs = desc_addr as *const Desc;
-            let slot = (*used).idx.load(Ordering::Acquire) & (QSIZE as u16 - 1);
-            let head = *descs.add((*avail).ring[slot as usize] as usize);
-            // cmd + resp exceeds one buffer, so the chain rides an indirect
-            // table: the walk must inspect the table entries, where a
-            // zero-length payload descriptor would have landed.
-            assert_eq!(head.flags & DESC_INDIRECT, DESC_INDIRECT);
-            let table = core::slice::from_raw_parts(
-                head.addr as *const Desc,
-                head.len as usize / size_of::<Desc>(),
-            );
-            for d in table {
-                assert_ne!(d.len, 0, "zero-length descriptor in the chain");
-            }
-            // Exactly the command header and the response buffer — no data
-            // descriptor for the empty payload.
-            assert_eq!(table.len(), 2);
-        }
-    }
-
-    #[test]
-    fn sync_request_uses_owned_pages_until_completion() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        let req = [7u8; 16];
-        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
-        let token = ctrl.add_sync(&mut transport, req.len()).unwrap();
-
-        // A response is owed, so the add kicks unconditionally.
-        assert!(poll_queue_notified(&state));
-
-        // The device reads the command bytes (shared copy) and writes the
-        // response into the shared copy of `resp`.
-        assert!(complete_one(&state, |input| {
-            assert_eq!(&input[..16], &[7u8; 16]);
-            let mut out = vec![0u8; RESP_SIZE];
-            out[0] = 0xAA;
-            out
-        }));
-
-        let used_len = ctrl.wait_sync(token, &mut transport).unwrap();
-        assert_eq!(used_len, RSP);
-        assert_eq!(ctrl.sync_response()[0], 0xAA);
-    }
-
-    #[test]
-    fn out_of_order_retirement_keeps_gaps_and_coalesces_completed_runs() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        // A missed completion separates two runs until its own used entry.
-        for id in [1, 3, 4, 2] {
-            ctrl.enqueue(&mut transport, &command(id), None, u64::from(id))
-                .unwrap();
-            assert!(!ctrl.fence_completed(u64::from(id)));
-            assert!(complete_one(&state, ok_responder));
-            ctrl.pump_completions(&mut transport).unwrap();
-            assert!(ctrl.fence_completed(u64::from(id)));
-            assert_eq!(ctrl.fence_completed(2), id == 2);
-        }
-        assert_eq!(ctrl.completed, [(1, 4)]);
-        assert!(!ctrl.fence_completed(5));
-    }
-
-    #[test]
-    fn wait_fence_returns_once_the_host_completes_the_entry() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        ctrl.enqueue(&mut transport, &command(1), None, 9).unwrap();
-        assert!(complete_one(&state, ok_responder));
-        ctrl.wait_fence(&mut transport, 9).unwrap();
-        assert!(ctrl.fence_completed(9));
-    }
-
-    #[test]
-    fn rejected_or_mismatched_reply_never_completes_a_render_ticket() {
-        for reply in [
-            CtrlHeader::with_fence(Command::ERR_UNSPEC, 1, 7),
-            CtrlHeader::with_fence(Command::OK_NODATA, 1, 8),
-        ] {
-            let (mut ctrl, state, mut transport) = make_ctrl();
-            let request = CtrlHeader::with_fence(Command::SUBMIT_3D, 1, 7);
-            ctrl.enqueue(&mut transport, &request, None, 9).unwrap();
-            assert!(complete_one(&state, |_| reply.as_bytes().to_vec()));
-            assert!(ctrl.wait_fence(&mut transport, 9).is_err());
-            assert!(!ctrl.fence_completed(9));
-        }
-    }
-
-    #[test]
-    fn queue_full_parks_commands_in_fifo_order() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        // Fill the whole ring; none delivered yet (below the kick threshold
-        // and the host has not drained).
-        for i in 0..(CTRL_QUEUE_SIZE as u32) {
-            ctrl.enqueue(&mut transport, &command(i), None, 0).unwrap();
-        }
-        // The ring is full: these two park in the FIFO.
-        ctrl.enqueue(&mut transport, &command(64), None, 0).unwrap();
-        ctrl.enqueue(&mut transport, &command(65), None, 0).unwrap();
-
-        // Drain the ring; each pump re-adds parked commands in order.
-        for _ in 0..(CTRL_QUEUE_SIZE + 2) {
-            assert!(complete_one(&state, ok_responder));
-            ctrl.pump_completions(&mut transport).unwrap();
-        }
-        assert_eq!(
-            state.lock().unwrap().processed,
-            (0..=65).collect::<Vec<u32>>()
-        );
-    }
-
-    /// Regression (single-vCPU guest freeze): with the ring and the parking
-    /// FIFO both full and the host stalled, `enqueue` must fail in bounded
-    /// time instead of spinning forever under the consumer's global lock. The
-    /// predecessor of this fix wedged the whole guest here. After the failure
-    /// the queue must recover without losing or reordering the parked
-    /// commands as soon as the host drains.
-    #[test]
-    fn enqueue_returns_busy_when_every_slot_is_live_and_host_is_stalled() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-        let capacity = CTRL_QUEUE_SIZE as u32 + PENDING_FIFO_CAP as u32;
-
-        // Saturate the ring, then the parking FIFO. The fake device never
-        // completes anything, so no slot is reclaimed along the way.
-        for seq in 0..capacity {
-            ctrl.enqueue(&mut transport, &command(seq), None, 0)
-                .unwrap();
-        }
-
-        // One past total capacity with a stalled host: a bounded, typed
-        // failure — never an infinite spin.
-        let err = ctrl
-            .enqueue(&mut transport, &command(capacity), None, 0)
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::QueueBusy),
-            "expected QueueBusy, got {err:?}"
-        );
-
-        // The queue recovers: drain the host side until everything (including
-        // the parked FIFO) has been processed, then submissions work again.
-        for _ in 0..capacity {
-            if !complete_one(&state, ok_responder) {
-                break;
-            }
-            ctrl.pump_completions(&mut transport).unwrap();
-        }
-        assert_eq!(
-            state.lock().unwrap().processed,
-            (0..capacity).collect::<Vec<u32>>()
-        );
-
-        ctrl.enqueue(&mut transport, &command(capacity), None, 0)
-            .unwrap();
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert_eq!(
-            state.lock().unwrap().processed,
-            (0..=capacity).collect::<Vec<u32>>()
-        );
-    }
-
-    /// Regression (stalled-host wedge): a bounded wait must fail in bounded
-    /// time when the host never completes the fenced entry, and the queue
-    /// must remain usable afterwards — a timeout is not a broken queue.
-    #[test]
-    fn wait_fence_times_out_when_the_host_never_completes() {
-        let (mut ctrl, state, mut transport) = make_ctrl_with(ticking_clock);
-
-        ctrl.enqueue(&mut transport, &command(1), None, 9).unwrap();
-
-        let err = ctrl.wait_fence(&mut transport, 9).unwrap_err();
-        assert!(
-            matches!(err, Error::TimedOut),
-            "expected TimedOut, got {err:?}"
-        );
-
-        // Once the host resumes, the fence completes and the queue keeps
-        // working: wait_fence's failure did not poison it.
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert!(ctrl.fence_completed(9));
-
-        ctrl.enqueue(&mut transport, &command(2), None, 0).unwrap();
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        assert_eq!(state.lock().unwrap().processed, vec![1, 2]);
-    }
-
-    /// A synchronous request whose host never answers must fail in bounded
-    /// time and break the queue: the used-ring entry still references the
-    /// caller's frame, so no later operation may trust the ring — the
-    /// caller's failure path resets the device.
-    #[test]
-    fn sync_request_timeout_breaks_the_queue() {
-        let (mut ctrl, _state, mut transport) = make_ctrl_with(ticking_clock);
-
-        let req = [1u8; 16];
-        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
-        let token = ctrl.add_sync(&mut transport, req.len()).unwrap();
-
-        let err = ctrl.wait_sync(token, &mut transport).unwrap_err();
-        assert!(
-            matches!(err, Error::QueueBroken),
-            "expected QueueBroken, got {err:?}"
-        );
-
-        // Every further operation fails fast instead of trusting the ring.
-        assert!(matches!(
-            ctrl.enqueue(&mut transport, &command(1), None, 0),
-            Err(Error::QueueBroken)
-        ));
-    }
-
-    /// The queue-full retry of a synchronous add is bounded too: a host that
-    /// never drains the ring breaks the queue instead of spinning forever
-    /// under the caller's lock.
-    #[test]
-    fn sync_request_queue_full_timeout_breaks_the_queue() {
-        let (mut ctrl, _state, mut transport) = make_ctrl_with(ticking_clock);
-        let capacity = CTRL_QUEUE_SIZE as u32 + PENDING_FIFO_CAP as u32;
-
-        // Saturate the ring and the parking FIFO with a stalled host.
-        for seq in 0..capacity {
-            ctrl.enqueue(&mut transport, &command(seq), None, 0)
-                .unwrap();
-        }
-
-        let req = [1u8; 16];
-        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
-        let err = ctrl.add_sync(&mut transport, req.len()).unwrap_err();
-        assert!(
-            matches!(err, Error::QueueBroken),
-            "expected QueueBroken, got {err:?}"
-        );
-    }
-
-    /// Regression (silent wedge / index panic): a used entry whose id is
-    /// outside the descriptor table can never be consumed, so the queue must
-    /// fail fast and loudly instead of wedging every later pump.
-    #[test]
-    fn foreign_used_entry_outside_the_table_breaks_the_queue() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        // 200 is beyond the 64-entry pending table; the predecessor of this
-        // fix indexed `pending` with it (panic) or wedged on it forever.
-        inject_used_entry(&state, 200);
-
-        let err = ctrl.pump_completions(&mut transport).unwrap_err();
-        assert!(
-            matches!(err, Error::QueueBroken),
-            "expected QueueBroken, got {err:?}"
-        );
-
-        // Every further operation reports the same typed error.
-        assert!(matches!(
-            ctrl.pump_completions(&mut transport),
-            Err(Error::QueueBroken)
-        ));
-        assert!(matches!(
-            ctrl.enqueue(&mut transport, &command(1), None, 0),
-            Err(Error::QueueBroken)
-        ));
-    }
-
-    /// Same foreign-completion condition with an in-range id that carries no
-    /// pending record and no in-flight blocking request.
-    #[test]
-    fn foreign_used_entry_inside_the_table_breaks_the_queue() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        // Nothing is in flight, so no in-range id can be a legitimate
-        // completion (a blocking request would own the token it waits on).
-        inject_used_entry(&state, 5);
-
-        let err = ctrl.pump_completions(&mut transport).unwrap_err();
-        assert!(
-            matches!(err, Error::QueueBroken),
-            "expected QueueBroken, got {err:?}"
-        );
-    }
-
-    /// A blocking request's own used entry must be left for its waiter, not
-    /// treated as a foreign completion.
-    #[test]
-    fn pump_leaves_the_blocking_requests_entry_for_its_waiter() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-
-        let req = [7u8; 16];
-        ctrl.sync_request().unwrap()[..req.len()].copy_from_slice(&req);
-
-        // A fire-and-forget command, then a blocking request whose entry sits
-        // behind it on the used ring.
-        ctrl.enqueue(&mut transport, &command(1), None, 0).unwrap();
-        let token = ctrl.add_sync(&mut transport, req.len()).unwrap();
-        // The fake device completes both entries in order.
-        assert!(complete_one(&state, ok_responder));
-        assert!(complete_one(&state, ok_responder));
-        ctrl.pump_completions(&mut transport).unwrap();
-        // The pump observed the async completion and stopped at the sync
-        // entry without consuming it.
-        assert_eq!(ctrl.queue.next_used_id(), Some(u32::from(token)));
-
-        // The waiter still pops its own entry.
-        let used_len = ctrl.wait_sync(token, &mut transport).unwrap();
-        assert_eq!(used_len, RSP);
-    }
-
-    /// D3 reset×async guard: after the device reset invalidates the queue,
-    /// every further operation must fail fast (or no-op for `notify`) instead
-    /// of programming the unregistered virtqueue. Without the broken gate an
-    /// enqueue would reuse freed descriptor bookkeeping or write the notify
-    /// register of a device whose queues were already unset.
-    #[test]
-    fn invalidated_queue_fails_every_operation_fast() {
-        let (mut ctrl, state, mut transport) = make_ctrl();
-        ctrl.enqueue(&mut transport, &command(1), None, 3).unwrap();
-
-        ctrl.invalidate();
-
-        assert!(matches!(
-            ctrl.enqueue(&mut transport, &command(2), None, 0),
-            Err(Error::QueueBroken)
-        ));
-        assert!(matches!(
-            ctrl.pump_completions(&mut transport),
-            Err(Error::QueueBroken)
-        ));
-        assert!(matches!(
-            ctrl.wait_fence(&mut transport, 3),
-            Err(Error::QueueBroken)
-        ));
-        assert!(matches!(
-            ctrl.wait_idle(&mut transport),
-            Err(Error::QueueBroken)
-        ));
-        // notify is infallible: it must silently no-op, never kick the reset
-        // device (the fake transport would still record the kick).
-        ctrl.notify(&mut transport);
-        assert!(!poll_queue_notified(&state));
-        // The fence of the dropped command never completes: the high-water
-        // mark is frozen and a poll reports "not done" rather than pretending.
-        assert!(!ctrl.fence_completed(3));
-
-        // Invalidate is idempotent and needs no transport access.
-        ctrl.invalidate();
     }
 }

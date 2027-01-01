@@ -21,7 +21,6 @@ use rdif_display::{
     },
 };
 use rdif_image::FourCc;
-use virtio_drivers::transport::Transport;
 
 use super::{OutputSnapshot, Resource, ResourceKind, VirtIoGpuDevice, new_token};
 use crate::{
@@ -327,7 +326,7 @@ impl Engine {
     }
 }
 
-impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     /// Whether this owner permanently selected transactional display, even
     /// if the device has since been stopped or lost.
     pub fn transaction_display_selected(&self) -> bool {
@@ -425,7 +424,7 @@ impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
+impl DisplayController for VirtIoGpuDevice {
     fn topology(&self) -> &DisplayTopology {
         static EMPTY: DisplayTopology = DisplayTopology {
             outputs: Vec::new(),
@@ -553,7 +552,7 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             .as_mut()
             .expect("transaction face is active");
         if !self.lost {
-            if !self.lost && self.raw.ack_interrupt().display_changed {
+            if self.raw.take_display_change() {
                 // A preferred mode change does not detach the current
                 // scanout. Keep accepted work and its leases until the host
                 // confirms an explicit replacement or disable.
@@ -677,7 +676,7 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
     }
 }
 
-fn drain_cursor<T: Transport>(jobs: &mut [Pending], raw: &mut VirtIoGpu<T>) -> Result<(), Error> {
+fn drain_cursor(jobs: &mut [Pending], raw: &mut VirtIoGpu) -> Result<(), Error> {
     while let Some(completed) = raw.cursor_reclaim()? {
         let consumed = jobs
             .iter_mut()
@@ -695,10 +694,10 @@ fn drain_cursor<T: Transport>(jobs: &mut [Pending], raw: &mut VirtIoGpu<T>) -> R
 }
 
 /// Advances one operation by at most one hardware submission per service pass.
-fn advance<T: Transport>(
+fn advance(
     job: &mut Pending,
     pool: &mut DmaAccessPool,
-    raw: &mut VirtIoGpu<T>,
+    raw: &mut VirtIoGpu,
 ) -> Result<bool, Error> {
     let ready = match job.waiting {
         Some(Waiting::Control(token)) => raw.take_display_result(token)?.is_some(),

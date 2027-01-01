@@ -1,12 +1,13 @@
 //! Modern VirtIO-Sound PCI registration with a legacy INTx binding.
+
 use alloc::format;
 
+use ax_virtio_transport::DeviceType;
 use rdrive::probe::{OnProbeError, pci::ProbePci};
-use virtio_drivers::transport::DeviceType;
-use virtio_snd::VirtioSound;
+use virtio_snd::{Error, VirtioSound};
 
 use super::{PlatformDeviceAudio, locking::PlatformAudioLocks};
-use crate::{PciIrqRequirement, binding_info_from_pci, virtio::VirtIoHalImpl};
+use crate::{PciIrqRequirement, binding_info_from_pci};
 
 crate::model_register!(
     name: "VirtIO Sound",
@@ -17,34 +18,36 @@ crate::model_register!(
 
 fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     let endpoint = probe.endpoint();
-    // VirtIO-Sound has only the modern device ID (0x1040 + device type 25).
-    if endpoint.vendor_id() != 0x1af4 || endpoint.device_id() != 0x1059 {
+    // VirtIO-Sound has no transitional PCI device ID.
+    if endpoint.device_id() != 0x1059
+        || crate::pci::virtio_endpoint_type(endpoint) != Some(DeviceType::Sound)
+    {
         return Err(OnProbeError::NotMatch);
     }
     let info = probe.info();
     let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
-    // The shared VirtIO HAL uses direct, coherent guest-physical DMA without
-    // cache maintenance or address translation.
-    let _dma = crate::virtio::require_direct_coherent_pci_dma(&probe, "VirtIO Sound")?;
-    let endpoint = probe.endpoint_mut();
-    let bars = super::pci::probe_memory_bars(endpoint)?;
-    super::pci::select_intx(endpoint)?;
-    let (bdf, config) = crate::pci::take_virtio_pci_endpoint(endpoint, DeviceType::Sound)?;
-    // SAFETY: The sequenced PCI probe has taken the matched function and the
-    // retained config access is exclusive to this driver. BAR sizing ran with
-    // decoding disabled and restored the assigned ranges. ioremap uses device
-    // memory attributes. The platform checked direct and coherent PCI DMA.
+    let dma = crate::virtio::require_direct_coherent_pci_dma(&probe, "VirtIO Sound")?;
+    let transport =
+        crate::pci::take_virtio_transport_masked(probe.endpoint_mut(), DeviceType::Sound)?;
+    let mut intx = crate::pci::virtio_intx_control(info.address)?;
+    // SAFETY: The PCI handoff retains the exact function with INTx masked. The
+    // DMA binding is coherent and identity-mapped for that function. The audio
+    // runtime installs its IRQ action before configure unmasks INTx.
     let device = unsafe {
-        VirtioSound::<VirtIoHalImpl, PlatformAudioLocks>::new_pci(
-            config,
-            bdf,
-            bars,
-            axklib::mmio::ioremap,
+        VirtioSound::<PlatformAudioLocks>::new(
+            transport,
+            dma,
+            move |masked| {
+                intx.set_masked(masked).map_err(|error| {
+                    log::error!("VirtIO Sound INTx at {}: {error:?}", info.address);
+                    Error::Device
+                })
+            },
             axklib::time::monotonic_nanos,
         )
     }
-    .map_err(|error| OnProbeError::other(format!("VirtIO Sound at {bdf}: {error}")))?;
-    log::info!("registered VirtIO Sound with PCI INTx at {bdf}");
+    .map_err(|error| OnProbeError::other(format!("VirtIO Sound at {}: {error}", info.address)))?;
+    log::info!("registered VirtIO Sound with PCI INTx at {}", info.address);
     probe.into_platform_device().register_audio(device, binding);
     Ok(())
 }
