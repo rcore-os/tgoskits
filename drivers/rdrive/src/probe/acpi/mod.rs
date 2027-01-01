@@ -56,6 +56,7 @@ mod x86_64;
 
 pub use aarch64::{ArmGenericTimerIrq, ArmGenericTimerKind, GicV2Resources};
 pub use dma::{AcpiDmaConfig, AcpiDmaRange};
+pub use dma_remap::AcpiSmmuV3Route;
 pub use loongarch64::{AcpiEioPic, AcpiLioPic, AcpiPchPic};
 pub use x86_64::{AcpiIoApic, AcpiIsaIrqOverride};
 use x86_64::{

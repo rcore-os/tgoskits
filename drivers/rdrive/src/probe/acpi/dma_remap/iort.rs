@@ -7,6 +7,8 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::fmt;
 
+use crate::probe::OnProbeError;
+
 use super::{
     DmaRemapError, normalize_acpi_path, read_cstr_ascii, read_u8, read_u16, read_u32, read_u64,
 };
@@ -181,6 +183,37 @@ impl fmt::Debug for IortMatch {
 }
 
 impl IortTable {
+    /// Enabling an SMMU changes the fate of *all* its streams. The current
+    /// stage-1 backend cannot preserve RMRs or attach non-PCI requesters.
+    pub(super) fn pci_controller(&self) -> Result<Option<u64>, OnProbeError> {
+        let mut selected = None;
+        for &index in self.pci_segments.values() {
+            let root = &self.nodes[index];
+            for mapping in &root.mappings {
+                // Reference validation ran before the table was published.
+                let target = &self.nodes[self.offset_to_index[&mapping.output_reference]];
+                let NodeKind::SmmuV3 { base_address, model, .. } = target.kind else {
+                    continue;
+                };
+                if model != SMMU_V3_GENERIC_MODEL
+                    || !matches!(root.kind, NodeKind::PciRootComplex { address_bits: Some(1..=64), .. })
+                    || selected.is_some_and(|prev| prev != (target.offset, base_address))
+                {
+                    return Err(OnProbeError::Unsupported("expected one generic PCI SMMUv3 with a known address limit"));
+                }
+                selected = Some((target.offset, base_address));
+            }
+        }
+        let Some((offset, base)) = selected else { return Ok(None) };
+        if self.nodes.iter().any(|node| {
+            !matches!(node.kind, NodeKind::PciRootComplex { .. })
+                && node.mappings.iter().any(|map| map.output_reference == offset)
+        }) {
+            return Err(OnProbeError::Unsupported("PCI SMMUv3 shares non-PCI streams or reserved memory mappings"));
+        }
+        Ok(Some(base))
+    }
+
     /// Matches a PCI requester `(segment, rid)` against `PCI_ROOT_COMPLEX` nodes.
     pub(super) fn match_pci(
         &self,

@@ -160,6 +160,18 @@ impl System {
         require_untranslated(&format_args!("ACPI device {path}"), &route)
     }
 
+    /// Finds the single generic controller that can be claimed exclusively
+    /// for PCI. This authorizes discovery, not bypass or stream attachment.
+    pub fn pci_smmuv3_controller(&self) -> Result<Option<u64>, OnProbeError> {
+        let remap = self.dma_remap.as_ref()
+            .map_err(|err| OnProbeError::other(format!("ACPI DMA remapping: {err}")))?;
+        let Some(iort) = &remap.iort else { return Ok(None) };
+        if remap.dmar.is_some() || !remap.unsupported.is_empty() {
+            return Err(OnProbeError::Unsupported("cannot claim an IORT controller alongside other remappers"));
+        }
+        iort.pci_controller()
+    }
+
     /// Resolves a PCI endpoint's ACPI IORT route to a generic Arm SMMUv3
     /// suitable for the existing stage-1 backend.
     ///
@@ -376,8 +388,7 @@ fn require_untranslated(
             );
             match matched.smmu_kind {
                 IortSmmuKind::SmmuV3 => Err(OnProbeError::Unsupported(
-                    "ACPI IORT SMMUv3 requires DMA translation, but the existing arm-smmu-v3 \
-                     backend is DT-only",
+                    "ACPI IORT SMMUv3 requires a bound domain, not direct DMA",
                 )),
                 IortSmmuKind::SmmuV1V2 => Err(OnProbeError::Unsupported(
                     "ACPI IORT SMMUv1/v2 requires DMA translation, but no SMMUv1/v2 driver is \

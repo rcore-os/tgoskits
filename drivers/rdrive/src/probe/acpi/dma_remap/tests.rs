@@ -62,6 +62,13 @@ fn iort_smmuv3_route_distinguishes_its_generic_model_and_redacts_debug() {
     let iort = sdt(b"IORT", &iort_body(&[&its, &smmu, &rc]));
     let system = AcpiFixture::new(&[&iort]).system();
 
+    assert_eq!(system.pci_smmuv3_controller().unwrap(), Some(0x0905_0000));
+    // A second user outside PCI may still require firmware-owned mappings.
+    let nc = iort_nc("\\_SB.DEV0", 40, &[iort_map(0, 0, 7, smmu_off, 1)]);
+    let shared = sdt(b"IORT", &iort_body(&[&its, &smmu, &rc, &nc]));
+    let shared = AcpiFixture::new(&[&shared]).system();
+    assert!(matches!(shared.pci_smmuv3_controller(), Err(OnProbeError::Unsupported(_))));
+
     // ITS-only RID and unlisted segment require no translation.
     assert_eq!(
         system
@@ -104,6 +111,7 @@ fn iort_rejects_special_model_missing_addr_limit_and_bad_refs() {
     let smmu_hi = iort_smmu_v3(0x0905_0000, 1, 1, 2);
     let rc_hi = iort_rc(1, 0, 1, 40, &[iort_map(0, 0xff, 0, 48, 0)]);
     let sys_hi = AcpiFixture::new(&[&sdt(b"IORT", &iort_body(&[&smmu_hi, &rc_hi]))]).system();
+    assert!(sys_hi.pci_smmuv3_controller().is_err());
     assert!(matches!(
         sys_hi.pci_smmuv3_route(PciAddress::new(0, 0, 1, 0), &[]),
         Err(OnProbeError::Unsupported(_))

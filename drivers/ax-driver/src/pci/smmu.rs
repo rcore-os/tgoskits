@@ -15,7 +15,7 @@ use rdif_iommu::{
     StreamId,
 };
 use rdrive::{
-    probe::OnProbeError,
+    probe::{OnProbeError, acpi::{AcpiResourceAddress, ProbeAcpi}},
     register::{ProbeFdt, ProbeKind, ProbeLevel, ProbePriority},
 };
 
@@ -161,10 +161,16 @@ crate::model_register!(
     name: "Arm SMMUv3",
     level: ProbeLevel::PostKernel,
     priority: ProbePriority::MSI,
-    probe_kinds: &[ProbeKind::Fdt {
-        compatibles: &["arm,smmu-v3"],
-        on_probe: probe_smmu
-    }],
+    probe_kinds: &[
+        ProbeKind::Fdt {
+            compatibles: &["arm,smmu-v3"],
+            on_probe: probe_smmu
+        },
+        ProbeKind::Acpi {
+            ids: &[],
+            on_probe: probe_acpi_smmu
+        },
+    ],
 );
 
 fn probe_smmu(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
@@ -205,24 +211,44 @@ fn probe_smmu_node(
             "Arm SMMUv3 register range is too small",
         ));
     }
+    platform.register(init_controller(reg.address as u64)?);
+    Ok(())
+}
+
+fn probe_acpi_smmu(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
+    let system = probe.info().root;
+    let base = system.pci_smmuv3_controller()?.ok_or(OnProbeError::NotMatch)?;
+    let resource = AcpiResourceAddress::memory(base);
+    if system.resource_address_to_device_id(resource).is_some() {
+        return Err(OnProbeError::other("IORT SMMUv3 register range is already claimed"));
+    }
+    probe.register_root_resource_device(resource, init_controller(base)?);
+    Ok(())
+}
+
+fn init_controller(base: u64) -> Result<Iommu, OnProbeError> {
     if CONTROLLER.lock().is_some() {
         return Err(OnProbeError::Unsupported(
             "only one Arm SMMUv3 controller is supported",
         ));
     }
 
-    let mmio = crate::mmio::iomap(reg.address as usize, 0x2_0000)?;
-    // SAFETY: iomap returns a Device mapping that lives for the kernel lifetime;
-    // the FDT range was checked above and rdrive retains the SMMU controller.
+    let start = usize::try_from(base)
+        .ok().filter(|start| start.is_multiple_of(PAGE_SIZE_4K) && start.checked_add(0x2_0000).is_some())
+        .ok_or_else(|| OnProbeError::other("invalid SMMUv3 MMIO range"))?;
+    let mmio = crate::mmio::iomap(start, 0x2_0000)?;
+    // SAFETY: serial boot probing owns the firmware-described register range
+    // (FDT reg or the generic IORT SMMUv3 window). iomap retains this Device
+    // mapping for the kernel lifetime. Smmu::new refuses live firmware queues
+    // or a non-coherent walker before programming any translation structures.
     let smmu = unsafe { Smmu::new(mmio, &MEMORY) }
         .map_err(|err| OnProbeError::other(format!("Arm SMMUv3 initialization failed: {err:?}")))?;
     let controller = Arc::new(SmmuController {
         hardware: Arc::new(RawSpinLock::new_initialized(smmu)),
     });
-    platform.register(Iommu::new("arm-smmu-v3", controller.clone()));
-    *CONTROLLER.lock() = Some(controller);
-    info!("Arm SMMUv3 registered at {:#x}", reg.address);
-    Ok(())
+    *CONTROLLER.lock() = Some(controller.clone());
+    info!("Arm SMMUv3 initialized");
+    Ok(Iommu::new("arm-smmu-v3", controller))
 }
 
 pub(super) fn fault_count() -> Result<u64, OnProbeError> {
