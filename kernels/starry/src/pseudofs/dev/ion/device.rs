@@ -14,7 +14,7 @@ use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
     file::{
-        FileDescriptor, FileDescriptorReservation,
+        FileDescriptor, FileDescriptorReservation, get_file_like,
         ion::{IonBufferFile, ion_mapping},
     },
     mm::{SharedMapping, VmMutPtr, VmPtr},
@@ -29,10 +29,10 @@ pub struct IonDevice {
 }
 
 impl IonDevice {
-    /// 创建 Ion 设备
-    pub fn new() -> Self {
+    /// Creates an Ion device bound to the TPU's [`dma_api::DeviceDma`] capability.
+    pub fn new(dma: dma_api::DeviceDma) -> Self {
         Self {
-            heap_manager: IonHeapManager::new(),
+            heap_manager: IonHeapManager::new(dma),
             buffer_manager: global_ion_buffer_manager(),
         }
     }
@@ -72,10 +72,9 @@ impl IonDevice {
             return Err(StarryError::InvalidInput);
         };
 
+        let len = usize::try_from(alloc_data.len).map_err(|_| StarryError::InvalidInput)?;
         // 分配缓冲区
-        let buffer = self
-            .heap_manager
-            .alloc_buffer(alloc_data.len as usize, 1, heap_type)?;
+        let buffer = self.heap_manager.alloc_buffer(len, 1, heap_type)?;
 
         let reservation = FileDescriptorReservation::new()?;
         let fd = reservation.fd();
@@ -159,12 +158,31 @@ impl IonDevice {
 
         debug!("Import request: fd={}", fd_data.fd);
 
-        // 简化处理：将 fd 作为 handle 直接使用
-        let handle = IonHandle(fd_data.fd as u32);
+        let file = get_file_like(fd_data.fd).map_err(|_| StarryError::InvalidInput)?;
+        let ion_file = file
+            .downcast_arc::<IonBufferFile>()
+            .map_err(|_| StarryError::InvalidInput)?;
+        let buffer = ion_file.buffer();
+        if !buffer.belongs_to(self.heap_manager.dma()) {
+            return Err(StarryError::InvalidInput);
+        }
+        let max_addr = sg2002_tpu::tpu::TPU_DMA_MAX_ADDR;
+        let align = sg2002_tpu::tpu::TPU_DMA_ALIGN as u64;
+        let start = buffer.dma_addr().as_u64();
+        let len = buffer.mapped_len();
+        if len == 0
+            || (start & (align - 1)) != 0
+            || start
+                .checked_add((len - 1) as u64)
+                .is_none_or(|last| last > max_addr)
+        {
+            return Err(StarryError::InvalidInput);
+        }
+        let handle = buffer.handle;
 
         // 返回结果
         let mut result_data = fd_data;
-        result_data.handle = handle.0;
+        result_data.handle = handle.as_u32();
 
         (user_ptr as *mut IonFdData).vm_write(current, result_data)?;
 
@@ -253,12 +271,6 @@ impl IonDevice {
     }
 }
 
-impl Default for IonDevice {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DeviceDriver for IonDevice {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         // Ion 设备不支持直接读写
@@ -288,9 +300,13 @@ impl DeviceDriver for IonDevice {
         NodeFlags::NON_CACHEABLE
     }
 
-    fn shared_mapping(&self, offset: u64, _length: u64) -> Option<SharedMapping> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
         let handle = IonHandle(u32::try_from(offset).ok()?);
-        self.buffer_manager.get_buffer(handle).ok().map(ion_mapping)
+        let buffer = self.buffer_manager.get_buffer(handle).ok()?;
+        if !buffer.belongs_to(self.heap_manager.dma()) || length > buffer.mapped_len() as u64 {
+            return None;
+        }
+        ion_mapping(buffer).ok()
     }
 }
 

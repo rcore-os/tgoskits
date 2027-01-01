@@ -154,18 +154,71 @@ pub fn fdt_device_dma(
     fdt_device_dma_for_node(info, info.node, constraints)
 }
 
+/// Binds the proven direct DMA capability for an active FDT node outside a
+/// [`ProbeFdt`](rdrive::register::ProbeFdt) callback.
+///
+/// Validates that `requester` belongs to the currently loaded device tree
+/// without fabricating an [`FdtInfo`] or `DeviceId`, then resolves windows and
+/// coherency from firmware declarations and platform bus defaults. Exclusive
+/// per-probe platform providers remain restricted to [`fdt_device_dma`].
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if `requester` is not present in the active FDT,
+/// firmware declarations conflict or require an IOMMU, or no proven window set
+/// and coherency policy can be established.
+pub fn fdt_device_dma_for_active_node(
+    requester: rdrive::probe::fdt::NodeType<'static>,
+    constraints: dma_api::DmaConstraints,
+) -> Result<dma_api::DeviceDma, OnProbeError> {
+    let active = rdrive::probe::fdt::node_by_id(requester.id()).ok_or_else(|| {
+        OnProbeError::other(format!(
+            "[{}] is not present in the active device tree",
+            requester.path()
+        ))
+    })?;
+    if active.path() != requester.path() {
+        return Err(OnProbeError::other(format!(
+            "[{}] does not match active device tree node {}",
+            requester.path(),
+            active.path()
+        )));
+    }
+    fdt_device_dma_with_lookup(
+        active,
+        &rdrive::probe::fdt::by_phandle,
+        constraints,
+        None,
+    )
+}
+
 /// Binds the proven direct DMA capability for an explicit requester node.
 ///
 /// Used when a wrapper node delegates DMA mastering to another node (for
-/// example, a DWC3 child declaring `linux,sysdev_is_parent`).
+/// example, a DWC3 child declaring `linux,sysdev_is_parent`, or an audio node
+/// referencing its DMAC via `dmas`).
 pub(crate) fn fdt_device_dma_for_node(
     info: &FdtInfo<'_>,
     requester: rdrive::probe::fdt::NodeType<'_>,
     constraints: dma_api::DmaConstraints,
 ) -> Result<dma_api::DeviceDma, OnProbeError> {
-    let declared = validate_fdt_direct_chain(info, requester)?;
-    let ranges =
-        crate::dma_windows::fdt_dma_ranges(requester, &|phandle| info.get_by_phandle(phandle))?;
+    fdt_device_dma_with_lookup(
+        requester,
+        &|phandle| info.get_by_phandle(phandle),
+        constraints,
+        Some(info),
+    )
+}
+
+/// Shared direct-DMA resolution for probed and active FDT requester nodes.
+fn fdt_device_dma_with_lookup<'a>(
+    requester: rdrive::probe::fdt::NodeType<'a>,
+    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
+    constraints: dma_api::DmaConstraints,
+    probe_info: Option<&FdtInfo<'_>>,
+) -> Result<dma_api::DeviceDma, OnProbeError> {
+    let declared = validate_fdt_direct_chain(requester, by_phandle)?;
+    let ranges = crate::dma_windows::fdt_dma_ranges(requester, by_phandle)?;
     let needs_defaults =
         !matches!(ranges, crate::dma_windows::FdtDmaRanges::Windows(_)) || declared.is_none();
     let defaults = if needs_defaults {
@@ -178,7 +231,8 @@ pub(crate) fn fdt_device_dma_for_node(
     {
         return bind_direct_windows(&requester.path(), windows, coherency, constraints);
     }
-    if requester.id() == info.node.id()
+    if let Some(info) = probe_info
+        && requester.id() == info.node.id()
         && let Some(dma) = crate::platform_dma::fdt_direct_dma(info)?
     {
         if let Some(coherency) = declared
@@ -260,9 +314,9 @@ fn resolve_direct_dma_inputs(
 }
 
 /// Walks an FDT requester's DMA chain strictly without guessing coherency.
-fn validate_fdt_direct_chain(
-    info: &FdtInfo<'_>,
-    requester: rdrive::probe::fdt::NodeType<'_>,
+fn validate_fdt_direct_chain<'a>(
+    requester: rdrive::probe::fdt::NodeType<'a>,
+    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
 ) -> Result<Option<DmaCoherency>, OnProbeError> {
     let mut visited = Vec::new();
     let mut declared = None;
@@ -308,7 +362,7 @@ fn validate_fdt_direct_chain(
                 declared = Some(DmaCoherency::NonCoherent);
             }
         }
-        let Some(parent) = strict_dma_parent(info, node)? else {
+        let Some(parent) = strict_dma_parent(&requester.path(), by_phandle, node)? else {
             break;
         };
         node = parent;
@@ -480,7 +534,7 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
             )));
         }
         coherent |= node.as_node().get_property("dma-coherent").is_some();
-        let Some(parent) = strict_dma_parent(info, node)? else {
+        let Some(parent) = strict_dma_parent(&info.node.path(), &|phandle| info.get_by_phandle(phandle), node)? else {
             break;
         };
         node = parent;
@@ -501,7 +555,8 @@ fn walk_dma_path(info: &FdtInfo<'_>) -> Result<PathCoherency, OnProbeError> {
 /// would make every device address it programs wrong, so an unresolvable
 /// declaration and a half-declared one are both refused.
 fn strict_dma_parent<'a>(
-    info: &FdtInfo<'a>,
+    requester_path: &str,
+    by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
     node: rdrive::probe::fdt::NodeType<'a>,
 ) -> Result<Option<rdrive::probe::fdt::NodeType<'a>>, OnProbeError> {
     let names = node.as_node().get_property("interconnect-names");
@@ -509,9 +564,8 @@ fn strict_dma_parent<'a>(
     let (Some(names), Some(cells)) = (names, cells) else {
         if names.is_some() || cells.is_some() {
             return Err(OnProbeError::other(format!(
-                "[{}] declares only one of interconnects / interconnect-names on {}, so its DMA \
-                 path cannot be established",
-                info.node.path(),
+                "[{requester_path}] declares only one of interconnects / interconnect-names on {}, \
+                 so its DMA path cannot be established",
                 node.path()
             )));
         }
@@ -524,28 +578,24 @@ fn strict_dma_parent<'a>(
     }
     let provider =
         dma_mem_interconnect_phandle(names.as_str_iter(), cells.get_u32_iter(), |phandle| {
-            info.get_by_phandle(rdrive::probe::fdt::Phandle::from(phandle))?
+            by_phandle(rdrive::probe::fdt::Phandle::from(phandle))?
                 .as_node()
                 .get_property("#interconnect-cells")?
                 .get_u32()
         })
         .ok_or_else(|| {
             OnProbeError::other(format!(
-                "[{}] declares a dma-mem interconnect on {} that cannot be resolved, so its DMA \
-                 path is unknown",
-                info.node.path(),
+                "[{requester_path}] declares a dma-mem interconnect on {} that cannot be \
+                 resolved, so its DMA path is unknown",
                 node.path()
             ))
         })?;
-    let parent = info
-        .get_by_phandle(rdrive::probe::fdt::Phandle::from(provider))
-        .ok_or_else(|| {
-            OnProbeError::other(format!(
-                "[{}] dma-mem provider {provider:#x} declared on {} is not present",
-                info.node.path(),
-                node.path()
-            ))
-        })?;
+    let parent = by_phandle(rdrive::probe::fdt::Phandle::from(provider)).ok_or_else(|| {
+        OnProbeError::other(format!(
+            "[{requester_path}] dma-mem provider {provider:#x} declared on {} is not present",
+            node.path()
+        ))
+    })?;
     Ok(Some(parent))
 }
 

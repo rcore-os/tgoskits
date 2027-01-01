@@ -9,14 +9,16 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
+use dma_api::DeviceDma;
 
 use super::{
-    TDMA_PHYS_BASE, TIU_PHYS_BASE,
+    TDMA_PHYS_BASE, TIU_PHYS_BASE, TPU_DMA_ALIGN, TPU_DMA_MAX_ADDR,
     error::TpuError,
     platform::{TiuIrqCallback, TpuRuntimeState, WaitIrqFn},
     tdma::TdmaRegs,
     tiu::TiuRegs,
 };
+use crate::ion::IonBuffer;
 
 /// TPU 设备状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,8 @@ pub struct Sg2002Tpu {
     tdma_vaddr: *mut u8,
     /// TIU 寄存器基地址
     tiu_vaddr: *mut u8,
+    /// Real device DMA capability bound to the `cvitek,tpu` node.
+    dma: Option<DeviceDma>,
     /// 内部状态 (使用自旋锁保护)
     inner: RawSpinLock<TpuDeviceInner>,
     /// 序列号计数器
@@ -98,6 +102,96 @@ impl Sg2002Tpu {
         unsafe { Self::from_vaddr(tdma_vaddr, tiu_vaddr) }
     }
 
+    /// Creates a TPU device bound to the requester's [`DeviceDma`] capability.
+    ///
+    /// # Safety
+    ///
+    /// Callers must ensure `tdma_vaddr` and `tiu_vaddr` map the TPU MMIO windows.
+    pub unsafe fn with_dma(tdma_vaddr: *mut u8, tiu_vaddr: *mut u8, dma: DeviceDma) -> Self {
+        // SAFETY: Caller upholds the MMIO mapping contract.
+        let mut dev = unsafe { Self::from_vaddr(tdma_vaddr, tiu_vaddr) };
+        dev.dma = Some(dma);
+        dev
+    }
+
+    /// Returns the DMA capability bound to this TPU, if configured.
+    pub fn dma(&self) -> Option<&DeviceDma> {
+        self.dma.as_ref()
+    }
+
+    /// Verifies that `buffer` belongs to this TPU's DMA scope and satisfies its
+    /// alignment and 32-bit addressing limits.
+    pub fn check_buffer(&self, buffer: &IonBuffer) -> Result<(), TpuError> {
+        let Some(dma) = self.dma.as_ref() else {
+            return Err(TpuError::NotInitialized);
+        };
+        if !buffer.belongs_to(dma) {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        let len = buffer.mapped_len();
+        if len == 0 {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        let addr = buffer.dma_addr().as_u64();
+        if (addr & (TPU_DMA_ALIGN as u64 - 1)) != 0 {
+            return Err(TpuError::DmabufNotAligned);
+        }
+        let last = addr
+            .checked_add((len - 1) as u64)
+            .ok_or(TpuError::InvalidDmabuf)?;
+        if last > TPU_DMA_MAX_ADDR {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        Ok(())
+    }
+
+    /// Verifies that a user-supplied cache-op range lies inside `buffer`.
+    pub fn check_cache_op_range(
+        &self,
+        buffer: &IonBuffer,
+        paddr: u64,
+        size: u64,
+    ) -> Result<(), TpuError> {
+        self.check_buffer(buffer)?;
+        let len = buffer.mapped_len() as u64;
+        if paddr == 0 {
+            return if size <= len {
+                Ok(())
+            } else {
+                Err(TpuError::InvalidDmabuf)
+            };
+        }
+        let start = buffer.dma_addr().as_u64();
+        let buf_end = start.checked_add(len).ok_or(TpuError::InvalidDmabuf)?;
+        let op_end = paddr.checked_add(size).ok_or(TpuError::InvalidDmabuf)?;
+        if paddr < start || op_end > buf_end {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        Ok(())
+    }
+
+    /// Orders CPU accesses on a validated non-cacheable ION buffer before DMA.
+    pub fn sync_buffer_for_device(&self, buffer: &IonBuffer) -> Result<(), TpuError> {
+        self.check_buffer(buffer)?;
+        // `IonBuffer` is backed exclusively by non-cacheable `CoherentArray`
+        // storage, so an ordering barrier suffices without cache-line cleaning.
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!("fence iorw, iorw");
+        }
+        Ok(())
+    }
+
+    /// Orders DMA completion before CPU reads of a validated non-cacheable ION buffer.
+    pub fn sync_buffer_for_cpu(&self, buffer: &IonBuffer) -> Result<(), TpuError> {
+        self.check_buffer(buffer)?;
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!("fence iorw, iorw");
+        }
+        Ok(())
+    }
+
     /// 使用指定的虚拟地址创建 TPU 设备
     ///
     /// # Safety
@@ -106,6 +200,7 @@ impl Sg2002Tpu {
         Self {
             tdma_vaddr,
             tiu_vaddr,
+            dma: None,
             inner: RawSpinLock::new_initialized(TpuDeviceInner {
                 tdma: unsafe { TdmaRegs::new(tdma_vaddr) },
                 tiu: unsafe { TiuRegs::new(tiu_vaddr) },
@@ -234,11 +329,32 @@ impl Sg2002Tpu {
     /// 不在等待硬件期间持有 `inner` 自旋锁：依赖单 worker 串行访问硬件这一
     /// 前提，寄存器从 `tdma_vaddr`/`tiu_vaddr` 局部重建（同 `handle_irq`），
     /// 运行时状态放栈上，仅在状态翻转/读回调时短暂持锁。
+    /// Runs one validated ION buffer owned by this TPU's DMA capability.
+    pub fn run_one_buffer(&self, seq_no: u32, buffer: &IonBuffer) -> Result<(), TpuError> {
+        self.check_buffer(buffer)?;
+        self.run_one_with_len(
+            seq_no,
+            buffer.cpu_ptr().as_ptr() as usize,
+            buffer.dma_addr().as_u64(),
+            Some(buffer.mapped_len()),
+        )
+    }
+
     pub fn run_one(
         &self,
         seq_no: u32,
         dmabuf_vaddr: usize,
         dmabuf_paddr: u64,
+    ) -> Result<(), TpuError> {
+        self.run_one_with_len(seq_no, dmabuf_vaddr, dmabuf_paddr, None)
+    }
+
+    fn run_one_with_len(
+        &self,
+        seq_no: u32,
+        dmabuf_vaddr: usize,
+        dmabuf_paddr: u64,
+        dmabuf_len: Option<usize>,
     ) -> Result<(), TpuError> {
         debug!(
             "[TPU] run_one: seq_no={}, vaddr=0x{:x}, paddr=0x{:x}",
@@ -314,11 +430,12 @@ impl Sg2002Tpu {
         };
 
         let result = unsafe {
-            super::platform::run_dmabuf(
+            super::platform::run_dmabuf_with_len(
                 &tdma,
                 &tiu,
                 dmabuf_vaddr as *const u8,
                 dmabuf_paddr,
+                dmabuf_len,
                 &mut runtime,
                 wait_irq,
                 timeout_checker,
@@ -337,37 +454,28 @@ impl Sg2002Tpu {
         result
     }
 
-    /// 刷新 DMA buffer 缓存 (通过物理地址)
+    /// Refuses cache maintenance on an unverified raw physical address.
+    ///
+    /// Call [`Self::sync_buffer_for_device`] with a bound [`IonBuffer`] instead
+    /// of relying on a bare barrier over an unchecked user address.
     pub fn cache_flush_paddr(&self, paddr: u64, size: u64) -> Result<(), TpuError> {
-        debug!("TPU cache flush: paddr=0x{:x}, size={}", paddr, size);
-
-        // 在 RISC-V 上执行 cache flush
-        #[cfg(target_arch = "riscv64")]
-        {
-            // 使用 fence 指令确保内存一致性
-            unsafe {
-                core::arch::asm!("fence iorw, iorw");
-            }
-        }
-        let _ = (paddr, size);
-
-        Ok(())
+        debug!(
+            "Refusing unverified TPU cache flush: paddr=0x{:x}, size={}",
+            paddr, size
+        );
+        Err(TpuError::InvalidDmabuf)
     }
 
-    /// 无效化 DMA buffer 缓存 (通过物理地址)
+    /// Refuses cache invalidation on an unverified raw physical address.
+    ///
+    /// Call [`Self::sync_buffer_for_cpu`] with a bound [`IonBuffer`] instead
+    /// of relying on a bare barrier over an unchecked user address.
     pub fn cache_invalidate_paddr(&self, paddr: u64, size: u64) -> Result<(), TpuError> {
-        debug!("TPU cache invalidate: paddr=0x{:x}, size={}", paddr, size);
-
-        // 在 RISC-V 上执行 cache invalidate
-        #[cfg(target_arch = "riscv64")]
-        {
-            unsafe {
-                core::arch::asm!("fence iorw, iorw");
-            }
-        }
-        let _ = (paddr, size);
-
-        Ok(())
+        debug!(
+            "Refusing unverified TPU cache invalidate: paddr=0x{:x}, size={}",
+            paddr, size
+        );
+        Err(TpuError::InvalidDmabuf)
     }
 
     /// 挂起 TPU
@@ -426,3 +534,148 @@ impl Sg2002Tpu {
 // 实现 Send 和 Sync
 unsafe impl Send for Sg2002Tpu {}
 unsafe impl Sync for Sg2002Tpu {}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::{
+        alloc::Layout,
+        num::NonZeroUsize,
+        ptr::NonNull,
+    };
+
+    use dma_api::{
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
+    };
+
+    use self::std::alloc::{alloc, dealloc};
+    use super::{Sg2002Tpu, TpuError};
+    use crate::{
+        ion::{IonHeapManager, IonHeapType},
+        tpu::tpu_dma_constraints,
+    };
+
+    struct FixedAddrDma(u64);
+
+    static OWNER_BACKEND: FixedAddrDma = FixedAddrDma(0x8000_0000);
+    static HIGH_ADDR_BACKEND: FixedAddrDma = FixedAddrDma(1u64 << 32);
+    static UNALIGNED_BACKEND: FixedAddrDma = FixedAddrDma(0x8000_0100);
+
+    unsafe impl DmaAllocation for FixedAddrDma {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            // SAFETY: layout is validated by dma-api.
+            let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or(DmaError::NoMemory)?;
+            // SAFETY: handle owns allocation until dealloc_coherent.
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, self.0.into(), layout) })
+        }
+
+        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            // SAFETY: handle retains original allocation and layout.
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
+        }
+    }
+
+    unsafe impl DmaStreaming for FixedAddrDma {
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            _addr: NonNull<u8>,
+            _size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for FixedAddrDma {}
+    impl DmaCache for FixedAddrDma {}
+
+    #[test]
+    fn tpu_rejects_foreign_high_unaligned_and_raw_cache_ops() {
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Direct,
+            DmaCoherency::NonCoherent,
+            tpu_dma_constraints(),
+        );
+        let tpu_dma = DeviceDma::new(info, &OWNER_BACKEND);
+        let foreign_dma = DeviceDma::new(info, &OWNER_BACKEND);
+        let tpu = unsafe { Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), tpu_dma.clone()) };
+
+        let own_buf = IonHeapManager::new(tpu_dma)
+            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
+            .unwrap();
+        let foreign_buf = IonHeapManager::new(foreign_dma)
+            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
+            .unwrap();
+
+        assert_eq!(tpu.check_buffer(&own_buf), Ok(()));
+        assert_eq!(tpu.check_buffer(&foreign_buf), Err(TpuError::InvalidDmabuf));
+        assert_eq!(
+            tpu.check_cache_op_range(&own_buf, 0x8000_0000, 4096),
+            Ok(())
+        );
+        assert_eq!(
+            tpu.check_cache_op_range(&own_buf, 0x8000_0000, 4097),
+            Err(TpuError::InvalidDmabuf)
+        );
+        assert_eq!(
+            tpu.check_cache_op_range(&own_buf, 0x7fff_f000, 64),
+            Err(TpuError::InvalidDmabuf)
+        );
+        assert_eq!(
+            tpu.cache_flush_paddr(0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+        assert_eq!(
+            tpu.cache_invalidate_paddr(0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+
+        let high_dma = DeviceDma::new(info, &HIGH_ADDR_BACKEND);
+        let high_tpu = unsafe { Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), high_dma.clone()) };
+        let high_buf = IonHeapManager::new(high_dma)
+            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
+            .unwrap();
+        assert_eq!(high_tpu.check_buffer(&high_buf), Err(TpuError::InvalidDmabuf));
+
+        let unaligned_dma = DeviceDma::new(info, &UNALIGNED_BACKEND);
+        let unaligned_tpu = unsafe {
+            Sg2002Tpu::with_dma(core::ptr::null_mut(), core::ptr::null_mut(), unaligned_dma.clone())
+        };
+        let unaligned_buf = IonHeapManager::new(unaligned_dma)
+            .alloc_buffer(64, 4096, IonHeapType::DmaCoherent)
+            .unwrap();
+        assert_eq!(
+            unaligned_tpu.check_buffer(&unaligned_buf),
+            Err(TpuError::DmabufNotAligned)
+        );
+    }
+}

@@ -11,27 +11,20 @@ use super::{
     types::{IonBuffer, IonHeapType},
 };
 
-/// Ion 堆管理器
+/// Ion heap manager backed by a caller-supplied device DMA capability.
 pub struct IonHeapManager {
     dma: DeviceDma,
 }
 
-impl Default for IonHeapManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl IonHeapManager {
-    /// 创建新的堆管理器
-    pub fn new() -> Self {
-        Self {
-            dma: axklib::dma::device(dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                dma_api::DmaConstraints::new(u64::MAX),
-            )),
-        }
+    /// Creates a heap manager bound to `dma` (for SG2002, cloned from the TPU).
+    pub fn new(dma: DeviceDma) -> Self {
+        Self { dma }
+    }
+
+    /// Returns the DMA capability that owns every buffer allocated by this heap.
+    pub fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     /// 从指定堆分配缓冲区
@@ -64,7 +57,7 @@ impl IonHeapManager {
                 DmaError::Unsupported(_) => IonError::NotSupported,
                 _ => IonError::NoMemory,
             })?;
-        Ok(Arc::new(IonBuffer::new(dma, size)))
+        Ok(Arc::new(IonBuffer::new(self.dma.clone(), dma, size)))
     }
 }
 
@@ -185,5 +178,21 @@ mod tests {
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
         drop(mmap_owner);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ion_buffer_reports_only_its_owning_device_dma() {
+        let info = dma_api::DmaDeviceInfo::new(
+            dma_api::DmaDomainId::Direct,
+            dma_api::DmaCoherency::NonCoherent,
+            DmaConstraints::new(u32::MAX as u64).with_align(PAGE_SIZE_4K),
+        );
+        let owner = DeviceDma::new(info, &TEST_DMA);
+        let other = DeviceDma::new(info, &TEST_DMA);
+        let heap = IonHeapManager::new(owner.clone());
+        let buffer = heap.alloc_buffer(64, 16, IonHeapType::DmaCoherent).unwrap();
+        assert!(buffer.belongs_to(&owner));
+        assert!(!buffer.belongs_to(&other));
+        assert!(!buffer.belongs_to(&DeviceDma::new(info, &TEST_DMA)));
     }
 }
