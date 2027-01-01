@@ -14,6 +14,7 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 
 use ax_sync::RawSpinLock;
 use dma_api::{DeviceDma, DirectWindows, DmaCoherency, DmaConstraints};
+#[cfg(feature = "pci-direct-dma-test")]
 use log::info;
 use rdrive::{
     DeviceId, FdtNodeIdentity,
@@ -51,11 +52,12 @@ pub(super) fn direct_dma(
     validate_route_bridges(route, info.address)?;
     let bridges = route.bridges();
     let Some(identity) = route.root().fdt_node() else {
-        let (windows, coherency) = crate::acpi_dma::pci_windows(info.address, bridges)?;
+        let (windows, coherency, bus_limit) = crate::acpi_dma::pci_windows(info.address, bridges)?;
         return publish(
             DirectBindingRequest {
                 root_device: route.root().device_id(),
                 root: RootIdentity::Acpi,
+                bus_limit,
                 bridges,
                 info,
                 coherency,
@@ -105,6 +107,7 @@ pub(super) fn direct_dma(
         DirectBindingRequest {
             root_device: route.root().device_id(),
             root: RootIdentity::from_fdt(identity),
+            bus_limit: None,
             bridges,
             info,
             coherency,
@@ -190,6 +193,7 @@ impl RootIdentity {
 }
 
 struct DirectBindingRequest<'a> {
+    bus_limit: Option<u64>,
     root_device: DeviceId,
     root: RootIdentity,
     bridges: &'a [PciAddress],
@@ -292,7 +296,10 @@ static DIRECT_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciDirectDma>>> =
 /// map, so a failed binding leaves neither a half-built record nor a second
 /// capability behind for the next probe of the same function.
 fn publish(request: DirectBindingRequest<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
-    let ceiling = window_constraint_ceiling(&request.windows);
+    let mut ceiling = window_constraint_ceiling(&request.windows);
+    if let Some(limit) = request.bus_limit {
+        ceiling = ceiling.intersect(DmaConstraints::new(limit));
+    }
     let proven = ProvenBinding::new(&request.windows, ceiling);
     let mut bindings = raw_lock(&DIRECT_DMA);
     if let Some(binding) = bindings.get(&request.info.address) {
@@ -323,6 +330,7 @@ fn publish(request: DirectBindingRequest<'_>, dma_mask: u64) -> Result<DeviceDma
     });
     // One line per proven window, so a log reader can tell a requester bound from
     // its own tagged root windows apart from one that kept the platform binding.
+    #[cfg(feature = "pci-direct-dma-test")]
     for (dma_start, host_start, len) in binding.proven.windows() {
         info!(
             "PCI_DIRECT_DMA_BIND address={} dma_start={dma_start:#012x} \

@@ -214,6 +214,14 @@ impl IortTable {
         Ok(Some(base))
     }
 
+    pub(super) fn pci_root(&self, segment: u16) -> Option<(bool, Option<u8>)> {
+        let index = *self.pci_segments.get(&u32::from(segment))?;
+        let NodeKind::PciRootComplex { coherent_dma, address_bits } = self.nodes[index].kind else {
+            return None;
+        };
+        Some((coherent_dma, address_bits))
+    }
+
     /// Matches a PCI requester `(segment, rid)` against `PCI_ROOT_COMPLEX` nodes.
     pub(super) fn match_pci(
         &self,

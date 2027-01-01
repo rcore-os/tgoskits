@@ -118,9 +118,9 @@ impl PciIrqLease {
                         ))
                     })?;
                     #[cfg(feature = "arm-smmu-v3")]
-                    let message = if info.iommu.is_some() {
+                    let message = if let Some(route) = info.iommu {
                         let mapping = super::iommu_backend(info)?
-                            .map_mmio_page(message.address)
+                            .map_mmio_page(message.address, route.dma_mask)
                             .map_err(|err| {
                                 OnProbeError::other(format!(
                                     "failed to map MSI-X doorbell for {}: {err}",

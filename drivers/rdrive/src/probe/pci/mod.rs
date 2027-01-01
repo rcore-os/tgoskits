@@ -577,7 +577,7 @@ impl PcieEnumterator {
     }
 }
 
-fn acpi_iommu_route(
+pub(super) fn acpi_iommu_route(
     system: &super::acpi::System,
     address: PciAddress,
     bridges: &[PciAddress],

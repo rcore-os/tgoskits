@@ -903,7 +903,7 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
     ));
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
     let lease = backend
-        .map_mmio_page(doorbell)
+        .map_mmio_page(doorbell, u64::from(u32::MAX))
         .map_err(|_| "MSI doorbell mapping failed")?;
     if domain.first_permissions.load(Ordering::SeqCst)
         != MapPermissions::WRITE.with(MapPermissions::MMIO).bits()

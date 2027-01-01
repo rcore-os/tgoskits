@@ -109,6 +109,18 @@ fn iort_smmuv3_route_distinguishes_its_generic_model_and_redacts_debug() {
             address_bits: 40,
         }
     );
+    assert_eq!(system.pci_root_dma(0, None).unwrap(), (Some(true), Some((1 << 40) - 1)));
+    assert!(system.pci_root_dma(0, Some(false)).is_err());
+    assert_eq!(system.pci_root_dma(1, None).unwrap(), (None, None));
+    let resolve = || crate::probe::pci::acpi_iommu_route(&system, PciAddress::new(0, 1, 1, 0), &[]);
+    assert!(resolve().is_err(), "a table alone is not a registered provider");
+    let id = crate::DeviceId::new();
+    system.note_populated_resource(id, crate::probe::acpi::AcpiResourceAddress::memory(route.base_address));
+    let (bound, coherent) = resolve().unwrap().expect("must bind to SMMUv3");
+    assert_eq!(bound.provider, id);
+    assert_eq!(bound.stream_id.0, 0x2008);
+    assert_eq!(bound.dma_mask, (1 << 40) - 1);
+    assert!(coherent);
     let dbg = format!("{route:?}");
     assert!(!dbg.contains("9050000"));
     assert!(matches!(

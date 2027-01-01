@@ -145,6 +145,28 @@ impl System {
         self.dma_remap.as_ref().ok()?.platform_oem
     }
 
+    /// Combines `_CCA` with the IORT PCI root memory properties, including
+    /// for endpoints whose mappings lead only to an interrupt translator.
+    /// The second result is the inclusive address limit, if declared.
+    pub fn pci_root_dma(
+        &self, segment: u16, cca: Option<bool>,
+    ) -> Result<(Option<bool>, Option<u64>), OnProbeError> {
+        let tables = self.dma_remap.as_ref()
+            .map_err(|err| OnProbeError::other(format!("ACPI DMA remapping: {err}")))?;
+        let Some((coherent, bits)) = tables.iort.as_ref().and_then(|t| t.pci_root(segment)) else {
+            return Ok((cca, None));
+        };
+        if cca.is_some_and(|value| value != coherent) {
+            return Err(OnProbeError::other(format!("PCI segment {segment}: _CCA conflicts with IORT coherency")));
+        }
+        let limit = match bits {
+            Some(width @ 1..=64) => Some(u64::MAX >> (64 - width)),
+            Some(_) => return Err(OnProbeError::other(format!("PCI segment {segment}: invalid IORT DMA address width"))),
+            None => None,
+        };
+        Ok((Some(coherent), limit))
+    }
+
     /// Checks whether a PCI endpoint requires ACPI DMA remapping.
     ///
     /// Returns `Ok(())` only when all present remapping tables are valid and

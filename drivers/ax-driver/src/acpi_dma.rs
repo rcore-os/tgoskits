@@ -38,12 +38,15 @@ pub fn acpi_device_dma(
 pub(crate) fn pci_windows(
     address: rdrive::probe::pci::PciAddress,
     bridges: &[rdrive::probe::pci::PciAddress],
-) -> Result<(DirectWindows, DmaCoherency), OnProbeError> {
+) -> Result<(DirectWindows, DmaCoherency, Option<u64>), OnProbeError> {
     rdrive::probe::acpi::with_acpi(|system| {
         system.check_pci_dma_route(address, bridges)?;
-        let config = system.pci_dma_config(address, bridges)?;
+        let mut config = system.pci_dma_config(address, bridges)?;
+        let (coherent, limit) = system.pci_root_dma(address.segment(), config.coherent)?;
+        config.coherent = coherent;
         let bus = DmaBus::PciAcpi(address, config.aml_loaded);
         resolve(config, || bus_defaults(bus))
+            .map(|(windows, cache)| (windows, cache, limit))
             .map_err(|reason| OnProbeError::other(format!("ACPI PCI {address}: {reason}")))
     })
     .ok_or_else(|| OnProbeError::other(format!("PCI {address}: missing firmware root")))?
