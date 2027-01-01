@@ -41,7 +41,13 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
             crate::binding_resolver::dma_coherency_from_acpi_cca(region.dma_coherent)?,
             dma_api::DmaCoherency::Coherent
         );
-        let base = usize::try_from(region.base_address).map_err(|_| {
+        let mapped_base = region.mapped_base_address().ok_or_else(|| {
+            OnProbeError::other(format!(
+                "ACPI PCI configuration window address overflows for segment {} buses {}..={}",
+                region.segment_group, region.bus_start, region.bus_end
+            ))
+        })?;
+        let base = usize::try_from(mapped_base).map_err(|_| {
             OnProbeError::other("ACPI PCI configuration address exceeds pointer width")
         })?;
         let driver = pcie::PcieGeneric::new_with_layout(
@@ -50,6 +56,11 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
             region.layout,
             axklib::mmio::op(),
         )
+        .and_then(|driver| {
+            driver
+                .with_segment(region.segment_group)
+                .with_bus_range(region.bus_start, region.bus_end)
+        })
         .map_err(|error| {
             OnProbeError::other(format!(
                 "failed to map ACPI PCI configuration window: {error}"

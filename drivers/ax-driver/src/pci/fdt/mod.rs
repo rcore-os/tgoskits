@@ -8,7 +8,7 @@ use rdif_pcie::{PciIommuMap, PciIommuMapEntry};
 use rdrive::{
     probe::{
         OnProbeError,
-        pci::{PciInfo, PciIntxRoute, PciMem32, PciMem64, PcieController, new_driver_generic},
+        pci::{PciInfo, PciIntxRoute, PciMem32, PciMem64, PcieController},
     },
     register::{FdtInfo, ProbeFdt},
 };
@@ -56,8 +56,32 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .ok_or_else(|| OnProbeError::other("PCIe controller has no regs"))?;
     let mmio_base = reg.address as usize;
     let mmio_size = reg.size.unwrap_or(0x1000) as usize;
-    let mut drv = new_driver_generic(mmio_base, mmio_size, axklib::mmio::op())
+    let (bus_start, bus_end) = match node.bus_range() {
+        Some(range) => {
+            if range.start > range.end {
+                return Err(OnProbeError::other(format!(
+                    "PCIe bus-range start {:#x} exceeds end {:#x}",
+                    range.start, range.end
+                )));
+            }
+            let start = u8::try_from(range.start).map_err(|_| {
+                OnProbeError::other(format!(
+                    "PCIe bus-range start {:#x} exceeds u8",
+                    range.start
+                ))
+            })?;
+            let end = u8::try_from(range.end).map_err(|_| {
+                OnProbeError::other(format!("PCIe bus-range end {:#x} exceeds u8", range.end))
+            })?;
+            (start, end)
+        }
+        None => (0, u8::MAX),
+    };
+    let driver = pcie::PcieGeneric::new(mmio_base, mmio_size, axklib::mmio::op())
+        .and_then(|driver| driver.with_bus_range(bus_start, bus_end))
         .map_err(|e| OnProbeError::other(format!("failed to create PCIe controller: {e:?}")))?;
+    let mut drv = PcieController::new(driver);
+    drv.set_bus_range(bus_start, bus_end);
     drv.set_dma_coherent(matches!(
         dma_coherency_from_fdt(&info),
         dma_api::DmaCoherency::Coherent

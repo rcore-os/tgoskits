@@ -132,6 +132,19 @@ pub struct AcpiPciEcam {
 }
 
 impl AcpiPciEcam {
+    /// Returns the physical base address corresponding to `bus_start`.
+    ///
+    /// Standard ACPI MCFG stores the segment's bus-0 base address, so a
+    /// non-zero `bus_start` advances the mapped ECAM aperture by
+    /// `bus_start << 20`. Loongson CFG1 apertures keep type-0 root-bus
+    /// registers at offset 0 of the controller base.
+    pub fn mapped_base_address(&self) -> Option<u64> {
+        match self.layout {
+            ConfigSpaceLayout::Ecam => self.base_address.checked_add(u64::from(self.bus_start) << 20),
+            ConfigSpaceLayout::Loongson => Some(self.base_address),
+        }
+    }
+
     /// Returns the byte size of the configuration-space window covered by this
     /// ECAM region.
     pub fn size(&self) -> usize {
@@ -682,7 +695,7 @@ impl AcpiHandler {
             .layout
             .register_offset(local_address, offset)
             .and_then(|offset| {
-                usize::try_from(region.base_address)
+                usize::try_from(region.mapped_base_address()?)
                     .ok()?
                     .checked_add(offset)
             });
@@ -1461,13 +1474,21 @@ fn read_pci_ecam_regions(
         "ACPI MCFG: OEM {:?}/{:?}, revision {oem_revision:#x}",
         header.oem_id, header.oem_table_id,
     );
-    Ok(mcfg
-        .entries()
-        .iter()
-        .map(|region| AcpiPciEcam {
-            segment_group: region.pci_segment_group,
-            bus_start: region.bus_number_start,
-            bus_end: region.bus_number_end,
+    let mut regions = Vec::with_capacity(mcfg.entries().len());
+    for region in mcfg.entries() {
+        let segment_group = region.pci_segment_group;
+        let bus_start = region.bus_number_start;
+        let bus_end = region.bus_number_end;
+        if bus_start > bus_end {
+            return Err(DriverError::Unknown(format!(
+                "ACPI MCFG segment {} has inverted bus range {}..={}",
+                segment_group, bus_start, bus_end
+            )));
+        }
+        regions.push(AcpiPciEcam {
+            segment_group,
+            bus_start,
+            bus_end,
             base_address: region.base_address,
             layout: if loongarch64::uses_loongson_pci_layout(&header, region.pci_segment_group) {
                 ConfigSpaceLayout::Loongson
@@ -1475,8 +1496,9 @@ fn read_pci_ecam_regions(
                 ConfigSpaceLayout::Ecam
             },
             dma_coherent: None,
-        })
-        .collect())
+        });
+    }
+    Ok(regions)
 }
 
 fn read_interrupt_routing(tables: &AcpiTables<AcpiHandler>) -> Result<AcpiRouting, DriverError> {
