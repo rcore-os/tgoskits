@@ -83,13 +83,13 @@ pub struct RxDesc {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<TxDesc>() == 16);
-    assert!(align_of::<TxDesc>() == 8);
+    assert!(align_of::<TxDesc>() == align_of::<u64>());
     assert!(offset_of!(TxDesc, opts1) == 0);
     assert!(offset_of!(TxDesc, opts2) == 4);
     assert!(offset_of!(TxDesc, addr) == 8);
 
     assert!(size_of::<RxDesc>() == 16);
-    assert!(align_of::<RxDesc>() == 8);
+    assert!(align_of::<RxDesc>() == align_of::<u64>());
     assert!(offset_of!(RxDesc, opts1) == 0);
     assert!(offset_of!(RxDesc, opts2) == 4);
     assert!(offset_of!(RxDesc, addr) == 8);

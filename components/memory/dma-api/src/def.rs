@@ -354,8 +354,6 @@ pub enum DmaError {
 /// allow all-zero initialization, and remain valid for any raw byte pattern
 /// written by a device. `Copy` alone does not prove these properties.
 pub use bytemuck::Pod as DmaPod;
-/// Marker for types whose all-zero byte pattern is a valid value.
-pub use bytemuck::Zeroable;
 
 /// Storage that only the DMA backend which created it may release.
 ///

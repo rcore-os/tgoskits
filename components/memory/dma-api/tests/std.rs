@@ -349,7 +349,7 @@ struct Descriptor {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<Descriptor>() == 16);
-    assert!(align_of::<Descriptor>() == 8);
+    assert!(align_of::<Descriptor>() == align_of::<u64>());
     assert!(offset_of!(Descriptor, addr) == 0);
     assert!(offset_of!(Descriptor, len) == 8);
     assert!(offset_of!(Descriptor, flags) == 12);

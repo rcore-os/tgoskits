@@ -1,5 +1,4 @@
 use core::{
-    mem,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -56,7 +55,7 @@ pub trait Submission {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 // 64B
 pub struct CommandSet {
     pub cdw0: u32,
@@ -213,7 +212,7 @@ impl CommandSet {
 
 impl Submission for CommandSet {
     fn to_submission(self) -> NvmeSubmission {
-        unsafe { mem::transmute(self) }
+        bytemuck::cast(self)
     }
 }
 
@@ -236,11 +235,26 @@ const _: () = {
     assert!(size_of::<NvmeSubmission>() == 64);
     assert!(align_of::<NvmeSubmission>() == 1);
 
+    assert!(size_of::<CommandSet>() == 64);
+    assert!(align_of::<CommandSet>() == align_of::<u64>());
+    assert!(offset_of!(CommandSet, cdw0) == 0);
+    assert!(offset_of!(CommandSet, nsid) == 4);
+    assert!(offset_of!(CommandSet, cdw2) == 8);
+    assert!(offset_of!(CommandSet, metadata) == 16);
+    assert!(offset_of!(CommandSet, prp1) == 24);
+    assert!(offset_of!(CommandSet, prp2) == 32);
+    assert!(offset_of!(CommandSet, cdw10) == 40);
+    assert!(offset_of!(CommandSet, cdw11) == 44);
+    assert!(offset_of!(CommandSet, cdw12) == 48);
+    assert!(offset_of!(CommandSet, cdw13) == 52);
+    assert!(offset_of!(CommandSet, cdw14) == 56);
+    assert!(offset_of!(CommandSet, cdw15) == 60);
+
     assert!(size_of::<CompletionStatus>() == 2);
     assert!(align_of::<CompletionStatus>() == 2);
 
     assert!(size_of::<NvmeCompletion>() == 16);
-    assert!(align_of::<NvmeCompletion>() == 8);
+    assert!(align_of::<NvmeCompletion>() == align_of::<u64>());
     assert!(offset_of!(NvmeCompletion, result) == 0);
     assert!(offset_of!(NvmeCompletion, sq_head) == 8);
     assert!(offset_of!(NvmeCompletion, sq_id) == 10);

@@ -59,7 +59,7 @@ impl RxDesc {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<TxDesc>() == 16);
-    assert!(align_of::<TxDesc>() == 8);
+    assert!(align_of::<TxDesc>() == align_of::<u64>());
     assert!(offset_of!(TxDesc, addr) == 0);
     assert!(offset_of!(TxDesc, length) == 8);
     assert!(offset_of!(TxDesc, cso) == 10);
@@ -69,7 +69,7 @@ const _: () = {
     assert!(offset_of!(TxDesc, special) == 14);
 
     assert!(size_of::<RxDesc>() == 16);
-    assert!(align_of::<RxDesc>() == 8);
+    assert!(align_of::<RxDesc>() == align_of::<u64>());
     assert!(offset_of!(RxDesc, addr) == 0);
     assert!(offset_of!(RxDesc, length) == 8);
     assert!(offset_of!(RxDesc, checksum) == 10);

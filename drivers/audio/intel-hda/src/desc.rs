@@ -14,7 +14,7 @@ pub struct BufferDescriptor {
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<BufferDescriptor>() == 16);
-    assert!(align_of::<BufferDescriptor>() == 8);
+    assert!(align_of::<BufferDescriptor>() == align_of::<u64>());
     assert!(offset_of!(BufferDescriptor, address) == 0);
     assert!(offset_of!(BufferDescriptor, length) == 8);
     assert!(offset_of!(BufferDescriptor, flags) == 12);
