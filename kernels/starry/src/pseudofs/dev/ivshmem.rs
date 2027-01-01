@@ -16,8 +16,7 @@ use ax_memory_addr::PhysAddrRange;
 use ax_plat::mem::PhysAddr;
 use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axivshmem::IVSHMEM_LANE_MAX_PEERS;
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use bytemuck::{AnyBitPattern, NoUninit};
 
 use super::ivshmem_session::{
@@ -95,7 +94,7 @@ const _: () = assert!(core::mem::size_of::<IvshmemSharedArg>() == 0x10);
 
 struct IvshmemRegistry {
     inner: Mutex<Vec<Option<Box<IvshmemChannelState>>>>,
-    poll_sets: Vec<Arc<PollSet>>,
+    poll_sets: Vec<Arc<Source>>,
     ivshmem_irq_handle: OnceLock<IrqHandle>,
     deferred_notify: Arc<IrqNotify>,
     notify_service_started: AtomicBool,
@@ -172,7 +171,7 @@ impl IvshmemRegistry {
     fn new(peer_count: usize) -> Self {
         Self {
             inner: Mutex::new((0..peer_count).map(|_| None).collect()),
-            poll_sets: (0..peer_count).map(|_| Arc::new(PollSet::new())).collect(),
+            poll_sets: (0..peer_count).map(|_| Arc::new(Source::new())).collect(),
             ivshmem_irq_handle: OnceLock::new(),
             deferred_notify: Arc::new(IrqNotify::new()),
             notify_service_started: AtomicBool::new(false),
@@ -423,10 +422,7 @@ impl IvshmemRegistry {
         }
         drop(inner);
         for poll_set in terminal_poll_sets {
-            // SAFETY: the terminal state was published before the registry lock
-            // was released, and this runs in the deferred task-context service.
-            // `wake_all` is required for unconditional POLLERR/POLLHUP delivery.
-            unsafe { poll_set.wake_all(IoEvents::ERR | IoEvents::HUP) };
+            poll_set.notify_all(IoEvents::ERR | IoEvents::HUP);
         }
         terminal
     }
@@ -444,7 +440,7 @@ impl IvshmemRegistry {
         let mut session = inner[index].take().ok_or(VfsError::NoSuchDevice)?;
         let result = session.invalidate();
         drop(inner);
-        wake_pollers(&self.poll_sets[index], IoEvents::ERR | IoEvents::HUP);
+        self.poll_sets[index].notify_all(IoEvents::ERR | IoEvents::HUP);
         result
     }
 
@@ -456,7 +452,7 @@ impl IvshmemRegistry {
         if !valid {
             // SAFETY: the terminal session state is published while the
             // registry lock is held; wake outside the lock.
-            unsafe { self.poll_sets[index].wake_all(IoEvents::ERR | IoEvents::HUP) };
+            self.poll_sets[index].notify_all(IoEvents::ERR | IoEvents::HUP);
         }
         valid
     }
@@ -748,7 +744,7 @@ impl DeviceDriver for IvshmemAutoEndpoint {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::PACKET
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -809,48 +805,18 @@ impl DeviceDriver for IvshmemAutoEndpoint {
     }
 }
 
-impl IvshmemAutoEndpoint {
-    fn ready_events(&self) -> IoEvents {
+impl Readiness for IvshmemAutoEndpoint {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
         let Ok(channel) = self.current_channel() else {
             return IoEvents::ERR | IoEvents::HUP;
         };
-        let events = self.channel_ops(&channel).ready_events();
-        if events.intersects(IoEvents::ERR | IoEvents::HUP) {
-            self.registry.auto_channel_epoch_valid(&channel);
-        }
-        events
-    }
-
-    fn channel_poll_set(&self) -> Option<Arc<PollSet>> {
-        let channel = self.current_channel().ok()?;
-        Some(self.registry.poll_sets[channel.lease.target_peer as usize].clone())
-    }
-}
-
-impl Pollable for IvshmemAutoEndpoint {
-    fn poll(&self) -> IoEvents {
-        self.ready_events()
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if self
-            .ready_events()
-            .intersects(events | IoEvents::ALWAYS_POLL)
-        {
-            sink.waker().wake_by_ref();
-            return;
-        }
-        if let Some(poll_set) = self.channel_poll_set() {
-            unsafe { sink.register_shared(poll_set.as_ref(), events) };
-            if self
-                .ready_events()
-                .intersects(events | IoEvents::ALWAYS_POLL)
-            {
-                sink.waker().wake_by_ref();
-            }
-        } else {
-            sink.waker().wake_by_ref();
-        }
+        // Each peer has a stable source across session generations.
+        let ops = self.channel_ops(&channel);
+        q.watch(
+            &self.registry.poll_sets[ops.index],
+            IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
+        );
+        ops.ready_events()
     }
 }
 
@@ -914,15 +880,19 @@ impl IvshmemChannel {
     }
 
     fn ready_events(&self) -> IoEvents {
-        self.registry.inner.lock()[self.index]
+        let (events, lost) = self.registry.inner.lock()[self.index]
             .as_mut()
-            .map_or(IoEvents::ERR | IoEvents::HUP, |session| {
+            .map_or((IoEvents::ERR | IoEvents::HUP, false), |session| {
                 session.ready_events()
-            })
+            });
+        if lost {
+            self.registry.poll_sets[self.index].notify_all(events);
+        }
+        events
     }
 }
-fn wake_pollers(poll_set: &PollSet, events: IoEvents) -> usize {
-    unsafe { poll_set.wake(events) }
+fn wake_pollers(poll_set: &Source, events: IoEvents) -> usize {
+    poll_set.notify(events)
 }
 fn vm_error(_err: crate::user_abi::VmError) -> VfsError {
     VfsError::BadAddress
@@ -932,16 +902,13 @@ fn vm_error(_err: crate::user_abi::VmError) -> VfsError {
 mod tests {
     extern crate std;
 
-    use std::{
-        sync::{
-            Arc as StdArc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        task::{Wake, Waker},
+    use core::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Waker,
     };
 
     use axfs_ng_vfs::{Location, Mountpoint, VfsDomain};
-    use axpoll::{PollRegistrar, SharedObserver};
+    use axpoll::Role;
 
     use super::*;
     use crate::{
@@ -1031,16 +998,6 @@ mod tests {
             Err(VfsError::NoSuchDevice)
         ));
         assert_eq!(absent.counts(), (1, 0));
-    }
-
-    impl IvshmemRegistry {
-        fn handle_notify_irq(&self) -> IrqReturn {
-            // The notify IRQ reports peer progress but does not carry a channel id.
-            // Hard IRQ only publishes a coalesced event. The fixed service thread
-            // performs PollSet fan-out in task context, where wakers may run.
-            self.deferred_notify.notify_irq();
-            IrqReturn::Wake
-        }
     }
 
     struct TestMount {
@@ -1134,58 +1091,18 @@ mod tests {
         }
     }
 
-    struct Counter(AtomicUsize);
-
-    impl Counter {
-        fn new() -> StdArc<Self> {
-            StdArc::new(Self(AtomicUsize::new(0)))
-        }
-
-        fn count(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Wake for Counter {
-        fn wake(self: StdArc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn wake_by_ref(self: &StdArc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn register_waiter(
-        poll_set: &PollSet,
-        interests: IoEvents,
-    ) -> (StdArc<Counter>, PollRegistrar<SharedObserver>) {
-        let counter = Counter::new();
-        let waker = Waker::from(counter.clone());
-        let mut registrar = PollRegistrar::new(&waker);
-        unsafe { registrar.register(poll_set, interests) };
-        (counter, registrar)
-    }
-
     #[test]
-    fn deferred_notify_service_wakes_registered_channel_pollers() {
+    fn unattributed_progress_notifies_readers_and_writers_across_peers() {
         let registry = IvshmemRegistry::new(2);
-        let publisher_poll_set = registry.poll_sets[0].clone();
-        let subscriber_poll_set = registry.poll_sets[1].clone();
+        let writer = registry.poll_sets[0]
+            .subscribe(IoEvents::OUT, Role::Shared, Arc::new(Waker::noop().clone()))
+            .unwrap();
+        let reader = registry.poll_sets[1]
+            .subscribe(IoEvents::IN, Role::Shared, Arc::new(Waker::noop().clone()))
+            .unwrap();
 
-        let (writer, _writer_registration) = register_waiter(&publisher_poll_set, IoEvents::OUT);
-        let (reader, _reader_registration) = register_waiter(&subscriber_poll_set, IoEvents::IN);
-
-        assert_eq!(registry.handle_notify_irq(), IrqReturn::Wake);
         assert_eq!(registry.wake_channel_pollers(), 2);
-        assert_eq!(writer.count(), 1);
-        assert_eq!(reader.count(), 1);
-    }
-
-    #[test]
-    fn notify_irq_bridge_always_requests_deferred_service() {
-        let registry = IvshmemRegistry::new(2);
-
-        assert_eq!(registry.handle_notify_irq(), IrqReturn::Wake);
+        assert!(writer.was_notified());
+        assert!(reader.was_notified());
     }
 }

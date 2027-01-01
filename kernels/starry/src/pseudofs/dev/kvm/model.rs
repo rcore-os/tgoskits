@@ -62,14 +62,7 @@ pub(super) fn ioctl(
                 .checked_add(size_of::<abi::KvmCpuid2Header>())
                 .ok_or(Errno::EFAULT)? as *const Cpuid;
             let entries = vm_load(task, ptr, count)?;
-            // QEMU still marks leaf 2 as stateful. Linux retains those
-            // legacy flags on readback but matches only the index bit.
-            const FLAGS: u32 = abi::KVM_CPUID_FLAG_SIGNIFCANT_INDEX
-                | abi::KVM_CPUID_FLAG_STATEFUL_FUNC
-                | abi::KVM_CPUID_FLAG_STATE_READ_NEXT;
-            if entries.iter().any(|entry| entry.flags & !FLAGS != 0) {
-                return Err(StarryError::InvalidInput);
-            }
+            validate_cpuid_flags(&entries)?;
             state.model.cpuid = entries;
         }
         abi::KVM_GET_CPUID2 => return write_cpuid(task, arg, &state.model.cpuid),
@@ -134,4 +127,54 @@ pub(super) fn ioctl(
         _ => return Err(StarryError::NotATty),
     }
     Ok(0)
+}
+
+fn validate_cpuid_flags(entries: &[Cpuid]) -> StarryResult<()> {
+    // QEMU 6.2 tags even a single leaf 2 result with these deprecated
+    // flags. Preserve them for readback without adding stateful cycling.
+    let legacy_leaf2_flags =
+        abi::KVM_CPUID_FLAG_STATEFUL_FUNC | abi::KVM_CPUID_FLAG_STATE_READ_NEXT;
+    let single_leaf2 = entries.iter().filter(|entry| entry.function == 2).count() == 1;
+    if entries.iter().any(|entry| {
+        if entry.flags & !abi::KVM_CPUID_FLAG_SIGNIFCANT_INDEX == 0 {
+            return false;
+        }
+        !(single_leaf2
+            && entry.function == 2
+            && entry.index == 0
+            && entry.flags == legacy_leaf2_flags)
+    }) {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::{Cpuid, StarryError, validate_cpuid_flags};
+
+    #[test]
+    fn legacy_cpuid_flags_require_a_single_leaf2() {
+        let leaf2 = Cpuid {
+            function: 2,
+            index: 0,
+            flags: 0x6,
+            ..Cpuid::default()
+        };
+        let other_leaf = Cpuid {
+            function: 1,
+            ..leaf2
+        };
+
+        validate_cpuid_flags(&[leaf2]).expect("single legacy leaf 2");
+
+        assert!(matches!(
+            validate_cpuid_flags(&[leaf2, Cpuid { flags: 0, ..leaf2 }]),
+            Err(StarryError::InvalidInput)
+        ));
+        assert!(matches!(
+            validate_cpuid_flags(&[leaf2, other_leaf]),
+            Err(StarryError::InvalidInput)
+        ));
+    }
 }

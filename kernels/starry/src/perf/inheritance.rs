@@ -22,7 +22,6 @@ use crate::{sync::Mutex, task::Thread};
 
 const MAX_FAMILY_MEMBERS: usize = 32;
 
-#[derive(Clone)]
 struct FamilyOwnOutput {
     ring: PerfRingWeak,
     anchors: SamplingAnchors,
@@ -51,22 +50,14 @@ struct FamilyState {
     redirect: Option<PerfRingOutput>,
 }
 
-impl FamilyState {
-    fn effective_output(&self) -> Option<(PerfRingOutput, Option<SamplingAnchors>)> {
-        if let Some(output) = &self.redirect {
-            return Some((output.clone(), None));
-        }
-        let own = self.own_output.as_ref()?;
-        Some((own.ring.upgrade()?, Some(own.anchors.clone())))
-    }
-}
-
 /// One fd-owned perf event family.
 ///
 /// `control` serializes userspace control transactions. `state` is held only
 /// while publishing intent or snapshotting bounded member references; owner-CPU
 /// worker waits always happen after `state` is released.
 pub(crate) struct PerfInheritanceFamily {
+    /// Watches survive the first mmap and subsequent ring replacements.
+    pub(super) poll_ready: Arc<axpoll::Source>,
     control: Mutex<()>,
     state: Mutex<FamilyState>,
 }
@@ -90,6 +81,7 @@ impl PerfInheritanceFamily {
             .push(Arc::clone(&root))
             .expect("a new perf family always has room for its root");
         let family = Arc::new(Self {
+            poll_ready: Arc::new(axpoll::Source::new()),
             control: Mutex::new(()),
             state: Mutex::new(FamilyState {
                 lifecycle: PerfInheritanceLifecycle::new(enabled),
@@ -147,8 +139,8 @@ impl PerfInheritanceFamily {
         // Exec can enable one binding without changing its siblings. The
         // parent's actual state, serialized with family ioctls, is inherited.
         child.set_enabled_state(parent.enabled_for_inheritance());
-        if let Some((output, anchors)) = state.effective_output() {
-            child.install_family_output(output, anchors);
+        if let Some(output) = state.effective_output() {
+            child.set_redirect_ring(output);
         }
         state
             .members
@@ -194,7 +186,19 @@ impl PerfInheritanceFamily {
     ) -> crate::StarryResult<()> {
         let _control = self.control.lock();
         let mut state = self.state.lock();
+        // Two concurrent mmap calls can pass the speculative preallocation
+        // check. Never replace a still-live destination or stop its worker.
+        if let Some(live) = state.own_output.as_ref().and_then(|own| own.ring.upgrade()) {
+            drop(state);
+            drop(_control);
+            drop(live);
+            anchors.stop();
+            return Err(crate::StarryError::ResourceBusy);
+        }
         if state.lifecycle.publish_output().is_none() {
+            drop(state);
+            drop(_control);
+            anchors.stop();
             return Err(crate::StarryError::BadState);
         }
         let root = Arc::clone(
@@ -203,19 +207,22 @@ impl PerfInheritanceFamily {
                 .first()
                 .expect("a perf family retains its root"),
         );
-        root.install_root_output(output, anchors.clone());
-        state.own_output = Some(FamilyOwnOutput {
+        root.install_root_output(output);
+        let previous = state.own_output.replace(FamilyOwnOutput {
             ring: output.downgrade(),
-            anchors: anchors.clone(),
+            anchors,
         });
         let effective = state.effective_output();
         for child in state.members.iter().skip(1) {
             match &effective {
-                Some((ring, child_anchors)) => {
-                    child.install_family_output(ring.clone(), child_anchors.clone())
-                }
+                Some(ring) => child.set_redirect_ring(ring.clone()),
                 None => child.clear_family_output(),
             }
+        }
+        drop(state);
+        drop(_control);
+        if let Some(previous) = previous {
+            previous.anchors.stop();
         }
         Ok(())
     }
@@ -364,9 +371,7 @@ impl PerfInheritanceFamily {
                     continue;
                 }
                 match &effective {
-                    Some((ring, anchors)) => {
-                        member.install_family_output(ring.clone(), anchors.clone())
-                    }
+                    Some(ring) => member.set_redirect_ring(ring.clone()),
                     None => member.clear_family_output(),
                 }
             }
@@ -415,6 +420,16 @@ impl PerfInheritanceFamily {
             member.clear_family_output();
         }
         Ok(())
+    }
+}
+
+impl FamilyState {
+    fn effective_output(&self) -> Option<PerfRingOutput> {
+        if let Some(output) = &self.redirect {
+            return Some(output.clone());
+        }
+        let own = self.own_output.as_ref()?;
+        own.ring.upgrade()
     }
 }
 

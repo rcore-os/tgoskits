@@ -21,8 +21,7 @@ use core::{
 };
 
 use ax_lazyinit::OnceLock;
-use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use chacha20::ChaCha20Rng;
 use linux_raw_sys::{
     general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
@@ -283,7 +282,7 @@ struct Random {
     /// `crng_is_ready`, published before `waiters` are woken.
     ready: AtomicBool,
     /// `crng_init_wait`.
-    waiters: PollSet,
+    waiters: Source,
     urandom_warnings_left: AtomicU32,
     urandom_warnings_missed: AtomicU32,
 }
@@ -299,7 +298,7 @@ impl Random {
         Self {
             crng: Mutex::new(Crng::new()),
             ready: AtomicBool::new(false),
-            waiters: PollSet::new(),
+            waiters: Source::new(),
             urandom_warnings_left: AtomicU32::new(URANDOM_MAX_WARN),
             urandom_warnings_missed: AtomicU32::new(0),
         }
@@ -312,8 +311,8 @@ impl Random {
     /// The notification half of `_credit_init_bits()`, run without the lock.
     fn publish_ready(&self) {
         self.ready.store(true, Ordering::Release);
-        // SAFETY: readiness is permanent and published above; no lock is held.
-        unsafe { self.waiters.wake_all(IoEvents::IN) };
+        // Readiness is permanent and published above; no lock is held.
+        self.waiters.notify_all(IoEvents::IN);
         info!("random: crng init done");
         let missed = self.urandom_warnings_missed.load(Ordering::Relaxed);
         if missed != 0 {
@@ -528,24 +527,13 @@ pub(crate) fn random_ioctl(task: &UserTaskRef, cmd: u32, arg: usize) -> StarryRe
 /// readable once the CRNG is ready, writable before that.
 pub(crate) struct RandomReady;
 
-impl Pollable for RandomReady {
-    fn poll(&self) -> IoEvents {
+impl Readiness for RandomReady {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&random().waiters, IoEvents::IN);
         if rng_is_initialized() {
             IoEvents::IN
         } else {
             IoEvents::OUT
-        }
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if !events.contains(IoEvents::IN) {
-            return;
-        }
-        let rnd = random();
-        unsafe { sink.register_shared(&rnd.waiters, IoEvents::IN) };
-        if rnd.is_ready() {
-            // SAFETY: readiness is permanent and published; no lock is held.
-            unsafe { rnd.waiters.wake_all(IoEvents::IN) };
         }
     }
 }

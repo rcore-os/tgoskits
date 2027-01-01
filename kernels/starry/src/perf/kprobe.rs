@@ -11,7 +11,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use axpoll::Pollable;
+use axpoll::Readiness;
 use kbpf_basic::perf::{PerfProbeArgs, PerfProbeConfig};
 use kprobe::{CallBackFunc, KretprobeBuilder, ProbeBuilder, PtRegs};
 
@@ -96,19 +96,9 @@ impl Drop for ProbePerfEvent {
     }
 }
 
-impl Pollable for ProbePerfEvent {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for ProbePerfEvent {
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
         axpoll::IoEvents::empty()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-        // No-op: kprobe perf events do not deliver poll readiness; reads
-        // happen through the attached BPF program / ringbuf, not the event
-        // fd itself.
     }
 }
 

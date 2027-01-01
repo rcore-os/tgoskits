@@ -129,12 +129,6 @@ pub struct PerTaskCounter {
     /// redirect is strongly retained while this event can publish into it.
     /// Scheduler/sideband readers clone one complete effective output.
     pub(super) output: RawSpinLock<PerfOutputRoute>,
-    /// An inherited redirect targets the root event's poll worker, unlike an
-    /// explicit `SET_OUTPUT` redirect whose wake ownership belongs to the target
-    /// event.
-    inherited_output_wake: AtomicBool,
-    /// Strong notification and deferred poll machinery.
-    anchors: RawSpinLock<Option<SamplingAnchors>>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,36 +137,18 @@ struct FamilyBinding {
     root: bool,
 }
 
-/// Strong references for one per-task sampling event's notification worker.
-///
-/// Mirrors the system-wide sampling notification state, but lives on the
-/// [`PerTaskCounter`] (the task side) rather than the `HwPerfEvent` (the fd
-/// side), because the slot the IRQ handler uses is built from the task side in
-/// [`perf_sched_in`]. Published by [`PerfInheritanceFamily`] when the root fd is
-/// mapped.
-#[derive(Clone)]
+/// Family-owned worker shutdown handles for one sampling mapping.
 pub(crate) struct SamplingAnchors {
     /// IRQ-safe notification the overflow handler pokes; drained by the worker.
-    /// Registered slots clone this `Arc`; no IRQ path borrows its address.
+    /// Registered slots pin the same endpoint through their ring snapshot.
     notify: Arc<IrqNotify>,
-    /// Readiness set the perf fd's poller waits on; woken (`IoEvents::IN`) by the
-    /// worker after each sample lands in the ring.
-    poll_ready: Arc<axpoll_set::PollSet>,
     /// Liveness flag for the worker; cleared on family/fd close.
     poll_alive: Arc<AtomicBool>,
 }
 
 impl SamplingAnchors {
-    pub(crate) fn new(
-        notify: Arc<IrqNotify>,
-        poll_ready: Arc<axpoll_set::PollSet>,
-        poll_alive: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            notify,
-            poll_ready,
-            poll_alive,
-        }
+    pub(crate) fn new(notify: Arc<IrqNotify>, poll_alive: Arc<AtomicBool>) -> Self {
+        Self { notify, poll_alive }
     }
 
     pub(crate) fn stop(&self) {
@@ -300,8 +276,6 @@ impl PerTaskCounter {
             resources: PmuResourceRelease::new(),
             rdpmc: RdpmcMapping::new(),
             output: RawSpinLock::new(PerfOutputRoute::new()),
-            inherited_output_wake: AtomicBool::new(false),
-            anchors: RawSpinLock::new(None),
         }
     }
 
@@ -635,33 +609,14 @@ impl PerTaskCounter {
         (entries, len as u8)
     }
 
-    /// Record the ring buffer + notify/poll machinery for a sampling event.
-    ///
-    /// Called once, in process context, from
-    /// [`super::hw::HwPerfEvent::device_mmap`] after the first `mmap(perf_fd)`.
-    /// Stores the strong [`SamplingAnchors`] (pinning the ring pages + notify)
-    /// and publishes the ring geometry after the anchors are installed.
-    pub(crate) fn install_root_output(&self, output: &PerfRingOutput, anchors: SamplingAnchors) {
-        *self.anchors.lock_irqsave() = Some(anchors);
-        self.inherited_output_wake.store(false, Ordering::Release);
+    /// Publish the ring and its IRQ endpoint as one snapshot.
+    pub(crate) fn install_root_output(&self, output: &PerfRingOutput) {
         self.output.lock_irqsave().publish_owned(output);
     }
 
-    pub(crate) fn install_family_output(
-        &self,
-        output: PerfRingOutput,
-        anchors: Option<SamplingAnchors>,
-    ) {
-        self.inherited_output_wake
-            .store(anchors.is_some(), Ordering::Release);
-        *self.anchors.lock_irqsave() = anchors;
-        self.output.lock_irqsave().redirect(output);
-    }
-
     pub(crate) fn clear_family_output(&self) {
-        self.inherited_output_wake.store(false, Ordering::Release);
-        self.anchors.lock_irqsave().take();
-        self.output.lock_irqsave().clear();
+        let retired = core::mem::replace(&mut *self.output.lock_irqsave(), PerfOutputRoute::new());
+        drop(retired);
     }
 
     /// Whether a sampling ring has been mmap'd and is therefore armable.
@@ -686,38 +641,26 @@ impl PerTaskCounter {
     /// A redirected source has no poll worker of its own; the target's poller
     /// observes the advancing `data_head`.
     pub(crate) fn set_redirect_ring(&self, output: PerfRingOutput) {
-        self.inherited_output_wake.store(false, Ordering::Release);
-        self.output.lock_irqsave().redirect(output);
+        let retired = self.output.lock_irqsave().replace_redirect(Some(output));
+        drop(retired);
     }
 
     /// Detaches an explicit redirect.
     pub(crate) fn detach_redirect(&self) {
-        self.inherited_output_wake.store(false, Ordering::Release);
-        self.output.lock_irqsave().detach();
+        let retired = self.output.lock_irqsave().replace_redirect(None);
+        drop(retired);
     }
 
     /// Builds one owned IRQ registry output from the currently published ring.
     pub(super) fn sample_output(&self) -> Option<SampleOutput> {
-        let (ring, redirected) = self.output.lock_irqsave().effective()?;
-        let notify = if redirected && !self.inherited_output_wake.load(Ordering::Acquire) {
-            None
-        } else {
-            self.anchors
-                .lock_irqsave()
-                .as_ref()
-                .map(|anchors| Arc::clone(&anchors.notify))
-        };
-        Some(SampleOutput::new(
-            Some(ring),
-            notify,
-            Arc::clone(&self.loss),
-        ))
+        let ring = self.output.lock_irqsave().effective_output()?;
+        Some(SampleOutput::new(Some(ring), Arc::clone(&self.loss)))
     }
 
     /// Readiness for `poll(perf_fd)`: `true` when the ring has unread bytes.
     ///
     /// Reads `data_head`/`data_tail` from the header page; used by the perf fd's
-    /// [`super::hw::HwPerfEvent::poll`]. Returns `false` before the ring is
+    /// readiness snapshot. Returns `false` before the ring is
     /// mapped or once it is torn down.
     pub fn ring_has_data(&self) -> bool {
         let Some(ring) = self.output.lock_irqsave().owned() else {
@@ -733,24 +676,6 @@ impl PerTaskCounter {
             )
         };
         head != tail
-    }
-
-    /// Register the perf fd poller's waker on the sampling readiness set.
-    ///
-    /// Mirrors the M2 `register`: the notify worker wakes this `PollSet` after
-    /// each sample. No-op if the ring has not been mmap'd yet (no `PollSet`).
-    pub unsafe fn register_poll_shared(&self, sink: &mut dyn axpoll::SharedRegistrationSink) {
-        let guard = self.anchors.lock_irqsave();
-        if let Some(anchors) = guard.as_ref() {
-            unsafe { sink.register_shared(&anchors.poll_ready, axpoll::IoEvents::IN) };
-        }
-    }
-
-    pub unsafe fn register_poll_exclusive(&self, sink: &mut dyn axpoll::ExclusiveRegistrationSink) {
-        let guard = self.anchors.lock_irqsave();
-        if let Some(anchors) = guard.as_ref() {
-            unsafe { sink.register_exclusive(&anchors.poll_ready, axpoll::IoEvents::IN) };
-        }
     }
 }
 

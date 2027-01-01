@@ -11,7 +11,7 @@ use tock_registers::register_bitfields;
 use crate::{
     command::{self, Feature},
     err::*,
-    registers::NvmeReg,
+    registers::{DoorbellStride, NvmeReg},
 };
 
 static ID_FACTORY: AtomicU32 = AtomicU32::new(0);
@@ -254,6 +254,7 @@ pub struct NvmeQueue {
     sq: SubmitQueue,
     cq: CompleteQueue,
     reg: NonNull<NvmeReg>,
+    doorbell_stride: DoorbellStride,
     publish_state: DoorbellPublishState,
 }
 
@@ -282,11 +283,16 @@ impl NvmeQueue {
         let submit_queue = SubmitQueue::new(dma, sq, page_size)?;
         let complete_queue = CompleteQueue::new(dma, cq, page_size)?;
 
+        // CAP.DSTRD describes the BAR layout and stays fixed for this queue.
+        // SAFETY: The controller has already read CAP from this aligned BAR
+        // to size the queue and keeps the mapping live during construction.
+        let doorbell_stride = unsafe { reg.as_ref() }.doorbell_stride();
         Ok(NvmeQueue {
             sq: submit_queue,
             cq: complete_queue,
             qid,
             reg,
+            doorbell_stride,
             publish_state: DoorbellPublishState::default(),
         })
     }
@@ -312,7 +318,8 @@ impl NvmeQueue {
             return;
         };
         wmb();
-        self.reg().write_sq_y_tail_doolbell(self.qid as _, tail);
+        self.reg()
+            .write_sq_tail_doorbell(self.qid as _, tail, self.doorbell_stride);
     }
 
     /// Takes one CQ entry after the owning maintenance task receives an IRQ.
@@ -328,7 +335,8 @@ impl NvmeQueue {
             return;
         };
         wmb();
-        self.reg().write_cq_y_head_doolbell(self.qid as _, head);
+        self.reg()
+            .write_cq_head_doorbell(self.qid as _, head, self.doorbell_stride);
     }
 
     pub(crate) fn depth(&self) -> usize {

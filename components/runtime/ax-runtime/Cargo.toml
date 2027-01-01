@@ -16,7 +16,7 @@ default = []
 
 ext-ld = []
 std-compat = []
-drivers = ["dep:ax-driver", "dep:rdrive", "dep:rdif-cpufreq", "dep:rdif-intc", "dep:axpoll", "dep:axpoll-set"]
+drivers = ["dep:ax-driver", "dep:rdrive", "dep:rdif-cpufreq", "dep:rdif-intc", "dep:axpoll"]
 host-test = [
   "drivers",
   "ax-graphics?/host-test",
@@ -110,7 +110,6 @@ ax-task.workspace = true
 cpu-local.workspace = true
 axbacktrace = {workspace = true}
 axpoll = { workspace = true, optional = true }
-axpoll-set = { workspace = true, optional = true }
 axklib.workspace = true
 axpanic = {workspace = true}
 cfg-if = {workspace = true}

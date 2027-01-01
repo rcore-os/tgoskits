@@ -25,6 +25,8 @@ pub(super) fn decode(
 ) -> StarryResult<Pending> {
     let addr = fault.addr.as_usize() as u64;
     let write = fault.access_flags.contains(MappingFlags::WRITE);
+    // KVM_MEM_READONLY explicitly routes guest stores to userspace as MMIO.
+    // A fault on an access allowed by the slot is a backing-memory error.
     if fault.access_flags.contains(MappingFlags::EXECUTE)
         || slots
             .lookup(addr)

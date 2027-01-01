@@ -41,9 +41,12 @@ printf "# Codex Smoke Workspace\n" > README.md
 git add README.md
 git commit -m "smoke baseline"
 printf "STARRY_CODEX_SMOKE_WORKSPACE_TOKEN\n" >> README.md
-git status --short | tee /tmp/codex-smoke/git-status.txt
-git diff -- README.md | tee /tmp/codex-smoke/git-diff.txt
-rg -n --with-filename "STARRY_CODEX_SMOKE_WORKSPACE_TOKEN" README.md | tee /tmp/codex-smoke/rg-workspace.txt
+git status --short > /tmp/codex-smoke/git-status.txt
+cat /tmp/codex-smoke/git-status.txt
+git diff -- README.md > /tmp/codex-smoke/git-diff.txt
+cat /tmp/codex-smoke/git-diff.txt
+rg -n --with-filename "STARRY_CODEX_SMOKE_WORKSPACE_TOKEN" README.md > /tmp/codex-smoke/rg-workspace.txt
+cat /tmp/codex-smoke/rg-workspace.txt
 grep -E "^ M README\.md$" /tmp/codex-smoke/git-status.txt
 grep -F "+STARRY_CODEX_SMOKE_WORKSPACE_TOKEN" /tmp/codex-smoke/git-diff.txt
 grep -F "README.md:2:STARRY_CODEX_SMOKE_WORKSPACE_TOKEN" /tmp/codex-smoke/rg-workspace.txt

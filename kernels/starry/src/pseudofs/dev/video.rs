@@ -17,8 +17,7 @@ use ax_media::{
 };
 use ax_memory_addr::PhysAddr;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use linux_raw_sys::general::O_EXCL;
 
 use crate::{
@@ -42,7 +41,7 @@ fn vm_to_vfs(e: VmError) -> VfsError {
 pub struct V4l2DevNode {
     inner: Arc<VideoDevice>,
     event_source: Option<Arc<ax_sync::Mutex<Vec<Event>>>>,
-    poll_rx: Option<Arc<PollSet>>,
+    poll_rx: Option<Arc<Source>>,
 }
 
 impl V4l2DevNode {
@@ -112,6 +111,7 @@ fn open_video_file(
         .open_fh(flags & O_EXCL != 0)
         .map_err(map_v4l2_error)?;
     Ok(Arc::new(V4l2File {
+        epoll_links: crate::file::EpollLinks::new(),
         base: KernelFile::open_device(file, flags)?,
         inner: Arc::clone(&node.inner),
         session,
@@ -122,11 +122,12 @@ fn open_video_file(
 
 /// A V4L2 file description; dup and fork share this session.
 struct V4l2File {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     inner: Arc<VideoDevice>,
     session: Arc<VideoFile>,
     event_source: Option<Arc<ax_sync::Mutex<Vec<Event>>>>,
-    poll_rx: Option<Arc<PollSet>>,
+    poll_rx: Option<Arc<Source>>,
 }
 
 impl V4l2File {
@@ -321,6 +322,10 @@ impl Drop for V4l2File {
 }
 
 impl FileLike for V4l2File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         self.base.statfs_identity()
     }
@@ -402,8 +407,12 @@ impl FileLike for V4l2File {
     }
 }
 
-impl Pollable for V4l2File {
-    fn poll(&self) -> IoEvents {
+impl Readiness for V4l2File {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        if let Some(source) = &self.poll_rx {
+            q.watch(source, IoEvents::IN | IoEvents::ERR);
+        }
+        q.watch_shared(self.session.event_poll_set(), IoEvents::PRI);
         let mut events = IoEvents::empty();
         if self.inner.is_readable() {
             events |= IoEvents::IN;
@@ -415,37 +424,6 @@ impl Pollable for V4l2File {
             events |= IoEvents::PRI;
         }
         events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if let Some(poll_rx) = &self.poll_rx {
-            let interests = events & (IoEvents::IN | IoEvents::ERR);
-            if !interests.is_empty() {
-                unsafe { sink.register_shared(poll_rx, interests) };
-            }
-        }
-        if events.contains(IoEvents::PRI) {
-            unsafe { sink.register_shared(self.session.event_poll_set(), IoEvents::PRI) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Some(poll_rx) = &self.poll_rx {
-            let interests = events & (IoEvents::IN | IoEvents::ERR);
-            if !interests.is_empty() {
-                unsafe { sink.register_exclusive(poll_rx, interests) };
-            }
-        }
-        if events.contains(IoEvents::PRI) {
-            unsafe {
-                sink.as_shared()
-                    .register_shared(self.session.event_poll_set(), IoEvents::PRI)
-            };
-        }
     }
 }
 

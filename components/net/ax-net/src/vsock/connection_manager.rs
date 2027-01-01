@@ -20,6 +20,7 @@
 use alloc::{collections::BTreeMap, sync::Arc};
 
 use ax_sync::Mutex;
+use axpoll::{IoEvents, Source};
 
 use super::{VsockAddr, VsockConnId};
 use crate::{NetError, NetResult};
@@ -48,7 +49,8 @@ impl IncomingConnection {
             self.rollback();
             return;
         }
-        self.queue.lock().wake();
+        let source = self.queue.lock().source.clone();
+        source.notify(IoEvents::IN);
     }
 
     fn rollback(&self) {
@@ -127,7 +129,13 @@ impl VsockConnectionManager {
             return Err(NetError::AddrInUse);
         }
 
-        let queue = Arc::new(Mutex::new_initialized(ListenQueue::new(local_addr)));
+        // Device-free kernel tests may install a queue without a transport.
+        let source = self
+            .connections
+            .get(&VsockConnId::listening(local_addr.port))
+            .map(|conn| conn.source.clone())
+            .unwrap_or_default();
+        let queue = Arc::new(Mutex::new_initialized(ListenQueue::new(local_addr, source)));
         self.listen_queues.insert(local_addr.port, queue);
         Ok(())
     }
@@ -188,11 +196,12 @@ impl VsockConnectionManager {
         local_addr: VsockAddr,
         peer_addr: Option<VsockAddr>,
         state: ConnectionState,
+        source: Arc<Source>,
     ) -> NetResult<Arc<Connection>> {
         if self.connections.contains_key(&conn_id) {
             return Err(NetError::AlreadyExists);
         }
-        let conn = Connection::new_shared(local_addr, peer_addr, state);
+        let conn = Connection::new_shared(local_addr, peer_addr, state, source);
         self.connections.insert(conn_id, conn.clone());
         debug!(
             "Created connection {:?}: local={:?}, peer={:?}",
@@ -244,6 +253,7 @@ impl VsockConnectionManager {
             local_addr,
             Some(conn_id.peer_addr),
             ConnectionState::Connected,
+            Arc::default(),
         )?;
 
         // enqueue connection to accept queue

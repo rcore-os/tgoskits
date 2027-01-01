@@ -162,9 +162,9 @@ class Session:
                     completed = False
                     data = bytearray()
                     for line in response:
-                        # Forward each line, but count only events terminated by a
-                        # blank line. EOF may truncate even a complete JSON object.
-                        if line.startswith(b'data:'):
+                        # Account only through the first complete response.completed
+                        # event. Forward trailing bytes and still check for I/O errors.
+                        if not completed and line.startswith(b'data:'):
                             data.extend(line[5:])  # Keep newlines between JSON fragments.
                         elif line in (b'\n', b'\r\n'):
                             if data.lstrip().startswith(b'{'):

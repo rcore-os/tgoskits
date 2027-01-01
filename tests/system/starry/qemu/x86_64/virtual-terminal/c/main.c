@@ -14,7 +14,7 @@ enum {
     KDGKBTYPE = 0x4b33, KB_101 = 2,
     KDSETMODE = 0x4b3a, KDGETMODE = 0x4b3b, KDGKBMODE = 0x4b44, KDSKBMODE = 0x4b45,
     KD_TEXT = 0, KD_GRAPHICS = 1, K_UNICODE = 3, K_OFF = 4,
-    VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
+    VT_OPENQRY = 0x5600, VT_GETMODE = 0x5601, VT_SETMODE = 0x5602, VT_GETSTATE = 0x5603,
     VT_RELDISP = 0x5605, VT_ACTIVATE = 0x5606, VT_WAITACTIVE = 0x5607,
     VT_AUTO = 0, VT_PROCESS = 1, VT_ACKACQ = 2,
 };
@@ -22,7 +22,10 @@ struct vt_stat { unsigned short v_active, v_signal, v_state; };
 struct vt_mode { char mode, waitv; short relsig, acqsig, frsig; };
 
 #define CHECK(expr) do { if (!(expr)) { \
-    printf("VT_FAILED line=%d errno=%d\n", __LINE__, errno); \
+    int error = errno; \
+    printf("VT_ASSERT line=%d errno=%d: %s\n", __LINE__, error, #expr); \
+    fflush(stdout); \
+    printf("VT_FAILED line=%d errno=%d\n", __LINE__, error); \
     return 1; \
 } } while (0)
 #define VT(fd, op, arg) syscall(SYS_ioctl, fd, op, arg)
@@ -42,8 +45,12 @@ int main(void) {
     sigaddset(&signals, SIGUSR1);
     sigaddset(&signals, SIGUSR2);
     CHECK(sigprocmask(SIG_BLOCK, &signals, NULL) == 0);
-    int first = open_tty("/dev/tty1"), second = open_tty("/dev/tty2");
-    CHECK(first >= 0 && second >= 0);
+    int first = open_tty("/dev/tty1"), available;
+    CHECK(first >= 0);
+    CHECK(VT(first, VT_OPENQRY, &available) == 0);
+    CHECK(available == 2);
+    int second = open_tty("/dev/tty2");
+    CHECK(second >= 0);
     CHECK(VT(first, VT_GETSTATE, &state) == 0 && state.v_active == 1);
     CHECK((state.v_state & 7) == 7 && state.v_signal == 123);
     CHECK(VT(first, VT_ACTIVATE, 0) == -1 && errno == ENXIO);
@@ -81,7 +88,15 @@ int main(void) {
     CHECK(VT(first, VT_SETMODE, &mode) == 0);
     CHECK(VT(first, VT_RELDISP, VT_ACKACQ) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_close, alias) == 0);
+    int another = open_tty("/dev/tty2");
+    CHECK(another >= 0);
     CHECK(syscall(SYS_close, second) == 0);
+    CHECK(VT(first, VT_OPENQRY, &available) == 0);
+    CHECK(available == 3);
+    CHECK(syscall(SYS_close, another) == 0);
+    CHECK(VT(first, VT_OPENQRY, &available) == 0);
+    CHECK(available == 2);
+    CHECK(VT(first, VT_GETSTATE, &state) == 0 && (state.v_state & 7) == 3);
     CHECK(syscall(SYS_close, first) == 0);
     puts("VT_SESSION_PASSED");
     return 0;

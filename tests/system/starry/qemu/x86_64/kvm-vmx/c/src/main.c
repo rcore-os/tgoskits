@@ -105,6 +105,32 @@ static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
     CHECK(regs.rip == 0x1302 && regs.rsi == 0x120d);
 }
 
+/* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
+static void check_legacy_cpuid_leaf2(int kvm)
+{
+    const uint32_t legacy_flags = (1U << 1) | (1U << 2);
+    int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    CHECK(vm >= 0);
+    int cpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    CHECK(cpu >= 0);
+    struct kvm_cpuid2 *table = calloc(1, sizeof(*table) + sizeof(table->entries[0]));
+    CHECK(table);
+    const struct kvm_cpuid_entry2 leaf2 = {.function = 2, .flags = legacy_flags, .eax = 1};
+
+    table->nent = 1;
+    table->entries[0] = leaf2;
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == 0);
+    memset(table->entries, 0, sizeof(table->entries[0]));
+    table->nent = 1;
+    CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == 1);
+    CHECK(table->entries[0].function == 2 && table->entries[0].index == 0 &&
+          table->entries[0].flags == legacy_flags && table->entries[0].eax == 1);
+    free(table);
+    CHECK(close(cpu) == 0);
+    CHECK(close(vm) == 0);
+    puts("KVM_CPUID_LEAF2_PASSED");
+}
+
 /* Compare the configured model with both ioctl readback and guest CPUID. */
 static uint32_t configure_cpuid(int kvm, int cpu)
 {
@@ -559,6 +585,7 @@ static void release_guest(struct guest g, size_t size)
 static void check_long_syscall(struct guest g, uint64_t entry)
 {
     const uint8_t handler[] = {
+        0x44, 0x89, 0x87, 0, 0x20, 0, 0,       /* mov %r8d, 0x2000(%rdi): ROM */
         0x41, 0xc7, 0x04, 0x24, 1, 0, 0, 0,   /* movl $1, (%r12): IOAPIC selector */
         0x45, 0x8b, 0x4c, 0x24, 0x10,          /* mov 0x10(%r12), %r9d: IOAPIC window */
         0x41, 0x0f, 0x92, 0xc6,                /* setc %r14b before logical operations */
@@ -583,6 +610,14 @@ static void check_long_syscall(struct guest g, uint64_t entry)
         0x45, 0x0f, 0x22, 0xc0,                /* mov %r8, %cr8: lower TPR from 3 to 1 */
         0xf4,
     };
+    uint32_t *rom = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(rom != MAP_FAILED);
+    *rom = 0x12345678;
+    struct kvm_userspace_memory_region slot = {
+        .slot = 2, .flags = KVM_MEM_READONLY, .guest_phys_addr = 0x8000,
+        .memory_size = 4096, .userspace_addr = (uintptr_t)rom,
+    };
+    CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
     uint64_t marker = UINT64_C(0x8877665544332211);
     memcpy(g.ram + 0x280, (uint8_t[]){0x0f, 0x05}, 2); /* syscall */
     memcpy(g.ram + 0x300, handler, sizeof(handler));
@@ -609,6 +644,7 @@ static void check_long_syscall(struct guest g, uint64_t entry)
         enum { READ32, WRITE32 } direction;
         uint32_t value;
     } accesses[] = {
+        {0x8000, WRITE32, 3},           /* read-only slot */
         {0x7000, WRITE32, 1},           /* I/O APIC selector */
         {0x7010, READ32, version},      /* data window via R12 */
         {0x7010, READ32, 0x80000000},   /* OR into memory */
@@ -652,6 +688,11 @@ static void check_long_syscall(struct guest g, uint64_t entry)
     CHECK(ioctl(g.cpu, KVM_GET_MSRS, m) == 6);
     CHECK(m->entries[0].data == s.efer && m->entries[4].data == 0 && m->entries[5].data == entry + 0x100);
     free(m);
+    CHECK(*rom == 0x12345678);
+    slot.memory_size = 0;
+    CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    CHECK(munmap(rom, 4096) == 0);
+    puts("KVM long mode: read-only slot write exited as MMIO and preserved backing memory");
     puts("KVM long mode: SYSCALL, SWAPGS, CR2, CR8, SET_TPR and 32-bit MMIO passed");
 }
 
@@ -698,6 +739,9 @@ static void check_long_mode(int kvm, size_t size, int bootstrap)
     static const uint8_t payload[] = {
         0xb8, 1, 0, 0, 0x80, 0x0f, 0xa2, 0x41, 0x89, 0xd1, /* CPUID LM -> R9D */
         0xb9, 0x80, 0, 0, 0xc0, 0x0f, 0x32, 0x41, 0x89, 0xc2, /* EFER -> R10D */
+        0x41, 0x0f, 0x20, 0xc3,              /* mov %cr0, %r11 */
+        0x41, 0x0f, 0x20, 0xe4,              /* mov %cr4, %r12 */
+        0x41, 0x0f, 0x01, 0xe5,              /* smsw %r13d */
         0x49, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8,  /* movabs $0x0807060504030201, %r8 */
         0xe4, 0xe9, 0x49, 0x01, 0xc0, 0xf4, /* in $0xe9, %al; add %rax, %r8; hlt */
     };
@@ -760,6 +804,7 @@ static void check_long_mode(int kvm, size_t size, int bootstrap)
     CHECK((r.r9 & (1U << 29)) && r.r10 == 0x500 && r.r8 == UINT64_C(0x0807060504030743));
     CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cs.l && !s.cs.db);
     CHECK(s.cr0 == 0x80000031 && s.cr3 == 0x2000 && s.cr4 == 0x20 && s.efer == 0x500);
+    CHECK(r.r11 == s.cr0 && r.r12 == s.cr4 && (uint16_t)r.r13 == (uint16_t)s.cr0);
     printf("KVM long mode: %s RIP=%#llx EFER=%#llx R8=%#llx\n",
            bootstrap ? "guest" : "SET_SREGS", (unsigned long long)r.rip,
            (unsigned long long)s.efer, (unsigned long long)r.r8);
@@ -1130,6 +1175,7 @@ int main(int argc, char **argv)
         CHECK(j < msrs->nmsrs);
     }
     free(msrs);
+    check_legacy_cpuid_leaf2(kvm);
     int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     CHECK(size >= (int)sizeof(struct kvm_run));
     if (argc == 2)

@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <sys/ioctl.h>
 
+#define KVM_MEM_READONLY (1U << 1)
+
 struct kvm_userspace_memory_region {
     uint32_t slot, flags;
     uint64_t guest_phys_addr, memory_size, userspace_addr;

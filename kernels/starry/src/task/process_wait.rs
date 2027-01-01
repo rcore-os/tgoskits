@@ -3,8 +3,8 @@
 use alloc::sync::Arc;
 use core::task::Poll;
 
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_std::os::arceos::task::sync::WaitQueue;
+use axpoll::{IoEvents, Source};
 
 use super::{PidRoleLease, ProcessData, Tid, TidNumber, future};
 use crate::{
@@ -19,9 +19,9 @@ struct RetiredLeader {
 
 /// Exit metadata and wait channels owned by one process generation.
 pub(super) struct ProcessWaitState {
-    child_exit_event: Arc<PollSet>,
-    exit_event: Arc<PollSet>,
-    thread_exit_event: Arc<PollSet>,
+    child_exit_event: Arc<Source>,
+    exit_event: Arc<Source>,
+    thread_exit_event: WaitQueue,
     exec_lock: Mutex<()>,
     exit_signal: Option<Signo>,
     wait_parent_tid: TidNumber,
@@ -33,7 +33,7 @@ impl ProcessWaitState {
         Self {
             child_exit_event: Arc::default(),
             exit_event: Arc::default(),
-            thread_exit_event: Arc::default(),
+            thread_exit_event: WaitQueue::new(),
             exec_lock: Mutex::new(()),
             exit_signal,
             wait_parent_tid,
@@ -41,30 +41,33 @@ impl ProcessWaitState {
         }
     }
 
-    pub(super) fn exit_event_arc(&self) -> Arc<PollSet> {
+    pub(super) fn exit_event_arc(&self) -> Arc<Source> {
         self.exit_event.clone()
     }
 }
 
-/// Waits on a poll set while closing the check-versus-register race.
-pub async fn wait_on_pollset<T>(poll: &PollSet, mut check: impl FnMut() -> Option<T>) -> T {
-    future::poll_shared(
+/// Waits on a source while closing the check-versus-register race.
+pub async fn wait_on_source<T>(
+    poll: &Source,
+    mut check: impl FnMut() -> Option<T>,
+) -> crate::StarryResult<T> {
+    future::try_poll_shared(
         || check().map_or(Poll::Pending, Poll::Ready),
-        |registrar| unsafe { registrar.register(poll, IoEvents::IN) },
+        |q| q.watch(poll, IoEvents::IN),
     )
     .await
 }
 
 impl ProcessData {
-    pub fn child_exit_event(&self) -> &PollSet {
+    pub fn child_exit_event(&self) -> &Source {
         &self.wait.child_exit_event
     }
 
-    pub fn exit_event(&self) -> &PollSet {
+    pub fn exit_event(&self) -> &Source {
         &self.wait.exit_event
     }
 
-    pub fn thread_exit_event(&self) -> &PollSet {
+    pub fn thread_exit_event(&self) -> &WaitQueue {
         &self.wait.thread_exit_event
     }
 
