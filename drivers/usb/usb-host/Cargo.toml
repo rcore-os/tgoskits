@@ -18,6 +18,7 @@ umod = ["libusb1-sys"]
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["context", "rwlock", "spin"] }
 bitflags.workspace = true
+bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }
 crossbeam = {version = "0.8", features = ["alloc"], default-features = false}
 crossbeam-skiplist = {version = "0.1", features = [
   "alloc",
