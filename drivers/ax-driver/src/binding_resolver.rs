@@ -650,6 +650,23 @@ mod dma_coherency_unit_tests {
     }
 
     #[test]
+    fn window_constraint_ceiling_keeps_exact_inclusive_end() {
+        let window = dma_api::DirectWindow::new(
+            dma_api::DmaPhysAddr::new(0x1000),
+            dma_api::DmaAddr::from(0x1000),
+            core::num::NonZeroU64::new(0x2000).unwrap(),
+        )
+        .unwrap();
+        let windows = dma_api::DirectWindows::new(alloc::vec![window]).unwrap();
+        let ceiling = super::window_constraint_ceiling(&windows);
+
+        assert_eq!(
+            ceiling.max_dma_addr, 0x2fff,
+            "max_dma_addr is an inclusive byte ceiling, not a rounded-up bit mask"
+        );
+    }
+
+    #[test]
     fn explicit_acpi_cca_overrides_architecture_default() {
         assert_eq!(
             super::dma_coherency_from_acpi_cca(Some(true)).unwrap(),

@@ -522,6 +522,23 @@ mod tests {
         assert!(!dma_mapping_can_be_direct(0x1001, 64, constraints));
     }
 
+    #[test]
+    fn page_request_preserves_device_boundary() {
+        let constraints = DmaConstraints::new(u64::MAX).with_boundary(0x1000);
+        let layout = Layout::from_size_align(64, 1).unwrap();
+        let request = page_request(constraints, layout).expect("power-of-two boundary fits");
+
+        assert_eq!(
+            request.physical_boundary,
+            Some(ax_alloc::PhysicalBoundary {
+                period: NonZeroUsize::new(0x1000).unwrap(),
+                offset: 0,
+                length: NonZeroUsize::new(64).unwrap(),
+            }),
+            "KlibDma must propagate the periodic boundary to the page allocator"
+        );
+    }
+
     fn segment(physical_start: usize, virtual_start: usize, pages: usize) -> PageSegment {
         PageSegment {
             physical_start: PhysAddr::from_usize(physical_start),
