@@ -102,6 +102,25 @@ token. Return it to the issuing pool only after proving that access stopped.
 Empty batches have no slot or generation (`None`) and consume no capacity.
 Dropping a nonempty token never proves completion.
 
+### Porting a driver or OS to 0.11
+
+The core uses `no_std` with `alloc` and pointer-width atomics. `DmaAccessPool`
+does not require a lock provider. Enable `pool` for `ContiguousBufferPool`.
+Use `dma_api::sync` to bind the original `ax-sync` spin and context contracts
+with `impl_extern_trait`. The final image supplies exactly one `SpinOps` and
+one `ContextOps` implementation. Reuse existing bindings; do not register a
+second provider for DMA. The IRQ-save scope already disables preemption and
+local interrupts. Restore the previous context on the same CPU after unlocking.
+Never sleep in the critical section. Growable pools may allocate on checkout:
+use them only in task contexts that allow allocation. A fixed pool never grows.
+
+`DmaPod` adopts `bytemuck::Pod`, not `Copy`. Use a fixed layout and derive
+`Zeroable` and `Pod` for device records. Make reserved bytes explicit and
+initialize them. Use integer fields for restricted values such as booleans,
+then validate the protocol values after completion. Check wire offsets,
+stride and endianness independently; `Pod` does not prove hardware layout.
+Use a local wire representation for external types without such a guarantee.
+
 ### 1.2 Migrating from 0.9
 
 This release intentionally replaces the legacy global-domain API instead of

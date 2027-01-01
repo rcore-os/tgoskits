@@ -200,6 +200,8 @@ stateDiagram-v2
 
 ### 7.1 迁移到 `dma-api` 0.11
 
+- **操作系统**：核心只需 `no_std`、`alloc` 和指针宽度原子。`DmaAccessPool` 不需要锁提供者。开启 `pool` 后，最终系统通过 `dma_api::sync` 提供 `ax-sync` 的 `SpinOps` 和 `ContextOps`；已绑定的系统直接复用。增长池可能申请后备，只能在允许分配的任务上下文使用。
+- **描述符**：`DmaPod` 采用 `bytemuck::Pod`。不能只派生 `Copy`；把隐式填充改成显式保留字段，对受限值使用整数并在读取时验证。类型检查不能替代硬件要求的偏移、步长和端序检查。
 - **网卡**：`rdif-eth` 0.7 的 `DmaBuffer` 直接持有池令牌。用 `ContiguousBufferPool::new_fixed` 一次备齐后备，或用 `new_with_growth` 显式设置增长上限。固定池耗尽应停止补充并等待归还；不要临时装箱或重映射。发送只交接有效前缀，接收先交出可写容量，再取回已写前缀。软件写入的接收包走 `RxCompletion::from_cpu`，不能再次失效处理器刚写入的数据。
 - **块设备**：`rdif-block` 0.14 的请求持有全部数据。`PreparedDma::prepare_scatter` 接收有序的独占缓冲区，失败时从错误中取回原缓冲区。`segments()` 借用设备段；`single_segment()` 只证明设备地址连续，不证明处理器后备只有一个。完成后用 `try_into_cpu_buffer()` 或 `into_cpu_buffers()` 取回后备，不把多段拼成一个新缓冲区。
 - **共享设备**：`DmaAccessPool::new_with_limits` 分别限制租约、每批输入和在途批次。`prepare_batch_iter` 可以直接遍历已登记视图。准备失败撤回未发布访问；发布后必须保留批次，匹配完成或确认停机后才能退休。记录身份是池、槽位和代际三者的组合，不能只比较代际。
