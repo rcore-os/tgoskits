@@ -7,6 +7,27 @@
 
 四架构 QEMU 持续集成使用[预装测试镜像](../../container/README.md#13-starry-预装测试环境)。根文件系统、LTP、客户机软件包和固件由镜像提供，资源缺失时应修复镜像。项目 Rust 依赖由 Cargo 根据当前提交按需获取。
 
+## 系统套件策略
+
+`cargo xtask test check` 校验产品输入和宿主准入，不读 GitHub；CI 归属由
+`cargo xtask ci check` 核验。普通用例不需要策略文件。`suite-policy.toml`
+按目录从 `[defaults]`、`[target.<arch-or-board>]` 到 `[member."<公开 ID>"]`
+应用规则。能力 `requires`、输入 `inputs` 和环境变量名逐级累加。缺少或空的
+`required_env` 会阻塞，`optional_env` 只跳过对应记录。计划只显示变量名，不显示值。
+`shared_boot` 和 `shared_boot_selectors` 只能写在精确成员规则内，不向子 ID 传递。
+例如：
+
+```toml
+[member.wifi-network-smoke]
+optional_env = ["STARRY_WIFI_SSID"]
+shared_boot = true
+```
+
+`cargo xtask test qemu --os starry --arch x86_64 --portable --plan` 只看默认
+资源下不需要专用宿主能力或受保护输入的 `main` 记录。省略 `--portable`
+会选择完整层级；有专用限制时可按 `--resource` 分开执行。`--plan --json`
+版本 2 报告范围、跳过和环境阻塞，但不构建、不申请板卡。
+
 ## 一次性外部 QEMU 运行
 
 需要运行已经准备好的独立 rootfs、但仍复用 Starry 构建、成功判定和覆盖率导出链路时，
@@ -37,7 +58,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starry-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `tests/system/starry` 的用例发现或 CI case 路由。
 
-手工排查 Linux → Starry kexec 接收流程时，使用 [apps/starry/linux-kexec](../../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs`、`tools/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
+手工排查 Linux → Starry kexec 接收流程时，使用 [apps/starry/linux-kexec](../../../apps/starry/linux-kexec/README.md)（`app.toml` 声明 `automatic = false`，不参与主 CI 与夜间任务）。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs`、`tools/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
 
 ## 发现规则与当前目录
 
@@ -857,7 +878,7 @@ B 解包首跳归档，在 NVMe 上核对迁移的 `/boot/config`，再保持共
 - 非 grouped case 的步骤级 `success_regex` 选择稳定且唯一的成功行；grouped case 使用 axbuild 生成的统一成功正则。
 - `fail_regex` 保持精确，避免匹配正常输出如 `failed: 0`。
 - 不要在同一个工作区并行运行多个 `cargo xtask starry test qemu`，rootfs 和生成配置可能互相影响。
-- heavy app 不应放回 `tests/system/starry`；迁出到 `apps/starry` 后加入 `apps/.ignore`，需要时用显式 `-t` 运行。
+- heavy app 不应放回 `tests/system/starry`；迁出到 `apps/starry` 后在相应的 `app.toml` 声明 `automatic = false`，需要时用显式 `--app` 运行。
 
 `qemu/host-initramfs-switch-root` 的早期 `/init` 直接挂载 NVMe Ext4、移动 `/dev`、执行 `pivot_root(".", ".")` 和 `umount2(MNT_DETACH)`，读取磁盘根版本文件后再 exec 磁盘 `/sbin/init`；各步骤失败打印 errno 并令测试失败。
 

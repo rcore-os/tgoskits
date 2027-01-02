@@ -1,6 +1,6 @@
 # Linux kexec 接收手工验证应用
 
-本目录提供单核 QEMU `virt` 下的 Linux → Starry `kexec_file_load` 手工验证入口。用例在一个 QEMU 实例中先启动 Linux，再由 Linux 装载并跳转到本次构建的 Starry 与第二份 initramfs，用于排查或手工复现冷启动之外的内核交接问题。该目录列入 [apps/.ignore](../../.ignore)，不纳入主 CI 与夜间任务。
+本目录提供单核 QEMU `virt` 下的 Linux → Starry `kexec_file_load` 手工验证入口。用例在一个 QEMU 实例中先启动 Linux，再由 Linux 装载并跳转到本次构建的 Starry 与第二份 initramfs，用于排查或手工复现冷启动之外的内核交接问题。该目录在 `app.toml` 中声明 `automatic = false`，不纳入主 CI 与夜间任务。
 
 ## 1. 运行方式
 

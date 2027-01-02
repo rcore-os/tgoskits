@@ -14,6 +14,9 @@ categories = ["embedded", "no-std", "hardware-support"]
 targets = ["x86_64-unknown-linux-gnu"]
 all-features = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 rdif = ["dep:rdif-intc"]
 

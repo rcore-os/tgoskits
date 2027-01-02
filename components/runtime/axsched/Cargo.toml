@@ -10,6 +10,9 @@ authors = [
 description = "Various scheduler algorithms in a unified interface"
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-linked-list-r4l = { workspace = true }
 

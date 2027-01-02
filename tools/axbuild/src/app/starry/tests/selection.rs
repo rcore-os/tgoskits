@@ -1,11 +1,9 @@
-use std::fs;
-
 use tempfile::tempdir;
 
-use super::selected_apps;
+use super::select_qemu;
 use crate::starry::app::{
-    ArgsAppQemu, StarryAppKind,
-    test_support::{write_benchmark_case_file, write_case_file},
+    ArgsAppQemu,
+    test_support::{write_benchmark_case_file, write_case_file, write_minimal_board_case},
 };
 
 #[test]
@@ -30,8 +28,8 @@ fn all_qemu_selection_skips_apps_without_matching_arch_config() {
         studio_request: None,
         debug: false,
     };
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
-    let names = apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>();
+    let apps = select_qemu(root.path(), &args).unwrap();
+    let names = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
 
     assert!(names.contains(&"qemu/apk-curl"));
     assert!(!names.contains(&"qemu/apt"));
@@ -52,7 +50,7 @@ fn all_qemu_selection_skips_ignored_nested_app() {
         "qemu-loongarch64.toml",
         "args = []\n",
     );
-    fs::write(root.path().join("apps/.ignore"), "apps/starry/ebpf/kret\n").unwrap();
+    write_case_file(root.path(), "ebpf/kret", "app.toml", "automatic = false\n");
     let args = ArgsAppQemu {
         all: true,
         test_case: None,
@@ -66,8 +64,8 @@ fn all_qemu_selection_skips_ignored_nested_app() {
         debug: false,
     };
 
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
-    let names = apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>();
+    let apps = select_qemu(root.path(), &args).unwrap();
+    let names = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
 
     assert!(names.contains(&"apache"));
     assert!(!names.contains(&"ebpf/kret"));
@@ -77,7 +75,7 @@ fn all_qemu_selection_skips_ignored_nested_app() {
 fn selected_qemu_case_allows_ignored_app_when_explicit() {
     let root = tempdir().unwrap();
     write_case_file(root.path(), "gdb-smoke", "qemu-riscv64.toml", "args = []\n");
-    fs::write(root.path().join("apps/.ignore"), "apps/starry/gdb-smoke\n").unwrap();
+    write_case_file(root.path(), "gdb-smoke", "app.toml", "automatic = false\n");
     let args = ArgsAppQemu {
         all: false,
         test_case: Some("gdb-smoke".to_string()),
@@ -91,8 +89,8 @@ fn selected_qemu_case_allows_ignored_app_when_explicit() {
         debug: false,
     };
 
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
-    let names = apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>();
+    let apps = select_qemu(root.path(), &args).unwrap();
+    let names = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
 
     assert!(names.contains(&"gdb-smoke"));
 }
@@ -106,13 +104,7 @@ fn selected_qemu_case_accepts_combined_app() {
         "qemu-aarch64.toml",
         "args = []\n",
     );
-    write_case_file(
-        root.path(),
-        "linux-perf",
-        "board-orangepi-5-plus.toml",
-        "args = []\n",
-    );
-    write_case_file(root.path(), "linux-perf", "init.sh", "#!/bin/sh\n");
+    write_minimal_board_case(root.path(), "linux-perf");
     let args = ArgsAppQemu {
         all: false,
         test_case: Some("linux-perf".to_string()),
@@ -126,10 +118,10 @@ fn selected_qemu_case_accepts_combined_app() {
         debug: false,
     };
 
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
+    let apps = select_qemu(root.path(), &args).unwrap();
 
     assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].kind, StarryAppKind::Both);
+    assert_eq!(apps[0].env, "qemu");
 }
 
 #[test]
@@ -160,8 +152,8 @@ fn all_qemu_selection_skips_nightly_benchmark_cases() {
         debug: false,
     };
 
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
-    let names = apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>();
+    let apps = select_qemu(root.path(), &args).unwrap();
+    let names = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
 
     assert!(names.contains(&"qemu/compile-sim-bench"));
     assert!(!names.contains(&"benchmark/qemu/compile-sim-bench"));
@@ -170,7 +162,6 @@ fn all_qemu_selection_skips_nightly_benchmark_cases() {
 #[test]
 fn selected_benchmark_case_resolves_through_the_benchmark_prefix() {
     let root = tempdir().unwrap();
-    fs::create_dir_all(root.path().join("apps/starry")).unwrap();
     write_benchmark_case_file(
         root.path(),
         "qemu/compile-sim-bench",
@@ -190,14 +181,15 @@ fn selected_benchmark_case_resolves_through_the_benchmark_prefix() {
         debug: false,
     };
 
-    let apps = selected_apps(root.path(), &args, StarryAppKind::Qemu).unwrap();
+    let apps = select_qemu(root.path(), &args).unwrap();
 
     assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "benchmark/qemu/compile-sim-bench");
-    assert!(apps[0].benchmark);
+    assert_eq!(apps[0].id, "benchmark/qemu/compile-sim-bench");
+    assert_eq!(apps[0].variant.as_deref(), Some("benchmark"));
+    assert!(!apps[0].automatic);
     assert!(
         apps[0]
-            .case_dir
-            .ends_with("tests/benchmarks/starry/qemu/compile-sim-bench")
+            .run
+            .ends_with("tests/benchmarks/starry/qemu/compile-sim-bench/qemu-x86_64-benchmark.toml")
     );
 }

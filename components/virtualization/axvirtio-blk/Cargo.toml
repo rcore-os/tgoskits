@@ -9,6 +9,9 @@ description = "VirtIO block device implementation with MMIO transport for hyperv
 keywords = ["virtio", "block", "hypervisor", "no_std", "arceos"]
 categories = ["no-std", "embedded", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 default = []
 

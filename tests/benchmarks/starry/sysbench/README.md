@@ -2,7 +2,7 @@
 
 这个条目同时提供 QEMU 功能验证和板卡测量。板卡测量在同一块 OrangePi-5-Plus 上先运行真实 Linux，再运行相同的 sysbench、动态库和测量工具到 StarryOS，并保留两端完整输出。它覆盖逐核绑核吞吐、内存首次接触、线程扩展、线程同步和顺序写内存。结果用于观察差异，不能单独证明差异来自调频、调度或内存管理。
 
-`sysbench` 通过统一性能入口运行。板卡使用 `--test sysbench-board`，QEMU 使用 `--test sysbench`。两种环境都需分别运行 `--os linux` 和 `--os starry` 才能对比。`apps/.ignore` 仍将它排除在普通应用批量发现和 `app qemu --all` 之外，工具回归与单端诊断保留原入口。
+`sysbench` 通过统一性能入口运行。板卡使用 `--test sysbench-board`，QEMU 使用 `--test sysbench`。两种环境都需分别运行 `--os linux` 和 `--os starry` 才能对比。性能目录独立于应用目录，不参与 `app qemu --all`，工具回归与单端诊断保留原入口。
 
 ## 1. 运行流程
 

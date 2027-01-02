@@ -7,7 +7,7 @@ sidebar_label: "检查规划"
 
 `tools/ci/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
 
-规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
+规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增普通系统用例只更新目录或所属套件声明；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
 ## 1. 基线与输入
 
@@ -78,50 +78,15 @@ sidebar_label: "检查规划"
 
 通用增量 Clippy 还会在 `cargo xtask clippy --since "$SINCE_REF"` 内部按软件包重新选择检查。ArceOS 的 `platforms/axplat-dyn/bin/arceos/configs/**` 不属于 workspace 软件包，具体 board 配置由上面的 CI 影响分析和注册 suite 覆盖，因此不会单独把通用 Clippy 扩大到整个 workspace；只有配置与软件包源码同时变化时，Clippy 才检查变更软件包及必要的 OS 根软件包。工具链、`.cargo/**` 和 Clippy 配置仍是硬全局输入，纯 `Cargo.lock` 变化仍按软全局规则回退全量。
 
-## 3. 套件精确选择
+## 3. 系统检查按资源调度
 
-纯 `tests/system/**` 变更使用与普通软件包传播不同的路径。`resolve_suite_selections()` 将实际目录、配置和构建包装文件映射成 `SuiteSelection`，而不是直接把修改文件的父目录拼成命令。
+Python 只选择目标和资源组，不遍历用例或拼接 case 列表。`[[check.suite]]` 绑定 OS、环境、架构或板型、资源及层级。`ci_plan.py` 用它生成 `cargo xtask test qemu --os … --arch … --resource …` 或 `test board`。同一检查的多个资源组依次执行，最后汇总失败。
 
-### 3.1 模板和运行行
+- 只有变更可归入同一系统且文件仍存在时，才向相关任务传入已验证的 `--since` 基线。Rust 先验证目标，再按实际输入筛选。共享文件、删除、未知消费者或缺少基线会扩大执行范围，不按路径猜测子用例。
+- `cargo xtask ci check` 从输入和路由两端检查，发现无主、重复、缺失输入或空路由时失败。仅真正没有受影响记录才报告无影响，错误选择器不会得到绿色结果。
+- `main`、`nightly`、`manual` 分开。高成本或依赖专用设备的检查不因普通目录变动转入主套件。应用和性能沿用各自的入口与路由。
 
-`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。
-
-```mermaid
-flowchart LR
-    paths[变更的套件路径] --> discover[定位 case 和最近的 build wrapper]
-    discover --> registry{是否有匹配的 suite 注册?}
-    registry -->|否| error[PlanError：明确失败]
-    registry -->|是| selection[SuiteSelection]
-    selection --> normalize[继承模板环境，替换为精确命令]
-    normalize --> matrix[稳定去重后写入 OS 矩阵]
-```
-
-缺少 CI 模板或所需模板在当前上下文不可用，会使规划失败，不能把它解释为该测试已通过或可无声跳过。fork 向主仓提 PR 则更早被来源门禁阻止，不进入这条路径。
-
-### 3.2 exclusive 模式
-
-有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不加入 Workspace 和普通 OS 聚合检查，只执行已注册的精确用例并集。
-
-`_normalize_suite_selection()` 对精确用例关闭 artifact 上传和下载，并保留精确的 `cargo xtask` 命令，因此不依赖本次没有执行的 sync-lint producer。显示名称按平台、架构或板卡、case 区分，例如 `ArceOS / QEMU riscv64 · rust/task-ipi`。
-
-多个 suite 变更取稳定去重并集；共享 build wrapper 的变更展开到其覆盖的已注册用例。Starry 分组系统测试的子目录可以映射到 `qemu/<subcase>` selector，并分别选择拥有配置和注册的架构。
-
-### 3.3 混合变更
-
-suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。
-
-可以用以下典型输入理解选择结果。实际是否在主仓运行，仍先受[事件来源与去重](events.md)控制。
-
-| 变更示例 | 选择结果 |
-| --- | --- |
-| 共享组件通过反向依赖影响 Starry | Starry 全部可用注册检查，加公共检查 |
-| 仅修改已注册的 ArceOS task-ipi 用例 | exclusive 精确行，不运行普通 Preflight |
-| 仅修改 Starry 的一个具名板卡配置 | 对应板卡检查，加公共检查 |
-| suite 与同一 OS 的核心软件包一起改动 | 以 OS 范围检查为主，不再重复精确 suite 行 |
-| 仅修改 `Cargo.lock` | 完整矩阵 |
-| 修改 `ci_plan.py` 或检查清单 | 完整矩阵并运行 CI 配置回归 |
-
-Actions summary 同时列出选中与未选中的检查、平台输入和回退原因。看到额外架构被选中时，应先确认是否命中了 OS 级传播，而不是立即收窄测试。
+参见[配置维护](configuration.md)与[套件接入](../../build/test_infra.md)。
 
 CI 配置回归统一使用仓库的 uv 环境：
 

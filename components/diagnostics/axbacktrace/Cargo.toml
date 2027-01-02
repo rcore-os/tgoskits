@@ -9,6 +9,10 @@ keywords = ["symbol-map", "debug", "backtrace", "unwinding"]
 categories = ["development-tools::debugging"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "alloc"
+features = ["alloc"]
+
 [features]
 alloc = []
 

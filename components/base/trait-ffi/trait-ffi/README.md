@@ -108,7 +108,7 @@ Rust ABI 要求兼容的 Rust 构建环境，不能用于跨编译器版本的�
 
 `tests/default_methods.rs` 是缺失默认导出的确定性回归：上游实现仅适配 syn 3 后，链接因 `__trait_ffi_0_3_inherited` 未定义而失败；修复后同一断言返回 42。`tests/interfaces.rs` 覆盖同名方法、C ABI、borrow 和 unsafe 默认方法；`tests/cross_crate.rs` 使用独立 no_std 定义和提供者包，验证依赖改名、私有导入类型及定义侧 feature。`relative_type_and_array_paths_resolve_in_the_definition_module` 在修复前因 `super::Sample` 无法解析而失败；`signature::DefinitionPaths` 按生成模块的深度保留相对路径的原始指向。
 
-`tests/diagnostics.rs` 使用 trybuild 核对错误输入、类型不匹配、缺少必需方法和安全调用 unsafe 函数的精确诊断。`trait-ffi` 通过 `tools/ci/std_crates.csv` 接入 `cargo xtask test`，静态检查入口为 `cargo xtask clippy --package trait-ffi --package trait-ffi-macros`。这些测试验证宏和真实宿主链接，不声称证明内核 IRQ、调度或 DMA 运行时语义。新增导出安全边界在合入前仍需领域审查。
+`tests/diagnostics.rs` 使用 trybuild 核对错误输入、类型不匹配、缺少必需方法和安全调用 unsafe 函数的精确诊断。`trait-ffi` 通过 包内 `std_test_profiles` 接入 `cargo xtask test`，静态检查入口为 `cargo xtask clippy --package trait-ffi --package trait-ffi-macros`。这些测试验证宏和真实宿主链接，不声称证明内核 IRQ、调度或 DMA 运行时语义。新增导出安全边界在合入前仍需领域审查。
 
 ## 6. 与 crate-interface 的差异
 

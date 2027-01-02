@@ -45,7 +45,7 @@ cargo test -p axfs-ng-vfs --features host-test
 - root selector、只读 transient mountpoint、逆序 shutdown；
 - block runtime publication、batching、flush barrier、teardown 和资源 rollback。
 
-用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `tools/ci/std_crates.csv` 和 `tools/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
+用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 各包的 `std_test_profiles` 和 `tools/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
 
 ### 1.3 FAT 格式
 

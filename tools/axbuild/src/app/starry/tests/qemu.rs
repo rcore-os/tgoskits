@@ -4,12 +4,11 @@ use tempfile::tempdir;
 
 use super::{
     DEFAULT_ROOTFS_MIN_FREE_MIB, DefaultRootfsPreparation, RootfsPreparation,
-    load_qemu_app_case_fields, prepare_qemu_app_case, qemu_app_rootfs_preparation,
-    resolve_qemu_config,
+    load_qemu_app_case_fields, qemu_app_rootfs_preparation,
 };
 use crate::starry::app::{
-    discover_apps,
-    test_support::{write_case_file, write_test_image_config},
+    ArgsAppQemu, StarryAppCase, catalog,
+    test_support::{prepare_qemu_app_case, write_case_file, write_test_image_config},
 };
 
 fn target_dir(root: &Path) -> std::path::PathBuf {
@@ -44,21 +43,11 @@ target_arch = "x86_64"
         "build-rootfs.sh",
         "#!/bin/sh\nset -eu\nprintf 'nixos-image' >\"$STARRY_ROOTFS\"\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "nixos")
-        .unwrap();
+    let app = qemu_fixture(root.path(), "nixos");
 
-    let case = prepare_qemu_app_case(
-        root.path(),
-        &target_dir(root.path()),
-        &app,
-        Some("x86_64"),
-        None,
-    )
-    .await
-    .unwrap();
+    let case = prepare_qemu_app_case(root.path(), &target_dir(root.path()), &app, "x86_64")
+        .await
+        .unwrap();
 
     assert_eq!(fs::read(&case.rootfs_path).unwrap(), b"nixos-image");
     assert!(!root.path().join("custom-target/axbuild/rootfs").exists());
@@ -93,22 +82,12 @@ target_arch = "x86_64"
         "build-rootfs.sh",
         "#!/bin/sh\nexit 0\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "nixos")
-        .unwrap();
+    let app = qemu_fixture(root.path(), "nixos");
 
-    let error = prepare_qemu_app_case(
-        root.path(),
-        &target_dir(root.path()),
-        &app,
-        Some("x86_64"),
-        None,
-    )
-    .await
-    .unwrap_err()
-    .to_string();
+    let error = prepare_qemu_app_case(root.path(), &target_dir(root.path()), &app, "x86_64")
+        .await
+        .unwrap_err()
+        .to_string();
 
     assert!(
         error.contains("did not publish"),
@@ -116,8 +95,8 @@ target_arch = "x86_64"
     );
 }
 
-#[tokio::test]
-async fn app_owned_rootfs_rejects_target_arch_mismatch_before_builder_runs() {
+#[test]
+fn app_owned_rootfs_rejects_target_arch_mismatch_before_builder_runs() {
     let root = tempdir().unwrap();
     write_test_image_config(root.path());
     let builder_marker = root.path().join("builder-ran");
@@ -145,25 +124,13 @@ target_arch = "aarch64"
         "build-rootfs.sh",
         &format!("#!/bin/sh\ntouch '{}'\n", builder_marker.display()),
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "nixos")
-        .unwrap();
-
-    let error = prepare_qemu_app_case(
-        root.path(),
-        &target_dir(root.path()),
-        &app,
-        Some("x86_64"),
-        None,
-    )
-    .await
-    .unwrap_err()
-    .to_string();
+    let error = catalog(root.path())
+        .err()
+        .expect("mismatched builder must fail planning")
+        .to_string();
 
     assert!(
-        error.contains("targets `aarch64`"),
+        error.contains("targets aarch64"),
         "unexpected error: {error}"
     );
     assert!(!builder_marker.exists());
@@ -178,17 +145,19 @@ fn qemu_config_selection_rejects_variant_only_default() {
         "qemu-x86_64-codex-help.toml",
         "args = []\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "codex-cli")
-        .unwrap();
+    let error = crate::starry::app::selection::select_qemu(
+        root.path(),
+        &ArgsAppQemu {
+            test_case: Some("codex-cli".to_owned()),
+            arch: Some("x86_64".to_owned()),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("no default config")
+    .to_string();
 
-    let err = resolve_qemu_config(&app, Some("x86_64"), None)
-        .unwrap_err()
-        .to_string();
-
-    assert!(err.contains("qemu-x86_64.toml"));
+    assert!(error.contains("qemu-x86_64.toml"));
 }
 
 #[test]
@@ -213,20 +182,12 @@ fn qemu_case_fields_load_grouped_commands_and_subcases() {
         "CMakeLists.txt",
         "cmake_minimum_required(VERSION 3.20)\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "qemu/sqlite")
-        .unwrap();
-    let qemu_config = resolve_qemu_config(&app, Some("x86_64"), None).unwrap();
+    let app = qemu_fixture(root.path(), "qemu/sqlite");
+    let qemu_config = app.case_dir.join("qemu-x86_64.toml");
 
-    let fields = load_qemu_app_case_fields(
-        root.path(),
-        &target_dir(root.path()),
-        &app,
-        qemu_config.as_deref().unwrap(),
-    )
-    .unwrap();
+    let fields =
+        load_qemu_app_case_fields(root.path(), &target_dir(root.path()), &app, &qemu_config)
+            .unwrap();
 
     assert_eq!(
         fields.test_case.test_commands,
@@ -245,14 +206,10 @@ fn default_rootfs_preparation_reads_min_free_mib() {
         "args = []\nuefi = true\nto_bin = true\nfail_regex = \
          []\n\n[rootfs_preparation]\nmin_free_mib = 256\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "doom")
-        .unwrap();
+    let app = qemu_fixture(root.path(), "doom");
     let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
 
-    let preparation = qemu_app_rootfs_preparation(&app, &config).unwrap();
+    let preparation = qemu_app_rootfs_preparation(&app.case_dir, &config).unwrap();
 
     assert_eq!(
         preparation,
@@ -269,14 +226,10 @@ fn default_rootfs_preparation_defaults_min_free_mib() {
         "qemu-x86_64.toml",
         "args = []\nuefi = true\nto_bin = true\nfail_regex = []\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "doom")
-        .unwrap();
+    let app = qemu_fixture(root.path(), "doom");
     let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
 
-    let preparation = qemu_app_rootfs_preparation(&app, &config).unwrap();
+    let preparation = qemu_app_rootfs_preparation(&app.case_dir, &config).unwrap();
 
     match preparation {
         RootfsPreparation::Default(config) => {
@@ -297,16 +250,20 @@ fn app_owned_rootfs_preparation_rejects_min_free_mib() {
          \"app-owned\"\nbuilder = \"build-rootfs.sh\"\ntarget_arch = \"x86_64\"\nmin_free_mib = \
          256\n",
     );
-    let app = discover_apps(root.path())
-        .unwrap()
-        .into_iter()
-        .find(|app| app.name == "doom")
-        .unwrap();
+    let app = qemu_fixture(root.path(), "doom");
     let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
 
-    let error = qemu_app_rootfs_preparation(&app, &config)
+    let error = qemu_app_rootfs_preparation(&app.case_dir, &config)
         .unwrap_err()
         .to_string();
 
     assert!(error.contains("min_free_mib"), "unexpected error: {error}");
+}
+
+fn qemu_fixture(root: &Path, id: &str) -> StarryAppCase {
+    StarryAppCase {
+        name: id.to_owned(),
+        case_dir: root.join("apps/starry").join(id),
+        prebuild_path: None,
+    }
 }

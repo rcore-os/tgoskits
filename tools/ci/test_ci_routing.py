@@ -35,6 +35,7 @@ class MirroredPayloadTests(unittest.TestCase):
             benchmark.mkdir(parents=True)
             (smoke / "payload.sh").write_text("same\n", encoding="utf-8")
             (benchmark / "payload.sh").write_text("same\n", encoding="utf-8")
+            (smoke / "app.toml").write_text("automatic = false\n", encoding="utf-8")
             # Even byte-identical copies can drift. The benchmark owns the file.
             self.assertTrue(check_mirrored_payload_consistency(root))
             (smoke / "payload.sh").unlink()

@@ -5,49 +5,44 @@ sidebar_label: "应用运行"
 
 # Starry 应用运行
 
-`cargo xtask starry app` 管理 `apps/starry/` 目录下发现的可运行应用。压力测试、K230、visual 等重型用例已从 `tests/system/starry/` 迁移到 `apps/starry/`，通过 `app` 子命令显式运行，避免污染常规测试套件。nightly 性能应用位于 `tests/benchmarks/starry/`，对比测量分别运行 `cargo xtask benchmark --os linux --test <name>` 和 `cargo xtask benchmark --os starry --test <name>`；`app qemu/board -t benchmark/<CASE>` 仍可用于单端 smoke、长跑或协议诊断，不进入 `app qemu --all`。
+先按架构查找应用，再选择启动方式。下列 `--list` 与 `--plan` 只读取声明，不运行准备脚本或租用设备。
 
-Starry 只维护 DeepSeek Harness（DSH）、Claude Code 和 Codex CLI，不再受理其他智能体 Harness 的新增、扩展或专属修复。若其他应用暴露了系统缺陷或缺失功能，请将议题改为描述具体的系统行为，附上最小复现步骤、预期与实际结果，并单独提交系统修复和通用回归测试。维护范围见 [#3408](https://github.com/rcore-os/tgoskits/issues/3408)。
-
-## 1. 子命令
-
-`app` 下的三个子命令分别负责发现、QEMU 运行和板端运行。
-
-```text
-cargo xtask starry app <subcommand> [options]
+```bash
+cargo xtask app qemu --os starry --arch riscv64 --list
+cargo xtask app qemu --os starry --arch riscv64 --app git --plan --json
+cargo xtask app qemu --os starry --arch riscv64 --app git
+cargo xtask app qemu --os starry --arch x86_64 --app apache --variant debug/accept-mutex --plan
+cargo xtask app qemu --os starry --arch x86_64 --all
+cargo xtask app board --os starry --board orangepi-5-plus --app aka-rk3588 --plan
 ```
 
-当前命令面如下。
+## 1. 怎样添加应用
 
-| 子命令 | 说明 |
-|--------|------|
-| `app list` | 列出 `apps/starry/` 下发现的可运行应用 |
-| `app qemu` | 构建并在 QEMU 中运行 `apps/starry/` 下的应用 |
-| `app board` | 在远程板卡上运行应用 |
+在 `apps/starry/<相对 ID>/` 下放置真实运行配置及相应的构建、准备和判定文件。`qemu-<arch>.toml` 决定支持的架构；板端按 `board-<board>.toml` 与 `init.sh` 识别。两种配置可以共存，例如 `linux-perf`。构建沿用就近解析的配置。嵌套应用保留相对路径；`apache/qemu/debug` 这样的运行变体复用父应用准备，不另占一次常规冒烟。
 
-## 2. 应用发现
+仅有 `prebuild.sh` 不构成应用。普通应用不需要中央登记；`app.toml` 只写例外。以下两个字段可按需单独使用：
 
-`discover_apps(workspace_root)` 扫描 `apps/starry/` 目录，递归收集所有应用 case；`tests/benchmarks/starry/` 存在时也会一并发现，以继续支持单端 smoke、长跑或协议诊断，其中每个 case 的名字带 `benchmark/` 前缀（例如 `benchmark/sysbench`）。常规性能测量由 `cargo xtask benchmark` 选择系统和测例，CI 负责配对，`app` 的发现结果不参与 `--all`。每个应用目录通过文件特征自动推断类型（`infer_app_kind`）：
+```toml
+automatic = false  # 可显式启动，不进入常规 --all
+requires = ["nix"] # 仍须明确提供相应能力
+```
 
-| 类型 | 触发条件 | 配置文件 |
-|------|----------|----------|
-| QEMU | 含 `qemu-*.toml`，无 `init.sh` + `board-*.toml` | `qemu-{arch}.toml`、`build-{target}-qemu.toml` 或 `build-{target}.toml`、`prebuild.sh` |
-| Board | 含 `init.sh` + `board-*.toml`，无 `qemu-*.toml` | `init.sh`、`board-*.toml`、`build-{target}.toml` |
-| QEMU（fallback） | 仅含 `prebuild.sh` | `prebuild.sh` |
+目录级限制适用于子树，叶子例外放在应用旁。显式 `--app` 不会自动提供缺失的能力；例如 NixOS 需要 `--cap nix` 和可用的 Nix 环境。`--all` 只运行所选架构的常规应用，不包含 `tests/benchmarks/starry/`。两端性能测量用 `cargo xtask benchmark`，由独立工作流配对。
 
-一个应用目录不能同时含 `qemu-*` 和 `board-*` 配置（`infer_app_kind` 会报错要求拆分）。
+## 2. 准备在哪里运行
 
-构建配置从用例目录起按就近目录层级解析。QEMU 应用优先使用 `build-{target}-qemu.toml`，不存在时回退到 `build-{target}.toml`；板卡应用只搜索 `build-{target}.toml`，不把 `-qemu` 变体作为候选，未命中时沿用默认构建预设。
+| 输入 | 执行位置和结果 |
+| --- | --- |
+| `git/prebuild.sh` | 宿主把 `git-test.sh` 安装进隔离 overlay，再注入本次运行的镜像副本 |
+| `qemu/grep/c/prebuild.sh`、Rust 子项目准备脚本 | 目标 Alpine 中准备工具或库，不作为宿主程序执行 |
+| `host-prebuild.sh` | 仅在对应的宿主构建阶段运行 |
+| `init.sh` | 板端初始化，不在宿主执行；默认复用板卡会话文件 |
 
-### 2.1 应用忽略
+准备失败不能继续启动。`git` 正常运行后应观察到 `GIT_TEST_PASSED`，不是只看到 shell。需要自有镜像、外部 SDK、手工同步或交互的流程不能由文件名猜测。`--linux-stage` 会写入板卡 Linux 文件系统，只有明确需要时才用。
 
-`apps/.ignore` 和 `tests/benchmarks/.ignore`（每行一个应用名，`#` 开头为注释）可排除特定应用；`apps/starry` 与 `tests/benchmarks/starry` 各自的用例写在相邻的忽略文件中。匹配规则支持裸名（`my-app`）、`starry/my-app`、`apps/starry/my-app`，以及 benchmark 用例的 `benchmark/my-app`、`tests/benchmarks/starry/my-app` 形式。
+以下旧 OS 入口作为兼容和专有诊断保留一个发布周期。常规用法请使用上面的统一入口。
 
-### 2.2 能力要求
-
-每个应用可在 `requires` 文件中声明所需能力（每行一个）。`app qemu` 和 `app board` 通过 `--cap <CAP>` 声明当前可用的能力，缺失所需能力的应用会被过滤。例如一个需要 OrangePi-5-Plus 板卡的应用声明 `board:OrangePi-5-Plus`，只有运行时传入 `--cap board:OrangePi-5-Plus` 才会被选中。
-
-## 3. App List
+## 3. 兼容入口：App List
 
 `app list` 只读取应用目录和能力声明，不触发构建或运行。
 
@@ -57,7 +52,7 @@ cargo xtask starry app list [--kind qemu|board]
 
 列出 `apps/starry/` 下发现的应用。`--kind qemu|board` 按类型过滤。输出包含应用名、类型、所需能力。
 
-## 4. App QEMU
+## 4. 兼容入口：App QEMU
 
 `app qemu` 选择一个或多个 QEMU 应用，并复用测试资产管线准备 rootfs 内容。
 
@@ -80,7 +75,7 @@ cargo xtask starry app qemu [options]
 
 `pip` 应用的 `prebuild.sh` 从安装 Python 的同一份 Alpine 根目录复制 `libexpat.so.1`，供 `ensurepip` 导入 `pyexpat` 时使用。运行 `cargo xtask starry app qemu -t pip --arch x86_64`，看到 `STARRY_PIP_STAGE_3: venv-pip OK` 即表示默认虚拟环境已创建，且其中的 pip 可以启动。
 
-## 5. App Board
+## 5. 兼容入口：App Board
 
 `app board` 选择单个板端应用，并通过 ostool-server 完成部署和运行。
 
@@ -101,7 +96,7 @@ cargo xtask starry app board -t <CASE> [options]
 
 每个板端应用目录包含 `init.sh` 启动脚本（定义板卡上执行的命令）以及自动发现的 `board-*.toml` 和只按 `build-{target}.toml` 解析的构建配置，无需手动指定所有配置路径。
 
-## 6. 用法示例
+## 6. 兼容入口示例
 
 以下示例覆盖应用发现、QEMU 应用运行和板端应用运行。
 
@@ -116,7 +111,7 @@ cargo xtask starry app list --kind qemu
 cargo xtask starry app qemu --all --cap board:OrangePi-5-Plus
 
 # 运行单个应用
-cargo xtask starry app qemu -t dual-net
+cargo xtask starry app qemu -t qemu/dual-net
 
 # 在 x86_64 QEMU 来宾中自编译 Starry
 cargo xtask starry app qemu -t selfhost/selfhost-full-kernel --arch x86_64

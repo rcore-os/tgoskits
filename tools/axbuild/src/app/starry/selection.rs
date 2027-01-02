@@ -1,95 +1,210 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 
 use super::{
-    args::ArgsAppQemu,
-    discover_apps,
-    discovery::{discover_apps_with_ignore, validate_case_name},
-    qemu::qemu_app_supports_arch,
-    types::{StarryAppCase, StarryAppKind},
+    ArgsAppBoard, ArgsAppQemu, StarryAppKind,
+    discovery::{
+        bind_legacy_override, case_directory, discover, parse_qemu_run, resolve_case_relative_path,
+        validate_case_name,
+    },
+    preparation::HOST_PREBUILD,
 };
-use crate::context::DEFAULT_STARRY_ARCH;
+use crate::{app::catalog::AppEntry, context::DEFAULT_STARRY_ARCH};
 
-pub(crate) fn print_apps(workspace_root: &Path, kind: Option<StarryAppKind>) -> anyhow::Result<()> {
-    for app in filtered_apps(workspace_root, kind)? {
-        let kind = match app.kind {
-            StarryAppKind::Qemu => "qemu",
-            StarryAppKind::Board => "board",
-            StarryAppKind::Both => "qemu+board",
+pub(crate) fn print_apps(workspace: &Path, kind: Option<StarryAppKind>) -> anyhow::Result<()> {
+    let entries = discover(workspace, true)?;
+    let ignored_benchmarks = read_legacy_benchmark_ignore(workspace)?;
+    let mut apps = BTreeMap::<_, (bool, bool, bool)>::new();
+    for entry in &entries {
+        if ignored_benchmarks.contains(entry.id.as_str()) {
+            continue;
+        }
+        let (qemu, board, prebuild) = apps.entry(&entry.id).or_default();
+        *qemu |= entry.env == "qemu";
+        *board |= entry.env == "board";
+        *prebuild |= entry.prepare.iter().any(|step| step.kind == HOST_PREBUILD);
+    }
+    for (id, (qemu, board, prebuild)) in apps {
+        let (value, label) = match (qemu, board) {
+            (true, true) => (StarryAppKind::Both, "qemu+board"),
+            (true, false) => (StarryAppKind::Qemu, "qemu"),
+            _ => (StarryAppKind::Board, "board"),
         };
-        let prebuild = if app.prebuild_path.is_some() {
-            " prebuild"
-        } else {
-            ""
-        };
-        println!("{kind}	{}{prebuild}", app.name);
+        if kind.is_some_and(|kind| value != kind && value != StarryAppKind::Both) {
+            continue;
+        }
+        let prebuild = if prebuild { " prebuild" } else { "" };
+        println!("{label}\t{id}{prebuild}");
     }
     Ok(())
 }
 
-pub(crate) fn selected_apps(
-    workspace_root: &Path,
-    args: &ArgsAppQemu,
-    kind: StarryAppKind,
-) -> anyhow::Result<Vec<StarryAppCase>> {
+pub(super) fn select_qemu(workspace: &Path, args: &ArgsAppQemu) -> anyhow::Result<Vec<AppEntry>> {
     ensure!(
         args.all ^ args.test_case.is_some(),
         "`starry app qemu` requires exactly one of --all or -t/--test-case"
     );
-
-    let mut apps = if args.test_case.is_some() {
-        discover_apps_with_ignore(workspace_root, false)?
-    } else {
-        discover_apps(workspace_root)?
-    };
-    apps.retain(|app| app_supports_kind(app.kind, kind));
+    let entries = discover(
+        workspace,
+        args.test_case
+            .as_deref()
+            .is_some_and(|id| id.starts_with("benchmark/")),
+    )?;
+    let arch = args.arch.as_deref().unwrap_or(DEFAULT_STARRY_ARCH);
     if args.all {
-        // `tests/benchmarks/starry` holds nightly-only measurements. They must
-        // stay selectable through `-t benchmark/<case>` without joining the
-        // regular `--all` matrix.
-        apps.retain(|app| !app.benchmark);
-    }
-    if args.all && args.qemu_config.is_none() {
-        // Keep app selection aligned with the generic Starry command default.
-        let arch = args.arch.as_deref().unwrap_or(DEFAULT_STARRY_ARCH);
-        apps.retain(|app| {
-            !app_supports_kind(app.kind, StarryAppKind::Qemu) || qemu_app_supports_arch(app, arch)
-        });
-    }
-    if let Some(case_name) = args.test_case.as_deref() {
-        let case_name = validate_case_name(case_name)?;
-        apps.retain(|app| app.name == case_name);
         ensure!(
-            !apps.is_empty(),
-            "unknown or ignored Starry app case `{case_name}`"
+            args.qemu_config.is_none(),
+            "--qemu-config requires an explicit app"
         );
+        return Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                entry.env == "qemu"
+                    && entry.target == arch
+                    && entry.automatic
+                    && entry.variant.is_none()
+            })
+            .collect());
     }
-    Ok(apps)
+
+    let id = validate_case_name(
+        args.test_case
+            .as_deref()
+            .context("missing Starry app selection")?,
+    )?;
+    let mut entries = entries
+        .into_iter()
+        .filter(|entry| entry.env == "qemu" && entry.id == id)
+        .collect::<Vec<_>>();
+    ensure!(!entries.is_empty(), "unknown Starry QEMU app `{id}`");
+    if let Some(path) = &args.qemu_config {
+        let directory = case_directory(workspace, id);
+        let run = std::path::absolute(resolve_case_relative_path(&directory, path))?;
+        let arch = match &args.arch {
+            Some(arch) => arch,
+            None => run
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(parse_qemu_run)
+                .transpose()?
+                .flatten()
+                .map_or(arch, |(arch, _)| arch),
+        };
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.target == arch && entry.run == run)
+        {
+            return Ok(vec![entries.swap_remove(index)]);
+        }
+        return Ok(vec![bind_legacy_override(
+            workspace,
+            &entries[0],
+            arch,
+            run.clone(),
+        )?]);
+    }
+    // Single-ended benchmark diagnostics traditionally use qemu-<arch>-benchmark.toml.
+    // Never infer a named variant for an ordinary application.
+    let diagnostic = id.starts_with("benchmark/").then_some("benchmark");
+    let matching = entries
+        .iter()
+        .position(|entry| entry.target == arch && entry.variant.as_deref() == diagnostic)
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|entry| entry.target == arch && entry.variant.is_none())
+        });
+    let available = || {
+        entries
+            .iter()
+            .map(|entry| entry.run.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let index = matching.with_context(|| {
+        format!(
+            "Starry app `{id}` does not provide `qemu-{arch}.toml`; pass --qemu-config to select \
+             one of: {}",
+            available()
+        )
+    })?;
+    Ok(vec![entries.swap_remove(index)])
 }
 
-pub(crate) fn missing_caps(app: &StarryAppCase, caps: &[String]) -> Vec<String> {
-    let caps = caps.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    app.requires
+pub(super) fn select_board(workspace: &Path, args: &ArgsAppBoard) -> anyhow::Result<AppEntry> {
+    let id = validate_case_name(&args.test_case)?;
+    let mut entries = discover(workspace, id.starts_with("benchmark/"))?
+        .into_iter()
+        .filter(|entry| entry.env == "board")
+        .collect::<Vec<_>>();
+    let available = entries
         .iter()
-        .filter(|required| !caps.contains(required.as_str()))
+        .map(|entry| entry.id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    entries.retain(|entry| entry.id == id);
+    ensure!(
+        !entries.is_empty(),
+        "unknown Starry app case `{id}`; available board cases: {available}"
+    );
+    if let Some(path) = &args.board_config {
+        let directory = case_directory(workspace, id);
+        let run = std::path::absolute(resolve_case_relative_path(&directory, path))?;
+        if let Some(index) = entries.iter().position(|entry| entry.run == run) {
+            return Ok(entries.swap_remove(index));
+        }
+        let template = &entries[0];
+        return bind_legacy_override(workspace, template, &template.target, run);
+    }
+    ensure!(
+        entries.len() == 1,
+        "Starry app `{id}` provides multiple board configs; pass --board-config"
+    );
+    Ok(entries.remove(0))
+}
+
+pub(super) fn missing_caps(entry: &AppEntry, caps: &[String]) -> Vec<String> {
+    entry
+        .requires
+        .iter()
+        .filter(|required| !caps.contains(required))
         .cloned()
         .collect()
 }
 
-fn filtered_apps(
-    workspace_root: &Path,
-    kind: Option<StarryAppKind>,
-) -> anyhow::Result<Vec<StarryAppCase>> {
-    let mut apps = discover_apps(workspace_root)?;
-    if let Some(kind) = kind {
-        apps.retain(|app| app_supports_kind(app.kind, kind));
-    }
-    Ok(apps)
+pub(super) fn require_caps(entry: &AppEntry, caps: &[String]) -> anyhow::Result<()> {
+    let missing = missing_caps(entry, caps);
+    ensure!(
+        missing.is_empty(),
+        "Starry app `{}` is missing required capabilities: {}",
+        entry.id,
+        missing.join(", ")
+    );
+    Ok(())
 }
 
-fn app_supports_kind(actual: StarryAppKind, requested: StarryAppKind) -> bool {
-    actual == requested || actual == StarryAppKind::Both
+fn read_legacy_benchmark_ignore(workspace: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let path = workspace.join("tests/benchmarks/.ignore");
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("tests/benchmarks/starry/"))
+        .map(|id| format!("benchmark/{id}"))
+        .collect())
 }
 
 #[cfg(test)]

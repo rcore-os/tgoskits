@@ -7,6 +7,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-lazyinit.workspace = true

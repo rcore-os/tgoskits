@@ -55,6 +55,7 @@ pub(crate) fn expand(mut base: StarryQemuCase) -> anyhow::Result<Vec<StarryQemuC
             }
         }
         let mut variant = base.clone();
+        variant.profile = Some(profile.name.clone());
         let path = base.case.case_dir.join(&profile.config);
         variant.case = qemu::load_test_qemu_case_fields(
             format!("{}-{}", base.case.display_name, profile.name),

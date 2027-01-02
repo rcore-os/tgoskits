@@ -1,12 +1,14 @@
 use super::*;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AxtestTargetFlagsWire {
     #[serde(default)]
     board_only: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AxtestMetadataWire {
     #[serde(default)]
     runtime: Option<String>,
@@ -14,16 +16,19 @@ struct AxtestMetadataWire {
     target_triples: Option<Vec<String>>,
     #[serde(default)]
     targets: BTreeMap<String, AxtestTargetFlagsWire>,
+    suite: Option<super::suite::QemuSuite>,
 }
 
 /// Typed, validated view of the metadata ktest owns for one package.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AxtestMetadata {
-    runtime: Option<KtestRuntime>,
+    pub(super) runtime: Option<KtestRuntime>,
     /// Kernel-test target triples, including the docs.rs fallback.
-    test_targets: Option<Vec<String>>,
+    pub(super) test_targets: Option<Vec<String>>,
     /// Per-target flags keyed by Cargo test target name.
-    board_only: BTreeMap<String, bool>,
+    pub(super) board_only: BTreeMap<String, bool>,
+    pub(super) suite: Option<super::suite::QemuSuite>,
+    pub(super) declared_triples: bool,
 }
 
 pub(super) fn is_harness_false_test(target: &KtestTarget) -> bool {
@@ -47,17 +52,7 @@ pub(super) fn discover_workspace_ktests(
         .workspace_members
         .iter()
         .collect::<std::collections::BTreeSet<_>>();
-    let axtest = metadata
-        .packages
-        .iter()
-        .find(|package| {
-            package.name.as_str() == AXTEST_FEATURE && workspace_members.contains(&package.id)
-        })
-        .ok_or_else(|| anyhow!("workspace package `axtest` not found"))?;
-    let axtest_dir = axtest
-        .manifest_path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid axtest manifest path {}", axtest.manifest_path))?;
+    let axtest_dir = workspace_axtest_dir(metadata)?;
     let mut packages = Vec::new();
 
     for package in metadata
@@ -65,22 +60,47 @@ pub(super) fn discover_workspace_ktests(
         .iter()
         .filter(|package| workspace_members.contains(&package.id))
     {
-        let uses_workspace_axtest = package.dependencies.iter().any(|dependency| {
-            dependency.name == AXTEST_FEATURE && dependency.path.as_deref() == Some(axtest_dir)
-        });
         let axtest = axtest_metadata(&package.name, &package.metadata)?;
-        let ktest_package = ktest_package_from_metadata(package, &axtest)?;
-        packages.push(DiscoveredKtestPackage {
-            name: ktest_package.name,
-            manifest_path: package.manifest_path.as_std_path().to_path_buf(),
-            uses_workspace_axtest,
-            runtime: axtest.runtime.unwrap_or(KtestRuntime::Arceos),
-            targets: ktest_package.targets,
-            test_targets: axtest.test_targets,
-        });
+        packages.push(discover_ktest_package(package, axtest_dir, &axtest)?);
     }
     packages.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(packages)
+}
+
+pub(super) fn workspace_axtest_dir(
+    metadata: &Metadata,
+) -> anyhow::Result<&cargo_metadata::camino::Utf8Path> {
+    let axtest = metadata
+        .packages
+        .iter()
+        .find(|package| {
+            package.name.as_str() == AXTEST_FEATURE
+                && metadata.workspace_members.contains(&package.id)
+        })
+        .ok_or_else(|| anyhow!("workspace package `axtest` not found"))?;
+    axtest
+        .manifest_path
+        .parent()
+        .ok_or_else(|| anyhow!("invalid axtest manifest path {}", axtest.manifest_path))
+}
+
+pub(super) fn discover_ktest_package(
+    package: &Package,
+    axtest_dir: &cargo_metadata::camino::Utf8Path,
+    axtest: &AxtestMetadata,
+) -> anyhow::Result<DiscoveredKtestPackage> {
+    let uses_workspace_axtest = package.dependencies.iter().any(|dependency| {
+        dependency.name == AXTEST_FEATURE && dependency.path.as_deref() == Some(axtest_dir)
+    });
+    let ktest_package = ktest_package_from_metadata(package, axtest)?;
+    Ok(DiscoveredKtestPackage {
+        name: ktest_package.name,
+        manifest_path: package.manifest_path.as_std_path().to_path_buf(),
+        uses_workspace_axtest,
+        runtime: axtest.runtime.unwrap_or(KtestRuntime::Arceos),
+        targets: ktest_package.targets,
+        test_targets: axtest.test_targets.clone(),
+    })
 }
 
 pub(super) fn axtest_metadata(
@@ -91,11 +111,7 @@ pub(super) fn axtest_metadata(
         Some(axtest) => serde_json::from_value(axtest.clone()).with_context(|| {
             format!("package `{package}` has an invalid [package.metadata.axtest] table")
         })?,
-        None => AxtestMetadataWire {
-            runtime: None,
-            target_triples: None,
-            targets: BTreeMap::new(),
-        },
+        None => AxtestMetadataWire::default(),
     };
     let board_only = wire
         .targets
@@ -106,6 +122,7 @@ pub(super) fn axtest_metadata(
         Some(runtime) => Some(runtime_from_name(package, runtime)?),
         None => None,
     };
+    let declared_triples = wire.target_triples.is_some();
     let test_targets = match wire.target_triples {
         Some(targets) => Some(targets),
         None => docs_rs_targets(package, metadata)?,
@@ -114,6 +131,8 @@ pub(super) fn axtest_metadata(
         runtime,
         test_targets,
         board_only,
+        suite: wire.suite,
+        declared_triples,
     })
 }
 

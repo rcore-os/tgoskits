@@ -148,3 +148,86 @@ fn board_short_names_must_be_unique_on_the_selected_board() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].name, "board-fixture/nested/probe");
 }
+
+#[tokio::test]
+async fn board_dtb_anchors_match_config_intent_before_batching() {
+    use ostool::{
+        board::read_run_config_from_path,
+        invocation::{Invocation, InvocationOptions},
+    };
+
+    use crate::test::normal::starry::{
+        board_batch::compatible,
+        board_params::{extract_params_table, resolve_board_test_dtb_path},
+    };
+
+    let fixture = tempdir().unwrap();
+    let workspace = fixture.path().join("workspace");
+    let materialized_config = fixture.path().join("generated.toml");
+    let manifest = workspace.join("Cargo.toml");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(workspace.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        &manifest,
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let invocation =
+        Invocation::new(InvocationOptions::new(Some(manifest), None, None, false)).unwrap();
+    let workspace = invocation.manifest_dir();
+    let first = workspace.join("cases/one/board-fixture.toml");
+    let second = workspace.join("cases/two/board-fixture.toml");
+    let shared = workspace.join("platforms/board.dtb");
+    let relative = first.parent().unwrap().join("platforms/board.dtb");
+
+    let mut configs = Vec::new();
+    for (value, source) in [
+        ("${workspace}/platforms/board.dtb", &first),
+        ("${workspaceFolder}/platforms/board.dtb", &second),
+        ("platforms/board.dtb", &first),
+        ("platforms/board.dtb", &second),
+    ] {
+        let raw = format!(
+            r#"
+board_type = "fixture"
+timeout = 60
+dtb_file = "{value}"
+session_files = ["helper.sh"]
+
+[[shell_check_steps]]
+shell_prefix = "root>"
+shell_cmd = "run"
+success_regex = ["^OK$"]
+
+[params]
+example = "value"
+"#
+        );
+        let stripped = extract_params_table(&raw).unwrap().stripped_toml.unwrap();
+        fs::write(&materialized_config, stripped).unwrap();
+        let mut config = read_run_config_from_path(&invocation, &materialized_config)
+            .await
+            .unwrap();
+        config.dtb_file = resolve_board_test_dtb_path(config.dtb_file.as_deref(), source)
+            .unwrap()
+            .map(|path| path.to_string_lossy().into_owned());
+        configs.push(config);
+    }
+
+    assert_eq!(
+        configs[0].dtb_file.as_deref().map(Path::new),
+        Some(shared.as_path())
+    );
+    assert_eq!(
+        configs[2].dtb_file.as_deref().map(Path::new),
+        Some(relative.as_path())
+    );
+    assert_eq!(
+        resolve_board_test_dtb_path(Some(shared.to_str().unwrap()), &first).unwrap(),
+        Some(shared)
+    );
+    assert_eq!(resolve_board_test_dtb_path(None, &first).unwrap(), None);
+    assert!(compatible(&configs[0], &configs[1]));
+    assert!(!compatible(&configs[0], &configs[2]));
+    assert!(!compatible(&configs[2], &configs[3]));
+}

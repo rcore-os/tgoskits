@@ -1,0 +1,5 @@
+# Repeat the standalone IPI profile on one allowed host CPU after the base suites.
+[[member."rust/task-ipi".rerun]]
+arch = "riscv64"
+variant = "host-cpu-0"
+host_cpu_affinity = [0]

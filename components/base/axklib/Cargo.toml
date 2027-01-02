@@ -10,6 +10,9 @@ categories = ["os", "no-std"]
 documentation = "https://arceos-hypervisor.github.io/axklib"
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-alloc = { workspace = true }
 ax-memory-addr = { workspace = true }

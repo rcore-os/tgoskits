@@ -1,0 +1,10 @@
+[target.aarch64]
+inputs = [
+    "../../../../../../apps/arceos/ivshmem-pci",
+    "../../../../../../apps/arceos/ivshmem_publisher",
+    "../../../../../../apps/arceos/ivshmem_subscriber",
+    "../../../../../../apps/common/ivshmem",
+    "../../../../../../apps/linux/ivshmem",
+    "../../../../../../apps/starry/ivshmem",
+    "../../../../../../apps/zephyr/ivshmem",
+]

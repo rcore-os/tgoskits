@@ -27,8 +27,7 @@ impl FatRootFixture {
     /// Extracts the already compiled executable without changing the source or
     /// cached root image. FAT's executable-mode policy requires an ext4 payload.
     pub(super) fn prepare(config: &Path, rootfs: &Path) -> anyhow::Result<Option<Self>> {
-        let config: MountConfig = toml::from_str(&fs::read_to_string(config)?)?;
-        let Some(init) = config.fat_root_init else {
+        let Some(init) = read_mount_config(config)?.fat_root_init else {
             return Ok(None);
         };
         ensure!(
@@ -140,6 +139,19 @@ impl FatRootFixture {
         qemu.fail_regex.push("FAIL:".into());
         qemu
     }
+}
+
+pub(super) fn has_fat_root(path: &Path) -> anyhow::Result<bool> {
+    Ok(read_mount_config(path)?.fat_root_init.is_some())
+}
+
+fn read_mount_config(path: &Path) -> anyhow::Result<MountConfig> {
+    toml::from_str(&fs::read_to_string(path)?).with_context(|| {
+        format!(
+            "failed to read FAT root configuration in {}",
+            path.display()
+        )
+    })
 }
 
 /// Creates a fresh, sparse writable fixture image.

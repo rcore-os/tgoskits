@@ -1,13 +1,13 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::{
-    arceos,
+    app, arceos,
     arceos::ArceOS,
     axloader,
     axloader::Axloader,
     axvisor,
     axvisor::Axvisor,
-    checks::{ci, clippy, sync_lint},
+    checks::{clippy, sync_lint},
     image, starry,
     starry::Starry,
     support,
@@ -56,8 +56,13 @@ enum Commands {
     },
     /// Generate a target-side AXBT map from a final ELF
     Axbt(axbt::AxbtArgs),
-    /// Run std tests for the configured workspace package whitelist
-    Test(test::std::StdTestArgs),
+    /// Run host tests by default, or discover and run a system suite
+    Test(test::suite::Args),
+    /// Discover and run applications independently of system tests
+    App {
+        #[command(subcommand)]
+        command: app::Command,
+    },
     /// Run statically linked workspace crate tests through qemu-user
     CrossTest(test::cross::CrossTestArgs),
     /// Run kernel axtest targets through QEMU or a remote board
@@ -66,11 +71,6 @@ enum Commands {
     Clippy(ClippyArgs),
     /// Run high-confidence atomic ordering checks for suspicious `Relaxed` synchronization
     SyncLint(SyncLintArgs),
-    /// Run repository CI checks locally
-    Ci {
-        #[command(subcommand)]
-        command: ci::Command,
-    },
     /// Remote board management via ostool-server
     Board {
         #[command(subcommand)]
@@ -108,8 +108,13 @@ pub fn command() -> clap::Command {
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    run_root_cli(cli).await
+    run_with_systems(&[]).await
+}
+
+/// Run the CLI with the workspace's registered system test adapters.
+/// An empty slice leaves only host tests registered.
+pub async fn run_with_systems(systems: &[&str]) -> anyhow::Result<()> {
+    run_root_cli(Cli::parse(), systems).await
 }
 
 /// Like [`run`], but parses from an explicit argument list instead of
@@ -121,19 +126,45 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let cli = Cli::parse_from(args);
-    run_root_cli(cli).await
+    run_root_cli(cli, &[]).await
 }
 
-async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
+async fn run_root_cli(cli: Cli, systems: &[&str]) -> anyhow::Result<()> {
+    match &cli.command {
+        Commands::Arceos {
+            command: arceos::Command::Test(_),
+        } => legacy_suite("arceos"),
+        Commands::Starry {
+            command: starry::Command::Test(args),
+        } if !matches!(args.command, test::normal::starry::TestCommand::Nixos(_)) => {
+            legacy_suite("starry");
+        }
+        Commands::Axvisor {
+            command: axvisor::Command::Test(args),
+        } if !matches!(args.command, axvisor::TestCommand::Uboot(_)) => {
+            legacy_suite("axvisor");
+        }
+        Commands::Starry {
+            command: starry::Command::App(_),
+        } => legacy_app("starry"),
+        Commands::Axvisor {
+            command: axvisor::Command::App(_),
+        } => legacy_app("axvisor"),
+        _ => {}
+    }
     match cli.command {
         Commands::AgentReviewBench { command } => agent_review_bench::execute(command).await,
         Commands::Axbt(args) => axbt::run(args),
-        Commands::Test(args) => test::std::run_std_test_command(&args),
+        Commands::Test(args) => {
+            test::suite::run(args, &crate::context::workspace_root_path()?, systems).await
+        }
+        Commands::App { command } => {
+            app::run(&crate::context::workspace_root_path()?, command).await
+        }
         Commands::CrossTest(args) => test::cross::run(args),
         Commands::Ktest(args) => ktest::run(args).await,
         Commands::Clippy(args) => clippy::run_workspace_clippy_command(&args),
         Commands::SyncLint(args) => sync_lint::run_sync_lint_command(&args),
-        Commands::Ci { command } => ci::run(command),
         Commands::Board { command } => board::execute(command).await,
         Commands::Image(args) => image::run(args).await,
         Commands::Ovmf(args) => support::ovmf::execute(args).await,
@@ -142,6 +173,20 @@ async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Arceos { command } => ArceOS::new()?.execute(command).await,
         Commands::Starry { command } => Starry::new()?.execute(command).await,
     }
+}
+
+fn legacy_suite(os: &str) {
+    eprintln!(
+        "Deprecated `{os} test` compatibility mode; for the full suite use `test qemu --os {os} \
+         --arch <arch>` or `test board --os {os} --board <board>` (add --list for case IDs)"
+    );
+}
+
+fn legacy_app(os: &str) {
+    eprintln!(
+        "Deprecated `{os} app` compatibility mode; use `app qemu --os {os} --arch <arch> --list` \
+         or `app board --os {os} --board <board> --list`"
+    );
 }
 
 #[cfg(test)]

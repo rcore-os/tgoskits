@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Fixed-mode CPU scanout for inherited linear framebuffers"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 rdif-image-core.workspace = true
 ax-raster.workspace = true

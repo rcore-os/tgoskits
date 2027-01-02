@@ -1,0 +1,5 @@
+[target.aarch64]
+inputs = [
+    "../../../../../../apps/arceos/virtio-net-peer",
+    "../../../../../../apps/arceos/build-aarch64-virtio-net-peer.toml",
+]

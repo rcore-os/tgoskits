@@ -170,34 +170,43 @@ impl Axvisor {
             return Ok(());
         }
 
-        println!(
-            "running {} qemu cases for arch: {} (target: {}, cases: {})",
-            source.label(),
-            arch,
-            target,
-            cases.len()
-        );
+        self.execute_qemu_cases(source.label(), &arch, &target, cases, false)
+            .await
+    }
 
-        for case in &cases {
-            crate::axvisor::guest_build::prepare(&mut self.app, &case.case.qemu_config_path)
-                .await?;
+    pub(crate) async fn execute_qemu_cases(
+        &mut self,
+        label: &str,
+        arch: &str,
+        target: &str,
+        cases: Vec<AxvisorQemuCase>,
+        continue_on_failure: bool,
+    ) -> anyhow::Result<()> {
+        let total = cases.len();
+        println!("running {label} qemu cases for arch: {arch} (target: {target}, cases: {total})");
+        let suite_started = Instant::now();
+        let mut summary = test_qemu::QemuTestSummary::default();
+        let cases = self
+            .prepare_qemu_guests(cases, continue_on_failure, &mut summary)
+            .await?;
+        if continue_on_failure && cases.is_empty() {
+            return summary.finish_with_total_detail(label, "case", None);
         }
         let request = self.prepare_request(
-            axvisor_qemu_test_build_args(&arch, None),
+            axvisor_qemu_test_build_args(arch, None),
             None,
             None,
             SnapshotPersistence::Discard,
         )?;
         let request = Self::qemu_test_request(request);
         let cases = self
-            .prepare_qemu_cases(&request, cases)
+            .prepare_qemu_cases(&request, cases, continue_on_failure, &mut summary)
             .await
             .context("failed to load Axvisor qemu test cases")?;
+        if continue_on_failure && cases.is_empty() {
+            return summary.finish_with_total_detail(label, "case", None);
+        }
         self.app.set_debug_mode(request.debug)?;
-
-        let total = cases.len();
-        let suite_started = Instant::now();
-        let mut summary = test_qemu::QemuTestSummary::default();
         let asset_config = axvisor_case_asset_config();
 
         let build_groups = test_qemu::prepare_case_build_groups(&cases, |build_config_path| {
@@ -215,14 +224,18 @@ impl Axvisor {
         // The dashboard bundle depends only on the frontend sources, so build
         // it once for the first group that enables the feature; Phase 2 then
         // packs it into every such case's initramfs.
-        let mut web_ui_dist = None;
+        let mut web_ui_dist = Ok(None);
         for build_group in &build_groups {
             if crate::axvisor::web_ui::enabled(&build_group.cargo.features) {
-                web_ui_dist = crate::axvisor::web_ui::build_dist(
+                match crate::axvisor::web_ui::build_dist(
                     &build_group.cargo.features,
                     &request.axvisor_dir,
                     self.app.target_dir(),
-                )?;
+                ) {
+                    Ok(path) => web_ui_dist = Ok(path),
+                    Err(error) if continue_on_failure => web_ui_dist = Err(error),
+                    Err(error) => return Err(error),
+                }
                 break;
             }
         }
@@ -244,25 +257,29 @@ impl Axvisor {
         // Cargo can reuse output paths for different feature groups; retain
         // each executable until its cases have finished.
         for (index, build_group) in build_groups.iter().enumerate() {
-            let output = self
-                .app
-                .build(
-                    build_group.cargo.clone(),
-                    build_group.request.config_path().map(Path::to_path_buf),
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to build Axvisor qemu test artifact for build group `{}` ({})",
-                        build_group.group.build_group,
-                        build_group.group.build_config_path.display()
+            let result = async {
+                let output = self
+                    .app
+                    .build(
+                        build_group.cargo.clone(),
+                        build_group.request.config_path().map(Path::to_path_buf),
                     )
-                })?;
-            build_artifacts.push(preserve_qemu_build_artifact(
-                output.elf_path(),
-                artifact_directory.path(),
-                index,
-            )?);
+                    .await?;
+                preserve_qemu_build_artifact(output.elf_path(), artifact_directory.path(), index)
+            }
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to build Axvisor qemu test artifact for build group `{}` ({})",
+                    build_group.group.build_group,
+                    build_group.group.build_config_path.display()
+                )
+            });
+            match result {
+                Ok(path) => build_artifacts.push(Ok(path)),
+                Err(error) if continue_on_failure => build_artifacts.push(Err(error)),
+                Err(error) => return Err(error),
+            }
         }
 
         // Phase 2: Run all QEMU tests now that every artifact is available.
@@ -270,24 +287,44 @@ impl Axvisor {
             .iter()
             .map(|build_group| build_group.group.cases.as_slice())
             .collect::<Vec<_>>();
-        let case_artifacts =
+        let mut case_artifacts =
             plan_qemu_case_artifacts(&case_groups, &build_artifacts, |case| case.qemu.to_bin)?;
-        let mut completed = 0;
+        if continue_on_failure {
+            let positions = cases
+                .iter()
+                .enumerate()
+                .map(|(index, case)| (&case.case.case.qemu_config_path, index))
+                .collect::<BTreeMap<_, _>>();
+            case_artifacts.sort_by_key(|item| positions[&item.case.case.case.qemu_config_path]);
+        }
+        let mut completed = total - cases.len();
         for case_artifact in case_artifacts {
             completed += 1;
             let build_group = &build_groups[case_artifact.build_group_index];
             let case = case_artifact.case;
             let case_name = &case.case.case.name;
+            let build_artifact = match case_artifact.build_artifact {
+                Ok(path) => path,
+                Err(error) => {
+                    record_qemu_failure(&mut summary, case_name, error);
+                    continue;
+                }
+            };
+            let web_ui_dist = match &web_ui_dist {
+                Ok(path) => path.as_deref(),
+                Err(error) if crate::axvisor::web_ui::enabled(&build_group.cargo.features) => {
+                    record_qemu_failure(&mut summary, case_name, error);
+                    continue;
+                }
+                Err(_) => None,
+            };
             crate::progress::report(case_name, "running", total);
             println!("[{completed}/{total}] axvisor qemu {case_name}");
 
             let case_started = Instant::now();
             let result = async {
                 self.app
-                    .prepare_elf_artifact(
-                        case_artifact.build_artifact.to_path_buf(),
-                        case_artifact.to_bin,
-                    )
+                    .prepare_elf_artifact(build_artifact.to_path_buf(), case_artifact.to_bin)
                     .await
                     .with_context(|| {
                         format!("failed to activate Axvisor qemu artifact for case `{case_name}`")
@@ -323,15 +360,15 @@ impl Axvisor {
                     self.app.target_dir(),
                 )
                 .await?;
-                let digest = sha256_hex(&std::fs::read(case_artifact.build_artifact)?);
+                let digest = sha256_hex(&std::fs::read(build_artifact)?);
                 println!("Axvisor kernel sha256={digest} case={case_name}");
                 self.run_qemu_case(
                     &case_request,
                     &build_group.cargo,
                     case,
-                    case_artifact.build_artifact,
+                    build_artifact,
                     &asset_config,
-                    web_ui_dist.as_deref(),
+                    web_ui_dist,
                 )
                 .await
             }
@@ -353,57 +390,97 @@ impl Axvisor {
         }
 
         let total_duration = format!("{:.2?}", suite_started.elapsed());
-        summary.finish_with_total_detail(source.label(), "case", Some(total_duration.as_str()))
+        summary.finish_with_total_detail(label, "case", Some(total_duration.as_str()))
+    }
+
+    async fn prepare_qemu_guests(
+        &mut self,
+        cases: Vec<AxvisorQemuCase>,
+        continue_on_failure: bool,
+        summary: &mut test_qemu::QemuTestSummary,
+    ) -> anyhow::Result<Vec<AxvisorQemuCase>> {
+        let mut runnable = Vec::with_capacity(cases.len());
+        for case in cases {
+            let result =
+                crate::axvisor::guest_build::prepare(&mut self.app, &case.case.qemu_config_path)
+                    .await;
+            match result {
+                Ok(()) => runnable.push(case),
+                Err(error) if continue_on_failure => {
+                    record_qemu_failure(summary, &case.case.name, &error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(runnable)
     }
 
     async fn prepare_qemu_cases(
         &mut self,
         request: &ResolvedAxvisorRequest,
         cases: Vec<AxvisorQemuCase>,
+        continue_on_failure: bool,
+        summary: &mut test_qemu::QemuTestSummary,
     ) -> anyhow::Result<Vec<PreparedAxvisorQemuCase>> {
         let mut prepared = Vec::with_capacity(cases.len());
         let mut contexts_by_build_config = BTreeMap::new();
         for case in cases {
-            let (case_request, cargo) = Self::qemu_case_build_context(
-                request,
-                &case.build_config_path,
-                &mut contexts_by_build_config,
-                self.app.workspace_context(),
-            )?;
-            let expanded = crate::axvisor::test::checks::materialize_selected_runtime_checks(
-                &case.case.qemu_config_path,
-                &self.app.target_dir().join("axbuild/runtime-configs"),
-                case.selected_checks.as_deref(),
-            )?;
-            let runtime_path = expanded
-                .as_ref()
-                .map_or(case.case.qemu_config_path.as_path(), |file| file.path());
-            let mut qemu = self
-                .app
-                .read_qemu_config_from_path_for_cargo(&cargo, runtime_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to read Axvisor qemu config for case `{}`",
-                        case.case.display_name
-                    )
-                })?;
-            test_qemu::prepare_host_initramfs(
-                self.app.workspace_root(),
-                self.app.target_dir(),
-                &case.case.case_dir,
-                &request.arch,
-                &mut qemu,
-            )?;
-            prepared.push(PreparedAxvisorQemuCase {
-                case,
-                qemu,
-                request: case_request,
-                cargo,
-            });
+            let name = case.case.name.clone();
+            let result = self
+                .prepare_qemu_case(request, case, &mut contexts_by_build_config)
+                .await;
+            match result {
+                Ok(case) => prepared.push(case),
+                Err(error) if continue_on_failure => record_qemu_failure(summary, &name, &error),
+                Err(error) => return Err(error),
+            }
         }
-
         Ok(prepared)
+    }
+
+    async fn prepare_qemu_case(
+        &mut self,
+        request: &ResolvedAxvisorRequest,
+        case: AxvisorQemuCase,
+        contexts_by_build_config: &mut BTreeMap<PathBuf, (ResolvedAxvisorRequest, Cargo)>,
+    ) -> anyhow::Result<PreparedAxvisorQemuCase> {
+        let (case_request, cargo) = Self::qemu_case_build_context(
+            request,
+            &case.build_config_path,
+            contexts_by_build_config,
+            self.app.workspace_context(),
+        )?;
+        let expanded = crate::axvisor::test::checks::materialize_selected_runtime_checks(
+            &case.case.qemu_config_path,
+            &self.app.target_dir().join("axbuild/runtime-configs"),
+            case.selected_checks.as_deref(),
+        )?;
+        let runtime_path = expanded
+            .as_ref()
+            .map_or(case.case.qemu_config_path.as_path(), |file| file.path());
+        let mut qemu = self
+            .app
+            .read_qemu_config_from_path_for_cargo(&cargo, runtime_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to read Axvisor qemu config for case `{}`",
+                    case.case.display_name
+                )
+            })?;
+        test_qemu::prepare_host_initramfs(
+            self.app.workspace_root(),
+            self.app.target_dir(),
+            &case.case.case_dir,
+            &request.arch,
+            &mut qemu,
+        )?;
+        Ok(PreparedAxvisorQemuCase {
+            case,
+            qemu,
+            request: case_request,
+            cargo,
+        })
     }
 
     fn qemu_case_build_context(
@@ -588,6 +665,15 @@ impl Axvisor {
     }
 }
 
+fn record_qemu_failure(
+    summary: &mut test_qemu::QemuTestSummary,
+    name: &str,
+    error: &anyhow::Error,
+) {
+    eprintln!("failed before boot: {name}: {error:#}");
+    summary.fail_with_detail(name, "not booted".to_string());
+}
+
 fn replay_probe_output(output: &[u8]) -> anyhow::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout
@@ -644,18 +730,18 @@ pub(crate) fn preserve_qemu_build_artifact(
 }
 
 #[derive(Debug)]
-pub(crate) struct QemuCaseArtifact<'case, 'artifact, T> {
+pub(crate) struct QemuCaseArtifact<'case, 'artifact, T, A> {
     pub(crate) build_group_index: usize,
     pub(crate) case: &'case T,
-    pub(crate) build_artifact: &'artifact Path,
+    pub(crate) build_artifact: &'artifact A,
     pub(crate) to_bin: bool,
 }
 
-pub(crate) fn plan_qemu_case_artifacts<'case, 'artifact, T>(
+pub(crate) fn plan_qemu_case_artifacts<'case, 'artifact, T, A>(
     case_groups: &[&[&'case T]],
-    build_artifacts: &'artifact [PathBuf],
+    build_artifacts: &'artifact [A],
     to_bin: impl Fn(&T) -> bool,
-) -> anyhow::Result<Vec<QemuCaseArtifact<'case, 'artifact, T>>> {
+) -> anyhow::Result<Vec<QemuCaseArtifact<'case, 'artifact, T, A>>> {
     anyhow::ensure!(
         case_groups.len() == build_artifacts.len(),
         "Axvisor qemu build-group count ({}) does not match preserved artifact count ({})",

@@ -11,6 +11,9 @@ repository = "https://github.com/arceos-hypervisor/riscv-h"
 keywords = ["riscv", "hypervisor"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 riscv.workspace = true
 bare-metal = "1.0"

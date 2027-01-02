@@ -1,16 +1,16 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, ensure};
 use tempfile::TempDir;
 
-use super::types::{AppOwnedRootfsPreparation, RootfsPreparation, StarryAppCase};
-use crate::{
-    execution::case::copy_file_fast, rootfs::inject, starry::rootfs, support::process::ProcessExt,
+use super::{
+    host_prebuild::HostPrebuild,
+    types::{AppOwnedRootfsPreparation, RootfsPreparation, StarryAppCase},
 };
+use crate::{execution::case::copy_file_fast, rootfs::inject, starry::rootfs};
 
 #[derive(Debug)]
 pub(crate) struct PreparedAppRootfs {
@@ -29,7 +29,7 @@ impl PreparedAppRootfs {
 
 #[derive(Debug)]
 struct DefaultAppRootfsRun {
-    directory: TempDir,
+    directory: RunDirectory,
     rootfs_path: PathBuf,
     staging_root: PathBuf,
     overlay_dir: PathBuf,
@@ -66,14 +66,17 @@ pub(crate) async fn prepare_qemu_app_rootfs(
             )
             .await
         }
-        RootfsPreparation::AppOwned(config) => prepare_app_owned_qemu_rootfs(
-            workspace_root,
-            app,
-            arch,
-            target,
-            configured_rootfs,
-            config,
-        ),
+        RootfsPreparation::AppOwned(config) => {
+            prepare_app_owned_qemu_rootfs(
+                workspace_root,
+                app,
+                arch,
+                target,
+                configured_rootfs,
+                config,
+            )
+            .await
+        }
     }
 }
 
@@ -86,6 +89,14 @@ async fn prepare_default_qemu_app_rootfs(
     configured_rootfs: Option<&Path>,
     min_free_mib: u64,
 ) -> anyhow::Result<PreparedAppRootfs> {
+    let host_prebuild = app
+        .prebuild_path
+        .as_deref()
+        .map(HostPrebuild::check)
+        .transpose()?;
+    let reserve_bytes = min_free_mib
+        .checked_mul(1024 * 1024)
+        .with_context(|| format!("min_free_mib is too large: {min_free_mib}"))?;
     let default_rootfs_path =
         crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
     let rootfs_path = configured_rootfs.unwrap_or(&default_rootfs_path);
@@ -97,8 +108,13 @@ async fn prepare_default_qemu_app_rootfs(
             Some(rootfs_path),
         )
         .await?;
-        rootfs::ensure_apk_region_in_rootfs(rootfs_path)?;
-        return Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()));
+        if !rootfs::app_rootfs_network_needs_update(rootfs_path)? {
+            return Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()));
+        }
+        let run = create_default_app_rootfs_run(workspace_root, app, rootfs_path, rootfs_path)?;
+        rootfs::ensure_image_journal_recovered(&run.rootfs_path)?;
+        rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
+        return Ok(run.finish());
     }
 
     let config = crate::image::config::ImageConfig::read_config(workspace_root, target_dir)?;
@@ -120,31 +136,59 @@ async fn prepare_default_qemu_app_rootfs(
     };
     // Both host prebuilds and guest-only apps need the selected mirror.
     rootfs::prepare_app_rootfs_image(workspace_root, &run.rootfs_path)?;
-    if let Some(prebuild_path) = app.prebuild_path.as_deref() {
+    if let Some(prebuild) = host_prebuild {
         inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
-        reset_dir(&run.staging_root)?;
-        reset_dir(&run.overlay_dir)?;
-
-        Command::new("bash")
-            .arg(prebuild_path)
-            .current_dir(&app.case_dir)
-            .env("STARRY_APP_NAME", &app.name)
-            .env("STARRY_APP_DIR", &app.case_dir)
-            .env("STARRY_WORKSPACE", workspace_root)
-            .env("STARRY_ARCH", arch)
-            .env("STARRY_ROOTFS", &run.rootfs_path)
-            .env("STARRY_STAGING_ROOT", &run.staging_root)
-            .env("STARRY_OVERLAY_DIR", &run.overlay_dir)
-            .exec()
-            .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
-
-        let reserve_bytes = min_free_mib
-            .checked_mul(1024 * 1024)
-            .with_context(|| format!("min_free_mib is too large: {min_free_mib}"))?;
+        run_host_overlay(&prebuild, workspace_root, app, arch, target, &run).await?;
         inject::ensure_overlay_fits(&run.rootfs_path, &run.overlay_dir, reserve_bytes)?;
         inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)?;
     }
     Ok(run.finish())
+}
+
+async fn run_host_overlay(
+    prebuild: &HostPrebuild,
+    workspace_root: &Path,
+    app: &StarryAppCase,
+    arch: &str,
+    target: &str,
+    run: &DefaultAppRootfsRun,
+) -> anyhow::Result<()> {
+    for dir in [
+        &run.staging_root,
+        &run.overlay_dir,
+        &run.directory.path().join("tmp"),
+    ] {
+        fs::create_dir(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    prebuild
+        .run(
+            &app.case_dir,
+            &[
+                ("STARRY_APP_DIR", &app.case_dir),
+                ("STARRY_WORKSPACE", workspace_root),
+                ("STARRY_ROOTFS", &run.rootfs_path),
+                ("STARRY_BASE_ROOTFS", &run.rootfs_path),
+                ("STARRY_STAGING_ROOT", &run.staging_root),
+                ("STARRY_OVERLAY_DIR", &run.overlay_dir),
+                ("TMPDIR", &run.directory.path().join("tmp")),
+            ],
+            &[
+                ("STARRY_APP_NAME", &app.name),
+                ("STARRY_ARCH", arch),
+                ("STARRY_TARGET", target),
+            ],
+        )
+        .await?;
+    ensure_run_image(&run.rootfs_path)?;
+    ensure!(
+        fs::symlink_metadata(&run.overlay_dir)?.is_dir()
+            && fs::read_dir(&run.overlay_dir)?
+                .next()
+                .transpose()?
+                .is_some(),
+        "Starry host prebuild did not produce a private non-empty overlay"
+    );
+    Ok(())
 }
 
 fn create_default_app_rootfs_run(
@@ -153,16 +197,7 @@ fn create_default_app_rootfs_run(
     default_rootfs: &Path,
     configured_rootfs: &Path,
 ) -> anyhow::Result<DefaultAppRootfsRun> {
-    let runs_dir = workspace_root
-        .join("tmp/axbuild/starry-app")
-        .join(&app.name)
-        .join("runs");
-    fs::create_dir_all(&runs_dir)
-        .with_context(|| format!("failed to create {}", runs_dir.display()))?;
-    let directory = tempfile::Builder::new()
-        .prefix("rootfs-")
-        .tempdir_in(&runs_dir)
-        .with_context(|| format!("failed to create a run directory in {}", runs_dir.display()))?;
+    let directory = create_run_directory(workspace_root, app)?;
     let image_name = configured_rootfs.file_name().with_context(|| {
         format!(
             "rootfs path has no file name: {}",
@@ -180,7 +215,7 @@ fn create_default_app_rootfs_run(
     })
 }
 
-fn prepare_app_owned_qemu_rootfs(
+async fn prepare_app_owned_qemu_rootfs(
     workspace_root: &Path,
     app: &StarryAppCase,
     arch: &str,
@@ -194,83 +229,181 @@ fn prepare_app_owned_qemu_rootfs(
         app.name,
         config.target_arch
     );
-    let rootfs_path = configured_rootfs.with_context(|| {
+    let builder = HostPrebuild::check(&config.builder_path)?;
+    let configured_rootfs = configured_rootfs.with_context(|| {
         format!(
             "app-owned rootfs for `{}` requires a managed rootfs drive in its QEMU config",
             app.name
         )
     })?;
-    if let Some(parent) = rootfs_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    let image_name = configured_rootfs
+        .file_name()
+        .context("app-owned rootfs has no file name")?;
+    let directory = create_run_directory(workspace_root, app)?;
+    let image = directory.path().join(image_name);
+    let tmp = directory.path().join("tmp");
+    fs::create_dir(&tmp)?;
+
+    // Explicit Nix reuse preserves the builder's existing manifest validation,
+    // but the published image and its manifest are strictly read-only inputs.
+    if app.name == "nixos"
+        && std::env::var_os("STARRY_NIXOS_REUSE_ROOTFS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        copy_file_fast(configured_rootfs, &image)?;
+        copy_file_fast(&image_manifest(configured_rootfs), &image_manifest(&image))?;
     }
-
-    let mut command = Command::new("bash");
-    command
-        .arg(&config.builder_path)
-        .current_dir(&app.case_dir)
-        .env("STARRY_APP_NAME", &app.name)
-        .env("STARRY_APP_DIR", &app.case_dir)
-        .env("STARRY_WORKSPACE", workspace_root)
-        .env("STARRY_ARCH", arch)
-        .env("STARRY_TARGET", target)
-        .env("STARRY_ROOTFS", rootfs_path);
-    command
-        .exec()
-        .with_context(|| format!("failed to run {}", config.builder_path.display()))?;
-
-    let metadata = fs::metadata(rootfs_path).with_context(|| {
+    builder
+        .run(
+            &app.case_dir,
+            &[
+                ("STARRY_APP_DIR", &app.case_dir),
+                ("STARRY_WORKSPACE", workspace_root),
+                ("STARRY_ROOTFS", &image),
+                ("STARRY_BASE_ROOTFS", &image),
+                ("TMPDIR", &tmp),
+            ],
+            &[
+                ("STARRY_APP_NAME", &app.name),
+                ("STARRY_ARCH", arch),
+                ("STARRY_TARGET", target),
+            ],
+        )
+        .await?;
+    ensure_run_image(&image).with_context(|| {
         format!(
-            "app-owned rootfs builder {} did not publish {}",
+            "app-owned rootfs builder {} did not publish a private non-empty image at {}",
             config.builder_path.display(),
-            rootfs_path.display()
+            image.display()
         )
     })?;
-    ensure!(
-        metadata.is_file() && metadata.len() > 0,
-        "app-owned rootfs builder {} published invalid output {}",
-        config.builder_path.display(),
-        rootfs_path.display()
-    );
-    Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()))
+    Ok(PreparedAppRootfs {
+        path: image,
+        cleanup_dir: Some(directory.keep()),
+    })
 }
 
-fn reset_dir(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
-        fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;
+fn create_run_directory(
+    workspace_root: &Path,
+    app: &StarryAppCase,
+) -> anyhow::Result<RunDirectory> {
+    let runs_dir = workspace_root
+        .join("tmp/axbuild/starry-app")
+        .join(&app.name)
+        .join("runs");
+    fs::create_dir_all(&runs_dir)
+        .with_context(|| format!("failed to create {}", runs_dir.display()))?;
+    tempfile::Builder::new()
+        .prefix("rootfs-")
+        .tempdir_in(&runs_dir)
+        .map(|dir| RunDirectory(Some(dir)))
+        .with_context(|| format!("failed to create a run directory in {}", runs_dir.display()))
+}
+
+#[derive(Debug)]
+struct RunDirectory(Option<TempDir>);
+
+impl RunDirectory {
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("run directory still owned").path()
     }
-    fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().expect("run directory still owned").keep()
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let path = dir.path().to_path_buf();
+            if let Err(error) = dir.close()
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "failed to remove Starry app run directory {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn image_manifest(image: &Path) -> PathBuf {
+    let mut name = image.as_os_str().to_os_string();
+    name.push(".manifest");
+    PathBuf::from(name)
+}
+
+fn ensure_run_image(image: &Path) -> anyhow::Result<()> {
+    let metadata = fs::symlink_metadata(image)?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "invalid private image {}",
+        image.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.nlink() == 1,
+            "run image {} has external hard links",
+            image.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn default_prebuild_runs_use_fresh_rootfs_copies() {
+    #[tokio::test]
+    async fn failed_host_prebuild_leaves_no_artifacts_for_the_next_run() {
         let workspace = tempfile::tempdir().unwrap();
         let source = workspace.path().join("rootfs-aarch64-alpine.img");
         fs::write(&source, b"pristine-rootfs").unwrap();
         let configured = workspace.path().join("rootfs-aarch64-dropbear.img");
         let app = StarryAppCase {
             name: "dropbear".to_string(),
-            kind: super::super::types::StarryAppKind::Qemu,
-            case_dir: workspace.path().join("apps/starry/dropbear"),
+            case_dir: workspace.path().to_path_buf(),
             prebuild_path: Some(workspace.path().join("prebuild.sh")),
-            requires: Vec::new(),
-            benchmark: false,
         };
+        let script = app.prebuild_path.as_deref().unwrap();
+        fs::write(
+            script,
+            r#"set -eu
+printf 'partial image' >"$STARRY_ROOTFS"
+printf 'partial overlay' >"$STARRY_OVERLAY_DIR/payload"
+exit 23
+"#,
+        )
+        .unwrap();
+        let prebuild = HostPrebuild::check(script).unwrap();
 
         let first =
             create_default_app_rootfs_run(workspace.path(), &app, &source, &configured).unwrap();
         let first_dir = first.directory.path().to_path_buf();
-        fs::write(&first.rootfs_path, b"mutated-rootfs").unwrap();
+        let error = run_host_overlay(
+            &prebuild,
+            workspace.path(),
+            &app,
+            "aarch64",
+            "aarch64-unknown-none-softfloat",
+            &first,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("23"));
+        assert_eq!(fs::read(&first.rootfs_path).unwrap(), b"partial image");
+        assert!(first.overlay_dir.join("payload").is_file());
 
         let second =
             create_default_app_rootfs_run(workspace.path(), &app, &source, &configured).unwrap();
         let second_dir = second.directory.path().to_path_buf();
 
         assert_ne!(first.rootfs_path, second.rootfs_path);
+        assert!(!second.overlay_dir.exists());
         assert_eq!(fs::read(&second.rootfs_path).unwrap(), b"pristine-rootfs");
         assert_eq!(fs::read(&source).unwrap(), b"pristine-rootfs");
 

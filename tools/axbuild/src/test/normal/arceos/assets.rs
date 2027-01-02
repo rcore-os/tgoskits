@@ -8,9 +8,31 @@ use anyhow::Context;
 use super::{ARCEOS_C_TEST_GROUP, ARCEOS_RUST_TEST_GROUP, ARCEOS_TEST_SUITE_OS};
 use crate::{
     arceos::ArceOS,
-    context::BuildCliArgs,
+    context::{BuildCliArgs, RequestEnvironment, ResolvedBuildRequest},
     execution::{qemu as qemu_test, suite as test_suite},
 };
+
+/// Resolve an explicit test config against the environment captured for this suite.
+pub(super) fn prepare_test_request(
+    arceos: &ArceOS,
+    cli: BuildCliArgs,
+    qemu_config: Option<PathBuf>,
+    environment: &RequestEnvironment,
+) -> anyhow::Result<ResolvedBuildRequest> {
+    let input = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
+        arceos.app.workspace_root(),
+        cli.config.as_deref(),
+        cli.preset.as_deref(),
+    )?;
+    let (request, _) = arceos.app.prepare_arceos_request_from_input(
+        cli,
+        input,
+        environment.clone(),
+        qemu_config,
+        None,
+    )?;
+    Ok(request)
+}
 
 pub(crate) fn test_build_args(package: &str, target: &str, config: &Path) -> BuildCliArgs {
     BuildCliArgs {

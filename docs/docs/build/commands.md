@@ -40,11 +40,14 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | 命令 | 说明 | 详细文档 |
 |------|------|----------|
 | **代码质量检查** | | |
+| `cargo xtask test qemu`、`test board`、`test check` | 按系统与目标发现、运行、校验 | [测试基础设施](./test_infra) |
 | `cargo xtask test` | workspace std 白名单测试 | [Std 白名单测试](./test) |
 | `cargo xtask cross-test` | 通过 qemu-user 运行静态链接的 workspace crate 测试 | 本节 |
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
 | `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序和第三方锁适配检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask app qemu`、`app board`、`app check` | 按 OS 和目标发现、准备、运行应用 | [应用与测试](./test_infra) |
+| `cargo xtask ci check` | 校验产品目录、自动路由与运行环境 | 本节 |
 | `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
 | **性能基准** | | |
 | `cargo xtask benchmark` | 统一选择并执行 ArceOS、AxVisor、StarryOS 与 Linux 性能基准 | [基准验证](../ci/testing/benchmarks) |
@@ -68,7 +71,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 
 ### 3.1 标准测试
 
-对 `tools/ci/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
+按包内 `[[package.metadata.axbuild.std_test_profiles]]` 声明执行宿主测试。无参数时运行全部已准入的包和组合；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
 
 ```bash
 cargo xtask test
@@ -147,7 +150,7 @@ cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
 
 ### 3.6 本地 CI 检查
 
-`cargo xtask ci test` 读取 `.github/ci/checks/*.toml`，按清单文件名排序，再按清单内的声明顺序，在仓库根目录用 `bash -e -o pipefail` 逐项执行 `command`。首个检查失败后，命令立即停止并返回非零。
+`cargo xtask ci test` 读取 `.github/ci/checks/*.toml`，按清单文件名排序，再按清单内的声明顺序，在仓库根目录用 `bash -e -o pipefail` 逐项执行命令。系统检查由 `check.suite` 生成统一入口，其他检查执行 `command`。首个检查失败后，命令立即停止并返回非零。
 
 省略筛选参数等价于 `--group all`，只运行 `phase` 为 `static`、`test` 或 `starry_apps` 的常规清单。基准检查需要显式指定 `--group benchmarks` 或 `--manifest benchmarks.toml`；夜间检查只能通过 `--manifest` 指定。
 
@@ -349,7 +352,7 @@ ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env
 ```bash
 cargo xtask arceos build --package arceos-helloworld --arch aarch64
 cargo xtask arceos qemu  --package arceos-httpserver
-cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
+cargo xtask test qemu --os arceos --arch riscv64 --case rust/task-yield
 ```
 
 ---
@@ -403,7 +406,7 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 | 子命令 | 用法 | 关键参数 |
 |--------|------|----------|
 | `app list` | `app list [--kind qemu\|board]` | — |
-| `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 跑全部；`--cap` 声明能力 |
+| `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 仅运行已准入且能力匹配的常规项；`--cap` 声明能力 |
 | `app board` | `app board -t <CASE> [--board-config <P>] [-b <T>] [--server <H>] [--port <P>] [--debug] [--linux-stage]` | `-t` 必需 |
 
 **内核模块**（`kmod build`）：
@@ -431,7 +434,7 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 ```bash
 cargo xtask starry build
 cargo xtask starry qemu
-cargo xtask starry test qemu --arch riscv64
+cargo xtask test qemu --os starry --arch riscv64
 cargo xtask starry app qemu --all
 cargo xtask starry perf --format svg
 cargo xtask starry kmod build --all

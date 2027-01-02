@@ -2,7 +2,10 @@ use std::path::Path;
 
 use anyhow::ensure;
 
-use super::{ArgsAppQemu, StarryAppKind, missing_caps, selected_apps};
+use super::{
+    ArgsAppQemu,
+    selection::{require_caps, select_qemu},
+};
 use crate::{
     execution::qemu::QemuTestSummary,
     starry::test::{ArgsTestNixos, supported_cases},
@@ -25,14 +28,12 @@ pub(crate) async fn run_nixos_app(
         }
         return Ok(());
     }
-    for app in selected_apps(workspace, args, StarryAppKind::Qemu)? {
-        let missing = missing_caps(&app, &args.caps);
-        ensure!(
-            missing.is_empty(),
-            "Starry app `{}` is missing required capabilities: {}",
-            app.name,
-            missing.join(", ")
-        );
+    let selection = ArgsAppQemu {
+        arch: Some(arch.to_owned()),
+        ..args.clone()
+    };
+    for entry in select_qemu(workspace, &selection)? {
+        require_caps(&entry, &args.caps)?;
     }
     let selected = if args.all_nixos_cases {
         cases.into_iter().map(|case| case.name).collect()

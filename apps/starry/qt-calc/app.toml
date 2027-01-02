@@ -1,0 +1,4 @@
+automatic = false
+[variants.interactive]
+arch = "x86_64"
+run = "interactive.toml"

@@ -11,6 +11,9 @@ repository = "https://github.com/arceos-hypervisor/axvmconfig"
 description = "A VM configuration library for ArceOS-Hypervisor."
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 default = ["std"]
 std = ["dep:schemars"]

@@ -49,3 +49,24 @@ pub(crate) fn write_test_image_config(workspace_root: &Path) {
     };
     crate::image::config::ImageConfig::write_config(workspace_root, &config).unwrap();
 }
+
+pub(crate) async fn prepare_qemu_app_case(
+    root: &Path,
+    target_dir: &Path,
+    app: &super::StarryAppCase,
+    arch: &str,
+) -> anyhow::Result<super::StarryAppQemuCase> {
+    let mut entries = super::catalog(root)?;
+    let index = entries
+        .iter()
+        .position(|entry| {
+            entry.id == app.name
+                && entry.env == "qemu"
+                && entry.target == arch
+                && entry.variant.is_none()
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing test fixture for {} / {arch}", app.name))?;
+    let entry = entries.remove(index);
+    let case = super::discovery::to_case(root, &entry);
+    super::qemu::prepare_selected_qemu_case(root, target_dir, &case, &entry).await
+}

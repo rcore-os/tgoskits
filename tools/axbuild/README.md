@@ -26,6 +26,7 @@ axbuild 为 xtask 提供构建、运行、测试、镜像与静态检查能力�
 | --- | --- |
 | `cli` | 参数解析与命令分派，导出 `run`、`run_from` |
 | `execution` | 用例资产、公共构建、QEMU、板卡、HTTP和计时 |
+| `test/suite` | 目标发现、策略、计划和执行，CI 绑定由上层 `tg-xtask` 校验 |
 | `test/normal` | ArceOS、Starry和AxVisor测试编排 |
 | `test/ktest` | Cargo目标发现、axtest计划、运行与完成契约 |
 | `test/ota` | Axloader宿主检查与OTA场景 |
@@ -64,7 +65,14 @@ qemu_suite = "normal/suite.toml"
 
 ### 3.3 计划与诊断
 
-计划的 `cargo_features`、`build_environment`、`cargo_configuration` 来自最终解析结果；`build_identity` 对映射顺序不敏感，同时区分影响构建的配置变化。CPU单项别名及drivers成员选择继续可用。
+仓库入口按目标选取整套。`--portable` 显式收窄到通用 QEMU 环境。应用需要显式启动，查询与运行共用发现结果。`test check` 和 `app check` 不依赖 CI 清单；`ci check` 由仓库适配层校验自动路由与机器能力。
+
+```sh
+cargo xtask test qemu --os arceos --arch x86_64 --portable --plan
+cargo xtask app qemu --os starry --arch riscv64 --app git --plan
+```
+
+下面保留旧 OS 专有诊断方式。兼容入口计划的 `cargo_features`、`build_environment`、`cargo_configuration` 来自最终解析结果；`build_identity` 对映射顺序不敏感，同时区分影响构建的配置变化。CPU单项别名及drivers成员选择继续可用。
 
 ```sh
 cargo xtask arceos test qemu --arch riscv64 --test-group cpu --plan

@@ -10,19 +10,16 @@ use super::{
     ARCEOS_RUST_TEST_PACKAGE,
     args::ArgsTestQemu,
     assets::{
-        arceos_rust_test_dir, arceos_test_root, build_config_path, legacy_test_group,
-        qemu_config_path, qemu_test_group_dir, read_manifest_package_name,
+        arceos_test_root, build_config_path, legacy_test_group, qemu_config_path,
+        qemu_test_group_dir, read_manifest_package_name,
     },
     rust_suite::rust_qemu_features_for_run,
     types::{ArceosQemuCase, QemuTestFlow},
 };
-use crate::{
-    arceos::ArceOS,
-    execution::{case::TestQemuCase, qemu as qemu_test, suite as test_suite},
-};
+use crate::execution::{case::TestQemuCase, qemu as qemu_test, suite as test_suite};
 
 pub(crate) fn discover_rust_qemu_cases(
-    arceos: &ArceOS,
+    root: &Path,
     arch: &str,
     target: &str,
     selected_case: Option<&str>,
@@ -36,13 +33,12 @@ pub(crate) fn discover_rust_qemu_cases(
     {
         bail!("ArceOS test {feature} does not support {arch}");
     }
-    let root = arceos_rust_test_dir(arceos);
     profiles
         .into_iter()
         .filter(|feature| super::rust_qemu_feature_supports_arch(catalog, feature, arch))
         .map(|profile| {
             let mut case = load_arceos_test_suit_qemu_case(
-                &root,
+                root,
                 arch,
                 target,
                 if root
@@ -89,6 +85,37 @@ pub(crate) fn discover_qemu_cases_in_dir_allow_empty(
         .into_iter()
         .map(load_rust_qemu_case)
         .collect::<anyhow::Result<Vec<_>>>()
+}
+
+/// A directory may itself be a wrapper instead of containing wrapper directories.
+pub(super) fn discover_catalog_directory(
+    dir: &Path,
+    arch: &str,
+    target: &str,
+    group: &str,
+) -> anyhow::Result<Vec<ArceosQemuCase>> {
+    let mut wrapper = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with("build-") && name.ends_with(".toml"))
+        {
+            wrapper = true;
+            break;
+        }
+    }
+    if !wrapper {
+        return discover_qemu_cases_in_dir_allow_empty(dir, arch, target, None, group);
+    }
+    let parent = dir.parent().expect("test group has a parent");
+    qemu_test::discover_qemu_cases_allow_empty(parent, arch, target, None, "ArceOS", group)?
+        .into_iter()
+        .filter(|case| case.build_config_path.parent() == Some(dir))
+        .map(load_rust_qemu_case)
+        .collect()
 }
 
 fn load_rust_qemu_case(case: qemu_test::DiscoveredQemuCase) -> anyhow::Result<ArceosQemuCase> {
@@ -231,8 +258,15 @@ pub(crate) fn selected_qemu_test_groups(
         bail!("ArceOS directory-style axtest discovery was removed; use `cargo xtask ktest qemu`");
     }
 
-    let mut groups = qemu_group_names(workspace_root, args.test_group.as_deref())?;
-    if let Some(name) = &args.test_group {
+    qemu_test_groups(workspace_root, args.test_group.as_deref())
+}
+
+pub(super) fn qemu_test_groups(
+    workspace_root: &Path,
+    selected: Option<&str>,
+) -> anyhow::Result<Vec<QemuTestFlow>> {
+    let mut groups = qemu_group_names(workspace_root, selected)?;
+    if let Some(name) = selected {
         if !groups.contains(name) {
             let supported = groups.iter().map(String::as_str).collect::<Vec<_>>();
             let supported = if supported.is_empty() {
@@ -242,7 +276,7 @@ pub(crate) fn selected_qemu_test_groups(
             };
             bail!("unsupported ArceOS qemu test group `{name}`; supported groups are: {supported}");
         }
-        return Ok(vec![qemu_flow(workspace_root, name.clone())]);
+        return Ok(vec![qemu_flow(workspace_root, name.to_owned())]);
     }
 
     let mut flows = Vec::new();

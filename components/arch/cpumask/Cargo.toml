@@ -9,6 +9,9 @@ keywords = ["arceos", "cpu-affinity", "cpumask"]
 categories = ["os", "no-std"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bitmaps.workspace = true
 

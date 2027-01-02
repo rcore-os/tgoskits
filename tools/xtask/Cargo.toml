@@ -7,6 +7,9 @@ publish = false
 repository.workspace = true
 version = "0.5.11"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [target.'cfg(any(windows, unix))'.dependencies]
 anyhow = { workspace = true }
 axbuild.workspace = true

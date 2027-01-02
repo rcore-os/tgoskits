@@ -6,6 +6,9 @@ publish = false
 license.workspace = true
 repository.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 
 [dev-dependencies]

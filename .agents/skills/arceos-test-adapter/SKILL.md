@@ -77,7 +77,7 @@ ArceOS Rust 构建默认使用标准库和 musl PIE。验证 `uspace` 时，内�
 
 ## CPU 契约用例的 CI 归属
 
-`tests/system/arceos/qemu/cpu` 通过 `cargo xtask arceos test qemu --arch <arch> --test-group cpu` 运行，并在 `.github/ci/checks/arceos.toml` 以 `group = "cpu"` 注册。不指定组的本地入口仍发现所有组；CI 普通 runner 显式选择 Rust/C，CPU 组单独使用满足硬件要求的 runner，避免普通 x86 runner 误跑 VMX。x86 CPU 组包含 VMX，必须使用 Intel KVM runner；LoongArch 客体进入使用 LVZ 镜像 runner。针对单个变体的测试路径通过 CI 规划器保留准确的 `--test-case`，不能降级为只跑默认 Rust 组。
+整套使用 `cargo xtask test qemu --os arceos --arch <arch>`，新增成员按目录或 suite 声明接入，使用 `cargo xtask test check` 和 `--plan` 核对产品输入、变体及批次，使用 `cargo xtask ci check` 核对 CI 归属。Rust 精确成员的复跑用所属 `suite-policy.toml` 的 `[[member."<公开 ID>".rerun]]` 声明架构、变体和宿主 CPU affinity，不影响默认运行。`tests/system/arceos/qemu/cpu/suite-policy.toml` 按目标声明 `resource = "cpu"`，x86_64 需要 Intel VMX、LoongArch 需要 LVZ；CI 调度资源而非手写 cases。单测按 `--case <ID>`，专用资源按 `--resource cpu` 选择。旧命令仅作诊断。
 
 OrangePi以`arceos-board`注册`kernel`、`pmu-user`两个批次，kernel包含PMU、IPI、cpufreq；保持板卡runner，单项诊断不重复加入默认CI。调整这些规则时，运行 `test_ci_plan.py` 的 CPU QEMU 与板卡路由回归；脚本要求 Python 3.11 以上，系统 Python 3.10 时可用 `uv run --python 3.13 --no-project python3 -m unittest discover -s tools/ci -p 'test_ci_*.py'`。
 

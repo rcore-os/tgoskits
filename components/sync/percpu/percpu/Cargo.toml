@@ -10,6 +10,10 @@ keywords = ["arceos", "percpu"]
 categories = ["development-tools::procedural-macro-helpers", "no-std"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 smp = []
 # Allocate process-lifetime dynamic CPU areas for host-side tests.

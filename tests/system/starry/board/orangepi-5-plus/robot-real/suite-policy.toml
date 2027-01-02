@@ -1,0 +1,4 @@
+[defaults]
+resource = "robot-real"
+tier = "nightly"
+requires = ["robot-uart6"]

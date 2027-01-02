@@ -1,0 +1,6 @@
+[defaults]
+resource = "robot-virtual"
+
+[member."board-orangepi-5-plus/uvc-v4l2"]
+# Verified after the virtual workflow, including camera ownership reacquisition.
+shared_boot = true

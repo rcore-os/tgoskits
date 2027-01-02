@@ -62,7 +62,7 @@ Rust guard 可以跨线程转移，因此这里沿用的是独占访问和资源
 并不照搬 Linux mutex 的任务绑定规则。
 
 宿主验证：`cargo test -p rdrive --features host-test`。标准测试 runner 已通过
-`tools/ci/std_crates.csv` 和 axbuild 的 `host-test` profile 收录 rdrive。
+rdrive 在自身 `Cargo.toml` 的 `std_test_profiles` 中声明 `host-test` 组合。
 借用和投影用例位于 `src/lock.rs`，OSAL 回调用例位于 `src/osal.rs`，
 均通过当前项目的 Cargo 单元测试布局发现执行。
 

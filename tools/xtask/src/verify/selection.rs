@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn global_inputs_include_verification_infrastructure() {
         assert!(is_global_verification_input("Cargo.lock"));
-        assert!(is_global_verification_input("tools/ci/std_crates.csv"));
+        assert!(is_global_verification_input("tools/ci/ci_impact.py"));
         assert!(is_global_verification_input(
             "tools/xtask/src/verify/mod.rs"
         ));

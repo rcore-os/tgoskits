@@ -9,6 +9,9 @@ name = "rd-net"
 repository.workspace = true
 version = "0.3.3"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api = { workspace = true, features = ["pool"] }
 futures = { version = "0.3", default-features = false, features = ["alloc"] }

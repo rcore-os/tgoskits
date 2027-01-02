@@ -140,7 +140,8 @@ def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
 
     def is_variant_file(relative: Path) -> bool:
         return (
-            relative.name == "README.md"
+            relative == Path("app.toml")  # Local scheduling, not a guest payload.
+            or relative.name == "README.md"
             or relative.name.startswith("RESULTS-")
             or (relative.name.startswith("qemu-") and relative.suffix == ".toml")
         )

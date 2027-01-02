@@ -9,6 +9,9 @@ description = "Motorcomm YT6801 Ethernet controller with owned DMA queues"
 categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["ethernet", "motorcomm", "yt6801", "driver"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api.workspace = true
 log.workspace = true

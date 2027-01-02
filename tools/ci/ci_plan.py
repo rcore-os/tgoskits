@@ -20,6 +20,7 @@ from ci_impact import (
     ARCH_TARGETS,
     CiImpact,
     ImpactError,
+    SystemSince,
     analyze_pull_request,
     load_workspace_package_roots,
     render_summary,
@@ -28,18 +29,24 @@ from ci_impact import (
 from ci_runner_profiles import (
     GLOBAL_DEFAULT_RUNNER,
     RunnerProfileError,
+    is_board_runner,
     load_runner_profiles,
 )
 from ci_suite import (
-    ARCEOS_GENERIC_QEMU_GROUPS,
+    KTEST_SUITE_FIELDS,
+    KTEST_SUITE_KINDS,
     SUITE_FIELDS,
     SUPPORTED_SUITE_KINDS,
+    SYSTEM_SUITE_FIELDS,
     SuiteRouteError,
     SuiteSelection,
     check_matches_input,
+    is_system_suite,
     resolve_suite_selections,
     validate_suite_catalog,
 )
+from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
+from ci_system_routes import SystemRoute
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_REPOSITORY = "rcore-os/tgoskits"
@@ -103,6 +110,8 @@ SUPPORTED_IMPACT_TARGETS = {
     for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
 }
 CHECK_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+ENV_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SYSTEM_CATALOG_CHECK_ID = "check-system-test-catalog"
 TOP_LEVEL_FIELDS = {
     "schema_version",
     "phase",
@@ -118,6 +127,7 @@ CHECK_FIELDS = {
     "group",
     "runner",
     "command",
+    "env",
     "required_base_branch",
     "fetch_depth",
     "timeout_minutes",
@@ -138,8 +148,8 @@ CHECK_FIELDS = {
     "pull_request_command",
     "suite",
 }
-REQUIRED_CHECK_FIELDS = {"id", "name", "command"}
-DEFAULTABLE_CHECK_FIELDS = CHECK_FIELDS - REQUIRED_CHECK_FIELDS - {"suite"}
+REQUIRED_CHECK_FIELDS = {"id", "name"}
+DEFAULTABLE_CHECK_FIELDS = CHECK_FIELDS - REQUIRED_CHECK_FIELDS - {"command", "suite"}
 BOOLEAN_CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
@@ -192,6 +202,18 @@ def load_catalog(
     *,
     workspace_packages: Mapping[str, Path] | None = None,
 ) -> list[dict[str, Any]]:
+    checks = load_check_documents(manifests)
+    _validate_artifact_contract(checks)
+    _validate_impact_contract(checks, workspace_packages)
+    try:
+        validate_suite_catalog(WORKSPACE_ROOT, checks)
+    except SuiteRouteError as error:
+        raise PlanError(str(error)) from error
+    return checks
+
+
+def load_check_documents(manifests: Iterable[Path]) -> list[dict[str, Any]]:
+    """Parse and normalize the shared documents without loading product sources."""
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     runner_profiles = _load_runner_profiles(RUNNER_PROFILES_MANIFEST)
@@ -229,6 +251,7 @@ def load_catalog(
                 location,
                 runner_profiles,
                 default_runner,
+                phase,
             )
             check_id = check["id"]
             if check_id in seen_ids:
@@ -237,6 +260,7 @@ def load_catalog(
             check["phase"] = phase
             # A shared manifest can route checks to different matrix groups.
             check["group"] = check.get("group", group)
+            check["manifest_group"] = group
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
                 _validate_benchmark_command(check, location)
@@ -247,12 +271,6 @@ def load_catalog(
                 check["nightly_only"] = True
             checks.append(check)
 
-    _validate_artifact_contract(checks)
-    _validate_impact_contract(checks, workspace_packages)
-    try:
-        validate_suite_catalog(WORKSPACE_ROOT, checks)
-    except SuiteRouteError as error:
-        raise PlanError(str(error)) from error
     return checks
 
 
@@ -272,15 +290,23 @@ def _build_main_plan(
         and context.impact.test_suite_paths
     )
     if suite_only:
-        test_rows = _plan_suite_rows(checks, context)
-        # A PR changing only nightly scenarios still receives static checks.
-        static_rows = [] if test_rows else _plan_phase(checks, "static", context)
-        # Suite selection must also honor explicit Workspace path dependencies.
-        path_checks = [
+        scoped_checks = [
             check for check in checks
-            if check["group"] == "Workspace" and check.get("impact_paths")
+            if check["id"] == SYSTEM_CATALOG_CHECK_ID
+            or check.get("impact_paths")
+            or any(is_system_suite(check, suite) for suite in check.get("suite", ()))
         ]
-        test_rows.extend(_plan_phase(path_checks, "test", context))
+        impact_rows = _plan_phase(scoped_checks, "test", context)
+        suite_rows = _plan_suite_rows(checks, context, {row["id"] for row in impact_rows})
+        test_rows = impact_rows + suite_rows
+        # Keep Preflight for nightly-only edits and whenever a selected test
+        # needs its xtask binary artifact.
+        static_rows = []
+        if (
+            not any(row["group"] != "Workspace" for row in test_rows)
+            or any(row["download_xtask_bin_artifact"] for row in test_rows)
+        ):
+            static_rows = _plan_phase(checks, "static", context)
     else:
         static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
@@ -347,43 +373,53 @@ def build_starry_apps_plan(
 def _select_starry_apps(
     rows: list[dict[str, Any]], apps: tuple[str, ...], arches: tuple[str, ...]
 ) -> list[dict[str, Any]]:
+    # Preserve the entire runner/container binding of specialized commands.
+    # They are never extras to append to a different explicitly selected app.
     templates = {}
+    dedicated: dict[str, dict[str, dict[str, Any]]] = {}
+    independent = []
+    targets = {}
     for row in rows:
-        command = shlex.split(row["command"])
-        if command[:5] == ["cargo", "xtask", "starry", "app", "qemu"] and "--all" in command:
-            templates[command[command.index("--arch") + 1]] = row
+        target = _starry_app_target(row)
+        if target is None:
+            independent.append(row)
+            continue
+        arch, name = target
+        slots = templates if name is None else dedicated.setdefault(name, {})
+        if arch in slots:
+            raise PlanError(f"Duplicate Starry app route for {name or '--all'} on {arch}")
+        slots[arch] = row
+        targets[row["id"]] = arch
+
     unknown = set(arches) - templates.keys()
     if unknown:
         raise PlanError(f"Unknown Starry app architectures: {sorted(unknown)}")
     selected_arches = arches or tuple(templates)
-    nixos_rows = [row for row in rows if "starry app qemu -t nixos " in row["command"]]
     if not apps:
         return [
             row for row in rows
-            if (row not in templates.values() or row in [templates[arch] for arch in selected_arches])
-            and (row not in nixos_rows or "x86_64" in selected_arches)
+            if row["id"] not in targets or targets[row["id"]] in selected_arches
         ]
 
     selected = []
     app_root = WORKSPACE_ROOT / "apps/starry"
     for index, app in enumerate(dict.fromkeys(apps)):
-        if app == "nixos":
-            if not nixos_rows or "x86_64" not in selected_arches or (arches and set(arches) != {"x86_64"}):
-                raise PlanError("The NixOS application requires x86_64")
-            selected.extend(nixos_rows)
-            continue
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", app) or any(
             part in {".", ".."} for part in app.split("/")
         ):
             raise PlanError(f"Invalid Starry app name: {app!r}")
+        if app in dedicated:
+            supported = [arch for arch in selected_arches if arch in dedicated[app]]
+            if not supported or (arches and len(supported) != len(selected_arches)):
+                raise PlanError(f"No dedicated Starry app route for {app!r} on {selected_arches}")
+            selected.extend(dedicated[app][arch] for arch in supported)
+            continue
         case = app_root / app
         if not case.is_dir() or not case.resolve().is_relative_to(app_root.resolve()):
             raise PlanError(f"Unknown Starry app: {app}")
-        configs = list(case.glob("qemu-*.toml"))
-        default_config = (case / "prebuild.sh").is_file() and not configs and not (
-            (case / "init.sh").is_file() and list(case.glob("board-*.toml"))
-        )
-        supported = [arch for arch in selected_arches if default_config or (case / f"qemu-{arch}.toml").is_file()]
+        # Manual matrix expansion only intersects declared targets. Eligibility,
+        # capabilities and preparation are resolved once by the app runner.
+        supported = [arch for arch in selected_arches if (case / f"qemu-{arch}.toml").is_file()]
         if not supported or (arches and len(supported) != len(selected_arches)):
             raise PlanError(f"Starry app {app!r} does not support the selected architectures: {list(selected_arches)}")
         for arch in supported:
@@ -391,12 +427,30 @@ def _select_starry_apps(
             row.update(
                 id=f"{row['id']}-app-{index}",
                 name=f"QEMU {arch} · {app}",
-                command=shlex.join(["cargo", "xtask", "starry", "app", "qemu", "-t", app, "--arch", arch]),
+                command=shlex.join(["cargo", "xtask", "app", "qemu", "--os", "starry", "--app", app, "--arch", arch]),
             )
             selected.append(row)
-    # Full Clippy remains an explicit, independent manual option.
-    selected.extend(row for row in rows if row not in templates.values() and row not in nixos_rows)
-    return selected
+    return selected + independent
+
+
+def _starry_app_target(row: dict[str, Any]) -> tuple[str, str | None] | None:
+    # A dedicated runner may wrap the invocation in a multi-line container script.
+    prefix = "cargo xtask app qemu "
+    invocations = [
+        line.strip() for line in row["command"].splitlines()
+        if line.strip().startswith(prefix)
+    ]
+    if not invocations:
+        return None
+    if len(invocations) != 1:
+        raise PlanError(f"Ambiguous app command in {row['id']}")
+    try:
+        args = shlex.split(invocations[0])
+        if args[args.index("--os") + 1] != "starry" or ("--all" in args) == ("--app" in args):
+            raise ValueError("expected --os starry and one of --app or --all")
+        return args[args.index("--arch") + 1], None if "--all" in args else args[args.index("--app") + 1]
+    except (ValueError, IndexError) as error:
+        raise PlanError(f"Invalid app route in {row['id']}: {error}") from error
 
 
 def build_axvisor_nightly_plan(context: PlanContext) -> dict[str, Any]:
@@ -496,6 +550,7 @@ def _validate_check(
     location: str,
     runner_profiles: dict[str, dict[str, Any]] | None = None,
     default_runner: str = GLOBAL_DEFAULT_RUNNER,
+    phase: str = "test",
 ) -> dict[str, Any]:
     if not isinstance(raw_check, dict):
         raise PlanError(f"{location} check entry must be a table")
@@ -517,6 +572,8 @@ def _validate_check(
     check.update(profiles[runner])
     check["runner"] = runner
     for field in ("id", "name", "command"):
+        if field not in check:
+            continue
         if not isinstance(check[field], str) or not check[field].strip():
             raise PlanError(f"{location} field '{field}' must be a non-empty string")
     check["name"] = check["name"].strip()
@@ -637,7 +694,31 @@ def _validate_check(
 
     suite = check.get("suite")
     if suite is not None:
-        _validate_suite_registrations(suite, location)
+        _validate_suite_registrations(suite, phase, location)
+    system = [item for item in suite or () if is_system_suite({"phase": phase}, item)]
+    if system:
+        if len(system) != len(suite):
+            raise PlanError(f"{location} cannot mix system and non-system suites")
+        if "command" in check or pull_request_command is not None:
+            raise PlanError(f"{location} system suite cannot declare a command override")
+        board_runner = is_board_runner(check)
+        if any(item["kind"].endswith("-board") != board_runner for item in system):
+            raise PlanError(
+                f"{location} physical board runners and board system suites must be paired"
+            )
+        if board_runner and check.get("fallback_environment"):
+            raise PlanError(f"{location} board system suite cannot fall back to a hosted VM")
+    elif "command" not in check:
+        raise PlanError(f"{location} must declare a command or system suites")
+
+    env = check.get("env", {})
+    if not isinstance(env, dict) or any(
+        ENV_NAME_PATTERN.fullmatch(key) is None
+        or not isinstance(value, str)
+        or "\0" in value
+        for key, value in env.items()
+    ):
+        raise PlanError(f"{location} env must map environment names to strings")
 
     return check
 
@@ -673,32 +754,32 @@ def _load_runner_profiles(manifest: Path) -> dict[str, dict[str, Any]]:
         raise PlanError(str(error)) from error
 
 
-def _validate_suite_registrations(suite: Any, location: str) -> None:
+def _validate_suite_registrations(suite: Any, phase: str, location: str) -> None:
     if not isinstance(suite, list) or not suite:
         raise PlanError(f"{location} suite must be a non-empty table array")
+    system_groups = set()
     for index, registration in enumerate(suite, start=1):
         suite_location = f"{location} suite {index}"
         if not isinstance(registration, dict):
             raise PlanError(f"{suite_location} must be a table")
-        unknown_fields = set(registration) - SUITE_FIELDS
+        kind = registration.get("kind")
+        if not isinstance(kind, str) or kind not in SUPPORTED_SUITE_KINDS:
+            raise PlanError(f"{suite_location} has an unsupported kind")
+        system = is_system_suite({"phase": phase}, registration)
+        fields = SYSTEM_SUITE_FIELDS if system else SUITE_FIELDS
+        if kind in KTEST_SUITE_KINDS:
+            if phase != "benchmark":
+                raise PlanError(f"{suite_location} ktest kind is only for benchmarks")
+            fields = KTEST_SUITE_FIELDS
+        unknown_fields = set(registration) - fields
         if unknown_fields:
             raise PlanError(
                 f"{suite_location} has unknown fields: {sorted(unknown_fields)}"
             )
-        kind = registration.get("kind")
-        if kind not in SUPPORTED_SUITE_KINDS:
-            raise PlanError(f"{suite_location} has an unsupported kind")
-        group = registration.get("group")
-        if group is not None and (
-            kind != "arceos-qemu"
-            or not isinstance(group, str)
-            or group not in ARCEOS_GENERIC_QEMU_GROUPS
-        ):
-            raise PlanError(f"{suite_location} has unsupported ArceOS group")
         is_qemu = kind.endswith("-qemu")
         arch = registration.get("arch")
         board = registration.get("board")
-        if is_qemu and arch not in ARCH_TARGETS:
+        if is_qemu and (not isinstance(arch, str) or arch not in ARCH_TARGETS):
             raise PlanError(f"{suite_location} must declare a supported arch")
         if not is_qemu and (not isinstance(board, str) or not board):
             raise PlanError(f"{suite_location} must declare a non-empty board")
@@ -706,6 +787,19 @@ def _validate_suite_registrations(suite: Any, location: str) -> None:
             raise PlanError(f"{suite_location} qemu registration cannot declare board")
         if not is_qemu and arch is not None:
             raise PlanError(f"{suite_location} board registration cannot declare arch")
+        if system:
+            if phase not in {"test", "nightly"}:
+                raise PlanError(f"{suite_location} system suite requires a test or nightly manifest")
+            resource = registration.get("resource", "default")
+            if not isinstance(resource, str) or CHECK_ID_PATTERN.fullmatch(resource) is None:
+                raise PlanError(f"{suite_location} must use a kebab-case resource")
+            expected_tier = "nightly" if phase == "nightly" else None
+            if registration.get("tier") != expected_tier:
+                raise PlanError(f"{suite_location} tier must match the manifest phase")
+            key = SystemRoute.from_registration(registration)
+            if key in system_groups:
+                raise PlanError(f"{suite_location} duplicates a system group")
+            system_groups.add(key)
         cases = registration.get("cases")
         if cases is not None:
             _validate_string_array(cases, "cases", suite_location)
@@ -841,7 +935,8 @@ def _plan_suite_rows(
     suite_paths = tuple(
         path
         for path in impact.test_suite_paths
-        if test_suite_os(Path(path)) not in impact.affected_oses
+        if system_suite_os(Path(path)) is None
+        and test_suite_os(Path(path)) not in impact.affected_oses
     )
     if not suite_paths:
         return []
@@ -885,7 +980,7 @@ def _normalize_suite_selection(
     # already contain their own prerequisites, so the normalized command is kept
     # as-is instead of being replaced or concatenated with the selection.
     if not _incremental_command_override(template, context):
-        row["command"] = selection.command
+        row["command"] = _with_check_env(template, selection.command)
     row.update(
         {
             "id": selection.row_id,
@@ -991,6 +1086,27 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     ):
         return True
 
+    routes = [
+        suite["kind"].split("-", maxsplit=1)
+        for suite in check.get("suite", ())
+        if is_system_suite(check, suite)
+    ]
+    if routes:
+        # A verified, modification-only diff in one environment cannot
+        # require a different runner. Shared roots and renames stay broad.
+        since = impact.system_since
+        if since is not None:
+            root = SYSTEM_SUITE_ROOTS[since.os_name]
+            for env in ("qemu", "board"):
+                if all(Path(p).is_relative_to(root / env) for p in impact.changed_paths):
+                    return any(os == since.os_name and kind == env for os, kind in routes)
+        system_oses = {os for os, _ in routes}
+        # Some checks run a second OS or consume it as a guest. An edit to
+        # either system tree must not bypass the combined check.
+        system_oses.update(target.partition(":")[0] for target in impact_targets)
+        if any(system_suite_os(Path(path)) in system_oses for path in impact.test_suite_paths):
+            return True
+
     if any(
         target.partition(":")[0] in impact.affected_oses for target in impact_targets
     ):
@@ -1045,7 +1161,8 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         runs_on = ["ubuntu-latest"]
         environment = check["fallback_environment"]
 
-    fetch_depth = str(check.get("fetch_depth", "1"))
+    system_since = _system_since_for_check(check, context)
+    fetch_depth = str(check.get("fetch_depth", "incremental" if system_since else "1"))
     if fetch_depth == "full":
         fetch_depth = "2" if "self-hosted" in runs_on and not fallback else "0"
     elif fetch_depth == "incremental":
@@ -1062,10 +1179,7 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
     if fallback and check["phase"] == "test":
         download_xtask = True
 
-    command = check["command"]
-    pull_request_command = _incremental_command_override(check, context)
-    if pull_request_command:
-        command = pull_request_command
+    command = _check_command(check, context, system_since)
 
     return {
         "id": check["id"],
@@ -1074,7 +1188,7 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "runs_on": runs_on,
         "allow_fork_pull_request": check.get("allow_fork_pull_request", False),
         "container_image": container_image,
-        "command": command.strip(),
+        "command": _with_check_env(check, command),
         "cache_key": check.get("cache_key", ""),
         "node_version": check.get("node_version", ""),
         "resource_group": "" if fallback else check.get("resource_group", ""),
@@ -1095,6 +1209,71 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "xtask_bin_artifact_name": check.get("xtask_bin_artifact_name", "tg-xtask-bin"),
         "source": check["source"],
     }
+
+
+def _system_since_for_check(check: dict[str, Any], context: PlanContext) -> SystemSince | None:
+    if not context.uses_change_verification or context.impact is None or context.impact.full:
+        return None
+    since = context.impact.system_since
+    if since is not None and any(
+        is_system_suite(check, suite) and suite["kind"].startswith(f"{since.os_name}-")
+        for suite in check.get("suite", ())
+    ):
+        return since
+    return None
+
+
+def _check_command(
+    check: dict[str, Any], context: PlanContext | None, system_since: SystemSince | None = None
+) -> str:
+    override = _incremental_command_override(check, context) if context is not None else None
+    if override is not None:
+        return override
+    if "command" in check:
+        return check["command"]
+    groups = [
+        _system_suite_command(suite, system_since, explicit_tier=context is None)
+        for suite in check["suite"]
+    ]
+    if len(groups) == 1:
+        return groups[0]
+    # This script runs under bash -e. Accumulate independent group failures
+    # instead of exiting before the remaining groups can run.
+    lines = ["status=0"]
+    for command in groups:
+        label = shlex.quote(command)
+        lines.extend((
+            f"echo {shlex.quote(f'==> {command}')}",
+            f"{command} || {{ code=$?; printf '::error::System group failed (exit %s): %s\\n' "
+            f"\"$code\" {label}; status=1; }}",
+        ))
+    return "\n".join([*lines, 'exit "$status"'])
+
+
+def _system_suite_command(
+    suite: dict[str, Any], since: SystemSince | None, *, explicit_tier: bool = False
+) -> str:
+    route = SystemRoute.from_registration(suite)
+    target_flag = "--arch" if route.env == "qemu" else "--board"
+    args = [
+        "cargo", "xtask", "test", route.env, "--os", route.os,
+        target_flag, route.target, "--resource", route.resource,
+    ]
+    if explicit_tier or "tier" in suite:
+        args.extend(("--tier", route.tier))
+    # Rust owns case matching and broadens selection if the runner cannot
+    # diff this commit, or if a changed file is shared or lacks an owner.
+    if since is not None and since.os_name == route.os:
+        args.extend(("--since", since.base_commit))
+    return shlex.join(args)
+
+
+def _with_check_env(check: dict[str, Any], command: str) -> str:
+    exports = [
+        f"export {key}={shlex.quote(value)}"
+        for key, value in sorted(check.get("env", {}).items())
+    ]
+    return "\n".join([*exports, command.strip()])
 
 
 def _matrix_rows(outputs: dict[str, Any]) -> list[dict[str, Any]]:

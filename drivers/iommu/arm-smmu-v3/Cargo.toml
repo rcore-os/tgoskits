@@ -9,5 +9,8 @@ name = "arm-smmu-v3"
 repository.workspace = true
 version = "0.1.1"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 rdif-iommu.workspace = true

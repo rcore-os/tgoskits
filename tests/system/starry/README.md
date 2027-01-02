@@ -1,5 +1,7 @@
 # Starry系统测试
 
+常规整套使用 `cargo xtask test qemu --os starry --arch riscv64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os starry --board <板型>`。接入和迁移见[测试基础设施](../../../docs/docs/build/test_infra.md)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 本目录采用normal测试入口：构建Starry内核，将用户态程序或脚本放入测试镜像，启动QEMU或板卡，再检查实际结果。CMake负责用户态程序的构建和安装；客户机runner负责逐项执行。目录按环境和功能组织，不另外维护suite清单。
 
 ## 目录与实现
@@ -66,7 +68,7 @@ AArch64 默认执行 17 个外层用例，实际启动 QEMU 19 次。其中 `qem
 
 ## 板端共享启动
 
-板测先过滤缺少`requirements.toml`环境变量的成员。只有声明`shared_boot = true`，或由`shared_boot_selectors = ["selector"]`明确选中的运行变体，才尝试按真实Cargo构建身份、板型、cmdline、DTB、装载地址及服务参数归并启动。声明前必须验证命令会归还shell、资源状态允许后续检查；未声明默认独立。同目录有不同物理流程时，优先按selector声明，避免把未验证的变体一起启用。
+板测先检查 `suite-policy.toml`：缺少 `required_env` 阻止执行，缺少 `optional_env` 只跳过对应成员（例如未配置 Wi-Fi）。只有在 `[member."<公开 ID>"]` 声明 `shared_boot = true`，或由 `shared_boot_selectors = ["selector"]` 明确选中的运行变体，才尝试按真实 Cargo 构建身份、板型、cmdline、DTB、装载地址及服务参数归并启动。声明前必须验证命令会归还shell、资源状态允许后续检查；未声明默认独立。同目录有不同物理流程时，优先按selector声明，避免把未验证的变体一起启用。
 
 同批每项仍保留原命令、成功/失败规则和超时，按原选择的相对顺序执行；批次按首个成员出现顺序执行。上传文件相对路径保持，重名且内容不同在占板前报错；只在完整批次完成后报告成员通过。前项错误不能让后项或末尾标记冒充整批成功。
 

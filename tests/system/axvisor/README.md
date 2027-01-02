@@ -1,5 +1,7 @@
 # AxVisor 测试
 
+常规整套使用 `cargo xtask test qemu --os axvisor --arch aarch64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os axvisor --board <板型>`。接入和迁移见[测试基础设施](../../../docs/docs/build/test_infra.md)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 `qemu/`与`board/`直接承接自动化功能测试；交互演示与手动启动配置位于 `apps/suite/axvisor`。目录整理和共享启动不改变原测试步骤、断言、压力参数及未登记项目的状态。
 
 ## 目录与启动边界
@@ -51,7 +53,7 @@ cases = [
 ]
 ```
 
-路径相对清单目录；每个成员都是完整运行配置。选择组 ID 或同组多个成员时，工具校验所有成员的启动字段、构建配置和 sidecar，生成一次启动输入，再按清单顺序执行选中检查；不兼容就报错，不自动退回多次启动。CI 只引用原组 ID，不另存成员清单，也不新增合并开关。普通未分组配置仍独立运行，组目录中确需独立的文件必须显式写 `[axbuild] standalone = true`，避免漏登记。
+路径相对清单目录；每个成员都是完整运行配置。选择组 ID 或同组多个成员时，工具校验所有成员的启动字段、构建配置和 sidecar，生成一次启动输入，再按清单顺序执行选中检查；不兼容就报错，不自动退回多次启动。CI 只声明目标和资源组，不另存成员清单，也不新增合并开关。普通未分组配置仍独立运行，组目录中确需独立的文件必须显式写 `[axbuild] standalone = true`，避免漏登记。
 
 `host-initramfs.toml`、`guest-builds.toml` 按完整运行文件所在目录读取。多成员各保留与组目录等价的 sidecar，不能依靠父目录隐式继承。`memory-web` 的每项均保留 `vm_configs = []`，确保无盘启动。探针 `probe_script`、`asset_dir` 和前置 `requires` 按声明文件目录解析。
 

@@ -3,12 +3,14 @@
 import json
 import re
 import subprocess
+import tomllib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ci_suite_paths import SYSTEM_SUITE_ROOTS
+from ci_images import IMAGES
+from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
 
 ARCH_TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
@@ -29,7 +31,7 @@ FULL_PATHS = {
     Path("rust-toolchain"),
     Path("rust-toolchain.toml"),
     Path("drivers/net/aic8800/firmware.sha256"),
-    Path("apps/starry/hdl-lang/setup-hdl-toolchain.sh"),
+    *(Path(path) for _, files in IMAGES.values() for path in files if path.startswith("apps/")),
 }
 SOFT_GLOBAL_PATHS = {Path("Cargo.lock")}
 FULL_PREFIXES = (
@@ -60,19 +62,7 @@ TEST_SUITE_PATHS = (
     (Path("tests/benchmarks/starry"), "starry"),
 )
 BOARD_ROOT = Path("platforms/axplat-dyn/boards")
-CI_OWNED_APP_INPUTS = (
-    (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/pci-memory-test"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem_publisher"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem_subscriber"), "axvisor:qemu:aarch64"),
-    # These heterogeneous peer sources feed the managed mix image bundle. A
-    # source change selects the QEMU check, but the runtime uses the release.
-    (Path("apps/common/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
-)
+AppInputs = tuple[tuple[Path, str], ...]
 
 # These Starry device adapters and the shared transport crate feed the mixed
 # QEMU guests. Their other Cargo consumers also need normal package routing.
@@ -112,6 +102,12 @@ class ImpactError(ValueError):
 
 
 @dataclass(frozen=True)
+class SystemSince:
+    os_name: str
+    base_commit: str
+
+
+@dataclass(frozen=True)
 class CiImpact:
     full: bool
     reason: str
@@ -125,6 +121,7 @@ class CiImpact:
     test_suite_paths: tuple[str, ...] = ()
     exclusive: bool = False
     targets: tuple[str, ...] = ()
+    system_since: SystemSince | None = None
 
     @classmethod
     def full_selection(
@@ -165,8 +162,9 @@ def analyze_pull_request(
         changed_paths = changed_paths_since(workspace_root, since_ref)
         if not changed_paths:
             return CiImpact.full_selection("the pull request diff is empty")
+        app_inputs = _suite_app_inputs(workspace_root, changed_paths)
         ignored_markdown, ignored_apps, relevant = _partition_ignored(
-            changed_paths, ci_package_roots
+            changed_paths, ci_package_roots, app_inputs
         )
         if not relevant:
             return CiImpact(
@@ -195,18 +193,20 @@ def analyze_pull_request(
         metadata_by_arch = (
             {}
             if all(
-                _is_known_input_path(path)
+                _is_known_input_path(path, app_inputs)
                 and not _is_declared_package_path(path, ci_package_roots)
                 for path in impact_paths
             )
             else load_metadata_by_arch(workspace_root)
         )
-        return analyze_changed_paths(
+        impact = analyze_changed_paths(
             workspace_root,
             changed_paths,
             metadata_by_arch,
             ci_package_roots=ci_package_roots,
         )
+        system_since = _verified_system_since(workspace_root, since_ref, impact)
+        return replace(impact, system_since=system_since)
     except (
         ImpactError,
         OSError,
@@ -222,16 +222,55 @@ def analyze_pull_request(
         )
 
 
+def _verified_system_since(
+    workspace_root: Path, since_ref: str, impact: CiImpact
+) -> SystemSince | None:
+    if impact.full or not impact.exclusive:
+        return None
+    # Check every path, including Markdown, ignored apps, and Cargo.lock. A
+    # change ignored by matrix routing may still affect a system group.
+    oses = {system_suite_os(Path(path)) for path in impact.changed_paths}
+    if len(oses) != 1:
+        return None
+    os_name, = oses
+    if os_name is None:
+        return None
+    try:
+        merge_bases = subprocess.run(
+            ["git", "merge-base", "--all", "--", since_ref, "HEAD"],
+            cwd=workspace_root, check=True, capture_output=True,
+        ).stdout.decode("ascii").splitlines()
+        if len(merge_bases) != 1:
+            return None
+        base, = merge_bases
+        # Re-use the exact merge base at execution time. Compare the complete
+        # path list to modifications only: with rename detection disabled,
+        # every move appears as an add/delete and disqualifies the diff.
+        modified = _git_diff_paths(workspace_root, (base, "HEAD"), ("--diff-filter=M",))
+        if _sorted_path_strings(modified) == impact.changed_paths:
+            return SystemSince(os_name, base)
+    except (ImpactError, OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def changed_paths_since(workspace_root: Path, since_ref: str) -> list[Path]:
     if not since_ref.strip():
         raise ImpactError("the incremental base revision is empty")
+    return _git_diff_paths(workspace_root, (f"{since_ref}...HEAD",))
+
+
+def _git_diff_paths(
+    workspace_root: Path, revisions: tuple[str, ...], options: tuple[str, ...] = ()
+) -> list[Path]:
     command = [
         "git",
         "diff",
         "--name-only",
         "--no-renames",
+        *options,
         "-z",
-        f"{since_ref}...HEAD",
+        *revisions,
         "--",
     ]
     result = subprocess.run(
@@ -311,8 +350,12 @@ def analyze_changed_paths(
     """Classify already-resolved changed paths using target-specific metadata."""
     workspace_root = workspace_root.resolve()
     paths = sorted({_normalize_relative_path(path) for path in changed_paths})
+    try:
+        app_inputs = _suite_app_inputs(workspace_root, paths)
+    except (OSError, ImpactError) as error:
+        return CiImpact.full_selection(f"cannot resolve suite inputs: {error}", paths)
     ignored_markdown, ignored_apps, relevant_paths = _partition_ignored(
-        paths, ci_package_roots
+        paths, ci_package_roots, app_inputs
     )
     soft_global_inputs, impact_paths = _partition_soft_global_inputs(relevant_paths)
 
@@ -350,7 +393,7 @@ def analyze_changed_paths(
                 test_suite_paths.add(path.as_posix())
                 known_input = True
             else:
-                known_inputs = _known_input_selections(path)
+                known_inputs = _known_input_selections(path, app_inputs)
                 input_selections.update(known_inputs)
                 known_input = bool(known_inputs)
             # Explicit package dependencies also apply to files already
@@ -466,12 +509,47 @@ def render_summary(
     return "\n".join(lines)
 
 
+def _suite_app_inputs(workspace_root: Path, paths: Iterable[Path]) -> AppInputs:
+    """Index external dependencies, not cases. xtask owns precise selection."""
+    if not any(_is_prefix(path, IGNORED_APP_PREFIX) for path in paths):
+        return ()
+    root = workspace_root.resolve()
+    edges = set()
+    for os_name, directory in SYSTEM_SUITE_ROOTS.items():
+        for env in ("qemu", "board"):
+            for policy in (root / directory / env).rglob("suite-policy.toml"):
+                for target, dependency in _policy_inputs(root, policy):
+                    if _is_prefix(dependency, IGNORED_APP_PREFIX):
+                        route = f"{os_name}:{env}:{target}" if target else f"{os_name}:all"
+                        edges.add((dependency, route))
+    return tuple(sorted(edges))
+
+
+def _policy_inputs(root: Path, policy: Path) -> Iterable[tuple[str, Path]]:
+    # No target on a shared rule: conservatively select the whole OS. Resolve
+    # relative to the declaring policy even when the changed file was deleted.
+    try:
+        with policy.open("rb") as source:
+            doc = tomllib.load(source)
+        rules = [("", doc.get("defaults", {})), *doc.get("target", {}).items()]
+        for target, rule in rules:
+            inputs = rule.get("inputs", [])
+            if not isinstance(inputs, list):
+                raise ValueError("expected an array of inputs")
+            for item in inputs:
+                if not isinstance(item, str) or Path(item).is_absolute():
+                    raise ValueError("expected a relative input")
+                yield target, (policy.parent / item).resolve().relative_to(root)
+    except (ValueError, AttributeError, RuntimeError) as error:
+        raise ImpactError(f"{policy}: invalid suite inputs: {error}") from error
+
+
 def _partition_ignored(
-    changed_paths: Iterable[Path], ci_package_roots: tuple[Path, ...]
+    changed_paths: Iterable[Path], ci_package_roots: tuple[Path, ...], app_inputs: AppInputs
 ) -> tuple[set[str], set[str], list[Path]]:
     owned_app_roots = (
         *(root for root in ci_package_roots if _is_prefix(root, IGNORED_APP_PREFIX)),
-        *(prefix for prefix, _ in CI_OWNED_APP_INPUTS),
+        *(prefix for prefix, _ in app_inputs),
         *(prefix for prefix, _ in TEST_SUITE_PATHS),
     )
     ignored_markdown = set()
@@ -480,7 +558,7 @@ def _partition_ignored(
     for path in changed_paths:
         path = _normalize_relative_path(path)
         rendered = path.as_posix()
-        if path.suffix.casefold() == ".md":
+        if path.suffix.casefold() == ".md" and system_suite_os(path) is None:
             ignored_markdown.add(rendered)
         elif path not in FULL_PATHS and _is_prefix(path, IGNORED_APP_PREFIX) and not any(
             _is_prefix(path, prefix) for prefix in owned_app_roots
@@ -718,10 +796,10 @@ def _package_axtest_arches(package: dict) -> set[str]:
     return supported_arches
 
 
-def _is_known_input_path(path: Path) -> bool:
+def _is_known_input_path(path: Path, app_inputs: AppInputs) -> bool:
     return (
         test_suite_os(path) is not None
-        or bool(_known_input_selections(path))
+        or bool(_known_input_selections(path, app_inputs))
     )
 
 
@@ -736,14 +814,14 @@ def test_suite_os(path: Path) -> str | None:
     return None
 
 
-def _known_input_selections(path: Path) -> set[str]:
+def _known_input_selections(path: Path, app_inputs: AppInputs) -> set[str]:
     if _is_prefix(path, Path("tools/containers/starry")):
         arches = {path.stem} if path.stem in ARCH_TARGETS else ARCH_TARGETS
         return {f"starry:qemu:{arch}" for arch in arches}
 
-    for prefix, selection in CI_OWNED_APP_INPUTS:
-        if _is_prefix(path, prefix):
-            return {selection}
+    owners = {route for prefix, route in app_inputs if _is_prefix(path, prefix)}
+    if owners:
+        return owners
 
     if not path.is_relative_to(BOARD_ROOT):
         return set()

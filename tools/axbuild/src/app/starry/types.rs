@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::Deserialize;
 
-use crate::execution::case::{GroupedCommandSelection, HostHttpServerConfig, TestQemuSubcase};
+use crate::execution::case::TestQemuCase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StarryAppKind {
@@ -15,14 +15,8 @@ pub enum StarryAppKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StarryAppCase {
     pub(crate) name: String,
-    pub(crate) kind: StarryAppKind,
     pub(crate) case_dir: PathBuf,
     pub(crate) prebuild_path: Option<PathBuf>,
-    pub(crate) requires: Vec<String>,
-    /// Whether the case lives under `tests/benchmarks/starry`. Benchmark cases
-    /// are nightly-only measurements: they never join `app qemu --all` and run
-    /// only when selected explicitly as `benchmark/<case>`.
-    pub(crate) benchmark: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,18 +32,13 @@ pub(crate) struct StarryAppBoardCase {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct StarryAppQemuCase {
-    pub(crate) name: String,
     pub(crate) arch: String,
     pub(crate) target: String,
     pub(crate) build_input: Option<crate::build::ConfigInput<crate::starry::config::StarryConfig>>,
-    pub(crate) qemu_config_path: Option<PathBuf>,
+    pub(crate) test_case: TestQemuCase,
     pub(crate) rootfs_path: PathBuf,
     pub(crate) rootfs_cleanup_dir: Option<PathBuf>,
     pub(crate) rootfs_write_policy: crate::rootfs::qemu::RootfsWritePolicy,
-    pub(crate) test_commands: Vec<String>,
-    pub(crate) grouped_command_selection: GroupedCommandSelection,
-    pub(crate) host_http_server: Option<HostHttpServerConfig>,
-    pub(crate) subcases: Vec<TestQemuSubcase>,
 }
 
 impl Drop for StarryAppQemuCase {
@@ -79,12 +68,6 @@ pub(crate) enum RootfsPreparation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DefaultRootfsPreparation {
     pub(crate) min_free_mib: u64,
-}
-
-impl Default for RootfsPreparation {
-    fn default() -> Self {
-        Self::Default(DefaultRootfsPreparation::default())
-    }
 }
 
 impl Default for DefaultRootfsPreparation {

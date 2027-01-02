@@ -1,0 +1,4 @@
+[target.aarch64]
+inputs = [
+    "../../../../../../apps/arceos/pci-memory-test",
+]

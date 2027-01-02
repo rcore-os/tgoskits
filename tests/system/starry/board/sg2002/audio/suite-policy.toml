@@ -1,0 +1,2 @@
+[member."board-sg2002/audio"]
+optional_env = ["STARRY_WIFI_SSID", "STARRY_WIFI_PASSWORD"]

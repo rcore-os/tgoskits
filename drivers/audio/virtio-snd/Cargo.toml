@@ -7,6 +7,9 @@ repository.workspace = true
 license = "Apache-2.0"
 description = "Portable VirtIO sound PCM driver"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-virtio-queue.workspace = true
 ax-virtio-transport.workspace = true

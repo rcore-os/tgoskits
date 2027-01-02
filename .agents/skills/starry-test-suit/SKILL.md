@@ -31,6 +31,8 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 ## 工作流程
 
+整套使用 `cargo xtask test qemu --os starry --arch riscv64` 或 `cargo xtask test board --os starry --board aka-00-sg2002`；用 `cargo xtask test check` 和 `--plan` 核对产品配置、变体和批次；CI 归属用 `cargo xtask ci check` 核对。单项用 `--case <ID>`。普通用例继承 `suite-policy.toml`，不在 CI 点名。下文旧入口仅用于原有筛选和专项参数。共享 DTB 用 `${workspace}/…`，普通相对路径以原配置为准，CLI 覆盖相对调用目录，不能按目录名前缀猜测。
+
 1. 检查 `tests/system/starry` 下的目标目录，以及 `tools/axbuild/src/test/normal/starry/mod.rs` 中当前测试流程。
 2. 判断用例运行于 QEMU 还是板卡，再选择根级用例或 `tests/system/starry` 下的构建包装目录。
 3. QEMU 用例可以直接位于 `tests/system/starry/<case>` 并带匹配的 `build-*.toml`，也可以位于含相应构建配置的包装目录下。只为实际通过的体系结构添加 `qemu-<arch>.toml`。`qemu/standard` 包装目录根部保存构建配置，`system/` 是分组 QEMU 用例。
@@ -44,7 +46,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - Starry 测试套件不再使用 `normal`、`stress` 等一级测试分组。QEMU 和板卡用例直接从 `tests/system/starry` 发现。
 - QEMU 配置位于 `tests/system/starry/<case>/qemu-<arch>.toml`，或 `tests/system/starry/<build-wrapper>/<case>/qemu-<arch>.toml`。
 - 板卡配置位于 `tests/system/starry/<case>/board-<board>.toml`，或 `tests/system/starry/<build-wrapper>/<case>/board-<board>.toml`。
-- 板卡用例依赖非空宿主环境变量时，在同一 case 目录的 `requirements.toml` 中以 `required_env = ["NAME", ...]` 声明。缺失或空值必须明确记为 skipped，不能从发现或 `--list` 中静默删除，也不能构建或占用板卡。
+- 在 `suite-policy.toml` 声明依赖的非空宿主环境变量名。`required_env = ["NAME"]` 缺失时阻塞；`optional_env = ["NAME"]` 缺失时仅跳过对应成员（例如 Wi-Fi）。发现和 `--list` 保留记录，不输出变量值；缺失时不得为该成员构建或占用板卡。
 - 构建配置位于用例目录或最近的构建包装目录，命名为 `build-<target>.toml`；存在时也识别 `build-<arch>.toml`。
 - 构建包装目录保存共享构建配置和多个用例。目录同时含 `build-*` 与 `qemu-*` 或 `board-*` 时，该目录本身也是用例。
 - QEMU 发现先选择具有匹配体系结构或目标构建配置的目录，再在该目录及其下级目录中发现 `qemu-<arch>.toml`。
@@ -63,7 +65,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - system仍是一个根CMake工程，递归收集分类下的真实项目并按原ID排序；宿主发现同一组叶项目，定向选择和缓存身份保持一致，不增加plan或suite登记。
 - OpenRC/TTY合批保留两者原检查，先TTY、后服务/终端/关机。旧TTY选择进入复合case，不再默认独立启动。
 - ARM OpenRC还承接原GICv2 boot步骤，显式`virt,gic-version=2`/A53/SMP4；旧GICv2裸名、公开ID和旧实体路径只在aarch64映射，其他架构拒绝，无架构list只显示ARM。CI同时承接旧删除路径；不得用全局无架构别名让其他架构的OpenRC冒充ARM启动覆盖。
-- 板端在环境要求过滤、资产准备和构建完成后，按实际Cargo与完整boot配置比较。必须在`requirements.toml`声明`shared_boot = true`或以`shared_boot_selectors`限定已验证的运行变体；同目录存在真实与虚拟流程时不得整体开启。优先使用测试环境预设DTB，需要指定树才显式设置；缺省/显式、cmdline、板型或地址不同不得猜测等价。
+- 板端在环境要求过滤、资产准备和构建完成后，按实际Cargo与完整boot配置比较。必须在`suite-policy.toml`的精确`[member."<公开 ID>"]`声明`shared_boot = true`或以`shared_boot_selectors`限定已验证的运行变体；同目录存在真实与虚拟流程时不得整体开启。优先使用测试环境预设DTB，需要指定树才显式设置；缺省/显式、cmdline、板型或地址不同不得猜测等价。
 - 单步成员保留命令预算并累加整批上限；多步只能作为首成员、后继必须为单步且预算不超过首成员，整批沿用首成员总截止时间，保留原步骤超时，不逐步重置成员总预算。后继命令同时受自己的上限与整批剩余预算约束，这会比各自独立启动的总时间预算更严格。没有明确末步成功、存在被动步骤或第二个多步成员时保持独立。
 - 上传文件同名不同内容必须占板前失败；完整批次成功后才报告成员通过，失败中止同批后项。普通OrangePi五项、虚拟robot-flow/UVC各一次，保留原CI命令与1/8CPU构建；真实机器人nightly不启用共享。缺环境只跳过对应成员。
 

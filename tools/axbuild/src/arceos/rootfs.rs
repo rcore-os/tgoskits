@@ -40,6 +40,34 @@ pub(crate) fn prepare_default_qemu_fat32_rootfs(
     Ok(())
 }
 
+/// Redirect only the generated application drives; existing user images are not reformatted.
+pub(crate) fn stage_app_qemu_fat32(
+    workspace_root: &Path,
+    qemu: &mut QemuConfig,
+) -> anyhow::Result<Option<tempfile::TempDir>> {
+    let mut images = qemu_fat32_rootfs_images(qemu);
+    images.retain(|path| should_recreate_runtime_image(workspace_root, path));
+    if images.is_empty() {
+        return Ok(None);
+    }
+    images.sort();
+    images.dedup();
+    let staging = tempfile::Builder::new()
+        .prefix("arceos-app-fat32-")
+        .tempdir()?;
+    let staged = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let destination = staging.path().join(format!("arceos-{index}-fat32.img"));
+            ensure_fat32_rootfs(&destination, false)?;
+            Ok((image.as_path(), destination))
+        })
+        .collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
+    crate::rootfs::qemu::rewrite_drive_file_paths(qemu, |path| Ok(staged.get(path).cloned()))?;
+    Ok(Some(staging))
+}
+
 /// Applies the fixed discard policy to an ArceOS test-suite rootfs, if present.
 pub(crate) fn isolate_qemu_test_rootfs(qemu: &mut QemuConfig) -> anyhow::Result<()> {
     let rootfs_images = qemu_fat32_rootfs_images(qemu);
@@ -64,7 +92,7 @@ pub(crate) fn isolate_qemu_test_rootfs(qemu: &mut QemuConfig) -> anyhow::Result<
     }
 }
 
-fn qemu_fat32_rootfs_images(qemu: &QemuConfig) -> Vec<PathBuf> {
+pub(crate) fn qemu_fat32_rootfs_images(qemu: &QemuConfig) -> Vec<PathBuf> {
     crate::rootfs::qemu::drive_file_paths(qemu)
         .into_iter()
         .filter(|path| {

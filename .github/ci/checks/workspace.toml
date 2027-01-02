@@ -4,6 +4,11 @@ group = "Workspace"
 default_runner = "qcs"
 
 [[check]]
+id = "check-system-test-catalog"
+name = "System test catalog and ownership"
+command = "cargo xtask ci check"
+
+[[check]]
 id = "run-clippy"
 name = "Incremental Clippy"
 fetch_depth = "incremental"

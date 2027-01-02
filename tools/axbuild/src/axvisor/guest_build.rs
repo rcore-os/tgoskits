@@ -334,11 +334,67 @@ fn expand_prepare_path(raw: &str, workspace_root: &Path, target_dir: &Path) -> P
     }
 }
 
+pub(crate) struct AppGuestPreparation {
+    pub(crate) manifest: PathBuf,
+    pub(crate) host_prepare: bool,
+    pub(crate) builds: Vec<PathBuf>,
+}
+
+/// Resolve the source files of declared preparation without running it.
+pub(crate) fn describe_app_preparation(
+    workspace_root: &Path,
+    run_config: &Path,
+) -> anyhow::Result<Option<AppGuestPreparation>> {
+    let Some((manifest, builds)) = read_guest_build_manifest(run_config)? else {
+        return Ok(None);
+    };
+    let directory = manifest
+        .parent()
+        .context("guest build manifest has no directory")?;
+    if let Some(argv) = &builds.host_prepare {
+        ensure!(
+            argv.first().is_some_and(|program| !program.is_empty()),
+            "{}: empty host_prepare",
+            manifest.display()
+        );
+    }
+    let build_configs = builds
+        .arceos_build_configs
+        .iter()
+        .chain(builds.arceos_builds.iter().map(|spec| &spec.config))
+        .chain(builds.starry_builds.iter().map(|spec| &spec.config))
+        .map(|path| resolve_workspace_config(directory, workspace_root, path))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Some(AppGuestPreparation {
+        manifest,
+        host_prepare: builds.host_prepare.is_some(),
+        builds: build_configs,
+    }))
+}
+
 /// Reads `guest-builds.toml` or `prepare.toml` next to a run configuration.
 ///
 /// A case without either file declares no preparation, so the caller continues
 /// with the build configuration alone.
+/// A preparation command can materialize VM configurations in the output tree.
+/// Catalog queries must not run that command or require its outputs.
+pub(crate) fn has_host_prepare(run_config: &Path) -> anyhow::Result<bool> {
+    let Some(argv) = load_guest_builds(run_config)?.and_then(|builds| builds.host_prepare) else {
+        return Ok(false);
+    };
+    ensure!(
+        argv.first().is_some_and(|program| !program.is_empty()),
+        "{}: empty host_prepare",
+        run_config.display()
+    );
+    Ok(true)
+}
+
 fn load_guest_builds(run_config: &Path) -> anyhow::Result<Option<GuestBuilds>> {
+    Ok(read_guest_build_manifest(run_config)?.map(|(_, builds)| builds))
+}
+
+fn read_guest_build_manifest(run_config: &Path) -> anyhow::Result<Option<(PathBuf, GuestBuilds)>> {
     let directory = run_config
         .parent()
         .context("run configuration has no directory")?;
@@ -360,7 +416,7 @@ fn load_guest_builds(run_config: &Path) -> anyhow::Result<Option<GuestBuilds>> {
         fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     toml::from_str(&contents)
         .with_context(|| format!("invalid guest build list {}", path.display()))
-        .map(Some)
+        .map(|builds| Some((path, builds)))
 }
 
 /// Runs the resource preparation command a case declared, if any.

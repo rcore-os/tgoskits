@@ -9,6 +9,9 @@ description = "SG2002 (Cvitek) TPU and Ion memory allocator driver layer"
 categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["sg2002", "cvitek", "tpu", "ion"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-memory-addr = { workspace = true }

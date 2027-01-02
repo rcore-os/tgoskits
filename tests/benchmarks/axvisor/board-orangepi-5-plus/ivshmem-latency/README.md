@@ -153,7 +153,7 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 分项定位时，可以分别运行宿主测试、公共 C ABI 契约和 AxVisor 板测。宿主测试验证通知策略和错误返回，板测验证两个客户机在真实设备上的共享内存传输和回显时序。
 
-1. **宿主测试**使用 `cargo xtask test`。确认[标准库测试白名单](../../../../../tools/ci/std_crates.csv)中的 `linux-ivshmem-subscriber` 和 `tgos-ivshmem-zephyr` 都有通过记录。改动提交后也可以用 `cargo xtask test --since <REF>`，并核对实际选中的软件包。
+1. **宿主测试**使用 `cargo xtask test`。确认按包内 `std_test_profiles` 准入的 `linux-ivshmem-subscriber` 和 `tgos-ivshmem-zephyr` 都有通过记录。改动提交后也可以用 `cargo xtask test --since <REF>`，并核对实际选中的软件包。
 
    Linux 侧的 `ffi.rs` 和 `ivshmem.rs` 覆盖通知开关与轮询。该软件包还验证公共 C ABI 和 Starry 对 `ivshmem_set_notify` 返回 `-EOPNOTSUPP` 的契约。
 

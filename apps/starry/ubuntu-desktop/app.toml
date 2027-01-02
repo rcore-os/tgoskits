@@ -1,0 +1,2 @@
+# Interactive desktop requires KVM, GTK and an external Ubuntu installation.
+automatic = false

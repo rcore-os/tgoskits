@@ -7,6 +7,9 @@ authors = ["Yuekai Jia <equation618@gmail.com>"]
 description = "ArceOS virtual memory management module"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 copy = ["page-table-generic/copy-from"]
 ipi = ["ax-irq/ipi"]

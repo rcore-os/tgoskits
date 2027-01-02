@@ -21,11 +21,38 @@ targets = [
 runtime = "axvisor"
 target_triples = ["aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf"]
 
+[package.metadata.axtest.suite.aarch64]
+build = "components/virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml"
+run = "components/virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml"
+
+[package.metadata.axtest.suite.riscv64]
+build = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml"
+run = "components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml"
+
+[[package.metadata.cross-test]]
+os = "axvisor"
+arches = ["aarch64", "riscv64"]
+features = ["axvm/host-test"]
+no_default_features = true
+lib = true
+
+[[package.metadata.cross-test]]
+os = "axvisor"
+arches = ["loongarch64"]
+features = ["axvm/host-test"]
+no_default_features = true
+lib = true
+name_filter = "guest_csr"
+
 [package.metadata.axtest.targets.vcpu_perf]
 board_only = true
 
 [package.metadata.axtest.targets.task_switch]
 board_only = true
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
 
 [[test]]
 name = "vcpu_runtime"

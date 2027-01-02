@@ -21,56 +21,6 @@ use crate::{
     execution::{board as board_test, qemu as qemu_test, suite as test_suite},
 };
 
-fn collect_board_test_groups(
-    workspace_root: &Path,
-    test_suite_dir: &Path,
-    declared_board_dir: bool,
-) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
-    if declared_board_dir && test_suite_dir.join("suite.toml").is_file() {
-        return selection::collect(workspace_root, test_suite_dir);
-    }
-    let mut groups = Vec::new();
-    for info in board_test::discover_board_case_build_infos(test_suite_dir, "ArceOS")? {
-        let build_input = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
-            workspace_root,
-            Some(&info.build_config_path),
-            None,
-        )
-        .with_context(|| {
-            format!(
-                "failed to load ArceOS board build config `{}`",
-                info.build_config_path.display()
-            )
-        })?;
-        let package = build_input.config.package.clone().with_context(|| {
-            format!(
-                "ArceOS board build config `{}` must set `package`",
-                info.build_config_path.display()
-            )
-        })?;
-        let target = build_input.config.common.target.clone().with_context(|| {
-            format!(
-                "ArceOS board build config `{}` must set `target`",
-                info.build_config_path.display()
-            )
-        })?;
-        let arch = arch_for_target_checked(&target)?.to_string();
-        groups.push(ArceosBoardTestGroup {
-            name: info.name,
-            board_name: info.board_name,
-            package,
-            arch,
-            target,
-            build_config_path: info.build_config_path,
-            build_input,
-            board_test_config_path: info.board_test_config_path,
-            declaration: None,
-        });
-    }
-
-    Ok(groups)
-}
-
 pub(crate) fn discover_board_test_groups(
     workspace_root: &Path,
     selected_cases: &[String],
@@ -128,6 +78,56 @@ pub(crate) fn discover_board_test_groups(
     selection::select(groups, selected_cases)
 }
 
+fn collect_board_test_groups(
+    workspace_root: &Path,
+    test_suite_dir: &Path,
+    declared_board_dir: bool,
+) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
+    if declared_board_dir && test_suite_dir.join("suite.toml").is_file() {
+        return selection::collect(workspace_root, test_suite_dir);
+    }
+    let mut groups = Vec::new();
+    for info in board_test::discover_board_case_build_infos(test_suite_dir, "ArceOS")? {
+        let build_input = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
+            workspace_root,
+            Some(&info.build_config_path),
+            None,
+        )
+        .with_context(|| {
+            format!(
+                "failed to load ArceOS board build config `{}`",
+                info.build_config_path.display()
+            )
+        })?;
+        let package = build_input.config.package.clone().with_context(|| {
+            format!(
+                "ArceOS board build config `{}` must set `package`",
+                info.build_config_path.display()
+            )
+        })?;
+        let target = build_input.config.common.target.clone().with_context(|| {
+            format!(
+                "ArceOS board build config `{}` must set `target`",
+                info.build_config_path.display()
+            )
+        })?;
+        let arch = arch_for_target_checked(&target)?.to_string();
+        groups.push(ArceosBoardTestGroup {
+            name: info.name,
+            board_name: info.board_name,
+            package,
+            arch,
+            target,
+            build_config_path: info.build_config_path,
+            build_input,
+            board_test_config_path: info.board_test_config_path,
+            declaration: None,
+        });
+    }
+
+    Ok(groups)
+}
+
 struct PreparedBoardBuild {
     cargo: Cargo,
     request: crate::context::ResolvedBuildRequest,
@@ -178,6 +178,24 @@ impl ArceOS {
             return Ok(());
         }
 
+        self.run_board_groups(
+            groups,
+            &environment,
+            RunBoardOptions {
+                board_type: args.board_type,
+                server: args.server,
+                port: args.port,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn run_board_groups(
+        &mut self,
+        groups: Vec<ArceosBoardTestGroup>,
+        environment: &RequestEnvironment,
+        options: RunBoardOptions,
+    ) -> anyhow::Result<()> {
         let mut run_state = board_test::BoardTestRunState::new("arceos", groups.len());
         let mut runnable = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
@@ -354,9 +372,9 @@ impl ArceOS {
                         prepared.request.config_path().map(Path::to_path_buf),
                         board_config,
                         RunBoardOptions {
-                            board_type: args.board_type.clone(),
-                            server: args.server.clone(),
-                            port: args.port,
+                            board_type: options.board_type.clone(),
+                            server: options.server.clone(),
+                            port: options.port,
                         },
                     )
                     .await
