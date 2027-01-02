@@ -51,14 +51,24 @@ fn execute() -> Result<(), String> {
     let mut parts = controller
         .advance(ControllerEvent::Start { target_queues: 1 })
         .map_err(|error| format!("start block queue: {error:?}"))?;
-    let mut queue = parts.take_queues().pop().ok_or("missing block queue")?;
-    let mut irq = parts
-        .take_irq_endpoints()
-        .pop()
-        .ok_or("missing block IRQ source")?
-        .into_handler();
-    let io = exercise_io(&mut *queue, &mut *irq);
-    let stopped = shutdown(&mut controller, &mut *queue);
+    let mut queues = parts.take_queues();
+    let mut endpoints = parts.take_irq_endpoints();
+    let mut irq = endpoints.pop().map(|endpoint| endpoint.into_handler());
+    let io = match (queues.last_mut(), irq.as_mut()) {
+        (None, _) => Err("missing block queue".into()),
+        (_, None) => Err("missing block IRQ source".into()),
+        (Some(queue), Some(irq)) => exercise_io(&mut **queue, &mut **irq),
+    };
+    // Keep the handed-off resources alive until the device confirms reset.
+    // On a stop failure the queue's drop path quarantines its live DMA.
+    let stopped = stop_device(&mut controller).and_then(|()| {
+        if let Some(queue) = queues.last_mut() {
+            queue
+                .shutdown(&mut TransferResult::default())
+                .map_err(|error| format!("release test queue: {error:?}"))?;
+        }
+        Ok(())
+    });
     match (io, stopped) {
         (Err(io), Err(stop)) => Err(format!("{io}; cleanup: {stop}")),
         (io, stopped) => io.and(stopped),
@@ -141,6 +151,25 @@ fn exercise_io(queue: &mut dyn HardwareQueue, irq: &mut dyn HardIrqHandler) -> R
     Ok(())
 }
 
+fn stop_device(controller: &mut Block) -> Result<(), String> {
+    let started = Instant::now();
+    let mut event = ControllerEvent::Shutdown;
+    loop {
+        match controller
+            .advance(event)
+            .map_err(|error| format!("stop test device: {error:?}"))?
+            .controller_state()
+        {
+            ControllerState::Shutdown => return Ok(()),
+            ControllerState::RegisterPending { retry_after } if started.elapsed() < TIMEOUT => {
+                std::thread::sleep(retry_after);
+                event = ControllerEvent::RegisterRetry;
+            }
+            state => return Err(format!("test device did not stop: {state:?}")),
+        }
+    }
+}
+
 fn transfer(
     queue: &dyn HardwareQueue,
     op: RequestOp,
@@ -219,29 +248,6 @@ fn submit_and_wait(
         return Err(format!("{op:?} completed with the wrong request ID"));
     }
     Ok(completed)
-}
-
-fn shutdown(controller: &mut Block, queue: &mut dyn HardwareQueue) -> Result<(), String> {
-    let started = Instant::now();
-    let mut event = ControllerEvent::Shutdown;
-    loop {
-        match controller
-            .advance(event)
-            .map_err(|error| format!("stop test device: {error:?}"))?
-            .controller_state()
-        {
-            ControllerState::Shutdown => {
-                return queue
-                    .shutdown(&mut TransferResult::default())
-                    .map_err(|error| format!("release test queue: {error:?}"));
-            }
-            ControllerState::RegisterPending { retry_after } if started.elapsed() < TIMEOUT => {
-                std::thread::sleep(retry_after);
-                event = ControllerEvent::RegisterRetry;
-            }
-            state => return Err(format!("test device did not stop: {state:?}")),
-        }
-    }
 }
 
 #[derive(Default)]

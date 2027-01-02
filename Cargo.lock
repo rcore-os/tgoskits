@@ -1723,6 +1723,7 @@ dependencies = [
  "dma-api",
  "mmio-api",
  "thiserror 2.0.30",
+ "tock-registers 0.11.0",
  "virtio-spec",
 ]
 

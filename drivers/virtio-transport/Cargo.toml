@@ -11,4 +11,5 @@ bitflags.workspace = true
 dma-api.workspace = true
 mmio-api.workspace = true
 thiserror.workspace = true
+tock-registers.workspace = true
 virtio-spec.workspace = true

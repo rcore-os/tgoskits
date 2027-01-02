@@ -145,19 +145,14 @@ impl HardwareQueue for BlockQueue {
         let RequestBacking::Staged(request) = &mut pending.request else {
             return Ok(());
         };
-        match backing.publish(request) {
-            Ok(published) => {
-                pending.request = RequestBacking::Published(published);
-                if backing.ring.should_notify() {
-                    backing.ring.notify();
-                }
-                Ok(())
-            }
-            Err(_) => {
-                self.lifecycle.begin_stop();
-                Err(BlkError::Io)
-            }
+        let published = backing
+            .publish(request)
+            .map_err(|_| seal_on_ring_error(&self.lifecycle))?;
+        pending.request = RequestBacking::Published(published);
+        if backing.ring.should_notify() {
+            backing.ring.notify();
         }
+        Ok(())
     }
 
     fn drain_completions(&mut self, sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
@@ -174,15 +169,7 @@ impl HardwareQueue for BlockQueue {
             }) if count == 1 => backing.reclaim(request),
             _ => Err(Error::BadQueue),
         };
-        let result = match result {
-            Ok(result) => result,
-            Err(_) => {
-                // A malformed used entry does not prove that any live chain
-                // completed. Seal the queue and leave its DMA for reset.
-                self.lifecycle.begin_stop();
-                return Err(BlkError::Io);
-            }
-        };
+        let result = result.map_err(|_| seal_on_ring_error(&self.lifecycle))?;
         let pending = self.pending.take().expect("reclaimed an owned request");
         // SAFETY: the used entry returned this exact published chain. The
         // queue checked the identifier, topology and maximum writable length.
@@ -205,13 +192,11 @@ impl HardwareQueue for BlockQueue {
     }
 }
 
-impl BlockQueue {
-    fn release_backing(&mut self) {
-        if let Some(backing) = self.backing.take() {
-            debug_assert!(self.lifecycle.stopped());
-            drop(ManuallyDrop::into_inner(backing));
-        }
-    }
+fn seal_on_ring_error(lifecycle: &Lifecycle) -> BlkError {
+    // A ring fault does not prove that any live chain completed. Reject new
+    // operations and leave the backing owned until reset is confirmed.
+    lifecycle.begin_stop();
+    BlkError::Io
 }
 
 impl Drop for BlockQueue {
@@ -227,6 +212,15 @@ impl Drop for BlockQueue {
             // alive. Dropping a published InFlightDma quarantines its payload;
             // a merely staged request was never given to the device.
             self.lifecycle.begin_stop();
+        }
+    }
+}
+
+impl BlockQueue {
+    fn release_backing(&mut self) {
+        if let Some(backing) = self.backing.take() {
+            debug_assert!(self.lifecycle.stopped());
+            drop(ManuallyDrop::into_inner(backing));
         }
     }
 }

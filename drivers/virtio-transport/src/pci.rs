@@ -7,6 +7,7 @@ use core::{
 };
 
 use mmio_api::{MapError, Mmio, MmioAddr};
+use tock_registers::register_bitfields;
 
 use crate::{
     Config, Device, DeviceType, Doorbell, Error, InterruptSource, InterruptStatus, Notify,
@@ -14,22 +15,45 @@ use crate::{
 };
 
 const VIRTIO_VENDOR: u16 = 0x1af4;
-const STATUS_COMMAND: u16 = 0x04;
+
+// Conventional PCI configuration space and capability IDs.
+const COMMAND_STATUS: u16 = 0x04;
 const CAP_PTR: u16 = 0x34;
+const MSI_CAP: u8 = 0x05;
 const VENDOR_CAP: u8 = 0x09;
+const MSIX_CAP: u8 = 0x11;
+
+// VirtIO vendor capability types.
 const COMMON_CFG: u8 = 1;
 const NOTIFY_CFG: u8 = 2;
 const ISR_CFG: u8 = 3;
 const DEVICE_CFG: u8 = 4;
 const SHARED_MEMORY_CFG: u8 = 8;
 
+// Each field is positioned in the aligned PCI config dword, not the
+// enclosing 16-bit status or message control word.
+register_bitfields![u32,
+    CommandStatus [
+        CapabilitiesPresent OFFSET(20) NUMBITS(1)
+    ],
+    MsiCapabilityHeader [
+        Enable OFFSET(16) NUMBITS(1)
+    ],
+    MsixCapabilityHeader [
+        Enable OFFSET(31) NUMBITS(1)
+    ],
+];
+
+// Common configuration: feature negotiation and device state.
 const DEVICE_FEATURE_SELECT: usize = 0;
 const DEVICE_FEATURE: usize = 4;
 const DRIVER_FEATURE_SELECT: usize = 8;
 const DRIVER_FEATURE: usize = 12;
-const NUM_QUEUES: usize = 18;
 const DEVICE_STATUS: usize = 20;
 const CONFIG_GENERATION: usize = 21;
+
+// Common configuration: split virtqueue setup.
+const NUM_QUEUES: usize = 18;
 const QUEUE_SELECT: usize = 22;
 const QUEUE_SIZE: usize = 24;
 const QUEUE_ENABLE: usize = 28;
@@ -37,7 +61,7 @@ const QUEUE_NOTIFY_OFF: usize = 30;
 const QUEUE_DESC: usize = 32;
 const QUEUE_DRIVER: usize = 40;
 const QUEUE_DEVICE: usize = 48;
-const COMMON_LEN: u64 = 56;
+const COMMON_LEN: u64 = (QUEUE_DEVICE + size_of::<u64>()) as u64;
 
 /// Assigned memory BARs as (physical base, byte length), indexed by BAR number.
 /// I/O, unused slots and the high half of a 64-bit BAR must be `None`.
@@ -68,15 +92,16 @@ pub struct Capabilities {
 
 impl Capabilities {
     /// Reads capabilities using aligned PCI configuration dword accesses.
+    /// The callback returns each dword as a host-order value.
     /// Rejects malformed lists and functions still using enabled MSI or MSI-X.
     pub fn read(mut read: impl FnMut(u16) -> u32) -> Result<Self> {
         let mut regions = [None; 4];
         let mut multiplier = 0;
         let mut shared = Vec::new();
-        if read(STATUS_COMMAND) & (1 << 20) == 0 {
+        if !CommandStatus::CapabilitiesPresent.is_set(read(COMMAND_STATUS)) {
             return Err(Error::Unsupported);
         }
-        let mut next = read(CAP_PTR) as u8;
+        let [mut next, ..] = read(CAP_PTR).to_le_bytes();
         let mut visited = 0u64;
         while next != 0 {
             let off = u16::from(next);
@@ -85,16 +110,20 @@ impl Capabilities {
             }
             visited |= 1 << (off / 4);
             let header = read(off);
-            next = (header >> 8) as u8;
-            match header as u8 {
-                0x05 if header & (1 << 16) != 0 => return Err(Error::Unsupported),
-                0x11 if header & (1 << 31) != 0 => return Err(Error::Unsupported),
+            let [cap_id, link, len, kind] = header.to_le_bytes();
+            next = link;
+            match cap_id {
+                MSI_CAP if MsiCapabilityHeader::Enable.is_set(header) => {
+                    return Err(Error::Unsupported);
+                }
+                MSIX_CAP if MsixCapabilityHeader::Enable.is_set(header) => {
+                    return Err(Error::Unsupported);
+                }
                 VENDOR_CAP => {}
                 _ => continue,
             }
 
-            let kind = (header >> 24) as u8;
-            let len = u16::from((header >> 16) as u8);
+            let len = u16::from(len);
             match kind {
                 COMMON_CFG | NOTIFY_CFG | ISR_CFG | DEVICE_CFG => {
                     let min_len = if kind == NOTIFY_CFG { 20 } else { 16 };
@@ -103,15 +132,15 @@ impl Capabilities {
                     }
                     let slot = &mut regions[usize::from(kind - 1)];
                     if slot.is_none() {
-                        *slot = Some(read_capability(&mut read, off)?);
+                        let (_, cap) = read_capability(&mut read, off)?;
+                        *slot = Some(cap);
                         if kind == NOTIFY_CFG {
                             multiplier = read(off + 16);
                         }
                     }
                 }
                 SHARED_MEMORY_CFG if len == 24 && off + len <= 256 => {
-                    let id = (read(off + 4) >> 8) as u8;
-                    if let Ok(mut cap) = read_capability(&mut read, off) {
+                    if let Ok((id, mut cap)) = read_capability(&mut read, off) {
                         cap.offset |= u64::from(read(off + 16)) << 32;
                         cap.len |= u64::from(read(off + 20)) << 32;
                         shared.push((id, cap));
@@ -175,16 +204,20 @@ impl Capabilities {
     }
 }
 
-fn read_capability(read: &mut impl FnMut(u16) -> u32, off: u16) -> Result<Capability> {
-    let bar = usize::from(read(off + 4) as u8);
+fn read_capability(read: &mut impl FnMut(u16) -> u32, off: u16) -> Result<(u8, Capability)> {
+    let [bar, id, ..] = read(off + 4).to_le_bytes();
+    let bar = usize::from(bar);
     if bar >= 6 {
         return Err(Error::InvalidDevice);
     }
-    Ok(Capability {
-        bar,
-        offset: read(off + 8).into(),
-        len: read(off + 12).into(),
-    })
+    Ok((
+        id,
+        Capability {
+            bar,
+            offset: read(off + 8).into(),
+            len: read(off + 12).into(),
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]

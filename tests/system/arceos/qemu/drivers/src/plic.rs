@@ -3,7 +3,7 @@ use ax_irq::{
 };
 use ax_plat::irq::ControllerIrqTrigger;
 use ax_virtio_rng::Rng;
-use ax_virtio_transport::{DeviceType, InterruptStatus};
+use ax_virtio_transport::{DeviceType, Interrupt, InterruptStatus};
 use somehal::irq::{self, IrqAffinity, IrqDomainKind, rdif_intc::IrqTranslation};
 
 use crate::guest;
@@ -206,8 +206,7 @@ fn verify_retirement(
         Some(id)
     );
     assert!(!guest::is_empty());
-    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
-    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
+    confirm_entropy_completion(&mut rng, &mut interrupt);
 
     let device = controller.lock().unwrap();
     let enable_reg = |context: usize| (base + 0x2000 + context * 0x80) as *mut u32;
@@ -283,8 +282,7 @@ fn verify_retirement(
         source,
         "retirement left the first hardware claim outstanding"
     );
-    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
-    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
+    confirm_entropy_completion(&mut rng, &mut interrupt);
     assert!(
         guest::is_empty(),
         "the previous completion token was reusable"
@@ -296,8 +294,7 @@ fn verify_retirement(
         0,
         "a stale completion released a later hardware claim"
     );
-    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
-    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
+    confirm_entropy_completion(&mut rng, &mut interrupt);
     let finish_claim = || {
         // SAFETY: The fixture owns the current claim in this context.
         unsafe { claim.write_volatile(source) };
@@ -315,4 +312,9 @@ fn verify_retirement(
     );
     drop(interrupt);
     rng.shutdown().unwrap();
+}
+
+fn confirm_entropy_completion(rng: &mut Rng, interrupt: &mut Interrupt) {
+    assert!(interrupt.ack().contains(InterruptStatus::QUEUE_INTERRUPT));
+    assert_eq!(rng.reclaim(&mut [0]).unwrap(), 1);
 }

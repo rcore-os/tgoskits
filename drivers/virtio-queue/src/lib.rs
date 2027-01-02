@@ -51,6 +51,7 @@ pub const DESC_ADDR: usize = offset_of!(Desc, addr);
 pub const DESC_LEN: usize = offset_of!(Desc, len);
 /// Byte offset of the `flags` field in one descriptor entry.
 pub const DESC_FLAGS: usize = offset_of!(Desc, flags);
+const DESC_NEXT: usize = offset_of!(Desc, next);
 
 /// The chain continues in the entry named by the `next` field.
 pub const DESC_F_NEXT: u16 = DescF::NEXT.bits().to_ne();
@@ -472,10 +473,10 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             let last = i + 1 == buffers.len();
             let flags = buffer.flags | if last { 0 } else { DESC_F_NEXT };
             let next = if last { 0 } else { (i + 1) as u16 };
-            entry[..8].copy_from_slice(&buffer.addr.to_le_bytes());
-            entry[8..12].copy_from_slice(&buffer.len.to_le_bytes());
-            entry[12..14].copy_from_slice(&flags.to_le_bytes());
-            entry[14..].copy_from_slice(&next.to_le_bytes());
+            entry[DESC_ADDR..DESC_LEN].copy_from_slice(&buffer.addr.to_le_bytes());
+            entry[DESC_LEN..DESC_FLAGS].copy_from_slice(&buffer.len.to_le_bytes());
+            entry[DESC_FLAGS..DESC_NEXT].copy_from_slice(&flags.to_le_bytes());
+            entry[DESC_NEXT..].copy_from_slice(&next.to_le_bytes());
         }
         // SAFETY: the caller retains both the table and all referenced buffers.
         unsafe { self.add(&[head]) }

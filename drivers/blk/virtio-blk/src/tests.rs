@@ -1,4 +1,4 @@
-use core::sync::atomic::Ordering;
+use core::{assert_matches, sync::atomic::Ordering};
 
 use ax_virtio_transport::{ACCESS_PLATFORM, VERSION_1};
 use rdif_block::{BatchSubmitDisposition, OwnedRequestBatch};
@@ -126,13 +126,13 @@ fn stop_seals_the_queue_before_reset_and_retries_without_reissuing_reset() {
     let lifecycle = Arc::clone(&block.lifecycle);
     let operation = lifecycle.enter().unwrap();
     let before = log.lock().unwrap().status_writes.len();
-    assert!(matches!(
+    assert_matches!(
         block
             .advance(ControllerEvent::Shutdown)
             .unwrap()
             .controller_state(),
         ControllerState::RegisterPending { .. }
-    ));
+    );
     assert_eq!(log.lock().unwrap().status_writes.len(), before);
     drop(operation);
     let mut requests = OwnedRequestBatch::with_capacity(0);
@@ -148,7 +148,7 @@ fn stop_seals_the_queue_before_reset_and_retries_without_reissuing_reset() {
             .advance(ControllerEvent::RegisterRetry)
             .unwrap()
             .controller_state();
-        assert!(matches!(state, ControllerState::RegisterPending { .. }));
+        assert_matches!(state, ControllerState::RegisterPending { .. });
         assert_eq!(queue.shutdown(&mut sink), Err(BlkError::TimedOut));
         assert!(backend.live.load(Ordering::Relaxed) > 0);
     }

@@ -10,27 +10,41 @@ use crate::{
     PAGE_SIZE, QueueAddresses, Registers, Result, region::Region,
 };
 
+// Transport identification.
 const MAGIC: usize = 0x00;
 const VERSION: usize = 0x04;
 const DEVICE_ID: usize = 0x08;
+
+// Feature negotiation and device state.
 const DEVICE_FEATURES: usize = 0x10;
 const DEVICE_FEATURES_SEL: usize = 0x14;
 const DRIVER_FEATURES: usize = 0x20;
 const DRIVER_FEATURES_SEL: usize = 0x24;
-const GUEST_PAGE_SIZE: usize = 0x28;
+const STATUS: usize = 0x70;
+
+// Queue selection and size, shared by both versions.
 const QUEUE_SEL: usize = 0x30;
 const QUEUE_NUM_MAX: usize = 0x34;
 const QUEUE_NUM: usize = 0x38;
+
+// Legacy queue layout.
+const GUEST_PAGE_SIZE: usize = 0x28;
 const QUEUE_ALIGN: usize = 0x3c;
 const QUEUE_PFN: usize = 0x40;
+
+// Modern queue layout.
 const QUEUE_READY: usize = 0x44;
-const QUEUE_NOTIFY: usize = 0x50;
-const INTERRUPT_STATUS: usize = 0x60;
-const INTERRUPT_ACK: usize = 0x64;
-const STATUS: usize = 0x70;
 const QUEUE_DESC: usize = 0x80;
 const QUEUE_DRIVER: usize = 0x90;
 const QUEUE_DEVICE: usize = 0xa0;
+
+// Independently owned doorbell and interrupt windows.
+const QUEUE_NOTIFY: usize = 0x50;
+const INTERRUPT_STATUS: usize = 0x60;
+const INTERRUPT_ACK: usize = 0x64;
+const INTERRUPT_LEN: usize = INTERRUPT_ACK - INTERRUPT_STATUS + size_of::<u32>();
+
+// Device-specific configuration.
 const CONFIG_GENERATION: usize = 0xfc;
 const CONFIG_BASE: usize = 0x100;
 
@@ -55,7 +69,7 @@ pub unsafe fn probe(mapping: Mmio) -> Result<Device> {
         _ => return Err(Error::Unsupported),
     };
     let kind = DeviceType::from_id(control.read_u32(DEVICE_ID)).ok_or(Error::InvalidDevice)?;
-    let irq = window.slice(INTERRUPT_STATUS, INTERRUPT_ACK - INTERRUPT_STATUS + 4, 4)?;
+    let irq = window.slice(INTERRUPT_STATUS, INTERRUPT_LEN, 4)?;
     let notify = window.slice(QUEUE_NOTIFY, 4, 4)?;
     let config = if len > CONFIG_BASE {
         Some(window.slice(CONFIG_BASE, len - CONFIG_BASE, 4)?)

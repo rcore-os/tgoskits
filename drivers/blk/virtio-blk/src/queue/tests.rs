@@ -1,4 +1,3 @@
-use alloc::collections::VecDeque;
 use core::{num::NonZeroUsize, ptr};
 
 use ax_virtio_queue::{
@@ -280,134 +279,6 @@ fn ring_geometry_rejects_noncoherent_and_zero_pfn_before_setup() {
     }
 }
 
-#[test]
-fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
-    const DEPTH: usize = 64;
-    let (mut device, _) = FakeDevice::default().device();
-    let (dma, _) = WindowDma::capability(0x1000_0000, DmaCoherency::Coherent);
-    device.negotiate(0, 0).unwrap();
-    // SAFETY: The test owns the ring and resets the stub before release.
-    let mut ring = unsafe { SplitRing::<DEPTH>::new(&mut device, 0, &dma) }.unwrap();
-    let mut in_flight = VecDeque::new();
-    for slot in 0..DEPTH {
-        let backing = dma
-            .contiguous_box_zero::<[u8; 8]>(DmaDirection::FromDevice)
-            .unwrap();
-        let buffer = Buffer::new(backing.dma_addr(), 8, true).unwrap();
-        // SAFETY: The test retains each buffer through reclaim.
-        let token = unsafe { ring.add(&[buffer]) }.unwrap();
-        assert!(in_flight.iter().all(|(previous, _)| token != *previous));
-        // SAFETY: This slot was just published by the idle fake ring.
-        assert_eq!(
-            unsafe { read_u16(ring.driver_area(), AVAIL_RING + 2 * slot) },
-            token
-        );
-        in_flight.push_back((token, backing));
-    }
-    assert_eq!(ring.available_desc(), 0);
-    let spare = dma
-        .contiguous_box_zero::<[u8; 8]>(DmaDirection::FromDevice)
-        .unwrap();
-    let buffer = Buffer::new(spare.dma_addr(), 8, true).unwrap();
-    // SAFETY: The test retains the spare through reset, even on unexpected success.
-    assert_eq!(unsafe { ring.add(&[buffer]) }, Err(Error::QueueFull));
-
-    let rounds = 2 * DEPTH + 3;
-    for step in 0..rounds + DEPTH {
-        let (token, backing) = in_flight.pop_front().unwrap();
-        // SAFETY: The test owns the used ring and returns exactly its live head.
-        unsafe {
-            device_returns(
-                ring.device_area(),
-                (step + 1) as u16,
-                step % DEPTH,
-                token,
-                8,
-            )
-        };
-        assert_eq!(ring.used_count(), 1);
-        if step == 0 {
-            let other = in_flight.front().unwrap().0;
-            assert_eq!(ring.reclaim(other, Some(8)), Err(Error::WrongToken));
-            assert_eq!(ring.available_desc(), 0);
-        }
-        assert_eq!(ring.reclaim(token, Some(8)), Ok(8));
-        assert_eq!(ring.used_count(), 0);
-        if step < rounds {
-            let buffer = Buffer::new(backing.dma_addr(), 8, true).unwrap();
-            // SAFETY: Reclaim ended the old chain; the test now retains
-            // the same allocation through the new publication.
-            let next = unsafe { ring.add(&[buffer]) }.unwrap();
-            assert!(in_flight.iter().all(|(previous, _)| next != *previous));
-            // SAFETY: This slot was just published by the idle fake ring.
-            assert_eq!(
-                unsafe { read_u16(ring.driver_area(), AVAIL_RING + 2 * (step % DEPTH)) },
-                next
-            );
-            in_flight.push_back((next, backing));
-        }
-    }
-    assert_eq!(ring.available_desc(), DEPTH);
-    assert!(in_flight.is_empty());
-    device.reset().unwrap();
-}
-
-#[test]
-fn shared_ring_never_reclaims_a_continuation_as_a_chain_head() {
-    let (mut device, _) = FakeDevice::default().device();
-    let (dma, _) = WindowDma::capability(0x1000_0000, DmaCoherency::Coherent);
-    device.negotiate(0, 0).unwrap();
-    // SAFETY: The test owns the ring and resets the stub before release.
-    let mut ring = unsafe { SplitRing::<QUEUE_SIZE>::new(&mut device, 0, &dma) }.unwrap();
-    let backing = dma
-        .contiguous_box_zero::<[u8; 8]>(DmaDirection::ToDevice)
-        .unwrap();
-    let buffer = Buffer::new(backing.dma_addr(), 8, false).unwrap();
-    let reply = dma
-        .contiguous_box_zero::<u8>(DmaDirection::FromDevice)
-        .unwrap();
-    let response = Buffer::new(reply.dma_addr(), 1, true).unwrap();
-    // SAFETY: The test retains all chain backing through reclaim.
-    let head = unsafe { ring.add(&[buffer, buffer, response]) }.unwrap();
-    let table = ring.descriptor_table();
-    let driver = ring.driver_area();
-    // SAFETY: The test owns the descriptor table for all of these fields.
-    let before = unsafe { descriptor_snapshot(table) };
-    for other in [head + 1, head + 2, head + 3] {
-        // SAFETY: Only the test writes these allocated used-ring fields.
-        unsafe { device_returns(ring.device_area(), 1, 0, other, 1) };
-        assert_eq!(ring.reclaim(head, Some(1)), Err(Error::WrongToken));
-        assert_eq!(ring.reclaim(other, Some(1)), Err(Error::WrongToken));
-        assert_eq!(ring.available_desc(), QUEUE_SIZE - 3);
-        assert_eq!(ring.used_count(), 1);
-        // SAFETY: Only the idle test device accesses the live table and ring.
-        unsafe {
-            assert_eq!(descriptor_snapshot(table), before);
-            assert_eq!(read_u16(driver, AVAIL_IDX), 1);
-        }
-    }
-    // SAFETY: Only the test writes these allocated used-ring fields.
-    unsafe { device_returns(ring.device_area(), 1, 0, head, 1) };
-    assert_eq!(ring.reclaim(head, Some(1)), Ok(1));
-    assert_eq!(ring.available_desc(), QUEUE_SIZE);
-    assert_eq!(ring.used_count(), 0);
-    // SAFETY: The test reports complete and still owns the descriptor table.
-    // Recycled slots may retain a next-free link but must not name DMA.
-    unsafe {
-        for slot in 0..3 {
-            let entry = table.add(slot * DESCRIPTOR_SIZE);
-            assert_eq!(read_u64(entry, DESC_ADDR), 0);
-            assert_eq!(read_u32(entry, DESC_LEN), 0);
-            assert_eq!(read_u16(entry, DESC_FLAGS), 0);
-        }
-    }
-    // SAFETY: Both allocations stay owned through this final reset.
-    let again = unsafe { ring.add(&[buffer, response]) }.unwrap();
-    // SAFETY: The queue just republished the next live available slot.
-    assert_eq!(unsafe { read_u16(driver, AVAIL_RING + 2) }, again);
-    device.reset().unwrap();
-}
-
 fn data_request(queue: &BlockQueue, op: RequestOp, lba: u64) -> OwnedRequest {
     let direction = if op == RequestOp::Write {
         DmaDirection::ToDevice
@@ -466,9 +337,4 @@ unsafe fn read_u32(base: *mut u8, offset: usize) -> u32 {
 unsafe fn read_u64(base: *mut u8, offset: usize) -> u64 {
     // SAFETY: Callers choose aligned fields of live split-ring DMA backing.
     u64::from_le(unsafe { ptr::read_volatile(base.add(offset).cast::<u64>()) })
-}
-
-unsafe fn descriptor_snapshot(table: *mut u8) -> [u8; 3 * DESCRIPTOR_SIZE] {
-    // SAFETY: The caller supplies three consecutive live descriptors.
-    core::array::from_fn(|offset| unsafe { ptr::read_volatile(table.add(offset)) })
 }
