@@ -561,6 +561,157 @@ static void release_guest(struct guest g, size_t size)
     CHECK(munmap(g.run, size) == 0 && munmap(g.ram, 4096) == 0);
 }
 
+/* Linux and Starry may split one REP differently. Check the byte stream
+ * and architectural progress, never the number of KVM_RUN calls on Linux. */
+static unsigned collect_outsb(struct guest g, size_t size, const uint8_t *expected, size_t len)
+{
+    unsigned exits = 0;
+    while (len) {
+        run_vcpu(g.cpu);
+        struct kvm_run *run = g.run;
+        CHECK(run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT);
+        CHECK(run->io.port == 0xe9 && run->io.size == 1);
+        size_t count = run->io.count;
+        CHECK(count && count <= len && run->io.data_offset <= size - count);
+        CHECK(!memcmp((uint8_t *)run + run->io.data_offset, expected, count));
+        expected += count;
+        len -= count;
+        exits++;
+    }
+    return exits;
+}
+
+static void check_rep_outsb(int kvm, size_t size, int starry)
+{
+    const uint8_t code[] = {0xf3, 0x6e, 0xf4}; /* rep outsb; hlt */
+    struct guest g = guest_at(kvm, size, code, sizeof(code));
+    enum { bytes = 551 };
+    for (unsigned i = 0; i < bytes; i++)
+        g.ram[0x200 + i] = (uint8_t)(i * 37 + 11);
+    struct kvm_regs r = {.rip = 0x1000, .rflags = 2, .rdx = 0xe9,
+                         .rsi = 0x12341200, .rcx = 0x45670000 + bytes};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    unsigned exits = collect_outsb(g, size, g.ram + 0x200, bytes);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+    CHECK(r.rip == 0x1003 && r.rsi == 0x12341200 + bytes && r.rcx == 0x45670000);
+    if (starry)
+        CHECK(exits < bytes);
+    printf("KVM REP OUTSB: %d bytes in %u exits\n", bytes, exits);
+
+    /* CX=0 skips the transfer even if DS:SI names no memory. */
+    r.rip = 0x1000;
+    r.rsi = 0x3000;
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rsi == 0x3000 && r.rcx == 0x45670000);
+
+    /* Backward string operations must preserve the order of port writes. */
+    r.rip = 0x1000;
+    r.rflags = 0x402;
+    r.rsi = 0x1002;
+    r.rcx = 3;
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    const uint8_t reverse[] = {0xf4, 0x6e, 0xf3};
+    collect_outsb(g, size, reverse, sizeof(reverse));
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rsi == 0xfff && !r.rcx);
+
+    if (starry) {
+        /* Only the first page exists. Complete its prefix exactly once,
+         * then recover the missing page without replaying the prefix. */
+        memcpy(g.ram + 4093, "abc", 3);
+        r.rip = 0x1000;
+        r.rflags = 2;
+        r.rsi = 0x1ffd;
+        r.rcx = 5;
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+        collect_outsb(g, size, g.ram + 4093, 3);
+        struct kvm_regs pending;
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &pending) == 0);
+        CHECK(pending.rip == 0x1000 && pending.rsi == 0x2000 - g.run->io.count);
+        CHECK(pending.rcx == 2 + g.run->io.count);
+        g.run->io.count = 99;
+        g.run->kvm_valid_regs = UINT64_C(1) << 63;
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINVAL);
+        g.run->kvm_valid_regs = 0;
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == pending.rip && r.rsi == pending.rsi && r.rcx == pending.rcx);
+        g.run->immediate_exit = 1;
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+        g.run->immediate_exit = 0;
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1000 && r.rsi == 0x2000 && r.rcx == 2);
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EFAULT);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1000 && r.rsi == 0x2000 && r.rcx == 2);
+        struct kvm_userspace_memory_region slot = {
+            .slot = 1, .guest_phys_addr = 0x2000, .memory_size = 4096,
+            .userspace_addr = (uintptr_t)g.ram,
+        };
+        CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+        collect_outsb(g, size, code, 2);
+        run_vcpu(g.cpu);
+        CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1003 && r.rsi == 0x2002 && !r.rcx);
+
+        /* DS is deliberately not page aligned. SI wraps in the middle
+         * of a page and the next access must use DS:0000. */
+        slot.guest_phys_addr = 0x11000;
+        CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+        struct kvm_sregs s;
+        CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+        s.ds.selector = 0x101;
+        s.ds.base = 0x1010;
+        CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+        memcpy(g.ram + 14, "wrap", 4);
+        r.rip = 0x1000;
+        r.rsi = 0x1234fffe;
+        r.rcx = 4;
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+        collect_outsb(g, size, g.ram + 14, 2);
+        slot.memory_size = 0;
+        CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+        collect_outsb(g, size, g.ram + 16, 2);
+        run_vcpu(g.cpu);
+        CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1003 && r.rsi == 0x12340002 && !r.rcx);
+        s.ds.base = s.ds.selector = 0;
+        CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+
+        /* A segment override cannot silently select the default data segment. */
+        const uint8_t override[] = {0x26, 0xf3, 0x6e};
+        memcpy(g.ram, override, sizeof(override));
+        r.rip = 0x1000;
+        r.rsi = 0x1200;
+        r.rcx = 2;
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EOPNOTSUPP);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1000 && r.rsi == 0x1200 && r.rcx == 2);
+        memcpy(g.ram, code, sizeof(code));
+
+        /* Single-stepping must never collapse multiple iterations. */
+        r.rflags = 0x102;
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EOPNOTSUPP);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == 0x1000 && r.rsi == 0x1200 && r.rcx == 2);
+        r.rflags = 2;
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+        collect_outsb(g, size, g.ram + 0x200, 2);
+        run_vcpu(g.cpu);
+        CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    }
+    release_guest(g, size);
+    puts("KVM REP OUTSB: progress and output passed");
+}
+
 static volatile sig_atomic_t delivered;
 
 static void mark_signal(int signo)
@@ -919,6 +1070,7 @@ int main(int argc, char **argv)
     CHECK(size >= (int)sizeof(struct kvm_run));
     if (argc == 2)
         check_create_permission(kvm);
+    check_rep_outsb(kvm, (size_t)size, argc == 2);
     check_guest(kvm, size, 'J', 0);
     check_guest(kvm, size, 'U', argc == 2);
     puts("KVM execution: pending IN completed once, IRQ delivered on resume");

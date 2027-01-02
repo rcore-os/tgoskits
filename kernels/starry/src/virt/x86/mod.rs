@@ -22,6 +22,7 @@ use crate::{Errno, StarryResult, mm::MmPin, sync::Mutex};
 #[derive(Debug)]
 pub(crate) enum X86Exit {
     Window,
+    RepOutsb { port: u16, next_rip: u64 },
     Unknown(u64),
 }
 

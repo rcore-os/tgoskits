@@ -78,6 +78,8 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 [信号掩码](https://github.com/torvalds/linux/blob/v6.12/virt/kvm/kvm_main.c#L4580-L4603) 由 vCPU 独占保存。空指针清除覆盖，非空时先检查 4 字节头部的长度是否为 8，再复制紧随其后的 8 字节。长度错误返回 `EINVAL`，用户内存不可读返回 `EFAULT`，原设置均保留。设置全零掩码让挂起信号在运行期间可见，清除覆盖则沿用调用线程自己的掩码。线程信号管理器始终去除 SIGKILL 和 SIGSTOP。无论正常退出、立即退出或执行失败，返回用户态前都先恢复原掩码。
 
+端口字符串输出限无分页、16 位实模式下的两字节 `REP OUTSB`。后端识别方向、宽度和重复标志，卸载后由设备层从 DS:SI 读取字节。CX 为零时只完成指令。正向输出每批最多 16 字节，且不越过当前页、段限或 SI 回绕点。反向逐字节输出。用户态按 `size=1` 和 `count` 从运行页取连续字节。每次输出的进度由 vCPU 保存，在下次有效的 `KVM_RUN` 完成。剩余计数非零时保持指令地址。源地址没有 RAM 映射时返回 `EFAULT`，已交付的前缀不重放。普通 `OUTSB`、额外前缀、单步和其他字符串 I/O 继续返回 `EOPNOTSUPP`。
+
 用户态从内核提供的 `data_offset` 找到端口缓冲区。输入时只填写该处的数据。MMIO 的 `len` 是[当前分片的有效字节数](https://github.com/rcore-os/tgoskits/pull/3596#discussion_r5072323530)，取值 1 到 8。首版解码的实模式 MOV 最宽 4 字节。从 0x6ffd 读 4 字节时，先在 0x6ffd 交付 3 字节，再在 0x7000 交付最后 1 字节。每次只读写 `data[..len]`，工作进度保存在内核里。
 
 执行顺序依据 [Linux v6.12 的 KVM API](https://docs.kernel.org/6.12/virt/kvm/api.html)、[x86 KVM_RUN 实现](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kvm/x86.c#L11519-L11579) 和 [A 的复审要求](https://github.com/rcore-os/tgoskits/pull/3596#pullrequestreview-6525268959)。
