@@ -874,9 +874,14 @@ pub fn sys_io_setup(
     // Allocate the user ring before publishing the context globally.
     let (ring_size, ring_events) = aio_ring_layout(nr_events)?;
     let curr = current;
-    let aspace = curr.as_thread().proc_data.pin_aspace()?;
+    let proc_data = &curr.as_thread().proc_data;
+    let as_limit = proc_data.rlimit_current(linux_raw_sys::general::RLIMIT_AS);
+    let aspace = proc_data.pin_aspace()?;
     let ring_vaddr = {
         let mut guard = aspace.lock();
+        // Linux aio_setup_ring() maps the ring through do_mmap(), whose
+        // may_expand_vm() enforces RLIMIT_AS and returns -ENOMEM.
+        crate::syscall::check_rlimit_as(&guard, 0, ring_size, as_limit)?;
         allocate_aio_ring(&mut guard, ring_size)?
     };
     let ring = initial_ring(ctx_id, ring_events)?;
