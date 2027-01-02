@@ -1250,18 +1250,22 @@ impl MappingExecution for FileBackend {
                             .0
                             .page_object_for_va(addr, paddr)
                             .ok_or(StarryError::BadState)?;
+                        let generation = page.writeback_generation();
                         self.0.cache.mark_mmap_dirty_page(pn)?;
                         page.prepare_executable_mapping(paddr, PAGE_SIZE_4K, flags);
-                        if pt.remap_page(addr, paddr, flags)? != PAGE_SIZE_4K {
-                            return Err(StarryError::BadState);
-                        }
-                        materialization.push(PreparedPteOwner::updated(
-                            addr,
-                            paddr,
-                            PAGE_SIZE_4K,
-                            page,
-                            Some(self.rss_kind()),
-                        ));
+                        // Defer hardware WRITE until slot publication verifies writeback_generation
+                        // under `mapping_graph`.
+                        materialization.push(
+                            PreparedPteOwner::updated(
+                                addr,
+                                paddr,
+                                PAGE_SIZE_4K,
+                                page,
+                                Some(self.rss_kind()),
+                            )
+                            .with_writeback_generation(generation)
+                            .with_deferred_write_flags(flags),
+                        );
                         materialization.increment_satisfied(1)?;
                     } else if page_flags.contains(access_flags) {
                         materialization.increment_satisfied(1)?;
@@ -1269,16 +1273,18 @@ impl MappingExecution for FileBackend {
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
-                    let map_flags = if is_write_access {
-                        flags
-                    } else {
-                        flags - MappingFlags::WRITE
-                    };
-                    let owner = self.prepare_page(addr, pn, is_write_access)?;
+                    // Always install read-only first; hardware WRITE is upgraded under
+                    // `mapping_graph` once rmap and writeback_generation are verified.
+                    let initial_flags = flags - MappingFlags::WRITE;
+                    let mut owner = self.prepare_page(addr, pn, is_write_access)?;
+                    if is_write_access {
+                        owner = owner.with_deferred_write_flags(flags);
+                    }
                     owner
                         .page
-                        .prepare_executable_mapping(owner.paddr, PAGE_SIZE_4K, map_flags);
-                    if let Err(error) = pt.map_page(addr, owner.paddr, PAGE_SIZE_4K, map_flags) {
+                        .prepare_executable_mapping(owner.paddr, PAGE_SIZE_4K, flags);
+                    if let Err(error) = pt.map_page(addr, owner.paddr, PAGE_SIZE_4K, initial_flags)
+                    {
                         self.0.cancel_page_publication(addr, &owner.page)?;
                         return Err(error.into());
                     }

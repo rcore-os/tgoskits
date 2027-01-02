@@ -421,12 +421,18 @@ pub(super) struct PreparedPteOwner {
     pub resident_kind: Option<RssKind>,
     pub transition: PteOwnerTransition,
     pub expected_writeback_generation: Option<u64>,
+    pub deferred_write_flags: Option<MappingFlags>,
     pub provider_publication: ProviderPublication,
 }
 
 impl PreparedPteOwner {
     pub(super) fn with_writeback_generation(mut self, generation: u64) -> Self {
         self.expected_writeback_generation = Some(generation);
+        self
+    }
+
+    pub(super) fn with_deferred_write_flags(mut self, flags: MappingFlags) -> Self {
+        self.deferred_write_flags = Some(flags);
         self
     }
 
@@ -445,6 +451,7 @@ impl PreparedPteOwner {
             page,
             resident_kind,
             expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Installed,
             provider_publication,
         }
@@ -465,6 +472,7 @@ impl PreparedPteOwner {
             page,
             resident_kind,
             expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Replaced,
             provider_publication,
         }
@@ -484,6 +492,7 @@ impl PreparedPteOwner {
             page,
             resident_kind,
             expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Updated,
             provider_publication: ProviderPublication::Complete,
         }

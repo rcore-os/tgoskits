@@ -38,6 +38,12 @@ use readahead::ReadAheadState;
 #[cfg(feature = "vfs")]
 pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 use resize::GrowOutcome;
+
+enum ExtendWriteOutcome {
+    Committed(u64),
+    NoSpace,
+    PrepareFailed(VfsError),
+}
 #[cfg(feature = "vfs")]
 pub(crate) use writeback_worker::start_background_writeback;
 
@@ -1556,20 +1562,28 @@ impl CacheIo {
                         prepare.take(),
                     )
                 })? {
-                    GrowOutcome::Committed(next) => next,
-                    GrowOutcome::NoSpace if current != offset => break,
-                    GrowOutcome::NoSpace => return Err(VfsError::StorageFull),
+                    ExtendWriteOutcome::Committed(next) => next,
+                    ExtendWriteOutcome::NoSpace if current != offset => break,
+                    ExtendWriteOutcome::NoSpace => return Err(VfsError::StorageFull),
+                    ExtendWriteOutcome::PrepareFailed(_) if current != offset => break,
+                    ExtendWriteOutcome::PrepareFailed(err) => return Err(err),
                 };
             } else {
                 let (pin, prepared) = if let Some(prepare) = prepare.take() {
                     self.prepare_overwrite(pn, n != PAGE_SIZE, update, prepare)?
-                } else if let Some(pin) = self.pin_resident_page_if_present(pn)? {
-                    (Some(pin), None)
                 } else {
-                    (
-                        None,
-                        Some(self.prepare_cache_page(&self.file, pn, n != PAGE_SIZE)?),
-                    )
+                    let target = match self.pin_resident_page_if_present(pn) {
+                        Ok(Some(pin)) => Ok((Some(pin), None)),
+                        Ok(None) => self
+                            .prepare_cache_page(&self.file, pn, n != PAGE_SIZE)
+                            .map(|page| (None, Some(page))),
+                        Err(err) => Err(err),
+                    };
+                    match target {
+                        Ok(target) => target,
+                        Err(_) if current != offset => break,
+                        Err(err) => return Err(err),
+                    }
                 };
                 self.commit_or_install_write_chunk(pn, page_offset, &bytes[..n], prepared);
                 drop(pin);
@@ -1589,7 +1603,7 @@ impl CacheIo {
         buf: &mut (impl Read + IoBuf),
         end: &mut u64,
         prepare: Option<impl FnOnce() -> VfsResult<()>>,
-    ) -> VfsResult<GrowOutcome<u64>> {
+    ) -> VfsResult<ExtendWriteOutcome> {
         let pn = (start / PAGE_SIZE as u64) as u32;
         let offset = (start % PAGE_SIZE as u64) as usize;
         let mut cursor = start + bytes.len() as u64;
@@ -1601,16 +1615,25 @@ impl CacheIo {
         // worker cannot persist the tentative tail between resize and rollback.
         let _writeback = self.shared.writeback_lock.lock();
         let mut update = self.shared.lock_for_update();
-        let existing_pin = self.pin_resident_page_if_present(pn)?;
+        let existing_pin = match self.pin_resident_page_if_present(pn) {
+            Ok(pin) => pin,
+            Err(err) => return Ok(ExtendWriteOutcome::PrepareFailed(err)),
+        };
         let old_len = self.shared.len();
         let zeroed_by_grow = self.gap_tail(start, old_len) == Some(pn);
         let prepared = if existing_pin.is_none() && !zeroed_by_grow {
             let read_backing =
                 u64::from(pn) * (PAGE_SIZE as u64) < old_len && bytes.len() != PAGE_SIZE;
-            Some(self.prepare_cache_page(&self.file, pn, read_backing)?)
+            match self.prepare_cache_page(&self.file, pn, read_backing) {
+                Ok(page) => Some(page),
+                Err(err) => return Ok(ExtendWriteOutcome::PrepareFailed(err)),
+            }
         } else {
             None
         };
+        if let Err(err) = self.shared.prepare_mapping_epoch() {
+            return Ok(ExtendWriteOutcome::PrepareFailed(err));
+        }
         // A private replacement of the old EOF page leaves the entire old
         // view intact. Readers may fill it while the backing length changes.
         let private_overwrite =
@@ -1631,8 +1654,8 @@ impl CacheIo {
         );
         drop(existing_pin);
         match result? {
-            GrowOutcome::Committed(()) => Ok(GrowOutcome::Committed(cursor)),
-            GrowOutcome::NoSpace => Ok(GrowOutcome::NoSpace),
+            GrowOutcome::Committed(()) => Ok(ExtendWriteOutcome::Committed(cursor)),
+            GrowOutcome::NoSpace => Ok(ExtendWriteOutcome::NoSpace),
         }
     }
 
