@@ -5,6 +5,29 @@ sidebar_label: "测试基础设施"
 
 # 测试基础设施
 
+## 选入口
+
+| 目的 | 入口 | 谁决定成员 |
+| --- | --- | --- |
+| 验证开发机上能证明的行为 | `cargo xtask test` | 包内的 [Cargo 元数据](./test) |
+| 验证某个系统目标 | `cargo xtask test qemu`、`test board` | `tests/system`、套件声明与 Cargo 测试目标 |
+| 启动应用 | `cargo xtask app qemu`、`app board` | `apps/<os>/` 下的运行配置 |
+| 校验检查归属与机器条件 | `cargo xtask ci check` | 产品目录与 CI 声明双向核对 |
+| 复现 CI 检查 | `cargo xtask ci test --group starry` | CI 规划器；默认不运行实体板卡 |
+
+应用和系统可以共用构建器，但默认范围不同。系统目标不指定 `--case` 就是整套；应用可能交互、写盘或长跑，启动必须点名，或者显式选择 QEMU 常规批次。普通命令不读 `.github`；只有 `ci` 才需要 CI 规划器和 runner 配置。
+
+```bash
+cargo xtask app check
+cargo xtask app qemu --os arceos --arch riscv64 --app helloworld
+cargo xtask app qemu --os starry --arch x86_64 --app git --plan --json
+cargo xtask app qemu --os axvisor --arch aarch64 --list
+```
+
+- ArceOS 以应用包及就近构建配置为准，普通 `helloworld` 与 EFI、initramfs 等场景分开。仅有 Cargo 包的辅助工具不是可运行应用。
+- [Starry 应用](./starry/app) 可用 `app.toml` 声明手工范围、能力和输入。宿主准备、目标环境准备和板端初始化不能互换。
+- AxVisor 以应用组和客体启动关系为准，组内共享输入必须一致。外部应用根只在显式选择时使用；压力和手工场景不因添加配置而进入常规批次。
+
 ## 按目标运行系统测试
 
 省略 `--case` 就是该目标在主 CI 的整套，包括配套的内核测试、跨架构测试和声明的变体。先看计划再决定是否占用设备：
@@ -17,7 +40,9 @@ cargo xtask test qemu --os starry --arch riscv64
 cargo xtask test board --os starry --board aka-00-sg2002
 ```
 
-`check` 检查目录、输入文件、CI 归属和全部宿主组合；`--list` 给出 ID、变体、资源、归属、条件和跳过原因；`--plan` 增加批次、成员与配置来源。两种查询都支持 `--json`（`schema_version = 1`）。查询不会构建客户机、下载镜像、占板或写入执行快照。记录数不等于启动数：同一批次可有多个成员。环境条件缺失会显示 `skipped`，不会把密钥值写进计划。
+`test check` 校验产品输入和宿主组合；`app check` 检查应用目录。`--list` 给出可选项和限制，`--plan` 展开批次、变体和配置来源。查询支持 `--json`，请检查版本字段，不再从产品记录读取 CI 归属。查询不构建客户机、不下载镜像、不占板、不写入运行快照。记录数不等于启动数：同一批次可有多个成员。可选输入缺失会给出原因，不输出密钥。
+
+普通开发环境可以用 `cargo xtask test qemu --os arceos --arch x86_64 --portable`。这是 **main 中不要求专用环境的子集**，不是“忽略本机缺失的依赖”。它不能和专用资源、非 main 或范围外的显式 ID 混用。普通工具缺失仍会报错，子集通过不代表整套通过。
 
 `--case` 可重复或用逗号分隔，按 ID、目录前缀或 `ID@变体` 过滤；拼错其中一项也会失败。`--tier` 默认为 `main`，`nightly` 和 `manual` 需要显式选择。无自动判定的手工配置只能列出，不能当作通过。应用、性能、NixOS 和专项入口不属于普通整套。
 
@@ -37,7 +62,9 @@ resource = "cpu"
 requires = ["vmx"]
 ```
 
-4. 执行 `cargo xtask test check`，再看对应目标的 `--plan`，核对实际批次和唯一归属，最后实跑。只有新增目标、资源或分层才改 `.github/ci/checks`。`--since <ref>` 只在能确定单项影响时缩小范围；共享输入、删除、未知路径和无法比较的基线按目标扩大。无影响与错误的选择器不同。
+4. 执行 `cargo xtask test check`，再看对应目标的 `--plan`，核对实际批次，最后实跑。用 `cargo xtask ci check` 核对自动变体的唯一归属和机器能力。只有新增目标、资源或分层才改 `.github/ci/checks`。`--since <ref>` 只在能确定单项影响时缩小范围；共享输入、删除、未知路径和无法比较的基线按目标扩大。无影响与错误的选择器不同。
+
+用例依赖 `apps/` 中的客体或共享输入时，把相对路径写到消费方 `suite-policy.toml` 的 `inputs` 中，例如 `tests/system/arceos/qemu/boot/warm-handoff/`。CI 根据这些声明定位目标，删除或共享输入不能依赖手写应用名表。复跑、可选环境和共享启动许可只在原有作用域生效，不推给任意后代。
 
 Starry 板测共享 DTB 使用 `${workspace}/platforms/…` 等显式锚点。一般相对路径相对原始配置，命令行覆盖相对调用目录，临时 TOML 不改变基准。会话文件仍以用例目录为准。缺省 DTB 不等于显式指定 DTB。
 
@@ -49,7 +76,9 @@ Starry 板测共享 DTB 使用 `${workspace}/platforms/…` 等显式锚点。�
 | `cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield` | `cargo xtask test qemu --os arceos --arch riscv64 --case rust/task-yield` |
 | `cargo xtask starry test board --board aka-00-sg2002` | `cargo xtask test board --os starry --board aka-00-sg2002` |
 | 系统检查的 `command`、`cases`、`group` | `[[check.suite]]` 声明目标和资源，成员由套件持有 |
-| `std_test_features` 或 Rust 固定组合 | 包内 `[[package.metadata.axbuild.std_test_profiles]]` |
+| `cargo xtask starry app qemu -t git --arch riscv64` | `cargo xtask app qemu --os starry --app git --arch riscv64` |
+| `requirements.toml`、`suite-variants.toml` | 原目录的 `suite-policy.toml` |
+| 外部包名表、`std_test_features` 或 Rust 固定组合 | 包内 `[[package.metadata.axbuild.std_test_profiles]]` |
 
 旧的 OS 专用测试命令保留一个发布周期，用于原有筛选和专项参数；普通入口迁移后不要在 CI 写回点名串。`cargo xtask test` 和 `cargo xtask test --since origin/dev` 仍是[宿主测试](./test)，诊断用 `ktest`、`cross-test` 不变。
 

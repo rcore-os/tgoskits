@@ -56,7 +56,7 @@ gh workflow run starry-apps.yml --ref <branch> -f run_clippy_all=true
 | --- | --- | --- |
 | `nix`（x86_64/AArch64） | `test_nix.sh --ci` 保留预装检查、无沙箱、nixpkgs | 沙箱阶段依赖未完成的 UID/GID 映射；显式 `NIX_SANDBOX_TEST_SKIPPED`，汇总 3 通过、1 跳过 |
 | `py-sci2`（x86_64/AArch64） | `run-pysci2.sh --ci` 保留七个模块 | Matplotlib/Statsmodels 受 NumPy 多维索引异常影响；显式两项跳过，成功为 `7/7`，跳过不计通过 |
-| `web-browser-firefox` | 通过 `apps/.ignore` 移出默认发现，显式 `-t` 可选 | 导航后渲染观察超时；不进入批次，不计为通过 |
+| `web-browser-firefox` | 通过 `app.toml` 移出常规批次，显式 `--app` 可选 | 导航后渲染观察超时；不进入批次，不计为通过 |
 
 Nix 和 py-sci2 的客户机脚本不带 `--ci` 时仍执行完整检查。恢复自动验收前，须分别
 验证映射语义、原两科学计算模块及 Firefox 完整渲染判定。单独 NixOS Stage-2、
@@ -102,7 +102,7 @@ gh workflow run starry-apps.yml --ref <branch> -f arches=riscv64
 每个明确指定的应用/架构组合使用独立 job，复用正常 Apps 的容器、运行器、缓存、
 网络区域及预检查，直接调用原应用命令；失败不取消其他 job，最终仍汇总失败。
 `apps=nixos` 使用原 NixOS 容器流程，只支持 x86_64；显式选择会执行原入口，即使
-应用在默认 `apps/.ignore` 中。需要特殊能力或非标准 QEMU 配置的应用仍受原运行器
+应用声明了 `automatic = false`。需要特殊能力或非标准 QEMU 配置的应用仍受原运行器
 约束，不能据此保证任意应用在所有架构上运行。
 
 不存在的应用、无效架构或不支持的组合会明确报错。`run_clippy_all=true` 可额外
