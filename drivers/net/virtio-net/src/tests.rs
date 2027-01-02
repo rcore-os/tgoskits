@@ -2,6 +2,7 @@ extern crate std;
 
 use core::{
     alloc::Layout,
+    assert_matches,
     sync::atomic::{AtomicU8, AtomicU32, AtomicUsize},
 };
 use std::sync::{Mutex, MutexGuard};
@@ -134,6 +135,50 @@ fn inflight_complete_after_stop_and_unpublished_rollback_return_clean_tokens() {
 }
 
 #[test]
+fn a_published_token_collision_keeps_both_buffers_until_confirmed_stop() {
+    let (net, dma, hardware) = new_fake_device();
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dma,
+        Layout::from_size_align(BUFFER_SIZE, BUFFER_ALIGN).unwrap(),
+        DmaDirection::ToDevice,
+        2,
+    )
+    .unwrap();
+    let mut owner = net.group.task.lock().unwrap();
+    owner.start().unwrap();
+    let stale = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+    let stale_addr = stale.bus_addr();
+    stale.prepare_and_mark_in_flight().unwrap();
+    // A fresh ring publishes its first chain at token zero. Inject a stale
+    // owner at that slot without touching any DMA-visible descriptors.
+    let backing = owner.backing.as_mut().unwrap();
+    assert!(backing.tx_inflight.try_insert(0, stale).is_ok());
+    let packet = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+    let packet_addr = packet.bus_addr();
+    assert!(owner.submit_tx(packet).is_ok(), "publication consumed it");
+    assert!(owner.state == RunState::Faulted);
+    let backing = owner.backing.as_ref().unwrap();
+    assert_eq!(
+        backing.tx_inflight.slots[0].as_ref().unwrap().bus_addr(),
+        stale_addr
+    );
+    assert_eq!(backing.orphan.as_ref().unwrap().bus_addr(), packet_addr);
+
+    hardware.hold_reset.store(true, Ordering::Relaxed);
+    let stopped = owner.stop();
+    let blocked = pool.alloc().is_err();
+    hardware.status.store(0, Ordering::Relaxed);
+    hardware.hold_reset.store(false, Ordering::Relaxed);
+    owner.stop().unwrap();
+    assert_matches!(stopped, Err(NetError::DmaShutdownUnconfirmed));
+    assert!(blocked);
+    let first = pool.alloc().unwrap();
+    let second = pool.alloc().unwrap();
+    assert_eq!(pool.stats().leaked_in_flight_drops, 0);
+    drop((first, second));
+}
+
+#[test]
 fn rearm_never_consumes_isr_and_remasks_for_queue_work_or_a_racing_irq() {
     let (net, _, hardware) = new_fake_device();
     let group = Arc::clone(&net.group);
@@ -144,10 +189,10 @@ fn rearm_never_consumes_isr_and_remasks_for_queue_work_or_a_racing_irq() {
         .pop()
         .unwrap();
     assert_eq!(hardware.status.load(Ordering::Relaxed) & DRIVER_OK, 0);
-    assert!(matches!(
+    assert_matches!(
         parts.owner_startup.as_mut().unwrap().start(0),
         Ok(NetOwnerStartupProgress::Ready)
-    ));
+    );
     assert_eq!(
         hardware.status.load(Ordering::Relaxed) & DRIVER_OK,
         DRIVER_OK
@@ -236,10 +281,7 @@ fn config_only_irq_wakes_the_idle_owner_and_stops_a_reset_requested_device() {
     assert_ne!(hardware.status.load(Ordering::Relaxed), 0);
     // The first step of the scheduled poll handles the fault, not a second ISR
     // read in task context or a later device teardown.
-    assert!(matches!(
-        parts.irq_control.quiesce(),
-        Err(NetError::Stopped)
-    ));
+    assert_matches!(parts.irq_control.quiesce(), Err(NetError::Stopped));
     assert_eq!(hardware.status.load(Ordering::Relaxed), 0);
     assert_eq!(hardware.acknowledgements.load(Ordering::Relaxed), 1);
 }
@@ -303,15 +345,12 @@ fn oversized_rx_completion_is_not_reclaimed_before_reset_readback() {
         reset_requests + 1
     );
     assert!(pool.alloc().is_err());
-    assert!(matches!(
+    assert_matches!(
         parts.irq_control.shutdown(),
         Err(NetError::DmaShutdownUnconfirmed)
-    ));
+    );
     assert!(pool.alloc().is_err());
-    assert!(matches!(
-        parts.irq_control.rearm_and_check(0),
-        Err(NetError::Stopped)
-    ));
+    assert_matches!(parts.irq_control.rearm_and_check(0), Err(NetError::Stopped));
 
     // Release the simulated device's delayed reset acknowledgement without
     // restarting it. Only a later confirmed readback makes the pool reusable.
@@ -368,14 +407,11 @@ fn platform_irq_gate_follows_owner_start_and_stop() {
         let started = startup.start(0);
         assert_eq!(calls.lock().unwrap().as_slice(), &[false]);
         if refuse_unmask {
-            assert!(matches!(started, Err(NetError::IrqUnavailable)));
-            assert!(matches!(
-                parts.irq_control.rearm_and_check(0),
-                Err(NetError::Stopped)
-            ));
+            assert_matches!(started, Err(NetError::IrqUnavailable));
+            assert_matches!(parts.irq_control.rearm_and_check(0), Err(NetError::Stopped));
             startup.cancel().unwrap();
         } else {
-            assert!(matches!(started, Ok(NetOwnerStartupProgress::Ready)));
+            assert_matches!(started, Ok(NetOwnerStartupProgress::Ready));
             parts.irq_control.quiesce().unwrap();
             assert_eq!(calls.lock().unwrap().as_slice(), &[false]);
             parts.irq_control.shutdown().unwrap();

@@ -170,6 +170,8 @@ impl IrqState {
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
     use ax_virtio_transport::{InterruptSource, InterruptStatus};
 
     use super::*;
@@ -220,7 +222,7 @@ mod tests {
             armed: false,
         };
 
-        assert!(matches!(worker.quiesce(), Err(VsockError::NotAvailable)));
+        assert_matches!(worker.quiesce(), Err(VsockError::NotAvailable));
         assert_eq!(transitions.load(Ordering::Relaxed), 1);
         worker.shutdown().unwrap();
         assert_eq!(transitions.load(Ordering::Relaxed), 3);

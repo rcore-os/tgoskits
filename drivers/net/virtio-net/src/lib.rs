@@ -594,6 +594,11 @@ enum RunState {
     Unconfirmed,
 }
 
+enum PacketQueue {
+    Tx,
+    Rx,
+}
+
 struct NetInner {
     dma: DeviceDma,
     header_len: usize,
@@ -719,17 +724,7 @@ impl NetInner {
                 return Err(SubmitError::new(buffer, map_net_error(error)));
             }
         };
-        if let Err(buffer) = backing.tx_inflight.try_insert(token, buffer) {
-            // The chain is already published. Keep its token and reject all
-            // further submissions instead of reporting an unconsumed buffer.
-            log::error!("virtio-net: published TX token already owned");
-            backing.orphan = Some(buffer);
-            self.state = RunState::Faulted;
-            return Ok(());
-        }
-        if backing.tx.should_notify() {
-            backing.tx.notify();
-        }
+        Self::register_published(backing, &mut self.state, PacketQueue::Tx, token, buffer);
         Ok(())
     }
 
@@ -802,15 +797,7 @@ impl NetInner {
                 return Err(SubmitError::new(buffer, map_net_error(error)));
             }
         };
-        if let Err(buffer) = backing.rx_inflight.try_insert(token, buffer) {
-            log::error!("virtio-net: published RX token already owned");
-            backing.orphan = Some(buffer);
-            self.state = RunState::Faulted;
-            return Ok(());
-        }
-        if backing.rx.should_notify() {
-            backing.rx.notify();
-        }
+        Self::register_published(backing, &mut self.state, PacketQueue::Rx, token, buffer);
         Ok(())
     }
 
@@ -879,6 +866,30 @@ impl NetInner {
                 error.error()
             );
             self.state = RunState::Faulted;
+        }
+    }
+
+    fn register_published(
+        backing: &mut NetBacking,
+        state: &mut RunState,
+        queue: PacketQueue,
+        token: u16,
+        buffer: DmaBuffer,
+    ) {
+        let (ring, inflight, name) = match queue {
+            PacketQueue::Tx => (&backing.tx, &mut backing.tx_inflight, "TX"),
+            PacketQueue::Rx => (&backing.rx, &mut backing.rx_inflight, "RX"),
+        };
+        if let Err(buffer) = inflight.try_insert(token, buffer) {
+            // Publication already transferred ownership. Keep the buffer until
+            // reset is confirmed and reject further submissions to either queue.
+            log::error!("virtio-net: published {name} token already owned");
+            backing.orphan = Some(buffer);
+            *state = RunState::Faulted;
+            return;
+        }
+        if ring.should_notify() {
+            ring.notify();
         }
     }
 }

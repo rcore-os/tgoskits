@@ -1,6 +1,9 @@
 //! Task-owned stream state and payload-byte credit accounting.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{
+    BTreeMap, BTreeSet, VecDeque,
+    btree_map::{Entry, OccupiedEntry},
+};
 
 use rdif_vsock::{VsockConnId, VsockError, VsockEvent};
 
@@ -41,6 +44,20 @@ pub(super) struct Action {
     pub event: Option<VsockEvent>,
 }
 
+enum Incoming {
+    Reset,
+    Reject,
+    Update(StreamUpdate),
+}
+
+enum StreamUpdate {
+    Connect,
+    Data,
+    Shutdown,
+    CreditRequest,
+    CreditUpdate,
+}
+
 impl Connections {
     pub fn listen(&mut self, port: u32) {
         self.listeners.insert(port);
@@ -50,7 +67,7 @@ impl Connections {
         if self.streams.contains_key(&id) {
             return Err(VsockError::AlreadyExists);
         }
-        let stream = self.new_stream(Phase::Connecting)?;
+        let stream = Self::new_stream(self.streams.len(), Phase::Connecting)?;
         let request = stream.packet(id, Op::Request, 0);
         self.streams.insert(id, stream);
         Ok(request)
@@ -142,90 +159,34 @@ impl Connections {
     /// With no TX space, leave packets requiring a response in their
     /// original RX slot. Validation must not mutate the stream on deferral.
     pub fn try_receive(&mut self, packet: Packet, body: &[u8], can_reply: bool) -> Option<Action> {
-        if !can_reply && !self.local_only(packet, body) {
-            return None;
-        }
-        let action = self.receive_packet(packet, body, can_reply);
-        debug_assert!(can_reply || action.reply.is_none());
-        Some(action)
-    }
-
-    fn local_only(&self, packet: Packet, body: &[u8]) -> bool {
-        if packet.op == Op::Rst {
-            return true;
-        }
-        let Some(stream) = self.streams.get(&packet.id) else {
-            return false;
-        };
-        if packet.kind != STREAM
-            || !stream.valid_credit(packet.credit)
-            || (packet.op != Op::Rw && !body.is_empty())
-        {
-            return false;
-        }
-        match packet.op {
-            Op::Response => stream.phase == Phase::Connecting,
-            Op::Rw => stream.accepts_data(body.len()),
-            Op::Shutdown | Op::CreditUpdate => stream.phase != Phase::Connecting,
-            _ => false,
-        }
-    }
-
-    fn receive_packet(&mut self, packet: Packet, body: &[u8], can_reply: bool) -> Action {
         if packet.kind != STREAM {
-            return Self::reject_unmatched(packet);
+            return (can_reply || packet.op == Op::Rst).then(|| Self::reject_unmatched(packet));
         }
-        let id = packet.id;
-        if packet.op == Op::Rst {
-            // A reset is never answered by another reset.
-            let event = self
-                .streams
-                .remove(&id)
-                .map(|_| VsockEvent::Disconnected(id));
-            return Action { event, reply: None };
-        }
-        let Some(stream) = self.streams.get_mut(&id) else {
-            return self.receive_unmatched(packet, body);
-        };
-        if (packet.op != Op::Rw && !body.is_empty()) || !stream.update_credit(packet.credit) {
-            return self.reset_stream(id);
-        }
-        match packet.op {
-            Op::Response if stream.phase == Phase::Connecting => {
-                stream.phase = Phase::Established;
-                Action::event(VsockEvent::Connected(id))
-            }
-            Op::Rw if stream.accepts_data(body.len()) => {
-                if body.is_empty() {
-                    return Action::event(VsockEvent::CreditUpdate(id));
+        let stream_count = self.streams.len();
+        match self.streams.entry(packet.id) {
+            Entry::Occupied(entry) => Self::receive_existing(entry, packet, body, can_reply),
+            Entry::Vacant(_) if packet.op == Op::Rst => Some(Action::default()),
+            Entry::Vacant(_) if !can_reply => None,
+            Entry::Vacant(entry) => {
+                if packet.op != Op::Request
+                    || !body.is_empty()
+                    || !self.listeners.contains(&packet.id.local_port)
+                    // A new stream has not sent any bytes to acknowledge.
+                    || packet.credit.forwarded != 0
+                {
+                    return Some(Self::reject_unmatched(packet));
                 }
-                stream.rx.extend(body);
-                Action::event(VsockEvent::Received(id, body.len()))
+                let Ok(mut stream) = Self::new_stream(stream_count, Phase::Established) else {
+                    return Some(Self::reject_unmatched(packet));
+                };
+                stream.peer_credit = packet.credit;
+                let reply = stream.packet(packet.id, Op::Response, 0);
+                entry.insert(stream);
+                Some(Action {
+                    reply: Some(reply),
+                    event: Some(VsockEvent::ConnectionRequest(packet.id)),
+                })
             }
-            Op::Shutdown if stream.phase != Phase::Connecting => {
-                stream.peer_shutdown |= packet.flags & SHUTDOWN_BOTH;
-                if can_reply && stream.ready_to_close() {
-                    self.reset_stream(id)
-                } else {
-                    Action::event(
-                        stream
-                            .take_peer_shutdown(id)
-                            .unwrap_or(VsockEvent::CreditUpdate(id)),
-                    )
-                }
-            }
-            Op::CreditRequest if stream.phase != Phase::Connecting => {
-                stream.credit_dirty = false;
-                Action {
-                    reply: Some(stream.packet(id, Op::CreditUpdate, 0)),
-                    event: Some(VsockEvent::Unknown),
-                }
-            }
-            Op::CreditUpdate if stream.phase != Phase::Connecting => {
-                stream.credit_requested = false;
-                Action::event(VsockEvent::CreditUpdate(id))
-            }
-            _ => self.reset_stream(id),
         }
     }
 
@@ -246,42 +207,8 @@ impl Connections {
         })
     }
 
-    fn receive_unmatched(&mut self, packet: Packet, body: &[u8]) -> Action {
-        if packet.op != Op::Request
-            || !body.is_empty()
-            || !self.listeners.contains(&packet.id.local_port)
-        {
-            return Self::reject_unmatched(packet);
-        }
-        let Ok(mut stream) = self.new_stream(Phase::Established) else {
-            return Self::reject_unmatched(packet);
-        };
-        if !stream.update_credit(packet.credit) {
-            return Self::reject_unmatched(packet);
-        }
-        let id = packet.id;
-        let response = stream.packet(id, Op::Response, 0);
-        self.streams.insert(id, stream);
-        Action {
-            reply: Some(response),
-            event: Some(VsockEvent::ConnectionRequest(id)),
-        }
-    }
-
-    fn reject_unmatched(packet: Packet) -> Action {
-        let reply = (packet.op != Op::Rst).then(|| packet.reset(Credit::default()));
-        Action { reply, event: None }
-    }
-
-    fn reset_stream(&mut self, id: VsockConnId) -> Action {
-        Action {
-            reply: self.abort(id).ok(),
-            event: Some(VsockEvent::Disconnected(id)),
-        }
-    }
-
-    fn new_stream(&self, phase: Phase) -> Result<Stream, VsockError> {
-        if self.streams.len() >= MAX_CONNECTIONS {
+    fn new_stream(count: usize, phase: Phase) -> Result<Stream, VsockError> {
+        if count >= MAX_CONNECTIONS {
             return Err(VsockError::NotAvailable);
         }
         let mut rx = VecDeque::new();
@@ -299,6 +226,90 @@ impl Connections {
             rx,
         })
     }
+
+    fn reject_unmatched(packet: Packet) -> Action {
+        let reply = (packet.op != Op::Rst).then(|| packet.reset(Credit::default()));
+        Action { reply, event: None }
+    }
+
+    fn receive_existing(
+        mut entry: OccupiedEntry<'_, VsockConnId, Stream>,
+        packet: Packet,
+        body: &[u8],
+        can_reply: bool,
+    ) -> Option<Action> {
+        let id = packet.id;
+        let incoming = entry.get().classify(packet, body);
+        if !can_reply
+            && matches!(
+                incoming,
+                Incoming::Reject | Incoming::Update(StreamUpdate::CreditRequest)
+            )
+        {
+            return None;
+        }
+        Some(match incoming {
+            Incoming::Reset => {
+                // A reset is never answered by another reset.
+                entry.remove();
+                Action::event(VsockEvent::Disconnected(id))
+            }
+            Incoming::Reject => Action {
+                reply: Some(entry.remove().packet(id, Op::Rst, 0)),
+                event: Some(VsockEvent::Disconnected(id)),
+            },
+            Incoming::Update(update) => {
+                let stream = entry.get_mut();
+                stream.update_credit(packet.credit);
+                match update {
+                    StreamUpdate::Connect => {
+                        stream.phase = Phase::Established;
+                        Action::event(VsockEvent::Connected(id))
+                    }
+                    StreamUpdate::Data if body.is_empty() => {
+                        Action::event(VsockEvent::CreditUpdate(id))
+                    }
+                    StreamUpdate::Data => {
+                        stream.rx.extend(body);
+                        Action::event(VsockEvent::Received(id, body.len()))
+                    }
+                    StreamUpdate::Shutdown => {
+                        stream.peer_shutdown |= packet.flags & SHUTDOWN_BOTH;
+                        if can_reply && stream.ready_to_close() {
+                            Action {
+                                reply: Some(entry.remove().packet(id, Op::Rst, 0)),
+                                event: Some(VsockEvent::Disconnected(id)),
+                            }
+                        } else {
+                            Action::event(
+                                stream
+                                    .take_peer_shutdown(id)
+                                    .unwrap_or(VsockEvent::CreditUpdate(id)),
+                            )
+                        }
+                    }
+                    StreamUpdate::CreditRequest => {
+                        stream.credit_dirty = false;
+                        Action {
+                            reply: Some(stream.packet(id, Op::CreditUpdate, 0)),
+                            event: Some(VsockEvent::Unknown),
+                        }
+                    }
+                    StreamUpdate::CreditUpdate => {
+                        stream.credit_requested = false;
+                        Action::event(VsockEvent::CreditUpdate(id))
+                    }
+                }
+            }
+        })
+    }
+
+    fn reset_stream(&mut self, id: VsockConnId) -> Action {
+        Action {
+            reply: self.abort(id).ok(),
+            event: Some(VsockEvent::Disconnected(id)),
+        }
+    }
 }
 
 impl Action {
@@ -311,6 +322,24 @@ impl Action {
 }
 
 impl Stream {
+    fn classify(&self, packet: Packet, body: &[u8]) -> Incoming {
+        if packet.op == Op::Rst {
+            return Incoming::Reset;
+        }
+        if (packet.op != Op::Rw && !body.is_empty()) || !self.valid_credit(packet.credit) {
+            return Incoming::Reject;
+        }
+        let update = match packet.op {
+            Op::Response if self.phase == Phase::Connecting => StreamUpdate::Connect,
+            Op::Rw if self.accepts_data(body.len()) => StreamUpdate::Data,
+            Op::Shutdown if self.phase != Phase::Connecting => StreamUpdate::Shutdown,
+            Op::CreditRequest if self.phase != Phase::Connecting => StreamUpdate::CreditRequest,
+            Op::CreditUpdate if self.phase != Phase::Connecting => StreamUpdate::CreditUpdate,
+            _ => return Incoming::Reject,
+        };
+        Incoming::Update(update)
+    }
+
     fn packet(&self, id: VsockConnId, op: Op, flags: u32) -> Packet {
         Packet::stream(
             id,
@@ -331,26 +360,22 @@ impl Stream {
             .saturating_sub(in_flight) as usize
     }
 
+    fn valid_credit(&self, credit: Credit) -> bool {
+        let in_flight = self.transmitted.wrapping_sub(self.peer_credit.forwarded);
+        credit.forwarded.wrapping_sub(self.peer_credit.forwarded) <= in_flight
+    }
+
     fn accepts_data(&self, len: usize) -> bool {
         self.phase != Phase::Connecting
             && self.peer_shutdown & SHUTDOWN_SEND == 0
             && len <= WINDOW as usize - self.rx.len()
     }
 
-    fn valid_credit(&self, credit: Credit) -> bool {
-        let in_flight = self.transmitted.wrapping_sub(self.peer_credit.forwarded);
-        credit.forwarded.wrapping_sub(self.peer_credit.forwarded) <= in_flight
-    }
-
-    fn update_credit(&mut self, credit: Credit) -> bool {
-        if !self.valid_credit(credit) {
-            return false;
-        }
+    fn update_credit(&mut self, credit: Credit) {
         if credit != self.peer_credit {
             self.credit_requested = false;
         }
         self.peer_credit = credit;
-        true
     }
 
     fn ready_to_close(&self) -> bool {
@@ -384,6 +409,8 @@ impl Stream {
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
     use rdif_vsock::VsockAddr;
 
     use super::*;
@@ -429,11 +456,10 @@ mod tests {
         assert_eq!(connections.capacity(ID).unwrap(), 6);
         assert_eq!(connections.disconnect(ID).unwrap().op, Op::Shutdown);
         connections.receive(peer(Op::CreditUpdate, 0, 8, 4), &[]);
-        assert!(matches!(
-            connections.capacity(ID),
-            Err(VsockError::NotConnected)
-        ));
-        let reset = connections.receive(peer(Op::Rst, 0, 0, 0), &[]);
+        assert_matches!(connections.capacity(ID), Err(VsockError::NotConnected));
+        let reset = connections
+            .try_receive(peer(Op::Rst, 0, 0, 0), &[], false)
+            .expect("a reset does not need a reply slot, even with stale credit");
         assert_eq!(reset.event, Some(VsockEvent::Disconnected(ID)));
         assert!(reset.reply.is_none());
     }
@@ -448,10 +474,12 @@ mod tests {
         let shutdown = connections
             .try_receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[], false)
             .expect("a local shutdown does not need a reply slot");
-        let credit = peer(Op::CreditRequest, 0, 8, 0);
+        let credit = peer(Op::CreditRequest, 0, 4, 0);
         assert!(connections.try_receive(credit, &[], false).is_none());
+        assert_eq!(connections.capacity(ID).unwrap(), 8);
         let resumed = connections.try_receive(credit, &[], true).unwrap();
         assert_eq!(resumed.reply.unwrap().op, Op::CreditUpdate);
+        assert_eq!(connections.capacity(ID).unwrap(), 4);
         assert_eq!(
             shutdown.event,
             Some(VsockEvent::PeerShutdown {
@@ -461,14 +489,37 @@ mod tests {
             })
         );
         assert!(shutdown.reply.is_none());
-        assert_eq!(connections.capacity(ID).unwrap(), 8);
         assert_eq!(connections.data_packet(ID).unwrap().op, Op::Rw);
-        let duplicate = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 8, 0), &[]);
+        let duplicate = connections.receive(peer(Op::Shutdown, SHUTDOWN_SEND, 4, 0), &[]);
         assert!(!matches!(
             duplicate.event,
             Some(VsockEvent::PeerShutdown { .. })
         ));
         assert!(connections.maintenance(true).is_none());
+    }
+
+    #[test]
+    fn invalid_shutdown_defers_the_reset_without_closing_either_half() {
+        let mut connections = Connections::default();
+        connections.connect(ID).unwrap();
+        connections.receive(peer(Op::Response, 0, 8, 0), &[]);
+
+        // The peer cannot have consumed a byte we never sent.
+        let invalid = peer(Op::Shutdown, SHUTDOWN_BOTH, 4, 1);
+        assert!(connections.try_receive(invalid, &[], false).is_none());
+        assert_eq!(connections.capacity(ID).unwrap(), 8);
+        assert_eq!(
+            connections
+                .try_receive(peer(Op::Rw, 0, 8, 0), b"x", false)
+                .unwrap()
+                .event,
+            Some(VsockEvent::Received(ID, 1))
+        );
+
+        let reset = connections.try_receive(invalid, &[], true).unwrap();
+        assert_eq!(reset.event, Some(VsockEvent::Disconnected(ID)));
+        assert_eq!(reset.reply.unwrap(), peer(Op::Rst, 0, WINDOW, 0));
+        assert!(connections.recv_avail(ID).is_err());
     }
 
     #[test]
@@ -551,10 +602,7 @@ mod tests {
             connections.maintenance(true).is_none(),
             "do not reset before the buffer drains"
         );
-        assert!(matches!(
-            connections.capacity(ID),
-            Err(VsockError::NotConnected)
-        ));
+        assert_matches!(connections.capacity(ID), Err(VsockError::NotConnected));
         let mut bytes = [0; 2];
         assert_eq!(connections.recv(ID, &mut bytes).unwrap(), 2);
         assert_eq!(&bytes, b"bc");
@@ -586,10 +634,7 @@ mod tests {
         assert_eq!(connections.reset().collect::<alloc::vec::Vec<_>>(), [ID]);
         let late = connections.receive(peer(Op::CreditUpdate, 0, 16, 0), &[]);
         assert_eq!(late.reply.unwrap().op, Op::Rst);
-        assert!(matches!(
-            connections.capacity(ID),
-            Err(VsockError::NotConnected)
-        ));
+        assert_matches!(connections.capacity(ID), Err(VsockError::NotConnected));
 
         let accepted = connections.receive(peer(Op::Request, 0, 3, 0), &[]);
         assert_eq!(accepted.event, Some(VsockEvent::ConnectionRequest(ID)));

@@ -410,13 +410,7 @@ impl VsockEventWorker {
                 .pending_events
                 .pop_front()
                 .expect("pending retry count came from queue length");
-            match self.handle_event(event) {
-                EventDisposition::Consumed => {}
-                EventDisposition::Retry(remaining) => self
-                    .pending_events
-                    .push_back(remaining)
-                    .expect("a popped pending event must fit when requeued"),
-            }
+            self.consume_event(event);
         }
 
         let mut polled_events = 0;
@@ -434,13 +428,7 @@ impl VsockEventWorker {
                 break;
             };
             polled_events += 1;
-            match self.handle_event(event) {
-                EventDisposition::Consumed => {}
-                EventDisposition::Retry(remaining) => self
-                    .pending_events
-                    .push_back(remaining)
-                    .expect("bounded vsock pending event queue must have capacity"),
-            }
+            self.consume_event(event);
         }
 
         let budget_exhausted = retry_count + polled_events == VSOCK_EVENT_BUDGET;
@@ -449,6 +437,15 @@ impl VsockEventWorker {
         } else {
             DrainOutcome::Idle
         })
+    }
+
+    fn consume_event(&mut self, event: VsockEvent) {
+        if let EventDisposition::Retry(remaining) = self.handle_event(event) {
+            // The caller popped a pending event or checked for space before polling.
+            self.pending_events
+                .push_back(remaining)
+                .expect("bounded vsock pending event queue must have capacity");
+        }
     }
 
     fn handle_event(&mut self, event: VsockEvent) -> EventDisposition {
