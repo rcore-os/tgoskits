@@ -703,6 +703,9 @@ fn checked_ring_head(context: &AioContext) -> StarryResult<u32> {
 // Recompute the cached ready count from ring head and tail.
 fn refresh_ready_count(context: &AioContext) -> StarryResult<usize> {
     let _ring = context.ring_lock.lock();
+    if context.destroying.load(Ordering::Acquire) {
+        return Ok(0);
+    }
     let head = checked_ring_head(context)?;
     let tail = context.ring_tail.load(Ordering::Acquire) as u32 % context.ring_events;
     let ready = ring_ready_count(context.ring_events, head, tail);
@@ -738,6 +741,9 @@ fn copy_completed_events(
 ) -> StarryResult<usize> {
     let mut copied = 0usize;
     let _ring = context.ring_lock.lock();
+    if context.destroying.load(Ordering::Acquire) {
+        return Ok(0);
+    }
     let ring_events = context.ring_events;
     let mut head = checked_ring_head(context)?;
     let tail = context.ring_tail.load(Ordering::Acquire) as u32 % ring_events;
@@ -801,10 +807,13 @@ fn do_io_getevents(
         // First drain everything already ready before sleeping.
         let copied = copy_completed_events(current, &context, nr - completed, events, completed)?;
         completed += copied;
-        if completed >= min_nr || completed == nr || min_nr == 0 {
+        if context.destroying.load(Ordering::Acquire) {
+            if completed == 0 {
+                return Err(invalid_context());
+            }
             return Ok(completed as isize);
         }
-        if context.destroying.load(Ordering::Acquire) {
+        if completed >= min_nr || completed == nr || min_nr == 0 {
             return Ok(completed as isize);
         }
 
@@ -880,7 +889,20 @@ pub fn sys_io_setup(
         allocate_aio_ring(&mut guard, ring_size)?
     };
     let ring = initial_ring(ctx_id, ring_events)?;
-    aspace.lock().write(ring_vaddr, typed_as_bytes(&ring))?;
+    let header_write = {
+        let mut guard = aspace.lock();
+        guard.write(ring_vaddr, typed_as_bytes(&ring))
+    };
+    if let Err(err) = header_write {
+        let mut guard = aspace.lock();
+        if let Err(unmap_err) = guard.unmap(ring_vaddr, ring_size) {
+            warn!(
+                "sys_io_setup: failed to unmap ring after header write failure: {:?}",
+                unmap_err
+            );
+        }
+        return Err(err);
+    }
 
     let context = Arc::new(AioContext::new(
         ctx_id,
@@ -892,11 +914,19 @@ pub fn sys_io_setup(
     ));
     AIO_CONTEXTS.write().insert(ctx_id, context.clone());
 
-    // If writing ctxp fails, roll back both the global entry and mapping.
+    // If writing ctxp fails, the context was never exposed to userspace.
+    // Remove the global entry and unmap its ring explicitly; unmapping is no
+    // longer deferred to Drop.
     let ctx_value = ring_vaddr.as_usize();
     if let Err(err) = ctxp.vm_write(current, ctx_value) {
         AIO_CONTEXTS.write().remove(&ctx_id);
-        let _ = context.aspace.lock().unmap(ring_vaddr, ring_size);
+        let mut guard = context.aspace.lock();
+        if let Err(unmap_err) = guard.unmap(ring_vaddr, ring_size) {
+            warn!(
+                "sys_io_setup: failed to unmap ring after ctxp write failure: {:?}",
+                unmap_err
+            );
+        }
         return Err(err.into());
     }
     debug!(
@@ -969,6 +999,17 @@ fn destroy_context(context: Arc<AioContext>) {
         .wait_until(|| context.inflight.load(Ordering::Acquire) == 0);
     warn!("sys_io_destroy: all inflight drained");
 
+    // Synchronize with every in-flight ring user through ring_lock. Each
+    // helper above checks `destroying` after acquiring this lock, so once it
+    // is held here no waiter can start another ring access. Workers have
+    // already observed `destroying` and drained (their completions are
+    // discarded). Unmap before returning so the context identifier and its
+    // address range are invalid as soon as io_destroy() succeeds.
+    //
+    // The mapping is released here, while the address space is still alive;
+    // it is not owned by Arc<AioContext> and must never be unmapped later by
+    // an arbitrary Drop that only knows the old virtual address range.
+    let _ring = context.ring_lock.lock();
     let mut aspace = context.aspace.lock();
     if let Err(err) = aspace.unmap(context.ring_vaddr, context.ring_size) {
         warn!("sys_io_destroy: failed to unmap ring buffer: {:?}", err);
@@ -1307,13 +1348,17 @@ fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
         request.id, event.res
     );
     match enqueue_completion(context, event) {
-        Ok(()) => {
+        Ok(true) => {
             // Like Linux aio_complete, publish the ring tail and release
-            // its lock before an eventfd observer can harvest this result.
+            // its lock before waking waiters. Completions discarded during
+            // teardown have no published event to signal.
             if let Some(resfd) = &request.resfd {
                 resfd.signal_kernel_saturating(1);
             }
             context.completion_source.notify(IoEvents::IN);
+        }
+        Ok(false) => {
+            debug!("finish_request: discarded completion for destroyed context");
         }
         Err(e) => {
             warn!(
@@ -1335,9 +1380,13 @@ fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
     context.inflight_wq.notify_all();
 }
 
-// Publish one completion. The caller wakes both classes of waiters after unlock.
-fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> {
+// Publish one completion. Returns whether the event was stored; completions
+// finishing during teardown are discarded without touching the ring.
+fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<bool> {
     let _ring = context.ring_lock.lock();
+    if context.destroying.load(Ordering::Acquire) {
+        return Ok(false);
+    }
     let head = checked_ring_head(context)?;
     let tail = context.ring_tail.load(Ordering::Acquire) as u32 % context.ring_events;
     let next_tail = if tail + 1 >= context.ring_events {
@@ -1360,7 +1409,7 @@ fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> 
         Ordering::Release,
     );
     drop(_ring);
-    Ok(())
+    Ok(true)
 }
 
 // Retrieve completed events from an AIO context.
