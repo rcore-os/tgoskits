@@ -5,6 +5,8 @@ sidebar_label: "测试"
 
 # ArceOS 测试
 
+常规整套使用 `cargo xtask test qemu --os arceos --arch riscv64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os arceos --board <板型>`。接入和迁移见[测试基础设施](../test_infra)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 ArceOS 系统测试按执行环境组织。模拟器从 `tests/system/arceos/qemu/` 选择场景，实机从 `board/<板型>/` 选择场景。两者复用 `common/` 下的测试实现与构建支持。Cargo `[[test]]` 形式的 crate 测试使用 [`cargo xtask ktest qemu`](../ktest)，不混入系统测试组。
 
 `tools/axbuild/src/test/normal/arceos/` 负责解释测试清单，`tools/axbuild/src/execution/` 提供共用的构建和运行能力。具有相同有效构建身份的用例共享编译；同一批次只启动一次，批次内逐项执行并判定结果。共用流程见[测试基础设施](../test_infra)。

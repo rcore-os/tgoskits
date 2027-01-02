@@ -35,7 +35,7 @@
 
 ## 具体应用与测试
 
-用户明确指定应用、测试或验证目标时，优先使用系统已有入口。通过 `cargo xtask starry app list --kind qemu` 和案例文件核对应用、启动方式和成功条件。测试目录可用对应系统的列表命令发现，例如 `cargo xtask arceos test qemu --list`。
+用户明确指定应用、测试或验证目标时，优先使用系统已有入口。通过 `cargo xtask starry app list --kind qemu` 和案例文件核对应用、启动方式和成功条件。测试目录可用对应系统的列表命令发现，例如 `cargo xtask test qemu --os arceos --arch riscv64 --list`。
 
 例如明确要求运行 Starry 的 Rust Hello World 自动测试时，保留应用自带的串口检查和退出条件。
 

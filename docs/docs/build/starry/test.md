@@ -5,6 +5,8 @@ sidebar_label: "测试"
 
 # Starry 测试
 
+常规整套使用 `cargo xtask test qemu --os starry --arch riscv64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os starry --board <板型>`。接入和迁移见[测试基础设施](../test_infra)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 Starry 测试直接从 `tests/system/starry/` 根目录发现用例，通过 **build wrapper**（含 `build-{target}.toml` 的目录）确定构建配置。相同 Cargo 编译身份的 case 共享一次内核构建，避免重复编译；独立的 VM、rootfs 和板卡资源仍按 case 加载。
 
 测试编排（用例发现、分组构建、资产准备、结果判定）由 `tools/axbuild/src/test/` 提供统一框架，核心原则是 **OS 只构建一次，逐 case 运行**——用例先按 wrapper 发现，再按完整 Cargo 编译配置合并。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 Starry 特有的测试目录结构和用例组织方式。

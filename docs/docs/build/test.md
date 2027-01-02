@@ -5,7 +5,7 @@ sidebar_label: "Std 白名单测试"
 
 # Std 白名单测试
 
-`cargo xtask test` 是 axbuild 在 host 端执行的 Rust std 测试入口。它不是 `cargo test --workspace`：TGOSKits workspace 中混合了大量 `#![no_std]` 内核 crate，它们无法在标准 `cargo test` 环境下运行；盲目全量测试会因平台/特性不兼容大面积失败。本命令只测试一份**显式维护的白名单**，普通 package 执行 `cargo test -p <package>`，需要 host adapter 的 package 执行仓库定义的固定 feature profile。这样纯算法库以及可通过正式 host 边界测试的内核组件都能保持回归覆盖。
+`cargo xtask test` 是 axbuild 在 host 端执行的 Rust std 测试入口。它不是 `cargo test --workspace`：TGOSKits workspace 中混合了大量 `#![no_std]` 内核 crate，它们无法在标准 `cargo test` 环境下运行；盲目全量测试会因平台/特性不兼容大面积失败。本命令只测试一份**显式维护的白名单**，普通 package 执行 `cargo test -p <package>`，需要 host adapter 的 package 执行包内声明的 feature profile。这样纯算法库以及可通过正式 host 边界测试的内核组件都能保持回归覆盖。
 
 测试设计与 Rust 布局统一遵循仓库 [test-quality](https://github.com/rcore-os/tgoskits/blob/dev/.agents/skills/test-quality/SKILL.md)：源码末尾的单元测试验证算法和业务逻辑，`{crate}/tests/` 只通过公开 API 验证完整能力，不通过 `#[path]` 或其他源码包含方式引入生产实现。白名单决定执行哪些软件包，不要求为新增软件包复制固定实例测试。
 
@@ -122,7 +122,7 @@ CSV 文件首行可能包含 UTF-8 BOM（`\u{feff}`），常见于 Windows 编�
 
 ## 4. 测试执行
 
-`run_std_test_command` 先选出需要运行的白名单成员。普通包采用默认功能。需要在一次构建中同时覆盖可选功能的包，可在自己的 `Cargo.toml` 里声明 `package.metadata.axbuild.std_test_features`。这些功能与默认功能一起启用。`declared_invocations` 只读取本次选中的包，拒绝空列表、不存在的功能和与既有固定 profile 冲突的声明。
+`tools/ci/std_crates.csv` 只决定哪些包能参加宿主测试。先校验所有准入包和组合，再按 `--since` 过滤。未声明组合时只跑默认功能；声明后按 `[[package.metadata.axbuild.std_test_profiles]]` 逐项执行，`name` 必填，可选 `features` 和 `no_default_features`。要保留默认组合也须显式列出。旧字段 `std_test_features`、未知功能、重复名称或重复组合都应先修正。Starry 明确保留 `default`、`rknpu+jpeg+rga`、`kvm` 三组。以下是部分展开结果：
 
 ```text
 cargo test -p starry
@@ -133,21 +133,22 @@ cargo test -p ax-task --features host-test
 
 登记的软件包需要在宿主环境中实际运行测试。中断组件的配置包含 `ipi`，因此会同时运行跨核通知相关测试。修改功能开关后要核对实际运行的测试数量。
 
-`someboot` 沿用两组固定配置，分别以 `boot-resources` 和 `boot-resources,x86_64-elf` 验证关闭与开启 x86 ELF 解码的行为。这两组测试条件互斥，必须分别执行并检查用例数。
+`someboot` 沿用两组声明配置，分别以 `boot-resources` 和 `boot-resources,x86_64-elf` 验证关闭与开启 x86 ELF 解码的行为。这两组测试条件互斥，必须分别执行并检查用例数。
 
 `page-table-generic` 在一次宿主执行中覆盖默认复制行为和借用根项的所有权边界。该声明只影响测试，作为其他项目的依赖时仍按调用方的功能选择构建。
 
 ```toml
-[package.metadata.axbuild]
-std_test_features = ["copy-from"]
+[[package.metadata.axbuild.std_test_profiles]]
+name = "copy-from"
+features = ["copy-from"]
 ```
 
-`run_std_tests` 使用同一执行器调用 Cargo。每次执行都检查进程退出状态和实际测试数，零测试按失败处理。需要多个互斥组合的软件包仍按原有固定 profile 逐次执行。以下约束适用于两种入口。
+`run_std_tests` 使用同一执行器调用 Cargo。每次执行都检查进程退出状态和实际测试数，零测试按失败处理。需要多个互斥组合的软件包仍按包内具名 profile 逐次执行。以下约束适用于两种入口。
 
 | 决策 | 说明 |
 |------|------|
 | **非 fail-fast** | 单包失败不中断后续包，所有包都会跑完，最终汇总全部失败 |
-| **固定 feature profile** | 按包内声明或固定组合选择功能，不展开全部组合 |
+| **固定 feature profile** | 按包内声明选择功能，不展开全部组合 |
 | **无 target 指定** | 使用 host 默认 target，不交叉编译 |
 | **继承进程环境** | `cargo test` 继承当前进程的全部环境变量 |
 
