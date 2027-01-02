@@ -45,8 +45,8 @@ flowchart TD
 | 系统 GET_API_VERSION、GET_VCPU_MMAP_SIZE | API 12、运行页总长度 | main 检查参数、版本、映射长度 |
 | 系统和 VM CHECK_EXTENSION | 能力编号和数值 | main、check_guest 检查未知能力返回 0 |
 | 系统 CREATE_VM、VM CREATE_VCPU | 文件描述符 | check_create_permission、check_guest 检查创建权限、关闭时机与重复创建 |
-| 系统 GET_SUPPORTED_CPUID、vCPU GET/SET_CPUID2 | KvmCpuid2Header、KvmCpuidEntry2 | configure_cpuid 配置后由客户机读取 |
-| 系统 GET_MSR_INDEX_LIST、vCPU GET/SET_MSRS | KvmMsrListHeader、KvmMsrsHeader、KvmMsrEntry | main 探测长度，check_msr_state 检查部分成功和非法 PAT |
+| 系统 GET_SUPPORTED_CPUID、vCPU GET/SET_CPUID2 | KvmCpuid2Header、KvmCpuidEntry2 | configure_cpuid 检查 LM、NX、SYSCALL，check_cpuid_tables 检查旧版叶 2，check_cpuid_widths 检查地址宽度、缺叶和拒绝后的读回值 |
+| 系统 GET_MSR_INDEX_LIST、vCPU GET/SET_MSRS | KvmMsrListHeader、KvmMsrsHeader、KvmMsrEntry | main 探测长度，check_msr_state 检查部分成功和非法 PAT，check_long_syscall 检查非规范 LSTAR 的短写 |
 | VM SET_USER_MEMORY_REGION | KvmUserspaceMemoryRegion | check_memory、check_live_access、check_pair 核对撤权和回滚 |
 | VM SET_TSS_ADDR | 三页预留区的起始地址 | `check_guest` 验证最高合法起点 `0xffffd000`，再高一页返回 `EINVAL` |
 | VM SET_GSI_ROUTING、IRQ_LINE | KvmIrqRoutingHeader、KvmIrqRoutingEntry、KvmIrqLevel | check_guest 验证固定 MSI 路由和更新失败回滚 |
@@ -54,11 +54,11 @@ flowchart TD
 | vCPU INTERRUPT | KvmInterrupt | check_irq_range 验证向量 0、8、15、255 和越界值 256，check_guest 验证实际投递 |
 | vCPU SET_SIGNAL_MASK | KvmSignalMaskHeader | check_run_mask 验证空指针、非法长度、坏地址、挂起信号和原掩码恢复 |
 | vCPU GET/SET_MP_STATE | KvmMpState | check_resume 检查用户态控制器下的 RUNNABLE |
-| vCPU GET/SET_REGS、GET/SET_SREGS | KvmRegs、KvmSregs | guest_at、check_resume 和简易 VMM 核对停机现场 |
+| vCPU GET/SET_REGS、GET/SET_SREGS | KvmRegs、KvmSregs | guest_at、check_resume 和简易 VMM 核对停机现场，check_long_mode 另检查 CR3 的 36 位边界和长模式导入失败后的原状态 |
 | vCPU GET/SET_FPU | KvmFpu | 只接受首次进入前的复位状态，尚无运行后导入导出支持 |
 | vCPU RUN、mmap | KvmRun、KvmSyncRegs、KvmExitIo、KvmExitMmio | check_guest、check_mmio 检查分段、单次补全、非法掩码和退出顺序 |
 
-首版仅用于可信实验环境。每台 VM 支持一个 vCPU 和 32 个页对齐内存槽。可写槽合计最多 256 MiB，只读槽（`KVM_MEM_READONLY`）单独合计最多 4 MiB。只开放用户态中断控制器，支持直注和投给 CPU 0 的固定 MSI，同一时间只保留一个待投递向量。只同步通用寄存器。MMIO 解码限实模式下绝对偏移与 AL、AX、EAX 之间的 MOV。没有通用设备指令模拟、实时 FPU 状态迁移或任意 64 位操作系统兼容性保证。
+首版仅用于可信实验环境。每台 VM 支持一个 vCPU 和 32 个页对齐内存槽。可写槽合计最多 256 MiB，只读槽（`KVM_MEM_READONLY`）单独合计最多 4 MiB。只开放用户态中断控制器，支持直注和投给 CPU 0 的固定 MSI，同一时间只保留一个待投递向量。运行页只同步通用寄存器。Intel VMX 支持实模式、保护模式和四级分页长模式。MMIO 支持实模式的绝对偏移 MOV 和第 2.4 节列出的长模式指令。实时 FPU 状态迁移、传统 32 位 PAE 分页和内核中断控制器仍在范围之外。
 
 ## 2. 虚拟处理器的运行与退出
 
@@ -90,7 +90,7 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 在 IF 为 0 时执行 `STI; HLT`，处理器拦截 HLT 时，STI 对下一条指令的中断屏蔽还在。内核模拟完成 HLT 后，这段屏蔽就应结束。此时若用户态排入中断，客户机恢复时应先处理中断，再执行 HLT 后的第一条普通指令。
 
-[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
+[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、成功模拟的控制寄存器或 MSR 访问和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
 
 I/O 补全后可能立即退出，此时 VMCS 尚未绑定。写回运行页和 VMX 注入中断都检查最新的 IF、临时屏蔽和待投递的 `#GP`。写回 `ready_for_interrupt_injection` 还要求中断槽为空。下次进入前，VMX 先同步已解除的 STI 和 MOV SS 位，保留其他位，再决定是否注入。
 
@@ -98,9 +98,27 @@ I/O 补全后可能立即退出，此时 VMCS 尚未绑定。写回运行页和 
 
 ### 2.3 变更内存与异常退出
 
-slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映射。失败时不发布新布局。宿主撤权后旧根作废，重入前重新向 MM 申请授权。属于 RAM 的权限错误不能作为 MMIO 交给用户模拟。关闭 VM 或进程退出时按照 D 的顺序先等硬件卸载，再释放页。
+slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映射。失败时不发布新布局。宿主撤权后旧根作废，重入前重新向 MM 申请授权。宿主撤销 RAM 授权引发的错误返回 `EFAULT`。VMM 显式注册的 `KVM_MEM_READONLY` 槽仍允许客户机读取。按照 [Linux KVM 接口 4.35](https://docs.kernel.org/virt/kvm/api.html#kvm-set-user-memory-region)，可解码的普通写入通过 `KVM_EXIT_MMIO` 交给用户态，槽的后备内存保持不变。关闭 VM 或进程退出时按照 D 的顺序先等硬件卸载，再释放页。
 
 请求退出、离开客户机、原核卸载完成、允许回收是四个不同的时点。后端明确允许的步骤最多原核重试一次。若无法证明硬件已停止引用旧根，宁可停止宿主也不能让析构归还仍被使用的页面。具体限制须在送审时说明。
+
+### 2.4 Intel VMX 的长模式切换
+
+VMM 可用 `KVM_SET_SREGS` 一次装入长模式现场，也可让客户机从保护模式执行 `MOV CR4`、`MOV CR3`、`WRMSR`、`MOV CR0` 和远跳转。两条路径共用[状态校验](../../kernels/starry/src/virt/x86/state.rs)。开启分页且设置 EFER.LME 时，CR0.PE、CR4.PAE 和 EFER.LMA 必须同时置位。远跳转前允许 CS.L 为 0。导入无效组合返回 `EINVAL` 并保留原现场，客户机的非法写入则在原 RIP 投递 `#GP`。规则对照 [Linux 的 kvm_is_valid_sregs](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L12258-L12302)。
+
+[Starry 的 x86 模型](../../kernels/starry/src/virt/x86/model.rs) 固定使用 36 位物理地址和 48 位线性地址。`KVM_GET_SUPPORTED_CPUID` 用这两个值生成 `0x80000008.EAX[15:0]`。`KVM_SET_CPUID2` 先检查 flags，再逐项核对表中所有地址叶。宽度不符时返回 `EINVAL`，保留原表。省略地址叶或仅提供旧版叶 2 的表可原样读回。CR3 和 APIC 基址仍按 36 位检查。用 QEMU 6.2 的 `qemu64` 模型在 Starry 上启动 64 位 KVM 客机时，在内层 `-cpu` 参数中加入 `phys-bits=36`。该配置与四级分页的 48 位线性地址匹配。
+
+客户机执行 `MOV from CR0`、`MOV from CR4` 和 `SMSW` 时，处理器根据 [VMCS 的掩码和读影子](../../kernels/starry/src/virt/x86/vmx.rs) 返回客户机视图。读取 CR3 和 CR8 则触发 VM 退出，由软件模拟。
+
+每个 vCPU 独占停止时的寄存器。EFER、FS 和 GS 基址直接使用 SREGS 中的值，避免 MSR 与 SREGS 两套读回值分离。切换分页时由后端推导 LMA，并同步 VMCS 的 IA-32e 进入控制位。CR2 和 SYSCALL 寄存器组由 ax-cpu 在进入和退出时切换，SWAPGS 后重新保存两侧的 GS 基址。导入时检查地址的规范形式，禁止把任意地址交给宿主的 WRMSR。用户态中断控制器在每次运行时仍通过 `kvm_run.cr8` 交换任务优先级。客户机降低 CR8 后，待处理中断可能变为可投递。后端先完成指令，再按 [Linux VMX 的处理顺序](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/vmx/vmx.c#L5479-L5495) 返回 `KVM_EXIT_SET_TPR`，让用户态重新检查中断。
+
+Starry 和 AxVM 的 VMX、SVM 后端共用 [ax-cpu 四级页表遍历](../../components/arch/ax-cpu/src/arch/x86_64/virtualization/paging.rs)。Starry 按 36 位检查地址，通过 `Slots::lookup` 和 `vm_read` 读取页表项。AxVM 保留 52 位地址字段和各自的读取方式。遍历拒绝 PML4 的 PS 位、未映射项、越宽地址和大页保留低位。2 MiB 和 1 GiB 叶的位 12 是 PAT，合成地址时须排除该位。4 KiB 叶的位 12 属于页框地址。
+
+长模式下，用户态 xAPIC 和 I/O APIC 需要处理带基址、缩放索引和位移的 32 位访问。[MMIO 解码器](../../kernels/starry/src/pseudofs/dev/kvm/run/mmio.rs) 在硬件卸载后经 slot 读取页表和指令，每跨一页重新翻译取指地址，并核对操作数译出的 GPA 与 EPT 报告值。仅处理对齐的 MOV、TEST、OR 和 AND。TEST 支持立即数和寄存器掩码。OR 和 AND 可以用寄存器作源或目的操作数，也支持立即数写回设备。
+
+以设备地址为目的操作数的 OR 和 AND 仅在地址未落入内存槽时执行读改写。内核先向用户态交付读请求，再交付写请求，最后一次补全才更新标志和 RIP。目的地址落入 `KVM_MEM_READONLY` 槽时，普通 MOV 写入按第 2.3 节处理，而 OR 和 AND 的读改写会使 `KVM_RUN` 返回 `EOPNOTSUPP`，避免把对槽内数据的读取交给设备模拟器。
+
+带 LOCK、无基址、RIP 相对寻址或不支持的操作数宽度返回 `EOPNOTSUPP`。取指和页表遍历本身的 EPT 错误返回 `EFAULT`。
 
 ## 3. 如何验收
 
@@ -114,6 +132,7 @@ slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映
 | --- | --- |
 | 默认关闭、硬件缺失、权限不足 | 节点不可用或创建被拒绝 |
 | 端口和 MMIO 读写 | 只消费一次，立即退出不执行下一条，跨段优先发布，非法掩码先返回 EINVAL |
+| 两条长模式入口 | 高地址执行、端口补全后的 R8、EFER 和 RIP 一致。SYSCALL、SWAPGS、CR2 和 CR8 跨 MMIO 退出后可回读 |
 | 跨页的双字读写 | 先读后写，均依次报告 3 字节和 1 字节，核对地址、内容、EAX 和 RIP |
 | 同一页映射两个 GPA | 不退出客户机也能从两处读回 0x5a |
 | 撤权、重映射、slot 移动失败、并发运行 | 不使用旧权限，授权恢复后继续，失败保留旧布局，竞争者得 EBUSY |

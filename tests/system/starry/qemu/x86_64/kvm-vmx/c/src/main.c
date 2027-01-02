@@ -105,9 +105,56 @@ static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
     CHECK(regs.rip == 0x1302 && regs.rsi == 0x120d);
 }
 
-/* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
-static void check_legacy_cpuid_leaf2(int kvm)
+/* Starry exposes one four-level address model. Linux may offer other widths. */
+static void check_cpuid_widths(int kvm, int cpu)
 {
+    enum { capacity = 256, widths = (48U << 8) | 36U };
+    const size_t size = sizeof(struct kvm_cpuid2) + capacity * sizeof(struct kvm_cpuid_entry2);
+    struct kvm_cpuid2 *original = calloc(1, size), *table = calloc(1, size);
+    CHECK(original && table);
+    original->nent = capacity;
+    CHECK(ioctl(kvm, KVM_GET_SUPPORTED_CPUID, original) == 0);
+    CHECK(original->nent <= capacity);
+    uint32_t leaf = 0;
+    while (leaf < original->nent && original->entries[leaf].function != 0x80000008) ++leaf;
+    CHECK(leaf < original->nent);
+    CHECK((original->entries[leaf].eax & 0xffff) == widths);
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, original) == 0);
+
+    const uint32_t conflicts[] = {(48U << 8) | 40U, (48U << 8) | 32U, (57U << 8) | 36U};
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i) {
+        memcpy(table, original, size);
+        table->entries[leaf].eax = conflicts[i];
+        CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == -1);
+        CHECK(errno == EINVAL);
+        memset(table, 0, size);
+        table->nent = capacity;
+        CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == original->nent);
+        CHECK(!memcmp(table->entries, original->entries, table->nent * sizeof(table->entries[0])));
+    }
+    /* A valid first address leaf must not hide a conflicting duplicate. */
+    CHECK(original->nent < capacity);
+    memcpy(table, original, size);
+    table->entries[table->nent] = original->entries[leaf];
+    table->entries[table->nent++].eax = conflicts[0];
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == -1 && errno == EINVAL);
+
+    /* A partial table must round-trip without a synthesized address leaf. */
+    --original->nent;
+    original->entries[leaf] = original->entries[original->nent];
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, original) == 0);
+    memset(table, 0, size);
+    table->nent = capacity;
+    CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == original->nent);
+    CHECK(!memcmp(table->entries, original->entries, table->nent * sizeof(table->entries[0])));
+    free(table);
+    free(original);
+    puts("KVM_CPUID_WIDTHS_PASSED");
+}
+
+static void check_cpuid_tables(int kvm, int starry)
+{
+    /* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
     const uint32_t legacy_flags = (1U << 1) | (1U << 2);
     int vm = ioctl(kvm, KVM_CREATE_VM, 0);
     CHECK(vm >= 0);
@@ -126,9 +173,11 @@ static void check_legacy_cpuid_leaf2(int kvm)
     CHECK(table->entries[0].function == 2 && table->entries[0].index == 0 &&
           table->entries[0].flags == legacy_flags && table->entries[0].eax == 1);
     free(table);
+    puts("KVM_CPUID_LEAF2_PASSED");
+    if (starry)
+        check_cpuid_widths(kvm, cpu);
     CHECK(close(cpu) == 0);
     CHECK(close(vm) == 0);
-    puts("KVM_CPUID_LEAF2_PASSED");
 }
 
 /* Compare the configured model with both ioctl readback and guest CPUID. */
@@ -145,11 +194,31 @@ static uint32_t configure_cpuid(int kvm, int cpu)
     CHECK(table->nent > 0 && table->nent <= capacity && !table->entries[0].function);
     uint32_t max_leaf = table->entries[0].eax;
     CHECK(max_leaf > 0);
+    uint32_t features = 0, widths = 0;
+    for (uint32_t i = 0; i < table->nent; ++i) {
+        const struct kvm_cpuid_entry2 *e = &table->entries[i];
+        if (e->function == 0x80000001) features = e->edx;
+        if (e->function == 0x80000008) widths = e->eax;
+    }
+    const uint32_t need = (1U << 29) | (1U << 20) | (1U << 11); /* LM, NX, SYSCALL */
+    CHECK((features & need) == need);
+    CHECK((widths & 0xff) >= 36 && ((widths >> 8) & 0xff) >= 48);
+    /* QEMU marks the cache descriptor leaf STATEFUL_FUNC | STATE_READ_NEXT. */
+    uint32_t leaf = 0;
+    while (leaf < table->nent && table->entries[leaf].function != 2) ++leaf;
+    CHECK(leaf < capacity);
+    if (leaf == table->nent) {
+        table->entries[leaf].function = 2;
+        ++table->nent;
+    }
+    table->entries[leaf].flags |= 6;
     CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == 0);
+    table->entries[leaf].flags = 0;
     table->entries[0].eax = 0;
     table->nent = capacity;
     CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0);
-    CHECK(table->nent > 0 && table->entries[0].eax == max_leaf);
+    CHECK(table->nent > leaf && table->entries[0].eax == max_leaf);
+    CHECK(table->entries[leaf].function == 2 && (table->entries[leaf].flags & 6) == 6);
     free(table);
     return max_leaf;
 }
@@ -561,6 +630,272 @@ static void release_guest(struct guest g, size_t size)
     CHECK(munmap(g.run, size) == 0 && munmap(g.ram, 4096) == 0);
 }
 
+/* Enter through LSTAR, then use SWAPGS and CR2 across userspace MMIO. */
+static void check_long_syscall(struct guest g, uint64_t entry, int starry)
+{
+    const uint8_t handler[] = {
+        0x44, 0x89, 0x87, 0, 0x20, 0, 0,       /* mov %r8d, 0x2000(%rdi): ROM */
+        0x41, 0xc7, 0x04, 0x24, 1, 0, 0, 0,   /* movl $1, (%r12): IOAPIC selector */
+        0x45, 0x8b, 0x4c, 0x24, 0x10,          /* mov 0x10(%r12), %r9d: IOAPIC window */
+        0x41, 0x0f, 0x92, 0xc6,                /* setc %r14b before logical operations */
+        0x45, 0x09, 0x4c, 0x24, 0x10,          /* or %r9d, 0x10(%r12) */
+        0x41, 0x0b, 0x44, 0x24, 0x10,          /* or 0x10(%r12), %eax */
+        0x41, 0x23, 0x54, 0x24, 0x10,          /* and 0x10(%r12), %edx */
+        0x45, 0x21, 0x44, 0x24, 0x10,          /* and %r8d, 0x10(%r12) */
+        0x0f, 0x01, 0xf8,                      /* swapgs */
+        0x65, 0x4c, 0x8b, 0x24, 0x25, 0, 0, 0, 0, /* mov %gs:0, %r12 */
+        0x41, 0x0f, 0x20, 0xd5,                /* mov %cr2, %r13 */
+        0x0f, 0x22, 0xd6,                      /* mov %rsi, %cr2 */
+        0x45, 0x0f, 0x22, 0xc0,                /* mov %r8, %cr8 */
+        0x44, 0x8b, 0x7f, 0x50,                /* mov 0x50(%rdi), %r15d */
+        0x44, 0x89, 0xbf, 0x50, 1, 0, 0,       /* mov %r15d, 0x150(%rdi) */
+        0xf7, 0x87, 0, 3, 0, 0, 0, 0x10, 0, 0, /* testl $0x1000, 0x300(%rdi) */
+        0x0f, 0x94, 0xc3,                      /* setz %bl */
+        0x46, 0x85, 0x84, 0x97, 0, 2, 0, 0,    /* test %r8d, 0x200(%rdi,%r10,4) */
+        0x41, 0x0f, 0x95, 0xc0,                /* setnz %r8b */
+        0x81, 0x8f, 0x20, 3, 0, 0, 0, 0, 1, 0, /* orl $0x10000, 0x320(%rdi) */
+        0x81, 0xa7, 0x20, 3, 0, 0, 0xff, 0xff, 0xfe, 0xff, /* andl $~0x10000, 0x320(%rdi) */
+        0x45, 0x0f, 0x20, 0xc2,                /* mov %cr8, %r10 */
+        0x45, 0x0f, 0x22, 0xc0,                /* mov %r8, %cr8: lower TPR from 3 to 1 */
+        0xf4,
+    };
+    uint32_t *rom = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(rom != MAP_FAILED);
+    *rom = 0x12345678;
+    struct kvm_userspace_memory_region slot = {
+        .slot = 2, .flags = KVM_MEM_READONLY, .guest_phys_addr = 0x8000,
+        .memory_size = 4096, .userspace_addr = (uintptr_t)rom,
+    };
+    CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    uint64_t marker = UINT64_C(0x8877665544332211);
+    memcpy(g.ram + 0x280, (uint8_t[]){0x0f, 0x05}, 2); /* syscall */
+    memcpy(g.ram + 0x300, handler, sizeof(handler));
+    memcpy(g.ram + 0x500, &marker, sizeof(marker));
+    struct kvm_msrs *m = calloc(1, sizeof(*m) + 6 * sizeof(m->entries[0]));
+    CHECK(m);
+    m->nmsrs = 6;
+    m->entries[0] = (struct kvm_msr_entry){.index = 0xc0000080, .data = 0x501}; /* SCE */
+    m->entries[1] = (struct kvm_msr_entry){.index = 0xc0000081, .data = 8ULL << 32};
+    m->entries[2] = (struct kvm_msr_entry){.index = 0xc0000082, .data = entry + 0x100};
+    m->entries[3] = (struct kvm_msr_entry){.index = 0xc0000084, .data = 1}; /* mask CF */
+    m->entries[4] = (struct kvm_msr_entry){.index = 0xc0000102, .data = entry + 0x300};
+    m->entries[5] = (struct kvm_msr_entry){.index = 0xc0000082, .data = 1ULL << 60};
+    CHECK(ioctl(g.cpu, KVM_SET_MSRS, m) == 5); /* noncanonical LSTAR */
+
+    struct kvm_regs r = {.rip = entry + 0x80, .rflags = 3, .rsi = entry,
+                         .rax = UINT64_C(0xffffffff40000000), .rdx = UINT64_C(0xffffffff0000ffff),
+                         .rdi = entry + 0x4e00, .r8 = 3, .r10 = 4, .r12 = entry + 0x5e00,
+                         .r15 = UINT64_MAX};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    const uint32_t version = 0x170011, reply = 0x89abcdef;
+    const struct {
+        uint64_t addr;
+        enum { READ32, WRITE32 } direction;
+        uint32_t value;
+    } accesses[] = {
+        {0x8000, WRITE32, 3},           /* read-only slot */
+        {0x7000, WRITE32, 1},           /* I/O APIC selector */
+        {0x7010, READ32, version},      /* data window via R12 */
+        {0x7010, READ32, 0x80000000},   /* OR into memory */
+        {0x7010, WRITE32, 0x80170011},
+        {0x7010, READ32, 0x80170011},   /* OR into EAX */
+        {0x7010, READ32, 0x80170011},   /* AND into EDX */
+        {0x7010, READ32, 0x80170011},   /* AND into memory */
+        {0x7010, WRITE32, 1},
+        {0x6050, READ32, reply},        /* MOV through R15D */
+        {0x6150, WRITE32, reply},
+        {0x6300, READ32, 0},            /* TEST immediate */
+        {0x6210, READ32, 2},            /* TEST indexed interrupt bitmap */
+        {0x6320, READ32, 0},            /* mask the timer */
+        {0x6320, WRITE32, 0x10000},
+        {0x6320, READ32, 0x10000},      /* unmask the timer */
+        {0x6320, WRITE32, 0},
+    };
+    const size_t count = sizeof(accesses) / sizeof(accesses[0]);
+    const uint64_t logic_flags = 0x8c5; /* OF, SF, ZF, PF, CF */
+    const uint64_t zf = UINT64_C(1) << 6;
+    struct kvm_regs before = {0};
+    for (size_t i = 0; i < count; ++i) {
+        run_vcpu(g.cpu);
+        CHECK(g.run->exit_reason == KVM_EXIT_MMIO && g.run->mmio.len == 4);
+        CHECK(g.run->mmio.phys_addr == accesses[i].addr);
+        CHECK(g.run->mmio.is_write == (accesses[i].direction == WRITE32));
+        /* The final AND reads the masked timer and writes back zero. */
+        if (starry && i + 2 == count) {
+            CHECK(ioctl(g.cpu, KVM_GET_REGS, &before) == 0);
+            CHECK(!(before.rflags & zf));
+        }
+        if (g.run->mmio.is_write)
+            CHECK(!memcmp(g.run->mmio.data, &accesses[i].value, sizeof(uint32_t)));
+        else
+            memcpy(g.run->mmio.data, &accesses[i].value, sizeof(uint32_t));
+    }
+    CHECK(g.run->cr8 == 3);
+    if (starry) {
+        /* Linux may already write back registers on the MMIO write exit. */
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == before.rip);
+        CHECK((r.rflags & logic_flags) == (before.rflags & logic_flags));
+
+        /* Complete the write without executing the following MOV from CR8. */
+        g.run->immediate_exit = 1;
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == before.rip + 10); /* andl imm32, disp32(%rdi) */
+        CHECK(r.rflags & zf);
+        g.run->immediate_exit = 0;
+    }
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_SET_TPR && g.run->cr8 == 1);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler) - 1);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler));
+    CHECK((r.r11 & 1) && !r.r14 && (r.rflags & logic_flags) == 0x44 && r.rcx == entry + 0x82);
+    CHECK(r.rax == 0xc0170011 && r.rdx == 0x11);
+    CHECK(r.rbx == 1 && r.r8 == 1 && r.r9 == version && r.r10 == 3 && g.run->cr8 == 1);
+    CHECK(r.r12 == marker && r.r13 == 0x12345678 && r.r15 == reply);
+    struct kvm_sregs s;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr2 == entry && s.gs.base == entry + 0x300);
+    CHECK(ioctl(g.cpu, KVM_GET_MSRS, m) == 6);
+    CHECK(m->entries[0].data == s.efer && m->entries[4].data == 0 && m->entries[5].data == entry + 0x100);
+    free(m);
+    CHECK(*rom == 0x12345678);
+    slot.memory_size = 0;
+    CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    CHECK(munmap(rom, 4096) == 0);
+    puts("KVM long mode: read-only slot write exited as MMIO and preserved backing memory");
+    puts("KVM long mode: SYSCALL, SWAPGS, CR2, CR8, SET_TPR and 32-bit MMIO passed");
+}
+
+/* A guest cannot clear CR4.PAE while IA-32e mode is active. Check the
+ * exception frame, since a userspace error cannot stand in for a guest #GP. */
+static void check_long_fault(struct guest g, uint64_t entry)
+{
+    const uint64_t gate[] = {UINT64_C(0x00008e0000081400), 0}; /* CS=8, RIP=0x1400 */
+    const uint8_t handler[] = {
+        0x48, 0x8b, 0x14, 0x24,       /* mov (%rsp), %rdx: error code */
+        0x48, 0x8b, 0x5c, 0x24, 0x08, /* mov 8(%rsp), %rbx: fault RIP */
+        0xf4,
+    };
+    memcpy(g.ram + 0x600 + 13 * 16, gate, sizeof(gate));
+    memcpy(g.ram + 0x400, handler, sizeof(handler));
+    memcpy(g.ram + 0x280, (uint8_t[]){0x0f, 0x22, 0xe0, 0xf4}, 4); /* mov %rax, %cr4 */
+    struct kvm_sregs s;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+    s.idt.base = 0x1600;
+    s.idt.limit = 14 * 16 - 1;
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+    struct kvm_regs r = {.rip = entry + 0x80, .rsp = 0x1800, .rflags = 2, .rdx = UINT64_MAX};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == 0x1400 + sizeof(handler));
+    CHECK(r.rdx == 0 && r.rbx == entry + 0x80);
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr4 == 0x20 && s.efer == 0x500);
+    puts("KVM long mode: invalid MOV CR4 delivered #GP(0) at the faulting RIP");
+}
+
+/* Start the same 64-bit payload either via SET_SREGS or a protected-mode
+ * bootstrap. The high alias and R8 survive a userspace I/O completion. */
+static void check_long_mode(int kvm, size_t size, int bootstrap, int starry)
+{
+    static const uint8_t setup[] = {
+        0xb8, 0x20, 0, 0, 0, 0x0f, 0x22, 0xe0, /* CR4.PAE */
+        0xb8, 0, 0x20, 0, 0, 0x0f, 0x22, 0xd8, /* CR3 = 0x2000 */
+        0xb9, 0x80, 0, 0, 0xc0, 0x0f, 0x32,   /* rdmsr EFER */
+        0x0d, 0, 1, 0, 0, 0x0f, 0x30,         /* set EFER.LME */
+        0x0f, 0x20, 0xc0, 0x0d, 0, 0, 0, 0x80, 0x0f, 0x22, 0xc0, /* CR0.PG */
+        0xea, 0, 0x11, 0, 0, 8, 0,            /* ljmp $8, $0x1100 */
+    };
+    static const uint8_t payload[] = {
+        0xb8, 1, 0, 0, 0x80, 0x0f, 0xa2, 0x41, 0x89, 0xd1, /* CPUID LM -> R9D */
+        0xb9, 0x80, 0, 0, 0xc0, 0x0f, 0x32, 0x41, 0x89, 0xc2, /* EFER -> R10D */
+        0x41, 0x0f, 0x20, 0xc3,              /* mov %cr0, %r11 */
+        0x41, 0x0f, 0x20, 0xe4,              /* mov %cr4, %r12 */
+        0x41, 0x0f, 0x01, 0xe5,              /* smsw %r13d */
+        0x49, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8,  /* movabs $0x0807060504030201, %r8 */
+        0xe4, 0xe9, 0x49, 0x01, 0xc0, 0xf4, /* in $0xe9, %al; add %rax, %r8; hlt */
+    };
+    struct guest g = guest_at(kvm, size, setup, sizeof(setup));
+    configure_cpuid(kvm, g.cpu);
+    uint64_t *pt = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pt != MAP_FAILED);
+    pt[0] = pt[256] = 0x3003; /* identity and 0xffff800000000000 */
+    pt[512] = 0x4003;
+    pt[1024] = 0x83; /* a 2 MiB page */
+    struct kvm_userspace_memory_region slot = {
+        .slot = 1, .guest_phys_addr = 0x2000, .memory_size = 3 * 4096,
+        .userspace_addr = (uintptr_t)pt,
+    };
+    CHECK(ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    const uint64_t gdt[] = {0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cf9b000000ffff};
+    memcpy(g.ram + 0x800, gdt, sizeof(gdt));
+    memcpy(g.ram + 0x100, (uint8_t[]){0xff, 0xe6}, 2); /* jmp *%rsi */
+    memcpy(g.ram + 0x200, payload, sizeof(payload));
+    struct kvm_sregs s;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+    s.gdt.base = 0x1800;
+    s.gdt.limit = sizeof(gdt) - 1;
+    s.cs = (struct kvm_segment){
+        .selector = bootstrap ? 24 : 8, .type = 11, .limit = UINT32_MAX,
+        .present = 1, .s = 1, .g = 1, .db = bootstrap, .l = !bootstrap,
+    };
+    s.ds = s.es = s.ss = s.fs = s.gs = (struct kvm_segment){
+        .selector = 16, .type = 3, .limit = UINT32_MAX,
+        .present = 1, .s = 1, .g = 1, .db = 1,
+    };
+    s.cr0 = 0x31;
+    s.cr2 = 0x12345678;
+    if (!bootstrap) {
+        s.cr0 |= 1U << 31;
+        s.cr4 = 0x20;
+        s.efer = 0x500;
+        if (starry) {
+            const uint64_t limit = 1ULL << 36;
+            s.cr3 = limit - 4096;
+            CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+            s.cr3 = limit;
+            CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == -1 && errno == EINVAL);
+            CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr3 == limit - 4096);
+        }
+        s.cr3 = 0x2000;
+    }
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+    if (!bootstrap) {
+        s.cr4 = 0;
+        CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == -1 && errno == EINVAL);
+        CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr4 == 0x20);
+        s.efer &= ~(1ULL << 10); /* PG and LME require LMA. */
+        CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == -1 && errno == EINVAL);
+        CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.efer == 0x500);
+    }
+    const uint64_t entry = UINT64_C(0xffff800000001200);
+    struct kvm_regs r = {.rip = bootstrap ? 0x1000 : entry, .rsi = entry, .rflags = 2};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &r) == 0);
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_IO && g.run->io.direction == KVM_EXIT_IO_IN);
+    CHECK(g.run->io.port == 0xe9 && g.run->io.size == 1 && g.run->io.count == 1);
+    ((uint8_t *)g.run)[g.run->io.data_offset] = 0x42;
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + sizeof(payload));
+    CHECK((r.r9 & (1U << 29)) && r.r10 == 0x500 && r.r8 == UINT64_C(0x0807060504030743));
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cs.l && !s.cs.db);
+    CHECK(s.cr0 == 0x80000031 && s.cr3 == 0x2000 && s.cr4 == 0x20 && s.efer == 0x500);
+    CHECK(r.r11 == s.cr0 && r.r12 == s.cr4 && (uint16_t)r.r13 == (uint16_t)s.cr0);
+    printf("KVM long mode: %s RIP=%#llx EFER=%#llx R8=%#llx\n",
+           bootstrap ? "guest" : "SET_SREGS", (unsigned long long)r.rip,
+           (unsigned long long)s.efer, (unsigned long long)r.r8);
+    if (bootstrap)
+        check_long_syscall(g, entry, starry);
+    else
+        check_long_fault(g, entry);
+    release_guest(g, size);
+    CHECK(munmap(pt, 3 * 4096) == 0);
+}
+
 static volatile sig_atomic_t delivered;
 
 static void mark_signal(int signo)
@@ -913,8 +1248,14 @@ int main(int argc, char **argv)
     CHECK(msrs);
     msrs->nmsrs = probe.nmsrs;
     CHECK(ioctl(kvm, KVM_GET_MSR_INDEX_LIST, msrs) == 0 && msrs->nmsrs == probe.nmsrs);
+    const uint32_t syscall_msrs[] = {0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084, 0xc0000102};
+    for (size_t i = 0; i < sizeof(syscall_msrs) / sizeof(*syscall_msrs); ++i) {
+        uint32_t j = 0;
+        while (j < msrs->nmsrs && msrs->indices[j] != syscall_msrs[i]) ++j;
+        CHECK(j < msrs->nmsrs);
+    }
     free(msrs);
-    check_legacy_cpuid_leaf2(kvm);
+    check_cpuid_tables(kvm, argc == 2);
     int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     CHECK(size >= (int)sizeof(struct kvm_run));
     if (argc == 2)
@@ -922,6 +1263,8 @@ int main(int argc, char **argv)
     check_guest(kvm, size, 'J', 0);
     check_guest(kvm, size, 'U', argc == 2);
     puts("KVM execution: pending IN completed once, IRQ delivered on resume");
+    check_long_mode(kvm, (size_t)size, 0, argc == 2);
+    check_long_mode(kvm, (size_t)size, 1, argc == 2);
     check_memory(kvm, (size_t)size, argc == 2);
     check_irq_range(kvm, (size_t)size);
     check_irq_delivery(kvm, (size_t)size, argc == 2);

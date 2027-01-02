@@ -126,6 +126,15 @@ impl<M: ControlMemory> Vcpu<M> {
             Machine::Svm { controls, .. } => controls.image().state.cr2.get(),
         }
     }
+
+    /// Restores guest CR2 without touching the current host fault address.
+    pub fn set_page_fault_address(&mut self, address: u64) {
+        match &mut self.machine {
+            Machine::Vmx { entry, .. } => entry.guest_cr2 = address,
+            Machine::Svm { controls, .. } => controls.image_mut().state.cr2.set(address),
+        }
+    }
+
     /// Copies the saved guest SYSCALL/SYSRET and SWAPGS register bank.
     pub fn syscall_registers(&self) -> super::SyscallRegisters {
         match &self.machine {
@@ -139,6 +148,22 @@ impl<M: ControlMemory> Vcpu<M> {
                     fmask: state.sfmask.get(),
                     kernel_gs_base: state.kernel_gs_base.get(),
                 }
+            }
+        }
+    }
+
+    /// Restores a stopped guest's syscall bank. The addresses must be
+    /// canonical for the host before the next hardware entry.
+    pub fn set_syscall_registers(&mut self, regs: super::SyscallRegisters) {
+        match &mut self.machine {
+            Machine::Vmx { entry, .. } => entry.syscall = regs,
+            Machine::Svm { controls, .. } => {
+                let state = &mut controls.image_mut().state;
+                state.star.set(regs.star);
+                state.lstar.set(regs.lstar);
+                state.cstar.set(regs.cstar);
+                state.sfmask.set(regs.fmask);
+                state.kernel_gs_base.set(regs.kernel_gs_base);
             }
         }
     }
@@ -276,6 +301,8 @@ impl<M: ControlMemory> Vcpu<M> {
     /// hardware controls and referenced tables valid. For SVM, enter with GIF
     /// enabled; this operation brackets the machine window with CLGI/STGI.
     /// Host CR0.TS/EM and CR4.PKE/CET must be clear while switching FP state.
+    /// The guest syscall bank must contain valid MSR values, including
+    /// canonical LSTAR, CSTAR and KERNEL_GS_BASE addresses.
     /// Guest execution must not access host-owned memory or unvirtualized
     /// machine controls. The host controls interception and mapping permissions.
     pub unsafe fn run(&mut self) -> Result<Exit, RunError> {

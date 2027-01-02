@@ -1,6 +1,8 @@
 //! Current x86 virtualization hardware capabilities.
 
 mod memory;
+mod paging;
+pub use paging::translate_guest_4level;
 pub(crate) mod percpu;
 
 pub use percpu::{Backend, PerCpu, authorize_vmx};
