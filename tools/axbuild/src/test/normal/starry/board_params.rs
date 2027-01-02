@@ -172,8 +172,12 @@ pub(super) fn apply_case_params(
     Ok(())
 }
 
-/// Canonicalizes an explicit `--dtb-file` override and computes its SHA-256 digest.
-pub(super) fn resolve_dtb_override(path: &Path) -> anyhow::Result<ResolvedDtbOverride> {
+/// Resolves an explicit `--dtb-file` from the invocation directory, not the case.
+pub(super) fn resolve_dtb_override(
+    path: &Path,
+    invocation_dir: &Path,
+) -> anyhow::Result<ResolvedDtbOverride> {
+    let path = invocation_dir.join(path);
     let canonical_path = path
         .canonicalize()
         .with_context(|| format!("failed to resolve --dtb-file `{}`", path.display()))?;
@@ -197,6 +201,28 @@ pub(super) fn resolve_dtb_override(path: &Path) -> anyhow::Result<ResolvedDtbOve
 /// Applies the resolved `--dtb-file` override uniformly to a board run config.
 pub(super) fn apply_dtb_override(config: &mut BoardRunConfig, dtb: &ResolvedDtbOverride) {
     config.dtb_file = Some(dtb.canonical_path.to_string_lossy().into_owned());
+}
+
+/// Resolves the DTB value after ostool variable expansion, without accessing the filesystem.
+///
+/// Relative paths use the original board TOML location, even when ostool loaded a
+/// materialized copy. Callers should supply an absolute original config path.
+pub(crate) fn resolve_board_test_dtb_path(
+    expanded_dtb: Option<&str>,
+    original_config_path: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(value) = expanded_dtb else {
+        return Ok(None);
+    };
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Ok(Some(path.to_path_buf()));
+    }
+
+    let case_dir = original_config_path
+        .parent()
+        .context("board config has no parent")?;
+    Ok(Some(case_dir.join(path)))
 }
 
 fn validate_param_key(key: &str) -> anyhow::Result<()> {
@@ -437,7 +463,8 @@ timeout = 60
         let dir = tempfile::tempdir().unwrap();
         let dtb_path = dir.path().join("override.dtb");
         fs::write(&dtb_path, b"fake-dtb-bytes").unwrap();
-        let dtb = resolve_dtb_override(&dtb_path).unwrap();
+        let dtb = resolve_dtb_override(Path::new("override.dtb"), dir.path()).unwrap();
+        assert_eq!(dtb.canonical_path, dtb_path.canonicalize().unwrap());
         assert_eq!(dtb.size, 14);
         assert_eq!(dtb.sha256.len(), 64);
 

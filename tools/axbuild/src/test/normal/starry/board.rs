@@ -103,7 +103,11 @@ impl Starry {
         let dtb_override = args
             .dtb_file
             .as_deref()
-            .map(super::board_params::resolve_dtb_override)
+            .map(|path| {
+                let invocation_dir =
+                    std::env::current_dir().context("failed to determine invocation directory")?;
+                super::board_params::resolve_dtb_override(path, &invocation_dir)
+            })
             .transpose()?;
         if let Some(dtb) = &dtb_override {
             println!(
@@ -321,17 +325,12 @@ impl Starry {
                 super::board_params::apply_case_params(&mut config, &resolved_params)?;
                 if let Some(dtb) = &dtb_override {
                     super::board_params::apply_dtb_override(&mut config, dtb);
-                } else if let Some(raw_dtb) = config.dtb_file.clone()
-                    && !raw_dtb.starts_with("${")
-                    && !Path::new(&raw_dtb).is_absolute()
-                {
-                    // Shared board DTBs live under the workspace's platforms tree.
-                    let base = if Path::new(&raw_dtb).starts_with("platforms") {
-                        self.app.workspace_root()
-                    } else {
-                        case_dir
-                    };
-                    config.dtb_file = Some(base.join(raw_dtb).to_string_lossy().into_owned());
+                } else {
+                    config.dtb_file = super::board_params::resolve_board_test_dtb_path(
+                        config.dtb_file.as_deref(),
+                        &config_path,
+                    )?
+                    .map(|path| path.to_string_lossy().into_owned());
                 }
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),
