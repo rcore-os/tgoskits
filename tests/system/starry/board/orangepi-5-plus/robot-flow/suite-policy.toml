@@ -5,3 +5,6 @@ resource = "robot-virtual"
 inputs = [
     "../../../../../../apps/starry/aka-rk3588/tests",
 ]
+
+[member."board-orangepi-5-plus/robot-flow"]
+shared_boot = true

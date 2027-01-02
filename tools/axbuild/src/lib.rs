@@ -41,3 +41,5 @@ pub fn input_schema(kind: &str) -> anyhow::Result<serde_json::Value> {
 }
 
 mod progress;
+
+pub use test::suite::{SuiteRecord, check_test_catalog};

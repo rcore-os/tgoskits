@@ -26,7 +26,8 @@ pub(crate) struct StarryBoardTestGroup {
     pub(crate) build_config_path: PathBuf,
     pub(crate) build_input: crate::build::ConfigInput<crate::starry::config::StarryConfig>,
     pub(crate) board_test_config_path: PathBuf,
-    pub(crate) required_env: Vec<String>,
+    pub(crate) policy: Option<crate::test::suite::policy::Policy>,
+    pub(crate) policy_inputs: Vec<PathBuf>,
     pub(crate) shared_boot: bool,
 }
 

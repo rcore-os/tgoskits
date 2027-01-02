@@ -11,7 +11,6 @@ use super::{
 };
 use crate::{
     context::{AppContext, RequestEnvironment},
-    execution::board as board_test,
     starry::Starry,
     test::suite::{Case, Entry, Target},
 };
@@ -29,7 +28,6 @@ enum Parsed {
 struct BoardCase {
     group: StarryBoardTestGroup,
     params: board_params::PreparedBoardConfigInput,
-    missing_env: Vec<String>,
 }
 
 pub(crate) fn discover(root: &Path, target: &Target) -> anyhow::Result<Vec<Entry<Payload>>> {
@@ -77,17 +75,12 @@ pub(crate) async fn run(
                 .into_iter()
                 .map(|entry| match entry.payload.parsed {
                     Parsed::Board(case) if case.group.board_name == target.name => {
-                        let BoardCase {
-                            group,
-                            params,
-                            missing_env,
-                        } = *case;
+                        let BoardCase { group, params } = *case;
                         Ok((
                             group,
                             Some(BoardSelection {
                                 batch: entry.case.batch,
                                 params,
-                                missing_env,
                             }),
                         ))
                     }
@@ -98,7 +91,7 @@ pub(crate) async fn run(
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             starry
-                .run_board_groups(ArgsTestBoard::default(), environment, groups)
+                .run_board_groups(ArgsTestBoard::default(), environment, None, groups)
                 .await
         }
         other => bail!("unsupported Starry suite environment `{other}`"),
@@ -111,7 +104,7 @@ fn discover_qemu(
     environment: &RequestEnvironment,
 ) -> anyhow::Result<Vec<Entry<Payload>>> {
     let (arch, triple) = super::parse_test_target(root, &Some(arch.to_owned()), &None)?;
-    let cases = super::discover_qemu_cases_with_options(root, &arch, &triple, None, true)?;
+    let cases = super::qemu_discovery::discover_catalog_qemu_cases(root, &arch, &triple)?;
     let common = super::require_test_suite_dir(root)?.join("common");
     let mut entries = Vec::new();
     for case in &cases {
@@ -164,6 +157,7 @@ fn qemu_entry(
         case: Case {
             batch: format!("{id}#{variant}"),
             explicit_only: case.standalone,
+            adapter_verdict: case.case.is_grouped(),
             id,
             variant,
             build: Some(case.build_config_path.clone()),
@@ -201,10 +195,7 @@ fn discover_board(
             toml::from_str(params.stripped_toml.as_deref().unwrap_or(&raw)).with_context(|| {
                 format!("failed to parse Starry board config {}", path.display())
             })?;
-        let missing = board_test::missing_required_env(&group.required_env);
-        let skip = (!missing.is_empty())
-            .then(|| format!("missing required environment: {}", missing.join(", ")));
-        let batch = if group.shared_boot && skip.is_none() {
+        let batch = if group.shared_boot {
             board_params::apply_case_params(&mut config, &params.declared_params)?;
             match leaders.iter().find(|(leader, leader_config)| {
                 can_plan_shared_boot(leader, leader_config, &group, &config)
@@ -218,7 +209,9 @@ fn discover_board(
         } else {
             group.name.clone()
         };
-        let inputs = board_inputs(root, &common, &group, &config)?;
+        let mut inputs = board_inputs(root, &common, &group, &config)?;
+        inputs.extend(group.policy_inputs.iter().cloned());
+        let host_files = board_required_runtime_files(root, path, &config)?;
         entries.push(Entry {
             case: Case {
                 id: group.name.clone(),
@@ -227,16 +220,13 @@ fn discover_board(
                 build: Some(group.build_config_path.clone()),
                 run: Some(group.board_test_config_path.clone()),
                 inputs,
-                skip,
+                resolved_policy: group.policy.clone(),
+                host_files,
                 ..Case::default()
             },
             payload: Payload {
                 environment: environment.clone(),
-                parsed: Parsed::Board(Box::new(BoardCase {
-                    group,
-                    params,
-                    missing_env: missing,
-                })),
+                parsed: Parsed::Board(Box::new(BoardCase { group, params })),
             },
         });
     }
@@ -288,6 +278,30 @@ fn board_inputs(
     Ok(inputs)
 }
 
+fn board_required_runtime_files(
+    root: &Path,
+    path: &Path,
+    config: &BoardRunConfig,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let parent = path.parent().context("board config has no parent")?;
+    Ok(config
+        .boot
+        .initramfs
+        .iter()
+        .chain(&config.http_boot_image_file)
+        .filter_map(|raw| {
+            if let Some(relative) = raw.strip_prefix("${workspace}/") {
+                Some(root.join(relative))
+            } else if !raw.contains("${") {
+                Some(parent.join(raw))
+            } else {
+                // Other substitutions are resolved by ostool at runtime.
+                None
+            }
+        })
+        .collect())
+}
+
 fn boot_paths(config: &BoardRunConfig) -> impl Iterator<Item = &str> {
     config
         .dtb_file
@@ -305,7 +319,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_board_members_without_merging_incompatible_or_skipped_checks() {
+    fn discovers_board_members_without_merging_incompatible_boots() {
         let root = tempfile::tempdir().unwrap();
         let board_dir = root.path().join("tests/system/starry/board/test-bed");
         fs::create_dir_all(&board_dir).unwrap();
@@ -320,7 +334,7 @@ mod tests {
             (
                 "skipped",
                 "root=test",
-                "shared_boot = true\nrequired_env = ['AXBUILD_TEST_UNSET_BOARD_REQUIREMENT_5924']",
+                "shared_boot = true\noptional_env = ['AXBUILD_TEST_UNSET_BOARD_REQUIREMENT_5924']",
             ),
             ("standalone", "root=other", "shared_boot = true"),
         ] {
@@ -342,7 +356,11 @@ option = 'default'
                 ),
             )
             .unwrap();
-            fs::write(dir.join("requirements.toml"), requirements).unwrap();
+            fs::write(
+                dir.join("suite-policy.toml"),
+                format!("[member.{id}]\\n{requirements}"),
+            )
+            .unwrap();
         }
 
         let entries = discover(
@@ -360,9 +378,17 @@ option = 'default'
         assert_eq!(first.case.id, "first");
         assert_eq!(second.case.id, "second");
         assert_eq!(first.case.batch, second.case.batch);
-        assert_ne!(first.case.batch, skipped.case.batch);
+        assert_eq!(first.case.batch, skipped.case.batch);
         assert_ne!(first.case.batch, standalone.case.batch);
-        assert!(skipped.case.skip.is_some());
+        assert!(
+            skipped
+                .case
+                .resolved_policy
+                .as_ref()
+                .unwrap()
+                .optional_env
+                .contains("AXBUILD_TEST_UNSET_BOARD_REQUIREMENT_5924")
+        );
         assert!(standalone.case.skip.is_none());
         assert_eq!(
             second.case.run.as_deref(),

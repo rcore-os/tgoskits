@@ -1,5 +1,5 @@
 //! Package-owned suites that run alongside the system test cases.
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, bail, ensure};
 use cargo_metadata::{Metadata, Package};
@@ -26,7 +26,24 @@ pub(crate) fn discover(root: &Path, target: &Target) -> anyhow::Result<Vec<Entry
         .canonicalize()
         .with_context(|| format!("resolving suite root {}", root.display()))?;
     let metadata = workspace_metadata_root_manifest(&root.join("Cargo.toml"))?;
-    discover_entries(&root, target, &metadata)
+    Ok(discover_entries(&root, &metadata, |entry| entry == target)?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
+}
+
+pub(super) fn discover_catalog(
+    root: &Path,
+    systems: &[&str],
+) -> anyhow::Result<BTreeMap<Target, Vec<Entry<Payload>>>> {
+    let metadata = workspace_metadata_root_manifest(&root.join("Cargo.toml"))?;
+    let mut catalog: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (target, entry) in discover_entries(root, &metadata, |entry| {
+        systems.contains(&entry.os.as_str())
+    })? {
+        catalog.entry(target).or_default().push(entry);
+    }
+    Ok(catalog)
 }
 
 /// Run the caller's selected launches in order and collect independent failures.
@@ -60,23 +77,33 @@ pub(crate) async fn run(
 
 fn discover_entries(
     root: &Path,
-    target: &Target,
     metadata: &Metadata,
-) -> anyhow::Result<Vec<Entry<Payload>>> {
-    let ktests = ktest::suite::discover(root, target, metadata)?;
-    let cross_tests = cross::discover(target, metadata)?;
+    include: impl Fn(&Target) -> bool,
+) -> anyhow::Result<Vec<(Target, Entry<Payload>)>> {
+    let ktests = ktest::suite::discover(root, metadata, &include)?;
+    let cross_tests = cross::discover(metadata, include)?;
     Ok(ktests
         .into_iter()
-        .map(|Entry { case, payload }| Entry {
-            case,
-            payload: Payload::Ktest(Box::new(payload)),
+        .map(|(target, Entry { case, payload })| {
+            (
+                target,
+                Entry {
+                    case,
+                    payload: Payload::Ktest(Box::new(payload)),
+                },
+            )
         })
         .chain(
             cross_tests
                 .into_iter()
-                .map(|Entry { case, payload }| Entry {
-                    case,
-                    payload: Payload::Cross(payload),
+                .map(|(target, Entry { case, payload })| {
+                    (
+                        target,
+                        Entry {
+                            case,
+                            payload: Payload::Cross(payload),
+                        },
+                    )
                 }),
         )
         .collect())
@@ -231,6 +258,20 @@ name_filter = "selected"
         };
         assert_eq!(args.name_filter.as_deref(), Some("selected"));
         assert!(args.lib && args.no_default_features);
+        // No files under tests/system describe this target. The complete
+        // catalog must still include its package-owned inputs and variants.
+        let records = super::super::catalog::check_system_catalog(
+            &root.canonicalize().unwrap(),
+            &["axvisor"],
+        )
+        .unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| (row.id.as_str(), row.variant.as_str()))
+                .collect::<Vec<_>>(),
+            launches
+        );
         assert!(!root.join("Cargo.lock").exists());
         assert!(!root.join("target").exists());
 

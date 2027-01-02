@@ -1,21 +1,21 @@
 //! Target-oriented system tests. Discovery returns both printable records and
 //! the typed inputs needed to execute them; a plan never reparses CLI commands.
+mod catalog;
 pub(super) mod companion;
-mod ownership;
+pub(crate) mod environment;
 mod plan;
-mod policy;
+pub(crate) mod policy;
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+pub use catalog::{SuiteRecord, check_test_catalog};
 use clap::Subcommand;
-use ownership::Owners;
-pub(crate) use ownership::Suite as CiSuite;
 use plan::Plan;
 use serde::Serialize;
 
 use super::normal::{arceos, axvisor, starry};
-use crate::test::std::{StdTestArgs, check_std_catalog, run_std_test_command};
+use crate::test::std::{StdTestArgs, run_std_test_command};
 
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -42,18 +42,18 @@ enum Command {
         #[command(flatten)]
         selection: Selection,
     },
-    /// Validate all suite inputs, CI ownership and host profiles without running targets
+    /// Validate product suite inputs and host profiles without running targets
     Check,
 }
 
 #[derive(clap::Args, Default)]
 struct Selection {
-    #[arg(long, value_parser = ["arceos", "starry", "axvisor"])]
+    #[arg(long)]
     os: String,
     /// Limit execution to a stable case ID or group prefix (repeatable)
     #[arg(long = "case", value_delimiter = ',')]
     cases: Vec<String>,
-    /// Restrict the suite to one runner/resource class
+    /// Select only portable main-tier QEMU cases\n    #[arg(long, conflicts_with = "resource")]\n    portable: bool,\n    /// Restrict the suite to one runner/resource class
     #[arg(long)]
     resource: Option<String>,
     #[arg(long, default_value = "main", value_parser = ["main", "nightly", "manual"])]
@@ -94,7 +94,15 @@ pub(crate) struct Case {
     pub(crate) explicit_only: bool,
     #[serde(skip)]
     pub(crate) missing_verdict: bool,
+    #[serde(skip)]
+    pub(crate) adapter_verdict: bool,
     pub(crate) skip: Option<String>,
+    #[serde(skip)]
+    pub(crate) host_cpu_affinity: Vec<usize>,
+    #[serde(skip)]
+    pub(crate) host_files: Vec<PathBuf>,
+    #[serde(skip)]
+    pub(crate) resolved_policy: Option<policy::Policy>,
 }
 
 pub(crate) struct Entry<T> {
@@ -109,15 +117,22 @@ enum Jobs {
     Companion(Vec<Entry<companion::Payload>>),
 }
 
-pub(crate) async fn run(args: Args) -> Result<()> {
+pub(crate) async fn run(args: Args, root: &Path, systems: &[&str]) -> Result<()> {
     let Some(command) = args.command else {
         return run_std_test_command(&args.host);
     };
-    let root = crate::context::workspace_root_path()?;
+    validate_systems(systems)?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("resolving workspace {}", root.display()))?;
     let (env, name, selection) = match command {
         Command::Check => {
-            check_std_catalog()?;
-            return ownership::check(&root);
+            let records = check_test_catalog(&root, systems)?;
+            println!(
+                "Validated {} system test records and host test profiles",
+                records.len()
+            );
+            return Ok(());
         }
         Command::Qemu { arch, selection } => ("qemu", arch, selection),
         Command::Board { board, selection } => ("board", board, selection),
@@ -126,15 +141,24 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         !selection.json || selection.list || selection.plan,
         "--json requires --list or --plan"
     );
+    ensure!(
+        !selection.portable || (env == "qemu" && selection.tier == "main"),
+        "--portable only selects QEMU main cases"
+    );
+    ensure!(
+        systems.contains(&selection.os.as_str()),
+        "unregistered system {:?}",
+        selection.os
+    );
     let target = Target {
         os: selection.os.clone(),
         env: env.into(),
         name,
     };
+    let host = environment::HostEvidence::capture(&target);
     let jobs = discover(&root, &target)?;
-    let owners = Owners::load(&root)?;
-    let mut plan = Plan::new(&root, &target, &owners, &jobs)?;
-    plan.select(&root, &selection)?;
+    let mut plan = Plan::new(&root, &target, &jobs)?;
+    plan.select(&root, &selection, &host)?;
     if selection.list || selection.plan {
         return plan.print(&selection);
     }
@@ -142,14 +166,37 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     execute(&root, &target, &plan, jobs).await
 }
 
+fn validate_systems(systems: &[&str]) -> Result<()> {
+    let mut registered = std::collections::BTreeSet::new();
+    for &os in systems {
+        ensure!(
+            matches!(os, "arceos" | "starry" | "axvisor"),
+            "unsupported system {os:?}"
+        );
+        ensure!(registered.insert(os), "duplicate system {os:?}");
+    }
+    Ok(())
+}
+
 fn discover(root: &Path, target: &Target) -> Result<Vec<Jobs>> {
+    let mut jobs = discover_normal(root, target)?;
+    if target.env == "qemu" {
+        jobs.push(Jobs::Companion(companion::discover(root, target)?));
+    }
+    Ok(jobs)
+}
+
+fn discover_normal(root: &Path, target: &Target) -> Result<Vec<Jobs>> {
     let dir = target.dir(root);
     ensure!(
-        valid_name(&target.name) && dir.is_dir(),
+        valid_name(&target.name),
         "{}: invalid target {:?}",
         dir.display(),
         target.name
     );
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
     let normal = match target.os.as_str() {
         "arceos" => arceos::catalog::discover(root, target).map(Jobs::Arceos),
         "starry" => starry::catalog::discover(root, target).map(Jobs::Starry),
@@ -157,15 +204,11 @@ fn discover(root: &Path, target: &Target) -> Result<Vec<Jobs>> {
         os => bail!("{}: unsupported system {os}", dir.display()),
     }
     .with_context(|| format!("discovering {} in {}", target.name, dir.display()))?;
-    let mut jobs = vec![normal];
-    if target.env == "qemu" {
-        jobs.push(Jobs::Companion(companion::discover(root, target)?));
-    }
-    Ok(jobs)
+    Ok(vec![normal])
 }
 
 impl Target {
-    fn dir(&self, root: &Path) -> PathBuf {
+    pub(crate) fn dir(&self, root: &Path) -> PathBuf {
         root.join("tests/system").join(&self.os).join(&self.env)
     }
 }
@@ -175,6 +218,13 @@ fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains(['@', '\\'])
+        && !id.chars().any(char::is_whitespace)
+        && id.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 async fn execute(root: &Path, target: &Target, plan: &Plan<'_>, jobs: Vec<Jobs>) -> Result<()> {

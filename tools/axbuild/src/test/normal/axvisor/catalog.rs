@@ -196,6 +196,7 @@ fn entry_for_runtime(
             .iter()
             .any(|check| !check.prerequisite && has_verdict(&check.document))
     };
+    case.adapter_verdict = has_automated_verdict;
     if !has_automated_verdict {
         case.missing_verdict = true;
         case.skip = Some("runtime has no automated success check".into());
@@ -322,7 +323,6 @@ fn shared_runtime_inputs(
             "guest-builds.toml",
             "host-initramfs.toml",
             "prepare.toml",
-            "requirements.toml",
         ] {
             let path = directory.join(asset);
             if path.exists() {
