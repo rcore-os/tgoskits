@@ -20,7 +20,7 @@ pub(crate) use linux_stage::stage_in_default_linux;
 pub(crate) use nixos::run_nixos_app;
 pub(crate) use runner::execute_entry;
 pub(crate) use selection::print_apps;
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "host-image-tests"))]
 pub(crate) use test_support::prepare_qemu_app_case;
 pub use types::StarryAppKind;
 pub(crate) use types::{StarryAppBoardCase, StarryAppCase, StarryAppQemuCase};

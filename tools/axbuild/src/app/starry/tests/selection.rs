@@ -3,7 +3,7 @@ use tempfile::tempdir;
 use super::select_qemu;
 use crate::starry::app::{
     ArgsAppQemu,
-    test_support::{write_benchmark_case_file, write_case_file},
+    test_support::{write_benchmark_case_file, write_case_file, write_minimal_board_case},
 };
 
 #[test]
@@ -104,13 +104,7 @@ fn selected_qemu_case_accepts_combined_app() {
         "qemu-aarch64.toml",
         "args = []\n",
     );
-    write_case_file(
-        root.path(),
-        "linux-perf",
-        "board-orangepi-5-plus.toml",
-        "args = []\n",
-    );
-    write_case_file(root.path(), "linux-perf", "init.sh", "#!/bin/sh\n");
+    write_minimal_board_case(root.path(), "linux-perf");
     let args = ArgsAppQemu {
         all: false,
         test_case: Some("linux-perf".to_string()),
@@ -190,8 +184,9 @@ fn selected_benchmark_case_resolves_through_the_benchmark_prefix() {
     let apps = select_qemu(root.path(), &args).unwrap();
 
     assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "benchmark/qemu/compile-sim-bench");
-    assert!(apps[0].benchmark);
+    assert_eq!(apps[0].id, "benchmark/qemu/compile-sim-bench");
+    assert_eq!(apps[0].variant.as_deref(), Some("benchmark"));
+    assert!(!apps[0].automatic);
     assert!(
         apps[0]
             .run

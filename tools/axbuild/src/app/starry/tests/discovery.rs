@@ -117,7 +117,10 @@ fn both_environments_bind_independently_and_benchmarks_are_always_manual() {
     write_minimal_board_case(root, "linux-perf");
     write_benchmark_case_file(root, "linux-perf", "qemu-aarch64.toml", "args = []\n");
 
-    let entries = catalog(root).unwrap();
+    let regular = catalog(root).unwrap();
+    assert_eq!(regular.len(), 2);
+    assert!(regular.iter().all(|entry| entry.id == "linux-perf"));
+    let entries = super::discover(root, true).unwrap();
     assert_eq!(entries.len(), 3);
     let mut entries = entries.iter();
     let benchmark = entries.next().unwrap();

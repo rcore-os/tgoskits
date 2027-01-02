@@ -108,9 +108,17 @@ pub(super) fn select_qemu(workspace: &Path, args: &ArgsAppQemu) -> anyhow::Resul
             run.clone(),
         )?]);
     }
+    // Single-ended benchmark diagnostics traditionally use qemu-<arch>-benchmark.toml.
+    // Never infer a named variant for an ordinary application.
+    let diagnostic = id.starts_with("benchmark/").then_some("benchmark");
     let matching = entries
         .iter()
-        .position(|entry| entry.target == arch && entry.variant.is_none());
+        .position(|entry| entry.target == arch && entry.variant.as_deref() == diagnostic)
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|entry| entry.target == arch && entry.variant.is_none())
+        });
     let available = || {
         entries
             .iter()
