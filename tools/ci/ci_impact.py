@@ -5,10 +5,10 @@ import re
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ci_suite_paths import SYSTEM_SUITE_ROOTS
+from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
 
 ARCH_TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
@@ -62,6 +62,9 @@ TEST_SUITE_PATHS = (
 BOARD_ROOT = Path("platforms/axplat-dyn/boards")
 CI_OWNED_APP_INPUTS = (
     (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/build-aarch64-virtio-blk-test.toml"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/virtio-net-peer"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/build-aarch64-virtio-net-peer.toml"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/pci-memory-test"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/ivshmem_publisher"), "axvisor:qemu:aarch64"),
@@ -72,6 +75,9 @@ CI_OWNED_APP_INPUTS = (
     (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
     (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
     (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/warm_target"), "arceos:qemu:aarch64"),
+    (Path("apps/arceos/warm_target"), "arceos:qemu:riscv64"),
+    (Path("apps/starry/aka-rk3588/tests"), "starry:board:orangepi-5-plus"),
 )
 
 # These Starry device adapters and the shared transport crate feed the mixed
@@ -112,6 +118,12 @@ class ImpactError(ValueError):
 
 
 @dataclass(frozen=True)
+class SystemSince:
+    os_name: str
+    base_commit: str
+
+
+@dataclass(frozen=True)
 class CiImpact:
     full: bool
     reason: str
@@ -125,6 +137,7 @@ class CiImpact:
     test_suite_paths: tuple[str, ...] = ()
     exclusive: bool = False
     targets: tuple[str, ...] = ()
+    system_since: SystemSince | None = None
 
     @classmethod
     def full_selection(
@@ -201,12 +214,14 @@ def analyze_pull_request(
             )
             else load_metadata_by_arch(workspace_root)
         )
-        return analyze_changed_paths(
+        impact = analyze_changed_paths(
             workspace_root,
             changed_paths,
             metadata_by_arch,
             ci_package_roots=ci_package_roots,
         )
+        system_since = _verified_system_since(workspace_root, since_ref, impact)
+        return replace(impact, system_since=system_since)
     except (
         ImpactError,
         OSError,
@@ -222,16 +237,55 @@ def analyze_pull_request(
         )
 
 
+def _verified_system_since(
+    workspace_root: Path, since_ref: str, impact: CiImpact
+) -> SystemSince | None:
+    if impact.full or not impact.exclusive:
+        return None
+    # Check every path, including Markdown, ignored apps, and Cargo.lock. A
+    # change ignored by matrix routing may still affect a system group.
+    oses = {system_suite_os(Path(path)) for path in impact.changed_paths}
+    if len(oses) != 1:
+        return None
+    os_name, = oses
+    if os_name is None:
+        return None
+    try:
+        merge_bases = subprocess.run(
+            ["git", "merge-base", "--all", "--", since_ref, "HEAD"],
+            cwd=workspace_root, check=True, capture_output=True,
+        ).stdout.decode("ascii").splitlines()
+        if len(merge_bases) != 1:
+            return None
+        base, = merge_bases
+        # Re-use the exact merge base at execution time. Compare the complete
+        # path list to modifications only: with rename detection disabled,
+        # every move appears as an add/delete and disqualifies the diff.
+        modified = _git_diff_paths(workspace_root, (base, "HEAD"), ("--diff-filter=M",))
+        if _sorted_path_strings(modified) == impact.changed_paths:
+            return SystemSince(os_name, base)
+    except (ImpactError, OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def changed_paths_since(workspace_root: Path, since_ref: str) -> list[Path]:
     if not since_ref.strip():
         raise ImpactError("the incremental base revision is empty")
+    return _git_diff_paths(workspace_root, (f"{since_ref}...HEAD",))
+
+
+def _git_diff_paths(
+    workspace_root: Path, revisions: tuple[str, ...], options: tuple[str, ...] = ()
+) -> list[Path]:
     command = [
         "git",
         "diff",
         "--name-only",
         "--no-renames",
+        *options,
         "-z",
-        f"{since_ref}...HEAD",
+        *revisions,
         "--",
     ]
     result = subprocess.run(
@@ -480,7 +534,7 @@ def _partition_ignored(
     for path in changed_paths:
         path = _normalize_relative_path(path)
         rendered = path.as_posix()
-        if path.suffix.casefold() == ".md":
+        if path.suffix.casefold() == ".md" and system_suite_os(path) is None:
             ignored_markdown.add(rendered)
         elif path not in FULL_PATHS and _is_prefix(path, IGNORED_APP_PREFIX) and not any(
             _is_prefix(path, prefix) for prefix in owned_app_roots
@@ -741,9 +795,11 @@ def _known_input_selections(path: Path) -> set[str]:
         arches = {path.stem} if path.stem in ARCH_TARGETS else ARCH_TARGETS
         return {f"starry:qemu:{arch}" for arch in arches}
 
-    for prefix, selection in CI_OWNED_APP_INPUTS:
-        if _is_prefix(path, prefix):
-            return {selection}
+    app_inputs = {
+        selection for prefix, selection in CI_OWNED_APP_INPUTS if _is_prefix(path, prefix)
+    }
+    if app_inputs:
+        return app_inputs
 
     if not path.is_relative_to(BOARD_ROOT):
         return set()
