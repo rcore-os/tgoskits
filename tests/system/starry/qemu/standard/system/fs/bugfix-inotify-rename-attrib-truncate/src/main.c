@@ -701,6 +701,56 @@ static void test_tail_event_coalescing(const char *dir)
     require(unlink(file_b) == 0, "unlink coal_b.txt");
 }
 
+static void test_excl_unlink_unlinked_open_file(const char *dir)
+{
+    char file_p[384];
+    snprintf(file_p, sizeof(file_p), "%s/excl_unlinked.txt", dir);
+
+    int ffd = open(file_p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(ffd >= 0, "create excl_unlinked.txt");
+    require(write(ffd, "abcd", 4) == 4, "write initial data to excl_unlinked.txt");
+
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(ifd >= 0, "inotify_init1 for IN_EXCL_UNLINK unlinked-fd test");
+    int wd = inotify_add_watch(
+        ifd, file_p, IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_EXCL_UNLINK);
+    require(wd >= 0, "watch excl_unlinked.txt with IN_EXCL_UNLINK");
+
+    struct captured_event evs[16];
+    size_t n;
+
+    /* Unlink while keeping writable fd open, then drain the link-count IN_ATTRIB. */
+    require(unlink(file_p) == 0, "unlink excl_unlinked.txt while open");
+    n = drain_events(ifd, evs, 16);
+    require(n == 1 && evs[0].wd == wd && evs[0].mask == IN_ATTRIB && evs[0].name[0] == '\0',
+            "unlink emits unnamed IN_ATTRIB on open IN_EXCL_UNLINK file watch");
+
+    /* Linux fsnotify_change() -> fsnotify_dentry() bypasses IN_EXCL_UNLINK:
+     * fchmod and ftruncate on the unlinked open fd still emit unnamed events. */
+    require(fchmod(ffd, 0600) == 0, "fchmod unlinked open fd");
+    n = drain_events(ifd, evs, 16);
+    require(n == 1 && evs[0].wd == wd && evs[0].mask == IN_ATTRIB && evs[0].name[0] == '\0',
+            "fchmod on unlinked open fd emits unnamed IN_ATTRIB despite IN_EXCL_UNLINK");
+
+    require(ftruncate(ffd, 1) == 0, "ftruncate unlinked open fd");
+    n = drain_events(ifd, evs, 16);
+    require(n == 1 && evs[0].wd == wd && evs[0].mask == IN_MODIFY && evs[0].name[0] == '\0',
+            "ftruncate on unlinked open fd emits unnamed IN_MODIFY despite IN_EXCL_UNLINK");
+
+    /* File I/O write() goes through fsnotify_file() and remains filtered by IN_EXCL_UNLINK. */
+    require(write(ffd, "x", 1) == 1, "write to unlinked open fd");
+    n = drain_events(ifd, evs, 16);
+    require(n == 0, "write on unlinked open fd is suppressed by IN_EXCL_UNLINK");
+
+    /* Final close suppresses IN_CLOSE_WRITE under IN_EXCL_UNLINK and emits IN_IGNORED. */
+    require(close(ffd) == 0, "close unlinked open fd");
+    n = drain_events(ifd, evs, 16);
+    require(n == 1 && evs[0].wd == wd && evs[0].mask == IN_IGNORED && evs[0].name[0] == '\0',
+            "closing unlinked open fd under IN_EXCL_UNLINK emits only IN_IGNORED");
+
+    require(close(ifd) == 0, "close IN_EXCL_UNLINK inotify fd");
+}
+
 int main(void)
 {
     TEST_START("bugfix-inotify-rename-attrib-truncate");
@@ -714,6 +764,7 @@ int main(void)
     test_metadata_and_truncate_events(dir);
     test_rename_and_exchange_events(dir);
     test_tail_event_coalescing(dir);
+    test_excl_unlink_unlinked_open_file(dir);
 
     CHECK_CLEANUP(rmdir(dir) == 0, "rmdir ext4 test dir");
     if (__fail == 0 && __cleanup_failure == 0) {

@@ -150,6 +150,17 @@ struct Watch {
     excl_unlink: bool,
 }
 
+/// Distinguishes Linux `fsnotify_file()` (path-based file I/O events that
+/// apply `IN_EXCL_UNLINK` filtering on unlinked dentries) from
+/// `fsnotify_dentry()` / `fsnotify_change()` (dentry metadata and truncate
+/// events whose `fsnotify_data_path()` is `NULL`, so `IN_EXCL_UNLINK` does not
+/// filter them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotEventSource {
+    FileIo,
+    DentryChange,
+}
+
 /// Consistent event snapshot derived from a single `Location::position()` read.
 struct LocationSnapshot {
     inode: InodeKey,
@@ -595,8 +606,15 @@ impl Inotify {
         })
     }
 
-    fn notify_snapshot(&self, snapshot: &LocationSnapshot, exact_mask: u32, parent_mask: u32) {
-        let disconnected = snapshot.binding == LocationBinding::Disconnected;
+    fn notify_snapshot(
+        &self,
+        snapshot: &LocationSnapshot,
+        exact_mask: u32,
+        parent_mask: u32,
+        source: SnapshotEventSource,
+    ) {
+        let filter_unlinked = source == SnapshotEventSource::FileIo
+            && snapshot.binding == LocationBinding::Disconnected;
         // Root / Anonymous entries have no parent watch target; Indeterminate
         // bindings must neither pretend to be linked nor fabricate a parent event.
         let allow_parent = matches!(
@@ -617,7 +635,7 @@ impl Inotify {
                                 parent_mask,
                                 0,
                                 Some(name),
-                                disconnected,
+                                filter_unlinked,
                             )
                         })
                         .flatten()
@@ -625,8 +643,14 @@ impl Inotify {
             } else {
                 None
             };
-            let self_dispatch =
-                Self::match_watch_event(state, snapshot.inode, exact_mask, 0, None, disconnected);
+            let self_dispatch = Self::match_watch_event(
+                state,
+                snapshot.inode,
+                exact_mask,
+                0,
+                None,
+                filter_unlinked,
+            );
             [parent_dispatch, self_dispatch]
         });
     }
@@ -952,7 +976,12 @@ fn live_inotify_instances() -> Vec<Arc<Inotify>> {
     INOTIFY_INSTANCES.snapshot()
 }
 
-fn notify_location_mask(loc: &Location, base_mask: u32, include_is_dir: bool) {
+fn notify_location_mask(
+    loc: &Location,
+    base_mask: u32,
+    include_is_dir: bool,
+    source: SnapshotEventSource,
+) {
     let instances = live_inotify_instances();
     if instances.is_empty() {
         return;
@@ -965,34 +994,41 @@ fn notify_location_mask(loc: &Location, base_mask: u32, include_is_dir: bool) {
         };
     let snapshot = LocationSnapshot::from_location(loc);
     for inotify in instances {
-        inotify.notify_snapshot(&snapshot, mask, mask);
+        inotify.notify_snapshot(&snapshot, mask, mask, source);
     }
 }
 
-/// Dispatches an `IN_MODIFY` notification for a file write or truncation.
+/// Dispatches an `IN_MODIFY` notification for file I/O writes (`fsnotify_file`).
 pub fn notify_modify_location(loc: &Location) {
-    notify_location_mask(loc, IN_MODIFY, false);
+    notify_location_mask(loc, IN_MODIFY, false, SnapshotEventSource::FileIo);
+}
+
+/// Dispatches an `IN_MODIFY` notification for `truncate` / `ftruncate`
+/// (`do_truncate` -> `notify_change` -> `fsnotify_change` -> `fsnotify_dentry`).
+pub fn notify_truncate_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, false, SnapshotEventSource::DentryChange);
 }
 
 /// Dispatches an `IN_MODIFY` notification preserving `IN_ISDIR` for directory
-/// mtime updates.
+/// mtime updates (`fsnotify_change`).
 pub fn notify_modify_kind_location(loc: &Location) {
-    notify_location_mask(loc, IN_MODIFY, true);
+    notify_location_mask(loc, IN_MODIFY, true, SnapshotEventSource::DentryChange);
 }
 
 /// Dispatches an `IN_ATTRIB` notification for metadata changes (`chmod`,
-/// `chown`, or `utimensat`).
+/// `chown`, or `utimensat` via `fsnotify_change`).
 pub fn notify_attrib_location(loc: &Location) {
-    notify_location_mask(loc, IN_ATTRIB, true);
+    notify_location_mask(loc, IN_ATTRIB, true, SnapshotEventSource::DentryChange);
 }
 
-/// Dispatches an `IN_ACCESS` notification for atime-only updates.
+/// Dispatches an `IN_ACCESS` notification for atime-only updates (`fsnotify_change`).
 pub fn notify_access_location(loc: &Location) {
-    notify_location_mask(loc, IN_ACCESS, true);
+    notify_location_mask(loc, IN_ACCESS, true, SnapshotEventSource::DentryChange);
 }
 
+/// Dispatches an `IN_CLOSE_WRITE` notification for writable handle close (`fsnotify_file`).
 pub fn notify_close_write_location(loc: &Location) {
-    notify_location_mask(loc, IN_CLOSE_WRITE, false);
+    notify_location_mask(loc, IN_CLOSE_WRITE, false, SnapshotEventSource::FileIo);
 }
 
 /// Dispatches an `IN_CREATE` notification to watches on `loc`'s parent directory.
@@ -1004,7 +1040,7 @@ pub fn notify_create_location(loc: &Location, is_dir: bool) {
     let snapshot = LocationSnapshot::from_location(loc);
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     for inotify in instances {
-        inotify.notify_snapshot(&snapshot, 0, mask);
+        inotify.notify_snapshot(&snapshot, 0, mask, SnapshotEventSource::DentryChange);
     }
 }
 
@@ -1247,7 +1283,7 @@ mod tests {
             parent: None,
             binding: LocationBinding::Linked,
         };
-        inotify.notify_snapshot(&snap_b, IN_MODIFY, IN_MODIFY);
+        inotify.notify_snapshot(&snap_b, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
         assert_eq!(
             decode_events(&inotify),
             vec![(wd_b_once, IN_MODIFY, None), (wd_b_once, IN_IGNORED, None)]
@@ -1315,8 +1351,13 @@ mod tests {
                 parent: Some((parent, Arc::from("target.txt"))),
                 binding: LocationBinding::Linked,
             };
-            inotify.notify_snapshot(&linked, IN_MODIFY, IN_MODIFY);
-            inotify.notify_snapshot(&linked, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+            inotify.notify_snapshot(&linked, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+            inotify.notify_snapshot(
+                &linked,
+                IN_CLOSE_WRITE,
+                IN_CLOSE_WRITE,
+                SnapshotEventSource::FileIo,
+            );
 
             assert_eq!(
                 decode_events(&inotify),
@@ -1343,7 +1384,7 @@ mod tests {
                     parent: Some((parent, Arc::from("ignored.txt"))),
                     binding: unbound,
                 };
-                inotify.notify_snapshot(&snap, IN_MODIFY, IN_MODIFY);
+                inotify.notify_snapshot(&snap, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
                 assert_eq!(decode_events(&inotify), vec![(wd_child, IN_MODIFY, None)]);
             }
         }
@@ -1368,7 +1409,7 @@ mod tests {
             parent: Some((parent, Arc::from("uncertain.txt"))),
             binding: LocationBinding::Indeterminate,
         };
-        inotify.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
+        inotify.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
 
         let events = decode_events(&inotify);
         assert_eq!(events, vec![(wd_child, IN_MODIFY, None)]);
@@ -1386,13 +1427,13 @@ mod tests {
         let inotify_excl = Inotify::new().unwrap();
         let inotify_incl = Inotify::new().unwrap();
         let excl_opts = ValidatedWatchMask::parse_bits(
-            IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
+            IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
         )
         .unwrap()
         .into_request()
         .unwrap()
         .options;
-        let incl_opts = ValidatedWatchMask::parse_bits(IN_MODIFY | IN_CLOSE_WRITE)
+        let incl_opts = ValidatedWatchMask::parse_bits(IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE)
             .unwrap()
             .into_request()
             .unwrap()
@@ -1407,13 +1448,56 @@ mod tests {
             parent: Some((parent, Arc::from("unlinked.txt"))),
             binding: LocationBinding::Disconnected,
         };
-        inotify_excl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
-        inotify_excl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        // File I/O events (write, close-write) honor IN_EXCL_UNLINK when disconnected.
+        inotify_excl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_CLOSE_WRITE,
+            IN_CLOSE_WRITE,
+            SnapshotEventSource::FileIo,
+        );
         assert!(decode_events(&inotify_excl).is_empty());
         assert_ne!(wd_parent_excl, wd_child_excl);
 
-        inotify_incl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
-        inotify_incl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        // Dentry metadata / truncate changes (fsnotify_change -> fsnotify_dentry)
+        // are not filtered by IN_EXCL_UNLINK even on disconnected entries.
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_ATTRIB,
+            IN_ATTRIB,
+            SnapshotEventSource::DentryChange,
+        );
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_MODIFY,
+            IN_MODIFY,
+            SnapshotEventSource::DentryChange,
+        );
+        assert_eq!(
+            decode_events(&inotify_excl),
+            vec![
+                (
+                    wd_parent_excl,
+                    IN_ATTRIB,
+                    Some(alloc::string::String::from("unlinked.txt"))
+                ),
+                (wd_child_excl, IN_ATTRIB, None),
+                (
+                    wd_parent_excl,
+                    IN_MODIFY,
+                    Some(alloc::string::String::from("unlinked.txt"))
+                ),
+                (wd_child_excl, IN_MODIFY, None),
+            ]
+        );
+
+        inotify_incl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify_incl.notify_snapshot(
+            &snapshot,
+            IN_CLOSE_WRITE,
+            IN_CLOSE_WRITE,
+            SnapshotEventSource::FileIo,
+        );
         assert_eq!(
             decode_events(&inotify_incl),
             vec![
@@ -1526,9 +1610,9 @@ mod tests {
             parent: Some((parent, Arc::from("event.txt"))),
             binding: LocationBinding::Linked,
         };
-        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
-        inotify.notify_snapshot(&snapshot, 0, IN_CLOSE_WRITE);
-        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify.notify_snapshot(&snapshot, 0, IN_CLOSE_WRITE, SnapshotEventSource::FileIo);
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY, SnapshotEventSource::FileIo);
 
         // Event size is 16 + aligned(len("event.txt") + 1) = 32 bytes.
         // Buffer smaller than one full record returns EINVAL without popping it.
@@ -1781,7 +1865,7 @@ mod tests {
                     binding: LocationBinding::Linked,
                 };
                 t1_barrier.wait();
-                t1_inotify.notify_snapshot(&snap, IN_MODIFY, 0);
+                t1_inotify.notify_snapshot(&snap, IN_MODIFY, 0, SnapshotEventSource::FileIo);
             });
 
             let t2_inotify = inotify.clone();
@@ -1849,7 +1933,7 @@ mod tests {
         };
 
         // Warm up queue capacity outside the allocation audit.
-        inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+        inotify.notify_snapshot(&snap, 0, IN_MODIFY, SnapshotEventSource::FileIo);
         assert_eq!(
             decode_events(&inotify),
             vec![(
@@ -1860,7 +1944,7 @@ mod tests {
         );
 
         let allocs = crate::host_alloc::audit_allocations(|| {
-            inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+            inotify.notify_snapshot(&snap, 0, IN_MODIFY, SnapshotEventSource::FileIo);
         });
         assert_eq!(
             allocs, 0,
