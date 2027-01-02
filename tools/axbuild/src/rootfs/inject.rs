@@ -11,10 +11,9 @@
 
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    thread,
 };
 
 use anyhow::{Context, bail, ensure};
@@ -52,25 +51,46 @@ pub(crate) fn read_binary_file(
         "guest path must be absolute: `{guest_path}`"
     );
 
+    read_debugfs(rootfs_img, "cat", &debugfs_argument(guest_path)?)
+}
+
+// debugfs can exit zero after a failed lookup. Keep cat and stat on the
+// same diagnostic contract, including for a successful zero-byte read.
+fn read_debugfs(
+    rootfs_img: &Path,
+    operation: &str,
+    quoted_guest_path: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let output = Command::new("debugfs")
+        .env("LC_ALL", "C")
         .arg("-R")
-        .arg(format!("cat {}", debugfs_argument(guest_path)?))
+        .arg(format!("{operation} {quoted_guest_path}"))
         .arg(rootfs_img)
         .output()
         .with_context(|| format!("failed to spawn debugfs for {}", rootfs_img.display()))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
-        bail!(
-            "failed to read {guest_path} from {}: {}",
+    ensure!(
+        output.status.success(),
+        "debugfs {operation} {quoted_guest_path} failed in {} ({}): {}",
+        rootfs_img.display(),
+        output.status,
+        stderr.trim()
+    );
+    if output.stdout.is_empty() {
+        if stderr
+            .trim_end()
+            .ends_with(": File not found by ext2_lookup")
+        {
+            return Ok(None);
+        }
+        // Only cat can legitimately return no bytes with just the version banner.
+        ensure!(
+            operation == "cat" && stderr.lines().all(|line| line.starts_with("debugfs ")),
+            "failed to {operation} {quoted_guest_path} in {}: {}",
             rootfs_img.display(),
             stderr.trim()
         );
     }
-    if output.stdout.is_empty() && stderr.contains("File not found") {
-        return Ok(None);
-    }
-
     Ok(Some(output.stdout))
 }
 
@@ -155,7 +175,8 @@ pub(crate) fn set_directory_owner_and_mode(
         ),
     )?;
 
-    let metadata = read_inode_metadata(rootfs_img, &guest_path)?;
+    let metadata = read_inode_metadata(rootfs_img, &guest_path)?
+        .with_context(|| format!("missing directory {guest_path} in {}", rootfs_img.display()))?;
     ensure!(
         metadata.file_type == "directory"
             && metadata.uid == uid
@@ -180,22 +201,12 @@ struct InodeMetadata {
 fn read_inode_metadata(
     rootfs_img: &Path,
     quoted_guest_path: &str,
-) -> anyhow::Result<InodeMetadata> {
-    let output = Command::new("debugfs")
-        .arg("-R")
-        .arg(format!("stat {quoted_guest_path}"))
-        .arg(rootfs_img)
-        .output()
-        .with_context(|| format!("failed to spawn debugfs for {}", rootfs_img.display()))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    ensure!(
-        output.status.success() && !stderr.contains("File not found"),
-        "failed to stat {quoted_guest_path} in {}: {}",
-        rootfs_img.display(),
-        stderr.trim()
-    );
+) -> anyhow::Result<Option<InodeMetadata>> {
+    let Some(contents) = read_debugfs(rootfs_img, "stat", quoted_guest_path)? else {
+        return Ok(None);
+    };
 
-    let stdout = String::from_utf8(output.stdout).with_context(|| {
+    let stdout = String::from_utf8(contents).with_context(|| {
         format!(
             "debugfs stat output for {quoted_guest_path} in {} is not UTF-8",
             rootfs_img.display()
@@ -220,12 +231,12 @@ fn read_inode_metadata(
         .parse()
         .with_context(|| format!("invalid inode gid in debugfs output: {owner_line}"))?;
 
-    Ok(InodeMetadata {
+    Ok(Some(InodeMetadata {
         file_type,
         uid,
         gid,
         mode,
-    })
+    }))
 }
 
 fn field_after<'a>(line: &'a str, label: &str) -> anyhow::Result<&'a str> {
@@ -649,7 +660,7 @@ pub(crate) fn inject_overlay(rootfs_img: &Path, overlay_dir: &Path) -> anyhow::R
     );
 
     let mut commands = Vec::new();
-    collect_overlay_debugfs_commands(overlay_dir, Path::new(""), &mut commands)?;
+    collect_overlay_debugfs_commands(Some(rootfs_img), overlay_dir, Path::new(""), &mut commands)?;
     run_debugfs_script(
         rootfs_img,
         &commands,
@@ -660,13 +671,13 @@ pub(crate) fn inject_overlay(rootfs_img: &Path, overlay_dir: &Path) -> anyhow::R
         ),
     )?;
     // debugfs can exit successfully after an individual command failed. Make
-    // the image durable and prove every regular overlay file before QEMU or a
-    // post-injection cache consumes it.
+    // the image durable and verify regular files and directories before
+    // QEMU or a post-injection cache consumes it.
     fs::File::open(rootfs_img)
         .with_context(|| format!("failed to open {} for sync", rootfs_img.display()))?
         .sync_all()
         .with_context(|| format!("failed to sync injected image {}", rootfs_img.display()))?;
-    verify_overlay_regular_files(rootfs_img, overlay_dir, Path::new(""))
+    verify_overlay_files_and_dirs(rootfs_img, overlay_dir, Path::new(""))
 }
 
 /// Returns whether an overlay directory contains at least one entry.
@@ -678,7 +689,9 @@ fn overlay_has_entries(overlay_dir: &Path) -> anyhow::Result<bool> {
 }
 
 /// Converts an overlay directory tree into a sequence of `debugfs` commands.
+/// Only probe below existing parents. A newly planned directory has no children yet.
 fn collect_overlay_debugfs_commands(
+    existing_parent_image: Option<&Path>,
     overlay_dir: &Path,
     relative_dir: &Path,
     commands: &mut Vec<String>,
@@ -704,11 +717,23 @@ fn collect_overlay_debugfs_commands(
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
 
         if file_type.is_dir() {
-            commands.push(format!(
-                "mkdir {}",
-                debugfs_guest_path_argument(&relative_path)?
-            ));
-            collect_overlay_debugfs_commands(overlay_dir, &relative_path, commands)?;
+            // With debugfs 1.47.0 even a failed mkdir can leave an orphan inode.
+            let guest_path = debugfs_guest_path_argument(&relative_path)?;
+            let child_image = if let Some(image) = existing_parent_image
+                && let Some(metadata) = read_inode_metadata(image, &guest_path)?
+            {
+                ensure!(
+                    metadata.file_type == "directory",
+                    "overlay directory {guest_path} conflicts with {} in {}",
+                    metadata.file_type,
+                    image.display()
+                );
+                Some(image)
+            } else {
+                commands.push(format!("mkdir {guest_path}"));
+                None
+            };
+            collect_overlay_debugfs_commands(child_image, overlay_dir, &relative_path, commands)?;
             continue;
         }
 
@@ -775,7 +800,7 @@ fn collect_overlay_debugfs_commands(
     Ok(())
 }
 
-fn verify_overlay_regular_files(
+fn verify_overlay_files_and_dirs(
     rootfs_img: &Path,
     overlay_dir: &Path,
     relative_dir: &Path,
@@ -787,16 +812,18 @@ fn verify_overlay_regular_files(
         .with_context(|| format!("failed to read {}", current_dir.display()))?;
     entries.sort_by_key(|entry| entry.file_name());
 
+    let mut verified_child = false;
     for entry in entries {
         let relative_path = relative_dir.join(entry.file_name());
         let file_type = entry
             .file_type()
             .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
-        if file_type.is_dir() {
-            verify_overlay_regular_files(rootfs_img, overlay_dir, &relative_path)?;
+        if file_type.is_symlink() {
             continue;
         }
-        if file_type.is_symlink() {
+        if file_type.is_dir() {
+            verify_overlay_files_and_dirs(rootfs_img, overlay_dir, &relative_path)?;
+            verified_child = true;
             continue;
         }
 
@@ -814,8 +841,28 @@ fn verify_overlay_regular_files(
             "overlay injection content mismatch for {guest_path} in {}",
             rootfs_img.display()
         );
+        // Empty stdout alone cannot prove that the requested file exists.
+        if host_contents.is_empty() {
+            ensure!(
+                read_inode_metadata(rootfs_img, &debugfs_argument(&guest_path)?)?
+                    .is_some_and(|metadata| metadata.file_type == "regular"),
+                "overlay injection did not create regular file {guest_path} in {}",
+                rootfs_img.display()
+            );
+        }
+        verified_child = true;
     }
 
+    // Empty and symlink-only directories have no child readback to expose a failed mkdir.
+    if !relative_dir.as_os_str().is_empty() && !verified_child {
+        let guest_path = debugfs_guest_path_argument(relative_dir)?;
+        ensure!(
+            read_inode_metadata(rootfs_img, &guest_path)?
+                .is_some_and(|metadata| metadata.file_type == "directory"),
+            "overlay injection did not create directory {guest_path} in {}",
+            rootfs_img.display()
+        );
+    }
     Ok(())
 }
 
@@ -852,62 +899,20 @@ fn debugfs_argument(argument: &str) -> anyhow::Result<String> {
 }
 
 /// Executes a generated `debugfs` script against a writable rootfs image.
-///
-/// Stderr lines that only report that a directory already exists are suppressed
-/// because `mkdir /usr/bin` is harmless when the directory is already present.
-/// All other stderr output is forwarded so genuine errors remain visible.
 fn run_debugfs_script(
     rootfs_img: &Path,
     commands: &[String],
     context_message: &str,
 ) -> anyhow::Result<()> {
-    run_debugfs_script_with_command(
-        Command::new("debugfs"),
-        rootfs_img,
-        commands,
-        context_message,
-    )
-}
-
-fn run_debugfs_script_with_command(
-    mut debugfs_command: Command,
-    rootfs_img: &Path,
-    commands: &[String],
-    context_message: &str,
-) -> anyhow::Result<()> {
     eprintln!("debugfs -w {}", rootfs_img.display());
-    let mut child = debugfs_command
+    let mut child = Command::new("debugfs")
         .arg("-w")
         .arg(rootfs_img)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("failed to spawn debugfs for {}", rootfs_img.display()))?;
-
-    // Start draining stderr on a background thread BEFORE writing stdin.
-    // Without this ordering, a classic pipe deadlock occurs: debugfs fills the
-    // stderr pipe while we are still writing stdin, which causes debugfs to
-    // block on its stderr write, which causes it to stop reading stdin, which
-    // causes our stdin write to block — a deadlock.  Draining stderr
-    // concurrently with stdin writes prevents the pipe from filling up.
-    let stderr_handle = child
-        .stderr
-        .take()
-        .context("failed to open debugfs stderr")?;
-    let filter_handle = thread::spawn(move || {
-        let reader = BufReader::new(stderr_handle);
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            if line.contains("File exists") || line.contains("already exists") {
-                continue;
-            }
-            eprintln!("{line}");
-        }
-    });
 
     {
         let mut stdin = child.stdin.take().context("failed to open debugfs stdin")?;
@@ -918,7 +923,6 @@ fn run_debugfs_script_with_command(
     }
 
     let status = child.wait().context("failed to wait for debugfs")?;
-    let _ = filter_handle.join();
 
     if status.success() {
         Ok(())
@@ -956,13 +960,15 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("test file"), b"x").unwrap();
         let mut commands = Vec::new();
-        collect_overlay_debugfs_commands(&dir, Path::new(""), &mut commands).unwrap();
+        collect_overlay_debugfs_commands(None, &dir, Path::new(""), &mut commands).unwrap();
         assert!(commands.contains(&format!(
             r#"write "{}/test file" "/test file""#,
             dir.display()
         )));
         fs::write(dir.join("invalid\nname"), b"x").unwrap();
-        assert!(collect_overlay_debugfs_commands(&dir, Path::new(""), &mut commands).is_err());
+        assert!(
+            collect_overlay_debugfs_commands(None, &dir, Path::new(""), &mut commands).is_err()
+        );
     }
 
     #[cfg(all(unix, feature = "host-image-tests"))]
@@ -980,21 +986,62 @@ mod tests {
                 .unwrap();
             assert!(truncate_status.success());
             let mkfs_status = Command::new("mkfs.ext4")
-                .args(["-q", "-F"])
+                .args(["-q", "-F", "-b", "4096", "-N", "16"])
                 .arg(&rootfs_img)
                 .status()
                 .unwrap();
             assert!(mkfs_status.success());
 
             let overlay_dir = root.path().join("overlay source");
-            fs::create_dir(&overlay_dir).unwrap();
-            fs::write(overlay_dir.join("payload file.bin"), b"injected payload").unwrap();
+            let subdir = overlay_dir.join("guest dir");
+            fs::create_dir_all(subdir.join("empty")).unwrap();
+            fs::write(subdir.join("zero"), b"").unwrap();
+            for payload in ["injected payload", "replacement"] {
+                fs::write(subdir.join("payload file.bin"), payload).unwrap();
+                inject_overlay(&rootfs_img, &overlay_dir).unwrap();
+                assert_eq!(
+                    read_binary_file(&rootfs_img, "/guest dir/payload file.bin").unwrap(),
+                    Some(payload.as_bytes().to_vec())
+                );
+            }
 
-            inject_overlay(&rootfs_img, &overlay_dir).unwrap();
             assert_eq!(
-                read_binary_file(&rootfs_img, "/payload file.bin").unwrap(),
-                Some(b"injected payload".to_vec())
+                read_binary_file(&rootfs_img, "/guest dir/zero").unwrap(),
+                Some(Vec::new())
             );
+
+            // Reading back the replacement alone cannot detect orphaned directory inodes.
+            let status = Command::new("e2fsck")
+                .arg("-fn")
+                .arg(&rootfs_img)
+                .status()
+                .unwrap();
+            assert!(status.success(), "inconsistent overlay image: {status}");
+
+            // The filesystem has only 16 inodes in total, some already in use.
+            // A symlink-only directory has no regular file to expose a failed mkdir.
+            let links = root.path().join("links");
+            for i in 0..16 {
+                let dir = links.join(format!("sbin-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink("/bin/busybox", dir.join("init")).unwrap();
+            }
+            let error = inject_overlay(&rootfs_img, &links).unwrap_err();
+            assert!(error.to_string().contains("/sbin-"), "{error:#}");
+
+            let overflow = root.path().join("empty directories");
+            for i in 0..16 {
+                fs::create_dir_all(overflow.join(format!("level-{i}"))).unwrap();
+            }
+            let error = inject_overlay(&rootfs_img, &overflow).unwrap_err();
+            assert!(error.to_string().contains("/level-"), "{error:#}");
+
+            // No inodes remain. Missing empty files must not compare equal to zero bytes.
+            let files = root.path().join("files");
+            fs::create_dir(&files).unwrap();
+            fs::write(files.join("empty-file"), b"").unwrap();
+            let error = inject_overlay(&rootfs_img, &files).unwrap_err();
+            assert!(error.to_string().contains("/empty-file"), "{error:#}");
         }
 
         #[test]
