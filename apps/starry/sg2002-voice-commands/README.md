@@ -161,7 +161,7 @@ Starry 用户态进程的输出，包括长静音后的连续两轮口令。成�
 `VOICE_COMMANDS_TEST_PASSED`。采集脚本的退出与进程回收另由
 `python3 "$app/tests/listen.py"` 检查。
 
-此应用需要预先构建部署包并设置 `VOICE_BUNDLE_DIR`，因此在 `apps/.ignore` 中
+此应用需要预先构建部署包并设置 `VOICE_BUNDLE_DIR`，因此在应用目录的 `app.toml` 中
 排除默认批量烟测；显式选择 `-t sg2002-voice-commands` 仍会运行上述检查。
 
 QEMU 使用 CPU 包；TPU 文件识别要求真实的 `/dev/cvi-tpu0` 和 ION 设备，

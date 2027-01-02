@@ -6,7 +6,7 @@
 
 ### 1.1 与已有测试的关系
 
-PR #1417 的 TCP 单流、多流和反向吞吐场景由 nightly 性能用例中的 [`network-throughput`](../../../../tests/benchmarks/starry/network-throughput/README.md) 统一提供，复用 ostool-server 的 HTTP 网络测试 API。板卡 `native-network-smoke` 和 LTP 系统调用套件继续承担功能回归。这里补充现有应用缺少的请求响应性能场景，默认应用发现通过 `apps/.ignore` 排除它，必须显式选择；正式 benchmark 变体已随 nightly 性能用例移到 `tests/benchmarks/starry/qemu/ltp-netstress`，通过 `cargo xtask benchmark --os starry --test ltp-netstress` 运行。
+PR #1417 的 TCP 单流、多流和反向吞吐场景由 nightly 性能用例中的 [`network-throughput`](../../../../tests/benchmarks/starry/network-throughput/README.md) 统一提供，复用 ostool-server 的 HTTP 网络测试 API。板卡 `native-network-smoke` 和 LTP 系统调用套件继续承担功能回归。这里补充现有应用缺少的请求响应性能场景，默认批次通过 `app.toml` 排除它，必须显式选择；正式 benchmark 变体已随 nightly 性能用例移到 `tests/benchmarks/starry/qemu/ltp-netstress`，通过 `cargo xtask benchmark --os starry --test ltp-netstress` 运行。
 
 | 场景 | 复用入口 | 结果含义 |
 | --- | --- | --- |

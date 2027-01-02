@@ -1,6 +1,6 @@
 # OpenSSH 应用测试
 
-在 Starry 的 Alpine musl 根文件系统中验证 OpenSSH 服务端（`sshd`）与客户端（`ssh`、`scp`、`sftp`、`ssh-agent`、`ssh-keygen`）的常用能力，覆盖 `x86_64`、`aarch64`、`riscv64` 与 `loongarch64` 四个架构。该应用目前位于 `apps/.ignore` 中，不会进入默认批量发现，需要通过 `-t openssh` 显式运行。
+在 Starry 的 Alpine musl 根文件系统中验证 OpenSSH 服务端（`sshd`）与客户端（`ssh`、`scp`、`sftp`、`ssh-agent`、`ssh-keygen`）的常用能力，覆盖 `x86_64`、`aarch64`、`riscv64` 与 `loongarch64` 四个架构。该应用在 `app.toml` 中声明 `automatic = false`，不会进入默认批量发现，需要通过 `-t openssh` 显式运行。
 
 ## 1. 运行方式
 

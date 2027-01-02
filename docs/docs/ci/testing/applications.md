@@ -41,14 +41,14 @@ gh workflow run starry-apps.yml --ref <branch> -f run_clippy_all=true
 
 | 架构 | 矩阵命令 | 环境 |
 | --- | --- | --- |
-| x86_64 | `cargo xtask starry app qemu --all --arch x86_64` | `ubuntu-base` |
-| AArch64 | `cargo xtask starry app qemu --all --arch aarch64` | `ubuntu-base` |
-| RISC-V | `cargo xtask starry app qemu --all --arch riscv64` | `ubuntu-base` |
-| LoongArch | `cargo xtask starry app qemu --all --arch loongarch64` | `ubuntu-base` |
+| x86_64 | `cargo xtask app qemu --os starry --all --arch x86_64` | `ubuntu-base` |
+| AArch64 | `cargo xtask app qemu --os starry --all --arch aarch64` | `ubuntu-base` |
+| RISC-V | `cargo xtask app qemu --os starry --all --arch riscv64` | `ubuntu-base` |
+| LoongArch | `cargo xtask app qemu --os starry --all --arch loongarch64` | `ubuntu-base` |
 
 这些行通过清单 `[defaults]` 继承 `apk_region=us`。应用检查的结果不能替代主 CI 的系统套件、板卡测试或软件包发布结果。
 
-`--all` 按顺序运行当前架构下的应用。某个应用构建、准备或运行失败时，记录应用名和完整错误链，继续运行后续应用，最后汇总成功、失败以及能力不足而跳过的数量；任何实际失败都会使该架构命令非零退出。全部应用均因能力不足而跳过时也不会报告成功。显式指定 `-t <应用>` 时直接返回该应用的结果。
+`--all` 按顺序运行当前架构下的应用。某个应用构建、准备或运行失败时，记录应用名和完整错误链，继续运行后续应用，最后汇总成功、失败以及能力不足而跳过的数量；任何实际失败都会使该架构命令非零退出。全部应用均因能力不足而跳过时也不会报告成功。显式指定 `--app <应用>` 时直接返回该应用的结果。
 
 当前自动验收暂时排除以下已知失败项，保留应用代码与手动完整入口：
 
@@ -66,7 +66,7 @@ smoke 矩阵只来自 `starry-apps.toml`；`build_starry_apps_plan()` 返回 `st
 
 ### 2.2 NixOS 与 Clippy
 
-NixOS 行使用 `ubuntu-host`，命令在宿主上启动 `docker.io/nixos/nix:2.33.1` 容器，挂载工作区后进入 `nix develop`，执行 `cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix`。该行的 `timeout_minutes=45` 限制整个 job，包括容器与开发环境准备。
+NixOS 行使用 `ubuntu-host`，命令在宿主上启动 `docker.io/nixos/nix:2.33.1` 容器，挂载工作区后进入 `nix develop`，执行 `cargo xtask app qemu --os starry --app nixos --arch x86_64 --cap nix`。该行的 `timeout_minutes=45` 限制整个 job，包括容器与开发环境准备。
 
 完整 Clippy 行执行 `cargo xtask clippy --all`，与应用行处于同一个矩阵，可以并行执行；它没有单独的 `needs` 门禁，不会阻止应用行启动。
 
@@ -74,7 +74,7 @@ NixOS 行使用 `ubuntu-host`，命令在宿主上启动 `docker.io/nixos/nix:2.
 
 在 **Starry Apps → Run workflow** 选择分支，使用两个可选输入：
 
-- `apps`：逗号分隔的应用名，与 `cargo xtask starry app qemu -t` 一致，
+- `apps`：逗号分隔的应用名，与 `cargo xtask app qemu --os starry --app` 一致，
   例如 `cpu-video-test`、`go-lang`、`qemu/findutils`。
 - `arches`：逗号分隔的架构名，可选 `x86_64`、`aarch64`、`riscv64`、`loongarch64`。
 

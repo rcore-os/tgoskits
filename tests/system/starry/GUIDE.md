@@ -37,7 +37,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starry-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `tests/system/starry` 的用例发现或 CI case 路由。
 
-手工排查 Linux → Starry kexec 接收流程时，使用 [apps/starry/linux-kexec](../../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs`、`tools/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
+手工排查 Linux → Starry kexec 接收流程时，使用 [apps/starry/linux-kexec](../../../apps/starry/linux-kexec/README.md)（`app.toml` 声明 `automatic = false`，不参与主 CI 与夜间任务）。主 CI 通过 `boot/someboot/tests/direct_boot_handoff_contract.rs`、`tools/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
 
 ## 发现规则与当前目录
 
@@ -857,7 +857,7 @@ B 解包首跳归档，在 NVMe 上核对迁移的 `/boot/config`，再保持共
 - 非 grouped case 的步骤级 `success_regex` 选择稳定且唯一的成功行；grouped case 使用 axbuild 生成的统一成功正则。
 - `fail_regex` 保持精确，避免匹配正常输出如 `failed: 0`。
 - 不要在同一个工作区并行运行多个 `cargo xtask starry test qemu`，rootfs 和生成配置可能互相影响。
-- heavy app 不应放回 `tests/system/starry`；迁出到 `apps/starry` 后加入 `apps/.ignore`，需要时用显式 `-t` 运行。
+- heavy app 不应放回 `tests/system/starry`；迁出到 `apps/starry` 后在相应的 `app.toml` 声明 `automatic = false`，需要时用显式 `--app` 运行。
 
 `qemu/host-initramfs-switch-root` 的早期 `/init` 直接挂载 NVMe Ext4、移动 `/dev`、执行 `pivot_root(".", ".")` 和 `umount2(MNT_DETACH)`，读取磁盘根版本文件后再 exec 磁盘 `/sbin/init`；各步骤失败打印 errno 并令测试失败。
 
