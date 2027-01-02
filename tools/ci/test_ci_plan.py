@@ -98,7 +98,7 @@ command = "cargo xtask app qemu --os starry --all --arch aarch64"
 id = "nix-host"
 name = "Nix host"
 runner = "ubuntu-host"
-command = "cargo xtask app qemu --os starry --app nixos --arch x86_64 --cap nix"
+command = "cargo xtask app qemu --os starry --arch x86_64 --app special --cap fixture"
 
 [[check]]
 id = "full-lint"
@@ -139,7 +139,7 @@ command = "cargo xtask clippy --all"
                     )
                 self.assertEqual(rows(arches=("aarch64",)), [original[1]])
                 self.assertEqual(rows(arches=("x86_64",)), [original[0], original[2]])
-                self.assertEqual(rows(apps=("nixos",)), [original[2]])
+                self.assertEqual(rows(apps=("special",)), [original[2]])
                 self.assertEqual(len(rows(apps=("tools/beta",))), 1)
                 self.assertEqual(len(rows(apps=("alpha",), arches=("aarch64",))), 1)
                 lint = ci_plan.replace(manual, enabled_boolean_inputs=frozenset({"run_clippy_all"}))
@@ -147,7 +147,7 @@ command = "cargo xtask clippy --all"
                 for apps, arches in (
                     (("missing",), ()), (("../alpha",), ()), (("alpha;true",), ()),
                     (("tools",), ()), (("alpha/c",), ()), (("tools/beta",), ("aarch64",)),
-                    (("alpha",), ("unknown",)), (("nixos",), ("aarch64",)),
+                    (("alpha",), ("unknown",)), (("special",), ("aarch64",)),
                 ):
                     with self.subTest(apps=apps, arches=arches), self.assertRaises(ci_plan.PlanError):
                         rows(apps=apps, arches=arches)

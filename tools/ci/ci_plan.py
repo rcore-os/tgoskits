@@ -364,35 +364,47 @@ def build_starry_apps_plan(
 def _select_starry_apps(
     rows: list[dict[str, Any]], apps: tuple[str, ...], arches: tuple[str, ...]
 ) -> list[dict[str, Any]]:
+    # Preserve the entire runner/container binding of specialized commands.
+    # They are never extras to append to a different explicitly selected app.
     templates = {}
+    dedicated: dict[str, dict[str, dict[str, Any]]] = {}
+    independent = []
+    targets = {}
     for row in rows:
-        command = shlex.split(row["command"])
-        if command[:6] == ["cargo", "xtask", "app", "qemu", "--os", "starry"] and "--all" in command:
-            templates[command[command.index("--arch") + 1]] = row
+        target = _starry_app_target(row)
+        if target is None:
+            independent.append(row)
+            continue
+        arch, name = target
+        slots = templates if name is None else dedicated.setdefault(name, {})
+        if arch in slots:
+            raise PlanError(f"Duplicate Starry app route for {name or '--all'} on {arch}")
+        slots[arch] = row
+        targets[row["id"]] = arch
+
     unknown = set(arches) - templates.keys()
     if unknown:
         raise PlanError(f"Unknown Starry app architectures: {sorted(unknown)}")
     selected_arches = arches or tuple(templates)
-    nixos_rows = [row for row in rows if "app qemu --os starry --app nixos " in row["command"]]
     if not apps:
         return [
             row for row in rows
-            if (row not in templates.values() or row in [templates[arch] for arch in selected_arches])
-            and (row not in nixos_rows or "x86_64" in selected_arches)
+            if row["id"] not in targets or targets[row["id"]] in selected_arches
         ]
 
     selected = []
     app_root = WORKSPACE_ROOT / "apps/starry"
     for index, app in enumerate(dict.fromkeys(apps)):
-        if app == "nixos":
-            if not nixos_rows or "x86_64" not in selected_arches or (arches and set(arches) != {"x86_64"}):
-                raise PlanError("The NixOS application requires x86_64")
-            selected.extend(nixos_rows)
-            continue
         if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", app) or any(
             part in {".", ".."} for part in app.split("/")
         ):
             raise PlanError(f"Invalid Starry app name: {app!r}")
+        if app in dedicated:
+            supported = [arch for arch in selected_arches if arch in dedicated[app]]
+            if not supported or (arches and len(supported) != len(selected_arches)):
+                raise PlanError(f"No dedicated Starry app route for {app!r} on {selected_arches}")
+            selected.extend(dedicated[app][arch] for arch in supported)
+            continue
         case = app_root / app
         if not case.is_dir() or not case.resolve().is_relative_to(app_root.resolve()):
             raise PlanError(f"Unknown Starry app: {app}")
@@ -409,9 +421,27 @@ def _select_starry_apps(
                 command=shlex.join(["cargo", "xtask", "app", "qemu", "--os", "starry", "--app", app, "--arch", arch]),
             )
             selected.append(row)
-    # Full Clippy remains an explicit, independent manual option.
-    selected.extend(row for row in rows if row not in templates.values() and row not in nixos_rows)
-    return selected
+    return selected + independent
+
+
+def _starry_app_target(row: dict[str, Any]) -> tuple[str, str | None] | None:
+    # A dedicated runner may wrap the invocation in a multi-line container script.
+    prefix = "cargo xtask app qemu "
+    invocations = [
+        line.strip() for line in row["command"].splitlines()
+        if line.strip().startswith(prefix)
+    ]
+    if not invocations:
+        return None
+    if len(invocations) != 1:
+        raise PlanError(f"Ambiguous app command in {row['id']}")
+    try:
+        args = shlex.split(invocations[0])
+        if args[args.index("--os") + 1] != "starry" or ("--all" in args) == ("--app" in args):
+            raise ValueError("expected --os starry and one of --app or --all")
+        return args[args.index("--arch") + 1], None if "--all" in args else args[args.index("--app") + 1]
+    except (ValueError, IndexError) as error:
+        raise PlanError(f"Invalid app route in {row['id']}: {error}") from error
 
 
 def build_axvisor_nightly_plan(context: PlanContext) -> dict[str, Any]:
