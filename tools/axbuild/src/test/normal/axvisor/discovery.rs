@@ -383,6 +383,16 @@ pub(crate) fn discover_board_test_groups(
         .collect())
 }
 
+pub(crate) fn discover_board_app_groups(
+    source: CaseSource<'_>,
+    workspace_root: &Path,
+    group: &str,
+) -> anyhow::Result<Vec<BoardTestGroup>> {
+    ensure!(source.is_app(), "expected an AxVisor application namespace");
+    let (groups, _) = discover_board_groups(source, workspace_root, group, None)?;
+    Ok(groups)
+}
+
 pub(super) fn discover_catalog_board_groups(
     workspace_root: &Path,
     board: &str,

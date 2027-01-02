@@ -174,7 +174,7 @@ impl Axvisor {
             .await
     }
 
-    pub(super) async fn execute_qemu_cases(
+    pub(crate) async fn execute_qemu_cases(
         &mut self,
         label: &str,
         arch: &str,

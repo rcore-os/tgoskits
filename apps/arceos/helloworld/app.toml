@@ -1,0 +1,61 @@
+[[variant]]
+name = "deferred-uart"
+env = "qemu"
+target = "aarch64"
+run = "qemu-aarch64-deferred-uart.toml"
+
+[[variant]]
+name = "efi-el2"
+env = "qemu"
+target = "aarch64"
+run = "qemu-aarch64-efi-el2.toml"
+build = "build-aarch64-boot-resources.toml"
+
+[[variant]]
+name = "efi-acpi-el2"
+env = "qemu"
+target = "aarch64"
+run = "qemu-aarch64-efi-acpi-el2.toml"
+build = "build-aarch64-boot-resources.toml"
+
+[[variant]]
+name = "efi-boot-resources"
+env = "qemu"
+target = "loongarch64"
+run = "qemu-loongarch64-boot-resources.toml"
+build = "build-loongarch64-boot-resources.toml"
+
+[[variant]]
+name = "initramfs"
+env = "qemu"
+target = "aarch64"
+run = "qemu-initramfs-aarch64.toml"
+blocked = "requires a caller-provided AX_BUILTIN_INITRAMFS archive; use the advanced `arceos qemu` entry"
+
+[[variant]]
+name = "initramfs"
+env = "qemu"
+target = "x86_64"
+run = "qemu-initramfs-x86_64.toml"
+blocked = "requires a caller-provided AX_BUILTIN_INITRAMFS archive; use the advanced `arceos qemu` entry"
+
+[[variant]]
+name = "host-initramfs"
+env = "qemu"
+target = "aarch64"
+run = "qemu-host-initramfs-aarch64.toml"
+blocked = "requires a prebuilt host-test.cpio fixture and initramfs-smoke features; use the advanced `arceos qemu` entry"
+
+[[variant]]
+name = "host-initramfs"
+env = "qemu"
+target = "x86_64"
+run = "qemu-host-initramfs-x86_64.toml"
+blocked = "requires a prebuilt host-test.cpio fixture and initramfs-smoke features; use the advanced `arceos qemu` entry"
+
+[[variant]]
+name = "host-initramfs-root"
+env = "qemu"
+target = "aarch64"
+run = "qemu-host-initramfs-root-aarch64.toml"
+blocked = "requires a prebuilt host-test.cpio fixture, Alpine root image and block-root-smoke features; use the advanced `arceos qemu` entry"

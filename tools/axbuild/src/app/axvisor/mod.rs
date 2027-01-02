@@ -1,6 +1,9 @@
 //! Select applications independently from test suites and reuse the case runners.
+mod catalog;
+
 use std::path::PathBuf;
 
+pub(super) use catalog::{Runtime, catalog, execute, repository_groups};
 use clap::{Args, Subcommand};
 
 use crate::axvisor::{ArgsTestBoard, ArgsTestQemu, Axvisor, test::discovery::CaseSource};
