@@ -160,6 +160,111 @@ impl ToolSpec {
     }
 }
 
+/// One abstract tool action bound to a concrete harness tool.
+#[derive(Debug, Clone)]
+pub struct ToolBinding {
+    /// Concrete tool name on the wire.
+    pub name: String,
+    /// Input object template; empty means the abstract input passes through.
+    pub input_template: String,
+}
+
+/// Map of abstract tool key (e.g. `write`) → [`ToolBinding`], for every
+/// declared (non-null) tool.
+///
+/// Keyed by abstract key so several abstract actions may share one concrete
+/// tool: codex runs write, read and edit all through its single
+/// `exec_command`, each with its own input template.
+pub fn tool_bindings(manifest: &AgentManifest) -> BTreeMap<String, ToolBinding> {
+    manifest
+        .tools
+        .iter()
+        .filter_map(|(key, spec)| {
+            spec.as_ref().map(|spec| {
+                (
+                    key.clone(),
+                    ToolBinding {
+                        name: spec.name.clone(),
+                        input_template: spec.input_template.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// Abstract→concrete tool translation for one batch of scripted tool calls.
+///
+/// Scripts name their calls by abstract key (`write`, `read`, `edit`, `shell`,
+/// ...). Each call is renamed to the bound concrete tool and, when the binding
+/// carries an `input_template`, its input object is rebuilt from that
+/// template: `{key}` placeholders are filled from the abstract key/value
+/// pairs, JSON-escaped (the template supplies the quotes). Unknown names pass
+/// through unchanged.
+pub fn translate_tool_calls(
+    manifest: &AgentManifest,
+    calls: Vec<crate::protocol::ToolCall>,
+) -> Vec<crate::protocol::ToolCall> {
+    translate_calls(&tool_bindings(manifest), calls)
+}
+
+/// [`translate_tool_calls`] with a pre-extracted binding map (for `'static`
+/// scripted handlers).
+pub fn translate_calls(
+    bindings: &BTreeMap<String, ToolBinding>,
+    calls: Vec<crate::protocol::ToolCall>,
+) -> Vec<crate::protocol::ToolCall> {
+    calls
+        .into_iter()
+        .map(|call| match bindings.get(&call.name) {
+            Some(binding) => crate::protocol::ToolCall {
+                name: binding.name.clone(),
+                input_json: if binding.input_template.is_empty() {
+                    call.input_json
+                } else {
+                    render_template(&binding.input_template, &call.input_json)
+                },
+                ..call
+            },
+            None => call,
+        })
+        .collect()
+}
+
+/// Render `template` with `{key}` placeholders filled from the abstract input
+/// object's string values. Substituted values are JSON-escaped; surrounding
+/// quotes belong to the template. An unparseable input is returned untouched.
+fn render_template(template: &str, input_json: &str) -> String {
+    let Ok(crate::mock::json::Json::Obj(pairs)) = crate::mock::json::Json::parse(input_json) else {
+        return input_json.to_string();
+    };
+    let strings: BTreeMap<&str, &str> = pairs
+        .iter()
+        .filter_map(|(key, value)| match value {
+            crate::mock::json::Json::Str(text) => Some((key.as_str(), text.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(value) = strings.get(key) {
+                rendered.push_str(&crate::mock::json::quote(value));
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        rendered.push('{');
+        rest = after_open;
+    }
+    rendered.push_str(rest);
+    rendered
+}
+
 /// Kind of interactive surface, driving D6 PASS/SKIP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiKind {
@@ -439,5 +544,23 @@ mod tests {
         assert_eq!(m.id, "fake");
         assert!(m.supports("D1_FS"));
         assert!(!m.supports("D6_UI"));
+    }
+
+    #[test]
+    fn render_template_substitutes_placeholders_once() {
+        let rendered = render_template(
+            r#"{"file_path":"{path}","content":"{content}"}"#,
+            r#"{"path":"{content}","content":"{path}"}"#,
+        );
+        let parsed = Json::parse(&rendered).expect("rendered JSON");
+        assert_eq!(
+            parsed.get("file_path").and_then(Json::as_str),
+            Some("{content}")
+        );
+        assert_eq!(parsed.get("content").and_then(Json::as_str), Some("{path}"));
+        assert_eq!(
+            render_template("{known}-{missing}", r#"{"known":"value"}"#),
+            "value-{missing}"
+        );
     }
 }

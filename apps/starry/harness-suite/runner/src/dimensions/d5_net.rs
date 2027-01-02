@@ -14,8 +14,8 @@ use crate::{
     adapter::manifest::AgentManifest,
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, expected_content,
+        failure_reply, json_input,
     },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
@@ -64,9 +64,8 @@ impl Dimension for D5Net {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let shell = tool_name(manifest, "shell");
         let server = match LoopbackHttp::start() {
             Ok(server) => server,
             Err(err) => {
@@ -121,24 +120,26 @@ impl Dimension for D5Net {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-1".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &health_command)]),
                     }])
                 }
                 1 => {
-                    if let Err(reason) = verify_health_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d5-{step}"));
+                    if let Err(reason) = verify_health_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-2".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &echo_command)]),
                     }])
                 }
                 2 => {
-                    if let Err(reason) = verify_echo_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d5-{step}"));
+                    if let Err(reason) = verify_echo_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
@@ -286,7 +287,9 @@ mod tests {
             MockReply::Tools(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "d5-1");
-                assert_eq!(calls[0].name, "run_shell");
+                // Scripts emit abstract tool keys; the adapter layer renames
+                // them to the harness's concrete tools on the wire.
+                assert_eq!(calls[0].name, "shell");
                 assert!(
                     calls[0].input_json.contains("curl -fsS --noproxy '*'"),
                     "{}",

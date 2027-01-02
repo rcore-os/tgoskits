@@ -11,7 +11,6 @@ pub mod d4_git;
 pub mod d5_net;
 
 use crate::{
-    adapter::manifest::AgentManifest,
     core::dimension::Dimension,
     mock::json::Json,
     protocol::{MockReply, ModelRequest},
@@ -28,19 +27,6 @@ pub fn all() -> Vec<Box<dyn Dimension>> {
     ]
 }
 
-/// Resolve a manifest tool key (e.g. `write`) to the harness tool name.
-///
-/// [`crate::core::runner::run_dimension`] skips dimensions whose required keys
-/// are missing, so the fallback only guards direct `script` calls.
-fn tool_name(manifest: &AgentManifest, key: &str) -> String {
-    manifest
-        .tools
-        .get(key)
-        .and_then(|spec| spec.as_ref())
-        .map(|spec| spec.name.clone())
-        .unwrap_or_else(|| key.to_string())
-}
-
 /// Build a JSON object string for a tool call input. Values are strings.
 fn json_input(pairs: &[(&str, &str)]) -> String {
     Json::Obj(
@@ -52,33 +38,82 @@ fn json_input(pairs: &[(&str, &str)]) -> String {
     .to_compact_string()
 }
 
-/// Check that the harness reported exactly the expected tool result, cleanly.
+/// Check that the harness reported the expected tool result, cleanly, and
+/// return it.
 ///
-/// Every scenario emits one tool call per round, so the next request must
-/// carry exactly one result whose id matches and whose `is_error` is false.
-/// A mismatch means the harness skipped, reordered or failed a tool and the
-/// scenario can no longer prove anything; scripts abort with [`failure_reply`].
-fn check_tool_result(request: &ModelRequest, expected_id: &str) -> Result<(), String> {
-    if request.tool_results.len() != 1 {
+/// Scenarios tag every call `<scenario>-<round>` and emit one call per round.
+/// Real agents re-list earlier results — the Anthropic message history and the
+/// Responses `input` list are both cumulative — so a request may carry more
+/// than one result. That is tolerated as noise; what matters is that the
+/// expected id is present and clean and that every id belongs to a call this
+/// script already issued. A foreign id means the harness ran a tool nobody
+/// asked for; a missing or failed result means it skipped, reordered or broke
+/// a call. Either way the scenario can prove nothing and scripts abort with
+/// [`failure_reply`].
+fn check_tool_result<'a>(
+    request: &'a ModelRequest,
+    expected_id: &str,
+) -> Result<&'a crate::protocol::ToolResult, String> {
+    let Some((prefix, round)) = split_call_id(expected_id) else {
         return Err(format!(
-            "expected exactly one tool result for `{expected_id}`, got {}",
-            request.tool_results.len()
+            "tool call id `{expected_id}` is not in the <scenario>-<round> form"
         ));
+    };
+    let mut expected = None;
+    for result in &request.tool_results {
+        let Some((seen_prefix, seen_round)) = split_call_id(&result.id) else {
+            return Err(format!("tool result id `{}` is malformed", result.id));
+        };
+        if seen_prefix != prefix || seen_round > round {
+            return Err(format!(
+                "expected tool result id `{expected_id}`, got unexpected `{}` (this script only \
+                 issued {prefix}-1..{expected_id})",
+                result.id
+            ));
+        }
+        if result.is_error {
+            return Err(format!(
+                "tool `{}` reported an error: {}",
+                result.id,
+                summarize(&result.content)
+            ));
+        }
+        if result.id == expected_id {
+            expected = Some(result);
+        }
     }
-    let result = &request.tool_results[0];
-    if result.id != expected_id {
-        return Err(format!(
-            "expected tool result id `{expected_id}`, got `{}`",
-            result.id
-        ));
+    expected.ok_or_else(|| {
+        let got: Vec<&str> = request
+            .tool_results
+            .iter()
+            .map(|result| result.id.as_str())
+            .collect();
+        format!(
+            "tool result for `{expected_id}` is missing; got [{}]",
+            got.join(", ")
+        )
+    })
+}
+
+/// Split a `<scenario>-<round>` tool call id into its prefix and round number.
+fn split_call_id(id: &str) -> Option<(&str, usize)> {
+    let (prefix, round) = id.rsplit_once('-')?;
+    let round: usize = round.parse().ok()?;
+    if prefix.is_empty() || round == 0 {
+        return None;
     }
-    if result.is_error {
-        return Err(format!(
-            "tool `{expected_id}` reported an error: {}",
-            summarize(&result.content)
-        ));
-    }
-    Ok(())
+    Some((prefix, round))
+}
+
+/// Content of the expected tool result, for scripts that inspect tool output.
+/// Call [`check_tool_result`] first; a missing id yields empty content.
+fn expected_content(request: &ModelRequest, expected_id: &str) -> String {
+    request
+        .tool_results
+        .iter()
+        .find(|result| result.id == expected_id)
+        .map(|result| result.content.clone())
+        .unwrap_or_default()
 }
 
 /// Reply text that aborts a scenario. It never contains the success marker, so
@@ -169,15 +204,11 @@ mod tests {
     }
 
     #[test]
-    fn check_tool_result_rejects_missing_extra_wrong_and_error_results() {
-        let missing = request(Vec::new());
-        assert!(
-            check_tool_result(&missing, "d1-1")
-                .unwrap_err()
-                .contains("exactly one")
-        );
-
-        let extra = request(vec![
+    fn check_tool_result_accepts_relit_history_beside_the_expected_result() {
+        // Real agents re-list earlier tool results in every request (the
+        // Anthropic message history and the Responses `input` list are both
+        // cumulative). Old ids are noise, not a failure.
+        let history = request(vec![
             ToolResult {
                 id: "d1-1".into(),
                 content: "ok".into(),
@@ -189,21 +220,48 @@ mod tests {
                 is_error: false,
             },
         ]);
+        let checked = check_tool_result(&history, "d1-2").expect("history must be tolerated");
+        assert_eq!(checked.id, "d1-2");
+    }
+
+    #[test]
+    fn check_tool_result_rejects_missing_foreign_future_and_error_results() {
+        let missing = request(Vec::new());
         assert!(
-            check_tool_result(&extra, "d1-1")
+            check_tool_result(&missing, "d1-1")
                 .unwrap_err()
-                .contains("exactly one")
+                .contains("d1-1")
         );
 
-        let wrong = request(vec![ToolResult {
-            id: "d1-9".into(),
+        // A tool call the script never issued (the agent added one itself).
+        let foreign = request(vec![
+            ToolResult {
+                id: "d1-1".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+            ToolResult {
+                id: "toolu_extra".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        ]);
+        assert!(
+            check_tool_result(&foreign, "d1-1")
+                .unwrap_err()
+                .contains("toolu_extra")
+        );
+
+        // A not-yet-issued id means the harness reordered or invented calls.
+        let future = request(vec![ToolResult {
+            id: "d1-2".into(),
             content: "ok".into(),
             is_error: false,
         }]);
         assert!(
-            check_tool_result(&wrong, "d1-1")
+            check_tool_result(&future, "d1-1")
                 .unwrap_err()
-                .contains("d1-9")
+                .contains("d1-2")
         );
 
         let failed = request(vec![ToolResult {

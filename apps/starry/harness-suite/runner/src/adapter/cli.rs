@@ -97,7 +97,7 @@ impl Adapter {
                 format!("read config template {}: {err}", template_path.display())
             })?;
 
-            let destination = PathBuf::from(self.substitute(&config.path, ""));
+            let destination = PathBuf::from(self.substitute(&config.path, "")?);
             let destination = if destination.is_absolute() {
                 destination
             } else {
@@ -108,7 +108,7 @@ impl Adapter {
                     create_dir(parent, "config directory")?;
                 }
             }
-            fs::write(&destination, self.substitute(&template, ""))
+            fs::write(&destination, self.substitute(&template, "")?)
                 .map_err(|err| format!("write config {}: {err}", destination.display()))?;
         }
         Ok(())
@@ -123,7 +123,7 @@ impl Adapter {
             .cmd
             .iter()
             .map(|argument| self.substitute(argument, prompt))
-            .collect();
+            .collect::<Result<Vec<String>, String>>()?;
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| format!("adapter `{}` has an empty launch command", self.manifest.id))?;
@@ -149,7 +149,7 @@ impl Adapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, value) in &self.manifest.launch.env {
-            command.env(key, self.substitute(value, prompt));
+            command.env(key, self.substitute(value, prompt)?);
         }
 
         #[cfg(unix)]
@@ -195,14 +195,39 @@ impl Adapter {
 
     /// Replace manifest placeholders in one string. `prompt` is empty while
     /// config templates are materialised by [`Adapter::prepare`].
-    fn substitute(&self, text: &str, prompt: &str) -> String {
-        text.replace("{prompt}", prompt)
+    fn substitute(&self, text: &str, prompt: &str) -> Result<String, String> {
+        let mut out = text
+            .replace("{prompt}", prompt)
             .replace("{mock_url}", &self.mock_url)
             .replace("{mock_key}", MOCK_API_KEY)
             .replace("{suite_bin_dir}", &self.suite_bin_dir.to_string_lossy())
             .replace("{workdir}", &self.workdir.to_string_lossy())
-            .replace("{home}", &self.home.to_string_lossy())
+            .replace("{home}", &self.home.to_string_lossy());
+        // `{cli_dir}` resolves through HARNESS_CLI_DIR. Only manifests that
+        // reference it require the variable, and requiring it must fail
+        // loudly: a silent host-specific default only breaks at spawn, long
+        // after where the fix belongs.
+        if out.contains("{cli_dir}") {
+            out = out.replace("{cli_dir}", &cli_dir()?);
+        }
+        Ok(out)
     }
+}
+
+/// Directory holding the real harness CLIs, supplied by `HARNESS_CLI_DIR` so
+/// manifests stay machine-independent (`{cli_dir}/claude` instead of host
+/// paths). There is no silent fallback: an unset variable must be reported as
+/// such, not papered over with one machine's layout.
+fn cli_dir() -> Result<String, String> {
+    let missing = || {
+        "HARNESS_CLI_DIR is not set; point it at the directory containing the harness CLIs"
+            .to_string()
+    };
+    let dir = std::env::var("HARNESS_CLI_DIR").map_err(|_| missing())?;
+    if dir.trim().is_empty() {
+        return Err(missing());
+    }
+    Ok(dir)
 }
 
 fn create_dir(path: &Path, what: &str) -> Result<(), String> {
@@ -555,6 +580,36 @@ mod tests {
             root.join("home"),
             "http://127.0.0.1:1",
         )
+    }
+
+    #[test]
+    fn cli_dir_is_required_and_substituted() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = temp_root("cli-dir");
+        let adapter = test_adapter(&root, &["{cli_dir}/dsh"]);
+        let old = std::env::var_os("HARNESS_CLI_DIR");
+        std::env::remove_var("HARNESS_CLI_DIR");
+        let error = adapter
+            .substitute("{cli_dir}/dsh", "")
+            .expect_err("missing HARNESS_CLI_DIR");
+        assert!(error.contains("HARNESS_CLI_DIR is not set"), "{error}");
+        for empty in ["", " \t "] {
+            std::env::set_var("HARNESS_CLI_DIR", empty);
+            let error = adapter
+                .substitute("{cli_dir}/dsh", "")
+                .expect_err("empty HARNESS_CLI_DIR must be rejected");
+            assert!(error.contains("HARNESS_CLI_DIR is not set"), "{error}");
+        }
+        std::env::set_var("HARNESS_CLI_DIR", "/opt/dsh/bin");
+        assert_eq!(
+            adapter.substitute("{cli_dir}/dsh", "").expect("substitute"),
+            "/opt/dsh/bin/dsh"
+        );
+        match old {
+            Some(value) => std::env::set_var("HARNESS_CLI_DIR", value),
+            None => std::env::remove_var("HARNESS_CLI_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
