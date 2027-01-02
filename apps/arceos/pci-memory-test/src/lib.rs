@@ -100,12 +100,17 @@ struct PciHost {
 #[cfg(feature = "arceos")]
 fn configured_pci_host() -> Result<PciHost, String> {
     let fdt = ax_plat::boot::get_fdt().ok_or("boot FDT is unavailable")?;
-    let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]);
+    let fdt = fdt_parser::cache::Fdt::from_bytes(fdt.as_slice())
+        .map_err(|error| format!("invalid boot FDT: {error:?}"))?;
+    let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]).into_iter();
     let node = hosts.next().ok_or("boot FDT has no generic ECAM host")?;
     if hosts.next().is_some() {
         return Err("boot FDT describes multiple PCI hosts".into());
     }
-    let mut registers = node.reg().ok_or("PCI host has no reg property")?;
+    let mut registers = node
+        .reg()
+        .map_err(|error| format!("invalid PCI host reg: {error:?}"))?
+        .into_iter();
     let ecam = registers.next().ok_or("PCI host has no ECAM window")?;
     if registers.next().is_some()
         || ecam.size != Some(ECAM_SIZE)
@@ -113,34 +118,46 @@ fn configured_pci_host() -> Result<PciHost, String> {
     {
         return Err("PCI host must expose one aligned bus-zero ECAM window".into());
     }
-    let pci = node.into_pci().ok_or("ECAM node is not a PCI bridge")?;
-    if pci.bus_range() != Some(0..0) {
+    let fdt_parser::cache::Node::Pci(pci) = node else {
+        return Err("ECAM node is not a PCI bridge".into());
+    };
+    if pci.bus_range() != Some(0..0)
+        || pci
+            .find_property("bus-range")
+            .is_none_or(|property| property.raw_value().len() < 8)
+    {
         return Err("PCI host must expose only bus 0".into());
     }
-    let mut ranges = pci
-        .ranges()
-        .map_err(|error| format!("invalid PCI ranges: {error:?}"))?;
+    // The typed PCI parser assumes two parent address cells and treats
+    // configuration space as memory32. Keep the generic cell-aware decoder.
+    let ranges = fdt_parser::cache::NodeBase::ranges(&pci).ok_or("invalid PCI ranges")?;
+    let mut ranges = ranges.iter();
     let memory = ranges.next().ok_or("PCI host has no memory window")?;
+    let mut child = memory.child_bus_address();
+    let flags = child.next().ok_or("PCI range has no address flags")?;
+    let high = child.next().ok_or("PCI range has no high address")?;
+    let low = child.next().ok_or("PCI range has no low address")?;
     if ranges.next().is_some()
-        || memory.space != fdt_parser::PciSpace::Memory32
-        || memory.prefetchable
+        || child.next().is_some()
+        || (flags >> 24) & 3 != 2
+        || flags & (1 << 30) != 0
         || memory.size == 0
     {
         return Err("PCI host must expose one non-prefetchable memory32 window".into());
     }
-    memory
-        .bus_address
+    let memory_bus = (u64::from(high) << 32) | u64::from(low);
+    let memory_cpu = memory.parent_bus_address().as_u64();
+    memory_bus
         .checked_add(memory.size)
         .filter(|end| *end <= 1 << 32)
         .ok_or("PCI memory window exceeds 4 GiB")?;
-    memory
-        .cpu_address
+    memory_cpu
         .checked_add(memory.size)
         .ok_or("PCI CPU memory window overflows")?;
     Ok(PciHost {
         ecam_base: usize::try_from(ecam.address).map_err(|_| "ECAM address does not fit usize")?,
-        memory_bus: memory.bus_address,
-        memory_cpu: memory.cpu_address,
+        memory_bus,
+        memory_cpu,
         memory_size: memory.size,
     })
 }

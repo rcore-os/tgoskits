@@ -12,7 +12,7 @@ use core::num::NonZeroU64;
 
 use derive_more::{Debug, Display};
 
-use crate::{DmaAddr, DmaConstraints, DmaError, check_dma_align, check_dma_range};
+use crate::{DmaAddr, DmaConstraints, DmaError, check_dma_align, dma_alignment};
 
 /// Physical address inside a direct DMA window.
 ///
@@ -273,8 +273,9 @@ impl DirectWindows {
         let size =
             usize::try_from(length).map_err(|_| DmaError::DirectLengthTooLarge { len: length })?;
         let dma_addr = DmaAddr::from(dma_start);
-        check_dma_range(dma_addr, size, constraints)?;
-        check_dma_align(dma_addr, constraints.align)?;
+        let align = dma_alignment(constraints.align, 1)?;
+        constraints.validate_range(dma_addr, size)?;
+        check_dma_align(dma_addr, align)?;
         Ok(dma_addr)
     }
 
@@ -292,7 +293,7 @@ impl DirectWindows {
         if !align.is_power_of_two() {
             return Err(DmaError::DirectAlignUnsupported { align });
         }
-        let device_limit = constraints.addr_mask;
+        let device_limit = constraints.max_dma_addr;
         Ok(self.windows.iter().filter_map(move |window| {
             let dma_start = window.dma_start().as_u64();
             if dma_start > device_limit {
@@ -454,7 +455,7 @@ mod tests {
 
         assert!(matches!(
             high.map_range(start, nz(0x10), DmaConstraints::new(u32::MAX as u64)),
-            Err(DmaError::DmaMaskNotMatch { .. })
+            Err(DmaError::AddressOutOfRange { .. })
         ));
         assert_eq!(
             high.map_range(start, nz(0x10), DmaConstraints::new(0xFF_FFFF_FFFF)),
@@ -475,7 +476,7 @@ mod tests {
         );
         assert!(matches!(
             low.map_range(low_start, nz(0x11), DmaConstraints::new(u32::MAX as u64)),
-            Err(DmaError::DmaMaskNotMatch { .. })
+            Err(DmaError::AddressOutOfRange { .. })
         ));
         assert!(
             low.map_range(low_start, nz(0x1000), DmaConstraints::new(u64::MAX))

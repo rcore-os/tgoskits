@@ -129,20 +129,34 @@ curl -fL https://codeload.github.com/FreeRTOS/FreeRTOS-Kernel/tar.gz/refs/tags/V
 
 从仓库根目录执行下方命令，按实际情况替换三个路径。[启动脚本](kvm/run.sh)
 校验 FreeRTOS 源码 SHA-256，编译原版 `tasks.c`、`queue.c`、`list.c` 和
-[IA-32 移植](kvm/port/kernel.c)，生成 64 KiB 固件。默认执行 100 万次队列传递。
+[IA-32 移植](kvm/port/kernel.c)，生成 64 KiB 固件。默认执行 B3，即 100 万次队列交接后再做 1 亿次整数递推。
 
 ```bash
 bash apps/starry/nested-qemu/run.sh --kvm /tmp/qemu62 /tmp/freertos.tar.gz \
     "$TGOS_IMAGE_DOWNLOAD_DIR/rootfs-x86_64-busybox.img.tar.xz"
 ```
 
+每次只运行一档。把 `FREERTOS_CASE=A1` 加在上面命令的 `bash` 前，可以仅验证一次队列交接。
+要在没有应用队列的情况下检查整数递推，改用 `FREERTOS_CASE=C2`。
+
+| FREERTOS_CASE | 应用任务 | 队列交接次数 | 整数递推次数 |
+| --- | --- | --- | --- |
+| A1、A2、A3、A4 | 发送、接收 | 依次为 1、1 万、100 万、1000 万 | 0 |
+| B1、B2、B3、B4 | 发送、接收 | 同 A 组 | 1 亿 |
+| C1 | 单任务 | 不创建队列 | 0 |
+| C2 | 单任务 | 不创建队列 | 1 亿 |
+
+C1 只检查调度器启动、任务进入和正常退出。原有的 `QUEUE_ROUNDS=1000000` 和
+`QUEUE_ROUNDS=10000000` 分别对应 B3 和 B4。请只设置一种选择变量，两个变量同时设置或档位无效时脚本以状态码 2 退出。
+
 脚本在临时磁盘中注入并回读核对文件，使用 `cargo xtask starry test qemu` 的外部配置入口
 指定[启用 KVM 的构建配置](kvm/build-x86_64-unknown-none.toml)和[运行参数](kvm/run.toml)。
 这样能保持普通 RISC-V 应用的构建不变，也无需将固件或 QEMU 放进常规系统用例。
 
 1. [简易 VMM](kvm/boot.c) 读取 `FQK` 和退出值 42，再检查保护模式下的段状态，
-   成功时输出 `FREERTOS_VMM_PASSED`。F 表示创建好任务和队列，Q 表示队列序号通过，
-   K 表示整数运算校验通过。
+   成功时输出 `FREERTOS_VMM_PASSED`。F 表示应用任务已创建。A、B 组在全部队列序号校验通过后输出 Q，
+   C 组在单任务入口输出 Q。B 组和 C2 还需验证递推结果等于 `0xcf434901`，才能输出 K。
+   A 组和 C1 跳过递推，直接输出 K。
 2. [QEMU 检查](kvm/check.c) 分别使用 `-enable-kvm` 和 `-accel tcg` 启动同一份固件。
    [启动和校验函数](kvm/qemu.c) 要求标准输出恰好是 `FQK`，进程退出值为 85。
    KVM 使用用户态中断控制器，初始化失败直接报错，禁止回退。

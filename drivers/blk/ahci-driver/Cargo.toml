@@ -10,6 +10,7 @@ categories = ["embedded", "no-std"]
 keywords = ["ahci", "sata", "driver", "no-std"]
 
 [dependencies]
+bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }
 dma-api.workspace = true
 log.workspace = true
 mmio-api.workspace = true

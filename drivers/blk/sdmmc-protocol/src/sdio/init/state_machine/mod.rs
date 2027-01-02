@@ -300,7 +300,10 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
         if let Some(mut ext_csd) = request.ext_csd_request.take() {
             let (result, completed) = self.abort_data_request(&mut ext_csd.inner);
             match completed {
-                Some(completed) => request.ext_csd_buf = Some(completed.into_cpu_buffer()),
+                Some(completed) => match completed.try_into_cpu_buffer() {
+                    Ok(buffer) => request.ext_csd_buf = Some(buffer),
+                    Err(_) => remember(Err(Error::InvalidArgument)),
+                },
                 None if result.is_ok() => {
                     remember(Err(Error::BusError(ErrorContext::new(Phase::Init))));
                 }
@@ -311,9 +314,10 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
         if let Some(mut switch_function) = request.switch_function_request.take() {
             let (result, completed) = self.abort_data_request(&mut switch_function.inner);
             match completed {
-                Some(completed) => {
-                    request.switch_status_buf = Some(completed.into_cpu_buffer());
-                }
+                Some(completed) => match completed.try_into_cpu_buffer() {
+                    Ok(buffer) => request.switch_status_buf = Some(buffer),
+                    Err(_) => remember(Err(Error::InvalidArgument)),
+                },
                 None if result.is_ok() => {
                     remember(Err(Error::BusError(ErrorContext::new(Phase::Init))));
                 }
@@ -465,7 +469,9 @@ fn submit_switch_function_owned<H: SdMmcIrqHost>(
         }
         Err(error) => {
             let protocol_error = error.error;
-            request.switch_status_buf = Some(error.into_buffer().into_cpu_buffer());
+            if let Ok(buffer) = error.into_buffer().try_into_cpu_buffer() {
+                request.switch_status_buf = Some(buffer);
+            }
             Err(protocol_error)
         }
     }
@@ -482,7 +488,9 @@ fn finish_switch_function<H: SdMmcIrqHost>(
         .inner
         .take_completed_dma()
         .ok_or(Error::BusError(ErrorContext::new(Phase::Init)))?;
-    let buffer = completed.into_cpu_buffer();
+    let buffer = completed
+        .try_into_cpu_buffer()
+        .map_err(|_| Error::InvalidArgument)?;
     let bytes: [u8; 64] = buffer
         .as_slice_cpu()
         .try_into()

@@ -2,7 +2,6 @@ extern crate alloc;
 
 use alloc::format;
 
-use log::debug;
 use rdrive::{
     PlatformDevice,
     probe::{
@@ -36,12 +35,20 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let (info, plat_dev) = probe.into_parts();
     let mut registered = false;
     for region in info.root.pci_ecam_regions() {
-        debug!("ACPI MCFG PCI ECAM region: {region:?}");
+        let (cca, _) = info
+            .root
+            .pci_root_dma(region.segment_group, region.dma_coherent)?;
         let dma_coherent = matches!(
-            crate::binding_resolver::dma_coherency_from_acpi_cca(region.dma_coherent)?,
+            crate::binding_resolver::dma_coherency_from_acpi_cca(cca)?,
             dma_api::DmaCoherency::Coherent
         );
-        let base = usize::try_from(region.base_address).map_err(|_| {
+        let mapped_base = region.mapped_base_address().ok_or_else(|| {
+            OnProbeError::other(format!(
+                "ACPI PCI configuration window address overflows for segment {} buses {}..={}",
+                region.segment_group, region.bus_start, region.bus_end
+            ))
+        })?;
+        let base = usize::try_from(mapped_base).map_err(|_| {
             OnProbeError::other("ACPI PCI configuration address exceeds pointer width")
         })?;
         let driver = pcie::PcieGeneric::new_with_layout(
@@ -50,27 +57,35 @@ fn probe_acpi_ecam(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
             region.layout,
             axklib::mmio::op(),
         )
+        .and_then(|driver| {
+            driver
+                .with_segment(region.segment_group)
+                .with_bus_range(region.bus_start, region.bus_end)
+        })
         .map_err(|error| {
             OnProbeError::other(format!(
                 "failed to map ACPI PCI configuration window: {error}"
             ))
         })?;
+        let mut controller = pcie::PcieController::new(driver);
+        controller.set_segment(region.segment_group);
+        controller.set_bus_range(region.bus_start, region.bus_end);
+        // One firmware probe can describe several independent host bridges.
+        let mut descriptor = rdrive::Descriptor::new();
+        descriptor.name = plat_dev.descriptor.name;
+        descriptor.irq_parent = plat_dev.descriptor.irq_parent;
         super::register_config_controller(
-            PlatformDevice {
-                descriptor: plat_dev.descriptor.clone(),
-            },
-            pcie::PcieController::new(driver),
+            PlatformDevice { descriptor },
+            controller,
             None,
             None,
             dma_coherent,
         );
         log::info!(
-            "registered ACPI PCI configuration window: segment={} buses={}..={} base={:#x} \
-             layout={:?}",
+            "registered ACPI PCI configuration window: segment={} buses={}..={} layout={:?}",
             region.segment_group,
             region.bus_start,
             region.bus_end,
-            region.base_address,
             region.layout,
         );
         registered = true;

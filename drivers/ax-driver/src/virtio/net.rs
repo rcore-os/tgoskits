@@ -10,12 +10,13 @@ extern crate alloc;
 use alloc::{boxed::Box, format, sync::Arc, vec};
 use core::{
     hint::spin_loop,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use ax_sync::RawSpinLock;
 use ax_virtio_queue::{Buffer, SplitRing};
-use dma_api::{ContiguousBox, DeviceDma, DmaAddr, DmaDirection};
+use dma_api::{ContiguousBox, DeviceDma, DmaAddr, DmaDirection, DmaSegment};
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
@@ -80,8 +81,7 @@ const FEATURE_MAC: u64 = 1 << 5;
 const FEATURE_VERSION_1: u64 = 1 << 32;
 
 /// Use the platform DMA domain when required by the transport.
-const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
-const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM;
+const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | super::FEATURE_ACCESS_PLATFORM;
 
 /// Guest page size the legacy MMIO layout expresses queue addresses in.
 const GUEST_PAGE_SIZE: usize = 0x1000;
@@ -110,7 +110,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     }
     let info = probe.info();
     let binding = crate::binding_info_from_pci(info, crate::PciIrqRequirement::Required)?;
-    let transport = crate::pci::take_virtio_transport(probe.endpoint_mut(), DeviceType::Network)?;
+    let transport = crate::pci::take_virtio_net_transport(probe.endpoint_mut())?;
     let (net, dma) = VirtioNet::new(transport, |platform| {
         if platform {
             return crate::pci::device_dma(&probe, u64::MAX);
@@ -282,7 +282,13 @@ impl<T: Transport> VirtioNet<T> {
             |error| OnProbeError::other(format!("virtio-net initialization: {error:?}"));
         confirm_reset(&mut transport).map_err(init_error)?;
         let features = begin_init_after_confirmed_reset(&mut transport).map_err(init_error)?;
-        let dma = bind(features & FEATURE_ACCESS_PLATFORM != 0)?;
+        let dma = match bind(features & super::FEATURE_ACCESS_PLATFORM != 0) {
+            Ok(dma) => dma,
+            Err(error) => {
+                transport.set_status(transport.get_status() | DeviceStatus::FAILED);
+                return Err(error);
+            }
+        };
         let net = Self::prepare(transport, &dma, features).map_err(init_error)?;
         Ok((net, dma))
     }
@@ -305,6 +311,13 @@ impl<T: Transport> VirtioNet<T> {
         let tx_header = dma
             .contiguous_box_zero::<[u8; HEADER_LEN_MAX]>(DmaDirection::ToDevice)
             .map_err(|_| VirtIoError::DmaError)?;
+        let nz_header_len = NonZeroUsize::new(header_len).ok_or(VirtIoError::Unsupported)?;
+        dma.validate_segments(
+            &[DmaSegment::new(tx_header.dma_addr(), nz_header_len)],
+            nz_header_len,
+            NonZeroUsize::MIN,
+        )
+        .map_err(|_| VirtIoError::DmaError)?;
         // Both queues are allocated and validated before the first queue register is
         // written, and the in-flight tables are allocated before it as well. Nothing
         // fallible is left after the last `program` below, so a failure cannot leave a
@@ -424,7 +437,10 @@ impl<T: Transport> NetCell<T> {
             if let Some(backing) =
                 self.with_task(|inner| inner.observe_reset().then(|| inner.backing.take()))
             {
-                drop(backing);
+                if let Some(mut backing) = backing {
+                    backing.complete_after_stop();
+                    drop(backing);
+                }
                 return Ok(());
             }
             if axklib::time::monotonic_nanos().wrapping_sub(started) >= SHUTDOWN_CONFIRM_NANOS {
@@ -507,18 +523,53 @@ impl Inflight {
     }
 
     /// Takes ownership of `buffer` under the token its chain was published with.
-    fn insert(&mut self, token: u16, buffer: DmaBuffer) {
-        let slot = usize::from(token);
-        // The ring hands out a token only while that chain is in flight, so two
-        // chains never share one identifier; a break here would mean the token the
-        // queue just published is already owned.
-        debug_assert!(self.slots.get(slot).is_some_and(Option::is_none));
-        self.slots[slot] = Some(buffer);
+    ///
+    /// Hardware returns only slot numbers, so a slot must be drained (empty)
+    /// before a new generation may reuse it.
+    fn try_insert(&mut self, token: u16, buffer: DmaBuffer) -> Result<(), DmaBuffer> {
+        let Some(entry) = self.slots.get_mut(usize::from(token)) else {
+            return Err(buffer);
+        };
+        if entry.is_some() {
+            return Err(buffer);
+        }
+        *entry = Some(buffer);
+        Ok(())
     }
 
     /// Returns the buffer of the chain `token` names.
     fn take(&mut self, token: u16) -> Option<DmaBuffer> {
         self.slots.get_mut(usize::from(token))?.take()
+    }
+
+    /// Marks every still-in-flight token quarantined prior to leaking backing.
+    fn quarantine_all(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(buffer) = slot.as_ref() {
+                buffer.quarantine();
+            }
+        }
+    }
+
+    /// Completes every still-in-flight token back to CPU ownership after a
+    /// confirmed device reset so dropping the table returns slots to their pools.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have confirmed the device reset completed so hardware can
+    /// no longer read or write any descriptor buffer in this table.
+    unsafe fn complete_after_stop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(buffer) = slot.take() {
+                // SAFETY: caller confirmed the virtio device reset completed.
+                unsafe { buffer.complete_from_cpu_after_stop() };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight_len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 }
 
@@ -535,6 +586,16 @@ struct NetBacking {
     tx_header: ContiguousBox<[u8; HEADER_LEN_MAX]>,
     tx_inflight: Inflight,
     rx_inflight: Inflight,
+}
+
+impl NetBacking {
+    fn complete_after_stop(&mut self) {
+        // SAFETY: only called after `observe_reset()` confirmed device reset.
+        unsafe {
+            self.tx_inflight.complete_after_stop();
+            self.rx_inflight.complete_after_stop();
+        }
+    }
 }
 
 /// One device instance and the capability its device addresses belong to.
@@ -623,19 +684,24 @@ impl<T: Transport> NetInner<T> {
         // The address this chain publishes is only meaningful if the buffer came
         // from this device's own capability: a token from another scope names memory
         // the device never agreed to reach, whatever its device address says.
-        if !buffer.belongs_to(&self.dma) {
-            return Err(SubmitError::new(buffer, NetError::InvalidParts));
-        }
-        let header_len = self.header_len;
-        let Some(backing) = self.backing.as_mut() else {
-            return Err(SubmitError::new(buffer, NetError::Stopped));
-        };
         let len = buffer.len();
         if len == 0 {
             // A zero-length buffer cannot be expressed by a descriptor, and this
             // device type never transmits an empty frame.
             return Err(SubmitError::new(buffer, NetError::InvalidParts));
         }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            len,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::ToDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
+        }
+        let header_len = self.header_len;
+        let Some(backing) = self.backing.as_mut() else {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        };
         let header = match Buffer::new(backing.tx_header.dma_addr(), header_len, false) {
             Ok(header) => header,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
@@ -644,15 +710,28 @@ impl<T: Transport> NetInner<T> {
             Ok(packet) => packet,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         // SAFETY: the header is a read-only constant the device never writes, and
         // the packet buffer stays owned by `tx_inflight` until the token this
         // chain publishes is reclaimed. Both name device ranges of the capability
         // that created the ring and the packet pool.
         let token = match unsafe { backing.tx.add(&[header, packet]) } {
             Ok(token) => token,
-            Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
+            Err(error) => {
+                // SAFETY: `add` failed before publishing the TX chain to hardware.
+                unsafe { buffer.rollback_unpublished_to_cpu() };
+                return Err(SubmitError::new(buffer, map_net_error(error)));
+            }
         };
-        backing.tx_inflight.insert(token, buffer);
+        if let Err(buffer) = backing.tx_inflight.try_insert(token, buffer) {
+            // The descriptor was already handed to the ring while its slot stayed
+            // occupied; quarantine and request reset instead of overwriting it.
+            buffer.quarantine();
+            self.observe_reset();
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         self.notify_tx();
         Ok(())
     }
@@ -678,7 +757,10 @@ impl<T: Transport> NetInner<T> {
                 return None;
             }
         };
-        backing.tx_inflight.take(token)
+        let buffer = backing.tx_inflight.take(token)?;
+        // SAFETY: `pop_used` retired this TX descriptor chain from hardware ownership.
+        unsafe { buffer.complete_tx() };
+        Some(buffer)
     }
 
     fn submit_rx(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
@@ -687,14 +769,19 @@ impl<T: Transport> NetInner<T> {
         }
         // The published descriptor must name memory this device may reach, which is
         // exactly the memory its own capability produced.
-        if !buffer.belongs_to(&self.dma) {
-            return Err(SubmitError::new(buffer, NetError::InvalidParts));
-        }
         // The descriptor below spans the whole allocation, because the device decides
         // where inside it the frame ends. A buffer of any other size would make the
         // receive bound describe space the device was never given.
         if buffer.capacity() != BUFFER_SIZE || buffer.len() != BUFFER_SIZE {
             return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        if let Err(error) = buffer.validate_for_device(
+            &self.dma,
+            BUFFER_SIZE,
+            NonZeroUsize::MIN,
+            dma_api::DmaDirection::FromDevice,
+        ) {
+            return Err(SubmitError::new(buffer, error));
         }
         let Some(backing) = self.backing.as_mut() else {
             return Err(SubmitError::new(buffer, NetError::Stopped));
@@ -705,13 +792,24 @@ impl<T: Transport> NetInner<T> {
             Ok(descriptor) => descriptor,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         // SAFETY: the descriptor names the device range of this buffer, which
         // stays owned by `rx_inflight` until the token is reclaimed.
         let token = match unsafe { backing.rx.add(&[descriptor]) } {
             Ok(token) => token,
-            Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
+            Err(error) => {
+                // SAFETY: `add` failed before publishing the RX chain to hardware.
+                unsafe { buffer.rollback_unpublished_to_cpu() };
+                return Err(SubmitError::new(buffer, map_net_error(error)));
+            }
         };
-        backing.rx_inflight.insert(token, buffer);
+        if let Err(buffer) = backing.rx_inflight.try_insert(token, buffer) {
+            buffer.quarantine();
+            self.observe_reset();
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         self.notify_rx();
         Ok(())
     }
@@ -738,7 +836,8 @@ impl<T: Transport> NetInner<T> {
         let mut buffer = backing.rx_inflight.take(token)?;
         // The device writes the header and payload. Finish this handoff
         // before reading the header or moving payload bytes in place.
-        buffer.complete_for_cpu((reported as usize).min(buffer.len()));
+        // SAFETY: `pop_used` retired this RX descriptor chain from hardware ownership.
+        unsafe { buffer.complete_for_cpu((reported as usize).min(buffer.len())) };
         // The runtime expects the payload at offset zero. Only inspect
         // header fields covered by the completion, then strip the header.
         let packet_len = buffer.write_with_cpu(|bytes| {
@@ -770,7 +869,6 @@ impl<T: Transport> NetInner<T> {
     /// construction: the reclamation this follows just released one descriptor and
     /// one slot. A refusal is reported, never retried in a loop.
     fn recycle_rx(&mut self, buffer: DmaBuffer) {
-        buffer.prepare_for_device();
         if let Err(error) = self.submit_rx(buffer) {
             log::error!(
                 "virtio-net: cannot recycle receive buffer: {:?}",
@@ -876,9 +974,15 @@ impl<T: Transport> Drop for NetInner<T> {
             return;
         }
         if self.observe_reset() {
+            if let Some(mut backing) = self.backing.take() {
+                backing.complete_after_stop();
+                drop(backing);
+            }
             return;
         }
-        if let Some(backing) = self.backing.take() {
+        if let Some(mut backing) = self.backing.take() {
+            backing.tx_inflight.quarantine_all();
+            backing.rx_inflight.quarantine_all();
             log::error!(
                 "virtio-net: owner released without a confirmed stop; keeping its rings and \
                  in-flight packets owned"
@@ -1061,5 +1165,189 @@ mod tests {
             received_frame_len(&segmented, 64, BUFFER_SIZE, HEADER_LEN_MODERN),
             None
         );
+    }
+
+    #[test]
+    fn inflight_rejects_reusing_an_undrained_slot_token() {
+        use core::{alloc::Layout, ptr::NonNull};
+
+        use dma_api::{
+            DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+            DmaDeviceInfo, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
+        };
+
+        struct HostDma;
+        unsafe impl DmaAllocation for HostDma {
+            fn page_size(&self) -> usize {
+                4096
+            }
+            unsafe fn alloc_contiguous(
+                &self,
+                _: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                    .ok_or(DmaError::NoMemory)?;
+                Ok(unsafe {
+                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
+                })
+            }
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+            unsafe fn alloc_coherent(
+                &self,
+                c: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                unsafe { self.alloc_contiguous(c, layout) }
+            }
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { self.dealloc_contiguous(handle) }
+            }
+        }
+        unsafe impl DmaStreaming for HostDma {
+            unsafe fn map_streaming(
+                &self,
+                _: DmaConstraints,
+                addr: NonNull<u8>,
+                size: NonZeroUsize,
+                _: DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                let layout = Layout::from_size_align(size.get(), 1)?;
+                Ok(unsafe {
+                    DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+                })
+            }
+            unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+        }
+        impl DmaBinding for HostDma {}
+        impl DmaCache for HostDma {}
+
+        static DMA: HostDma = HostDma;
+        let dma = DeviceDma::new(
+            DmaDeviceInfo::new(
+                DmaDomainId::Direct,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &DMA,
+        );
+        let pool = dma_api::ContiguousBufferPool::new_fixed(
+            dma,
+            Layout::from_size_align(BUFFER_SIZE, 64).unwrap(),
+            DmaDirection::Bidirectional,
+            2,
+        )
+        .unwrap();
+        let mut inflight = Inflight::new();
+        let first = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+        let second = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+
+        assert!(inflight.try_insert(3, first).is_ok());
+        assert_eq!(inflight.in_flight_len(), 1);
+        let rejected = inflight.try_insert(3, second).unwrap_err();
+        assert_eq!(inflight.in_flight_len(), 1);
+        assert!(inflight.take(3).is_some());
+        assert!(inflight.try_insert(3, rejected).is_ok());
+        assert_eq!(inflight.in_flight_len(), 1);
+        assert!(inflight.take(3).is_some());
+    }
+
+    #[test]
+    fn inflight_complete_after_stop_and_unpublished_rollback_return_clean_tokens() {
+        use core::{alloc::Layout, ptr::NonNull};
+
+        use dma_api::{
+            BufferHandoffState, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+            DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
+        };
+
+        struct HostDma;
+        unsafe impl DmaAllocation for HostDma {
+            fn page_size(&self) -> usize {
+                4096
+            }
+            unsafe fn alloc_contiguous(
+                &self,
+                _: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                    .ok_or(DmaError::NoMemory)?;
+                Ok(unsafe {
+                    DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
+                })
+            }
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+            unsafe fn alloc_coherent(
+                &self,
+                _: DmaConstraints,
+                layout: Layout,
+            ) -> Result<DmaAllocHandle, DmaError> {
+                unsafe { self.alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
+            }
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { self.dealloc_contiguous(handle) }
+            }
+        }
+        unsafe impl DmaStreaming for HostDma {
+            unsafe fn map_streaming(
+                &self,
+                _: DmaConstraints,
+                _: NonNull<u8>,
+                _: NonZeroUsize,
+                _: dma_api::DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+            unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
+                Ok(())
+            }
+        }
+        impl DmaBinding for HostDma {}
+        impl DmaCache for HostDma {}
+
+        static DMA: HostDma = HostDma;
+        let dev = DeviceDma::new(
+            DmaDeviceInfo::new(
+                DmaDomainId::Direct,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &DMA,
+        );
+        let pool = dma_api::ContiguousBufferPool::new_fixed(
+            dev,
+            Layout::from_size_align(64, 64).unwrap(),
+            dma_api::DmaDirection::Bidirectional,
+            1,
+        )
+        .unwrap();
+
+        let unpublished = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+        unpublished.prepare_for_device().unwrap();
+        unpublished.mark_in_flight().unwrap();
+        assert_eq!(unpublished.handoff_state(), BufferHandoffState::InFlight);
+        // SAFETY: simulated `add()` failure before descriptor publication.
+        unsafe { unpublished.rollback_unpublished_to_cpu() };
+        assert_eq!(unpublished.handoff_state(), BufferHandoffState::CpuOwned);
+        drop(unpublished);
+
+        let stopped = DmaBuffer::new(pool.alloc().unwrap(), 64).unwrap();
+        stopped.prepare_for_device().unwrap();
+        stopped.mark_in_flight().unwrap();
+        let mut inflight = Inflight::new();
+        assert!(inflight.try_insert(0, stopped).is_ok());
+        // SAFETY: test simulates confirmed device reset before draining inflight table.
+        unsafe { inflight.complete_after_stop() };
+        assert!(pool.alloc().is_ok());
+        assert_eq!(pool.stats().leaked_in_flight_drops, 0);
     }
 }

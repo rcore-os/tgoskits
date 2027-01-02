@@ -23,12 +23,9 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     }
     let info = probe.info();
     let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
-    // The shared VirtIO HAL uses direct DMA without cache maintenance.
-    if !info.dma_coherent || info.iommu.is_some() {
-        return Err(OnProbeError::other(
-            "VirtIO Sound requires direct and coherent PCI DMA",
-        ));
-    }
+    // The shared VirtIO HAL uses direct, coherent guest-physical DMA without
+    // cache maintenance or address translation.
+    let _dma = crate::virtio::require_direct_coherent_pci_dma(&probe, "VirtIO Sound")?;
     let endpoint = probe.endpoint_mut();
     let bars = super::pci::probe_memory_bars(endpoint)?;
     super::pci::select_intx(endpoint)?;

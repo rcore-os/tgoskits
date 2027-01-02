@@ -837,6 +837,8 @@ fn builder(
     #[cfg(feature = "sg2002")]
     {
         if let Some(tpu) = tpu::TpuDevice::probe() {
+            let ion_device = Arc::new(ion::IonDevice::new(tpu.dma().clone()));
+            ION_DEVICE.call_once(|| ion_device.clone());
             root.add(
                 "cvi-tpu0",
                 DeviceNode::new(
@@ -847,19 +849,19 @@ fn builder(
                 )
                 .into_ops(),
             );
+            root.add(
+                "ion",
+                DeviceNode::new(
+                    fs.clone(),
+                    SpecialNodeKind::CharacterDevice,
+                    DeviceId::new(10, 56),
+                    ion_device,
+                )
+                .into_ops(),
+            );
+        } else {
+            warn!("[ION] skipping /dev/ion because SG2002 TPU DMA capability is unavailable");
         }
-        let ion_device = Arc::new(ion::IonDevice::new());
-        ION_DEVICE.call_once(|| ion_device.clone());
-        root.add(
-            "ion",
-            DeviceNode::new(
-                fs.clone(),
-                SpecialNodeKind::CharacterDevice,
-                DeviceId::new(10, 56),
-                ion_device,
-            )
-            .into_ops(),
-        );
         root.add(
             "pinmux",
             DeviceNode::new(

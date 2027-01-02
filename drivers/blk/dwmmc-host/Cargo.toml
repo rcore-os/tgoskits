@@ -9,6 +9,7 @@ keywords = ["sd", "mmc", "dwmmc", "embedded", "no_std"]
 categories = ["embedded", "no-std", "hardware-support"]
 
 [dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
 sdmmc-protocol = { workspace = true, default-features = false, features = ["sdio"] }
 sdmmc-host.workspace = true
 embedded-hal = "1"

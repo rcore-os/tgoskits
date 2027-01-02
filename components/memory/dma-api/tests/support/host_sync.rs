@@ -8,19 +8,22 @@
 //! pool mutual-exclusion contract only and models no IRQ masking, no preemption
 //! and no lockdep state; those stay a kernel-target concern.
 //!
-//! The `test` and `std` test binaries each include this module exactly once, and
-//! neither the library build nor a kernel target links it.
+//! The test binaries each include this module exactly once, and neither the
+//! library build nor a kernel target links it.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 struct HostSpinOps;
 
-use ax_sync::spin::{SpinOps, SpinRequest, SpinState, SpinStorage};
+use dma_api::sync::{
+    context::{ContextOps, ContextState},
+    spin::{SpinOps, SpinRequest, SpinState, SpinStorage},
+};
 
 // SAFETY: this host fixture uses atomics for exclusive access and supplies
 // no kernel scheduling or IRQ operations. Every success is paired with one
 // Release store, using the same originating host thread's acquisition token.
-#[ax_sync::impl_extern_trait]
+#[dma_api::sync::impl_extern_trait]
 unsafe impl SpinOps for HostSpinOps {
     fn init(_: &mut SpinStorage) {}
 
@@ -69,11 +72,11 @@ fn release_host_spin(storage: &SpinStorage, state: SpinState) {
 
 // SAFETY: this host fixture does not run kernel preemption or IRQ handling.
 // No external CPU state is changed; every simulated enter has a paired exit.
-#[ax_sync::impl_extern_trait]
-unsafe impl ax_sync::context::ContextOps for HostSpinOps {
-    fn enter(_context: u8) -> ax_sync::context::ContextState {
-        ax_sync::context::ContextState::new(0, 0)
+#[dma_api::sync::impl_extern_trait]
+unsafe impl ContextOps for HostSpinOps {
+    fn enter(_context: u8) -> ContextState {
+        ContextState::new(0, 0)
     }
 
-    unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
+    unsafe fn exit(_context: u8, _state: ContextState) {}
 }

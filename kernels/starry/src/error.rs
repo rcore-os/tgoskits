@@ -470,6 +470,7 @@ fn dma_errno(operation: DmaOperation, source: &DmaError) -> Errno {
     match operation {
         DmaOperation::BufferAllocation => match source {
             DmaError::LayoutError(_) => Errno::EINVAL,
+            DmaError::Unsupported(_) => Errno::EOPNOTSUPP,
             _ => Errno::ENOMEM,
         },
         DmaOperation::DeviceIo => match source {
@@ -477,6 +478,7 @@ fn dma_errno(operation: DmaOperation, source: &DmaError) -> Errno {
             DmaError::LayoutError(_) | DmaError::NullPointer | DmaError::ZeroSizedBuffer => {
                 Errno::EINVAL
             }
+            DmaError::Unsupported(_) => Errno::EOPNOTSUPP,
             _ => Errno::EIO,
         },
     }

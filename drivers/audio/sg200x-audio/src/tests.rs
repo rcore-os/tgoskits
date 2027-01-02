@@ -13,8 +13,8 @@ use std::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+    DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 use mmio_api::{MapError, Mmio, MmioAddr, MmioOp, MmioRaw};
 use rdif_audio::{
@@ -513,36 +513,47 @@ struct TestDma {
     released: AtomicUsize,
 }
 
-impl DmaOp for TestDma {
+unsafe impl DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         4096
     }
 
-    unsafe fn alloc_contiguous(&self, _: DmaConstraints, layout: Layout) -> Option<DmaAllocHandle> {
+    unsafe fn alloc_contiguous(
+        &self,
+        _: DmaConstraints,
+        layout: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
         // SAFETY: The live host allocation is retained by the DMA handle.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         let bus = self
             .next
             .fetch_add(layout.size().next_multiple_of(64) as u64, Ordering::Relaxed);
         // SAFETY: This fixture uses a private, non-overlapping emulated bus
         // address range tied to the live allocation.
-        Some(unsafe { DmaAllocHandle::new(ptr, ptr, bus.into(), layout) })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, bus.into(), layout) })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: DMA release uniquely consumes the handle for this allocation.
         unsafe { dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
         self.released.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
-    unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
+    unsafe fn alloc_coherent(
+        &self,
+        _: DmaConstraints,
+        _: Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
         unreachable!("the fixture uses a coherent device")
     }
 
     unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
         unreachable!("the fixture uses a coherent device")
     }
+}
 
+unsafe impl DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _: DmaConstraints,
@@ -553,7 +564,11 @@ impl DmaOp for TestDma {
         unreachable!("the capture ring uses coherent allocations")
     }
 
-    unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
+    unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> Result<(), DmaError> {
         unreachable!("the capture ring uses coherent allocations")
     }
 }
+
+impl DmaBinding for TestDma {}
+
+impl DmaCache for TestDma {}

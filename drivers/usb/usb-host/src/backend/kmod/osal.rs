@@ -29,13 +29,9 @@ impl Deref for Kernel {
     }
 }
 
-/// Restricts a DMA device's address mask to the controller's hardware capability.
-pub(crate) fn narrow_dma_capability(dma: &DeviceDma, hardware_mask: u64) -> DeviceDma {
-    let current = dma.info().constraints();
-    dma.with_constraints(DmaConstraints {
-        addr_mask: current.addr_mask.min(hardware_mask),
-        ..current
-    })
+/// Restricts a DMA device's inclusive upper address limit to the controller's hardware capability.
+pub(crate) fn narrow_dma_capability(dma: &DeviceDma, max_dma_addr: u64) -> DeviceDma {
+    dma.with_constraints(DmaConstraints::new(max_dma_addr))
 }
 
 /// Operating-system services required by kernel-mode USB host controllers.

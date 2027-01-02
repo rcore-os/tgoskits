@@ -189,12 +189,12 @@ mod platform {
     use std::{
         fs::File,
         io::{self, Read, Write},
-        os::windows::io::FromRawHandle,
+        os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle},
         thread::JoinHandle,
     };
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
         System::{
             Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
             Pipes::CreatePipe,
@@ -206,38 +206,53 @@ mod platform {
     pub(super) struct PlatformGuard {
         orig_stdout: HANDLE,
         orig_stderr: HANDLE,
-        pipe_write: HANDLE,
+        pipe_write: Option<OwnedHandle>,
         reader: Option<JoinHandle<io::Result<()>>>,
     }
 
     pub(super) fn install(mut on_chunk: Option<OutputChunkCallback>) -> io::Result<PlatformGuard> {
         let mut read_handle = INVALID_HANDLE_VALUE;
         let mut write_handle = INVALID_HANDLE_VALUE;
+        // SAFETY: Both output pointers are valid and writable; null attributes
+        // request the default non-inheritable handles.
         if unsafe { CreatePipe(&mut read_handle, &mut write_handle, std::ptr::null_mut(), 0) } == 0
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: Successful CreatePipe transferred two distinct, valid handles
+        // to us. These owners close them on every return path.
+        let mut pipe = unsafe { File::from_raw_handle(read_handle) };
+        let pipe_write = unsafe { OwnedHandle::from_raw_handle(write_handle) };
+        // SAFETY: GetStdHandle takes only the documented standard handle IDs.
         let orig_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         let orig_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-        if orig_stdout == INVALID_HANDLE_VALUE || orig_stderr == INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(read_handle);
-                CloseHandle(write_handle);
-            }
-            return Err(io::Error::last_os_error());
+        if [orig_stdout, orig_stderr]
+            .iter()
+            .any(|handle| handle.is_null() || *handle == INVALID_HANDLE_VALUE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "standard output handles are unavailable",
+            ));
         }
+        // SAFETY: The process owns this validated standard handle. Duplicate it
+        // before redirecting stdout so the reader never closes the original.
+        let mut terminal =
+            File::from(unsafe { BorrowedHandle::borrow_raw(orig_stdout) }.try_clone_to_owned()?);
+        let mut guard = PlatformGuard {
+            orig_stdout,
+            orig_stderr,
+            pipe_write: Some(pipe_write),
+            reader: None,
+        };
+        // SAFETY: The guard owns the live pipe writer and restores both process
+        // handles if either redirection fails.
         if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, write_handle) } == 0
             || unsafe { SetStdHandle(STD_ERROR_HANDLE, write_handle) } == 0
         {
-            unsafe {
-                CloseHandle(read_handle);
-                CloseHandle(write_handle);
-            }
             return Err(io::Error::last_os_error());
         }
-        let reader = std::thread::spawn(move || {
-            let mut pipe = unsafe { File::from_raw_handle(read_handle as _) };
-            let mut terminal = unsafe { File::from_raw_handle(orig_stdout as _) };
+        guard.reader = Some(std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
                 match pipe.read(&mut buffer) {
@@ -254,24 +269,21 @@ mod platform {
                 }
             }
             terminal.flush()
-        });
-        Ok(PlatformGuard {
-            orig_stdout,
-            orig_stderr,
-            pipe_write: write_handle,
-            reader: Some(reader),
-        })
+        }));
+        Ok(guard)
     }
 
     impl Drop for PlatformGuard {
         fn drop(&mut self) {
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
+            // SAFETY: These are borrowed process handles, never owned or closed
+            // by the reader. Restore them before closing the pipe writer.
             unsafe {
                 SetStdHandle(STD_OUTPUT_HANDLE, self.orig_stdout);
                 SetStdHandle(STD_ERROR_HANDLE, self.orig_stderr);
-                CloseHandle(self.pipe_write);
             }
+            drop(self.pipe_write.take());
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }

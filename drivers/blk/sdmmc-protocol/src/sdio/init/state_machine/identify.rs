@@ -473,7 +473,9 @@ impl<H: SdMmcIrqHost> SdMmcCard<H> {
                             Ok(ext_csd_request) => Some(ext_csd_request),
                             Err(error) => {
                                 let protocol_error = error.error;
-                                request.ext_csd_buf = Some(error.into_buffer().into_cpu_buffer());
+                                if let Ok(buffer) = error.into_buffer().try_into_cpu_buffer() {
+                                    request.ext_csd_buf = Some(buffer);
+                                }
                                 return Err(protocol_error);
                             }
                         };

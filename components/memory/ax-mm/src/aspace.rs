@@ -246,6 +246,26 @@ impl DirectMapTable {
     }
 }
 
+/// Outcome of verifying that a direct-map run consists of whole live leaves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirectMapRunError {
+    /// The run starts or ends inside a multi-page direct-map leaf.
+    NotWholeLeaf,
+    /// Any other alignment, translation, attribute, or alias violation.
+    Other(MmError),
+}
+
+impl DirectMapRunError {
+    pub(crate) const fn into_mm_error(self) -> MmError {
+        match self {
+            Self::NotWholeLeaf => {
+                MmError::BadState("direct-map run is not covered by whole live leaves")
+            }
+            Self::Other(error) => error,
+        }
+    }
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
@@ -392,84 +412,96 @@ impl AddrSpace {
     /// refused, because that alias would keep answering with the old attributes
     /// and an attribute replacement cannot revoke a translation it does not
     /// replace.
-    pub(crate) fn verify_direct_map_run(
+    /// Checks a direct-map run while distinguishing a sub-leaf span from other
+    /// invariant violations so sub-leaf exact fallbacks can try another window.
+    pub(crate) fn verify_direct_map_run_checked(
         &self,
         start_vaddr: VirtAddr,
         start_paddr: PhysAddr,
         size: usize,
         expected_flags: MappingFlags,
-    ) -> MmResult<usize> {
+    ) -> Result<usize, DirectMapRunError> {
         if size == 0
             || !start_vaddr.is_aligned_4k()
             || !start_paddr.is_aligned_4k()
             || !is_aligned_4k(size)
         {
-            return Err(MmError::InvalidInput("direct-map run is not page aligned"));
+            return Err(DirectMapRunError::Other(MmError::InvalidInput(
+                "direct-map run is not page aligned",
+            )));
         }
         let end = start_vaddr
             .as_usize()
             .checked_add(size)
-            .ok_or(MmError::InvalidInput("direct-map run overflows"))?;
+            .ok_or(DirectMapRunError::Other(MmError::InvalidInput(
+                "direct-map run overflows",
+            )))?;
         if !self.contains_range(start_vaddr, size) {
-            return Err(MmError::InvalidInput(
+            return Err(DirectMapRunError::Other(MmError::InvalidInput(
                 "direct-map run is outside the kernel address space",
-            ));
+            )));
         }
 
         let delta = direct_map_pa_to_va_delta();
         let Some(expected_start_paddr) = start_vaddr.as_usize().checked_sub(delta) else {
-            return Err(MmError::BadState(
+            return Err(DirectMapRunError::Other(MmError::BadState(
                 "direct-map run is outside the direct-map window",
-            ));
+            )));
         };
         if start_paddr.as_usize() != expected_start_paddr {
-            return Err(MmError::InvalidInput(
+            return Err(DirectMapRunError::Other(MmError::InvalidInput(
                 "direct-map run is not linear in the kernel direct map",
-            ));
+            )));
         }
 
         let direct_area = self
             .areas
             .find(start_vaddr)
-            .ok_or(MmError::BadState("direct-map run is not mapped"))?;
+            .ok_or(DirectMapRunError::Other(MmError::BadState(
+                "direct-map run is not mapped",
+            )))?;
         if linear_delta(direct_area) != Some(delta as i128) {
-            return Err(MmError::BadState(
+            return Err(DirectMapRunError::Other(MmError::BadState(
                 "direct-map run is not one kernel linear mapping",
-            ));
+            )));
         }
         if direct_area.end().as_usize() < end {
-            return Err(MmError::BadState(
+            return Err(DirectMapRunError::Other(MmError::BadState(
                 "direct-map run crosses the end of its linear mapping",
-            ));
+            )));
         }
 
         let mut count = 0;
         let mut cursor = start_vaddr.as_usize();
         while cursor < end {
             let vaddr = VirtAddr::from_usize(cursor);
-            let (paddr, flags, leaf_size) = self
-                .pt
-                .query(vaddr)
-                .map_err(|_| MmError::BadState("direct-map run is not mapped"))?;
+            let (paddr, flags, leaf_size) = self.pt.query(vaddr).map_err(|_| {
+                DirectMapRunError::Other(MmError::BadState("direct-map run is not mapped"))
+            })?;
             let Some(leaf_end) = cursor.checked_add(leaf_size) else {
-                return Err(MmError::BadState("direct-map leaf size overflows"));
+                return Err(DirectMapRunError::Other(MmError::BadState(
+                    "direct-map leaf size overflows",
+                )));
             };
             // A request that starts inside a leaf or ends inside one would make
             // the transaction change the attributes of neighbouring frames.
-            if leaf_size < PAGE_SIZE_4K || !cursor.is_multiple_of(leaf_size) || leaf_end > end {
-                return Err(MmError::BadState(
+            if leaf_size < PAGE_SIZE_4K {
+                return Err(DirectMapRunError::Other(MmError::BadState(
                     "direct-map run is not covered by whole live leaves",
-                ));
+                )));
+            }
+            if !cursor.is_multiple_of(leaf_size) || leaf_end > end {
+                return Err(DirectMapRunError::NotWholeLeaf);
             }
             if Some(paddr.as_usize()) != cursor.checked_sub(delta) {
-                return Err(MmError::BadState(
+                return Err(DirectMapRunError::Other(MmError::BadState(
                     "direct-map run does not translate like the kernel linear map",
-                ));
+                )));
             }
             if flags != expected_flags {
-                return Err(MmError::BadState(
+                return Err(DirectMapRunError::Other(MmError::BadState(
                     "direct-map leaf attributes are not the expected ones",
-                ));
+                )));
             }
             count += 1;
             cursor = leaf_end;
@@ -488,9 +520,9 @@ impl AddrSpace {
                 continue;
             };
             if alias_start < run_end && alias_end > run_start {
-                return Err(MmError::BadState(
+                return Err(DirectMapRunError::Other(MmError::BadState(
                     "another kernel linear mapping aliases the direct-map run",
-                ));
+                )));
             }
         }
         Ok(count)

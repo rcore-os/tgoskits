@@ -9,7 +9,10 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, sync::Arc, vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_sync::RawSpinLock;
 use descriptor::{RING_END, RxDesc, TxDesc};
@@ -21,6 +24,7 @@ use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
     NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, NetRxMode,
+    QueueStopState,
 };
 use registers::*;
 
@@ -324,7 +328,7 @@ impl Rtl8125 {
         self.mac = self.read_mac_address()?;
         self.set_mac_address(self.mac);
         self.regs
-            .configure_cplus(self.dma.info().constraints().addr_mask);
+            .configure_cplus(self.dma.info().constraints().max_dma_addr);
         self.rx_filter.write_default();
         self.regs.write_default_tx_config();
         self.regs.write_rx_max_size(RX_BUF_SIZE as u16 + 1);
@@ -425,10 +429,14 @@ impl NetDevice for Rtl8125 {
             start.tx_base = Some(tx_desc.dma_addr().as_u64());
         }
 
+        let stop = QueueStopState::new();
         let tx = Rtl8125TxQueue {
             regs,
-            desc: tx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
+            desc: ManuallyDrop::new(tx_desc),
+            dma: dma.clone(),
+            dma_mask: dma.info().constraints().max_dma_addr,
+            start: queue_start.clone(),
+            stop: stop.clone(),
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
@@ -451,9 +459,11 @@ impl NetDevice for Rtl8125 {
 
         let rx = Rtl8125RxQueue {
             regs,
-            desc: rx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
+            desc: ManuallyDrop::new(rx_desc),
+            dma_mask: dma.info().constraints().max_dma_addr,
+            dma,
             start: queue_start.clone(),
+            stop: stop.clone(),
             filter: Arc::clone(&rx_filter),
             buffers: core::array::from_fn(|_| None),
             next_submit: 0,
@@ -483,6 +493,7 @@ impl NetDevice for Rtl8125 {
                     _mmio,
                     queue_start,
                     link_up: Arc::clone(&link_up),
+                    stop,
                 }),
                 owner_startup: None,
                 irq_endpoints: vec![NetHardIrqEndpoint::new(
@@ -520,6 +531,7 @@ struct Rtl8125IrqControl {
     _mmio: Arc<Mmio>,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
+    stop: QueueStopState,
 }
 
 impl NetPollIrqControl for Rtl8125IrqControl {
@@ -530,12 +542,23 @@ impl NetPollIrqControl for Rtl8125IrqControl {
     }
 
     fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+        self.stop.begin_shutdown();
+        {
+            // SAFETY: owner-CPU teardown serializes with `try_start_queues`
+            // through the raw start lock.
+            let mut start = unsafe { self.queue_start.lock_raw() };
+            start.stopped = true;
+            start.tx_base = None;
+            start.rx_base = None;
+            start.rx_ready = false;
+        }
         self.regs.write_interrupt_mask(0);
         self.regs.disable_tx_rx();
         self.regs.commit();
         self.regs.request_reset();
         for _ in 0..100_000 {
-            if !self.regs.reset_pending() {
+            if self.regs.dma_stopped_after_reset() {
+                self.stop.confirm_stopped();
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -664,86 +687,6 @@ mod tests {
 
     use super::*;
     use crate::registers::RX_CONFIG;
-
-    /// Minimal host lock backend for the `ax_sync` crate interface.
-    ///
-    /// `RxFilter` serializes its `RX_CONFIG` updates with `ax_sync::SpinLock`,
-    /// and a host test binary has no kernel runtime to provide that interface,
-    /// so this module links a plain atomic spin backend for the test, the same
-    /// way the other driver host tests do.
-    struct HostSpinOps;
-
-    use ax_sync::spin::{RawSpinOps, SpinOps, SpinRequest, SpinState, SpinStorage};
-
-    // SAFETY: this host fixture uses atomics for exclusive access and supplies
-    // no kernel scheduling or IRQ operations. Every success is paired with one
-    // Release store, using the same originating host thread's acquisition token.
-    #[ax_sync::impl_extern_trait]
-    unsafe impl SpinOps for HostSpinOps {
-        fn init(_: &mut SpinStorage) {}
-
-        fn lock(req: SpinRequest<'_>) -> SpinState {
-            while !try_host_spin(req.storage()) {
-                core::hint::spin_loop();
-            }
-            host_spin_state(&req)
-        }
-
-        fn try_lock(req: SpinRequest<'_>) -> Option<SpinState> {
-            try_host_spin(req.storage()).then(|| host_spin_state(&req))
-        }
-
-        unsafe fn unlock(storage: &SpinStorage, state: SpinState) {
-            release_host_spin(storage, state);
-        }
-
-        fn is_locked(storage: &SpinStorage) -> bool {
-            host_spin_word(storage).load(Ordering::Acquire)
-        }
-
-        fn destroy(_: &mut SpinStorage) {}
-    }
-
-    // SAFETY: this host atomic operation does not change execution context.
-    // The same word excludes all raw and ordinary contenders.
-    #[ax_sync::impl_extern_trait]
-    unsafe impl RawSpinOps for HostSpinOps {
-        unsafe fn lock_raw(req: SpinRequest<'_>) -> SpinState {
-            while !try_host_spin(req.storage()) {
-                core::hint::spin_loop();
-            }
-            host_spin_state(&req)
-        }
-
-        unsafe fn try_lock_raw(req: SpinRequest<'_>) -> Option<SpinState> {
-            try_host_spin(req.storage()).then(|| host_spin_state(&req))
-        }
-
-        unsafe fn unlock_raw(storage: &SpinStorage, state: SpinState) {
-            release_host_spin(storage, state);
-        }
-    }
-
-    fn host_spin_word(storage: &SpinStorage) -> &AtomicBool {
-        // SAFETY: this provider never replaces its const-ready atomic word.
-        unsafe { storage.native() }
-    }
-
-    fn try_host_spin(storage: &SpinStorage) -> bool {
-        host_spin_word(storage)
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    fn host_spin_state(_req: &SpinRequest<'_>) -> SpinState {
-        SpinState::new(())
-    }
-
-    fn release_host_spin(storage: &SpinStorage, state: SpinState) {
-        // SAFETY: this provider always returns a unit token.
-        unsafe { state.take::<()>() };
-        host_spin_word(storage).store(false, Ordering::Release);
-    }
 
     /// Independent page-aligned register windows the fake can hand out.
     const FAKE_WINDOW_COUNT: usize = 4;

@@ -31,7 +31,7 @@ use ax_sync::RawSpinLock;
 use axpoll::{IoEvents, Query, Readiness, Source};
 use ringbuf::{
     HeapCons, HeapProd, HeapRb,
-    traits::{Consumer, Observer, Producer, Split},
+    traits::{Consumer, Observer, Producer, Raw, Split},
     wrap::Wrap,
 };
 

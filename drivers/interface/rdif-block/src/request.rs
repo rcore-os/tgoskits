@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, collections::VecDeque};
+use core::num::NonZeroUsize;
 
-use dma_api::{CompletedDma, DeviceDma, PreparedDma};
+use dma_api::{CompletedDma, DeviceDma, DmaDirection, DmaSegment, PreparedDma};
 
 use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 
@@ -326,12 +327,16 @@ pub fn validate_owned_request(
 ) -> Result<(), BlkError> {
     validate_request_flags(info, request.flags)?;
     validate_owned_request_shape(info.device, info.limits, request)?;
-    if request
-        .data
-        .as_ref()
-        .is_some_and(|data| !data.belongs_to(dma))
-    {
-        return Err(BlkError::InvalidRequest);
+    if let Some(data) = request.data.as_ref() {
+        // Verify every backing part's device scope and direction before
+        // checking segment geometry against the queue capability.
+        if !data.belongs_to(dma) || !request_direction_matches(request.op, data.direction()) {
+            return Err(BlkError::InvalidRequest);
+        }
+        let max_segments = NonZeroUsize::new(effective_max_segments(info.limits))
+            .ok_or(BlkError::InvalidRequest)?;
+        dma.validate_segments(data.segments(), data.len(), max_segments)
+            .map_err(|_| BlkError::InvalidRequest)?;
     }
     Ok(())
 }
@@ -372,21 +377,14 @@ pub fn validate_owned_request_shape(
             let data = request.data.as_ref().ok_or(BlkError::InvalidRequest)?;
             let segments = data.segments();
             let dma = limits.dma;
-            let constraints = dma.constraints();
+            let max_segments = effective_max_segments(limits);
             if segments.is_empty()
-                || segments.len() > limits.max_segments
+                || segments.len() > max_segments
                 || data.domain_id() != dma.domain()
                 || data.coherency() != dma.coherency()
-                || segments.iter().any(|segment| {
-                    constraints
-                        .max_segment_size
-                        .is_some_and(|max| segment.len.get() > max)
-                        || !dma_segment_matches_limits(
-                            segment.addr.as_u64(),
-                            segment.len.get(),
-                            limits,
-                        )
-                })
+                || segments
+                    .iter()
+                    .any(|segment| !dma_segment_matches_limits(*segment, limits))
             {
                 return Err(BlkError::InvalidRequest);
             }
@@ -428,35 +426,21 @@ pub fn validate_owned_request_shape(
     Ok(())
 }
 
-fn dma_segment_matches_limits(bus: u64, len: usize, limits: QueueLimits) -> bool {
+fn dma_segment_matches_limits(segment: DmaSegment, limits: QueueLimits) -> bool {
     let constraints = limits.dma.constraints();
-    let Some(last) = u64::try_from(len)
-        .ok()
-        .and_then(|len| len.checked_sub(1))
-        .and_then(|last| bus.checked_add(last))
-    else {
-        return false;
-    };
-    if bus & !constraints.addr_mask != 0 || last & !constraints.addr_mask != 0 {
-        return false;
-    }
-
     if constraints.align == 0
         || limits.dma_length_alignment == 0
-        || !bus.is_multiple_of(constraints.align as u64)
-        || !len.is_multiple_of(limits.dma_length_alignment)
+        || !segment
+            .len
+            .get()
+            .is_multiple_of(limits.dma_length_alignment)
+        || constraints
+            .boundary
+            .is_some_and(|boundary| !boundary.is_power_of_two())
     {
         return false;
     }
-
-    match constraints.boundary {
-        None => true,
-        Some(boundary) if boundary.is_power_of_two() => {
-            let boundary_mask = !(boundary as u64 - 1);
-            bus & boundary_mask == last & boundary_mask
-        }
-        Some(_) => false,
-    }
+    constraints.validate_segment(segment).is_ok()
 }
 
 fn validate_request_flags(info: QueueInfo, flags: RequestFlags) -> Result<(), BlkError> {
@@ -476,14 +460,35 @@ fn validate_request_flags(info: QueueInfo, flags: RequestFlags) -> Result<(), Bl
     Ok(())
 }
 
+fn effective_max_segments(limits: QueueLimits) -> usize {
+    match limits.dma.constraints().max_segments {
+        Some(limit) => limits.max_segments.min(limit.get()),
+        None => limits.max_segments,
+    }
+}
+
+fn request_direction_matches(op: RequestOp, direction: DmaDirection) -> bool {
+    match op {
+        RequestOp::Read => matches!(
+            direction,
+            DmaDirection::FromDevice | DmaDirection::Bidirectional
+        ),
+        RequestOp::Write => matches!(
+            direction,
+            DmaDirection::ToDevice | DmaDirection::Bidirectional
+        ),
+        RequestOp::Flush | RequestOp::WriteZeroes => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::alloc::{alloc_zeroed, dealloc};
     use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-        PreparedDma,
+        CacheOps, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints,
+        DmaDirection, DmaError, DmaMapHandle, DmaStreaming, PreparedDma,
     };
 
     use super::*;
@@ -511,7 +516,7 @@ mod tests {
         addr: u64,
     }
 
-    impl DmaOp for TestDma {
+    unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -520,40 +525,59 @@ mod tests {
             &self,
             _constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(self.addr), layout) })
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(self.addr), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             unsafe {
                 dealloc(handle.as_ptr().as_ptr(), handle.layout());
             }
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: DmaConstraints,
             _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
             _addr: NonNull<u8>,
             _size: NonZeroUsize,
             _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, dma_api::DmaError> {
-            Err(dma_api::DmaError::NoMemory)
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for TestDma {}
+
+    impl DmaCache for TestDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for TestDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
     }
 
     fn prepared(addr: u64, len: usize) -> PreparedDma {
@@ -607,7 +631,17 @@ mod tests {
     }
 
     #[test]
-    fn request_shape_rejects_dma_address_outside_mask() {
+    fn request_shape_checks_inclusive_dma_address_limit() {
+        // The inclusive limit is not a bitmask: 0x1000 is below 0x2fff.
+        let limits = queue_limits_with(DmaConstraints::new(0x2fff).with_align(512));
+        assert_eq!(
+            validate_owned_request_shape(
+                info_with(limits).device,
+                limits,
+                &request_with(0x1000, 512)
+            ),
+            Ok(())
+        );
         let limits = queue_limits_with(
             DmaConstraints::new(0xffff)
                 .with_align(512)
@@ -888,6 +922,164 @@ mod tests {
             ),
             Ok(()),
             "operations without a DMA payload keep their original semantics"
+        );
+    }
+
+    struct MultiAddrDma {
+        addrs: [u64; 2],
+        next: core::sync::atomic::AtomicUsize,
+    }
+
+    unsafe impl DmaAllocation for MultiAddrDma {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let idx = self
+                .next
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let addr = *self.addrs.get(idx).ok_or(DmaError::NoMemory)?;
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(addr), layout) })
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl DmaStreaming for MultiAddrDma {
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            _addr: NonNull<u8>,
+            _size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for MultiAddrDma {}
+
+    impl DmaCache for MultiAddrDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for MultiAddrDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    #[test]
+    fn request_validation_checks_multi_segment_limits_and_direction() {
+        static SG_OP: MultiAddrDma = MultiAddrDma {
+            addrs: [0x9000, 0x2000],
+            next: core::sync::atomic::AtomicUsize::new(0),
+        };
+        let device = dma_api::DeviceDma::new(
+            dma_info(
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX).with_align(512),
+            ),
+            &SG_OP,
+        );
+        let seg_a = dma_api::CpuDmaBuffer::new_zero(
+            &device,
+            NonZeroUsize::new(512).unwrap(),
+            512,
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+        let seg_b = dma_api::CpuDmaBuffer::new_zero(
+            &device,
+            NonZeroUsize::new(512).unwrap(),
+            512,
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+        let prepared = PreparedDma::prepare_scatter(
+            &device,
+            DmaDirection::ToDevice,
+            alloc::vec![seg_a, seg_b],
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepared.segments().len(), 2);
+
+        let sg_limits = QueueLimits {
+            dma: device.info(),
+            max_blocks_per_request: 2,
+            max_segments: 2,
+            ..queue_limits(dma_api::DmaCoherency::NonCoherent)
+        };
+        let mut request = OwnedRequest {
+            op: RequestOp::Write,
+            lba: 0,
+            block_count: 2,
+            data: Some(prepared),
+            flags: RequestFlags::NONE,
+        };
+        assert_eq!(
+            validate_owned_request(info_with(sg_limits), &device, &request),
+            Ok(())
+        );
+
+        let single_limits = QueueLimits {
+            max_segments: 1,
+            ..sg_limits
+        };
+        assert_eq!(
+            validate_owned_request(info_with(single_limits), &device, &request),
+            Err(BlkError::InvalidRequest)
+        );
+
+        // Capability-level max_segments=1 must reject even when QueueLimits allows 2.
+        let narrowed = device.with_constraints(
+            device
+                .info()
+                .constraints()
+                .with_max_segments(NonZeroUsize::MIN),
+        );
+        assert_eq!(
+            validate_owned_request(info_with(sg_limits), &narrowed, &request),
+            Err(BlkError::InvalidRequest)
+        );
+
+        request.op = RequestOp::Read;
+        assert_eq!(
+            validate_owned_request(info_with(sg_limits), &device, &request),
+            Err(BlkError::InvalidRequest)
+        );
+        assert_eq!(
+            request.data.as_ref().unwrap().segments().len(),
+            2,
+            "rejection keeps the multi-segment backing with the caller"
         );
     }
 }

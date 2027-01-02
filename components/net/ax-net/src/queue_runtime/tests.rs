@@ -11,8 +11,9 @@ use rd_net::{
     RxCompletion, TxNetworkProtocol, TxNotify, TxSubmitOptions, TxTransportProtocol, WifiOperation,
     WifiTransaction, Wpa2Pmk,
     dma_api::{
-        DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+        DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+        DmaStreaming,
     },
 };
 
@@ -58,15 +59,13 @@ impl PinnedNetIrqRegistrar for UnexpectedRegistrar {
 pub(super) struct TestDma;
 
 impl TestDma {
-    unsafe fn allocate(layout: Layout) -> Option<DmaAllocHandle> {
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(unsafe {
-            DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
-        })
+    unsafe fn allocate(layout: Layout) -> Result<DmaAllocHandle, DmaError> {
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
     }
 }
 
-impl DmaOp for TestDma {
+unsafe impl DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         4096
     }
@@ -75,19 +74,20 @@ impl DmaOp for TestDma {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
@@ -95,7 +95,9 @@ impl DmaOp for TestDma {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+unsafe impl DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -111,8 +113,14 @@ impl DmaOp for TestDma {
         )
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 }
+
+impl DmaBinding for TestDma {}
+
+impl DmaCache for TestDma {}
 
 pub(super) static TEST_DMA: TestDma = TestDma;
 
@@ -125,11 +133,13 @@ fn dma_buffer(capacity: usize, len: usize) -> DmaBuffer {
         ),
         &TEST_DMA,
     );
-    let pool = device.contiguous_buffer_pool(
+    let pool = rd_net::dma_api::ContiguousBufferPool::new_fixed(
+        device.clone(),
         Layout::from_size_align(capacity, 64).unwrap(),
         DmaDirection::Bidirectional,
         1,
-    );
+    )
+    .unwrap();
     DmaBuffer::new(pool.alloc().unwrap(), len)
         .unwrap_or_else(|_| panic!("test DMA token length exceeds its allocation"))
 }

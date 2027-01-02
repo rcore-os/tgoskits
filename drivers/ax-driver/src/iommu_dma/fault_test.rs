@@ -18,7 +18,7 @@
 //! check itself, so that check is exercised with real pages whose reported
 //! addresses are wrong instead of with a fabricated owner.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     alloc::Layout,
     num::NonZeroUsize,
@@ -28,7 +28,11 @@ use core::{
 
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
-use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaOp};
+use dma_api::{
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaAllocation, DmaBinding, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError, DmaMemoryAccess, DmaPhysAddr,
+    DmaPhysRun, DmaStreaming, SharedPages,
+};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
 use super::{
@@ -45,6 +49,7 @@ pub fn verify_failure_paths() -> Result<(), &'static str> {
     verify_retained_pages_survive_backend_destruction()?;
     verify_coherency_requirement()?;
     verify_mapping_memory_types()?;
+    verify_shared_mapping_lifecycle()?;
     Ok(())
 }
 
@@ -89,6 +94,323 @@ fn place_one_page(placement: Placement) -> Result<OwnedPages, AllocError> {
         Placement::Within(range) => {
             PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global).within(range)
         }
+    })
+}
+
+/// Proves shared mappings use minimum permissions and quarantine failed cleanup.
+fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
+    let domain = Arc::new(
+        FailingDomain::new(
+            9112,
+            IovaWindow {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            true,
+        )
+        .with_physical_limit(0xFF_FFFF_FFFF),
+    );
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    if backend.shared_phys_limit() != Some(0xFF_FFFF_FFFF) {
+        return Err("shared physical limit did not retain its inclusive configured value");
+    }
+
+    let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    if !matches!(
+        bind_shared_via(
+            &backend,
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )?,
+        Err(DmaAccessError::Dma(DmaError::NoMemory))
+    ) {
+        return Err("shared page-table OOM was not reported as NoMemory");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 0
+        || domain.unmap_calls.load(Ordering::SeqCst) != 1
+        || !page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_some()
+        || fixture.access.try_cpu_access().is_err()
+    {
+        return Err("shared page mapping failure did not roll back and release its prefix");
+    }
+
+    let domain = Arc::new(
+        FailingDomain::new(
+            9114,
+            IovaWindow {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            true,
+        )
+        .with_physical_limit(u64::MAX),
+    );
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    if !matches!(
+        bind_shared_via(
+            &backend,
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )?,
+        Err(DmaAccessError::Dma(DmaError::UnmapFailed))
+    ) {
+        return Err("shared partial-map rollback failure was not reported");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1
+        || page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_none()
+    {
+        return Err("failed shared rollback did not quarantine its reachable pages");
+    }
+    if !matches!(
+        fixture.access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ) {
+        return Err("failed shared rollback did not quarantine its shared access gate");
+    }
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    if !matches!(
+        unsafe { backend.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::NoIova)
+    ) {
+        return Err("failed shared rollback released its quarantined IOVA");
+    }
+
+    let domain = Arc::new(FailingDomain::new(
+        9113,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    if backend.shared_phys_limit().is_some() {
+        return Err("generic translated IOMMU applied a platform-specific shared limit");
+    }
+    let fixture = make_shared_pages(1, PAGE_SIZE)?;
+    if bind_shared_via(
+        &backend,
+        fixture.pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(u64::MAX),
+    )?
+    .is_ok()
+        || !page_free_at(fixture.physical)?
+        || fixture.owner.upgrade().is_some()
+        || fixture.access.try_cpu_access().is_err()
+    {
+        return Err("a generic IOMMU published shared pages without a physical limit");
+    }
+    let domain =
+        Arc::new(FailingDomain::new(9115, domain.window(), false).with_physical_limit(u64::MAX));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let ok_fixture = make_shared_pages(1, PAGE_SIZE)?;
+    let ok_binding = bind_shared_via(
+        &backend,
+        ok_fixture.pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(u64::MAX),
+    )?
+    .map_err(|_| "successful shared mapping failed before quarantine check")?;
+    drop(ok_binding);
+    if !page_free_at(ok_fixture.physical)?
+        || ok_fixture.owner.upgrade().is_some()
+        || ok_fixture.access.try_cpu_access().is_err()
+    {
+        return Err("successful shared release quarantined or retained its backing");
+    }
+    // The owner has two pages, but only the first half page was requested.
+    // Its DMA mask and segment boundary constrain bytes, not IOVA padding.
+    let SharedPageFixture {
+        physical,
+        pages,
+        owner,
+        access,
+    } = make_shared_pages(2, PAGE_SIZE / 2)?;
+    let binding = bind_shared_via(
+        &backend,
+        pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(0x17ff).with_boundary(PAGE_SIZE / 2),
+    )?
+    .map_err(|_| "a subpage segment could not use one IOVA page")?;
+    if binding.segments().len() != 1
+        || binding.segments()[0].len.get() != PAGE_SIZE / 2
+        || domain.mapped_pages.load(Ordering::SeqCst) != 1
+        || domain.first_permissions.load(Ordering::SeqCst) != MapPermissions::READ.bits()
+    {
+        return Err("shared read-only mapping did not publish one minimum-permission segment");
+    }
+    // SAFETY: the duplicate description names the same real page owner and
+    // carries the same canonical CPU memory attributes.
+    let duplicate_owner = owner
+        .upgrade()
+        .ok_or("shared page owner dropped while binding is live")?;
+    let duplicate = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            CpuMemoryType::WriteBack,
+            duplicate_owner,
+            Arc::clone(&access),
+        )
+    }
+    .map_err(|_| "duplicate shared-page fixture validation failed")?;
+    if !matches!(
+        bind_shared_via(
+            &backend,
+            duplicate,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )?,
+        Err(DmaAccessError::Busy)
+    ) {
+        return Err("the same live shared backing received a duplicate translation");
+    }
+    let rebind_owner = owner
+        .upgrade()
+        .ok_or("shared page owner dropped before quarantine rebind check")?;
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    drop(binding);
+    drop(rebind_owner);
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1
+        || page_free_at(physical)?
+        || owner.upgrade().is_none()
+    {
+        return Err("failed shared invalidation released reachable pages");
+    }
+    if !matches!(access.try_cpu_access(), Err(DmaAccessError::Quarantined)) {
+        return Err("failed shared invalidation did not quarantine its shared access gate");
+    }
+    let map_calls_before = domain.map_calls.load(Ordering::SeqCst);
+    let rebind_info = DmaDeviceInfo::new(
+        dma_api::DmaDomainId::Translated(
+            core::num::NonZeroU64::new(domain.id().0).expect("valid domain ID"),
+        ),
+        DmaCoherency::Coherent,
+        DmaConstraints::new(u64::MAX),
+    );
+    let rebind_device = DeviceDma::new_shared(rebind_info, backend.clone())
+        .map_err(|_| "could not build DeviceDma for quarantined rebind check")?;
+    let rebind_owner = owner
+        .upgrade()
+        .ok_or("quarantined shared owner dropped before rebind check")?;
+    // SAFETY: the quarantined owner still pins the backing run; this call must
+    // fail before installing any translation.
+    let rebind_pages = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            CpuMemoryType::WriteBack,
+            rebind_owner,
+            Arc::clone(&access),
+        )
+    }
+    .map_err(|_| "quarantined rebind fixture validation failed")?;
+    if !matches!(
+        rebind_device.bind_shared(rebind_pages, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ) {
+        return Err("a quarantined shared backing accepted a new DeviceDma binding");
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != map_calls_before {
+        return Err("a rejected quarantined rebind programmed a translation");
+    }
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    if !matches!(
+        unsafe { backend.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::NoIova)
+    ) {
+        return Err("failed shared invalidation released its quarantined IOVA");
+    }
+    Ok(())
+}
+
+/// Real page fixture backing a shared mapping test case.
+///
+/// Holds only a weak reference to the page owner so `SharedPages` stays the
+/// sole strong owner until a test explicitly probes or duplicates it.
+struct SharedPageFixture {
+    physical: u64,
+    pages: SharedPages,
+    owner: Weak<dyn Send + Sync>,
+    access: Arc<DmaMemoryAccess>,
+}
+
+/// Creates physically proven shared runs backed by real allocator-owned pages.
+fn bind_shared_via(
+    backend: &Arc<IommuDma>,
+    pages: SharedPages,
+    direction: DmaDirection,
+    constraints: DmaConstraints,
+) -> Result<Result<dma_api::SharedBinding, DmaAccessError>, &'static str> {
+    let info = DmaDeviceInfo::new(backend.domain_id(), DmaCoherency::Coherent, constraints);
+    let device = DeviceDma::new_shared(info, backend.clone())
+        .map_err(|_| "could not construct DeviceDma for shared binding check")?;
+    Ok(device.bind_shared(pages, direction))
+}
+
+fn make_shared_pages(
+    page_count: usize,
+    logical_len: usize,
+) -> Result<SharedPageFixture, &'static str> {
+    let count = NonZeroUsize::new(page_count).ok_or("empty shared page fixture")?;
+    let pages = global_allocator()
+        .allocate_pages(PageRequest::contiguous(count, UsageKind::Global))
+        .map_err(|_| "shared page fixture allocation failed")?;
+    let segment = pages
+        .contiguous_segment()
+        .ok_or("shared page fixture was not contiguous")?;
+    let physical = segment.physical_start.as_usize() as u64;
+    let run_len = page_count
+        .checked_mul(PAGE_SIZE)
+        .and_then(NonZeroUsize::new)
+        .ok_or("shared page fixture length overflowed")?;
+    // SAFETY: this fixture still exclusively owns the fresh run, and no device
+    // address or other alias has been published.
+    unsafe {
+        (segment.virtual_start.as_usize() as *mut u8).write_bytes(0, run_len.get());
+    }
+    let owner: Arc<dyn Send + Sync> = Arc::new(pages);
+    let owner_weak = Arc::downgrade(&owner);
+    let access = Arc::new(DmaMemoryAccess::default());
+    // SAFETY: the allocator owner pins and initializes this exact contiguous run,
+    // and all its CPU aliases use the allocator's normal write-back attributes.
+    let shared = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: run_len,
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(logical_len).ok_or("empty shared logical length")?,
+            CpuMemoryType::WriteBack,
+            owner,
+            Arc::clone(&access),
+        )
+    }
+    .map_err(|_| "shared page fixture validation failed")?;
+    Ok(SharedPageFixture {
+        physical,
+        pages: shared,
+        owner: owner_weak,
+        access,
     })
 }
 
@@ -145,7 +467,7 @@ fn verify_zeroed_backing() -> Result<(), &'static str> {
         return Err("fixture did not separate the device address from the physical one");
     }
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(mapped) }
+    unsafe { dma.dealloc_contiguous(mapped) }
         .map_err(|_| "dirty-page contiguous release failed")?;
     if !page_free_at(proven)? {
         return Err("a retired contiguous translation did not return its backing pages");
@@ -178,8 +500,7 @@ fn verify_zeroed_backing() -> Result<(), &'static str> {
     }
     let first_iova = streaming.dma_addr().as_u64();
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_unmap_streaming(streaming) }
-        .map_err(|_| "dirty-page streaming release failed")?;
+    unsafe { dma.unmap_streaming(streaming) }.map_err(|_| "dirty-page streaming release failed")?;
 
     let mut second_source = [0x5a; 17];
     // A retired streaming mapping releases its IOVA reservation, so the lowest free
@@ -199,7 +520,7 @@ fn verify_zeroed_backing() -> Result<(), &'static str> {
         return Err("streaming unmap did not retire its IOVA reservation");
     }
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_unmap_streaming(remapped) }.map_err(|_| "streaming release failed")?;
+    unsafe { dma.unmap_streaming(remapped) }.map_err(|_| "streaming release failed")?;
     Ok(())
 }
 
@@ -218,7 +539,7 @@ fn verify_proven_physical_evidence() -> Result<(), &'static str> {
     let layout =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid single-page layout")?;
     // SAFETY: the test owns the returned handle until it releases it.
-    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
+    let mapped = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), layout) }
         .map_err(|_| "single-page contiguous allocation failed")?;
     let proven = mapped
         .physical_addr()
@@ -244,7 +565,7 @@ fn verify_proven_physical_evidence() -> Result<(), &'static str> {
         return Err("a single-page backing did not map exactly one physical page");
     }
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "single-page release failed")?;
+    unsafe { dma.dealloc_contiguous(mapped) }.map_err(|_| "single-page release failed")?;
     if !page_free_at(proven)? {
         return Err("a retired single-page translation did not return its backing page");
     }
@@ -348,9 +669,9 @@ fn verify_partial_mapping_rollback() -> Result<(), &'static str> {
             RecordKind::Contiguous,
             MapPermissions::READ | MapPermissions::WRITE,
         ),
-        Err(DmaError::MappingFailed)
+        Err(DmaError::NoMemory)
     ) {
-        return Err("partial mapping failure did not return MappingFailed");
+        return Err("partial mapping OOM failure did not return NoMemory");
     }
     if domain.mapped_pages.load(Ordering::SeqCst) != 0
         || domain.unmap_calls.load(Ordering::SeqCst) != 1
@@ -366,13 +687,13 @@ fn verify_partial_mapping_rollback() -> Result<(), &'static str> {
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
     // SAFETY: the test owns the returned handle until it releases it.
-    let reused = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+    let reused = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
         .map_err(|_| "rolled-back IOVA could not be reused")?;
     if reused.dma_addr().as_u64() != 0x1000 {
         return Err("partial rollback did not release the IOVA");
     }
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(reused) }
+    unsafe { dma.dealloc_contiguous(reused) }
         .map_err(|_| "reused fault test IOVA release failed")?;
     Ok(())
 }
@@ -392,7 +713,7 @@ fn verify_failed_invalidation_quarantines() -> Result<(), &'static str> {
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
     // SAFETY: the test owns the returned handle until it releases it.
-    let held = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+    let held = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
         .map_err(|_| "failed to create a mapping for the invalidation fault test")?;
     let proven = held
         .physical_addr()
@@ -400,7 +721,7 @@ fn verify_failed_invalidation_quarantines() -> Result<(), &'static str> {
         .as_u64();
     domain.fail_unmap.store(true, Ordering::SeqCst);
     if !matches!(
-        unsafe { dma.try_dealloc_contiguous(held) },
+        unsafe { dma.dealloc_contiguous(held) },
         Err(DmaError::UnmapFailed)
     ) {
         return Err("failed IOTLB invalidation was not reported");
@@ -412,7 +733,7 @@ fn verify_failed_invalidation_quarantines() -> Result<(), &'static str> {
         return Err("failed IOTLB invalidation released reachable physical pages");
     }
     if !matches!(
-        unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
         Err(DmaError::NoIova)
     ) {
         return Err("failed IOTLB invalidation released a quarantined IOVA");
@@ -442,9 +763,8 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
     // SAFETY: this backend is the only owner of the returned handle and it is
     // destroyed below without releasing it.
     let proven = {
-        let published =
-            unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
-                .map_err(|_| "could not publish a retained translation")?;
+        let published = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+            .map_err(|_| "could not publish a retained translation")?;
         published
             .physical_addr()
             .ok_or("retained handle lost its physical backing")?
@@ -466,7 +786,7 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
     ));
     let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
     // SAFETY: the test owns the returned handle until it releases it.
-    let quarantined = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+    let quarantined = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
         .map_err(|_| "could not create a quarantined translation")?;
     let proven = quarantined
         .physical_addr()
@@ -474,7 +794,7 @@ fn verify_retained_pages_survive_backend_destruction() -> Result<(), &'static st
         .as_u64();
     domain.fail_unmap.store(true, Ordering::SeqCst);
     if !matches!(
-        unsafe { dma.try_dealloc_contiguous(quarantined) },
+        unsafe { dma.dealloc_contiguous(quarantined) },
         Err(DmaError::UnmapFailed)
     ) {
         return Err("failed IOTLB invalidation was not reported");
@@ -505,13 +825,40 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
     );
     let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
     if !matches!(
-        unsafe { dma.try_alloc_coherent(DmaConstraints::new(u64::MAX), one_page) },
-        Err(DmaError::MappingFailed)
+        unsafe { dma.alloc_coherent(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::Unsupported(_))
     ) {
         return Err("a coherent backing was published without a non-cacheable slot");
     }
     if domain.map_calls.load(Ordering::SeqCst) != 0 {
         return Err("a refused coherent allocation programmed a translation");
+    }
+
+    // Stage 1 cannot express write-only RAM. A rejected streaming request
+    // must not reach the page-table installer, even to discover this error.
+    let mut byte = 0u8;
+    // SAFETY: the byte stays exclusively borrowed until the mapping is
+    // rejected or explicitly retired. The fixture issues no device accesses.
+    let result = unsafe {
+        dma.map_streaming(
+            DmaConstraints::new(u64::MAX),
+            NonNull::from(&mut byte),
+            NonZeroUsize::MIN,
+            DmaDirection::FromDevice,
+        )
+    };
+    match result {
+        Err(DmaError::Unsupported(_)) => {}
+        Err(_) => return Err("unexpected error for write-only streaming DMA"),
+        Ok(handle) => {
+            // SAFETY: the fixture never submitted this mapping to a device.
+            unsafe { dma.unmap_streaming(handle) }
+                .map_err(|_| "unexpected streaming mapping could not be retired")?;
+            return Err("write-only streaming DMA was accepted by a Stage 1 domain");
+        }
+    }
+    if domain.map_calls.load(Ordering::SeqCst) != 0 {
+        return Err("unsupported streaming permissions reached the page-table installer");
     }
 
     // The controller this tree binds accepts exactly that request, so the refusal
@@ -534,7 +881,7 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
     ));
     let dma = IommuDma::new(domain.clone(), DmaCoherency::Coherent);
     // SAFETY: the test owns the returned handle until it releases it.
-    let mapped = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
+    let mapped = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) }
         .map_err(|_| "write-back allocation failed")?;
     if domain.first_permissions.load(Ordering::SeqCst)
         != MapPermissions::READ.with(MapPermissions::WRITE).bits()
@@ -542,7 +889,7 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
         return Err("a write-back mapping requested different memory attributes");
     }
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(mapped) }.map_err(|_| "write-back release failed")?;
+    unsafe { dma.dealloc_contiguous(mapped) }.map_err(|_| "write-back release failed")?;
 
     // An MSI doorbell is a device target, never Normal memory.
     let doorbell = 0x4000_0000u64;
@@ -556,7 +903,7 @@ fn verify_mapping_memory_types() -> Result<(), &'static str> {
     ));
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
     let lease = backend
-        .map_mmio_page(doorbell)
+        .map_mmio_page(doorbell, u64::from(u32::MAX))
         .map_err(|_| "MSI doorbell mapping failed")?;
     if domain.first_permissions.load(Ordering::SeqCst)
         != MapPermissions::WRITE.with(MapPermissions::MMIO).bits()
@@ -594,9 +941,9 @@ fn verify_coherency_requirement() -> Result<(), &'static str> {
     let one_page =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
     // SAFETY: the test owns the returned handle until it releases it.
-    let allocated = unsafe { dma.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) };
+    let allocated = unsafe { dma.alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) };
     if !axklib::klib::dma_has_cache_maintenance() {
-        if !matches!(allocated, Err(DmaError::MappingFailed)) {
+        if !matches!(allocated, Err(DmaError::Unsupported(_))) {
             return Err("cacheable DMA memory was published without cache maintenance");
         }
         if domain.map_calls.load(Ordering::SeqCst) != 0 {
@@ -610,8 +957,7 @@ fn verify_coherency_requirement() -> Result<(), &'static str> {
         .ok_or("cacheable handle lost its physical backing")?
         .as_u64();
     // SAFETY: the fake domain has no in-flight device access.
-    unsafe { dma.try_dealloc_contiguous(mapped) }
-        .map_err(|_| "cacheable allocation release failed")?;
+    unsafe { dma.dealloc_contiguous(mapped) }.map_err(|_| "cacheable allocation release failed")?;
     if !page_free_at(proven)? {
         return Err("cacheable allocation release did not return its page");
     }
@@ -621,6 +967,7 @@ fn verify_coherency_requirement() -> Result<(), &'static str> {
 /// Domain stub that records what a real controller would receive.
 struct FailingDomain {
     id: u64,
+    physical_limit: Option<u64>,
     window: IovaWindow,
     map_calls: AtomicUsize,
     mapped_pages: AtomicUsize,
@@ -638,6 +985,7 @@ impl FailingDomain {
     fn new(id: u64, window: IovaWindow, fail_second_map: bool) -> Self {
         Self {
             id,
+            physical_limit: None,
             window,
             map_calls: AtomicUsize::new(0),
             mapped_pages: AtomicUsize::new(0),
@@ -649,9 +997,18 @@ impl FailingDomain {
             supports_normal_nc: true,
         }
     }
+
+    fn with_physical_limit(mut self, limit: u64) -> Self {
+        self.physical_limit = Some(limit);
+        self
+    }
 }
 
 impl IommuDomain for FailingDomain {
+    fn physical_limit(&self) -> Option<u64> {
+        self.physical_limit
+    }
+
     fn id(&self) -> DmaDomainId {
         DmaDomainId(self.id)
     }
@@ -668,6 +1025,9 @@ impl IommuDomain for FailingDomain {
         permissions: MapPermissions,
     ) -> Result<(), IommuError> {
         let call = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if !self.supports_permissions(permissions) {
+            return Err(IommuError::UnsupportedHardware);
+        }
         let _ = self.first_permissions.compare_exchange(
             u8::MAX,
             permissions.bits(),
@@ -689,7 +1049,8 @@ impl IommuDomain for FailingDomain {
     }
 
     fn supports_permissions(&self, permissions: MapPermissions) -> bool {
-        permissions.is_valid() && (!permissions.requests_normal_nc() || self.supports_normal_nc)
+        arm_smmu_v3::Smmu::supports_permissions(permissions)
+            && (!permissions.requests_normal_nc() || self.supports_normal_nc)
     }
 
     fn unmap_and_sync(&self, _iova: u64, len: usize) -> Result<(), IommuError> {

@@ -77,26 +77,38 @@ impl DwMmc {
         cmd: &ProtoCmd,
         begin_irq_generation: bool,
     ) -> Result<(), Error> {
+        self.check_command_ready()?;
+        if begin_irq_generation {
+            self.prepare_irq_for_request();
+        }
+        self.start_checked_command(cmd);
+        Ok(())
+    }
+
+    pub(crate) fn check_command_ready(&self) -> Result<(), Error> {
         if !matches!(self.command_state, CommandState::Idle) {
             return Err(Error::UnsupportedCommand);
         }
         if !self.card_present() {
             return Err(Error::NoCard);
         }
-        let data = self.pending_data.take();
-        if begin_irq_generation {
-            self.prepare_irq_for_request();
-        }
-        self.command_state = CommandState::WaitingInhibit {
-            cmd: *cmd,
-            data,
-            polls: 0,
-        };
-        if let Err(err) = self.advance_command() {
-            self.command_state = CommandState::Idle;
-            return Err(err);
-        }
         Ok(())
+    }
+
+    // The caller has checked the idle slot and begun the IRQ generation.
+    // A card removed after preflight is a completion error, not a rejection:
+    // for IDMAC the hardware can already see the buffer by this point.
+    pub(crate) fn start_checked_command(&mut self, cmd: &ProtoCmd) {
+        let data = self.pending_data.take();
+        if self.command_can_issue(data.is_some()) {
+            self.program_command(cmd, data);
+        } else {
+            self.command_state = CommandState::WaitingInhibit {
+                cmd: *cmd,
+                data,
+                polls: 1,
+            };
+        }
     }
 
     pub(crate) fn advance_command_for_cause(
@@ -380,7 +392,7 @@ impl DwMmc {
         );
     }
 
-    fn prepare_irq_for_request(&mut self) {
+    pub(crate) fn prepare_irq_for_request(&mut self) {
         self.clear_all_int_status();
         self.irq.state.begin_request();
     }

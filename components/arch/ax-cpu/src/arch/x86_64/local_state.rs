@@ -162,7 +162,7 @@ pub(super) fn current_cpu_user_xsave_config() -> Option<(u64, bool)> {
 
 #[cfg(feature = "fp-simd")]
 fn publish_current_cpu_user_xsave_config(mask: u64, xsaveopt_enabled: bool) {
-    let config = mask as usize | usize::from(xsaveopt_enabled) * USER_XSAVEOPT_ENABLED;
+    let config = mask as usize | (usize::from(xsaveopt_enabled) * USER_XSAVEOPT_ENABLED);
     // SAFETY: this runs once for the current CPU after its GS CPU-area base and
     // XCR0 policy are installed, before that CPU can enter userspace.
     unsafe {

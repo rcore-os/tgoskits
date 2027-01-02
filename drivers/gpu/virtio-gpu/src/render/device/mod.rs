@@ -447,6 +447,7 @@ fn map_render_dma_error(error: DmaAccessError) -> GpuError {
         DmaAccessError::Closed | DmaAccessError::Quarantined => GpuError::DeviceLost,
         DmaAccessError::Dma(DmaError::NoMemory | DmaError::NoIova)
         | DmaAccessError::IdExhausted => GpuError::OutOfMemory,
+        DmaAccessError::Dma(DmaError::Unsupported(_)) => GpuError::Unsupported,
         _ => GpuError::InvalidArgument,
     }
 }

@@ -7,10 +7,7 @@ use core::{
 use ax_lazyinit::LazyLock;
 use ax_plat::mem::PAGE_SIZE_4K;
 use linux_raw_sys::system::{new_utsname, sysinfo};
-use ringbuf::{
-    HeapRb,
-    traits::{Consumer, Observer, Producer},
-};
+use ringbuf::{HeapRb, traits::Observer};
 
 use crate::{
     Errno, StarryError, StarryResult,
@@ -104,19 +101,12 @@ impl SyslogState {
     }
 
     fn read(&mut self, len: usize) -> Vec<u8> {
-        let available = len.min(self.buffer.occupied_len());
-        let (left, right) = self.buffer.as_slices();
-        let mut out = Vec::with_capacity(available);
-        let first = left.len().min(available);
-        out.extend_from_slice(&left[..first]);
-        if first < available {
-            out.extend_from_slice(&right[..available - first]);
-        }
-        unsafe { self.buffer.advance_read_index(available) };
+        let out = self.read_all(len);
+        self.buffer.skip(out.len());
         out
     }
 
-    fn read_all(&self, len: usize) -> Vec<u8> {
+    fn read_all(&mut self, len: usize) -> Vec<u8> {
         let available = len.min(self.buffer.occupied_len());
         let (left, right) = self.buffer.as_slices();
         let mut out = Vec::with_capacity(available);
@@ -129,8 +119,7 @@ impl SyslogState {
     }
 
     fn clear(&mut self) {
-        let len = self.buffer.occupied_len();
-        unsafe { self.buffer.advance_read_index(len) };
+        self.buffer.clear();
     }
 }
 
@@ -973,7 +962,7 @@ pub fn sys_syslog(
             require_syslog_privilege(current)?;
             validate_syslog_read_args(buf, len)?;
             let data = {
-                let state = SYSLOG_STATE.lock();
+                let mut state = SYSLOG_STATE.lock();
                 state.read_all(len as usize)
             };
             if !data.is_empty() {

@@ -1,5 +1,4 @@
 use aarch64_cpu::registers::*;
-use tock_registers::interfaces::Readable;
 
 use super::context::TrapFrame;
 use crate::{TrapOrigin, trap::PageFaultFlags};

@@ -492,10 +492,11 @@ impl ThreadSignalManager {
         registers: &mut B::Registers,
     ) -> SignalResult<B::RestoredFp> {
         let frame = backend.restore(vm, registers)?;
-        // Restore the pre-handler mask through `set_blocked` so unmasking
-        // serializes with concurrent `try_send_signal` under `actions`,
-        // strips uncatchable SIGKILL/SIGSTOP bits, and arms the return
-        // signal check for any signal queued while masked in the handler.
+        // Restore the pre-handler mask through set_blocked so unmasking
+        // serializes with concurrent 	ry_send_signal under ctions,
+        // strips uncatchable SIGKILL/SIGSTOP bits (matching Linux
+        // set_current_blocked), and arms the return signal check for any
+        // signal queued while masked in the handler.
         self.set_blocked(frame.blocked);
         if frame.used_alternate_stack {
             self.leave_stack();

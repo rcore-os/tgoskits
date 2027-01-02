@@ -115,8 +115,8 @@ DMA host test 使用 tracking `DmaOp` 记录 allocation、free、map、unmap和 
 
 | 用例 | 断言 |
 | --- | --- |
-| DMA descriptor 使用点审计 | 当前 `DmaPod` blanket impl 覆盖所有 `Copy`，测试和评审需验证 descriptor 真正 plain-data |
-| handle Copy/Clone 风险 | 当前底层 handle 可复制，高层 owner 仍应只释放一次 |
+| DMA descriptor 使用点审计 | `DmaPod` 采用 `bytemuck::Pod`，拒绝受限位模式和隐式填充，另核对设备字段偏移、步长和端序 |
+| handle 所有权 | 句柄不可复制，撤销失败时仍应只消费一次，不把隔离的资源重新分配 |
 | 资源获取即初始化 Drop | coherent、contiguous、streaming 各释放一次 |
 | backend violates mask | token先被释放，再返回 typed error |
 | bounce direction | copy-in/out 和 clean/invalidate 顺序正确 |

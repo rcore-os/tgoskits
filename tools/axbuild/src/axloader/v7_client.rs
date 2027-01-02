@@ -10,7 +10,8 @@ use httpboot_protocol::{
     validate_device_protocol_version,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use sha2::{Digest, Sha256};
+
+use crate::support::fingerprint::sha256_hex;
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -588,17 +589,6 @@ fn image_descriptor(bytes: &[u8]) -> anyhow::Result<DeviceBootImage> {
         size: u64::try_from(bytes.len()).context("payload image size overflows u64")?,
         sha256: sha256_hex(bytes),
     })
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
 }
 
 fn decode_job_status(bytes: &[u8], has_dtb: bool) -> anyhow::Result<DeviceBootStatus> {

@@ -16,7 +16,7 @@
 
 use core::marker::PhantomData;
 
-use aarch64_cpu::registers::{HCR_EL2, Readable, VBAR_EL2, Writeable};
+use aarch64_cpu::registers::{HCR_EL2, Read, VBAR_EL2, Write};
 
 use crate::{VirtAddr, virtualization::VirtualizationError};
 

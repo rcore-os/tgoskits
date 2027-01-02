@@ -1,10 +1,12 @@
 use alloc::{collections::BTreeMap, vec::Vec};
+#[cfg(not(target_arch = "aarch64"))]
+use core::sync::atomic::fence;
 use core::{
     alloc::Layout,
     hint::spin_loop,
     mem::ManuallyDrop,
     ptr::NonNull,
-    sync::atomic::{AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rdif_iommu::{DmaDomainId, IommuError, IovaWindow, MapPermissions, StreamId};
@@ -94,6 +96,12 @@ struct PteAttributes {
 fn pte_attributes(permissions: MapPermissions) -> Result<PteAttributes, IommuError> {
     if !permissions.is_valid() {
         return Err(IommuError::InvalidPermissions);
+    }
+    // Stage 1 AP cannot express write-only access. Refuse non-MMIO write-only
+    // requests instead of widening them to read-write; MSI doorbells still use
+    // `WRITE | MMIO` where AP=RW is permitted.
+    if !permissions.is_mmio() && permissions.can_write() && !permissions.can_read() {
+        return Err(IommuError::UnsupportedHardware);
     }
     if permissions.is_mmio() {
         // A device target reaches its endpoint without snooping, so it keeps the
@@ -438,6 +446,12 @@ impl Smmu {
         Ok(self.hardware.domains[&stream.0].id)
     }
 
+    /// Last physical byte encodable by the configured Stage 1 translation.
+    /// Initialization rejects unsupported IDR5.OAS values.
+    pub fn physical_limit(&self) -> u64 {
+        (1u64 << self.hardware.oas_bits) - 1
+    }
+
     /// Reports whether this controller can install `permissions` with proven
     /// effective memory attributes.
     ///
@@ -768,8 +782,9 @@ impl Hardware {
                     if !permissions.can_write() {
                         pte |= 1 << 7;
                     }
-                    // Stage 1 AP cannot express write-only access. A WRITE
-                    // request also permits reads, as in Linux's S1 page table.
+                    // Non-MMIO write-only requests are rejected above by
+                    // `pte_attributes`; only MMIO targets (such as MSI
+                    // doorbells) reach here with AP[2] clear for write-only.
                     pte |= attributes.index << 2;
                     pte |= attributes.shareability;
                     domain.table(table)?.write_u64(slot, pte);
@@ -1070,6 +1085,22 @@ mod tests {
             .with(MapPermissions::NORMAL_NC);
         assert_eq!(pte_attributes(mixed), Err(IommuError::InvalidPermissions));
         assert!(!Smmu::supports_permissions(mixed));
+
+        // Non-MMIO write-only cannot be encoded by Stage 1 AP bits without
+        // granting reads, whereas MMIO write-only stays allowed for MSI.
+        for write_only in [
+            MapPermissions::WRITE,
+            MapPermissions::WRITE.with(MapPermissions::NORMAL_NC),
+        ] {
+            assert_eq!(
+                pte_attributes(write_only),
+                Err(IommuError::UnsupportedHardware)
+            );
+            assert!(!Smmu::supports_permissions(write_only));
+        }
+        assert!(Smmu::supports_permissions(
+            MapPermissions::WRITE.with(MapPermissions::MMIO)
+        ));
     }
 
     #[test]

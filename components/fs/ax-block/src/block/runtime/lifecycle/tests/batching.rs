@@ -474,3 +474,66 @@ fn zero_ranges_pipeline_across_gaps_and_recycle_completed_dma() {
         assert_eq!(handle.shutdown(), 1);
     }
 }
+
+#[test]
+fn transfer_plan_matches_dma_scatter_and_device_narrowing() {
+    let base = test_dma_info();
+    let caps = base.constraints();
+    let wide = caps.with_max_segment_size(4096);
+    let small = caps.with_max_segment_size(2048);
+    let boundary = caps.with_boundary(2048);
+    let single = caps.with_max_segments(NonZeroUsize::MIN);
+    let uneven = caps.with_max_segment_size(6144);
+
+    // The planner must only emit chunks that the same queue can allocate.
+    // Exercise both the advertised and the stricter bound-device limits.
+    for (declared, bound, expected) in [
+        (small, caps, [2048, 2048]),
+        (boundary, caps, [2048, 2048]),
+        (uneven, caps, [8192, 2048]),
+        (wide, small, [2048, 2048]),
+        (wide, boundary, [2048, 2048]),
+        (wide, single, [4096, 4096]),
+        (wide, caps.with_align(8192), [4096, 4096]),
+    ] {
+        let dma = DeviceDma::new(base.with_constraints(bound), &TEST_DMA_OP);
+        let mut limits = QueueLimits::simple(512, base);
+        // `simple` deliberately restricts DMA to one logical block.
+        limits.dma = base.with_constraints(declared.with_align(512));
+        limits.max_blocks_per_request = 64;
+        limits.max_segments = 2;
+        let info = QueueInfo {
+            id: 0,
+            device: DeviceInfo::new(64, 512),
+            limits,
+        };
+        let mut plan =
+            io::transfer_plan(&dma, info, 0, expected.iter().sum(), RequestOp::Read).unwrap();
+        for bytes in expected {
+            let chunk = plan.next().expect("missing split request");
+            assert_eq!(chunk.byte_len, bytes);
+            let data = crate::block::runtime::dma::prepare_read(&dma, limits, bytes).unwrap();
+            assert!(data.segments().len() <= 2);
+            for segment in data.segments() {
+                for constraint in [declared, bound] {
+                    assert!(segment.len.get() <= constraint.max_segment_size.unwrap_or(usize::MAX));
+                    if let Some(period) = constraint.boundary {
+                        let start = segment.addr.as_u64();
+                        let end = start + segment.len.get() as u64 - 1;
+                        assert_eq!(start / period as u64, end / period as u64);
+                    }
+                }
+            }
+        }
+        assert!(plan.next().is_none());
+        #[cfg(feature = "write-zeroes")]
+        if expected[0] == 2048 {
+            assert_eq!(
+                io::transfer_planner(&dma, info, 65536)
+                    .unwrap()
+                    .chunk_size(),
+                2048
+            );
+        }
+    }
+}

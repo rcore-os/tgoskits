@@ -12,7 +12,7 @@ arceos = ["dep:ax-std", "ax-std/arceos"]
 ax-std = { workspace = true, optional = true, features = ["default"] }
 
 # minreq: minimal HTTP client, no TLS (we use a local HTTP proxy for HTTPS APIs)
-minreq = { version = "2", default-features = false }
+minreq = { version = "3", default-features = false }
 
 # serde + serde_json: JSON serialization for OpenAI API request/response types
 serde = { workspace = true, features = ["derive"], default-features = true }
