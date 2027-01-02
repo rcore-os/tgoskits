@@ -16,6 +16,17 @@ extern crate ax_std as std;
 #[cfg(any(axloader_arceos_efi, axloader_arceos_direct))]
 mod axstd_loader;
 
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+mod fdt_image;
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+mod fdt_scratch;
+#[cfg(any(test, target_os = "uefi"))]
+#[path = "loader/snp/listener.rs"]
+mod tcp_listener;
+#[cfg(any(test, target_os = "uefi"))]
+#[path = "loader/snp/receive.rs"]
+mod tcp_receive;
+
 #[cfg(target_os = "uefi")]
 mod loader;
 #[cfg(target_os = "uefi")]

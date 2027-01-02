@@ -8,8 +8,8 @@ use super::{BootController, OtaBackend, OtaUploadRequest};
 use crate::{
     boot_job::{FileKind, operation_error},
     http_control::{
-        MAX_HEADER_BYTES, MAX_IMAGE_BYTES, MAX_SERIAL_BINDING_BYTES, RequestHead, Route,
-        route as control_route, validate_body_length, validate_request_protocol,
+        MAX_IMAGE_BYTES, MAX_SERIAL_BINDING_BYTES, RequestHead, Route, route as control_route,
+        validate_body_length, validate_request_protocol,
     },
     integrity,
 };
@@ -87,10 +87,10 @@ pub(super) fn preflight<'a>(
             return Ok(PreflightPlan::OtaUpload(request));
         }
         Route::BootJobCreate => {
-            if head.content_length == 0 || head.content_length > MAX_HEADER_BYTES {
+            if head.content_length == 0 {
                 return Err(operation_error(
                     "invalid_boot_manifest",
-                    "boot manifest body is empty or too large",
+                    "boot manifest body is empty",
                 ));
             }
         }

@@ -45,7 +45,51 @@ where
             id,
             kind,
             expected_size,
-        } => handle_upload(controller, id, kind, expected_size, initial, io),
+        } => {
+            if matches!(kind, FileKind::Dtb) {
+                let image = match controller.descriptor(id, kind) {
+                    Ok(image) => image.clone(),
+                    Err(error) => return write_error(io, &error),
+                };
+                // Preserve the transport error before the firmware callback
+                // translates it to a target-specific failure.
+                let mut read_error = None;
+                let received = boot.receive_dtb(&image, &mut |buf| {
+                    let mut source = IoBodySource {
+                        io,
+                        serial: controller.serial_mut(),
+                    };
+                    super::wire::read_body_into(buf, initial, Some(kind), &mut source)
+                        .inspect_err(|error| read_error = Some(*error))
+                });
+                if let Some(error) = read_error {
+                    return handle_upload_read_error(
+                        controller,
+                        id,
+                        file_label(kind),
+                        expected_size,
+                        error,
+                        io,
+                    );
+                }
+                if let Some(result) = received {
+                    if let Err(error) = result {
+                        let _ = controller.fail(id, error.clone());
+                        return write_error(io, &error);
+                    }
+                    controller.mark_dtb_published();
+                    return write_json(io, "200 OK", &controller.status());
+                }
+            } else if boot.requires_dtb_first()
+                && controller.status().is_some_and(|s| !s.dtb_received)
+            {
+                return write_error(
+                    io,
+                    &operation_error("dtb_not_uploaded", "upload the DTB before other files"),
+                );
+            }
+            handle_upload(controller, id, kind, expected_size, initial, io)
+        }
         PreflightPlan::Route(selected_route) => match selected_route {
             Route::DeviceStatus => {
                 let status = controller.device_status(ota.as_deref());

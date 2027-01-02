@@ -16,9 +16,10 @@ use crate::{
     integrity::decode_sha256,
 };
 
-/// Maximum HTTP header block size in bytes, including the terminating blank line;
-/// also caps boot-job creation bodies.
+/// Maximum HTTP header block size in bytes, including the terminating blank line.
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
+/// JSON escaping can double the command line. Reserve another KiB for descriptors and framing.
+pub const MAX_BOOT_MANIFEST_BYTES: usize = 2 * httpboot_protocol::MAX_HOST_CMDLINE_BYTES + 1024;
 /// Maximum body size for serial-continuation and OTA-confirmation requests, in bytes.
 pub const MAX_SERIAL_BINDING_BYTES: usize = 1024;
 /// Maximum image payload size in bytes accepted by control routes, loader allocations,
@@ -464,7 +465,7 @@ fn single_value_header_slot(key: &str) -> Option<usize> {
 pub fn body_limit(method: &str, path: &str, initramfs_limit: usize) -> usize {
     match route(method, path) {
         Route::SerialContinue | Route::OtaConfirm => MAX_SERIAL_BINDING_BYTES,
-        Route::BootJobCreate => MAX_HEADER_BYTES,
+        Route::BootJobCreate => MAX_BOOT_MANIFEST_BYTES,
         Route::OtaImage => MAX_IMAGE_BYTES,
         Route::BootJobUpload {
             kind: FileKind::Dtb,
@@ -528,6 +529,7 @@ pub fn error_status(error: &str) -> &'static str {
         | "ota_confirmation_conflict"
         | "serial_binding_conflict" => "409 Conflict",
         "image_size_mismatch"
+        | "dtb_prepare_failed"
         | "image_digest_mismatch"
         | "invalid_elf"
         | "elf_machine_mismatch"
@@ -727,6 +729,30 @@ mod tests {
 
     #[test]
     fn route_limits_and_pre_read_bytes_share_the_same_contract() {
+        let image = serde_json::json!({"size": 1, "sha256": "a".repeat(64)});
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "boot_id": "job",
+            "kernel": image,
+            "initramfs": image,
+            "dtb": image,
+            "cmdline": "\\".repeat(httpboot_protocol::MAX_HOST_CMDLINE_BYTES),
+        }))
+        .unwrap();
+        let jobs = "/api/v1/boot/jobs";
+        assert_eq!(
+            validate_body_length("POST", jobs, manifest.len(), 0, INITRAMFS_LIMIT),
+            Ok(())
+        );
+        assert_eq!(
+            validate_body_length(
+                "POST",
+                jobs,
+                body_limit("POST", jobs, INITRAMFS_LIMIT) + 1,
+                0,
+                INITRAMFS_LIMIT,
+            ),
+            Err("invalid_request")
+        );
         assert_eq!(
             body_limit("POST", "/api/v1/serial/continue", INITRAMFS_LIMIT),
             MAX_SERIAL_BINDING_BYTES

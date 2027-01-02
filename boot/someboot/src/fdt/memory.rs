@@ -1,16 +1,18 @@
 use core::ops::Range;
 
-use heapless::Vec;
 use ranges_ext::RangeOp;
 
-#[cfg(test)]
-use crate::mem::MemoryCache;
+pub(crate) use crate::no_map::reserve_static_memory;
 use crate::{
     boot_payload::InitramfsRange,
     consts::PAGE_SIZE,
-    mem::{
-        MemoryDescriptor, MemoryMap, MemoryType, NoMapError, NoMapRegions, add_memory_descriptor,
-    },
+    mem::{MemoryDescriptor, MemoryMap, MemoryType, NoMapError, add_memory_descriptor},
+    no_map::{no_map_regions, normalize_fdt_address},
+};
+#[cfg(test)]
+use crate::{
+    mem::MemoryCache,
+    no_map::{NoMapRegions, checked_memory_tree},
 };
 
 fn decode_address(bytes: &[u8]) -> Option<usize> {
@@ -176,261 +178,6 @@ fn archive_reservation_was_free(
     covered
 }
 
-pub(crate) fn checked_memory_tree(bytes: &[u8]) -> Result<fdt_raw::Fdt<'_>, NoMapError> {
-    crate::dtb::checked_tree(bytes, NoMapError::InvalidFdt, |address, size| {
-        checked_region(address, size).map(|_| ())
-    })
-}
-
-fn checked_region(address: u64, size: u64) -> Result<Range<usize>, NoMapError> {
-    address.checked_add(size).ok_or(NoMapError::InvalidRange)?;
-    let start =
-        normalize_fdt_address(usize::try_from(address).map_err(|_| NoMapError::InvalidRange)?);
-    let size = usize::try_from(size).map_err(|_| NoMapError::InvalidRange)?;
-    if size == 0 {
-        return Err(NoMapError::InvalidRange);
-    }
-    Ok(start..start.checked_add(size).ok_or(NoMapError::InvalidRange)?)
-}
-
-fn for_each_static_reservation(
-    fdt: &fdt_raw::Fdt<'_>,
-    mut visit: impl FnMut(Range<usize>, bool) -> Result<(), NoMapError>,
-) -> Result<(), NoMapError> {
-    let mut nodes = fdt.all_nodes();
-    let Some(parent) = nodes.find(|node| node.level() == 1 && node.name() == "reserved-memory")
-    else {
-        return Ok(());
-    };
-    let count = |name| {
-        unique_property(&parent, name)?
-            .and_then(|property| {
-                let raw: [u8; 4] = property.as_slice().try_into().ok()?;
-                Some(u32::from_be_bytes(raw) as usize)
-            })
-            .filter(|count| matches!(count, 1 | 2))
-            .ok_or(NoMapError::InvalidFdt)
-    };
-    let address_cells = count("#address-cells")?;
-    let size_cells = count("#size-cells")?;
-    if !unique_property(&parent, "ranges")?.is_some_and(|ranges| ranges.as_slice().is_empty()) {
-        return Err(NoMapError::InvalidFdt);
-    }
-    // Nested nodes describe the reserved device, e.g. NVMEM cell offsets.
-    for node in nodes
-        .take_while(|node| node.level() > 1)
-        .filter(|node| node.level() == 2)
-    {
-        if let Some(status) = unique_property(&node, "status")? {
-            let status = core::ffi::CStr::from_bytes_with_nul(status.as_slice())
-                .map_err(|_| NoMapError::InvalidFdt)?
-                .to_str()
-                .map_err(|_| NoMapError::InvalidFdt)?;
-            if status != "ok" && status != "okay" {
-                continue;
-            }
-        }
-        let no_map = unique_property(&node, "no-map")?;
-        if no_map.is_some() && unique_property(&node, "reusable")?.is_some() {
-            return Err(NoMapError::InvalidFdt);
-        }
-        if no_map
-            .as_ref()
-            .is_some_and(|property| !property.as_slice().is_empty())
-        {
-            return Err(NoMapError::InvalidFdt);
-        }
-        let Some(reg) = unique_property(&node, "reg")? else {
-            if unique_property(&node, "size")?.is_some() {
-                continue;
-            }
-            return Err(NoMapError::InvalidFdt);
-        };
-        let tuple_bytes = (address_cells + size_cells) * 4;
-        let bytes = reg.as_slice();
-        if bytes.is_empty() || !bytes.len().is_multiple_of(tuple_bytes) {
-            return Err(NoMapError::InvalidFdt);
-        }
-        let value = |bytes: &[u8]| {
-            bytes.as_chunks::<4>().0.iter().fold(0u64, |value, cell| {
-                (value << 32) | u64::from(u32::from_be_bytes(*cell))
-            })
-        };
-        for tuple in bytes.chunks_exact(tuple_bytes) {
-            let (address, size) = tuple.split_at(address_cells * 4);
-            let size = value(size);
-            // Firmware may leave empty static reservation placeholders.
-            if size == 0 {
-                continue;
-            }
-            let range = checked_region(value(address), size)?;
-            visit(crate::mem::no_map::page_range(range)?, no_map.is_some())?;
-        }
-    }
-    Ok(())
-}
-
-fn unique_property<'a>(
-    node: &fdt_raw::Node<'a>,
-    name: &str,
-) -> Result<Option<fdt_raw::Property<'a>>, NoMapError> {
-    let mut properties = node.properties().filter(|property| property.name() == name);
-    let first = properties.next();
-    if properties.next().is_some() {
-        return Err(NoMapError::InvalidFdt);
-    }
-    Ok(first)
-}
-
-pub(crate) fn no_map_regions(fdt: &fdt_raw::Fdt<'_>) -> Result<NoMapRegions, NoMapError> {
-    let mut exclusions = NoMapRegions::default();
-    for_each_merged_reservation(fdt, false, |range| exclusions.insert(range))?;
-    Ok(exclusions)
-}
-
-fn for_each_merged_reservation(
-    fdt: &fdt_raw::Fdt<'_>,
-    include_ordinary: bool,
-    mut visit: impl FnMut(Range<usize>) -> Result<(), NoMapError>,
-) -> Result<(), NoMapError> {
-    let mut scratch = NoMapRegions::default();
-    let mut last: Option<Range<usize>> = None;
-    let mut pending = Vec::<_, { usize::BITS as usize }>::new();
-    pending
-        .push(0..(usize::MAX & !(PAGE_SIZE - 1)))
-        .map_err(|_| NoMapError::Capacity)?;
-    while let Some(window) = pending.pop() {
-        scratch.clear();
-        let mut start = window.end;
-        let mut end = window.start;
-        let mut partition = false;
-        let mut collect = |range: Range<usize>| {
-            let clipped = range.start.max(window.start)..range.end.min(window.end);
-            if !clipped.is_empty() {
-                start = start.min(clipped.start);
-                end = end.max(clipped.end);
-                if !partition {
-                    match scratch.insert(clipped) {
-                        Ok(()) => {}
-                        Err(NoMapError::Capacity) => partition = true,
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-            Ok(())
-        };
-        if include_ordinary {
-            for entry in fdt.memory_reservations().filter(|entry| entry.size != 0) {
-                let range = checked_region(entry.address, entry.size)?;
-                collect(crate::mem::no_map::page_range(range)?)?;
-            }
-        }
-        for_each_static_reservation(fdt, |range, no_map| {
-            if include_ordinary || no_map {
-                collect(range)?;
-            }
-            Ok(())
-        })?;
-        if partition {
-            // A full prefix can still be joined by later input. Split the
-            // occupied address span, then merge complete windows left to right.
-            let middle = (start + (end - start) / 2) & !(PAGE_SIZE - 1);
-            pending
-                .push(middle..end)
-                .map_err(|_| NoMapError::Capacity)?;
-            pending
-                .push(start..middle)
-                .map_err(|_| NoMapError::Capacity)?;
-        } else {
-            for range in scratch.ranges() {
-                if let Some(previous) = &mut last
-                    && previous.end == range.start
-                {
-                    previous.end = range.end;
-                } else if let Some(previous) = last.replace(range.clone()) {
-                    visit(previous)?;
-                }
-            }
-        }
-    }
-    if let Some(range) = last {
-        visit(range)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn reserve_static_memory(
-    map: &mut MemoryMap,
-    fdt: &fdt_raw::Fdt<'_>,
-) -> Result<NoMapRegions, NoMapError> {
-    // The raw iterator stops at malformed tokens without reporting failure
-    // to its caller. Validate the whole stream before trusting reservations.
-    let fdt = checked_memory_tree(fdt.as_slice())?;
-    // Check the independent exclusion limit even when ordinary reservations
-    // would join the no-map ranges in the memory map.
-    let exclusions = no_map_regions(&fdt)?;
-
-    map.sort_unstable_by_key(|entry| entry.physical_start);
-    let mut remaining = map.iter().cloned();
-    let mut next = remaining.next();
-    let mut result = MemoryMap::new();
-    // Both streams are address ordered. Reserve only backing RAM. Keep MMIO
-    // classified as device memory and honor no-map exclusions separately.
-    for_each_merged_reservation(&fdt, true, |range| {
-        while let Some(existing) = next.take() {
-            let current = existing.range();
-            if current.start >= range.end {
-                next = Some(existing);
-                break;
-            }
-            if current.end <= range.start
-                || matches!(
-                    existing.memory_type,
-                    MemoryType::Mmio | MemoryType::FirmwareRuntime
-                )
-            {
-                append_memory_descriptor(&mut result, existing)?;
-            } else {
-                let overlap = current.start.max(range.start)..current.end.min(range.end);
-                let reservation = MemoryDescriptor::new_with_range(overlap, MemoryType::Reserved);
-                if !(existing.overwritable(&reservation) || existing.mergeable(&reservation)) {
-                    return Err(NoMapError::ReservationConflict);
-                }
-                if current.start < range.start {
-                    let left = existing.clone_with_range(current.start..range.start);
-                    append_memory_descriptor(&mut result, left)?;
-                }
-                append_memory_descriptor(&mut result, reservation)?;
-                if current.end > range.end {
-                    next = Some(existing.clone_with_range(range.end..current.end));
-                    break;
-                }
-            }
-            next = remaining.next();
-        }
-        Ok(())
-    })?;
-    for existing in next.into_iter().chain(remaining) {
-        append_memory_descriptor(&mut result, existing)?;
-    }
-    *map = result;
-    Ok(exclusions)
-}
-
-fn append_memory_descriptor(
-    map: &mut MemoryMap,
-    entry: MemoryDescriptor,
-) -> Result<(), NoMapError> {
-    if let Some(previous) = map.last_mut()
-        && previous.mergeable(&entry)
-        && previous.range().end == entry.physical_start
-    {
-        previous.size_in_bytes += entry.size_in_bytes;
-        return Ok(());
-    }
-    map.push(entry).map_err(|_| NoMapError::Capacity)
-}
-
 fn normalize_region(address: u64, size: u64) -> Option<Range<usize>> {
     if size == 0 {
         return None;
@@ -440,10 +187,6 @@ fn normalize_region(address: u64, size: u64) -> Option<Range<usize>> {
     let size = size as usize;
     let end = start.checked_add(size)?;
     Some(start..end)
-}
-
-fn normalize_fdt_address(address: usize) -> usize {
-    <crate::arch::Arch as crate::ArchTrait>::canonicalize_paddr(address)
 }
 
 #[cfg(test)]

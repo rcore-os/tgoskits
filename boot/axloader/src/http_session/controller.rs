@@ -166,6 +166,15 @@ impl BootController {
         self.jobs.fail(id, error)
     }
 
+    /// Whether the backend owns a published tree for the current job.
+    pub fn has_published_dtb(&self) -> bool {
+        self.jobs.has_published_dtb()
+    }
+
+    pub(super) fn mark_dtb_published(&mut self) {
+        self.jobs.mark_dtb_published();
+    }
+
     /// Validates start preconditions and delegates target preparation to `backend`.
     pub fn prepare<B: BootBackend>(
         &mut self,
@@ -192,7 +201,7 @@ impl BootController {
                 "initramfs upload is not complete",
             ));
         }
-        if job.manifest().dtb.is_some() && job.dtb().is_none() {
+        if job.expects_dtb() {
             return Err(operation_error(
                 "dtb_not_uploaded",
                 "DTB upload is not complete",

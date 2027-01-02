@@ -45,6 +45,7 @@ impl Drop for MockExecution {
 struct MockBoot {
     fail_prepare: Option<DeviceOperationError>,
     last_dtb: Option<Vec<u8>>,
+    stream_dtb: bool,
     cancelled: Rc<Cell<usize>>,
     dropped: Rc<Cell<usize>>,
 }
@@ -54,6 +55,7 @@ impl Default for MockBoot {
         Self {
             fail_prepare: None,
             last_dtb: None,
+            stream_dtb: false,
             cancelled: Rc::new(Cell::new(0)),
             dropped: Rc::new(Cell::new(0)),
         }
@@ -62,6 +64,18 @@ impl Default for MockBoot {
 
 impl BootBackend for MockBoot {
     type Execution = MockExecution;
+
+    fn receive_dtb(
+        &mut self,
+        image: &DeviceBootImage,
+        read: &mut dyn FnMut(&mut [u8]) -> Result<(), BodyReadError>,
+    ) -> Option<Result<(), DeviceOperationError>> {
+        self.stream_dtb.then(|| {
+            // Firmware can only report its own status across this boundary.
+            read(&mut vec![0; image.size as usize])
+                .map_err(|_| operation_error("dtb_prepare_failed", "firmware read failed"))
+        })
+    }
 
     fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
         if let Some(error) = self.fail_prepare.take() {
@@ -597,14 +611,19 @@ fn serial_beacon_frame_matches_protocol() {
     assert_eq!(frame.len(), SERIAL_BEACON_FRAME_LEN);
     assert_eq!(
         frame.as_slice(),
-        format!("\r\nAXLOADER-SERIAL/1 {TEST_EPOCH}\r\n").as_bytes()
+        format!("\nAXLOADER-SERIAL/1 {TEST_EPOCH}\n").as_bytes()
     );
-    let mut decoder = SerialFrameDecoder::default();
-    let decoded: Vec<_> = frame.into_iter().filter_map(|b| decoder.push(b)).collect();
-    assert_eq!(
-        decoded,
-        [*TEST_EPOCH.as_bytes().first_chunk::<32>().unwrap()]
-    );
+    for wire in [
+        frame.to_vec(),
+        format!("\r\nAXLOADER-SERIAL/1 {TEST_EPOCH}\r\n").into_bytes(),
+    ] {
+        let mut decoder = SerialFrameDecoder::default();
+        let decoded: Vec<_> = wire.into_iter().filter_map(|b| decoder.push(b)).collect();
+        assert_eq!(
+            decoded,
+            [*TEST_EPOCH.as_bytes().first_chunk::<32>().unwrap()]
+        );
+    }
 
     for invalid in [
         "short",
@@ -672,7 +691,7 @@ fn dtb_upload_flow_and_unsupported_capability_are_enforced() {
         kernel: image_desc(kernel),
         initramfs: Some(image_desc(initramfs)),
         dtb: Some(image_desc(dtb)),
-        cmdline: Some("console=ttyAMA0".into()),
+        cmdline: Some("\\".repeat(httpboot_protocol::MAX_HOST_CMDLINE_BYTES)),
     })
     .unwrap();
     let create = format!(
@@ -701,7 +720,11 @@ fn dtb_upload_flow_and_unsupported_capability_are_enforced() {
         entry_el: Some(1),
     });
     grant_serial(&mut ctrl, &mut boot);
-    let (_, io) = send(&mut ctrl, &mut boot, None, &create, &manifest_body);
+    // The header read includes only the first part of this escaped manifest.
+    assert!(manifest_body.len() > crate::http_control::MAX_HEADER_BYTES);
+    let mut io = MockIo::new(&[create.as_bytes(), &manifest_body].concat());
+    let result = super::read_and_handle_request(&mut ctrl, &mut boot, None, &mut io);
+    assert!(matches!(result, Ok(SessionAction::None)));
     assert_eq!(io.response_status.as_deref(), Some("201 Created"));
     let status: DeviceBootStatus = serde_json::from_slice(&io.response_body).unwrap();
     assert!(!status.dtb_received);
@@ -748,4 +771,64 @@ fn dtb_upload_flow_and_unsupported_capability_are_enforced() {
     assert!(matches!(result, Ok(SessionAction::Boot { .. })));
     assert_eq!(io.response_status.as_deref(), Some("202 Accepted"));
     assert_eq!(boot.last_dtb.as_deref(), Some(dtb.as_slice()));
+}
+
+#[test]
+fn streamed_dtb_replays_the_first_transport_failure() {
+    let dtb = b"tree";
+    let request = format!(
+        "PUT /api/v1/boot/jobs/stream/dtb HTTP/1.1\r\n{DEVICE_PROTOCOL_VERSION_HEADER}: \
+         {DEVICE_PROTOCOL_VERSION}\r\nX-Boot-Epoch: {TEST_EPOCH}\r\nX-Image-Sha256: \
+         {}\r\nContent-Length: {}\r\n\r\n",
+        image_desc(dtb).sha256,
+        dtb.len()
+    );
+    for (error, code) in [
+        (BodyReadError::Io("timeout"), "image_receive_failed"),
+        (BodyReadError::UnexpectedEof, "image_size_mismatch"),
+        (BodyReadError::Overflow, "image_size_mismatch"),
+        (BodyReadError::OutOfMemory, "image_load_failed"),
+    ] {
+        let mut ctrl = controller();
+        ctrl.set_boot_capabilities(BootCapabilities {
+            dtb: true,
+            max_kernel_bytes: MAX_IMAGE_BYTES as u64,
+            entry_el: None,
+        });
+        ctrl.create(DeviceBootJob {
+            boot_id: "stream".into(),
+            kernel: image_desc(b"kernel"),
+            dtb: Some(image_desc(dtb)),
+            initramfs: None,
+            cmdline: None,
+        })
+        .unwrap();
+        let mut boot = MockBoot {
+            stream_dtb: true,
+            ..MockBoot::default()
+        };
+        let mut io = MockIo::with_chunks(vec![Ok(vec![dtb[0]]), Err(error)]);
+        let result = handle_request(&mut ctrl, &mut boot, None, request.as_bytes(), &mut io);
+        if let BodyReadError::Io(reason) = error {
+            assert!(matches!(result, Err(e) if e == reason));
+            assert!(io.response_status.is_none());
+        } else {
+            assert!(matches!(result, Ok(SessionAction::None)));
+            assert_eq!(
+                serde_json::from_slice::<DeviceOperationError>(&io.response_body)
+                    .unwrap()
+                    .code,
+                code
+            );
+        }
+        let (_, replay) = send(&mut ctrl, &mut boot, None, &request, dtb);
+        assert_eq!(replay.read_calls, 0);
+        assert_eq!(
+            serde_json::from_slice::<DeviceOperationError>(&replay.response_body)
+                .unwrap()
+                .code,
+            code
+        );
+        assert!(!ctrl.has_published_dtb());
+    }
 }

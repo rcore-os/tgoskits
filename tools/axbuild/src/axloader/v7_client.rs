@@ -28,6 +28,19 @@ pub(crate) struct BootJobPayload<'a> {
     pub(crate) cmdline: Option<&'a str>,
 }
 
+/// Claim DTB reservations before allocating the kernel or initramfs.
+pub(crate) fn boot_uploads<T>(
+    kernel: T,
+    dtb: Option<T>,
+    initramfs: Option<T>,
+) -> [(&'static str, Option<T>); 3] {
+    [
+        ("dtb", dtb),
+        ("kernel", Some(kernel)),
+        ("initramfs", initramfs),
+    ]
+}
+
 /// Validate device-advertised boot capabilities against the requested payload.
 ///
 /// Legacy devices that omit `boot_capabilities` remain compatible with
@@ -260,22 +273,17 @@ impl V7Client {
         let after_create = self.get_job(boot_id, has_dtb).await?;
         validate_initial_job_status(&after_create, has_dtb)?;
 
-        let upload = self
-            .put_image(epoch, boot_id, "kernel", &job.kernel.sha256, payload.kernel)
-            .await?;
-        expect_status(upload, &[StatusCode::OK]).await?;
-
-        if let (Some(dtb), Some(meta)) = (payload.dtb, job.dtb.as_ref()) {
-            let upload = self
-                .put_image(epoch, boot_id, "dtb", &meta.sha256, dtb)
-                .await?;
-            expect_status(upload, &[StatusCode::OK]).await?;
-        }
-        if let (Some(initramfs), Some(meta)) = (payload.initramfs, job.initramfs.as_ref()) {
-            let upload = self
-                .put_image(epoch, boot_id, "initramfs", &meta.sha256, initramfs)
-                .await?;
-            expect_status(upload, &[StatusCode::OK]).await?;
+        for (kind, image) in boot_uploads(
+            (payload.kernel, &job.kernel),
+            payload.dtb.zip(job.dtb.as_ref()),
+            payload.initramfs.zip(job.initramfs.as_ref()),
+        ) {
+            if let Some((bytes, meta)) = image {
+                let upload = self
+                    .put_image(epoch, boot_id, kind, &meta.sha256, bytes)
+                    .await?;
+                expect_status(upload, &[StatusCode::OK]).await?;
+            }
         }
 
         let after_upload = self.get_job(boot_id, has_dtb).await?;

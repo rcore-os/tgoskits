@@ -44,6 +44,21 @@ pub trait BootBackend {
     /// Target-specific handle representing a loaded, ready-to-handoff kernel.
     type Execution;
 
+    /// Publishes a DTB before other allocations on targets with firmware reservations.
+    /// Return None without reading to use the ordinary buffered upload path.
+    fn receive_dtb(
+        &mut self,
+        _image: &httpboot_protocol::DeviceBootImage,
+        _read: &mut dyn FnMut(&mut [u8]) -> Result<(), BodyReadError>,
+    ) -> Option<Result<(), DeviceOperationError>> {
+        None
+    }
+
+    /// Whether the target must claim DTB reservations before receiving payloads.
+    fn requires_dtb_first(&self) -> bool {
+        false
+    }
+
     /// Loads and validates `job` into a target execution handle.
     fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError>;
 

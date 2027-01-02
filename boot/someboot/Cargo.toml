@@ -73,8 +73,10 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [dependencies]
+heapless = "0.9"
 ax-newc.workspace = true
 fdt-raw.workspace = true
+fdt-validation.workspace = true
 rdif-image-core.workspace = true
 thiserror.workspace = true
 log.workspace = true
@@ -88,7 +90,6 @@ arrayvec = { version = "0.7", default-features = false }
 bit_field.workspace = true
 byte-unit = { workspace = true }
 byteorder = { version = "1", default-features = false }
-heapless = "0.9"
 kernutil = { workspace = true }
 num-align.workspace = true
 page-table-generic = { workspace = true }
@@ -124,6 +125,10 @@ efi-boot = { workspace = true, optional = true }
 sbi-rt = { workspace = true, features = ["legacy"] }
 uefi = { workspace = true, optional = true }
 uefi-raw = { workspace = true, optional = true }
+
+[target.'cfg(all(target_os = "uefi", target_arch = "riscv64"))'.dependencies]
+kernutil.workspace = true
+ranges-ext.workspace = true
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 efi-boot = { workspace = true, features = ["alloc"] }

@@ -30,10 +30,11 @@ pub struct SerialBeacon {
     force_parameters: bool,
     on_console: bool,
     frame: [u8; SERIAL_BEACON_FRAME_LEN],
-    offset: usize,
+
     write_failed: bool,
     startup_error: Option<String>,
 }
+
 impl SerialBeacon {
     pub fn new(serial_id: alloc::string::String) -> (Self, LoaderSerialStatus) {
         let selection = select_console();
@@ -105,13 +106,14 @@ impl SerialBeacon {
                 force_parameters,
                 on_console: selection.conout_matches == 1,
                 frame,
-                offset: 0,
+
                 write_failed: false,
                 startup_error,
             },
             state,
         )
     }
+
     /// Mirror diagnostics to the bound UART only when ConOut does not cover it.
     /// A missing or slow terminal must not fail an otherwise valid upload.
     pub fn report(&self, state: &LoaderSerialStatus, message: &str) {
@@ -126,45 +128,29 @@ impl SerialBeacon {
             } else {
                 None
             };
-            let _ = write_chunk(handle, line.as_bytes(), parameters);
+            let _ = write_serial(handle, line.as_bytes(), parameters);
         }
     }
 
     pub fn progress(&mut self, state: &mut LoaderSerialStatus) {
         if beacon_serial_id(state, true).is_none() {
-            self.offset = 0;
             return;
         }
-        if self.handle.is_none() || self.timer.is_none() {
-            return;
-        }
-        let due = self
-            .timer
-            .as_ref()
-            .is_some_and(|event| boot::check_event(event).is_ok());
-        // A failed write is retried on the next beacon tick. Successful partial
-        // writes continue immediately so the frame remains bounded and timely.
-        if (self.offset == 0 || self.write_failed) && !due {
-            return;
-        }
-        let Some(handle) = self.handle else {
+        let (Some(handle), Some(timer)) = (self.handle, self.timer.as_ref()) else {
             return;
         };
-        let end = (self.offset + 4).min(self.frame.len());
+        if !boot::check_event(timer).unwrap_or(false) {
+            return;
+        }
         let parameters = if self.force_parameters {
             state.parameters
         } else {
             None
         };
-        match write_chunk(handle, &self.frame[self.offset..end], parameters) {
-            Ok(size) => {
-                // A timeout reports firmware-written bytes; treat that count as
-                // a hint bounded by the bytes requested for this chunk.
-                let remaining = self.frame.len().saturating_sub(self.offset);
-                self.offset += size.min(remaining);
-                if self.offset == self.frame.len() {
-                    self.offset = 0;
-                }
+        // ConOut may share this UART. Finish the frame before returning to
+        // network polling, where a progress report could interrupt it.
+        match write_serial(handle, &self.frame, parameters) {
+            Ok(()) => {
                 if self.write_failed {
                     state.ready = true;
                     state.error = self.startup_error.clone();
@@ -179,6 +165,7 @@ impl SerialBeacon {
         }
     }
 }
+
 impl Drop for SerialBeacon {
     fn drop(&mut self) {
         if let Some(event) = self.timer.take() {
@@ -186,6 +173,7 @@ impl Drop for SerialBeacon {
         }
     }
 }
+
 fn timer() -> uefi::Result<Event> {
     // SAFETY: a timer without a callback retains no Rust context or pointer.
     let event = unsafe { boot::create_event(EventType::TIMER, Tpl::CALLBACK, None, None) }?;
@@ -195,6 +183,7 @@ fn timer() -> uefi::Result<Event> {
     }
     Ok(event)
 }
+
 fn open<P: ProtocolPointer + ?Sized>(handle: Handle) -> uefi::Result<ScopedProtocol<P>> {
     // SAFETY: callers use a temporary guard at CALLBACK, outside ConOut or network
     // callbacks. No protocol pointer/reference escapes the call. GetProtocol keeps
@@ -210,6 +199,7 @@ fn open<P: ProtocolPointer + ?Sized>(handle: Handle) -> uefi::Result<ScopedProto
         )
     }
 }
+
 fn parameters(handle: Handle) -> uefi::Result<(SerialParameters, Option<String>)> {
     // SAFETY: efi_main executes at APPLICATION. CALLBACK prevents competing serial
     // callbacks and is permitted for SerialIo. The guard restores TPL on every exit.
@@ -254,11 +244,12 @@ fn parameters(handle: Handle) -> uefi::Result<(SerialParameters, Option<String>)
         .map_err(|_| uefi::Error::from(Status::UNSUPPORTED))?;
     Ok((parameters, warning))
 }
-fn write_chunk(
+
+fn write_serial(
     handle: Handle,
     bytes: &[u8],
     parameters: Option<SerialParameters>,
-) -> uefi::Result<usize> {
+) -> uefi::Result<()> {
     // SAFETY: same short-lived APPLICATION -> CALLBACK contract as parameters().
     let _tpl = unsafe { boot::raise_tpl(Tpl::CALLBACK) };
     let mut serial = open::<Serial>(handle)?;
@@ -283,14 +274,12 @@ fn write_chunk(
     bounded.timeout = 5_000;
     serial.set_attributes(&bounded)?;
     let result = serial.write(bytes);
-    let restore = serial.set_attributes(&original);
-    restore?;
-    match result {
-        Ok(()) => Ok(bytes.len()),
-        Err(error) if error.status() == Status::TIMEOUT => Ok(*error.data()),
-        Err(error) => Err(error.to_err_without_payload()),
-    }
+    serial.set_attributes(&original)?;
+    // Never resume a timed-out prefix after other console output. The next
+    // beacon starts with a fresh LF delimiter.
+    result.map_err(|error| error.to_err_without_payload())
 }
+
 struct SerialSelection {
     handle: Option<Handle>,
     handles: usize,
