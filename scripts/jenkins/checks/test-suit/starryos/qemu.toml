@@ -1,0 +1,67 @@
+[[check]]
+id = "starry-qemu-riscv64"
+name = "QEMU riscv64"
+start_early = true
+also_run = "starry-ktest-riscv64"
+apk_region = "us"
+# Also discovers both qemu/riscv64-serial-irq profiles.
+command = "cargo xtask starry test qemu --arch riscv64"
+
+[[check]]
+id = "starry-ktest-riscv64"
+name = "QEMU riscv64 · Kernel"
+apk_region = "us"
+impact_targets = ["starry:riscv64"]
+command = "cargo xtask ktest qemu -p starry --arch riscv64"
+
+[[check]]
+id = "starry-qemu-aarch64"
+name = "QEMU aarch64"
+start_early = true
+also_run = "starry-ktest-aarch64"
+apk_region = "us"
+command = "cargo xtask starry test qemu --arch aarch64"
+
+[[check]]
+id = "starry-ktest-aarch64"
+name = "QEMU aarch64 · Kernel"
+apk_region = "us"
+impact_targets = ["starry:aarch64"]
+command = '''
+cargo xtask ktest qemu -p starry --arch aarch64 \
+  --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml
+'''
+
+[[check]]
+id = "starry-qemu-loongarch64"
+name = "QEMU loongarch64"
+also_run = "starry-ktest-loongarch64"
+apk_region = "us"
+command = "cargo xtask starry test qemu --arch loongarch64"
+
+[[check]]
+id = "starry-ktest-loongarch64"
+name = "QEMU loongarch64 · Kernel"
+apk_region = "us"
+impact_targets = ["starry:loongarch64"]
+command = "cargo xtask ktest qemu -p starry --arch loongarch64"
+
+[[check]]
+id = "starry-qemu-x86-64"
+name = "QEMU x86_64"
+start_early = true
+also_run = "starry-ktest-x86-64"
+apk_region = "us"
+command = "cargo xtask starry test qemu --arch x86_64"
+
+[[check]]
+id = "starry-ktest-x86-64"
+name = "QEMU x86_64 · Kernel"
+apk_region = "us"
+impact_targets = ["starry:x86_64"]
+command = '''
+cargo xtask ktest qemu -p starry --arch x86_64
+# The default MM and virt MM use different pin and locking paths.
+cargo xtask ktest qemu -p starry --arch x86_64 --features virt
+cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
+'''

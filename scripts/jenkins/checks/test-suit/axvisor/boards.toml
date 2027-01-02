@@ -1,0 +1,73 @@
+[[check]]
+id = "axvisor-board-nuc15crh"
+name = "Board · ASUS NUC15CRH"
+timeout_minutes = 45
+command = 'cargo xtask axvisor test board --board asus-nuc15crh --test-case linux --server "$OSTOOL_SERVER"'
+
+# [[check]]
+# id = "axvisor-board-phytiumpi"
+# name = "Board · PhytiumPi"
+# impact_targets = ["axvisor:aarch64"]
+# command = 'cargo xtask axvisor test board --board phytiumpi --test-case linux --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "phytiumpi"
+# cases = ["board/phytiumpi/linux"]
+
+# [[check]]
+# id = "axvisor-board-loongson-3a6000-ll"
+# name = "Board · Loongson 3A6000 LL"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:loongarch64"]
+# command = 'cargo xtask axvisor test board --board loongson-3a6000-ll --test-case smoke --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "loongson-3a6000-ll"
+# cases = ["smoke"]
+
+# [[check]]
+# id = "axvisor-board-roc-rk3568-pc"
+# name = "Board · ROC-RK3568-PC"
+# impact_targets = ["axvisor:aarch64"]
+# command = 'cargo xtask axvisor test board --board roc-rk3568-pc --test-case linux --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "roc-rk3568-pc"
+# cases = ["board/roc-rk3568-pc/linux"]
+
+# [[check]]
+# id = "axvisor-board-opi5plus-robot-io"
+# name = "Board · OPi 5 Plus · Robot guests"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-virtual-starry,robot-virtual-linux --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/robot/robot-virtual-starry"]
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/robot/robot-virtual-linux"]
+
+# [[check]]
+# id = "axvisor-board-opi5plus-dual-guest"
+# name = "Board · OPi 5 Plus · Dual guest"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus --test-case dual-linux-zephyr,dual-starry-zephyr --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/robot/dual-linux-zephyr", "board/orangepi-5-plus/robot/dual-starry-zephyr"]
+
+# [[check]]
+# id = "axvisor-board-opi5plus-starry-uart"
+# name = "Board · OPi 5 Plus · Guest UART"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-real-starry --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/robot-real-starry"]

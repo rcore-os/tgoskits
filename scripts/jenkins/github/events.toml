@@ -1,0 +1,38 @@
+mode = "hybrid"
+
+# Keep the PR allowlist aligned with the native workflow. Uncertain changes run CI.
+directories = [
+    ".cargo/",
+    ".github/actions/build-docs/",
+    ".github/actions/ci-plan/",
+    ".github/actions/ci-result/",
+    ".github/ci/",
+    ".github/actions/load-container/",
+    "apps/",
+    "boot/",
+    "components/",
+    "drivers/",
+    "kernels/",
+    "platforms/",
+    "tests/",
+    "tools/",
+    "scripts/jenkins/",
+]
+files = [
+    ".github/actions/publish-container/action.yml",
+    ".github/workflows/container-publish.yml",
+    ".github/workflows/container-prepare.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release-pr.yml",
+    ".github/workflows/release-plz.yml",
+    "release-plz.toml",
+    ".github/workflows/reusable-check-matrix.yml",
+    ".github/workflows/starry-apps.yml",
+    ".github/workflows/axvisor-nightly.yml",
+    ".github/workflows/benchmarks.yml",
+    ".github/workflows/docs.yml",
+    ".github/workflows/docs-pr.yml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+]

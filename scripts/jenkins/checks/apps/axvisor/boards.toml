@@ -1,0 +1,33 @@
+# [[check]]
+# id = "axvisor-board-opi5plus-native-uart"
+# name = "Board · OPi 5 Plus · Starry UART"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask starry test board --board orangepi-5-plus --test-case robot-real --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "starry-board"
+# board = "orangepi-5-plus"
+# cases = ["board-orangepi-5-plus/robot-real"]
+
+# [[check]]
+# id = "axvisor-board-opi5plus-linux-uart"
+# name = "Board · OPi 5 Plus · Linux UART"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-real-linux --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/robot-real-linux"]
+
+## Requires a dedicated board and restoration of shared guest images after each run.
+# [[check]]
+# id = "axvisor-board-opi5plus-triple-guest"
+# name = "Board · OPi 5 Plus · Triple guest"
+# timeout_minutes = 90
+# impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+# command = 'cargo xtask axvisor test board --board orangepi-5-plus --test-case triple-guest-functional --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "axvisor-board"
+# board = "orangepi-5-plus"
+# cases = ["board/orangepi-5-plus/triple-guest-functional"]

@@ -1,0 +1,7 @@
+[[check]]
+id = "arceos-performance-runtime-memory-aarch64"
+name = "QEMU aarch64 · Runtime memory"
+timeout_minutes = 90
+performance_report = true
+suite = [{ kind = "arceos-benchmark-qemu", arch = "aarch64", cases = ["runtime-memory"] }]
+command = "cargo xtask benchmark --os arceos --test runtime-memory"

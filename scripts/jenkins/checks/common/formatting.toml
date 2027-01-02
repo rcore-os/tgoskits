@@ -1,0 +1,9 @@
+[[check]]
+id = "formatting"
+name = "Formatting"
+command = "cargo fmt --all -- --check"
+
+[[check]]
+id = "axvisor-control-layers"
+name = "AxVisor control layers"
+command = "python3 tools/ci/check_axvisor_control_layers.py"

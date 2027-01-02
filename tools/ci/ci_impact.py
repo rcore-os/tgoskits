@@ -36,6 +36,7 @@ FULL_PREFIXES = (
     Path(".cargo"),
     Path(".github/ci"),
     Path(".github/workflows"),
+    Path("scripts/jenkins"),
     Path("tools/axbuild"),
     Path("tools/ci"),
     Path("tools/xtask"),
@@ -125,6 +126,7 @@ class CiImpact:
     test_suite_paths: tuple[str, ...] = ()
     exclusive: bool = False
     targets: tuple[str, ...] = ()
+    analysis_failed: bool = False
 
     @classmethod
     def full_selection(
@@ -134,9 +136,11 @@ class CiImpact:
         *,
         ignored_markdown: Iterable[str] = (),
         ignored_apps: Iterable[str] = (),
+        analysis_failed: bool = False,
     ) -> "CiImpact":
         return cls(
             full=True,
+            analysis_failed=analysis_failed,
             reason=reason,
             changed_paths=_sorted_path_strings(changed_paths),
             ignored_markdown=tuple(sorted(set(ignored_markdown))),
@@ -219,6 +223,7 @@ def analyze_pull_request(
             locals().get("changed_paths", ()),
             ignored_markdown=locals().get("ignored_markdown", ()),
             ignored_apps=locals().get("ignored_apps", ()),
+            analysis_failed=True,
         )
 
 
@@ -433,6 +438,7 @@ def analyze_changed_paths(
         return CiImpact.full_selection(
             f"invalid cargo metadata: {error}",
             paths,
+            analysis_failed=True,
             ignored_markdown=ignored_markdown,
             ignored_apps=ignored_apps,
         )

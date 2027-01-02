@@ -117,7 +117,7 @@ def main():
         changed += subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True).splitlines()
         boundaries = [Path(p["manifest_path"]).parent.relative_to(root) for p in packages.values()]
         boundaries += [Path("tools/xtask"), Path("tests/system/arceos"), Path("tools/ci"),
-                       Path(".github/ci")]
+                       Path(".github/ci"), Path("scripts/jenkins")]
         manifests = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "kernels/axvisor/Cargo.toml",
                      "platforms/axplat-dyn/bin/starry/Cargo.toml"}
         if not any(name in manifests or any(Path(name).is_relative_to(p) for p in boundaries)

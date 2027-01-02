@@ -1,0 +1,22 @@
+[[check]]
+id = "jenkins-tests"
+name = "Jenkins tests"
+command = "python3 -m unittest discover -s scripts/jenkins/tests -v"
+timeout_minutes = 5
+impact_paths = [
+  "scripts/jenkins", ".github/workflows/ci.yml",
+  "tests/system/arceos/qemu/boot", "tests/system/arceos/qemu/drivers", "tests/system/axvisor/qemu/riscv64",
+]
+
+[[check]]
+id = "ci-config"
+name = "CI configuration"
+timeout_minutes = 15
+impact_paths = ["Cargo.toml", "release-plz.toml", ".github", "tools", "scripts/jenkins", "apps", "tests/benchmarks", "tests/system", "components/virtualization/axvm/tests/guests/virq"]
+command = '''
+python3 tools/ci/check_ci_routing.py
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+python3 -m unittest discover -s tools/ci -p 'test_ci_*.py' 2>&1 | tee "$log"
+grep -Eq '^Ran [1-9][0-9]* tests? in ' "$log"
+'''

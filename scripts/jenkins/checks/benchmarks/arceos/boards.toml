@@ -1,0 +1,25 @@
+# [[check]]
+# id = "arceos-performance-component-load-orangepi-5-plus"
+# name = "Board · OPi 5 Plus · Component load"
+# phase = "benchmark"
+# performance_report = true
+# timeout_minutes = 30
+# impact_targets = ["arceos:aarch64"]
+# command = 'tests/benchmarks/arceos/component-bench/run.sh board load --raw --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "arceos-app-board"
+# board = "orangepi-5-plus"
+# cases = ["component-bench", "component-bench/module", "component-bench/src/benchmark.rs", "component-bench/src/dynamic.rs", "component-bench/src/image", "component-bench/src/image.rs", "component-bench/board-orangepi-5-plus.toml", "component-bench/build-aarch64-unknown-none-softfloat.toml"]
+
+# [[check]]
+# id = "arceos-performance-component-call-orangepi-5-plus"
+# name = "Board · OPi 5 Plus · Component call"
+# phase = "benchmark"
+# performance_report = true
+# timeout_minutes = 30
+# impact_targets = ["arceos:aarch64"]
+# command = 'tests/benchmarks/arceos/component-bench/run.sh board call --raw --server "$OSTOOL_SERVER"'
+# [[check.suite]]
+# kind = "arceos-app-board"
+# board = "orangepi-5-plus"
+# cases = ["component-bench", "component-bench/src/call.rs", "component-bench/call-board.toml", "component-bench/call-build.toml"]

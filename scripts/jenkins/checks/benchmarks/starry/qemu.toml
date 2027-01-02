@@ -1,0 +1,71 @@
+[[check]]
+id = "starry-performance-block-io-x86-64"
+name = "QEMU x86_64 · Block IO"
+phase = "starry_performance"
+timeout_minutes = 70
+performance_report = "block-io"
+suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["block-io-bench"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test block-io
+target/jenkins/prepared/tg-xtask benchmark --os starry --test block-io
+'''
+
+[[check]]
+id = "starry-performance-compile-sim"
+name = "QEMU x86_64 · Compile sim"
+phase = "starry_performance"
+timeout_minutes = 70
+performance_report = "compile-sim"
+suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/compile-sim-bench"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test compile-sim
+target/jenkins/prepared/tg-xtask benchmark --os starry --test compile-sim
+'''
+
+[[check]]
+id = "starry-performance-ltp-hackbench"
+name = "QEMU x86_64 · LTP hackbench"
+phase = "starry_performance"
+timeout_minutes = 120
+performance_report = "hackbench"
+suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/ltp-hackbench"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test ltp-hackbench
+target/jenkins/prepared/tg-xtask benchmark --os starry --test ltp-hackbench
+'''
+
+[[check]]
+id = "starry-performance-ltp-netstress"
+name = "QEMU x86_64 · LTP netstress"
+phase = "starry_performance"
+timeout_minutes = 90
+performance_report = "netstress"
+suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["qemu/ltp-netstress"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test ltp-netstress
+target/jenkins/prepared/tg-xtask benchmark --os starry --test ltp-netstress
+'''
+
+[[check]]
+id = "starry-performance-wakeup-latency"
+name = "QEMU x86_64 · Wakeup latency"
+phase = "starry_performance"
+timeout_minutes = 70
+performance_report = "wakeup"
+suite = [{ kind = "starry-app-qemu", arch = "x86_64", cases = ["wakeup-latency-bench"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test wakeup-latency
+target/jenkins/prepared/tg-xtask benchmark --os starry --test wakeup-latency
+'''
+
+[[check]]
+id = "starry-performance-sysbench"
+name = "QEMU aarch64 · sysbench"
+phase = "starry_performance"
+timeout_minutes = 50
+performance_report = "sysbench"
+suite = [{ kind = "starry-app-qemu", arch = "aarch64", cases = ["sysbench"] }]
+command = '''
+target/jenkins/prepared/tg-xtask benchmark --os linux --test sysbench
+target/jenkins/prepared/tg-xtask benchmark --os starry --test sysbench
+'''

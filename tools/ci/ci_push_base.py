@@ -44,9 +44,13 @@ def main() -> None:
     parser.add_argument("--git-ref", required=True)
     parser.add_argument("--head-sha", required=True)
     args = parser.parse_args()
-    base = select_base(json.load(sys.stdin), args.repository, args.git_ref, args.head_sha)
+    pages = json.load(sys.stdin)
+    base = select_base(pages, args.repository, args.git_ref, args.head_sha)
     if base:
         print(base)
+    elif isinstance(pages, list) and all(page == [] for page in pages):
+        # Only a confirmed empty query lets the caller compare with the default branch.
+        print("no-open-pr")
 
 
 if __name__ == "__main__":
