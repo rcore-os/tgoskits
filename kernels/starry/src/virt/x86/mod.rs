@@ -13,9 +13,8 @@ use axvm_execution::{CpuSet, VcpuRunResult, VmExit};
 use kvm_uapi::{KvmRegs, KvmSregs};
 
 pub(crate) use self::{
-    model::{INDICES, supported},
+    model::{INDICES, PHYS_BITS, supported},
     pages::Pages,
-    state::{PHYS_BITS, canonical},
 };
 use super::{HostVm, Runner, UserRegion};
 use crate::{Errno, StarryResult, mm::MmPin, sync::Mutex};

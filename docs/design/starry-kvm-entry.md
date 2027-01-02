@@ -45,7 +45,7 @@ flowchart TD
 | 系统 GET_API_VERSION、GET_VCPU_MMAP_SIZE | API 12、运行页总长度 | main 检查参数、版本、映射长度 |
 | 系统和 VM CHECK_EXTENSION | 能力编号和数值 | main、check_guest 检查未知能力返回 0 |
 | 系统 CREATE_VM、VM CREATE_VCPU | 文件描述符 | check_create_permission、check_guest 检查创建权限、关闭时机与重复创建 |
-| 系统 GET_SUPPORTED_CPUID、vCPU GET/SET_CPUID2 | KvmCpuid2Header、KvmCpuidEntry2 | configure_cpuid 检查地址宽度和 LM、NX、SYSCALL，check_long_mode 在客户机内读取 LM |
+| 系统 GET_SUPPORTED_CPUID、vCPU GET/SET_CPUID2 | KvmCpuid2Header、KvmCpuidEntry2 | configure_cpuid 检查 LM、NX、SYSCALL，check_cpuid_tables 检查旧版叶 2，check_cpuid_widths 检查地址宽度、缺叶和拒绝后的读回值 |
 | 系统 GET_MSR_INDEX_LIST、vCPU GET/SET_MSRS | KvmMsrListHeader、KvmMsrsHeader、KvmMsrEntry | main 探测长度，check_msr_state 检查部分成功和非法 PAT，check_long_syscall 检查非规范 LSTAR 的短写 |
 | VM SET_USER_MEMORY_REGION | KvmUserspaceMemoryRegion | check_memory、check_live_access、check_pair 核对撤权和回滚 |
 | VM SET_TSS_ADDR | 三页预留区的起始地址 | `check_guest` 验证最高合法起点 `0xffffd000`，再高一页返回 `EINVAL` |
@@ -54,7 +54,7 @@ flowchart TD
 | vCPU INTERRUPT | KvmInterrupt | check_irq_range 验证向量 0、8、15、255 和越界值 256，check_guest 验证实际投递 |
 | vCPU SET_SIGNAL_MASK | KvmSignalMaskHeader | check_run_mask 验证空指针、非法长度、坏地址、挂起信号和原掩码恢复 |
 | vCPU GET/SET_MP_STATE | KvmMpState | check_resume 检查用户态控制器下的 RUNNABLE |
-| vCPU GET/SET_REGS、GET/SET_SREGS | KvmRegs、KvmSregs | guest_at、check_resume 和简易 VMM 核对停机现场，check_long_mode 另检查长模式导入失败后的原状态 |
+| vCPU GET/SET_REGS、GET/SET_SREGS | KvmRegs、KvmSregs | guest_at、check_resume 和简易 VMM 核对停机现场，check_long_mode 另检查 CR3 的 36 位边界和长模式导入失败后的原状态 |
 | vCPU GET/SET_FPU | KvmFpu | 只接受首次进入前的复位状态，尚无运行后导入导出支持 |
 | vCPU RUN、mmap | KvmRun、KvmSyncRegs、KvmExitIo、KvmExitMmio | check_guest、check_mmio 检查分段、单次补全、非法掩码和退出顺序 |
 
@@ -106,9 +106,13 @@ slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映
 
 VMM 可用 `KVM_SET_SREGS` 一次装入长模式现场，也可让客户机从保护模式执行 `MOV CR4`、`MOV CR3`、`WRMSR`、`MOV CR0` 和远跳转。两条路径共用[状态校验](../../kernels/starry/src/virt/x86/state.rs)。开启分页且设置 EFER.LME 时，CR0.PE、CR4.PAE 和 EFER.LMA 必须同时置位。远跳转前允许 CS.L 为 0。导入无效组合返回 `EINVAL` 并保留原现场，客户机的非法写入则在原 RIP 投递 `#GP`。规则对照 [Linux 的 kvm_is_valid_sregs](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L12258-L12302)。
 
+[Starry 的 x86 模型](../../kernels/starry/src/virt/x86/model.rs) 固定使用 36 位物理地址和 48 位线性地址。`KVM_GET_SUPPORTED_CPUID` 用这两个值生成 `0x80000008.EAX[15:0]`。`KVM_SET_CPUID2` 先检查 flags，再逐项核对表中所有地址叶。宽度不符时返回 `EINVAL`，保留原表。省略地址叶或仅提供旧版叶 2 的表可原样读回。CR3 和 APIC 基址仍按 36 位检查。
+
 客户机执行 `MOV from CR0`、`MOV from CR4` 和 `SMSW` 时，处理器根据 [VMCS 的掩码和读影子](../../kernels/starry/src/virt/x86/vmx.rs) 返回客户机视图。读取 CR3 和 CR8 则触发 VM 退出，由软件模拟。
 
 每个 vCPU 独占停止时的寄存器。EFER、FS 和 GS 基址直接使用 SREGS 中的值，避免 MSR 与 SREGS 两套读回值分离。切换分页时由后端推导 LMA，并同步 VMCS 的 IA-32e 进入控制位。CR2 和 SYSCALL 寄存器组由 ax-cpu 在进入和退出时切换，SWAPGS 后重新保存两侧的 GS 基址。导入时检查地址的规范形式，禁止把任意地址交给宿主的 WRMSR。用户态中断控制器在每次运行时仍通过 `kvm_run.cr8` 交换任务优先级。客户机降低 CR8 后，待处理中断可能变为可投递。后端先完成指令，再按 [Linux VMX 的处理顺序](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/vmx/vmx.c#L5479-L5495) 返回 `KVM_EXIT_SET_TPR`，让用户态重新检查中断。
+
+Starry 和 AxVM 的 VMX、SVM 后端共用 [ax-cpu 四级页表遍历](../../components/arch/ax-cpu/src/arch/x86_64/virtualization/paging.rs)。Starry 按 36 位检查地址，通过 `Slots::lookup` 和 `vm_read` 读取页表项。AxVM 保留 52 位地址字段和各自的读取方式。遍历拒绝 PML4 的 PS 位、未映射项、越宽地址和大页保留低位。2 MiB 和 1 GiB 叶的位 12 是 PAT，合成地址时须排除该位。4 KiB 叶的位 12 属于页框地址。
 
 长模式下，用户态 xAPIC 和 I/O APIC 需要处理带基址、缩放索引和位移的 32 位访问。[MMIO 解码器](../../kernels/starry/src/pseudofs/dev/kvm/run/mmio.rs) 在硬件卸载后经 slot 读取页表和指令，每跨一页重新翻译取指地址，并核对操作数译出的 GPA 与 EPT 报告值。仅处理对齐的 MOV、TEST、OR 和 AND。TEST 支持立即数和寄存器掩码。OR 和 AND 可以用寄存器作源或目的操作数，也支持立即数写回设备。
 

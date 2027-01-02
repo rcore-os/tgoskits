@@ -1,6 +1,7 @@
 //! Decode the limited MMIO forms supported by the userspace device model.
 //! Guest page tables and instructions are accessed through stopped RAM slots.
 
+use ax_cpu::virtualization::translate_guest_4level;
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
 use axvm_execution::NestedPageFaultExit;
 
@@ -11,7 +12,7 @@ use crate::{
     task::UserTaskRef,
     virt::{
         MappingFlags,
-        x86::{PHYS_BITS, State, canonical},
+        x86::{PHYS_BITS, State},
     },
 };
 
@@ -89,35 +90,6 @@ pub(super) fn decode(
     ))
 }
 
-// A stopped long-mode vCPU has four levels of paging. Read guest tables
-// through the same userspace slots as the instruction itself, never through
-// host physical pointers. Accept 4 KiB, 2 MiB and 1 GiB mappings.
-fn translate(slots: &Slots, task: &UserTaskRef, cr3: u64, va: u64) -> StarryResult<u64> {
-    const FRAME: u64 = 0x000f_ffff_ffff_f000;
-    if !canonical(va) {
-        return Err(Errno::EFAULT.into());
-    }
-    let mut table = cr3 & FRAME;
-    for shift in [39, 30, 21, 12] {
-        let pte = table + ((va >> shift) & 511) * 8;
-        let (ptr, _) = slots.lookup(pte).ok_or(Errno::EFAULT)?;
-        let entry = (ptr as *const u64).vm_read(task)?;
-        table = entry & FRAME;
-        if entry & 1 == 0 || table >> PHYS_BITS != 0 {
-            return Err(Errno::EFAULT.into());
-        }
-        if shift == 12 || entry & 0x80 != 0 {
-            let mask = (1u64 << shift) - 1;
-            // Large pages must be aligned except for the PAT bit at 12.
-            if shift == 39 || table & mask & !(1 << 12) != 0 {
-                return Err(Errno::EFAULT.into());
-            }
-            return Ok((table & !mask) | (va & mask));
-        }
-    }
-    Err(Errno::EFAULT.into())
-}
-
 // Aligned dword accesses to [base + index * scale + displacement] used by xAPIC
 // drivers. Do not split a LOCK operation into userspace transactions.
 fn long_mmio(
@@ -130,89 +102,135 @@ fn long_mmio(
     if !addr.is_multiple_of(4) {
         return Err(Errno::EOPNOTSUPP.into());
     }
-    let cr3 = state.sregs.cr3;
-    // Translate once per code page. Fetch only bytes required by the
-    // instruction so that a page boundary need not have a mapped successor.
-    let start = state.regs.rip;
-    let mut ip = start;
-    let mut code = translate(slots, task, cr3, ip)?;
-    let mut next = || -> StarryResult<u8> {
-        if ip != start && ip.is_multiple_of(PAGE as u64) {
-            code = translate(slots, task, cr3, ip)?;
-        }
-        let (ptr, _) = slots.lookup(code).ok_or(Errno::EFAULT)?;
-        ip = ip.checked_add(1).ok_or(Errno::EFAULT)?;
-        code += 1;
-        Ok((ptr as *const u8).vm_read(task)?)
+    let mut code = Instruction {
+        slots,
+        task,
+        cr3: state.sregs.cr3,
+        ip: state.regs.rip,
+        next_gpa: None,
     };
-    let first = next()?;
-    let (rex, op) = if (0x40..=0x47).contains(&first) {
-        (first, next()?)
+    let first = code.byte()?;
+    let (rex, opcode) = if (0x40..=0x47).contains(&first) {
+        (first, code.byte()?)
     } else {
         (0, first)
     };
-    let modrm = next()?;
-    let mode = modrm >> 6;
+    let modrm = code.byte()?;
     let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-    let rm = modrm & 7;
-    if mode == 3 {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
-    // SIB index 4 means no index unless REX.X extends it to R12.
-    let (base, index) = if rm == 4 {
-        let sib = next()?;
-        let reg = ((sib >> 3) & 7) | ((rex & 2) << 2);
-        let offset = if reg == 4 {
-            0
-        } else {
-            *state.gpr(reg) << (sib >> 6)
-        };
-        (sib & 7, offset)
-    } else {
-        (rm, 0)
-    };
-    // Exclude RIP-relative and base-less forms.
-    if mode == 0 && base == 5 {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
-    let disp = match mode {
-        1 => i64::from(next()? as i8),
-        2 => i64::from(i32::from_le_bytes([next()?, next()?, next()?, next()?])),
-        _ => 0,
-    };
-    let base = *state.gpr(base | ((rex & 1) << 3));
-    if translate(
-        slots,
-        task,
-        cr3,
-        base.wrapping_add(index).wrapping_add_signed(disp),
-    )? != addr
-    {
+    let address = code.effective_address(state, rex, modrm)?;
+    if code.translate(address)? != addr {
         return Err(Errno::EFAULT.into());
     }
-    let mut imm =
-        || -> StarryResult<u32> { Ok(u32::from_le_bytes([next()?, next()?, next()?, next()?])) };
-    let (op, value) = match (op, write) {
-        (0x8b, false) => (MmioOp::Mov(reg), None),
-        (0x89, true) => (MmioOp::Mov(reg), Some(*state.gpr(reg))),
-        (0x85, false) => (MmioOp::Test(*state.gpr(reg) as u32), None),
-        (0xf7, false) if reg == 0 => (MmioOp::Test(imm()?), None),
-        (0xc7, true) if reg == 0 => (MmioOp::Mov(0), Some(u64::from(imm()?))),
-        (0x0b, false) => (MmioOp::Or(*state.gpr(reg) as u32, Some(reg)), None),
-        (0x23, false) => (MmioOp::And(*state.gpr(reg) as u32, Some(reg)), None),
-        // A read-modify-write may fault on either access. Never issue its
-        // read to a device for an address that belongs to read-only RAM.
-        (0x09 | 0x21 | 0x81, _) if slots.lookup(addr).is_none() => {
-            let op = match op {
-                0x09 => MmioOp::Or(*state.gpr(reg) as u32, None),
-                0x21 => MmioOp::And(*state.gpr(reg) as u32, None),
-                0x81 if reg == 1 => MmioOp::Or(imm()?, None),
-                0x81 if reg == 4 => MmioOp::And(imm()?, None),
-                _ => return Err(Errno::EOPNOTSUPP.into()),
-            };
-            (op, None)
+    let (op, value) = code.operation(state, opcode, reg, addr, write)?;
+    Ok(Pending::new(
+        Target::Mmio { base: addr, op },
+        code.ip,
+        4,
+        value,
+    ))
+}
+
+struct Instruction<'a> {
+    slots: &'a Slots,
+    task: &'a UserTaskRef,
+    cr3: u64,
+    ip: u64,
+    next_gpa: Option<u64>,
+}
+
+impl Instruction<'_> {
+    // Read page tables through the same stopped userspace slots as code.
+    fn translate(&self, va: u64) -> StarryResult<u64> {
+        translate_guest_4level(self.cr3, va, PHYS_BITS, |pte| -> StarryResult<u64> {
+            let (ptr, _) = self.slots.lookup(pte).ok_or(Errno::EFAULT)?;
+            Ok((ptr as *const u64).vm_read(self.task)?)
+        })?
+        .ok_or_else(|| Errno::EFAULT.into())
+    }
+
+    // Translate once per code page, only if the instruction needs that byte.
+    fn byte(&mut self) -> StarryResult<u8> {
+        let gpa = match self.next_gpa {
+            Some(gpa) => gpa,
+            None => self.translate(self.ip)?,
+        };
+        let (ptr, _) = self.slots.lookup(gpa).ok_or(Errno::EFAULT)?;
+        self.ip = self.ip.checked_add(1).ok_or(Errno::EFAULT)?;
+        self.next_gpa = (!self.ip.is_multiple_of(PAGE as u64)).then_some(gpa + 1);
+        Ok((ptr as *const u8).vm_read(self.task)?)
+    }
+
+    fn dword(&mut self) -> StarryResult<u32> {
+        Ok(u32::from_le_bytes([
+            self.byte()?,
+            self.byte()?,
+            self.byte()?,
+            self.byte()?,
+        ]))
+    }
+
+    fn effective_address(&mut self, state: &mut State, rex: u8, modrm: u8) -> StarryResult<u64> {
+        let mode = modrm >> 6;
+        let rm = modrm & 7;
+        if mode == 3 {
+            return Err(Errno::EOPNOTSUPP.into());
         }
-        _ => return Err(Errno::EOPNOTSUPP.into()),
-    };
-    Ok(Pending::new(Target::Mmio { base: addr, op }, ip, 4, value))
+        // SIB index 4 means no index unless REX.X extends it to R12.
+        let (base, index) = if rm == 4 {
+            let sib = self.byte()?;
+            let reg = ((sib >> 3) & 7) | ((rex & 2) << 2);
+            let offset = if reg == 4 {
+                0
+            } else {
+                *state.gpr(reg) << (sib >> 6)
+            };
+            (sib & 7, offset)
+        } else {
+            (rm, 0)
+        };
+        // Exclude RIP-relative and base-less forms.
+        if mode == 0 && base == 5 {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        let disp = match mode {
+            1 => i64::from(self.byte()? as i8),
+            2 => i64::from(self.dword()? as i32),
+            _ => 0,
+        };
+        let base = *state.gpr(base | ((rex & 1) << 3));
+        Ok(base.wrapping_add(index).wrapping_add_signed(disp))
+    }
+
+    fn operation(
+        &mut self,
+        state: &mut State,
+        opcode: u8,
+        reg: u8,
+        addr: u64,
+        write: bool,
+    ) -> StarryResult<(MmioOp, Option<u64>)> {
+        let result = match (opcode, write) {
+            (0x8b, false) => (MmioOp::Mov(reg), None),
+            (0x89, true) => (MmioOp::Mov(reg), Some(*state.gpr(reg))),
+            (0x85, false) => (MmioOp::Test(*state.gpr(reg) as u32), None),
+            (0xf7, false) if reg == 0 => (MmioOp::Test(self.dword()?), None),
+            (0xc7, true) if reg == 0 => (MmioOp::Mov(0), Some(u64::from(self.dword()?))),
+            (0x0b, false) => (MmioOp::Or(*state.gpr(reg) as u32, Some(reg)), None),
+            (0x23, false) => (MmioOp::And(*state.gpr(reg) as u32, Some(reg)), None),
+            // A read-modify-write may fault on either access. Never issue its
+            // read to a device for an address that belongs to read-only RAM.
+            (0x09 | 0x21 | 0x81, _) if self.slots.lookup(addr).is_none() => {
+                let op = match opcode {
+                    0x09 => MmioOp::Or(*state.gpr(reg) as u32, None),
+                    0x21 => MmioOp::And(*state.gpr(reg) as u32, None),
+                    0x81 if reg == 1 => MmioOp::Or(self.dword()?, None),
+                    0x81 if reg == 4 => MmioOp::And(self.dword()?, None),
+                    _ => return Err(Errno::EOPNOTSUPP.into()),
+                };
+                (op, None)
+            }
+            _ => return Err(Errno::EOPNOTSUPP.into()),
+        };
+        Ok(result)
+    }
 }

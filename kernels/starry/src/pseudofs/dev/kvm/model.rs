@@ -63,9 +63,9 @@ pub(super) fn ioctl(
                 .ok_or(Errno::EFAULT)? as *const Cpuid;
             let entries = vm_load(task, ptr, count)?;
             validate_cpuid_flags(&entries)?;
-            state.model.cpuid = entries;
+            state.model.set_cpuid(entries)?;
         }
-        abi::KVM_GET_CPUID2 => return write_cpuid(task, arg, &state.model.cpuid),
+        abi::KVM_GET_CPUID2 => return write_cpuid(task, arg, state.model.cpuid_entries()),
         // With a userspace LAPIC, HLT exits to the VMM. Only RUNNABLE
         // is valid for GET/SET_MP_STATE (Linux kvm_arch_vcpu_ioctl_set_mpstate).
         abi::KVM_GET_MP_STATE => (arg as *mut abi::KvmMpState).vm_write(

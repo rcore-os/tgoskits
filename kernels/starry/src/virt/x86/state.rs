@@ -3,6 +3,8 @@
 use ax_cpu::virtualization::CrAccessInfo;
 use kvm_uapi::{KvmDtable as Table, KvmSegment as Segment, KvmSregs as Sregs};
 
+use super::model::{PHYS_BITS, canonical};
+
 pub(super) fn rights(segment: Segment) -> u32 {
     u32::from(segment.segment_type & 15)
         | (u32::from(segment.s & 1) << 4)
@@ -63,11 +65,6 @@ pub(super) const LME: u64 = 1 << 8;
 pub(super) const LMA: u64 = 1 << 10;
 pub(super) const NXE: u64 = 1 << 11;
 const SCE: u64 = 1;
-pub(crate) const PHYS_BITS: u32 = 36;
-
-pub(crate) fn canonical(address: u64) -> bool {
-    matches!(address >> 47, 0 | 0x1ffff)
-}
 
 pub(super) fn valid_apic_base(value: u64) -> bool {
     // Only the physical base, BSP and global enable are supported.

@@ -7,6 +7,12 @@ use ax_cpu::virtualization::SyscallRegisters;
 use kvm_uapi::{KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KvmCpuidEntry2 as Cpuid};
 
 use super::{State, state};
+use crate::{Errno, StarryResult};
+
+pub(crate) const PHYS_BITS: u32 = 36;
+const LINEAR_BITS: u32 = 48;
+const ADDRESS_LEAF: u32 = 0x8000_0008;
+const ADDRESS_WIDTHS: u32 = (LINEAR_BITS << 8) | PHYS_BITS;
 
 const SYSENTER_CS: u32 = 0x174;
 const SYSENTER_ESP: u32 = 0x175;
@@ -40,6 +46,10 @@ pub(crate) const INDICES: [u32; 10] = [
     KERNEL_GS_BASE,
 ];
 
+pub(super) fn canonical(address: u64) -> bool {
+    matches!((address as i64) >> (LINEAR_BITS - 1), 0 | -1)
+}
+
 pub(crate) fn supported() -> [Cpuid; 5] {
     // Single CPU, four-level paging, legacy xstate. Never expose host
     // virtualization or features that need additional control registers.
@@ -62,7 +72,7 @@ pub(crate) fn supported() -> [Cpuid; 5] {
         },
         Cpuid {
             function: 0x80000000,
-            eax: 0x8000_0008,
+            eax: ADDRESS_LEAF,
             ..Cpuid::default()
         },
         Cpuid {
@@ -71,8 +81,8 @@ pub(crate) fn supported() -> [Cpuid; 5] {
             ..Cpuid::default()
         },
         Cpuid {
-            function: 0x8000_0008,
-            eax: (48 << 8) | state::PHYS_BITS,
+            function: ADDRESS_LEAF,
+            eax: ADDRESS_WIDTHS,
             ..Cpuid::default()
         },
     ]
@@ -80,7 +90,7 @@ pub(crate) fn supported() -> [Cpuid; 5] {
 
 #[derive(Default)]
 pub(crate) struct Model {
-    pub cpuid: Vec<Cpuid>,
+    entries: Vec<Cpuid>,
     pub sysenter: [u64; 3],
     pub syscall: SyscallRegisters,
     pub pat: u64,
@@ -96,8 +106,25 @@ impl Model {
         }
     }
 
+    pub fn set_cpuid(&mut self, entries: Vec<Cpuid>) -> StarryResult {
+        // A partial table may omit this leaf. Check every supplied copy
+        // before publishing the table, including indexed entries.
+        if entries
+            .iter()
+            .any(|entry| entry.function == ADDRESS_LEAF && entry.eax & 0xffff != ADDRESS_WIDTHS)
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        self.entries = entries;
+        Ok(())
+    }
+
+    pub fn cpuid_entries(&self) -> &[Cpuid] {
+        &self.entries
+    }
+
     pub fn cpuid(&self, leaf: u32, sub: u32) -> [u32; 4] {
-        self.cpuid
+        self.entries
             .iter()
             .find(|entry| {
                 entry.function == leaf
@@ -174,7 +201,7 @@ impl State {
                     let valid = match index {
                         STAR => new as u32 == 0,
                         FMASK => new >> 32 == 0,
-                        _ => state::canonical(new),
+                        _ => canonical(new),
                     };
                     if !valid {
                         return None;
@@ -195,7 +222,7 @@ impl State {
             SYSENTER_CS..=SYSENTER_EIP => {
                 let value = &mut model.sysenter[(index - SYSENTER_CS) as usize];
                 if let Some(new) = set {
-                    if (index == SYSENTER_CS && new > u32::MAX as u64) || !state::canonical(new) {
+                    if (index == SYSENTER_CS && new > u32::MAX as u64) || !canonical(new) {
                         return None;
                     }
                     *value = new;
@@ -241,7 +268,7 @@ mod tests {
             assert!(!cpu.emulate_msr(true));
             assert_eq!(cpu.sregs.efer, 0);
         }
-        cpu.model.cpuid = supported().to_vec();
+        cpu.model.set_cpuid(supported().to_vec()).unwrap();
         cpu.regs.rax = LME | LMA;
         assert!(cpu.emulate_msr(true));
         assert_eq!(cpu.sregs.efer, LME); // WRMSR cannot set LMA.

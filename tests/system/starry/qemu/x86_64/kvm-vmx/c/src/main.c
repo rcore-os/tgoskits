@@ -105,9 +105,56 @@ static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
     CHECK(regs.rip == 0x1302 && regs.rsi == 0x120d);
 }
 
-/* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
-static void check_legacy_cpuid_leaf2(int kvm)
+/* Starry exposes one four-level address model. Linux may offer other widths. */
+static void check_cpuid_widths(int kvm, int cpu)
 {
+    enum { capacity = 256, widths = (48U << 8) | 36U };
+    const size_t size = sizeof(struct kvm_cpuid2) + capacity * sizeof(struct kvm_cpuid_entry2);
+    struct kvm_cpuid2 *original = calloc(1, size), *table = calloc(1, size);
+    CHECK(original && table);
+    original->nent = capacity;
+    CHECK(ioctl(kvm, KVM_GET_SUPPORTED_CPUID, original) == 0);
+    CHECK(original->nent <= capacity);
+    uint32_t leaf = 0;
+    while (leaf < original->nent && original->entries[leaf].function != 0x80000008) ++leaf;
+    CHECK(leaf < original->nent);
+    CHECK((original->entries[leaf].eax & 0xffff) == widths);
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, original) == 0);
+
+    const uint32_t conflicts[] = {(48U << 8) | 40U, (48U << 8) | 32U, (57U << 8) | 36U};
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i) {
+        memcpy(table, original, size);
+        table->entries[leaf].eax = conflicts[i];
+        CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == -1);
+        CHECK(errno == EINVAL);
+        memset(table, 0, size);
+        table->nent = capacity;
+        CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == original->nent);
+        CHECK(!memcmp(table->entries, original->entries, table->nent * sizeof(table->entries[0])));
+    }
+    /* A valid first address leaf must not hide a conflicting duplicate. */
+    CHECK(original->nent < capacity);
+    memcpy(table, original, size);
+    table->entries[table->nent] = original->entries[leaf];
+    table->entries[table->nent++].eax = conflicts[0];
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == -1 && errno == EINVAL);
+
+    /* A partial table must round-trip without a synthesized address leaf. */
+    --original->nent;
+    original->entries[leaf] = original->entries[original->nent];
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, original) == 0);
+    memset(table, 0, size);
+    table->nent = capacity;
+    CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0 && table->nent == original->nent);
+    CHECK(!memcmp(table->entries, original->entries, table->nent * sizeof(table->entries[0])));
+    free(table);
+    free(original);
+    puts("KVM_CPUID_WIDTHS_PASSED");
+}
+
+static void check_cpuid_tables(int kvm, int starry)
+{
+    /* QEMU 6.2 submits these deprecated flags even for a single leaf 2 entry. */
     const uint32_t legacy_flags = (1U << 1) | (1U << 2);
     int vm = ioctl(kvm, KVM_CREATE_VM, 0);
     CHECK(vm >= 0);
@@ -126,9 +173,11 @@ static void check_legacy_cpuid_leaf2(int kvm)
     CHECK(table->entries[0].function == 2 && table->entries[0].index == 0 &&
           table->entries[0].flags == legacy_flags && table->entries[0].eax == 1);
     free(table);
+    puts("KVM_CPUID_LEAF2_PASSED");
+    if (starry)
+        check_cpuid_widths(kvm, cpu);
     CHECK(close(cpu) == 0);
     CHECK(close(vm) == 0);
-    puts("KVM_CPUID_LEAF2_PASSED");
 }
 
 /* Compare the configured model with both ioctl readback and guest CPUID. */
@@ -726,7 +775,7 @@ static void check_long_fault(struct guest g, uint64_t entry)
 
 /* Start the same 64-bit payload either via SET_SREGS or a protected-mode
  * bootstrap. The high alias and R8 survive a userspace I/O completion. */
-static void check_long_mode(int kvm, size_t size, int bootstrap)
+static void check_long_mode(int kvm, size_t size, int bootstrap, int starry)
 {
     static const uint8_t setup[] = {
         0xb8, 0x20, 0, 0, 0, 0x0f, 0x22, 0xe0, /* CR4.PAE */
@@ -778,9 +827,17 @@ static void check_long_mode(int kvm, size_t size, int bootstrap)
     s.cr2 = 0x12345678;
     if (!bootstrap) {
         s.cr0 |= 1U << 31;
-        s.cr3 = 0x2000;
         s.cr4 = 0x20;
         s.efer = 0x500;
+        if (starry) {
+            const uint64_t limit = 1ULL << 36;
+            s.cr3 = limit - 4096;
+            CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+            s.cr3 = limit;
+            CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == -1 && errno == EINVAL);
+            CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0 && s.cr3 == limit - 4096);
+        }
+        s.cr3 = 0x2000;
     }
     CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
     if (!bootstrap) {
@@ -1175,7 +1232,7 @@ int main(int argc, char **argv)
         CHECK(j < msrs->nmsrs);
     }
     free(msrs);
-    check_legacy_cpuid_leaf2(kvm);
+    check_cpuid_tables(kvm, argc == 2);
     int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     CHECK(size >= (int)sizeof(struct kvm_run));
     if (argc == 2)
@@ -1183,8 +1240,8 @@ int main(int argc, char **argv)
     check_guest(kvm, size, 'J', 0);
     check_guest(kvm, size, 'U', argc == 2);
     puts("KVM execution: pending IN completed once, IRQ delivered on resume");
-    check_long_mode(kvm, (size_t)size, 0);
-    check_long_mode(kvm, (size_t)size, 1);
+    check_long_mode(kvm, (size_t)size, 0, argc == 2);
+    check_long_mode(kvm, (size_t)size, 1, argc == 2);
     check_memory(kvm, (size_t)size, argc == 2);
     check_irq_range(kvm, (size_t)size);
     check_irq_delivery(kvm, (size_t)size, argc == 2);
