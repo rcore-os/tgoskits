@@ -322,12 +322,13 @@ const TRAP_NON_SYSCALL: i32 = -1;
 /// resume, or after `execve`). Foreign observers read without taking a
 /// spinlock or issuing atomic RMWs, rejecting any concurrent update via the
 /// odd/even sequence counter.
+#[repr(C, align(64))]
 struct UserTrapSlot {
     seq: AtomicUsize,
     nr: AtomicI32,
-    args: [AtomicUsize; 6],
     sp: AtomicUsize,
     pc: AtomicUsize,
+    args: [AtomicUsize; 6],
 }
 
 impl UserTrapSlot {
@@ -348,7 +349,36 @@ impl UserTrapSlot {
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn publish_syscall_context(
+        &self,
+        context: &UserContext,
+        sysno: usize,
+        arg0: usize,
+        pc: usize,
+    ) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let nr = i32::try_from(sysno as isize)
+            .ok()
+            .filter(|&nr| nr >= 0)
+            .unwrap_or(TRAP_NON_SYSCALL);
+        self.nr.store(nr, Ordering::Relaxed);
+        if nr >= 0 {
+            self.args[0].store(arg0, Ordering::Relaxed);
+            self.args[1].store(context.arg1(), Ordering::Relaxed);
+            self.args[2].store(context.arg2(), Ordering::Relaxed);
+            self.args[3].store(context.arg3(), Ordering::Relaxed);
+            self.args[4].store(context.arg4(), Ordering::Relaxed);
+            self.args[5].store(context.arg5(), Ordering::Relaxed);
+        }
+        self.sp.store(context.sp(), Ordering::Relaxed);
+        self.pc.store(pc, Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline(always)]
     fn publish_context(&self, context: &UserContext, in_syscall: bool) {
         let prev = self.seq.load(Ordering::Relaxed);
         self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
@@ -396,7 +426,12 @@ impl UserTrapSlot {
         self.seq.store(prev.wrapping_add(2), Ordering::Release);
     }
 
-    fn load(&self) -> Option<UserTrapSnapshot> {
+    #[inline]
+    fn seq(&self) -> usize {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn load_with_seq(&self) -> Option<(UserTrapSnapshot, usize)> {
         const MAX_READ_ATTEMPTS: usize = 4;
         for _ in 0..MAX_READ_ATTEMPTS {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -428,10 +463,14 @@ impl UserTrapSlot {
             };
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == s1 {
-                return snapshot;
+                return snapshot.map(|snap| (snap, s1));
             }
         }
         None
+    }
+
+    fn load(&self) -> Option<UserTrapSnapshot> {
+        self.load_with_seq().map(|(snapshot, _)| snapshot)
     }
 }
 
@@ -457,6 +496,49 @@ impl ThreadTrace {
     }
 }
 
+fn sample_user_trap_with(
+    slot: &UserTrapSlot,
+    own_trap: bool,
+    mut ptrace_snapshot: impl FnMut() -> super::PtraceStopSnapshot,
+    mut thread_state: impl FnMut() -> ThreadState,
+    mut park_sequence: impl FnMut() -> u64,
+    mut after_slot_read: impl FnMut(),
+) -> Option<UserTrapSnapshot> {
+    match ptrace_snapshot() {
+        super::PtraceStopSnapshot::Active(snapshot) => return Some(snapshot),
+        super::PtraceStopSnapshot::Resuming => return None,
+        super::PtraceStopSnapshot::Absent => {}
+    }
+    if own_trap {
+        return slot.load();
+    }
+    if thread_state() != ThreadState::Blocked {
+        return None;
+    }
+    let park_before = park_sequence();
+    let (snapshot, trap_seq) = slot.load_with_seq()?;
+    after_slot_read();
+    // Recheck ptrace stop state, scheduler state, monotonic park-entry
+    // sequence, and trap publication sequence so a wakeup -> syscall B ->
+    // re-block, a spurious wakeup -> re-block within the same syscall, or a
+    // concurrent ptrace stop/resume handoff cannot masquerade as the same
+    // stable block (matching Linux `task_current_syscall` /
+    // `wait_task_inactive` stability semantics).
+    match ptrace_snapshot() {
+        super::PtraceStopSnapshot::Absent => {
+            if thread_state() == ThreadState::Blocked
+                && park_sequence() == park_before
+                && slot.seq() == trap_seq
+            {
+                Some(snapshot)
+            } else {
+                None
+            }
+        }
+        super::PtraceStopSnapshot::Active(_) | super::PtraceStopSnapshot::Resuming => None,
+    }
+}
+
 impl UserTaskRef {
     /// Observes this exact thread's current user-register trap snapshot.
     ///
@@ -465,33 +547,18 @@ impl UserTaskRef {
     /// (`PTRACE_SETREGS`/`PTRACE_SETREGSET`) are visible immediately without
     /// maintaining a duplicate copy. Once no active stop exists for this TID,
     /// observation falls back to the thread's lock-free [`UserTrapSlot`] only
-    /// while it is blocked in the kernel (or sampling itself).
+    /// while it stays in the same stable `Blocked` park (or samples itself).
     pub(crate) fn sample_user_trap(&self, reader: &Self) -> Option<UserTrapSnapshot> {
         let thread = self.as_thread();
         let tid = thread.tid();
-        match thread.proc_data.ptrace_stop_trap_snapshot_for(tid) {
-            super::PtraceStopSnapshot::Active(snapshot) => return Some(snapshot),
-            super::PtraceStopSnapshot::Resuming => return None,
-            super::PtraceStopSnapshot::Absent => {}
-        }
-        let own_trap = self.id() == reader.id();
-        if !own_trap && self.state() != ThreadState::Blocked {
-            return None;
-        }
-        let snapshot = thread.trace.user_trap.load();
-        // Recheck ptrace stop state and scheduler state so a concurrent stop
-        // install/resume handoff or wakeup cannot expose a stale snapshot.
-        match thread.proc_data.ptrace_stop_trap_snapshot_for(tid) {
-            super::PtraceStopSnapshot::Active(active) => Some(active),
-            super::PtraceStopSnapshot::Resuming => None,
-            super::PtraceStopSnapshot::Absent => {
-                if own_trap || self.state() == ThreadState::Blocked {
-                    snapshot
-                } else {
-                    None
-                }
-            }
-        }
+        sample_user_trap_with(
+            &thread.trace.user_trap,
+            self.id() == reader.id(),
+            || thread.proc_data.ptrace_stop_trap_snapshot_for(tid),
+            || self.state(),
+            || self.park_sequence(),
+            || {},
+        )
     }
 }
 
@@ -559,9 +626,22 @@ pub struct Thread {
 }
 
 impl Thread {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn publish_user_trap(&self, context: &UserContext, in_syscall: bool) {
         self.trace.user_trap.publish_context(context, in_syscall);
+    }
+
+    #[inline(always)]
+    pub(crate) fn publish_syscall_trap(
+        &self,
+        context: &UserContext,
+        sysno: usize,
+        arg0: usize,
+        pc: usize,
+    ) {
+        self.trace
+            .user_trap
+            .publish_syscall_context(context, sysno, arg0, pc);
     }
 
     /// Prepares this unpublished child's MM-release completion.
@@ -1395,6 +1475,161 @@ mod tests {
         assert!(observed > 0);
         let final_snap = shared.load().expect("final snapshot must be readable");
         assert!(final_snap == snap_a || final_snap == snap_b);
+    }
+
+    #[test]
+    fn sample_user_trap_rejects_wakeup_reblock_and_ptrace_handoff_interleavings() {
+        use core::cell::Cell;
+
+        use ax_std::os::arceos::task::thread::ThreadState;
+
+        use super::{UserTrapSlot, UserTrapSnapshot, sample_user_trap_with};
+        use crate::task::PtraceStopSnapshot;
+
+        let snap_a = UserTrapSnapshot {
+            syscall: Some((0, [1, 2, 3, 4, 5, 6])),
+            sp: 0x7fff_1000,
+            pc: 0x40_1000,
+        };
+        let snap_b = UserTrapSnapshot {
+            syscall: Some((35, [7, 8, 9, 10, 11, 12])),
+            sp: 0x7fff_2000,
+            pc: 0x40_2000,
+        };
+
+        // 1. Stable Blocked park with unchanged park_sequence & trap_seq returns snap_a.
+        let slot = UserTrapSlot::new();
+        slot.publish_snapshot(snap_a);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || 10,
+                || {},
+            ),
+            Some(snap_a)
+        );
+
+        // 2. Controlled interleaving: A -> wake -> B -> Blocked(B) mid-sample.
+        // Both pre- and post-checks observe Blocked, yet park_sequence and
+        // trap_seq advanced; reader MUST return None ("running"), never stale A.
+        let park_seq = Cell::new(10u64);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || park_seq.get(),
+                || {
+                    slot.publish_snapshot(snap_b);
+                    park_seq.set(11);
+                },
+            ),
+            None
+        );
+
+        // 3. Controlled interleaving: spurious wake & re-block within the SAME
+        // syscall (trap_seq unchanged, park_sequence incremented) -> None.
+        let park_seq = Cell::new(20u64);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || park_seq.get(),
+                || park_seq.set(21),
+            ),
+            None
+        );
+
+        // 4. Controlled interleaving: target wakes and is Running at post-check -> None.
+        let state = Cell::new(ThreadState::Blocked);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || state.get(),
+                || 30,
+                || state.set(ThreadState::Running),
+            ),
+            None
+        );
+
+        // 5. Controlled interleaving: ptrace stop 1 -> Resuming -> re-stop 2,
+        // and Absent -> Active mid-sample.
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Active(snap_a),
+                || ThreadState::Blocked,
+                || 40,
+                || {},
+            ),
+            Some(snap_a)
+        );
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Resuming,
+                || ThreadState::Blocked,
+                || 40,
+                || {},
+            ),
+            None
+        );
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Active(snap_b),
+                || ThreadState::Blocked,
+                || 41,
+                || {},
+            ),
+            Some(snap_b)
+        );
+        let ptrace_phase = Cell::new(0u8);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || {
+                    if ptrace_phase.get() == 0 {
+                        PtraceStopSnapshot::Absent
+                    } else {
+                        PtraceStopSnapshot::Active(snap_b)
+                    }
+                },
+                || ThreadState::Blocked,
+                || 42,
+                || ptrace_phase.set(1),
+            ),
+            None
+        );
+
+        // 6. High-priority reader preempting a publisher at an odd sequence
+        // number exits in O(1) with None instead of spinning.
+        let odd_slot = UserTrapSlot::new();
+        odd_slot.seq.store(1, Ordering::Release);
+        assert_eq!(odd_slot.load_with_seq(), None);
+        assert_eq!(
+            sample_user_trap_with(
+                &odd_slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || 50,
+                || {},
+            ),
+            None
+        );
     }
 }
 

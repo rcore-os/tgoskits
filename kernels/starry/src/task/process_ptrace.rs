@@ -10,11 +10,9 @@ use super::{
     Cred, PidIdentity, PidIdentityId, PidSnapshot, PidView, ProcessData, SyscallTrapInfo,
     TidNumber, UserTaskRef, thread::UserTrapSnapshot,
 };
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+use ax_memory_addr::VirtAddr;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 use crate::mm::{AddressSpaceId, MappingId};
 use crate::{
     signal::{SignalInfo, Signo},
@@ -519,6 +517,7 @@ impl PtracePendingEvents {
         self.events.lock().is_empty()
     }
 
+    #[inline]
     fn present(&self) -> bool {
         self.present.load(Ordering::Acquire)
     }
@@ -547,11 +546,7 @@ pub(crate) struct PtraceThreadRelation {
 }
 
 /// Stable MM mapping identity for a software single-step breakpoint slot.
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PtraceSinglestepMappingId {
     pub(crate) space_id: AddressSpaceId,
@@ -560,11 +555,7 @@ pub(crate) struct PtraceSinglestepMappingId {
 }
 
 /// Lifecycle state of a planted software single-step breakpoint record.
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PtraceSinglestepState {
     /// Software breakpoint is currently planted at `addr` in `mapping`.
@@ -575,17 +566,95 @@ pub(crate) enum PtraceSinglestepState {
 }
 
 /// Per-thread software single-step breakpoint occupancy record.
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PtraceSinglestepBreakpoint {
     pub(crate) addr: usize,
     pub(crate) orig_insn: usize,
     pub(crate) mapping: PtraceSinglestepMappingId,
     pub(crate) state: PtraceSinglestepState,
+}
+
+/// Lazily mapped 4 KiB user-RX page holding 16-byte out-of-line step slots
+/// (`[orig_insn, break_insn]`) for stepping a thread past another thread's
+/// active temporary software single-step breakpoint.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PtraceXolPage {
+    pub(crate) space_id: AddressSpaceId,
+    pub(crate) mapping_id: MappingId,
+    pub(crate) base: VirtAddr,
+    pub(crate) used_slots: [u64; 4],
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl PtraceXolPage {
+    pub(crate) const SLOT_SIZE: usize = 16;
+
+    pub(crate) fn alloc_slot(&mut self) -> Option<(usize, VirtAddr)> {
+        for (word_idx, word) in self.used_slots.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                *word |= 1u64 << bit;
+                let slot_index = word_idx * 64 + bit;
+                let va = VirtAddr::from_usize(self.base.as_usize() + slot_index * Self::SLOT_SIZE);
+                return Some((slot_index, va));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn free_slot(&mut self, slot_index: usize) {
+        let word_idx = slot_index / 64;
+        let bit = slot_index % 64;
+        if let Some(word) = self.used_slots.get_mut(word_idx) {
+            *word &= !(1u64 << bit);
+        }
+    }
+}
+
+/// Active per-thread out-of-line execution state across one `uctx.enter()`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PtraceXolStep {
+    pub(crate) space_id: AddressSpaceId,
+    pub(crate) slot_index: usize,
+    pub(crate) slot_va: VirtAddr,
+    pub(crate) trap_va: VirtAddr,
+    pub(crate) orig_pc: usize,
+    pub(crate) return_pc: usize,
+    pub(crate) stop_after_step: bool,
+}
+
+/// Per-process software single-step breakpoint table and XOL step state,
+/// serialized under the single existing `ss_saved_insn` leaf mutex (`aspace ->
+/// ss_saved_insn`).
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) struct PtraceSinglestepTable {
+    pub(crate) breakpoints: BTreeMap<TidNumber, PtraceSinglestepBreakpoint>,
+    pub(crate) xol_page: Option<PtraceXolPage>,
+    pub(crate) xol_steps: BTreeMap<TidNumber, PtraceXolStep>,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl PtraceSinglestepTable {
+    fn new() -> Self {
+        Self {
+            breakpoints: BTreeMap::new(),
+            xol_page: None,
+            xol_steps: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn release_xol_step(&mut self, tid: TidNumber) -> Option<PtraceXolStep> {
+        let step = self.xol_steps.remove(&tid)?;
+        if let Some(page) = self.xol_page.as_mut()
+            && page.space_id == step.space_id
+        {
+            page.free_slot(step.slot_index);
+        }
+        Some(step)
+    }
 }
 
 /// Ptrace state owned by one process generation.
@@ -601,6 +670,12 @@ pub(super) struct ProcessPtraceState {
     /// Lock-free fast-path gate indicating whether any thread in this process
     /// currently belongs to an authorized ptrace relationship.
     traced_present: AtomicBool,
+    /// Lock-free fast-path gate indicating whether any thread in this process
+    /// currently has `PtraceThreadTraceMode::Singlestep` armed.
+    singlestep_present: AtomicBool,
+    /// Lock-free fast-path gate indicating whether any thread in this process
+    /// currently has `PtraceThreadTraceMode::Syscall(_)` armed.
+    syscall_trace_present: AtomicBool,
     traced_threads: Mutex<BTreeMap<TidNumber, PtraceThreadRelation>>,
     next_relation_id: AtomicU64,
     stops_present: AtomicBool,
@@ -612,18 +687,12 @@ pub(super) struct ProcessPtraceState {
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
     pending_events: PtracePendingEvents,
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64"
-    ))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     ss_saved_insn_present: AtomicBool,
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64"
-    ))]
-    ss_saved_insn: Mutex<BTreeMap<TidNumber, PtraceSinglestepBreakpoint>>,
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    xol_steps_present: AtomicBool,
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    ss_saved_insn: Mutex<PtraceSinglestepTable>,
     stop_fp_data: Mutex<BTreeMap<TidNumber, PtraceStopFpData>>,
 }
 
@@ -631,6 +700,8 @@ impl ProcessPtraceState {
     pub(super) fn new() -> Self {
         Self {
             traced_present: AtomicBool::new(false),
+            singlestep_present: AtomicBool::new(false),
+            syscall_trace_present: AtomicBool::new(false),
             traced_threads: Mutex::new(BTreeMap::new()),
             next_relation_id: AtomicU64::new(1),
             stops_present: AtomicBool::new(false),
@@ -642,24 +713,38 @@ impl ProcessPtraceState {
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
             pending_events: PtracePendingEvents::new(),
-            #[cfg(any(
-                target_arch = "riscv64",
-                target_arch = "aarch64",
-                target_arch = "loongarch64"
-            ))]
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             ss_saved_insn_present: AtomicBool::new(false),
-            #[cfg(any(
-                target_arch = "riscv64",
-                target_arch = "aarch64",
-                target_arch = "loongarch64"
-            ))]
-            ss_saved_insn: Mutex::new(BTreeMap::new()),
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            xol_steps_present: AtomicBool::new(false),
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            ss_saved_insn: Mutex::new(PtraceSinglestepTable::new()),
             stop_fp_data: Mutex::new(BTreeMap::new()),
         }
     }
 
     fn alloc_relation_token(&self) -> PtraceRelationToken {
         PtraceRelationToken(self.next_relation_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn sync_trace_gates_locked(&self, traced: &BTreeMap<TidNumber, PtraceThreadRelation>) {
+        let mut any_singlestep = false;
+        let mut any_syscall = false;
+        for rel in traced.values() {
+            match rel.trace_mode {
+                PtraceThreadTraceMode::Singlestep => any_singlestep = true,
+                PtraceThreadTraceMode::Syscall(state) if state != SyscallTraceState::None => {
+                    any_syscall = true;
+                }
+                PtraceThreadTraceMode::None | PtraceThreadTraceMode::Syscall(_) => {}
+            }
+        }
+        self.traced_present
+            .store(!traced.is_empty(), Ordering::Release);
+        self.singlestep_present
+            .store(any_singlestep, Ordering::Release);
+        self.syscall_trace_present
+            .store(any_syscall, Ordering::Release);
     }
 
     fn clear_tid_runtime_state(&self, tid: TidNumber) -> bool {
@@ -682,6 +767,13 @@ impl ProcessPtraceState {
         self.resume_signo.lock().remove(&tid);
         self.resume_signal_bypass.lock().remove(&tid);
         self.pending_events.remove(tid);
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        if self.xol_steps_present.load(Ordering::Acquire) {
+            let mut table = self.ss_saved_insn.lock();
+            let _ = table.release_xol_step(tid);
+            self.xol_steps_present
+                .store(!table.xol_steps.is_empty(), Ordering::Release);
+        }
         self.stop_fp_data.lock().remove(&tid);
         removed_stop
     }
@@ -718,15 +810,14 @@ impl ProcessPtraceState {
         if let Some(event) = self.pending_events.remove(old_tid) {
             self.pending_events.insert(new_tid, event);
         }
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         {
-            let mut saved = self.ss_saved_insn.lock();
-            if let Some(insn) = saved.remove(&old_tid) {
-                saved.insert(new_tid, insn);
+            let mut table = self.ss_saved_insn.lock();
+            if let Some(insn) = table.breakpoints.remove(&old_tid) {
+                table.breakpoints.insert(new_tid, insn);
+            }
+            if let Some(step) = table.xol_steps.remove(&old_tid) {
+                table.xol_steps.insert(new_tid, step);
             }
         }
         {
@@ -820,44 +911,71 @@ impl ProcessPtraceState {
     /// path. When any thread in the process is traced, only threads whose exact
     /// [`PidIdentity`] belongs to the authorized trace relationship enter
     /// syscall tracing; untraced siblings stay unaffected.
+    /// Lock-free hot-path gate for `ReturnReason::Syscall` in `task/user.rs`:
+    /// only enters `traced_threads` when at least one thread in this process
+    /// currently has `PtraceThreadTraceMode::Syscall(_)` armed, so untraced
+    /// siblings (and `PTRACE_CONT` tracees) pay zero mutex locks per syscall.
+    #[inline]
     pub(super) fn syscall_trace_if_active(
         &self,
         resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
     ) -> Option<(TidNumber, SyscallTraceState)> {
-        if !self.traced_present.load(Ordering::Acquire) {
+        if !self.syscall_trace_present.load(Ordering::Acquire) {
             return None;
         }
         let (tid, identity) = resolve_target();
+        self.syscall_trace_if_active_slow(tid, &identity)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn syscall_trace_if_active_slow(
+        &self,
+        tid: TidNumber,
+        identity: &Arc<PidIdentity>,
+    ) -> Option<(TidNumber, SyscallTraceState)> {
         let traced = self.traced_threads.lock();
         let rel = traced.get(&tid)?;
-        if !Arc::ptr_eq(&rel.identity, &identity) {
+        if !Arc::ptr_eq(&rel.identity, identity) {
             return None;
         }
-        let state = match rel.trace_mode {
-            PtraceThreadTraceMode::Syscall(state) => state,
-            PtraceThreadTraceMode::None | PtraceThreadTraceMode::Singlestep => {
-                SyscallTraceState::None
+        match rel.trace_mode {
+            PtraceThreadTraceMode::Syscall(state) if state != SyscallTraceState::None => {
+                Some((tid, state))
             }
-        };
-        Some((tid, state))
+            PtraceThreadTraceMode::None
+            | PtraceThreadTraceMode::Singlestep
+            | PtraceThreadTraceMode::Syscall(_) => None,
+        }
     }
 
     /// Checks whether one exact traced thread currently has a pending
     /// single-step resume request, taking a lock-free fast path when no thread
-    /// in the process is traced.
+    /// in the process has single-step armed.
+    #[inline]
     pub(super) fn singlestep_if_active(
         &self,
         resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
     ) -> Option<TidNumber> {
-        if !self.traced_present.load(Ordering::Acquire) {
+        if !self.singlestep_present.load(Ordering::Acquire) {
             return None;
         }
         let (tid, identity) = resolve_target();
+        self.singlestep_if_active_slow(tid, &identity)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn singlestep_if_active_slow(
+        &self,
+        tid: TidNumber,
+        identity: &Arc<PidIdentity>,
+    ) -> Option<TidNumber> {
         let traced = self.traced_threads.lock();
         traced
             .get(&tid)
             .is_some_and(|rel| {
-                Arc::ptr_eq(&rel.identity, &identity)
+                Arc::ptr_eq(&rel.identity, identity)
                     && rel.trace_mode == PtraceThreadTraceMode::Singlestep
             })
             .then_some(tid)
@@ -982,7 +1100,7 @@ impl ProcessData {
                 trace_mode: PtraceThreadTraceMode::None,
             },
         );
-        self.ptrace.traced_present.store(true, Ordering::Release);
+        self.ptrace.sync_trace_gates_locked(&traced);
         true
     }
 
@@ -1023,7 +1141,7 @@ impl ProcessData {
                 trace_mode: PtraceThreadTraceMode::None,
             },
         );
-        self.ptrace.traced_present.store(true, Ordering::Release);
+        self.ptrace.sync_trace_gates_locked(&traced);
         true
     }
 
@@ -1116,7 +1234,7 @@ impl ProcessData {
                     trace_mode: PtraceThreadTraceMode::None,
                 },
             );
-            self.ptrace.traced_present.store(true, Ordering::Release);
+            self.ptrace.sync_trace_gates_locked(&traced);
             let mut stops = self.ptrace.stops.lock();
             self.ptrace.publish_stop_locked(
                 &mut stops,
@@ -1184,7 +1302,7 @@ impl ProcessData {
                 trace_mode: PtraceThreadTraceMode::None,
             },
         );
-        self.ptrace.traced_present.store(true, Ordering::Release);
+        self.ptrace.sync_trace_gates_locked(&traced);
         let mut stops = self.ptrace.stops.lock();
         self.ptrace.publish_stop_locked(
             &mut stops,
@@ -1246,9 +1364,7 @@ impl ProcessData {
             }
             let woke = self.ptrace.clear_tid_runtime_state(tid);
             traced.remove(&tid);
-            if traced.is_empty() {
-                self.ptrace.traced_present.store(false, Ordering::Release);
-            }
+            self.ptrace.sync_trace_gates_locked(&traced);
             woke
         };
         if woke {
@@ -1366,6 +1482,7 @@ impl ProcessData {
     }
 
     /// Returns whether any thread in this process is currently traced.
+    #[inline]
     pub(crate) fn has_any_ptraced_thread(&self) -> bool {
         self.ptrace.traced_present.load(Ordering::Acquire)
     }
@@ -1777,6 +1894,7 @@ impl ProcessData {
                     PtraceThreadTraceMode::Syscall(next)
                 }
             };
+            self.ptrace.sync_trace_gates_locked(&traced);
             self.ptrace.resume_signo.lock().insert(tid, signo);
             stop.signo = None;
             stop.siginfo = None;
@@ -1838,9 +1956,7 @@ impl ProcessData {
             stop.revision = stop.revision.wrapping_add(1);
             drop(stops);
             traced.remove(&tid);
-            if traced.is_empty() {
-                self.ptrace.traced_present.store(false, Ordering::Release);
-            }
+            self.ptrace.sync_trace_gates_locked(&traced);
             true
         };
         if detached {
@@ -1855,17 +1971,10 @@ impl ProcessData {
     /// its per-thread runtime state under `traced_threads -> stops` so a
     /// concurrent attach cannot race with cleanup.
     pub(crate) fn remove_ptraced_thread(&self, target: &Arc<PidIdentity>) {
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
-        let has_saved_ss = self.ptrace.ss_saved_insn_present.load(Ordering::Acquire);
-        #[cfg(not(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        )))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        let has_saved_ss = self.ptrace.ss_saved_insn_present.load(Ordering::Acquire)
+            || self.ptrace.xol_steps_present.load(Ordering::Acquire);
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
         let has_saved_ss = false;
         if !self.ptrace.traced_present.load(Ordering::Acquire)
             && !self.ptrace.stops_present.load(Ordering::Acquire)
@@ -1881,9 +1990,7 @@ impl ProcessData {
                 .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target));
             if removed_rel {
                 traced.remove(&tid);
-                if traced.is_empty() {
-                    self.ptrace.traced_present.store(false, Ordering::Release);
-                }
+                self.ptrace.sync_trace_gates_locked(&traced);
             }
             if removed_rel || !traced.contains_key(&tid) {
                 (self.ptrace.clear_tid_runtime_state(tid), true)
@@ -1919,9 +2026,7 @@ impl ProcessData {
                 woke |= self.ptrace.clear_tid_runtime_state(tid);
                 traced.remove(&tid);
             }
-            if traced.is_empty() {
-                self.ptrace.traced_present.store(false, Ordering::Release);
-            }
+            self.ptrace.sync_trace_gates_locked(&traced);
             (woke, tids)
         };
         self.cancel_ptrace_singlestep_breakpoints_for(&tids);
@@ -1951,6 +2056,7 @@ impl ProcessData {
                     && rel.relation_id == expected_relation
                 {
                     rel.trace_mode = PtraceThreadTraceMode::None;
+                    self.ptrace.sync_trace_gates_locked(&traced);
                 }
                 (self.ptrace.clear_tid_runtime_state(tid), true)
             } else {
@@ -2260,6 +2366,7 @@ impl ProcessData {
             for rel in traced.values_mut() {
                 rel.trace_mode = PtraceThreadTraceMode::None;
             }
+            self.ptrace.sync_trace_gates_locked(&traced);
             let mut stops = self.ptrace.stops.lock();
             stops.clear();
             self.ptrace.stops_present.store(false, Ordering::Release);
@@ -2289,6 +2396,7 @@ impl ProcessData {
 
     /// Checks whether the current thread has a pending per-thread single-step
     /// request, using `traced_present` as a lock-free untraced fast path.
+    #[inline]
     pub(crate) fn singlestep_if_active(
         &self,
         resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
@@ -2299,7 +2407,7 @@ impl ProcessData {
     /// Clears a pending single-step request for one exact thread identity
     /// without affecting any sibling thread or any non-singlestep mode.
     pub(crate) fn clear_ptrace_singlestep_for(&self, target: &Arc<PidIdentity>) {
-        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+        if !self.ptrace.singlestep_present.load(Ordering::Acquire) {
             return;
         }
         let tid = TidNumber::from(target.root_number());
@@ -2309,15 +2417,18 @@ impl ProcessData {
             && rel.trace_mode == PtraceThreadTraceMode::Singlestep
         {
             rel.trace_mode = PtraceThreadTraceMode::None;
+            self.ptrace.sync_trace_gates_locked(&traced);
         }
     }
 
     /// Returns the next syscall boundary at which `target` must stop.
+    #[cfg(axtest)]
+    #[inline]
     pub(crate) fn ptrace_syscall_trace_state_for(
         &self,
         target: &Arc<PidIdentity>,
     ) -> SyscallTraceState {
-        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+        if !self.ptrace.syscall_trace_present.load(Ordering::Acquire) {
             return SyscallTraceState::None;
         }
         let tid = TidNumber::from(target.root_number());
@@ -2366,78 +2477,75 @@ impl ProcessData {
     ///
     /// A true result selects the per-TID map lookup; it does not imply that
     /// the current thread owns the event.
+    #[inline]
     pub fn has_ptrace_pending_event(&self) -> bool {
         self.ptrace.pending_events.present()
     }
 
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64"
-    ))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn has_any_ptrace_ss_saved_insn(&self) -> bool {
         self.ptrace.ss_saved_insn_present.load(Ordering::Acquire)
     }
 
-    /// Runs `f` with exclusive access to `ss_saved_insn`, keeping
-    /// `ss_saved_insn_present` synchronized with map emptiness.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn has_any_ptrace_xol_step(&self) -> bool {
+        self.ptrace.xol_steps_present.load(Ordering::Acquire)
+    }
+
+    /// Runs `f` with exclusive access to the software single-step breakpoint
+    /// table and XOL state, keeping fast-path presence flags synchronized.
     ///
     /// Callers modifying instruction memory MUST already hold the process
     /// `aspace` lock so lock order stays strictly `aspace -> ss_saved_insn`
     /// and never hold `ss_saved_insn` across `aspace` I/O.
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64"
-    ))]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn with_ptrace_singlestep_table<R>(
+        &self,
+        f: impl FnOnce(&mut PtraceSinglestepTable) -> R,
+    ) -> R {
+        let mut table = self.ptrace.ss_saved_insn.lock();
+        let result = f(&mut table);
+        self.ptrace
+            .ss_saved_insn_present
+            .store(!table.breakpoints.is_empty(), Ordering::Release);
+        self.ptrace
+            .xol_steps_present
+            .store(!table.xol_steps.is_empty(), Ordering::Release);
+        result
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub(crate) fn with_ptrace_ss_saved_insns<R>(
         &self,
         f: impl FnOnce(&mut BTreeMap<TidNumber, PtraceSinglestepBreakpoint>) -> R,
     ) -> R {
-        let mut saved_insns = self.ptrace.ss_saved_insn.lock();
-        let result = f(&mut saved_insns);
-        self.ptrace
-            .ss_saved_insn_present
-            .store(!saved_insns.is_empty(), Ordering::Release);
-        result
+        self.with_ptrace_singlestep_table(|table| f(&mut table.breakpoints))
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub(crate) fn take_ptrace_xol_step(&self, tid: TidNumber) -> Option<PtraceXolStep> {
+        if !self.has_any_ptrace_xol_step() {
+            return None;
+        }
+        self.with_ptrace_singlestep_table(|table| table.release_xol_step(tid))
     }
 
     fn cancel_ptrace_singlestep_breakpoint_for(&self, tid: TidNumber) {
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::syscall::ptrace_cancel_singlestep_breakpoint(self, tid);
-        #[cfg(not(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        )))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
         let _ = tid;
     }
 
     fn cancel_ptrace_singlestep_breakpoints_for(&self, tids: &[TidNumber]) {
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::syscall::ptrace_cancel_singlestep_breakpoints(self, tids);
-        #[cfg(not(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        )))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
         let _ = tids;
     }
 
     fn cancel_all_ptrace_singlestep_breakpoints(&self) {
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         crate::syscall::ptrace_cancel_all_singlestep_breakpoints(self);
     }
 
@@ -2569,11 +2677,7 @@ mod tests {
             assert_pi_mutex(&state.resume_signo);
             assert_pi_mutex(&state.resume_signal_bypass);
             assert_pi_mutex(&state.pending_events.events);
-            #[cfg(any(
-                target_arch = "riscv64",
-                target_arch = "aarch64",
-                target_arch = "loongarch64"
-            ))]
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
             assert_pi_mutex(&state.ss_saved_insn);
             assert_pi_mutex(&state.stop_fp_data);
         }
@@ -2714,16 +2818,19 @@ mod tests {
         assert!(!state.pending_events.present());
         assert!(!state.has_pending_event_for(tid));
         assert!(!state.has_pending_syscall_event_for(tid));
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
-        assert!(
-            !state
-                .ss_saved_insn_present
-                .load(core::sync::atomic::Ordering::Acquire)
-        );
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            assert!(
+                !state
+                    .ss_saved_insn_present
+                    .load(core::sync::atomic::Ordering::Acquire)
+            );
+            assert!(
+                !state
+                    .xol_steps_present
+                    .load(core::sync::atomic::Ordering::Acquire)
+            );
+        }
     }
 }
 
@@ -3511,16 +3618,22 @@ mod axtests {
         assert!(!data.is_thread_ptraced(&worker_id));
         assert!(!data.is_thread_ptraced_by(&worker_id, &tracer_id));
         assert!(data.ptrace_tracer_for_thread(&worker_id).is_none());
+        // Merely attaching a sibling must keep per-mode fast-path gates false
+        // so untraced siblings and PTRACE_CONT tracees take zero mutex locks.
         assert!(
             data.ptrace
-                .syscall_trace_if_active(|| (worker_tid, worker_id.clone()))
+                .syscall_trace_if_active(|| {
+                    panic!("unarmed syscall trace gate must not resolve tid")
+                })
                 .is_none()
         );
         assert!(
-            data.ptrace
-                .syscall_trace_if_active(|| (leader_tid, leader_id.clone()))
-                .is_some()
+            data.singlestep_if_active(|| {
+                panic!("unarmed singlestep gate must not resolve tid")
+            })
+            .is_none()
         );
+        assert!(data.has_any_ptraced_thread());
 
         // 2. Inherited tracing atomically registers child_id and publishes its initial stop.
         let inheritance = data
@@ -3729,11 +3842,7 @@ mod axtests {
             None
         );
 
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         assert_shared_singlestep_breakpoints_on_mapped_code(
             &data,
             &leader_id,
@@ -3741,6 +3850,8 @@ mod axtests {
             &tracer_id,
             &uctx,
         );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_hardware_singlestep_thread_isolation(&data, leader_tid, worker_tid, &uctx);
 
         // Order 2 (swapped): resume B then A with SINGLESTEP; complete B first -> A stays active.
         let (ss_rel_a2, ss_rel_b2) = stop_both(&data);
@@ -3821,11 +3932,38 @@ mod axtests {
         other_tracer_tgid.release();
     }
 
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64"
-    ))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn assert_hardware_singlestep_thread_isolation(
+        data: &ProcessData,
+        leader_tid: TidNumber,
+        worker_tid: TidNumber,
+        base_uctx: &UserContext,
+    ) {
+        use crate::syscall::ptrace::ptrace_setup_singlestep;
+
+        let mut uctx_a = *base_uctx;
+        let mut uctx_b = *base_uctx;
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        assert!(uctx_a.has_interruptible_user_return_mode());
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(uctx_a.is_single_step_enabled());
+            assert!(!uctx_b.is_single_step_enabled());
+            assert_eq!(uctx_a.user_visible_spsr(), base_uctx.user_visible_spsr());
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_ne!(uctx_a.rflags & (1 << 8), 0);
+            assert_eq!(uctx_b.rflags & (1 << 8), 0);
+        }
+        assert!(uctx_a.clear_single_step_after_debug());
+        assert!(!uctx_a.clear_single_step_after_debug());
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        assert!(uctx_b.clear_single_step_after_debug());
+        assert!(!uctx_a.clear_single_step_after_debug());
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     fn assert_shared_singlestep_breakpoints_on_mapped_code(
         data: &ProcessData,
         leader_id: &Arc<PidIdentity>,
@@ -3841,26 +3979,17 @@ mod axtests {
             mm::{MappingOperation, MappingPermissions},
             sync::Mutex,
             syscall::ptrace::{
-                SINGLESTEP_BREAKPOINT_INSN, SINGLESTEP_BREAKPOINT_LEN,
-                ptrace_complete_singlestep_breakpoint_if_at_ip,
-                ptrace_complete_singlestep_breakpoint_if_at_ip_with, ptrace_setup_singlestep,
+                PtraceReturnPrep, PtraceXolReturnAction, SINGLESTEP_BREAKPOINT_INSN,
+                SINGLESTEP_BREAKPOINT_LEN, ptrace_complete_singlestep_breakpoint_if_at_ip,
+                ptrace_complete_singlestep_breakpoint_if_at_ip_with, ptrace_handle_xol_return,
+                ptrace_is_foreign_singlestep_breakpoint_at_ip, ptrace_prepare_return_to_user,
+                ptrace_setup_singlestep,
             },
             task::PtraceResumeMode,
         };
 
         fn assert_pi_mutex<T>(_: &Mutex<T>) {}
         assert_pi_mutex(&data.ptrace.ss_saved_insn);
-
-        #[cfg(target_arch = "aarch64")]
-        const STEP_INSN: u32 = 0xd503_201f; // NOP (next PC = pc + 4)
-        #[cfg(target_arch = "aarch64")]
-        const ORIG_TARGET_INSN: u32 = 0xd280_0020; // MOVZ X0, #1
-        #[cfg(target_arch = "aarch64")]
-        const ORIG_SLOT: usize = ORIG_TARGET_INSN as usize;
-        #[cfg(target_arch = "aarch64")]
-        const ALT_TARGET_INSN: u32 = 0xd280_0040; // MOVZ X0, #2
-        #[cfg(target_arch = "aarch64")]
-        const ALT_SLOT: usize = ALT_TARGET_INSN as usize;
 
         #[cfg(target_arch = "riscv64")]
         const STEP_INSN: u32 = 0x0000_0013; // 4-byte NOP (next PC = pc + 4)
@@ -3872,6 +4001,12 @@ mod axtests {
         const ALT_TARGET_INSN: u32 = 0x0020_0593; // ADDI a1, x0, 2 (distinct low 16 bits)
         #[cfg(target_arch = "riscv64")]
         const ALT_SLOT: usize = (ALT_TARGET_INSN as u16) as usize;
+        #[cfg(target_arch = "riscv64")]
+        const PCREL_TARGET_INSN: u32 = 0x0000_1517; // AUIPC a0, 1 (a0 = pc + 0x1000)
+        #[cfg(target_arch = "riscv64")]
+        const PCREL_SLOT: usize = (PCREL_TARGET_INSN as u16) as usize;
+        #[cfg(target_arch = "riscv64")]
+        const PCREL_DELTA: usize = 0x1000;
 
         #[cfg(target_arch = "loongarch64")]
         const STEP_INSN: u32 = 0x0340_0000; // NOP (next PC = pc + 4)
@@ -3883,6 +4018,12 @@ mod axtests {
         const ALT_TARGET_INSN: u32 = 0x0280_0804; // ADDI.W r4, r0, 2
         #[cfg(target_arch = "loongarch64")]
         const ALT_SLOT: usize = ALT_TARGET_INSN as usize;
+        #[cfg(target_arch = "loongarch64")]
+        const PCREL_TARGET_INSN: u32 = 0x1800_0084; // PCADDI r4, 4 (r4 = pc + 16)
+        #[cfg(target_arch = "loongarch64")]
+        const PCREL_SLOT: usize = PCREL_TARGET_INSN as usize;
+        #[cfg(target_arch = "loongarch64")]
+        const PCREL_DELTA: usize = 16;
 
         let leader_tid = TidNumber::from(leader_id.root_number());
         let worker_tid = TidNumber::from(worker_id.root_number());
@@ -3937,7 +4078,7 @@ mod axtests {
             aspace
                 .write(VirtAddr::from_usize(addr), &(slot as u16).to_ne_bytes())
                 .expect("write 16-bit slot");
-            #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+            #[cfg(target_arch = "loongarch64")]
             aspace
                 .write(VirtAddr::from_usize(addr), &(slot as u32).to_ne_bytes())
                 .expect("write 32-bit slot");
@@ -3953,7 +4094,7 @@ mod axtests {
                     .expect("read 16-bit slot");
                 usize::from(u16::from_ne_bytes(bytes))
             }
-            #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+            #[cfg(target_arch = "loongarch64")]
             {
                 let mut bytes = [0u8; core::mem::size_of::<u32>()];
                 aspace
@@ -4019,6 +4160,76 @@ mod axtests {
         assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
         assert!(data.has_any_ptrace_ss_saved_insn());
 
+        // With B still frozen armed at target_x, resuming A with PTRACE_CONT
+        // must step A over B's temporary breakpoint out-of-line without
+        // removing B's breakpoint or delivering a duplicate SIGTRAP.
+        assert!(ptrace_is_foreign_singlestep_breakpoint_at_ip(
+            data, leader_tid, &uctx_a
+        ));
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, leader_id, leader_tid, &mut uctx_a, false),
+            PtraceReturnPrep::XolArmed
+        );
+        let xol_slot_va = uctx_a.ip();
+        assert_ne!(xol_slot_va, target_x);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        {
+            let aspace = data.pin_aspace().expect("test aspace");
+            let aspace = aspace.lock();
+            let mut copied = [0u8; 4];
+            aspace
+                .read(VirtAddr::from_usize(xol_slot_va), &mut copied)
+                .expect("read XOL slot original insn");
+            assert_eq!(u32::from_ne_bytes(copied), ORIG_TARGET_INSN);
+        }
+        assert_eq!(read_slot(xol_slot_va + 4), SINGLESTEP_BREAKPOINT_INSN);
+        uctx_a.set_ip(xol_slot_va + 4);
+        assert_eq!(
+            ptrace_handle_xol_return(
+                data,
+                leader_id,
+                leader_tid,
+                &mut uctx_a,
+                ax_cpu::user::ExceptionKind::Breakpoint,
+                false,
+            ),
+            PtraceXolReturnAction::Continue
+        );
+        assert_eq!(uctx_a.ip(), target_x + 4);
+        assert!(!data.has_any_ptrace_xol_step());
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        // Resuming A at target_x with another PTRACE_SINGLESTEP while B stays
+        // armed must step A once via XOL and produce exactly one stop at X+4.
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_a.set_ip(target_x);
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, leader_id, leader_tid, &mut uctx_a, true),
+            PtraceReturnPrep::XolArmed
+        );
+        let xol_step_va = uctx_a.ip();
+        assert_ne!(xol_step_va, target_x);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+        uctx_a.set_ip(xol_step_va + 4);
+        assert_eq!(
+            ptrace_handle_xol_return(
+                data,
+                leader_id,
+                leader_tid,
+                &mut uctx_a,
+                ax_cpu::user::ExceptionKind::Breakpoint,
+                false,
+            ),
+            PtraceXolReturnAction::SingleStepStop
+        );
+        assert_eq!(uctx_a.ip(), target_x + 4);
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+        assert!(!data.has_any_ptrace_xol_step());
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
         uctx_b.set_ip(target_x);
         assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
             data,
@@ -4059,6 +4270,30 @@ mod axtests {
         assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
         assert!(data.has_any_ptrace_ss_saved_insn());
 
+        // Order BA mirror: with A still frozen armed at target_x, resume B
+        // with PTRACE_CONT over a PC-relative instruction? First verify normal
+        // XOL CONT for B, then verify B's completion leaves A intact.
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, worker_id, worker_tid, &mut uctx_b, false),
+            PtraceReturnPrep::XolArmed
+        );
+        let b_xol_va = uctx_b.ip();
+        assert_ne!(b_xol_va, target_x);
+        uctx_b.set_ip(b_xol_va + 4);
+        assert_eq!(
+            ptrace_handle_xol_return(
+                data,
+                worker_id,
+                worker_tid,
+                &mut uctx_b,
+                ax_cpu::user::ExceptionKind::Breakpoint,
+                false,
+            ),
+            PtraceXolReturnAction::Continue
+        );
+        assert_eq!(uctx_b.ip(), target_x + 4);
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
         uctx_a.set_ip(target_x);
         assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
             data,
@@ -4090,8 +4325,61 @@ mod axtests {
         assert_eq!(read_slot(target_x), ORIG_SLOT);
         assert!(!data.has_any_ptrace_ss_saved_insn());
 
+        // PC-relative instruction at target_x with B frozen armed: resuming A
+        // with CONT or SINGLESTEP emulates the PC-relative instruction in place
+        // with the original PC, updating the destination register and PC while
+        // keeping B's temporary breakpoint armed.
+        write_u32(target_x, PCREL_TARGET_INSN);
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        resume_with(worker_id, PtraceResumeMode::Singlestep);
+        uctx_a = *base_uctx;
+        uctx_b = *base_uctx;
+        uctx_a.set_ip(pc);
+        uctx_b.set_ip(pc);
+        ptrace_setup_singlestep(data, leader_tid, &mut uctx_a);
+        ptrace_setup_singlestep(data, worker_tid, &mut uctx_b);
+        uctx_a.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            leader_id,
+            &mut uctx_a,
+        ));
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, leader_id, leader_tid, &mut uctx_a, false),
+            PtraceReturnPrep::NoForeignBreakpoint
+        );
+        assert_eq!(uctx_a.ip(), target_x + 4);
+        assert_eq!(uctx_a.arg0(), target_x.wrapping_add(PCREL_DELTA));
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        resume_with(leader_id, PtraceResumeMode::Singlestep);
+        uctx_a = *base_uctx;
+        uctx_a.set_ip(target_x);
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, leader_id, leader_tid, &mut uctx_a, true),
+            PtraceReturnPrep::EmulatedStepStop
+        );
+        assert_eq!(uctx_a.ip(), target_x + 4);
+        assert_eq!(uctx_a.arg0(), target_x.wrapping_add(PCREL_DELTA));
+        assert_eq!(
+            data.singlestep_if_active(|| (leader_tid, leader_id.clone())),
+            None
+        );
+        assert_eq!(read_slot(target_x), SINGLESTEP_BREAKPOINT_INSN);
+
+        uctx_b.set_ip(target_x);
+        assert!(ptrace_complete_singlestep_breakpoint_if_at_ip(
+            data,
+            worker_id,
+            &mut uctx_b,
+        ));
+        assert_eq!(read_slot(target_x), PCREL_SLOT);
+        assert!(!data.has_any_ptrace_ss_saved_insn());
+        write_u32(target_x, ORIG_TARGET_INSN);
+
         // Control: native BRK with no internal holder must neither acquire an
-        // internal occupancy nor be overwritten on breakpoint arrival.
+        // internal occupancy nor be overwritten on breakpoint arrival or
+        // treated as a foreign temporary breakpoint.
         resume_with(leader_id, PtraceResumeMode::Singlestep);
         let mut uctx_native = *base_uctx;
         uctx_native.set_ip(native_pc);
@@ -4100,6 +4388,15 @@ mod axtests {
         assert_eq!(read_slot(native_x), SINGLESTEP_BREAKPOINT_INSN);
 
         uctx_native.set_ip(native_x);
+        assert!(!ptrace_is_foreign_singlestep_breakpoint_at_ip(
+            data,
+            leader_tid,
+            &uctx_native,
+        ));
+        assert_eq!(
+            ptrace_prepare_return_to_user(data, leader_id, leader_tid, &mut uctx_native, false),
+            PtraceReturnPrep::NoForeignBreakpoint
+        );
         assert!(!ptrace_complete_singlestep_breakpoint_if_at_ip(
             data,
             leader_id,

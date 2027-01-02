@@ -722,11 +722,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         // Freeze all Linux-visible exit data in the generation-specific PID
         // identity. This is the sole Live -> Zombie state transition.
         let zombie_cred = thr.cred();
-        let ptrace_tracer = thr
-            .proc_data
-            .ptrace_tracer_for_thread(&task_identity)
-            .or_else(|| thr.proc_data.ptrace_any_tracer_identity());
-        thr.proc_data.remove_ptraced_thread(&task_identity);
         let is_clone_child = thr.proc_data.is_clone_child();
         let wait_parent_tid = thr.proc_data.wait_parent_tid();
         let (zombie_nice, leader_tid_lease) = thr.proc_data.take_retired_leader_for_zombie();
@@ -749,6 +744,16 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         // have quiesced, so this path cannot clear a root still in use.
         thr.proc_data.retire_mm_owner();
 
+        // Keep the exiting thread's ptrace relation live across `clear_proc_shm`
+        // and `retire_mm_owner` until AFTER `publish_zombie` atomically switches
+        // the PID identity from `Live` to `Zombie { ptrace_tracer }`. Removing it
+        // earlier leaves a window where a non-parent tracer calling `waitpid`
+        // observes neither a live ptraced thread nor a traced zombie (`ECHILD`).
+        let ptrace_tracer = thr
+            .proc_data
+            .ptrace_tracer_for_thread(&task_identity)
+            .or_else(|| thr.proc_data.ptrace_any_tracer_identity());
+
         publish_zombie(
             &thr.proc_data,
             ZombieSnapshot {
@@ -764,6 +769,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             },
         )
         .expect("last process thread must own one live PID identity");
+        thr.proc_data.remove_ptraced_thread(&task_identity);
         if let Some(parent) = process.parent()
             && let Some(parent_data) = parent.identity().live_data()
         {

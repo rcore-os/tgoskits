@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -139,7 +140,14 @@ static int check_running_and_sigstop_snapshot(void)
 {
     int ready[2] = { -1, -1 };
     int fd = -1;
+    uint32_t *in_spin = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (in_spin == MAP_FAILED) {
+        return fail("mmap shared running-check flag");
+    }
+    *in_spin = 0;
     if (pipe(ready) < 0) {
+        munmap(in_spin, 4096);
         return fail("create running-check pipe");
     }
 
@@ -151,6 +159,9 @@ static int check_running_and_sigstop_snapshot(void)
             _exit(1);
         }
         close_fd(&ready[1]);
+        /* Publish spin entry strictly AFTER the last syscall returns so even
+         * on UP (-smp 1) SIGSTOP never catches the child mid-SYS_close. */
+        __atomic_store_n(in_spin, 1U, __ATOMIC_RELEASE);
         for (;;) {
             __asm__ volatile("" ::: "memory");
         }
@@ -158,6 +169,7 @@ static int check_running_and_sigstop_snapshot(void)
     close_fd(&ready[1]);
     if (spinner < 0) {
         close_pipe(ready);
+        munmap(in_spin, 4096);
         return fail("fork running target");
     }
 
@@ -168,6 +180,16 @@ static int check_running_and_sigstop_snapshot(void)
         goto cleanup;
     }
     close_fd(&ready[0]);
+    {
+        int64_t spin_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+        while (__atomic_load_n(in_spin, __ATOMIC_ACQUIRE) == 0U) {
+            if (monotonic_ms() >= spin_deadline) {
+                fail("wait running target enter user spin loop");
+                goto cleanup;
+            }
+            usleep(1000);
+        }
+    }
 
     char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/syscall", (long)spinner);
@@ -241,6 +263,7 @@ cleanup:
     if (kill_and_reap(spinner, &status) != 0) {
         result = fail("reap running target");
     }
+    munmap(in_spin, 4096);
     return result;
 }
 

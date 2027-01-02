@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -648,6 +649,565 @@ cleanup:
     return result;
 }
 
+
+struct shared_pc_args {
+    int pipe_fd;
+    int pad;
+    int pid;
+    int tid;
+    unsigned char *buf;
+    uint64_t out_val;
+};
+
+_Static_assert(offsetof(struct shared_pc_args, pipe_fd) == 0, "pipe_fd offset");
+_Static_assert(offsetof(struct shared_pc_args, pid) == 8, "pid offset");
+_Static_assert(offsetof(struct shared_pc_args, tid) == 12, "tid offset");
+_Static_assert(offsetof(struct shared_pc_args, buf) == 16, "buf offset");
+_Static_assert(offsetof(struct shared_pc_args, out_val) == 24, "out_val offset");
+_Static_assert(SIGSTOP == 19, "SIGSTOP == 19");
+_Static_assert(SIGUSR2 == 12, "SIGUSR2 == 12");
+
+#if defined(__x86_64__)
+_Static_assert(SYS_read == 0, "x86_64 SYS_read");
+_Static_assert(SYS_exit == 60, "x86_64 SYS_exit");
+_Static_assert(SYS_tgkill == 234, "x86_64 SYS_tgkill");
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl shared_pc_thread_b_fn\n"
+    "shared_pc_thread_b_fn:\n"
+    "    movq %rdi, %rbx\n"
+    "    xorq %r12, %r12\n"
+    "    movl 8(%rbx), %edi\n"
+    "    movl 12(%rbx), %esi\n"
+    "    movl $19, %edx\n"
+    "    movl $234, %eax\n"
+    "    syscall\n"
+    "    movl 0(%rbx), %edi\n"
+    "    movq 16(%rbx), %rsi\n"
+    "    movl $1, %edx\n"
+    "    xorl %r10d, %r10d\n"
+    "    xorl %r8d, %r8d\n"
+    "    xorl %r9d, %r9d\n"
+    "    xorl %eax, %eax\n"
+    ".globl shared_pc_b_syscall\n"
+    "shared_pc_b_syscall:\n"
+    "    syscall\n"
+    ".globl shared_pc_target_x\n"
+    "shared_pc_target_x:\n"
+    "    addq $0x42, %r12\n"
+    ".globl shared_pc_after_x\n"
+    "shared_pc_after_x:\n"
+    "    addq $0x10, %r12\n"
+    "    movq %r12, 24(%rbx)\n"
+    "    movl 8(%rbx), %edi\n"
+    "    movl 12(%rbx), %esi\n"
+    "    movl $12, %edx\n"
+    "    movl $234, %eax\n"
+    "    syscall\n"
+    "    xorl %edi, %edi\n"
+    "    movl $60, %eax\n"
+    "    syscall\n"
+    ".globl shared_pc_thread_a_fn\n"
+    "shared_pc_thread_a_fn:\n"
+    "    movq %rdi, %rbx\n"
+    "    xorq %r12, %r12\n"
+    "    movl 8(%rbx), %edi\n"
+    "    movl 12(%rbx), %esi\n"
+    "    movl $19, %edx\n"
+    "    movl $234, %eax\n"
+    "    syscall\n"
+    ".globl shared_pc_a_jump\n"
+    "shared_pc_a_jump:\n"
+    "    jmp shared_pc_target_x\n"
+);
+#elif defined(__aarch64__)
+_Static_assert(SYS_read == 63, "aarch64 SYS_read");
+_Static_assert(SYS_exit == 93, "aarch64 SYS_exit");
+_Static_assert(SYS_tgkill == 131, "aarch64 SYS_tgkill");
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl shared_pc_thread_b_fn\n"
+    "shared_pc_thread_b_fn:\n"
+    "    mov x20, x0\n"
+    "    mov x19, #0\n"
+    "    ldr w0, [x20, #8]\n"
+    "    ldr w1, [x20, #12]\n"
+    "    mov w2, #19\n"
+    "    mov x8, #131\n"
+    "    svc #0\n"
+    "    ldr w0, [x20, #0]\n"
+    "    ldr x1, [x20, #16]\n"
+    "    mov x2, #1\n"
+    "    mov x3, #0\n"
+    "    mov x4, #0\n"
+    "    mov x5, #0\n"
+    "    mov x8, #63\n"
+    ".globl shared_pc_b_syscall\n"
+    "shared_pc_b_syscall:\n"
+    "    svc #0\n"
+    ".globl shared_pc_target_x\n"
+    "shared_pc_target_x:\n"
+    "    add x19, x19, #0x42\n"
+    ".globl shared_pc_after_x\n"
+    "shared_pc_after_x:\n"
+    "    add x19, x19, #0x10\n"
+    "    str x19, [x20, #24]\n"
+    "    ldr w0, [x20, #8]\n"
+    "    ldr w1, [x20, #12]\n"
+    "    mov w2, #12\n"
+    "    mov x8, #131\n"
+    "    svc #0\n"
+    "    mov x0, #0\n"
+    "    mov x8, #93\n"
+    "    svc #0\n"
+    ".globl shared_pc_thread_a_fn\n"
+    "shared_pc_thread_a_fn:\n"
+    "    mov x20, x0\n"
+    "    mov x19, #0\n"
+    "    ldr w0, [x20, #8]\n"
+    "    ldr w1, [x20, #12]\n"
+    "    mov w2, #19\n"
+    "    mov x8, #131\n"
+    "    svc #0\n"
+    ".globl shared_pc_a_jump\n"
+    "shared_pc_a_jump:\n"
+    "    b shared_pc_target_x\n"
+);
+#elif defined(__riscv)
+_Static_assert(SYS_read == 63, "riscv64 SYS_read");
+_Static_assert(SYS_exit == 93, "riscv64 SYS_exit");
+_Static_assert(SYS_tgkill == 131, "riscv64 SYS_tgkill");
+__asm__(
+    ".text\n"
+    ".option push\n"
+    ".option norvc\n"
+    ".p2align 4\n"
+    ".globl shared_pc_thread_b_fn\n"
+    "shared_pc_thread_b_fn:\n"
+    "    mv s3, a0\n"
+    "    li s2, 0\n"
+    "    lw a0, 8(s3)\n"
+    "    lw a1, 12(s3)\n"
+    "    li a2, 19\n"
+    "    li a7, 131\n"
+    "    ecall\n"
+    "    lw a0, 0(s3)\n"
+    "    ld a1, 16(s3)\n"
+    "    li a2, 1\n"
+    "    li a3, 0\n"
+    "    li a4, 0\n"
+    "    li a5, 0\n"
+    "    li a7, 63\n"
+    ".globl shared_pc_b_syscall\n"
+    "shared_pc_b_syscall:\n"
+    "    ecall\n"
+    ".globl shared_pc_target_x\n"
+    "shared_pc_target_x:\n"
+    "    addi s2, s2, 0x42\n"
+    ".globl shared_pc_after_x\n"
+    "shared_pc_after_x:\n"
+    "    addi s2, s2, 0x10\n"
+    "    sd s2, 24(s3)\n"
+    "    lw a0, 8(s3)\n"
+    "    lw a1, 12(s3)\n"
+    "    li a2, 12\n"
+    "    li a7, 131\n"
+    "    ecall\n"
+    "    li a0, 0\n"
+    "    li a7, 93\n"
+    "    ecall\n"
+    ".globl shared_pc_thread_a_fn\n"
+    "shared_pc_thread_a_fn:\n"
+    "    mv s3, a0\n"
+    "    li s2, 0\n"
+    "    lw a0, 8(s3)\n"
+    "    lw a1, 12(s3)\n"
+    "    li a2, 19\n"
+    "    li a7, 131\n"
+    "    ecall\n"
+    ".globl shared_pc_a_jump\n"
+    "shared_pc_a_jump:\n"
+    "    j shared_pc_target_x\n"
+    ".option pop\n"
+);
+#elif defined(__loongarch__)
+_Static_assert(SYS_read == 63, "loongarch64 SYS_read");
+_Static_assert(SYS_exit == 93, "loongarch64 SYS_exit");
+_Static_assert(SYS_tgkill == 131, "loongarch64 SYS_tgkill");
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl shared_pc_thread_b_fn\n"
+    "shared_pc_thread_b_fn:\n"
+    "    move $s3, $a0\n"
+    "    move $s2, $zero\n"
+    "    ld.w $a0, $s3, 8\n"
+    "    ld.w $a1, $s3, 12\n"
+    "    addi.w $a2, $zero, 19\n"
+    "    addi.w $a7, $zero, 131\n"
+    "    syscall 0\n"
+    "    ld.w $a0, $s3, 0\n"
+    "    ld.d $a1, $s3, 16\n"
+    "    addi.d $a2, $zero, 1\n"
+    "    move $a3, $zero\n"
+    "    move $a4, $zero\n"
+    "    move $a5, $zero\n"
+    "    addi.w $a7, $zero, 63\n"
+    ".globl shared_pc_b_syscall\n"
+    "shared_pc_b_syscall:\n"
+    "    syscall 0\n"
+    ".globl shared_pc_target_x\n"
+    "shared_pc_target_x:\n"
+    "    addi.d $s2, $s2, 0x42\n"
+    ".globl shared_pc_after_x\n"
+    "shared_pc_after_x:\n"
+    "    addi.d $s2, $s2, 0x10\n"
+    "    st.d $s2, $s3, 24\n"
+    "    ld.w $a0, $s3, 8\n"
+    "    ld.w $a1, $s3, 12\n"
+    "    addi.w $a2, $zero, 12\n"
+    "    addi.w $a7, $zero, 131\n"
+    "    syscall 0\n"
+    "    move $a0, $zero\n"
+    "    addi.w $a7, $zero, 93\n"
+    "    syscall 0\n"
+    ".globl shared_pc_thread_a_fn\n"
+    "shared_pc_thread_a_fn:\n"
+    "    move $s3, $a0\n"
+    "    move $s2, $zero\n"
+    "    ld.w $a0, $s3, 8\n"
+    "    ld.w $a1, $s3, 12\n"
+    "    addi.w $a2, $zero, 19\n"
+    "    addi.w $a7, $zero, 131\n"
+    "    syscall 0\n"
+    ".globl shared_pc_a_jump\n"
+    "shared_pc_a_jump:\n"
+    "    b shared_pc_target_x\n"
+);
+#endif
+
+extern void shared_pc_thread_b_fn(struct shared_pc_args *args) __attribute__((noreturn));
+extern void shared_pc_thread_a_fn(struct shared_pc_args *args) __attribute__((noreturn));
+extern const char shared_pc_b_syscall[];
+extern const char shared_pc_target_x[];
+extern const char shared_pc_after_x[];
+extern const char shared_pc_a_jump[];
+
+static struct shared_pc_args g_shared_args_a;
+static struct shared_pc_args g_shared_args_b;
+static unsigned char g_shared_b_byte = 0;
+
+static void *shared_pc_worker_b_start(void *arg)
+{
+    struct shared_pc_args *a = (struct shared_pc_args *)arg;
+    a->pid = (int)getpid();
+    a->tid = (int)raw_gettid();
+    shared_pc_thread_b_fn(a);
+}
+
+static int step_thread_until_pc(pid_t tid, unsigned long target_pc, int max_steps,
+                                struct arch_user_regs *out_regs, int *unsupported_eio)
+{
+    int status = 0;
+    for (int i = 0; i < max_steps; ++i) {
+        if (get_prstatus_regs(tid, out_regs) != 0) {
+            return fail("GETREGSET while stepping to target PC");
+        }
+        if (regs_get_pc(out_regs) == target_pc) {
+            return 0;
+        }
+        if (ptrace(PTRACE_SINGLESTEP, tid, NULL, NULL) != 0) {
+            if (errno == EIO && unsupported_eio != NULL) {
+                *unsupported_eio = 1;
+                return 1;
+            }
+            return fail("PTRACE_SINGLESTEP toward target PC");
+        }
+        if (waitpid_bounded(tid, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+            !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+            printf("FAIL: expected SIGTRAP stepping tid=%d toward %#lx (status=%#x)\n",
+                   (int)tid, target_pc, status);
+            return 1;
+        }
+    }
+    if (get_prstatus_regs(tid, out_regs) == 0 && regs_get_pc(out_regs) == target_pc) {
+        return 0;
+    }
+    printf("FAIL: tid=%d did not reach target_pc=%#lx within %d steps (pc=%#lx)\n",
+           (int)tid, target_pc, max_steps, regs_get_pc(out_regs));
+    return 1;
+}
+
+/* Real-userspace multi-thread same-PC single-step test:
+ * 1. Thread B steps onto `SYS_read(pipe_b)` so on software-breakpoint arches B
+ *    plants a temporary breakpoint at `shared_pc_target_x` and blocks in kernel.
+ * 2. Thread A steps via `shared_pc_a_jump` onto `shared_pc_target_x` and stops
+ *    first while B remains stably blocked in `SYS_read`.
+ * 3. Resuming A with `PTRACE_SINGLESTEP` at `shared_pc_target_x` executes the
+ *    original instruction once (`val == 0x42`, `pc == shared_pc_after_x`).
+ * 4. Rewinding A to `shared_pc_target_x` (`val == 0`) and resuming A with
+ *    `PTRACE_CONT` executes `shared_pc_target_x` + `shared_pc_after_x` once
+ *    (`val == 0x52`, reaches `SIGUSR2`) with ZERO duplicate `SIGTRAP`.
+ * 5. Unblocking `pipe_b` lets B finish its step once at `shared_pc_target_x`
+ *    (`val == 0`), and `PTRACE_CONT(B)` reaches `SIGUSR2` (`val == 0x52`) with
+ *    the original instruction cleanly restored. */
+static int check_shared_pc_singlestep_cont_and_step(void)
+{
+    int result = 1;
+    int pipe_b[2] = { -1, -1 };
+    int fd_b_syscall = -1;
+    pid_t child = -1;
+    pid_t tid_b = -1;
+    int status = 0;
+    int unsupported_eio = 0;
+
+    if (pipe(pipe_b) < 0) {
+        return fail("create shared-pc pipe_b");
+    }
+    int pipe_b_rd = pipe_b[0];
+
+    child = fork();
+    if (child == 0) {
+        close_fd(&pipe_b[1]);
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0 || raise(SIGSTOP) != 0) {
+            _exit(40);
+        }
+        g_shared_b_byte = 0;
+        memset(&g_shared_args_a, 0, sizeof(g_shared_args_a));
+        memset(&g_shared_args_b, 0, sizeof(g_shared_args_b));
+        g_shared_args_b.pipe_fd = pipe_b_rd;
+        g_shared_args_b.buf = &g_shared_b_byte;
+
+        pthread_t th_b;
+        if (pthread_create(&th_b, NULL, shared_pc_worker_b_start, &g_shared_args_b) != 0) {
+            _exit(41);
+        }
+        g_shared_args_a.pid = (int)getpid();
+        g_shared_args_a.tid = (int)raw_gettid();
+        shared_pc_thread_a_fn(&g_shared_args_a);
+    }
+    close_fd(&pipe_b[0]);
+    if (child < 0) {
+        close_pipe(pipe_b);
+        return fail("fork shared-pc singlestep child");
+    }
+
+    if (waitpid_bounded(child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        printf("FAIL: expected shared-pc child initial SIGSTOP, status=%#x\n", status);
+        goto kill_child;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_TRACECLONE) != 0 ||
+        ptrace(PTRACE_CONT, child, NULL, NULL) != 0) {
+        fail("enable PTRACE_O_TRACECLONE on shared-pc child");
+        goto kill_child;
+    }
+    if (waitpid_bounded(child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || ((status >> 16) != PTRACE_EVENT_CLONE)) {
+        printf("FAIL: expected PTRACE_EVENT_CLONE from shared-pc child, status=%#x\n", status);
+        goto kill_child;
+    }
+    unsigned long tid_b_msg = 0;
+    if (ptrace(PTRACE_GETEVENTMSG, child, NULL, &tid_b_msg) != 0 || tid_b_msg == 0) {
+        fail("PTRACE_GETEVENTMSG for shared-pc thread B");
+        goto kill_child;
+    }
+    tid_b = (pid_t)tid_b_msg;
+
+    /* Release thread B from its inherited initial clone SIGSTOP, then let both
+     * threads stop deterministically at their explicit tgkill(SIGSTOP). */
+    if (waitpid_bounded(tid_b, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        printf("FAIL: expected thread B initial clone SIGSTOP, status=%#x\n", status);
+        goto kill_child;
+    }
+    if (ptrace(PTRACE_CONT, tid_b, NULL, NULL) != 0 ||
+        ptrace(PTRACE_CONT, child, NULL, NULL) != 0) {
+        fail("continue shared-pc threads to explicit SIGSTOP");
+        goto kill_child;
+    }
+    if (waitpid_bounded(tid_b, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        printf("FAIL: expected thread B explicit SIGSTOP, status=%#x\n", status);
+        goto kill_child;
+    }
+    if (waitpid_bounded(child, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        printf("FAIL: expected thread A explicit SIGSTOP, status=%#x\n", status);
+        goto kill_child;
+    }
+
+    const unsigned long pc_b_syscall = (unsigned long)(uintptr_t)shared_pc_b_syscall;
+    const unsigned long pc_target_x = (unsigned long)(uintptr_t)shared_pc_target_x;
+    const unsigned long pc_after_x = (unsigned long)(uintptr_t)shared_pc_after_x;
+    const unsigned long pc_a_jump = (unsigned long)(uintptr_t)shared_pc_a_jump;
+    struct arch_user_regs regs_a;
+    struct arch_user_regs regs_b;
+
+    /* Advance B to `shared_pc_b_syscall`, then issue one PTRACE_SINGLESTEP so B
+     * arms its temporary breakpoint at `shared_pc_target_x` and blocks inside
+     * `SYS_read(pipe_b_rd)`. */
+    if (step_thread_until_pc(tid_b, pc_b_syscall, 16, &regs_b, &unsupported_eio) != 0) {
+        if (unsupported_eio) {
+            puts("SKIP: PTRACE_SINGLESTEP unsupported (EIO) on this kernel/arch");
+            result = 0;
+        }
+        goto kill_child;
+    }
+    if (ptrace(PTRACE_SINGLESTEP, tid_b, NULL, NULL) != 0) {
+        fail("PTRACE_SINGLESTEP thread B into SYS_read");
+        goto kill_child;
+    }
+
+    char path_b[128];
+    snprintf(path_b, sizeof(path_b), "/proc/%d/task/%d/syscall", (int)child, (int)tid_b);
+    fd_b_syscall = open(path_b, O_RDONLY);
+    if (fd_b_syscall < 0) {
+        fail("open /proc/<pid>/task/<tid_b>/syscall");
+        goto kill_child;
+    }
+    char line[256];
+    if (wait_until_blocked_read(fd_b_syscall, pipe_b_rd, (unsigned long)(uintptr_t)&g_shared_b_byte,
+                                0UL, 0UL, 0UL, line, sizeof(line), NULL) != 0) {
+        printf("FAIL: thread B did not block in SYS_read while single-stepping (last=%s)\n", line);
+        goto kill_child;
+    }
+
+    /* Advance A to `shared_pc_a_jump` then step onto `shared_pc_target_x` while
+     * B stays frozen blocked in `SYS_read`. */
+    if (step_thread_until_pc(child, pc_a_jump, 8, &regs_a, NULL) != 0 ||
+        step_thread_until_pc(child, pc_target_x, 4, &regs_a, NULL) != 0) {
+        goto kill_child;
+    }
+    if (regs_get_step_val(&regs_a) != 0) {
+        printf("FAIL: thread A step_val before target_x expected 0, got %#lx\n",
+               regs_get_step_val(&regs_a));
+        goto kill_child;
+    }
+
+    /* Phase 1: PTRACE_SINGLESTEP(A) at `shared_pc_target_x` while B stays armed. */
+    if (ptrace(PTRACE_SINGLESTEP, child, NULL, NULL) != 0) {
+        fail("PTRACE_SINGLESTEP thread A at shared target_x");
+        goto kill_child;
+    }
+    if (waitpid_bounded(child, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+        printf("FAIL: expected SIGTRAP after stepping A at shared target_x, status=%#x\n", status);
+        goto kill_child;
+    }
+    if (get_prstatus_regs(child, &regs_a) != 0) {
+        fail("GETREGSET A after shared target_x singlestep");
+        goto kill_child;
+    }
+    if (regs_get_pc(&regs_a) != pc_after_x || regs_get_step_val(&regs_a) != 0x42UL) {
+        printf("FAIL: A singlestep at shared target_x bad state: pc=%#lx (want %#lx) val=%#lx (want 0x42)\n",
+               regs_get_pc(&regs_a), pc_after_x, regs_get_step_val(&regs_a));
+        goto kill_child;
+    }
+
+    /* Phase 2: Rewind A to `shared_pc_target_x` (val=0) and PTRACE_CONT(A) while
+     * B stays armed. A must execute `target_x` (+0x42) and `after_x` (+0x10)
+     * once and reach `SIGUSR2` with val == 0x52 and ZERO duplicate SIGTRAP. */
+    regs_set_pc(&regs_a, pc_target_x);
+    regs_set_step_val(&regs_a, 0UL);
+    if (set_prstatus_regs(child, &regs_a) != 0 ||
+        ptrace(PTRACE_CONT, child, NULL, NULL) != 0) {
+        fail("rewind and PTRACE_CONT thread A at shared target_x");
+        goto kill_child;
+    }
+    if (waitpid_bounded(child, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGUSR2) {
+        printf("FAIL: PTRACE_CONT(A) at shared target_x did not reach SIGUSR2 (status=%#x sig=%d)\n",
+               status, WIFSTOPPED(status) ? WSTOPSIG(status) : -1);
+        goto kill_child;
+    }
+    if (get_prstatus_regs(child, &regs_a) != 0 || regs_get_step_val(&regs_a) != 0x52UL) {
+        printf("FAIL: thread A post-CONT step_val=%#lx (want 0x52)\n", regs_get_step_val(&regs_a));
+        goto kill_child;
+    }
+
+    /* Phase 3: Unblock thread B. B must still complete its original single-step
+     * once at `shared_pc_target_x` (val == 0), and then `PTRACE_CONT(B)` must
+     * execute `target_x` + `after_x` cleanly (reaches `SIGUSR2`, val == 0x52,
+     * confirming original instruction restoration). */
+    if (write(pipe_b[1], "B", 1) != 1) {
+        fail("unblock thread B SYS_read");
+        goto kill_child;
+    }
+    if (waitpid_bounded(tid_b, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+        printf("FAIL: expected thread B single-step SIGTRAP after read unblock, status=%#x\n", status);
+        goto kill_child;
+    }
+    if (get_prstatus_regs(tid_b, &regs_b) != 0 ||
+        regs_get_pc(&regs_b) != pc_target_x || regs_get_step_val(&regs_b) != 0UL) {
+        printf("FAIL: thread B single-step stop bad state: pc=%#lx (want %#lx) val=%#lx (want 0)\n",
+               regs_get_pc(&regs_b), pc_target_x, regs_get_step_val(&regs_b));
+        goto kill_child;
+    }
+    if (ptrace(PTRACE_CONT, tid_b, NULL, NULL) != 0) {
+        fail("PTRACE_CONT thread B after completing step");
+        goto kill_child;
+    }
+    if (waitpid_bounded(tid_b, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGUSR2) {
+        printf("FAIL: PTRACE_CONT(B) after restore did not reach SIGUSR2 (status=%#x sig=%d)\n",
+               status, WIFSTOPPED(status) ? WSTOPSIG(status) : -1);
+        goto kill_child;
+    }
+    if (get_prstatus_regs(tid_b, &regs_b) != 0 || regs_get_step_val(&regs_b) != 0x52UL) {
+        printf("FAIL: thread B post-CONT step_val=%#lx (want 0x52)\n", regs_get_step_val(&regs_b));
+        goto kill_child;
+    }
+
+    /* Resume B then A without delivering SIGUSR2 so both exit cleanly with 0.
+     * On Linux a ptraced non-leader thread reaps via waitpid(__WALL); on
+     * Starry an exiting CLONE_THREAD sub-thread auto-reaps and returns ECHILD. */
+    if (ptrace(PTRACE_CONT, tid_b, NULL, NULL) != 0) {
+        fail("PTRACE_CONT thread B to exit");
+        goto kill_child;
+    }
+    {
+        int b_status = 0;
+        int b_rc = waitpid_bounded(tid_b, &b_status, __WALL, TEST_WAIT_TIMEOUT_MS);
+        if (b_rc == 0) {
+            if (!WIFEXITED(b_status) || WEXITSTATUS(b_status) != 0) {
+                printf("FAIL: thread B unexpected exit status=%#x\n", b_status);
+                goto kill_child;
+            }
+        } else if (errno != ECHILD) {
+            printf("FAIL: waiting for thread B exit failed (errno=%d)\n", errno);
+            goto kill_child;
+        }
+    }
+    tid_b = -1;
+    if (ptrace(PTRACE_CONT, child, NULL, NULL) != 0 ||
+        waitpid_bounded(child, &status, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("FAIL: thread A did not exit cleanly (status=%#x)\n", status);
+        goto kill_child;
+    }
+    child = -1;
+
+    puts("PASS: multi-thread shared-PC PTRACE_SINGLESTEP and PTRACE_CONT preserve original instruction and peer breakpoint");
+    result = 0;
+    goto cleanup;
+
+kill_child:
+    if (child > 0) {
+        kill_and_reap(child, NULL);
+    }
+    if (tid_b > 0) {
+        (void)waitpid_bounded(tid_b, NULL, __WALL, 500);
+    }
+cleanup:
+    close_fd(&fd_b_syscall);
+    close_pipe(pipe_b);
+    return result;
+}
+
 int run_ptrace_register_checks(void)
 {
     test_set_stage("5a:ptrace_regset_consistency");
@@ -660,6 +1220,10 @@ int run_ptrace_register_checks(void)
     }
     test_set_stage("5c:initial_ptrace_stop_resume_signal");
     if (check_initial_ptrace_stop_resume_signal() != 0) {
+        return 1;
+    }
+    test_set_stage("5d:shared_pc_singlestep_cont_and_step");
+    if (check_shared_pc_singlestep_cont_and_step() != 0) {
         return 1;
     }
     return 0;

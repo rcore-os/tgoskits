@@ -122,6 +122,27 @@ fn uprobe_target_task(opaque_id: i32) -> crate::task::UserTaskRef {
         .expect("uprobe target task exited while probe remained armed")
 }
 
+/// Maps one anonymous, populated, user-executable page for out-of-line
+/// single-stepping (shared by uprobes and ptrace software single-step XOL).
+pub(crate) fn map_user_exec_xol_page(
+    mm: &mut crate::mm::AddrSpace,
+    name: &'static str,
+) -> StarryResult<VirtAddr> {
+    let range = VirtAddrRange::new(mm.base(), mm.end());
+    let vaddr = mm
+        .find_free_area(mm.base(), PAGE_SIZE_4K, range, PAGE_SIZE_4K)
+        .ok_or(StarryError::NoMemory)?;
+    let backend = crate::mm::MappingOperation::new_alloc(vaddr, PAGE_SIZE_4K, name);
+    mm.map(
+        vaddr,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
+        true,
+        backend,
+    )?;
+    Ok(vaddr)
+}
+
 #[derive(Debug)]
 pub struct KernelKprobeOps;
 
@@ -231,19 +252,8 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
             return core::ptr::null_mut();
         };
         let mut mm = aspace.lock();
-        let range = VirtAddrRange::new(mm.base(), mm.end());
-        let vaddr = mm
-            .find_free_area(mm.base(), PAGE_SIZE_4K, range, PAGE_SIZE_4K)
-            .expect("uprobe: no free user va for exec memory");
-        let backend = crate::mm::MappingOperation::new_alloc(vaddr, PAGE_SIZE_4K, "uprobe-ols");
-        mm.map(
-            vaddr,
-            PAGE_SIZE_4K,
-            MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
-            true,
-            backend,
-        )
-        .expect("uprobe: map user exec memory failed");
+        let vaddr = map_user_exec_xol_page(&mut mm, "uprobe-ols")
+            .expect("uprobe: map user exec memory failed");
         let paddr = mm
             .translate(vaddr)
             .expect("uprobe: exec page not mapped after populate");

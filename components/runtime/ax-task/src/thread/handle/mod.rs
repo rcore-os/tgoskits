@@ -153,6 +153,16 @@ impl ThreadHandle {
         self.core.state()
     }
 
+    /// Returns the monotonic park-entry sequence counter for this thread.
+    ///
+    /// Incremented once each time the thread enters a blocking park (ordinary
+    /// wait or RT-lock wait) and never decrements, allowing lock-free
+    /// observers to verify that two `Blocked` observations belong to the same
+    /// park.
+    pub fn park_sequence(&self) -> u64 {
+        self.core.park_sequence()
+    }
+
     /// Creates a non-owning lifecycle observer.
     pub fn downgrade(&self) -> WeakThreadHandle {
         WeakThreadHandle {

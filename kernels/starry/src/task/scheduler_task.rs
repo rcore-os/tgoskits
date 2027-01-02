@@ -218,6 +218,11 @@ impl UserTaskRef {
         self.scheduler.state()
     }
 
+    /// Returns the monotonic park-entry sequence counter for this thread.
+    pub fn park_sequence(&self) -> u64 {
+        self.scheduler.park_sequence()
+    }
+
     /// Returns the last CPU selected for this task, if placement is known.
     pub fn assigned_cpu(&self) -> Option<usize> {
         self.scheduler

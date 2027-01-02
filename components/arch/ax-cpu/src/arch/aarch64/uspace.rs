@@ -18,6 +18,13 @@ use super::trap::{TrapKind, is_valid_page_fault};
 pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
 use crate::{arch::current::context::TrapFrame, trap::PageFaultFlags};
 
+/// ARMv8 `PSTATE.SS` / `SPSR_EL1.SS` (bit 21): Software Step active-not-pending.
+const SPSR_SS_BIT: u64 = 1 << 21;
+/// `MDSCR_EL1.SS` (bit 0): enables EL0 Software Step when `PSTATE.D == 0`.
+const MDSCR_SS_BIT: u64 = 1 << 0;
+/// `MDSCR_EL1.KDE` (bit 13): kernel debug enable (must stay clear in EL1).
+const MDSCR_KDE_BIT: u64 = 1 << 13;
+
 /// Context to enter user space.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
@@ -68,12 +75,13 @@ impl UserContext {
     pub fn prepare_clone_child_return_state(&mut self) {
         use aarch64_cpu::registers::SPSR_EL1;
 
-        self.tf.spsr = (self.tf.spsr
-            & !(SPSR_EL1::M.mask
-                | SPSR_EL1::D.mask
-                | SPSR_EL1::A.mask
-                | SPSR_EL1::I.mask
-                | SPSR_EL1::F.mask))
+        let mask = SPSR_EL1::M::EL0t.mask()
+            | SPSR_EL1::D::Masked.mask()
+            | SPSR_EL1::A::Masked.mask()
+            | SPSR_EL1::I::Unmasked.mask()
+            | SPSR_EL1::F::Masked.mask()
+            | SPSR_SS_BIT;
+        self.tf.spsr = (self.tf.spsr & !mask)
             | (SPSR_EL1::M::EL0t
                 + SPSR_EL1::D::Masked
                 + SPSR_EL1::A::Masked
@@ -82,12 +90,32 @@ impl UserContext {
                 .value;
     }
 
-    /// Clears any architecture single-step state after a debug exception.
+    /// Arms AArch64 EL0 hardware single-step for the next return to user space.
     ///
-    /// AArch64 user single-step is currently emulated by the Starry ptrace layer,
-    /// so there is no saved CPU flag to clear here.
+    /// Keeps `SPSR_EL1.D` masked at rest so `has_interruptible_user_return_mode`
+    /// remains strict; [`Self::run_unchecked`] unmasks `D` and arms `MDSCR_EL1.SS`
+    /// strictly across the `enter_user` transition.
+    pub const fn set_single_step(&mut self) {
+        self.tf.spsr |= SPSR_SS_BIT;
+    }
+
+    /// Returns whether EL0 hardware single-step is currently armed on this context.
+    pub const fn is_single_step_enabled(&self) -> bool {
+        (self.tf.spsr & SPSR_SS_BIT) != 0
+    }
+
+    /// Returns the user-visible `PSTATE`/`SPSR` image with internal single-step cleared.
+    pub const fn user_visible_spsr(&self) -> u64 {
+        self.tf.spsr & !SPSR_SS_BIT
+    }
+
+    /// Clears the AArch64 hardware single-step bit in the saved user context.
+    ///
+    /// Returns whether the single-step bit had been set.
     pub const fn clear_single_step_after_debug(&mut self) -> bool {
-        false
+        let was_set = (self.tf.spsr & SPSR_SS_BIT) != 0;
+        self.tf.spsr &= !SPSR_SS_BIT;
+        was_set
     }
 
     /// Returns the syscall instruction length in bytes.
@@ -156,7 +184,54 @@ impl UserContext {
             self.has_interruptible_user_return_mode(),
             "raw user entry requires an interruptible EL0 register image"
         );
+        let single_step = (self.tf.spsr & SPSR_SS_BIT) != 0;
+        if single_step {
+            use aarch64_cpu::registers::SPSR_EL1;
+            self.tf.spsr &= !SPSR_EL1::D::Masked.mask();
+            // SAFETY: Local IRQs are disabled across `enter_user`. Unlocking
+            // `OSLAR_EL1` and setting `MDSCR_EL1.SS=1` with `KDE=0` enables
+            // EL0 hardware single-step strictly for this `enter_user` call
+            // while keeping EL1 kernel execution non-stepped.
+            unsafe {
+                let mut mdscr: u64;
+                core::arch::asm!(
+                    "msr oslar_el1, xzr",
+                    "mrs {mdscr}, mdscr_el1",
+                    mdscr = out(reg) mdscr,
+                    options(nomem, nostack, preserves_flags),
+                );
+                let armed = (mdscr | MDSCR_SS_BIT) & !MDSCR_KDE_BIT;
+                core::arch::asm!(
+                    "msr mdscr_el1, {armed}",
+                    "isb",
+                    armed = in(reg) armed,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
         let kind = unsafe { enter_user(self) };
+        if single_step {
+            use aarch64_cpu::registers::SPSR_EL1;
+            // SAFETY: Disarm `MDSCR_EL1.SS` immediately while local IRQs are
+            // still disabled so no subsequent kernel path or scheduled thread
+            // inherits hardware single-step.
+            unsafe {
+                let mut mdscr: u64;
+                core::arch::asm!(
+                    "mrs {mdscr}, mdscr_el1",
+                    mdscr = out(reg) mdscr,
+                    options(nomem, nostack, preserves_flags),
+                );
+                let disarmed = mdscr & !MDSCR_SS_BIT;
+                core::arch::asm!(
+                    "msr mdscr_el1, {disarmed}",
+                    "isb",
+                    disarmed = in(reg) disarmed,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            self.tf.spsr = (self.tf.spsr & !SPSR_SS_BIT) | SPSR_EL1::D::Masked.value;
+        }
 
         let ret = match kind {
             TrapKind::Irq => {
@@ -271,6 +346,7 @@ impl ExceptionInfo {
             Some(ESR_EL1::EC::Value::Brk64) | Some(ESR_EL1::EC::Value::Bkpt32) => {
                 ExceptionKind::Breakpoint
             }
+            Some(ESR_EL1::EC::Value::SoftwareStepLowerEL) => ExceptionKind::Debug,
             Some(ESR_EL1::EC::Value::IllegalExecutionState) | Some(ESR_EL1::EC::Value::Unknown) => {
                 ExceptionKind::IllegalInstruction
             }

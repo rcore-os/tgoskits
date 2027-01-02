@@ -67,6 +67,21 @@ static inline void regs_set_retval(struct arch_user_regs *r, unsigned long v)
     r->rax = (uint64_t)v;
 }
 
+static inline void regs_set_pc(struct arch_user_regs *r, unsigned long v)
+{
+    r->rip = (uint64_t)v;
+}
+
+static inline unsigned long regs_get_step_val(const struct arch_user_regs *r)
+{
+    return (unsigned long)r->r12;
+}
+
+static inline void regs_set_step_val(struct arch_user_regs *r, unsigned long v)
+{
+    r->r12 = (uint64_t)v;
+}
+
 #elif defined(__aarch64__)
 struct arch_user_regs {
     uint64_t regs[31];
@@ -128,6 +143,21 @@ static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
 static inline void regs_set_retval(struct arch_user_regs *r, unsigned long v)
 {
     r->regs[0] = (uint64_t)v;
+}
+
+static inline void regs_set_pc(struct arch_user_regs *r, unsigned long v)
+{
+    r->pc = (uint64_t)v;
+}
+
+static inline unsigned long regs_get_step_val(const struct arch_user_regs *r)
+{
+    return (unsigned long)r->regs[19];
+}
+
+static inline void regs_set_step_val(struct arch_user_regs *r, unsigned long v)
+{
+    r->regs[19] = (uint64_t)v;
 }
 
 #elif defined(__riscv)
@@ -196,6 +226,21 @@ static inline void regs_set_retval(struct arch_user_regs *r, unsigned long v)
     r->a0 = v;
 }
 
+static inline void regs_set_pc(struct arch_user_regs *r, unsigned long v)
+{
+    r->pc = v;
+}
+
+static inline unsigned long regs_get_step_val(const struct arch_user_regs *r)
+{
+    return r->s2;
+}
+
+static inline void regs_set_step_val(struct arch_user_regs *r, unsigned long v)
+{
+    r->s2 = v;
+}
+
 #elif defined(__loongarch__)
 struct arch_user_regs {
     uint64_t regs[32];
@@ -258,6 +303,21 @@ static inline void regs_set_arg4(struct arch_user_regs *r, unsigned long v)
 static inline void regs_set_retval(struct arch_user_regs *r, unsigned long v)
 {
     r->regs[4] = (uint64_t)v;
+}
+
+static inline void regs_set_pc(struct arch_user_regs *r, unsigned long v)
+{
+    r->csr_era = (uint64_t)v;
+}
+
+static inline unsigned long regs_get_step_val(const struct arch_user_regs *r)
+{
+    return (unsigned long)r->regs[25];
+}
+
+static inline void regs_set_step_val(struct arch_user_regs *r, unsigned long v)
+{
+    r->regs[25] = (uint64_t)v;
 }
 
 #else
