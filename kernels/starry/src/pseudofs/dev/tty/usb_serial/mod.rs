@@ -333,16 +333,6 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.discard_tx_output()
     }
 
-    fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
-        let Some(new_baud) = new.baudrate() else {
-            return Ok(());
-        };
-        if old.baudrate() == Some(new_baud) {
-            return Ok(());
-        }
-        self.backend.set_baudrate(new_baud)
-    }
-
     fn update_termios(
         &self,
         old: &Termios2,
@@ -350,7 +340,6 @@ impl TtyWrite for UsbSerialWriter {
         drain: bool,
         publish: &mut dyn FnMut(),
     ) -> StarryResult<()> {
-        self.backend
-            .update_termios_tx(old, new, drain, publish, || self.termios_changed(old, new))
+        self.backend.update_termios_tx(old, new, drain, publish)
     }
 }

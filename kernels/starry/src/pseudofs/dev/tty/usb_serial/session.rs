@@ -84,7 +84,7 @@ impl TxFault {
 }
 
 impl UsbSerialBackendState {
-    pub(super) fn ensure_started(self: &Arc<Self>) -> StarryResult<()> {
+    pub(super) fn ensure_started_session(self: &Arc<Self>) -> StarryResult<Arc<UsbSerialSession>> {
         let session = self.ensure_session()?;
         let rx_to_spawn = {
             let mut state = self.session.lock();
@@ -105,7 +105,11 @@ impl UsbSerialBackendState {
         if let Some(rx_session) = rx_to_spawn {
             self.spawn_rx_worker(rx_session);
         }
-        Ok(())
+        Ok(session)
+    }
+
+    pub(super) fn ensure_started(self: &Arc<Self>) -> StarryResult<()> {
+        self.ensure_started_session().map(|_| ())
     }
 
     // Attach lazily so the tty can exist before the adapter is plugged in. A
@@ -141,29 +145,19 @@ impl UsbSerialBackendState {
         Ok(new_session)
     }
 
-    pub(super) fn is_session_active(&self, candidate: &Arc<UsbSerialSession>) -> bool {
+    pub(super) fn slot_is_active_session(
+        slot: &SessionSlot,
+        candidate: &Arc<UsbSerialSession>,
+    ) -> bool {
         matches!(
-            &self.session.lock().slot,
-            SessionSlot::Active(cur) if Arc::ptr_eq(cur, candidate)
+            slot,
+            SessionSlot::Active(cur)
+                if cur.generation == candidate.generation && Arc::ptr_eq(cur, candidate)
         )
     }
 
-    pub(super) fn set_baudrate(self: &Arc<Self>, baudrate: u32) -> StarryResult<()> {
-        if baudrate == 0 {
-            return Ok(());
-        }
-        let old = self.baudrate.swap(baudrate, Ordering::AcqRel);
-        if old == baudrate {
-            return Ok(());
-        }
-        let session = self.ensure_session()?;
-        if let Err(err) = session.ops.set_baud(baudrate) {
-            let fault = TxFault::from_starry(&err);
-            self.fail_session_tx(&session, fault);
-            self.baudrate.store(old, Ordering::Release);
-            return Err(fault.into_starry());
-        }
-        Ok(())
+    pub(super) fn is_session_active(&self, candidate: &Arc<UsbSerialSession>) -> bool {
+        Self::slot_is_active_session(&self.session.lock().slot, candidate)
     }
 
     /// Unified session fault/teardown entry for TX and control paths.

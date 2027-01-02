@@ -473,3 +473,181 @@ fn usb_barrier_write_waiting_on_write_lock_during_g1_disconnect_and_g2_reopen_er
 
     shutdown_rx_worker(&session2, &spawner);
 }
+
+/// Barrier 6: G1 `TCSETSW` baudrate update has paused TX and is waiting on
+/// `output_lock` while G1's `bulk_out` is in flight; G1's RX disconnects and
+/// G2 reopens before G1's `bulk_out` finishes. The stale G1 control request
+/// must fail with `Io`, leave `publish` uncalled and `G2.baud_updates()` empty,
+/// and let G2 write normally after `TxPauseGuard` drops.
+#[test]
+fn usb_barrier_g1_termios_update_does_not_leak_to_reopened_g2() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::pseudofs::dev::tty::terminal::termios::Termios2;
+
+    let session1 = FakeBlockingSession::new(true, []);
+    session1.set_rx_blocked(true);
+    let session2 = FakeBlockingSession::new(false, []);
+    session2.set_rx_blocked(true);
+
+    let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+    let spawner = StdThreadSpawner::with_rx();
+    let (_reader, writer, backend) =
+        new_test_usb_serial_pair(1024, provider.clone(), spawner.clone());
+
+    writer.open().unwrap();
+    let gen1 = backend.current_session_gen_for_test();
+    session1.wait_until_entered_bulk_in(1);
+    assert_eq!(provider.attach_calls(), 1);
+
+    assert_eq!(write_tty_output(&writer, None, b"G1_INFLIGHT").unwrap(), 11);
+    session1.wait_until_entered_bulk_out(1);
+
+    let old = Termios2::default_b115200();
+    let new = Termios2::default_with_baudrate(230_400);
+    let published = Arc::new(AtomicBool::new(false));
+    let published_bg = published.clone();
+    let w_reconf = writer.clone();
+    let reconf_thread = thread::spawn(move || {
+        w_reconf.update_termios(&old, &new, true, &mut || {
+            published_bg.store(true, Ordering::Release);
+        })
+    });
+
+    wait_until(
+        || !writer.poll_write(),
+        "G1 update_termios must pause new submissions before waiting on output_lock",
+    );
+
+    session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+    wait_until(
+        || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+        "G1 RX teardown must finish without waiting on G1 output_lock",
+    );
+
+    writer.open().unwrap();
+    let gen2 = backend.current_session_gen_for_test();
+    assert_ne!(gen2, gen1);
+    session2.wait_until_entered_bulk_in(1);
+    assert_eq!(provider.attach_calls(), 2);
+
+    session1.set_blocked(false);
+    let err = reconf_thread
+        .join()
+        .unwrap()
+        .expect_err("stale G1 update_termios must fail after G2 reopen");
+    assert!(matches!(err, StarryError::Io));
+    assert!(
+        !published.load(Ordering::Acquire),
+        "stale G1 update_termios must not publish termios onto G2"
+    );
+    assert!(session1.baud_updates().is_empty());
+    assert!(session2.baud_updates().is_empty());
+    assert_eq!(provider.attach_calls(), 2);
+
+    assert!(writer.poll_write());
+    assert_eq!(write_tty_output(&writer, None, b"G2_AFTER_STALE_TCSETS").unwrap(), 21);
+    session2.wait_until_sent_len(21);
+    writer.drain().unwrap();
+    assert_eq!(session2.sent(), b"G2_AFTER_STALE_TCSETS");
+
+    shutdown_rx_worker(&session2, &spawner);
+}
+
+/// Barrier 7: G1 `TCSETSW` baudrate update is waiting on `output_lock` when G1
+/// disconnects without any reopen. Once G1 releases `output_lock`, the stale
+/// control request must fail with `Io` and must NOT trigger a fresh `attach()`.
+#[test]
+fn usb_barrier_g1_termios_update_without_reopen_does_not_attach() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::pseudofs::dev::tty::terminal::termios::Termios2;
+
+    let session1 = FakeBlockingSession::new(true, []);
+    session1.set_rx_blocked(true);
+    let unused_session2 = FakeBlockingSession::new(false, []);
+    unused_session2.set_rx_blocked(true);
+
+    let provider = SequenceProvider::new([session1.clone(), unused_session2.clone()]);
+    let spawner = StdThreadSpawner::with_rx();
+    let (_reader, writer, backend) =
+        new_test_usb_serial_pair(1024, provider.clone(), spawner.clone());
+
+    writer.open().unwrap();
+    session1.wait_until_entered_bulk_in(1);
+    assert_eq!(provider.attach_calls(), 1);
+
+    assert_eq!(write_tty_output(&writer, None, b"G1_INFLIGHT").unwrap(), 11);
+    session1.wait_until_entered_bulk_out(1);
+
+    let old = Termios2::default_b115200();
+    let new = Termios2::default_with_baudrate(230_400);
+    let published = Arc::new(AtomicBool::new(false));
+    let published_bg = published.clone();
+    let w_reconf = writer.clone();
+    let reconf_thread = thread::spawn(move || {
+        w_reconf.update_termios(&old, &new, true, &mut || {
+            published_bg.store(true, Ordering::Release);
+        })
+    });
+
+    wait_until(
+        || !writer.poll_write(),
+        "G1 update_termios must pause new submissions before waiting on output_lock",
+    );
+
+    session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+    wait_until(
+        || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+        "G1 RX teardown must finish without waiting on G1 output_lock",
+    );
+
+    session1.set_blocked(false);
+    let err = reconf_thread
+        .join()
+        .unwrap()
+        .expect_err("stale G1 update_termios must fail after disconnect");
+    assert!(matches!(err, StarryError::Io));
+    assert!(!published.load(Ordering::Acquire));
+    assert_eq!(
+        provider.attach_calls(),
+        1,
+        "stale control request must never call attach() to re-open a new session"
+    );
+    assert!(session1.baud_updates().is_empty());
+    assert!(unused_session2.baud_updates().is_empty());
+}
+
+/// Failed hardware `set_baud` on G1 must not mutate the cached baudrate so a
+/// subsequent request for the same target baudrate on G2 still configures HW.
+#[test]
+fn usb_failed_set_baud_preserves_cache_for_subsequent_session() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use crate::pseudofs::dev::tty::terminal::termios::Termios2;
+
+    let session1 = FakeBlockingSession::new(false, []);
+    session1.set_baud_error(Some(VfsError::Io));
+    let session2 = FakeBlockingSession::new(false, []);
+    let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+    let (writer, _backend) = new_test_usb_serial_writer(512, provider, StdThreadSpawner::new());
+
+    writer.open().unwrap();
+    let old = Termios2::default_b115200();
+    let new = Termios2::default_with_baudrate(230_400);
+    let published = Arc::new(AtomicBool::new(false));
+    let err = writer
+        .update_termios(&old, &new, true, &mut || {
+            published.store(true, Ordering::Release);
+        })
+        .expect_err("failed set_baud must return Io");
+    assert!(matches!(err, StarryError::Io));
+    assert!(!published.load(Ordering::Acquire));
+    assert_eq!(session1.baud_updates(), alloc::vec![230_400]);
+
+    writer.open().unwrap();
+    writer
+        .update_termios(&old, &new, true, &mut || {
+            published.store(true, Ordering::Release);
+        })
+        .unwrap();
+    assert!(published.load(Ordering::Acquire));
+    assert_eq!(session2.baud_updates(), alloc::vec![230_400]);
+}

@@ -656,7 +656,7 @@ fn task_output_try_lock_contention_arms_wakeup_on_release() {
 
 #[test]
 fn task_output_write_room_only_poll_arms_wakeup_on_release() {
-    use axpoll::{IoEvents, Role};
+    use axpoll::{IoEvents, Query, Readiness, Role, Subscriptions};
 
     let (handle, _worker, _wire) = fixture();
     let output = handle.task_output();
@@ -664,6 +664,7 @@ fn task_output_write_room_only_poll_arms_wakeup_on_release() {
 
     assert!(output.write_room() > 0);
 
+    // Path 1: direct `write_room()` query after subscribing to `tx_source`.
     let try_guard = output.try_lock_tty_output().expect("unlocked initially");
     let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
     let waker = Arc::new(core::task::Waker::from(obs.clone()));
@@ -683,4 +684,30 @@ fn task_output_write_room_only_poll_arms_wakeup_on_release() {
         "releasing tty_output_lock must wake pure POLLOUT observers"
     );
     assert!(output.write_room() > 0);
+
+    // Path 2: register and query strictly through `Readiness::poll_ready`
+    // without calling `write_room` or `try_write` while the lock is held.
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    let poll_obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let poll_waker = Arc::new(core::task::Waker::from(poll_obs.clone()));
+    let mut subs = Subscriptions::default();
+    let mut query = Query::observe(IoEvents::OUT, Role::Shared, false, poll_waker, &mut subs);
+    let events = output.poll_ready(&mut query);
+    assert!(query.finish().is_ok());
+    assert!(
+        !events.contains(IoEvents::OUT),
+        "poll_ready must not report OUT while tty_output_lock is held"
+    );
+    assert!(
+        !poll_obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        poll_obs.0.load(Ordering::Acquire),
+        "releasing tty_output_lock must wake pure poll_ready observers"
+    );
+    let mut probe = Query::probe(IoEvents::OUT);
+    assert!(output.poll_ready(&mut probe).contains(IoEvents::OUT));
 }

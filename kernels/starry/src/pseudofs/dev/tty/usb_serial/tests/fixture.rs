@@ -181,6 +181,7 @@ struct BlockingUsbState {
     actions: VecDeque<BulkOutAction>,
     sent: Vec<u8>,
     baud_updates: Vec<u32>,
+    baud_error: Option<VfsError>,
     rx_blocked: bool,
     rx_calls: usize,
     rx_actions: VecDeque<BulkInAction>,
@@ -201,12 +202,17 @@ impl FakeBlockingSession {
                 actions: actions.into_iter().collect(),
                 sent: Vec::new(),
                 baud_updates: Vec::new(),
+                baud_error: None,
                 rx_blocked: false,
                 rx_calls: 0,
                 rx_actions: VecDeque::new(),
             }),
             cv: Condvar::new(),
         })
+    }
+
+    pub(super) fn set_baud_error(&self, err: Option<VfsError>) {
+        self.state.lock().unwrap().baud_error = err;
     }
 
     pub(super) fn push_rx_action(&self, action: BulkInAction) {
@@ -338,25 +344,36 @@ impl UsbSerialSessionOps for FakeBlockingSession {
     }
 
     fn set_baud(&self, baudrate: u32) -> StarryResult<()> {
-        self.state.lock().unwrap().baud_updates.push(baudrate);
+        let mut st = self.state.lock().unwrap();
+        st.baud_updates.push(baudrate);
+        if let Some(err) = st.baud_error {
+            return Err(StarryError::from(err));
+        }
         Ok(())
     }
 }
 
 pub(super) struct SequenceProvider {
     sessions: StdMutex<VecDeque<Arc<FakeBlockingSession>>>,
+    attach_calls: AtomicUsize,
 }
 
 impl SequenceProvider {
     pub(super) fn new(sessions: impl IntoIterator<Item = Arc<FakeBlockingSession>>) -> Arc<Self> {
         Arc::new(Self {
             sessions: StdMutex::new(sessions.into_iter().collect()),
+            attach_calls: AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn attach_calls(&self) -> usize {
+        self.attach_calls.load(Ordering::Acquire)
     }
 }
 
 impl UsbSerialPortProvider for SequenceProvider {
     fn attach(&self, _index: usize, _baudrate: u32) -> StarryResult<Arc<dyn UsbSerialSessionOps>> {
+        self.attach_calls.fetch_add(1, Ordering::AcqRel);
         self.sessions
             .lock()
             .unwrap()

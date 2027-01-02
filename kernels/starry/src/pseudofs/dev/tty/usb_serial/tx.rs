@@ -212,6 +212,7 @@ impl UsbSerialBackendState {
 
     fn pop_tx_chunk_for_active_session(
         &self,
+        expected_session: Option<&Arc<UsbSerialSession>>,
         buf: &mut [u8; USB_SERIAL_TX_CHUNK],
     ) -> PopTxOutcome {
         let state = self.session.lock();
@@ -220,7 +221,22 @@ impl UsbSerialBackendState {
             SessionSlot::Detached | SessionSlot::Closing { .. } => None,
         };
         let mut st = self.tx_queue.lock_irqsave();
-        if let Some(err) = st.fault_error() {
+        if let Some(expected) = expected_session {
+            if !Self::slot_is_active_session(&state.slot, expected) {
+                if st.session_gen == expected.generation
+                    && let Some(err) = st.fault_error()
+                {
+                    return PopTxOutcome::Faulted(err);
+                }
+                return PopTxOutcome::Faulted(StarryError::Io);
+            }
+            if let Some(err) = st.fault_error() {
+                return PopTxOutcome::Faulted(err);
+            }
+            if st.session_gen != expected.generation || !matches!(st.state, TxState::Ready) {
+                return PopTxOutcome::Faulted(StarryError::Io);
+            }
+        } else if let Some(err) = st.fault_error() {
             return PopTxOutcome::Faulted(err);
         }
         let Some(session) = current_session else {
@@ -247,14 +263,22 @@ impl UsbSerialBackendState {
     /// Queue space is published immediately after popping each chunk (before
     /// `bulk_out` blocks), and short transfers resume from the exact remaining
     /// `offset` without rolling back already-accepted user writes.
-    pub(super) fn drain_tx_queue_locked(self: &Arc<Self>) -> StarryResult<()> {
+    ///
+    /// Control callers pass `Some(session)` so draining fails with `Io` if the
+    /// captured session generation is replaced or detached; the background TX
+    /// worker passes `None` to keep normal handoff across reconnects.
+    pub(super) fn drain_tx_queue_locked(
+        self: &Arc<Self>,
+        expected_session: Option<&Arc<UsbSerialSession>>,
+    ) -> StarryResult<()> {
         let mut chunk = [0u8; USB_SERIAL_TX_CHUNK];
         loop {
-            let (session, len) = match self.pop_tx_chunk_for_active_session(&mut chunk) {
-                PopTxOutcome::Chunk { session, len } => (session, len),
-                PopTxOutcome::Empty => return Ok(()),
-                PopTxOutcome::Faulted(err) => return Err(err),
-            };
+            let (session, len) =
+                match self.pop_tx_chunk_for_active_session(expected_session, &mut chunk) {
+                    PopTxOutcome::Chunk { session, len } => (session, len),
+                    PopTxOutcome::Empty => return Ok(()),
+                    PopTxOutcome::Faulted(err) => return Err(err),
+                };
 
             // Popping freed FIFO space; notify waiting writers immediately
             // before entering synchronous `bulk_out`.
@@ -263,7 +287,11 @@ impl UsbSerialBackendState {
             let mut offset = 0usize;
             while offset < len {
                 if offset > 0 && !self.is_session_active(&session) {
-                    return Ok(());
+                    return if expected_session.is_some() {
+                        Err(StarryError::Io)
+                    } else {
+                        Ok(())
+                    };
                 }
                 let actual = match session.ops.bulk_out(&chunk[offset..len]) {
                     Ok(actual) => actual,
@@ -291,9 +319,12 @@ impl UsbSerialBackendState {
 
     pub(super) fn drain_tx(self: &Arc<Self>) -> StarryResult<()> {
         self.check_not_faulted()?;
-        self.ensure_started()?;
+        let session = self.ensure_started_session()?;
         let _guard = self.output_lock.lock();
-        self.drain_tx_queue_locked()
+        if !self.is_session_active(&session) {
+            return Err(StarryError::Io);
+        }
+        self.drain_tx_queue_locked(Some(&session))
     }
 
     pub(super) fn discard_tx_output(&self) -> StarryResult<()> {
@@ -315,19 +346,61 @@ impl UsbSerialBackendState {
         new: &Termios2,
         drain: bool,
         publish: &mut dyn FnMut(),
-        apply_termios: impl FnOnce() -> StarryResult<()>,
     ) -> StarryResult<()> {
-        let _ = (old, new);
         self.check_not_faulted()?;
-        self.ensure_started()?;
+        // Capture the active session generation before pausing TX or waiting on
+        // `output_lock` so a concurrent disconnect/reopen cannot apply stale
+        // control settings to a replacement session or trigger a fresh attach.
+        let session = self.ensure_started_session()?;
+        let target_baud = new
+            .baudrate()
+            .filter(|&baud| baud != 0 && old.baudrate() != Some(baud));
+
         let pause_guard = TxPauseGuard::new(self);
         let output_guard = self.output_lock.lock();
         let result = (|| -> StarryResult<()> {
-            if drain {
-                self.drain_tx_queue_locked()?;
+            if !self.is_session_active(&session) {
+                return Err(StarryError::Io);
             }
-            apply_termios()?;
-            publish();
+            if drain {
+                self.drain_tx_queue_locked(Some(&session))?;
+            }
+
+            let hw_baud = {
+                let state = self.session.lock();
+                if !Self::slot_is_active_session(&state.slot, &session) {
+                    return Err(StarryError::Io);
+                }
+                match target_baud {
+                    Some(new_baud) if self.baudrate.load(Ordering::Acquire) != new_baud => {
+                        Some(new_baud)
+                    }
+                    _ => {
+                        publish();
+                        return Ok(());
+                    }
+                }
+            };
+
+            if let Some(new_baud) = hw_baud {
+                // Execute synchronous hardware `set_baud` strictly on the
+                // captured session without holding `session` or queue locks.
+                if let Err(err) = session.ops.set_baud(new_baud) {
+                    let fault = TxFault::from_starry(&err);
+                    self.fail_session_tx(&session, fault);
+                    return Err(fault.into_starry());
+                }
+
+                // Re-verify session identity in a short critical section
+                // mutually exclusive with generation transitions before
+                // committing cached baudrate and publishing termios.
+                let state = self.session.lock();
+                if !Self::slot_is_active_session(&state.slot, &session) {
+                    return Err(StarryError::Io);
+                }
+                self.baudrate.store(new_baud, Ordering::Release);
+                publish();
+            }
             Ok(())
         })();
         drop(output_guard);
@@ -349,7 +422,7 @@ impl UsbSerialBackendState {
             loop {
                 let result = {
                     let _guard = backend.output_lock.lock();
-                    backend.drain_tx_queue_locked()
+                    backend.drain_tx_queue_locked(None)
                 };
                 if let Err(err) = result {
                     warn!(

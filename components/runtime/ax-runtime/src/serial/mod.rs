@@ -958,7 +958,7 @@ impl Readiness for SerialTaskOutput {
         );
         if !self.shared.started() {
             IoEvents::ERR | IoEvents::HUP
-        } else if self.shared.ingress.write_room() > 0 {
+        } else if self.write_room() > 0 {
             IoEvents::OUT
         } else {
             IoEvents::empty()
