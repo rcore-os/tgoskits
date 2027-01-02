@@ -88,8 +88,11 @@
     after = [ "multi-user.target" ];
     serviceConfig = {
       Type = "oneshot";
-      StandardOutput = "journal+console";
-      StandardError = "journal+console";
+      # Serial is the test protocol. journal+console drops evidence when
+      # journald cannot accept the service's stdout stream.
+      StandardOutput = "tty";
+      StandardError = "inherit";
+      TTYPath = "/dev/console";
     };
     path = [
       config.systemd.package

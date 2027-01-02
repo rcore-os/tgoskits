@@ -57,6 +57,8 @@ STARRY_NIXOS_PHASE=marker
 STARRY_NIXOS_SYSTEM_PASSED
 ```
 
+The marker and declared-assertion units write directly to `/dev/console`. Their records must be visible even if journald cannot accept a stream. This checks the stage-2 and service contracts below, not journal health; failures from other units remain visible in boot logs.
+
 The driver waits at most 300 seconds for terminal evidence and uses the same 300-second global timeout. A pass additionally requires no panic, fatal record, marker-unit failure, explicit `STARRY_NIXOS_SYSTEM_FAILED:` line, premature QEMU exit, or nonzero QEMU/test status.
 
 `service` continues after those markers until a structured `STARRY_NIXOS_ASSERT_*` block appears, then requires status 0, the expected command output, and clean poweroff. `service-fail` must return nonzero with `STARRY_NIXOS_PHASE_FAILED=guest-assertion` and the named failed expectation. `unsupported` must return nonzero immediately with `unsupported Starry nixosTest operation: succeed` and must not wait for `/dev/hvc0`.
