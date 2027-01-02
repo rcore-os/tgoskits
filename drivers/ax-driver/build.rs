@@ -1,5 +1,3 @@
-const VIRTIO_DEV_FEATURES: &[&str] = &["virtio-gpu", "virtio-input", "virtio-net", "virtio-socket"];
-
 #[path = "build_support/wifi.rs"]
 mod wifi;
 
@@ -34,13 +32,6 @@ fn main() {
     {
         enable_cfg_flag("pci_dma");
     }
-
-    let has_virtio_core = has_feature("virtio-core");
-    let has_virtio_dev = has_any_feature(VIRTIO_DEV_FEATURES);
-    if has_virtio_core || has_virtio_dev {
-        enable_cfg_flag("virtio_dev");
-    }
-    println!("cargo::rustc-check-cfg=cfg(virtio_dev)");
 }
 
 fn has_feature(feature: &str) -> bool {

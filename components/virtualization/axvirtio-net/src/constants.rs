@@ -40,11 +40,8 @@ pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
 /// Size of the legacy `virtio_net_hdr` without the trailing `num_buffers` field.
 pub const VIRTIO_NET_HDR_SIZE: usize = 10;
 
-/// Header size used by the workspace's modern `virtio-drivers` guest driver.
-///
-/// `virtio-drivers` 0.13.0 includes the trailing `num_buffers` field whenever
-/// `VIRTIO_F_VERSION_1` is negotiated, even without `VIRTIO_NET_F_MRG_RXBUF`.
-/// The device follows that guest-facing ABI until the driver is corrected.
+/// VirtIO 1.2 §5.1.6: the modern header includes `num_buffers` even
+/// when the driver does not negotiate `VIRTIO_NET_F_MRG_RXBUF`.
 pub const VIRTIO_NET_HDR_MODERN_SIZE: usize = 12;
 
 // --- Config space layout (relative to VIRTIO_MMIO_CONFIG_OFFSET = 0x100) ---

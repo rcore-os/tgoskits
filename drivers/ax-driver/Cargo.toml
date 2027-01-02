@@ -25,7 +25,7 @@ net = ["dep:ax-sync", "dep:rd-net"]
 audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
 sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/mutex"]
-virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/mutex"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
 display = ["dep:ax-sync", "dep:simple-display", "dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
@@ -35,15 +35,14 @@ vsock = ["dep:rdif-vsock"]
 rtc = []
 pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 
-virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
-virtio = ["virtio-core"]
-virtio-blk = ["block", "virtio", "dep:bitflags", "dep:ax-virtio-queue"]
-virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy", "dep:ax-virtio-queue"]
+virtio = ["dep:ax-virtio-transport"]
+virtio-blk = ["block", "virtio", "dep:ax-virtio-blk"]
+virtio-net = ["net", "virtio", "pci", "dep:ax-virtio-net"]
 virtio-gpu = ["virtio-gpu-cursor"]
 virtio-gpu-cursor = ["virtio-gpu-base"]
-virtio-gpu-base = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
-virtio-input = ["input", "virtio", "pci"]
-virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
+virtio-gpu-base = ["gpu", "virtio", "pci"]
+virtio-input = ["input", "virtio", "pci", "dep:ax-virtio-input"]
+virtio-socket = ["vsock", "virtio", "pci", "dep:ax-virtio-vsock"]
 
 ls2k1000-gmac = ["net", "dep:ax-sync"]
 rk3568-gmac = ["net", "rockchip-soc", "dep:dwmac", "dep:rdif-clk"]
@@ -199,7 +198,6 @@ ax-crate-interface = { workspace = true, optional = true }
 ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"], optional = true }
 ax-task = { workspace = true, optional = true }
 axklib.workspace = true
-bitflags = { workspace = true, optional = true }
 crab-usb = { workspace = true, optional = true }
 cqhci-host = { workspace = true, optional = true }
 cv181x-sdhci = { workspace = true, optional = true }
@@ -212,7 +210,11 @@ fxmac_rs = { workspace = true, optional = true }
 heapless.workspace = true
 irq-framework.workspace = true
 log.workspace = true
-ax-virtio-queue = { workspace = true, optional = true }
+ax-virtio-blk = { workspace = true, optional = true }
+ax-virtio-input = { workspace = true, optional = true }
+ax-virtio-net = { workspace = true, optional = true }
+ax-virtio-transport = { workspace = true, optional = true }
+ax-virtio-vsock = { workspace = true, optional = true }
 mmio-api.workspace = true
 nvme-driver = { workspace = true, optional = true }
 pcie = { workspace = true, optional = true }
@@ -260,17 +262,11 @@ starfive-jh7110-dwmmc = { workspace = true, optional = true }
 tock-registers = { workspace = true, optional = true }
 thiserror.workspace = true
 virtio-gpu = { workspace = true, optional = true }
-virtio-drivers = { workspace = true, optional = true }
 virtio-snd = { workspace = true, optional = true }
-zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]
-ax-virtio-queue = { workspace = true, features = ["test-support"] }
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../components/sync/ax-sync", default-features = false, features = ["context", "mutex", "rwlock", "spin", "host-test"] }
-# The VirtIO transport trait states its configuration-space bounds in terms of
-# these traits, so a host-side transport double has to name them.
-zerocopy.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv_goldfish = "0.1"

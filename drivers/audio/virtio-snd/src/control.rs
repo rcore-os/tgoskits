@@ -3,13 +3,14 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{hint::spin_loop, time::Duration};
 
+use dma_api::DeviceDma;
 use rdif_audio::{
     Config, Control, ControlStep, Direction, Error, Finish, Run, StreamId, StreamInfo,
     locking::{AudioLocks, TaskMutex},
 };
 
 use crate::{
-    Hal, Phase, Session, Stream,
+    Phase, Session, Stream,
     protocol::{
         self, CONFIG, Command, EVENT_BYTES, INFO_BYTES, MAX_STREAMS, PERIODS, RESPONSE_HEADER,
         RESPONSE_OFFSET,
@@ -29,20 +30,24 @@ struct Pending {
     result: Option<Result<(), Error>>,
 }
 
-pub(crate) struct SoundControl<H: Hal, L: AudioLocks> {
+pub(crate) struct SoundControl<L: AudioLocks> {
     shared: Arc<Shared<L>>,
-    commands: Queue<H, L>,
-    events: Queue<H, L>,
+    commands: Queue<L>,
+    events: Queue<L>,
     streams: [Option<(Arc<Stream<L>>, Direction)>; MAX_STREAMS],
     pending: Option<Pending>,
     now_ns: fn() -> u64,
     terminal_error: Option<Error>,
 }
 
-impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
-    pub(crate) fn new(shared: &Arc<Shared<L>>, now_ns: fn() -> u64) -> Result<Self, Error> {
-        let commands = Queue::new(shared, QueueIndex::Control, 1)?;
-        let events = Queue::new(shared, QueueIndex::Event, MAX_SLOTS)?;
+impl<L: AudioLocks> SoundControl<L> {
+    pub(crate) fn new(
+        shared: &Arc<Shared<L>>,
+        dma: &DeviceDma,
+        now_ns: fn() -> u64,
+    ) -> Result<Self, Error> {
+        let commands = Queue::new(shared, dma, QueueIndex::Control, 1)?;
+        let events = Queue::new(shared, dma, QueueIndex::Event, MAX_SLOTS)?;
         Ok(Self {
             shared: Arc::clone(shared),
             commands,
@@ -56,7 +61,8 @@ impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
 
     pub(crate) fn discover(&mut self, count: usize) -> Result<Box<[StreamInfo]>, Error> {
         for slot in 0..MAX_SLOTS {
-            self.events.submit(slot, &[Buffer::output(0, EVENT_BYTES)]);
+            self.events
+                .submit(slot, &[Buffer::output(0, EVENT_BYTES)])?;
         }
         self.events.notify()?;
         let length = RESPONSE_HEADER + count * INFO_BYTES;
@@ -106,10 +112,7 @@ impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
         // consumes the result, the pending command still reserves the control slot.
         // VirtIO Sound has no command cancellation, so close and reset the device.
         // Queue DMA stays owned until reset is confirmed, or is quarantined on failure.
-        let error = match self.shared.reset() {
-            Ok(()) => Error::TimedOut,
-            Err(error) => error,
-        };
+        let error = self.shared.fail(Error::TimedOut);
         self.pending = None;
         self.terminal_error = Some(error);
         Err(error)
@@ -124,7 +127,7 @@ impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
                 Buffer::input(0, request.len()),
                 Buffer::output(RESPONSE_OFFSET, response_len),
             ],
-        );
+        )?;
         self.commands.notify()
     }
 
@@ -186,13 +189,13 @@ impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
         {
             // A failed STOP or RELEASE gives no per-stream DMA isolation guarantee.
             // Keep all backing memory until a device-wide shutdown confirms reset.
-            self.shared.signals.close();
+            return Err(self.shared.fail(error));
         }
         step
     }
 }
 
-impl<H: Hal + 'static, L: AudioLocks> Control for SoundControl<H, L> {
+impl<L: AudioLocks> Control for SoundControl<L> {
     fn configure(&mut self, id: StreamId, config: Config) -> Result<ControlStep<Run>, Error> {
         let (stream, _) = self.get(id)?;
         if config != CONFIG {
@@ -365,44 +368,31 @@ impl<H: Hal + 'static, L: AudioLocks> Control for SoundControl<H, L> {
         self.check_command_deadline()?;
         let mut work = false;
         if self.shared.signals.take_config_change() {
-            self.shared.check_status()?;
             // Negotiated devices have an immutable inventory for the lifetime of Parts.
-            self.shared.signals.close();
-            return Err(Error::Device);
+            return Err(self.shared.fail(Error::Device));
         }
-        if self.shared.signals.take(QueueIndex::Control) {
-            let used = self
-                .commands
-                .pop()
-                .inspect_err(|_| self.shared.signals.close())?;
-            if let Some(used) = used {
-                let result = self.response(used.len, RESPONSE_HEADER);
-                let pending = self.pending.as_mut().ok_or(Error::Device)?;
-                pending.result = Some(result);
-                if used.len != RESPONSE_HEADER {
-                    self.shared.signals.close();
-                    return Err(Error::Device);
-                }
-                work = true;
+        if self.shared.signals.take(QueueIndex::Control)
+            && let Some(used) = self.commands.pop()?
+        {
+            if used.len != RESPONSE_HEADER || self.pending.is_none() {
+                return Err(self.shared.fail(Error::Device));
             }
+            let result = self.response(used.len, RESPONSE_HEADER);
+            self.pending.as_mut().unwrap().result = Some(result);
+            work = true;
         }
         if self.shared.signals.take(QueueIndex::Event) {
             let mut replenished = false;
             for _ in 0..MAX_SLOTS {
-                let Some(used) = self
-                    .events
-                    .pop()
-                    .inspect_err(|_| self.shared.signals.close())?
-                else {
+                let Some(used) = self.events.pop()? else {
                     break;
                 };
                 if used.len != EVENT_BYTES {
-                    self.shared.signals.close();
-                    return Err(Error::Device);
+                    return Err(self.shared.fail(Error::Device));
                 }
                 // No PCM feature or jack notifications are requested by this driver.
                 self.events
-                    .submit(used.slot, &[Buffer::output(0, EVENT_BYTES)]);
+                    .submit(used.slot, &[Buffer::output(0, EVENT_BYTES)])?;
                 replenished = true;
             }
             if replenished {

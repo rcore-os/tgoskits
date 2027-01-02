@@ -21,6 +21,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+mod tests;
+
 const COMMAND_WAIT: u8 = 0;
 const COMMAND_START: u8 = 1;
 const COMMAND_STOP: u8 = 2;
@@ -126,6 +129,13 @@ impl VsockIrqRuntime {
             }
         };
 
+        // The worker's first quiesce may unmask the PCI function. The
+        // pinned action must already be live before we let it do so.
+        if let Err(error) = registration.enable() {
+            let synchronized = release_registration(registration);
+            stop_worker(&control, worker, synchronized);
+            return Err(error.into());
+        }
         control.command.store(COMMAND_START, Ordering::Release);
         control.notify.notify();
         wait_status(&control.startup_status);
@@ -133,12 +143,6 @@ impl VsockIrqRuntime {
             let synchronized = release_registration(registration);
             stop_worker(&control, worker, synchronized);
             return Err(VsockRuntimeError::WorkerStartup);
-        }
-
-        if let Err(error) = registration.enable() {
-            let synchronized = release_registration(registration);
-            stop_worker(&control, worker, synchronized);
-            return Err(error.into());
         }
 
         Ok(Self {
@@ -384,8 +388,11 @@ impl VsockEventWorker {
         irq_control: &mut dyn VsockPollIrqControl,
     ) -> Result<(), VsockError> {
         irq_control.quiesce()?;
+        // A reader may have made space on *any* connection. Visit every
+        // deferred event once, in bounded slices. Do not spin on a full socket.
+        let mut retries_due = self.pending_events.len();
         loop {
-            match self.drain_events()? {
+            match self.drain_events(&mut retries_due)? {
                 DrainOutcome::More => crate::yield_network_thread(),
                 DrainOutcome::Idle => match irq_control.rearm_and_check()? {
                     VsockRearmResult::Idle => return Ok(()),
@@ -395,21 +402,15 @@ impl VsockEventWorker {
         }
     }
 
-    fn drain_events(&mut self) -> Result<DrainOutcome, VsockError> {
-        let retry_count = self.pending_events.len().min(VSOCK_PENDING_RETRY_BUDGET);
-        let mut consumed_retries = 0;
+    fn drain_events(&mut self, retries_due: &mut usize) -> Result<DrainOutcome, VsockError> {
+        let retry_count = (*retries_due).min(VSOCK_PENDING_RETRY_BUDGET);
+        *retries_due -= retry_count;
         for _ in 0..retry_count {
             let event = self
                 .pending_events
                 .pop_front()
                 .expect("pending retry count came from queue length");
-            match self.handle_event(event) {
-                EventDisposition::Consumed => consumed_retries += 1,
-                EventDisposition::Retry => self
-                    .pending_events
-                    .push_back(event)
-                    .expect("a popped pending event must fit when requeued"),
-            }
+            self.consume_event(event);
         }
 
         let mut polled_events = 0;
@@ -427,22 +428,24 @@ impl VsockEventWorker {
                 break;
             };
             polled_events += 1;
-            match self.handle_event(event) {
-                EventDisposition::Consumed => {}
-                EventDisposition::Retry => self
-                    .pending_events
-                    .push_back(event)
-                    .expect("bounded vsock pending event queue must have capacity"),
-            }
+            self.consume_event(event);
         }
 
         let budget_exhausted = retry_count + polled_events == VSOCK_EVENT_BUDGET;
-        let retry_progress_remains = consumed_retries != 0 && !self.pending_events.is_empty();
-        Ok(if budget_exhausted || retry_progress_remains {
+        Ok(if budget_exhausted || *retries_due != 0 {
             DrainOutcome::More
         } else {
             DrainOutcome::Idle
         })
+    }
+
+    fn consume_event(&mut self, event: VsockEvent) {
+        if let EventDisposition::Retry(remaining) = self.handle_event(event) {
+            // The caller popped a pending event or checked for space before polling.
+            self.pending_events
+                .push_back(remaining)
+                .expect("bounded vsock pending event queue must have capacity");
+        }
     }
 
     fn handle_event(&mut self, event: VsockEvent) -> EventDisposition {
@@ -467,39 +470,53 @@ impl VsockEventWorker {
                     info!("received data for unknown vsock connection: {conn_id:?}");
                     return EventDisposition::Consumed;
                 };
+                // Only this worker produces bytes. The consumer can increase
+                // the available space while we drop the lock for driver I/O.
                 let free_space = connection.lock().rx_buffer_free();
-                if free_space == 0 {
-                    return EventDisposition::Retry;
-                }
-                let max_read = free_space.min(event_len).min(self.rx_buffer.len());
-                if max_read == 0 {
-                    return EventDisposition::Consumed;
-                }
-                let read_len = match self
-                    .device
-                    .lock()
-                    .recv(conn_id, &mut self.rx_buffer[..max_read])
-                {
-                    Ok(read_len) => read_len,
-                    Err(VsockError::Retry) => return EventDisposition::Retry,
-                    Err(error) => {
-                        info!("failed to receive vsock data for {conn_id:?}: {error:?}");
-                        return EventDisposition::Consumed;
+                let remaining = drain_payload(event_len, free_space, |limit| {
+                    let buf = &mut self.rx_buffer[..limit];
+                    let count = self.device.lock().recv(conn_id, buf)?;
+                    let data = buf.get(..count).ok_or(VsockError::NotAvailable)?;
+                    if data.is_empty() {
+                        return Ok(0);
                     }
-                };
-                let (written, buffer_used) = {
-                    let mut state = connection.lock();
-                    let written = state.push_rx_data(&self.rx_buffer[..read_len]);
-                    (written, state.rx_buffer_used())
-                };
-                if written != 0 {
+                    let used = {
+                        let mut state = connection.lock();
+                        let written = state.push_rx_data(data);
+                        debug_assert_eq!(written, count);
+                        state.rx_buffer_used()
+                    };
                     connection.wake_rx();
-                }
-                trace!(
-                    "received {read_len} vsock bytes for {conn_id:?} (written={written}, \
-                     buffer_used={buffer_used}/{VSOCK_RX_BUFFER_SIZE})"
-                );
+                    trace!(
+                        "received {count} vsock bytes for {conn_id:?} \
+                         (buffer_used={used}/{VSOCK_RX_BUFFER_SIZE})"
+                    );
+                    Ok(count)
+                });
                 wake_tx_if_ready(conn_id, &connection);
+                match remaining {
+                    Ok(0) => {}
+                    Ok(bytes) => {
+                        return EventDisposition::Retry(VsockEvent::Received(conn_id, bytes));
+                    }
+                    Err(error) => info!("failed to receive vsock data for {conn_id:?}: {error:?}"),
+                }
+            }
+            VsockEvent::PeerShutdown { id, receive, send } => {
+                if let Some(connection) = lookup_connection(id) {
+                    {
+                        let mut state = connection.lock();
+                        if send {
+                            state.set_rx_closed(true);
+                        }
+                        if receive {
+                            state.set_tx_closed(true);
+                        }
+                    }
+                    // Wake both kinds of waiter to re-evaluate readiness. The
+                    // open half remains usable and reads drain bytes before EOF.
+                    connection.wake_closed();
+                }
             }
             VsockEvent::Disconnected(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
@@ -527,6 +544,28 @@ impl VsockEventWorker {
         }
         EventDisposition::Consumed
     }
+}
+
+/// Consume one bounded receive notification. Neither the scratch buffer
+/// size nor a partially full socket is permission to forget the tail.
+fn drain_payload(
+    mut remaining: usize,
+    mut free: usize,
+    mut transfer: impl FnMut(usize) -> Result<usize, VsockError>,
+) -> Result<usize, VsockError> {
+    while remaining != 0 && free != 0 {
+        let limit = remaining.min(free).min(VSOCK_RX_TMPBUF_SIZE);
+        match transfer(limit) {
+            Ok(0) | Err(VsockError::Retry) => break,
+            Ok(count) if count <= limit => {
+                remaining -= count;
+                free -= count;
+            }
+            Ok(_) => return Err(VsockError::NotAvailable),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(remaining)
 }
 
 /// Test-only surface: kernel tests replay device events through the real
@@ -612,7 +651,7 @@ enum DrainOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EventDisposition {
     Consumed,
-    Retry,
+    Retry(VsockEvent),
 }
 
 fn lookup_connection(connection_id: VsockConnId) -> Option<Arc<Connection>> {

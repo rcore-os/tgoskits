@@ -9,7 +9,7 @@ use rdif_audio::{
 };
 
 use crate::{
-    Hal, Phase, Session, Stream, group_for,
+    Phase, Session, Stream, group_for,
     protocol::{self, FRAME_BYTES, PCM_OFFSET, PCM_STATUS, PERIOD_BYTES, PERIODS},
     queue::{Buffer, MAX_SLOTS, Queue, Used},
     transport::{QueueIndex, Shared},
@@ -34,18 +34,18 @@ enum Slot {
     },
 }
 
-pub(crate) struct SoundGroup<H: Hal, L: AudioLocks> {
+pub(crate) struct SoundGroup<L: AudioLocks> {
     shared: Arc<Shared<L>>,
-    queue: Queue<H, L>,
+    queue: Queue<L>,
     direction: Direction,
     streams: Vec<Arc<Stream<L>>>,
     slots: [Slot; MAX_SLOTS],
 }
 
-impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
+impl<L: AudioLocks> SoundGroup<L> {
     pub(crate) fn new(
         shared: &Arc<Shared<L>>,
-        queue: Queue<H, L>,
+        queue: Queue<L>,
         direction: Direction,
         streams: Vec<Arc<Stream<L>>>,
     ) -> Result<Self, Error> {
@@ -94,7 +94,7 @@ impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
         }
     }
 
-    fn submit(&mut self, slot: usize, flight: Flight, state: &mut Session) {
+    fn submit(&mut self, slot: usize, flight: Flight, state: &mut Session) -> Result<(), Error> {
         let stream = u32::from(flight.run.stream().0).to_le_bytes();
         self.queue.write(slot, 0, &stream);
         let header = Buffer::input(0, PCM_OFFSET);
@@ -109,18 +109,19 @@ impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
                         Buffer::input(PCM_OFFSET, flight.bytes),
                         Buffer::output(status, PCM_STATUS),
                     ],
-                );
+                )?;
             }
             Direction::Capture => {
                 // QEMU places the status immediately after the bytes actually recorded.
                 let length = flight.bytes + PCM_STATUS;
                 self.queue.clear(slot, PCM_OFFSET, length);
                 self.queue
-                    .submit(slot, &[header, Buffer::output(PCM_OFFSET, length)]);
+                    .submit(slot, &[header, Buffer::output(PCM_OFFSET, length)])?;
             }
         }
         self.slots[slot] = Slot::InFlight(flight);
         state.outstanding += 1;
+        Ok(())
     }
 
     fn submit_tail(&mut self, stream: usize, run: Run, state: &mut Session) -> Result<bool, Error> {
@@ -139,7 +140,7 @@ impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
                 sequence: 0,
             },
             state,
-        );
+        )?;
         Ok(true)
     }
 
@@ -169,7 +170,7 @@ impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
                     sequence,
                 },
                 state,
-            );
+            )?;
             submitted = true;
         }
         Ok(submitted)
@@ -258,7 +259,7 @@ impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
     }
 }
 
-impl<H: Hal + 'static, L: AudioLocks> DataGroup for SoundGroup<H, L> {
+impl<L: AudioLocks> DataGroup for SoundGroup<L> {
     fn id(&self) -> GroupId {
         group_for(self.direction)
     }
@@ -303,7 +304,7 @@ impl<H: Hal + 'static, L: AudioLocks> DataGroup for SoundGroup<H, L> {
                         sequence: 0,
                     },
                     &mut state,
-                );
+                )?;
                 submitted = true;
             } else {
                 self.slots[slot] = Slot::Staged(run);
@@ -409,15 +410,11 @@ impl<H: Hal + 'static, L: AudioLocks> DataGroup for SoundGroup<H, L> {
         let mut work = false;
         if irq_work {
             for _ in 0..MAX_SLOTS {
-                let Some(used) = self
-                    .queue
-                    .pop()
-                    .inspect_err(|_| self.shared.signals.close())?
-                else {
+                let Some(used) = self.queue.pop()? else {
                     break;
                 };
                 self.complete(used)
-                    .inspect_err(|_| self.shared.signals.close())?;
+                    .map_err(|error| self.shared.fail(error))?;
                 work = true;
             }
         }

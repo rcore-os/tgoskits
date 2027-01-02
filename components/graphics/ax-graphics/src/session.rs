@@ -190,32 +190,53 @@ impl RenderSession {
     /// for its already accepted render work. Transfer any BAR reservation
     /// required by the resource teardown contract.
     pub unsafe fn retire_buffer(&self, mut request: render::ResourceTeardownRequest) {
+        let started = ax_time::monotonic_time_nanos();
+        let expired = || {
+            ax_time::monotonic_time_nanos().saturating_sub(started)
+                >= super::GPU_WAIT_TIMEOUT.as_nanos() as u64
+        };
         loop {
             let mut runtime = self.owner.control.lock();
             let gpu = runtime.device.gpu().expect("registered render device");
-            match unsafe { gpu.release_buffer(request) } {
-                Ok(()) => {
-                    drop(runtime);
+            // SAFETY: The caller ended new uses and each rejection returned
+            // the entire request, including the original BAR reservation.
+            let Err((error, rejected)) = (unsafe { gpu.release_buffer(request) }) else {
+                drop(runtime);
+                if GPU_WORK_NOTIFY.is_inited() {
+                    kick_worker(&self.owner);
+                } else {
+                    // The registered owner retains any unfinished retirement.
+                    while service_owner(&self.owner) {
+                        if expired() {
+                            log::error!(
+                                "GPU retirement still pending; retaining device-owned resources"
+                            );
+                            break;
+                        }
+                        self.owner
+                            .completion_wait
+                            .wait_timeout(Duration::from_millis(1));
+                    }
+                }
+                return;
+            };
+            request = rejected;
+            if !matches!(error, GpuError::Busy | GpuError::OutOfMemory) || expired() {
+                runtime.device.request_native_display_stop();
+                let stopped = runtime.device.try_stop_dma();
+                drop(runtime);
+                if !stopped {
+                    // The device still holds the backing, but the rejected
+                    // BAR guard belongs to us. Never recycle its address.
+                    log::error!(
+                        "GPU retirement rejected ({error}); isolating unconfirmed BAR reservation"
+                    );
+                    core::mem::forget(request);
                     if GPU_WORK_NOTIFY.is_inited() {
                         kick_worker(&self.owner);
-                    } else {
-                        while service_owner(&self.owner) {
-                            self.owner
-                                .completion_wait
-                                .wait_timeout(Duration::from_millis(1));
-                        }
-                    }
-                    return;
-                }
-                Err((error, rejected)) => {
-                    request = rejected;
-                    if !matches!(error, GpuError::Busy | GpuError::OutOfMemory) {
-                        runtime.device.request_native_display_stop();
-                        if runtime.device.try_stop_dma() {
-                            return;
-                        }
                     }
                 }
+                return;
             }
             drop(runtime);
             service_owner(&self.owner);

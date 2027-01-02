@@ -1,20 +1,41 @@
 //! Identity DMA for the in-process protocol host.
+use alloc::boxed::Box;
+#[cfg(feature = "render")]
+use alloc::sync::Arc;
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
-use dma_api::DmaDomainId;
-use virtio_drivers::PAGE_SIZE;
+use ax_virtio_transport::PAGE_SIZE;
+use dma_api::{DeviceDma, DmaDeviceInfo, DmaDomainId};
 
-struct TestDma;
+struct TestDma {
+    on_release: Option<Box<dyn Fn() + Send + Sync>>,
+}
 
-pub(crate) fn test_dma() -> Result<dma_api::DeviceDma, crate::Error> {
-    Ok(dma_api::DeviceDma::new(
-        dma_api::DmaDeviceInfo::new(
-            DmaDomainId::Direct,
-            dma_api::DmaCoherency::Coherent,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ),
-        &TestDma,
-    ))
+static TEST_DMA: TestDma = TestDma { on_release: None };
+
+pub(crate) fn test_dma() -> Result<DeviceDma, crate::Error> {
+    Ok(DeviceDma::new(test_info(), &TEST_DMA))
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn observed_test_dma(
+    on_release: impl Fn() + Send + Sync + 'static,
+) -> Result<DeviceDma, crate::Error> {
+    DeviceDma::new_shared(
+        test_info(),
+        Arc::new(TestDma {
+            on_release: Some(Box::new(on_release)),
+        }),
+    )
+    .map_err(|_| crate::Error::DmaError)
+}
+
+fn test_info() -> DmaDeviceInfo {
+    DmaDeviceInfo::new(
+        DmaDomainId::Direct,
+        dma_api::DmaCoherency::Coherent,
+        dma_api::DmaConstraints::new(u64::MAX),
+    )
 }
 
 unsafe impl dma_api::DmaAllocation for TestDma {
@@ -45,7 +66,10 @@ unsafe impl dma_api::DmaAllocation for TestDma {
         &self,
         handle: dma_api::DmaAllocHandle,
     ) -> Result<(), dma_api::DmaError> {
-        // SAFETY: this is the original allocation, released after queue reset.
+        if let Some(on_release) = &self.on_release {
+            on_release();
+        }
+        // SAFETY: the handle names the original allocation and layout.
         unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) }
         Ok(())
     }

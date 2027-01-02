@@ -9,7 +9,6 @@ use rdif_display::transaction::{
     OperationId, Submission, SubmitError,
 };
 use rdif_image::{FourCc, ImageFormat, ImageLayout, Modifier, RowPadding, Size};
-use virtio_drivers::transport::Transport;
 
 use super::{
     DISPLAY_TIMEOUT_NS, Engine, Image, ImageSource, Resource, ResourceKind, VirtIoGpu,
@@ -59,7 +58,7 @@ impl ImageJob {
     }
 }
 
-impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     /// Validates a mapping established for this exact display owner.
     ///
     /// # Safety
@@ -386,9 +385,9 @@ pub(super) fn resource_image(
 }
 
 impl Engine {
-    pub(super) fn service_images<T: Transport>(
+    pub(super) fn service_images(
         &mut self,
-        raw: &mut VirtIoGpu<T>,
+        raw: &mut VirtIoGpu,
         resources: &mut BTreeMap<u64, Resource>,
         sink: &mut dyn DisplayEventSink,
     ) -> Result<(), Error> {
@@ -424,11 +423,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn fail_images<T: Transport>(
-        &mut self,
-        raw: &mut VirtIoGpu<T>,
-        sink: &mut dyn DisplayEventSink,
-    ) {
+    pub(super) fn fail_images(&mut self, raw: &mut VirtIoGpu, sink: &mut dyn DisplayEventSink) {
         for job in self.image_jobs.drain(..) {
             let _ = raw.take_display_result(job.token);
             job.complete(Err(DisplayError::DeviceLost), sink);
@@ -506,7 +501,7 @@ impl UploadLease {
     }
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
     pub(in crate::render::device) fn retire_display_dma_after_reset(&mut self) {
         self.display_dma.close();
         retire_stopped_pool(&self.raw, &mut self.display_dma);

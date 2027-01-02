@@ -399,7 +399,7 @@ fn tx_version_1_uses_workspace_driver_header() {
     let h = Harness::new();
     h.bring_up();
 
-    // virtio-drivers 0.13.0 emits its 12-byte header after negotiating
+    // A modern guest emits the 12-byte header after negotiating
     // VERSION_1, even though this device does not advertise MRG_RXBUF.
     let payload = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x52, 0x54];
     let mut combined = vec![0u8; NEGOTIATED_HEADER_SIZE];
