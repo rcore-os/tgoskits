@@ -14,6 +14,7 @@ struct Wire {
     bytes: std::sync::Mutex<Vec<u8>>,
     rx: std::sync::Mutex<VecDeque<RxSample>>,
     control_accesses: AtomicUsize,
+    rearm_calls: AtomicUsize,
 }
 
 struct Port(Arc<Wire>);
@@ -48,8 +49,45 @@ impl rdif_serial::UartPort for Port {
         self.0.control_accesses.fetch_add(1, Ordering::Relaxed);
     }
     fn rearm(&mut self, _: SerialEventSet) -> SerialEventSet {
+        self.0.rearm_calls.fetch_add(1, Ordering::Relaxed);
         SerialEventSet::empty()
     }
+}
+
+#[test]
+fn phantom_rx_backoff_defers_rearm_to_rearm_sources() {
+    let (_runtime, mut worker, wire) = fixture();
+    worker.phantom_rx_streak = PHANTOM_RX_BACKOFF_STREAK - 1;
+    worker.pending_rearm = SerialEventSet::RX;
+    let outcome = worker.service_rx(
+        RxPath::Port,
+        #[cfg(feature = "fault-injection")]
+        false,
+    );
+    assert_eq!(outcome.served, 0);
+    assert!(!outcome.blocked);
+    assert_eq!(wire.rearm_calls.load(Ordering::Relaxed), 1);
+    assert!(!worker.pending_rearm.contains(SerialEventSet::RX));
+
+    worker.phantom_rx_streak = PHANTOM_RX_BACKOFF_STREAK;
+    worker.pending_rearm = SerialEventSet::RX;
+    let outcome = worker.service_rx(
+        RxPath::Port,
+        #[cfg(feature = "fault-injection")]
+        false,
+    );
+    assert_eq!(outcome.served, 0);
+    assert!(!outcome.blocked);
+    assert_eq!(
+        wire.rearm_calls.load(Ordering::Relaxed),
+        1,
+        "a backed-off receive pass must leave RX masked"
+    );
+    assert!(worker.pending_rearm.contains(SerialEventSet::RX));
+
+    worker.rearm_sources();
+    assert_eq!(wire.rearm_calls.load(Ordering::Relaxed), 2);
+    assert!(!worker.pending_rearm.contains(SerialEventSet::RX));
 }
 
 #[test]

@@ -5,7 +5,10 @@ use rdif_serial::UartPort;
 use super::{Config, DataBits, Kind, Ns16550, Parity, StopBits, registers::*};
 
 /// Default UART source clock used by SG2002 / CV181x boards.
-pub const SG2002_UART_CLOCK: u32 = 25_000_000;
+///
+/// The UART receives the ~26 MHz reference clock, not a 25 MHz clock; using
+/// 25 MHz leaves a ~4% baud error that corrupts the console after handoff.
+pub const SG2002_UART_CLOCK: u32 = 25_999_872;
 /// Default UART source clock used by RK3588 boards.
 pub const RK3588_UART_CLOCK: u32 = 24_000_000;
 /// Default console baud rate.
