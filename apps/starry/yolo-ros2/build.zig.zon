@@ -1,0 +1,20 @@
+.{
+    .name = .yolo_node,
+    .version = "0.1.0",
+    .fingerprint = 0x180e276ab181b488,
+    .minimum_zig_version = "0.15.0",
+    .dependencies = .{
+        // Path is resolved from the staging directory created by build-node.sh
+        // inside a ZigROS checkout (<zigros>/examples/.yolo_node_repo.*), so
+        // "../../" points at the ZigROS root.
+        .zigros = .{
+            .path = "../../",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "msg",
+    },
+}
