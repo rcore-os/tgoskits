@@ -8,6 +8,9 @@ description = "Synopsys DesignWare Mobile Storage Host Controller backend for sd
 keywords = ["sd", "mmc", "dwmmc", "embedded", "no_std"]
 categories = ["embedded", "no-std", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 sdmmc-protocol = { workspace = true, default-features = false, features = ["sdio"] }

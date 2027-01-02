@@ -10,6 +10,9 @@ authors = ["Yuekai Jia <equation618@gmail.com>", "aarkegz <aarkegz@gmail.com>"]
 categories = ["os", "memory-management", "no-std"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 

@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 embedded-graphics.workspace = true
 rdif-image-core.workspace = true

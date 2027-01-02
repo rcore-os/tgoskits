@@ -4,6 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 anyhow.workspace = true
 serde = { workspace = true, default-features = true, features = ["derive"] }

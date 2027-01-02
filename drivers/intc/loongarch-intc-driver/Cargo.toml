@@ -9,6 +9,9 @@ repository.workspace = true
 keywords = ["loongarch", "driver", "interrupt-controller", "no-std"]
 categories = ["embedded", "no-std", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [lib]
 doctest = false
 

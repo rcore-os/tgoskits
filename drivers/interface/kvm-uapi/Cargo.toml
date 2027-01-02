@@ -13,5 +13,8 @@ keywords = ["kvm", "uapi", "x86_64", "virtualization"]
 name = "x86_64"
 target = "x86_64-unknown-none"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }

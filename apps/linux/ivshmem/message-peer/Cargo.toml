@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 build = "build.rs"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [lib]
 name = "linux_ivshmem"
 crate-type = ["rlib", "staticlib"]

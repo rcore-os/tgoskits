@@ -9,6 +9,9 @@ keywords = ["realtek", "rtl8125", "ethernet", "driver"]
 license = "MIT"
 repository.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["spin"] }
 bytemuck = { workspace = true, features = ["derive"] }

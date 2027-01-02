@@ -9,6 +9,9 @@ description = "Common types, traits, and utilities for VirtIO device implementat
 keywords = ["virtio", "hypervisor", "no_std", "arceos"]
 categories = ["no-std", "embedded", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 host-test = []
 

@@ -10,6 +10,8 @@ description = "A simple PCIE driver for enumerating devices."
 keywords = ["os", "pci", "pcie", "driver"]
 categories = ["embedded", "no-std"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
 
 [dependencies]
 log.workspace = true

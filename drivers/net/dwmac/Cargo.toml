@@ -9,6 +9,9 @@ description = "Cross-kernel Synopsys DesignWare MAC 4.xx Ethernet driver with ow
 categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["dwmac", "eqos", "stmmac", "ethernet", "driver"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api.workspace = true
 log.workspace = true

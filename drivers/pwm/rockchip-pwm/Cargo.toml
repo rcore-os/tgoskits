@@ -9,6 +9,9 @@ name = "rockchip-pwm"
 repository.workspace = true
 version = "0.2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 rdif-pwm.workspace = true
 mmio-api.workspace = true

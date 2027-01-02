@@ -7,6 +7,9 @@ license = "MIT"
 repository.workspace = true
 description = "Statically linked cross-crate Rust interfaces"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 trait-ffi-macros.workspace = true
 

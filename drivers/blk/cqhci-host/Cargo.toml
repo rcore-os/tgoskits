@@ -8,6 +8,9 @@ description = "Portable CQHCI command-queue driver core"
 keywords = ["emmc", "cqhci", "embedded", "no_std"]
 categories = ["embedded", "no-std", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api.workspace = true
 log.workspace = true

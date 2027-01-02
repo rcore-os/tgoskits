@@ -9,6 +9,9 @@ description = "Portable IRQ-driven AHCI block driver"
 categories = ["embedded", "no-std"]
 keywords = ["ahci", "sata", "driver", "no-std"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }
 dma-api.workspace = true

@@ -7,6 +7,9 @@ authors = ["Yuekai Jia <equation618@gmail.com>"]
 description = "ArceOS global memory allocator"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 default = []
 global-allocator = []

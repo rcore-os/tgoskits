@@ -9,6 +9,9 @@ keywords = ["lazy", "initialization", "static"]
 categories = ["no-std", "rust-patterns"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 
 [features]
