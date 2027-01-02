@@ -1,4 +1,0 @@
-target = "riscv64gc-unknown-none-elf"
-features = ["ax-driver/serial", "ax-driver/virtio-blk"]
-log = "Info"
-max_cpu_num = 4

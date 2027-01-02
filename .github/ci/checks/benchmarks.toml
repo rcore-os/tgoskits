@@ -9,22 +9,22 @@ default_runner = "qcs"
 # ---------------------------------------------------------------------------
 
 [[check]]
-id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark"
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
 group = "AxVisor"
 impact_targets = ["axvisor:aarch64"]
-name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip"
+name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip and latency"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 90
-command = '''
-# The board archive provides the guest artifacts. Linux boots from the SD-card root filesystem.
-echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
-cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark
-'''
+timeout_minutes = 135
+command = "cargo xtask benchmark --os axvisor --test ivshmem"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-ivshmem-benchmark"
+board = "orangepi-5-plus"
+cases = [
+  "board-orangepi-5-plus/ivshmem-benchmark",
+  "board-orangepi-5-plus/ivshmem-latency",
+]
 
 [[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf"
@@ -34,44 +34,41 @@ name = "Board OrangePi 5 Plus · Single ArceOS guest performance"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 15
-command = '''
-cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
-  --config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml
-'''
+command = "cargo xtask benchmark --os axvisor --test vcpu-perf"
 
 [[check.suite]]
-# The case runs as an `axvm` axtest target on the board, so the registration
-# describes the ktest execution unit: package, target, board and both configs.
+# This system-level ktest assembles a real VM and ArceOS guest, then validates
+# the guest workload. Keep it in the performance manifest and suite catalog.
 kind = "ktest-board"
 package = "axvm"
 test = "vcpu_perf"
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
 
+# Formal task-switch benchmark: virtualized PMU-only path without GPIO
+# passthrough. The original GPIO passthrough diagnostic remains manual.
 [[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-task-switch"
 group = "AxVisor"
 impact_targets = ["axvisor:aarch64"]
-name = "Board OrangePi 5 Plus · Task switch"
+name = "Board OrangePi 5 Plus · FIFO task switch (PMU, no GPIO passthrough)"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = '''
-echo "==> axvisor OrangePi 5 Plus task switch"
-cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
-  --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml
-'''
+command = "cargo xtask benchmark --os axvisor --test task-switch"
 
 [[check.suite]]
+# This system-level ktest assembles a real VM and ArceOS guest, then validates
+# its 30-round FIFO(80) PMU and CPU-pinned workload without GPIO passthrough.
 kind = "ktest-board"
 package = "axvm"
 test = "task_switch"
+# The PMU profile shares the host and guest sources with manual diagnostics.
+cases = ["tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch"]
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/host.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/run.toml"
 
 # ---------------------------------------------------------------------------
 # ArceOS performance checks (group = "ArceOS")
@@ -85,11 +82,10 @@ name = "Board OrangePi 5 Plus · ArceOS component dynamic loading"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
-command = '''
-apps/arceos/component-bench/run.sh board load --raw
-'''
+command = "cargo xtask benchmark --os arceos --test component-load"
 
 [[check.suite]]
+# Real on-board ArceOS component microbenchmark, not a system ktest.
 kind = "arceos-app-board"
 board = "orangepi-5-plus"
 # The shared case selects both modes; a deeper case selects only its owner.
@@ -112,11 +108,10 @@ name = "Board OrangePi 5 Plus · ArceOS component call overhead"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
-command = '''
-apps/arceos/component-bench/run.sh board call --raw
-'''
+command = "cargo xtask benchmark --os arceos --test component-call"
 
 [[check.suite]]
+# Real on-board ArceOS component microbenchmark, not a system ktest.
 kind = "arceos-app-board"
 board = "orangepi-5-plus"
 cases = [
@@ -131,7 +126,7 @@ id = "arceos-performance-runtime-memory-aarch64"
 group = "ArceOS"
 name = "AArch64 QEMU · ArceOS vs Linux runtime memory"
 timeout_minutes = 90
-command = "bash benchmarks/arceos/runtime-memory/benchmark.sh"
+command = "cargo xtask benchmark --os arceos --test runtime-memory"
 
 [[check.suite]]
 kind = "arceos-benchmark-qemu"
@@ -142,16 +137,18 @@ cases = ["runtime-memory"]
 # Starry Apps performance checks (group = "Starry Apps")
 # ---------------------------------------------------------------------------
 
-# QCS job limits include checkout, image and firmware preparation, and a cold
-# kernel build before the QEMU timeout starts. Allow 30+ minutes for those
-# stages on the x86 checks.
+# QCS job limits include checkout, image and firmware preparation, and cold
+# kernel builds for both Linux and StarryOS before the paired QEMU timeouts
+# start. The doubled limits below cover both sides in one check.
 [[check]]
 id = "starry-performance-block-io-x86-64"
 group = "Starry Apps"
-name = "Starry performance · block I/O"
-timeout_minutes = 35
-download_xtask_bin_artifact = true
-command = "cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64"
+name = "StarryOS vs Linux performance · block I/O"
+timeout_minutes = 70
+command = """
+cargo xtask benchmark --os linux --test block-io
+cargo xtask benchmark --os starry --test block-io
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -161,15 +158,12 @@ cases = ["block-io-bench"]
 [[check]]
 id = "starry-performance-compile-sim"
 group = "Starry Apps"
-name = "Starry performance · compile simulation"
-timeout_minutes = 35
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app qemu \
-  -t benchmark/qemu/compile-sim-bench \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml
-'''
+name = "StarryOS vs Linux performance · compile simulation"
+timeout_minutes = 70
+command = """
+cargo xtask benchmark --os linux --test compile-sim
+cargo xtask benchmark --os starry --test compile-sim
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -179,15 +173,12 @@ cases = ["qemu/compile-sim-bench"]
 [[check]]
 id = "starry-performance-ltp-hackbench"
 group = "Starry Apps"
-name = "Starry performance · LTP hackbench"
-timeout_minutes = 60
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app qemu \
-  -t benchmark/qemu/ltp-hackbench \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml
-'''
+name = "StarryOS vs Linux performance · LTP hackbench"
+timeout_minutes = 120
+command = """
+cargo xtask benchmark --os linux --test ltp-hackbench
+cargo xtask benchmark --os starry --test ltp-hackbench
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -197,15 +188,12 @@ cases = ["qemu/ltp-hackbench"]
 [[check]]
 id = "starry-performance-ltp-netstress"
 group = "Starry Apps"
-name = "Starry performance · LTP netstress"
-timeout_minutes = 45
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app qemu \
-  -t benchmark/qemu/ltp-netstress \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml
-'''
+name = "StarryOS vs Linux performance · LTP netstress"
+timeout_minutes = 90
+command = """
+cargo xtask benchmark --os linux --test ltp-netstress
+cargo xtask benchmark --os starry --test ltp-netstress
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -215,10 +203,12 @@ cases = ["qemu/ltp-netstress"]
 [[check]]
 id = "starry-performance-wakeup-latency"
 group = "Starry Apps"
-name = "Starry performance · wakeup latency"
-timeout_minutes = 35
-download_xtask_bin_artifact = true
-command = "cargo xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64"
+name = "StarryOS vs Linux performance · wakeup latency"
+timeout_minutes = 70
+command = """
+cargo xtask benchmark --os linux --test wakeup-latency
+cargo xtask benchmark --os starry --test wakeup-latency
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -228,15 +218,12 @@ cases = ["wakeup-latency-bench"]
 [[check]]
 id = "starry-performance-sysbench"
 group = "Starry Apps"
-name = "Starry performance · sysbench matrix"
-timeout_minutes = 25
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app qemu \
-  -t benchmark/sysbench \
-  --arch aarch64 \
-  --qemu-config qemu-aarch64-matrix.toml
-'''
+name = "StarryOS vs Linux performance · sysbench matrix"
+timeout_minutes = 50
+command = """
+cargo xtask benchmark --os linux --test sysbench
+cargo xtask benchmark --os starry --test sysbench
+"""
 
 [[check.suite]]
 kind = "starry-app-qemu"
@@ -246,17 +233,14 @@ cases = ["sysbench"]
 [[check]]
 id = "starry-performance-block-rw-orangepi-5-plus"
 group = "Starry Apps"
-name = "Starry performance · OrangePi block I/O"
+name = "StarryOS vs Linux performance · OrangePi block I/O"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 45
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app board \
-  -t benchmark/block-rw-bench \
-  --board-config board-orangepi-5-plus.toml \
-  -b OrangePi-5-Plus
-'''
+timeout_minutes = 90
+command = """
+cargo xtask benchmark --os linux --test block-rw
+cargo xtask benchmark --os starry --test block-rw
+"""
 
 [[check.suite]]
 kind = "starry-app-board"
@@ -266,17 +250,14 @@ cases = ["block-rw-bench"]
 [[check]]
 id = "starry-performance-network-throughput-orangepi-5-plus"
 group = "Starry Apps"
-name = "Starry performance · OrangePi HTTP network throughput"
+name = "StarryOS vs Linux performance · OrangePi HTTP network throughput"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 60
-download_xtask_bin_artifact = true
-command = '''
-cargo xtask starry app board \
-  -t benchmark/network-throughput \
-  --board-config board-orangepi-5-plus.toml \
-  -b OrangePi-5-Plus
-'''
+timeout_minutes = 120
+command = """
+cargo xtask benchmark --os linux --test network-throughput
+cargo xtask benchmark --os starry --test network-throughput
+"""
 
 [[check.suite]]
 kind = "starry-app-board"
@@ -286,12 +267,14 @@ cases = ["network-throughput"]
 [[check]]
 id = "starry-performance-uvc-orangepi-5-plus"
 group = "Starry Apps"
-name = "Starry performance · OrangePi UVC"
+name = "StarryOS vs Linux performance · OrangePi UVC"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 30
-download_xtask_bin_artifact = true
-command = "cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc -b OrangePi-5-Plus"
+timeout_minutes = 60
+command = """
+cargo xtask benchmark --os linux --test uvc
+cargo xtask benchmark --os starry --test uvc
+"""
 
 [[check.suite]]
 kind = "starry-app-board"
@@ -301,25 +284,19 @@ cases = ["orangepi-5-plus-uvc"]
 [[check]]
 id = "starry-performance-uvc-rknn-orangepi-5-plus"
 group = "Starry Apps"
-name = "Starry performance · OrangePi UVC + RKNN"
+name = "StarryOS vs Linux performance · OrangePi UVC + RKNN"
 runner = "board"
 resource_group = "orangepi-5-plus"
-timeout_minutes = 90
-download_xtask_bin_artifact = true
-command = '''
-# `prepare.toml` invokes `build-image-runner.sh` before CMake packs the deploy
-# archive into the board session upload root (local runs may set
-# `UVC_RKNN_SKIP_BUILD=1` to reuse an existing install tree).
-cargo xtask starry app board \
-  -t benchmark/orangepi-5-plus-uvc-rknn \
-  --board-config configs/board-orangepi-5-plus-bench.toml \
-  -b OrangePi-5-Plus
-'''
+timeout_minutes = 180
+command = """
+cargo xtask benchmark --os linux --test uvc-rknn
+cargo xtask benchmark --os starry --test uvc-rknn
+"""
 
 [[check.suite]]
 kind = "starry-app-board"
 board = "orangepi-5-plus"
 cases = ["orangepi-5-plus-uvc-rknn"]
 
-# 暂时停用该 check：benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
+# 暂时停用该 check：tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
 # Xuantie 工具链时连接易中断导致 SHA256 校验失败，待下载源与重试策略修复后恢复。

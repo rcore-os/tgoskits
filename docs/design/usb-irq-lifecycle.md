@@ -2,7 +2,7 @@
 
 ## 范围与结论
 
-本文档定义 `crab-usb` 与 StarryOS 内核态 USB IRQ 的统一生命周期。该设计在
+本文档定义 `crab-usb` 与 Starry 内核态 USB IRQ 的统一生命周期。该设计在
 不引入轮询、USB 私有调度器或旧任务运行时兼容层的前提下修复
 [#1852](https://github.com/rcore-os/tgoskits/issues/1852)。
 

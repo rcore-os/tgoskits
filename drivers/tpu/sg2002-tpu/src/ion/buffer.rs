@@ -25,7 +25,7 @@ impl IonBufferManager {
     /// 创建新的缓冲区管理器
     pub fn new() -> Self {
         Self {
-            buffers: RawSpinLock::new(BTreeMap::new()),
+            buffers: RawSpinLock::new_initialized(BTreeMap::new()),
         }
     }
 
@@ -59,6 +59,21 @@ impl IonBufferManager {
             .get(&handle)
             .cloned()
             .ok_or(IonError::BufferNotFound)
+    }
+
+    /// Looks up a live registered buffer whose DMA range covers `[start, start + size)`.
+    ///
+    /// Returns `None` for zero base addresses, overflow, or ranges not fully
+    /// contained in a registered buffer.
+    pub fn find_by_dma_range(&self, start: u64, size: u64) -> Option<Arc<IonBuffer>> {
+        if start == 0 {
+            return None;
+        }
+        let buffers = self.buffers.lock_irqsave();
+        buffers
+            .values()
+            .find(|buffer| buffer.contains_dma_range(start, size))
+            .cloned()
     }
 
     /// 清理所有缓冲区

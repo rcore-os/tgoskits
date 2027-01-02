@@ -1,0 +1,7 @@
+features = []
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+    "tests/system/axvisor/qemu/aarch64/ivshmem-smoke/configs/publisher.toml",
+    "tests/system/axvisor/qemu/aarch64/ivshmem-smoke/configs/subscriber.toml",
+]

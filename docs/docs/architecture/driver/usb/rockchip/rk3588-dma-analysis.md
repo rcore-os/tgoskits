@@ -40,7 +40,7 @@ USB 核心通过内核适配取得 DMA 服务；设备能力随 `Kernel` 保存�
 
 ### 2.1 内核适配
 
-`backend/kmod/osal.rs` 的 `Kernel` 保存 `DeviceDma` 与 `KernelOp`，后者继承 `DmaOp` 并提供延时。`drivers/ax-driver/src/usb/mod.rs` 的 `UsbKernel` 把连续分配、一致性分配、streaming 映射及同步转发到 `axklib::dma::op()`。
+`backend/kmod/osal.rs` 的 `Kernel` 分别保存 `DeviceDma` 与 `KernelOp`。前者是探测时按实际控制器绑定的 DMA 能力，后者只提供延时等运行时服务。`drivers/ax-driver/src/usb/dwc.rs` 依据 `linux,sysdev_is_parent` 选择请求者，从 `GHWPARAMS0.AWIDTH` 读取寻址上限；xHCI 还需检查自身的 `AC64`。
 
 | 操作类别 | 平台适配入口 | 资源边界 |
 | --- | --- | --- |

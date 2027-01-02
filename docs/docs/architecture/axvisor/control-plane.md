@@ -98,7 +98,7 @@ flowchart TB
     TRA -.->|"禁止依赖声明层"| CAP
 ```
 
-`transport` 直接调用 `manager` 与 `axvm`，这不违反门禁：规则只写了四条允许边和两条禁止边，从没有规定传输层只能依赖领域层。控制面里的 `domain` 指的是文件暂存和登记表差分；配置候选扫描位于不受 `web` 条件编译约束的 `vm_pool.rs`，由 shell 和 HTTP 共用。「客户机是什么、这个状态下能否启动」属于 `axvm` 的状态机与 `manager` 的编排，它的家不在控制面内。这条边界由 `scripts/test/check_axvisor_control_layers.py` 作为静态门禁常驻 CI，它同时扫描 Rust 侧的路径字面量和前端的引导路径常量。
+`transport` 直接调用 `manager` 与 `axvm`，这不违反门禁：规则只写了四条允许边和两条禁止边，从没有规定传输层只能依赖领域层。控制面里的 `domain` 指的是文件暂存和登记表差分；配置候选扫描位于不受 `web` 条件编译约束的 `vm_pool.rs`，由 shell 和 HTTP 共用。「客户机是什么、这个状态下能否启动」属于 `axvm` 的状态机与 `manager` 的编排，它的家不在控制面内。这条边界由 `tools/ci/check_axvisor_control_layers.py` 作为静态门禁常驻 CI，它同时扫描 Rust 侧的路径字面量和前端的引导路径常量。
 
 ### 3.2 控制面新增的领域
 

@@ -1,13 +1,13 @@
 # monitor - 软件来源与可复现性（provenance）
 
-适配目标：StarryOS × 四架构（x86_64 / aarch64 / riscv64 / loongarch64）。所有二进制/wheel/apk 均在
+适配目标：Starry × 四架构（x86_64 / aarch64 / riscv64 / loongarch64）。所有二进制/wheel/apk 均在
 `prebuild.sh` 构建期抓取 + 校验，**无任何二进制入 git**。逐档 URL + sha256 见 `assets/MANIFEST.md`。
 
 ## 1. Prometheus 3.11.3 + promtool（github.com/prometheus/prometheus, v3.11.3 release）
 
 - 资产：`prometheus-3.11.3.linux-<goarch>.tar.gz`，内含 `prometheus`（server）+ `promtool`，均为
   CGO-free 纯静态 Go 二进制（`file` 报 statically linked，`netgo,builtinassets` → web UI 已嵌），在
-  musl/StarryOS 直接跑，无需 libc/ld-musl 接线。
+  musl/Starry 直接跑，无需 libc/ld-musl 接线。
 - 官方 linux 架构含 amd64/arm64/**riscv64**（有 riscv64，**无 loong64**）。
 - **x86_64 / aarch64 / riscv64**：官方预编译。sha256 与上游 `sha256sums.txt` 逐字一致（2026-07-02
   对 live release 复核）。
@@ -32,7 +32,7 @@
 
 - 资产：`grafana-13.0.1.linux-<goarch>.tar.gz`，内含单个 CGO-free 纯静态 Go 二进制 `bin/grafana`
   （`grafana server` / `grafana cli` 为子命令）+ `public/`（前端 SPA）+ `conf/`（defaults.ini）；内嵌
-  SQLite 存储。在 musl/StarryOS 直接跑，无需 libc。
+  SQLite 存储。在 musl/Starry 直接跑，无需 libc。
 - 官方 linux 架构含 amd64/arm64/**riscv64**（有 riscv64，**无 loong64**）。
 - **x86_64 / aarch64 / riscv64**：官方预编译（tarball sha256 与 dl.grafana.com `*.tar.gz.sha256` 一致，
   2026-07-03 对 live 复核）。

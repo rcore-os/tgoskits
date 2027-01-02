@@ -11,8 +11,8 @@ use alloc::alloc::{alloc_zeroed, dealloc};
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{
-    ContiguousBuffer, DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-    DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    ContiguousBuffer, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 use rdif_eth::DmaBuffer;
 
@@ -22,11 +22,11 @@ const TEST_BUFFER_BYTES: usize = 2048;
 struct TestDma;
 
 impl TestDma {
-    unsafe fn allocate(layout: Layout) -> Option<DmaAllocHandle> {
-        let pointer = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+    unsafe fn allocate(layout: Layout) -> Result<DmaAllocHandle, DmaError> {
+        let pointer = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         // SAFETY: the allocation satisfies `layout` and stays live until the
         // paired deallocator receives this handle.
-        Some(unsafe {
+        Ok(unsafe {
             DmaAllocHandle::new(
                 pointer,
                 pointer,
@@ -37,7 +37,7 @@ impl TestDma {
     }
 }
 
-impl DmaOp for TestDma {
+unsafe impl DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         4096
     }
@@ -46,20 +46,21 @@ impl DmaOp for TestDma {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         // SAFETY: handles come from `allocate` and are released exactly once.
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { Self::allocate(layout) }
     }
 
@@ -68,7 +69,9 @@ impl DmaOp for TestDma {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+unsafe impl DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -85,8 +88,14 @@ impl DmaOp for TestDma {
         )
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
 }
+
+impl DmaBinding for TestDma {}
+
+impl DmaCache for TestDma {}
 
 /// Identity-mapped direct host memory: one pointer is both CPU and device
 /// address, so a test buffer needs no explicit streaming synchronization.
@@ -101,11 +110,13 @@ fn allocate() -> ContiguousBuffer {
         ),
         &TEST_DMA,
     );
-    let pool = dma.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dma.clone(),
         Layout::from_size_align(TEST_BUFFER_BYTES, 64).expect("test layout is valid"),
         DmaDirection::Bidirectional,
         1,
-    );
+    )
+    .unwrap();
     match pool.alloc() {
         Ok(buffer) => buffer,
         Err(_) => panic!("test DMA allocation must succeed"),

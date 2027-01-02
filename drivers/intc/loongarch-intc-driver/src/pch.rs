@@ -254,6 +254,13 @@ impl PchPicController {
         Ok(())
     }
 
+    /// Reads the active-low input mask without acknowledging pending events.
+    pub fn is_enabled(&self, input: PchInput) -> Result<bool, IntcError> {
+        self.check_input(input)?;
+        let (register, bit) = pch_register_bit(input);
+        Ok(self.registers().mask[register].get() & bit == 0)
+    }
+
     /// Returns the EIOINTC vector assigned to a local input.
     pub fn external_vector_for_input(&self, input: PchInput) -> Result<EioVector, IntcError> {
         self.check_input(input)?;

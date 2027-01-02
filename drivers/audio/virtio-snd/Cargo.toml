@@ -8,11 +8,10 @@ license = "Apache-2.0"
 description = "Portable VirtIO sound PCM driver"
 
 [dependencies]
-mbarrier.workspace = true
-mmio-api.workspace = true
+ax-virtio-queue.workspace = true
+ax-virtio-transport.workspace = true
+dma-api.workspace = true
 rdif-audio.workspace = true
-virtio-drivers.workspace = true
-zerocopy.workspace = true
 
 [package.metadata.clippy]
 configurations = [

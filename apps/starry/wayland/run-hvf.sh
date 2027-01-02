@@ -8,7 +8,7 @@ TARGET="aarch64-unknown-none-softfloat"
 
 ROOTFS_BASE="$WORKSPACE/target/axbuild/rootfs/rootfs-${ARCH}-alpine.img"
 ROOTFS_APP="$WORKSPACE/target/axbuild/rootfs/rootfs-${ARCH}-wayland.img"
-KERNEL="$WORKSPACE/target/${TARGET}/release/starryos.bin"
+KERNEL="$WORKSPACE/target/${TARGET}/release/starry.bin"
 BUILD_CONFIG="$SCRIPT_DIR/build-${TARGET}.toml"
 PROVISION_MARKER=".wayland-provisioned"
 WAYLAND_ROOTFS_MB="${STARRY_WAYLAND_ROOTFS_MB:-4096}"
@@ -208,7 +208,7 @@ require_tool qemu-system-aarch64
 
 # ---- Build ----
 if [ "$NO_BUILD" = false ]; then
-    echo "==> Building StarryOS for $ARCH..."
+    echo "==> Building Starry for $ARCH..."
     cd "$WORKSPACE"
     cargo xtask starry build --arch "$ARCH" --config "$BUILD_CONFIG"
 fi
@@ -326,7 +326,7 @@ if [ "$USE_COCOA" = false ]; then
 fi
 
 echo ""
-echo "==> Launching StarryOS ($ACCEL, $DISPLAY_NAME display)..."
+echo "==> Launching Starry ($ACCEL, $DISPLAY_NAME display)..."
 echo "    Login as root, then:"
 echo "      weston --backend=drm-backend.so --renderer=pixman &"
 echo "      gtk4-demo"

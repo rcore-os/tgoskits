@@ -1,4 +1,4 @@
-features = ["ax-driver/virtio-core"]
+features = ["arceos"]
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
 max_cpu_num = 1

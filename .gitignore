@@ -71,7 +71,7 @@ __pycache__/
 .image.toml
 coverage/
 third_party/
-os/StarryOS-REF
+os/Starry-REF
 .DS_Store
 *.tmp
 *.swp
@@ -92,3 +92,5 @@ offline-monitor-analysis*.html
 /.tgos/experiments/
 /.tgos/plans/
 /tools/hardware-kit/web/test-results/
+
+tests/benchmarks/arceos/component-bench/module/target/

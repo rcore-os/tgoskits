@@ -154,6 +154,16 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
 					consume, context);
 }
 
+int ivshmem_set_notify(struct ivshmem *connection, int enabled)
+{
+	if (connection == NULL) {
+		return -EINVAL;
+	}
+
+	return tgos_ivshmem_set_notify_peer(connection->peer_id,
+					    enabled != 0 ? 1 : 0);
+}
+
 int ivshmem_close(struct ivshmem *connection)
 {
 	int result;

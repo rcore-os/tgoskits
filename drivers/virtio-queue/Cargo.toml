@@ -12,4 +12,5 @@ test-support = []
 [dependencies]
 dma-api.workspace = true
 mbarrier.workspace = true
-virtio-drivers.workspace = true
+ax-virtio-transport.workspace = true
+virtio-spec.workspace = true

@@ -8,8 +8,8 @@ This crate carries only the virtio-gpu control protocol that the current display
 fuller GPU driver; this crate also provides an optional independent cursor queue. Transactional
 display exposes cursor planes only for a backend with proven cursor completion semantics.
 
-传输层沿用 `virtio-drivers` 的 `Transport`。控制队列与块设备、网卡共用
-`ax-virtio-queue`，三者都从各自设备的 `DeviceDma` 分配队列内存。同步命令占用固定的
+设备控制使用 `ax-virtio-transport::Device`。控制队列通过 `ax-virtio-queue` 持有自己的
+通知端点；光标队列也独占通知端点，两者都用该设备的 `DeviceDma` 分配内存。同步命令占用固定的
 发送页和接收页。异步命令的请求、响应、间接描述符共用一个预分配槽，大载荷单独分配。
 设备归还描述符后才能复用该槽，超时后必须等复位确认。光标命令使用独立的一页队列。
 `render` 功能增加原生显示事务和资源管理，协议层不依赖操作系统或 Linux DRM 接口。
@@ -31,24 +31,24 @@ Negotiated capabilities are tracked separately, not inferred from one another. `
 rejects a non-zero `context_init` with `Unsupported` unless `VIRTIO_GPU_F_CONTEXT_INIT` was
 negotiated, leaving the legacy `context_init == 0` VIRGL path intact.
 
-Device-configuration interrupts are decoded in the core: `ack_interrupt` reads `Config.events_read`,
-reports a display change only when `VIRTIO_GPU_EVENT_DISPLAY` is pending, and clears that bit through
-`Config.events_clear`. An unreadable events register conservatively reports a display change and a
-failed clear is ignored, so the interrupt is never dropped from the IRQ path.
+硬中断端点 `GpuInterrupt` 独占设备中断状态的确认权，只报告队列提示并记录配置变化待处理位。
+任务侧 `VirtIoGpu::take_display_change` 检查该标志，再按 `events_read`、`events_clear` 处理
+`VIRTIO_GPU_EVENT_DISPLAY`，不重读全局中断状态。事件寄存器不可读时按显示变化处理，
+清除失败也不会吞掉变化。控制和光标完成仍以各自队列的结果为准。
 
 The code derives from `rcore-os/virtio-drivers` and keeps its MIT license (see `LICENSE`).
 
 ## 显式资源退休（`render`，#3170）
 
-ArceOS 启动画面和 StarryOS 的 DRM 都通过 `rdif_display::transaction` 提交显示请求。
+ArceOS 启动画面和 Starry 的 DRM 都通过 `rdif_display::transaction` 提交显示请求。
 `DisplaySession::check` 按图层同时检查主画面和光标的候选图像，试算不占用图像槽位。
 正式提交前，KMS 为旧画面保留引用和完成记录。设备拒绝提交时，同一条记录负责释放新视图。
 设备接受后，命令完成才允许投递事件，旧视图释放或设备确认停止之后才能解除旧画面的读依赖。
 
-`VirtIoGpu::initialize` 在发布队列前检查
+`VirtIoGpu::new` 通过 `Device::negotiate` 在发布队列前检查
 [VirtIO 1.2 第 6.1 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)定义的
 `VIRTIO_F_ACCESS_PLATFORM`。当前队列使用客户机物理地址，因此拒绝提供该位的设备。
-平台从启动内存图中取出可用 RAM，并逐段核对物理范围。StarryOS 的
+平台从启动内存图中取出可用 RAM，并逐段核对物理范围。Starry 的
 `SharedFramebuffer::allocate` 在这些范围内分配连续页，`/dev/fb0` 映射与设备附件共享同一个
 `SharedBuffer`，用户映射持有的页不会随画面切换而释放。
 
@@ -70,11 +70,17 @@ Starry 的 GEM 和 framebuffer 释放时把资源句柄交给 `ax_graphics::reti
 
 本入口不处理 MAP 或 CREATE 的未知结果。旧 `CREATE_BLOB` 不交付逐请求结果，不能用本入口推断
 失败 CREATE 的 backing 已安全；后续迁移需要在 CREATE 发布前接受并持有 backing，公开真实
-CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 reset 作为该迁移的回收入口。
+CREATE 结果，并以匹配清理或确认 reset 收回。
+
+驱动停止和析构只执行有界复位检查。复位未确认时，仍存活的 owner 保留队列和资源并允许任务重查；
+必须析构时则隔离队列内存、资源 backing 和已移交的 BAR 保留令牌，不让它们重新被分配。
+渲染层 `GpuError::DeviceLost` 只表示已确认停止，未确认时返回不含停机证明的 `GpuError::Io`，
+异步 fence 继续报告未完成。仍由调用方持有的 BAR 保留令牌或借给裸协议层的 DMA 地址，不能仅凭
+错误或析构就释放，必须等独立的停机或资源退休证明。
 
 ## 事务光标（`render`，#3170）
 
-- `VirtIoGpu::new(transport, monotonic_ns, true, bind_dma)` 只建立队列。PCI 接线需要现代 VirtIO、
+- `VirtIoGpu::new(device, monotonic_ns, true, bind_dma)` 只建立队列。PCI 接线需要现代 VirtIO、
   非空 queue 1、有效的 queue 1 doorbell、coherent DMA、至少一个 scanout 和可用完成中断；任务侧
   在接受工作后以及共享 IRQ/截止时间触发时调用事务显示 `service`。
 - 事务显示选定时，若队列可用，从设备的单调 ID 分配器为每个输出保留一个私有资源 ID。

@@ -70,7 +70,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     )?;
     let grf_base = iomap(RK3588_CRU_GRF_BASE, RK3588_CRU_GRF_SIZE)?;
 
-    let cru = alloc::sync::Arc::new(RawSpinLock::new(Cru::new(
+    let cru = alloc::sync::Arc::new(RawSpinLock::new_initialized(Cru::new(
         SocType::Rk3588,
         window.as_nonnull_ptr(),
         grf_base,

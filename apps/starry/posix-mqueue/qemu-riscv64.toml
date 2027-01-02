@@ -1,4 +1,4 @@
-# posix-mqueue riscv64 - POSIX message queue (mq_*) carpet on StarryOS.
+# posix-mqueue riscv64 - POSIX message queue (mq_*) carpet on Starry.
 # Platform: dynamic (uefi=false / to_bin=true raw-binary boot). All test binaries are
 # static musl, injected into the managed Alpine rootfs overlay by prebuild.sh.
 args = [

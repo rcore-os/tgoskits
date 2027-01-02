@@ -1,10 +1,15 @@
 # RKNPU Direct DMA 提交恢复与权限边界
 
+本文保留问题复现和历史基线。当前 [共享 DMA 设计](shared-dma.md) 用不透明对象令牌取代原始内核地址；任务快照与回写只使用当前文件已解析的后备。
+
+本文记录直连路径的原始问题和验证结果。后续 [RK3588 NPU 设备地址转换](rk3588-npu-iommu.md)
+由设备树选择 Direct 或 Translated；两条路径均保留提交权限检查，设备域不等于进程隔离。
+
 ## 问题与方案
 
 提交 [`3b769254b0fb3fb49215f4141cd909fae8ce4ef9`](https://github.com/rcore-os/tgoskits/commit/3b769254b0fb3fb49215f4141cd909fae8ce4ef9)
 （2026-09-12，PR #2327，`fix(rknpu): copy and validate user task arrays before NPU submit`）
-要求 translated IOMMU 才能提交用户任务，而 RK3588 当前采用 Direct DMA，
+要求 translated IOMMU 才能提交用户任务，而当时 RK3588 采用 Direct DMA，
 且 GEM CPU 映射未支持 translated domain，导致 RKNN 初始化后第一次 run 被拒绝。
 另一个 ABI 问题是 `task_obj_addr` 被当成普通用户地址复制：vendor runtime 实际传回
 MemCreate 的对象标识。不能用移除全局检查或直接解引用该值解决。
@@ -32,7 +37,7 @@ Direct DMA 中命令流仍可编码任意物理地址；CAP_SYS_RAWIO 持有者�
 本方案不验证全部 NPU 指令，也不为该操作者提供内存隔离。未来若要开放普通用户，
 必须完成硬件 IOMMU 与 CPU/GEM 映射支持，不能放宽此授权条件。
 
-超时沿用现有同步提交期限和 reset/recovery；恢复失败进入设备 quarantine。
+超时不会自动证明硬件停机。保留在途任务和访问守卫，后续请求只回收已确认完成的工作；故障或无法确认完成时不再放行新任务。
 授权不跨请求缓存。新增 unsafe 边界在合入前须由驱动/内存领域审查，本轮仅本地修改与板测。
 
 ## 验证与回退
@@ -48,7 +53,7 @@ Direct DMA 中命令流仍可编码任意物理地址；CAP_SYS_RAWIO 持有者�
 
 ## 系统调用兼容性对照
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | ioctl / AArch64 29：RKNPU_SUBMIT | [Rockchip 77168c8 rknpu_job.c](https://github.com/rockchip-linux/kernel/blob/77168c8d5ab82399f65a80e9f807b50ba37cf483/drivers/rknpu/rknpu_job.c) | 从 vendor GEM 对象取得任务，提交并返回完成状态 | sys_ioctl → Card1File::ioctl → handle_submit → submit_rawio；per-open 锁保护对象 | 部分正确 | 对齐对象 ABI；Direct DMA 额外要求 CAP_SYS_RAWIO，尚无无特权 IOMMU 路径。板上测试结果见本轮报告。 |
 

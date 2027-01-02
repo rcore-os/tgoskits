@@ -1,0 +1,37 @@
+board_type = "ROC-RK3568-PC"
+http_boot_image = true
+# Start the benchmark shell directly on the board's ext4 root.
+cmdline = 'root=PARTLABEL=rootfs rw axfs.root_only rootfstype=ext4 console=ttyFIQ0 earlycon=uart8250,mmio32,0xfe660000 irqchip.gicv3_nolpi=1 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
+fail_regex = [
+  '(?i)\bpanic(?:ked)?\b',
+  '(?m)^RK3568_BLOCK_RW_BENCH_SESSION_FAILED\s*$',
+  '(?m)^block-rw-bench: error: .*$',
+  '(?m)^block-rw-bench: .*verify=(?:fail|mismatch).*$',
+  '(?i)(block-rw-bench|sh): .*not found',
+  '(?i)\bI/O error\b',
+]
+timeout = 1200
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+
+shell_cmd = """
+if [ "${TG_BENCH_OS:-starry}" != linux ]; then
+  while read -r source mountpoint rest; do
+    case "$mountpoint" in
+      /boot|/userdata)
+        printf 'block-rw-bench: %s: unexpected mount %s on %s\\n' error "$source" "$mountpoint"
+        exit 1
+        ;;
+    esac
+  done < /proc/mounts || exit 1
+fi
+export BLOCK_RW_BENCH_REQUIRE_SESSION=1
+export BLOCK_RW_BENCH_ROOT_DEVICE='PARTLABEL=rootfs'
+export BLOCK_RW_BENCH_CONTROLLER='rk3568-dwcmshc-emmc'
+export BLOCK_RW_BENCH_SUCCESS_MARKER='RK3568_BLOCK_RW_BENCH_PASSED'
+export BLOCK_RW_BENCH_MAX_TRANSFER_BYTES='1048064'
+"""
+success_regex = [
+  '(?m)^RK3568_BLOCK_RW_BENCH_PASSED\s*$',
+]

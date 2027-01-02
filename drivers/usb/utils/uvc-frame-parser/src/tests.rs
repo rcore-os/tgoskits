@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crab_uvc::{UncompressedFormat, VideoFormat};
+    use crab_uvc::{UncompressedFormat, VideoFormat, VideoFormatType};
     use tempfile::TempDir;
 
-    use super::*;
     use crate::{Parser, Pixel};
 
     #[tokio::test]
@@ -17,11 +16,11 @@ mod tests {
         let parser = Parser::new(input_dir, output_dir).await;
 
         // 创建测试的视频格式
-        let video_format = VideoFormat::Uncompressed {
+        let video_format = VideoFormat {
             width: 1280,
             height: 720,
             frame_rate: 60,
-            format_type: UncompressedFormat::Yuy2,
+            format_type: VideoFormatType::Uncompressed(UncompressedFormat::Yuy2),
         };
 
         // 写入格式信息
@@ -45,7 +44,8 @@ mod tests {
         let parser = Parser::new(input_dir, output_dir).await;
 
         // 测试 MJPEG 格式
-        let mjpeg_format = VideoFormat::Mjpeg {
+        let mjpeg_format = VideoFormat {
+            format_type: VideoFormatType::Mjpeg,
             width: 1920,
             height: 1080,
             frame_rate: 30,

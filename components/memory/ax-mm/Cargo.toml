@@ -1,0 +1,39 @@
+[package]
+name = "ax-mm"
+version = "0.9.0"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+authors = ["Yuekai Jia <equation618@gmail.com>"]
+description = "ArceOS virtual memory management module"
+license.workspace = true
+
+[features]
+copy = ["page-table-generic/copy-from"]
+ipi = ["ax-irq/ipi"]
+# Test-only fault-injection hooks for kernel paging regressions (e.g. `arceos-cpu-tests`);
+# disabled in default production builds.
+fault-injection = []
+
+[dependencies]
+axklib.workspace = true
+ax-alloc = { workspace = true }
+ax-plat.workspace = true
+ax-percpu.workspace = true
+ax-irq.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
+ax-lazyinit.workspace = true
+log.workspace = true
+ax-memory-addr.workspace = true
+ax-memory-set.workspace = true
+dma-api.workspace = true
+page-table-generic.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ax-cpu.workspace = true
+ax-plat = {workspace = true, features = ["host-test"]}
+ax-percpu = {workspace = true, features = ["host-test"]}
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+# A versioned test dependency would create a publish cycle through ax-graphics.
+ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }

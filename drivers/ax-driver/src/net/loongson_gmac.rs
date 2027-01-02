@@ -6,12 +6,13 @@ use alloc::{
     vec,
 };
 use core::{
-    mem::size_of,
-    ptr::{NonNull, addr_of_mut},
+    mem::ManuallyDrop,
+    ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use ax_sync::RawSpinLock;
+use dma_api::{CoherentArray, DeviceDma, DmaError};
 use log::{debug, info, warn};
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
@@ -164,11 +165,9 @@ const DMA_INT_ENABLE: u32 = DMA_INT_NORMAL
     | DMA_INT_TX_STOPPED
     | DMA_INT_TX_COMPLETED;
 const HW_DMA_MASK_32: u64 = u32::MAX as u64;
-// The LS2K1000 board memory map used here stays below 4 GiB, while the TLSF
-// allocator backend does not implement the special dma32 allocation path.
-// Use the normal DMA allocation path and still reject addresses the GMAC cannot
-// encode before writing descriptors.
-const QUEUE_DMA_MASK: u64 = u64::MAX;
+// LS2K1000 GMAC descriptors only encode 32-bit DMA addresses; keep queue
+// advertisement aligned with the hardware limit.
+const QUEUE_DMA_MASK: u64 = HW_DMA_MASK_32;
 const MDIO_TIMEOUT: usize = 100_000;
 const DMA_RESET_TIMEOUT: usize = 1_000_000;
 const QUEUE_ID: NetQueueId = NetQueueId::new(0);
@@ -204,15 +203,6 @@ struct DmaDesc {
 }
 
 impl DmaDesc {
-    const fn empty() -> Self {
-        Self {
-            status: 0,
-            length: 0,
-            buffer1: 0,
-            buffer2: 0,
-        }
-    }
-
     fn owned_by_dma(self) -> bool {
         self.status & DESC_OWN_BY_DMA != 0
     }
@@ -228,20 +218,7 @@ impl DmaDesc {
     }
 }
 
-#[repr(C, align(64))]
-struct GmacRing {
-    tx: [DmaDesc; RING_SIZE],
-    rx: [DmaDesc; RING_SIZE],
-}
-
-impl GmacRing {
-    const fn new() -> Self {
-        Self {
-            tx: [DmaDesc::empty(); RING_SIZE],
-            rx: [DmaDesc::empty(); RING_SIZE],
-        }
-    }
-}
+const DESC_WORDS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Mmio {
@@ -335,7 +312,7 @@ impl GmacRegs {
             }
             core::hint::spin_loop();
         }
-        Err(GmacError::DmaResetTimeout)
+        Err(GmacError::ResetTimeout)
     }
 
     fn set_mac_address(self, mac: [u8; 6]) {
@@ -490,16 +467,23 @@ impl LinkState {
 
 #[derive(Debug)]
 enum GmacError {
-    DmaResetTimeout,
-    DmaAddressTooHigh { name: &'static str, addr: u64 },
+    ResetTimeout,
+    Allocation { name: &'static str, error: DmaError },
+    AddressTooHigh { name: &'static str },
 }
 
 impl core::fmt::Display for GmacError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::DmaResetTimeout => write!(f, "DMA reset timed out"),
-            Self::DmaAddressTooHigh { name, addr } => {
-                write!(f, "{name} above 32-bit DMA window: {addr:#x}")
+            Self::ResetTimeout => write!(f, "DMA reset timed out"),
+            Self::Allocation { name, error } => {
+                write!(
+                    f,
+                    "failed to allocate coherent DMA memory for {name}: {error}"
+                )
+            }
+            Self::AddressTooHigh { name } => {
+                write!(f, "{name} outside the 32-bit DMA window")
             }
         }
     }
@@ -516,6 +500,7 @@ impl GmacNet {
         mmio: NonNull<u8>,
         resource_addr: usize,
         mac_address: [u8; 6],
+        dma: &DeviceDma,
     ) -> Result<Self, GmacError> {
         let regs = GmacRegs::new(mmio);
         let version = regs.mac.read(GMAC_VERSION);
@@ -542,23 +527,14 @@ impl GmacNet {
         regs.reset_dma()?;
         regs.set_mac_address(mac_address);
 
-        let rings = ring_ptrs();
-        let buffers = buffer_ptrs();
-        let tx_base = dma_addr32(rings.tx.cast::<u8>(), "tx descriptor ring")?;
-        let rx_base = dma_addr32(rings.rx.cast::<u8>(), "rx descriptor ring")?;
-        let tx_buf0 = dma_addr32(buffer_ptr(buffers.tx, 0), "tx buffer")?;
-        let rx_buf0 = dma_addr32(buffer_ptr(buffers.rx, 0), "rx buffer")?;
-        let _ = dma_addr32(buffer_ptr(buffers.tx, RING_SIZE - 1), "last tx buffer")?;
-        let _ = dma_addr32(buffer_ptr(buffers.rx, RING_SIZE - 1), "last rx buffer")?;
+        let storage = GmacDmaStorage::new(dma)?;
+        let tx_base = storage.tx_ring_base;
+        let rx_base = storage.rx_ring_base;
+        let tx_buf0 = storage.tx_buf_base;
+        let rx_buf0 = storage.rx_buf_base;
 
-        unsafe {
-            rings.tx.write_bytes(0, RING_SIZE);
-            rings.rx.write_bytes(0, RING_SIZE);
-            buffers.tx.write_bytes(0, RING_SIZE * BUFFER_SIZE);
-            buffers.rx.write_bytes(0, RING_SIZE * BUFFER_SIZE);
-        }
-        init_tx_ring(rings.tx);
-        init_rx_ring(rings.rx);
+        init_tx_ring(storage.tx_desc_ptr(0));
+        init_rx_ring(storage.rx_desc_ptr(0));
         dma_barrier();
 
         regs.init_dma_regs(tx_base, rx_base);
@@ -581,7 +557,7 @@ impl GmacNet {
         );
 
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new(GmacState::new(regs, rings, buffers))),
+            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(regs, storage))),
             irq_state: Arc::new(GmacIrqState::new()),
             mac_address,
         })
@@ -682,13 +658,21 @@ impl NetPollIrqControl for GmacIrqControl {
     }
 
     fn shutdown(&mut self) -> Result<(), NetError> {
-        let inner = self.inner.lock_irqsave();
+        let mut inner = self.inner.lock_irqsave();
         inner.regs.disable_irq();
         inner.regs.stop_tx_rx();
-        inner
-            .regs
-            .reset_dma()
-            .map_err(|_| NetError::DmaShutdownUnconfirmed)
+        if inner.regs.reset_dma().is_ok() {
+            Ok(())
+        } else {
+            inner.dma.quarantine();
+            for buffer in inner.tx_buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            for buffer in inner.rx_buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            Err(NetError::DmaShutdownUnconfirmed)
+        }
     }
 
     fn rearm_and_check(&mut self, _now_nanos: u64) -> Result<NetRearmResult, NetError> {
@@ -770,28 +754,126 @@ fn handle_gmac_status(inner: &mut GmacState, status: u32) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RingPtrs {
-    tx: *mut DmaDesc,
-    rx: *mut DmaDesc,
+struct GmacDmaStorage {
+    tx_ring: ManuallyDrop<CoherentArray<u32>>,
+    rx_ring: ManuallyDrop<CoherentArray<u32>>,
+    tx_buffers: ManuallyDrop<CoherentArray<u8>>,
+    rx_buffers: ManuallyDrop<CoherentArray<u8>>,
+    tx_ring_base: u32,
+    rx_ring_base: u32,
+    tx_buf_base: u32,
+    rx_buf_base: u32,
+    quarantined: bool,
 }
 
-unsafe impl Send for RingPtrs {}
-unsafe impl Sync for RingPtrs {}
+impl GmacDmaStorage {
+    fn new(dma: &DeviceDma) -> Result<Self, GmacError> {
+        let tx_ring = dma
+            .coherent_array_zero_with_align::<u32>(RING_SIZE * DESC_WORDS, BUFFER_ALIGN)
+            .map_err(|error| GmacError::Allocation {
+                name: "tx descriptor ring",
+                error,
+            })?;
+        let rx_ring = dma
+            .coherent_array_zero_with_align::<u32>(RING_SIZE * DESC_WORDS, BUFFER_ALIGN)
+            .map_err(|error| GmacError::Allocation {
+                name: "rx descriptor ring",
+                error,
+            })?;
+        let tx_buffers = dma
+            .coherent_array_zero_with_align::<u8>(RING_SIZE * BUFFER_SIZE, BUFFER_ALIGN)
+            .map_err(|error| GmacError::Allocation {
+                name: "tx buffer pool",
+                error,
+            })?;
+        let rx_buffers = dma
+            .coherent_array_zero_with_align::<u8>(RING_SIZE * BUFFER_SIZE, BUFFER_ALIGN)
+            .map_err(|error| GmacError::Allocation {
+                name: "rx buffer pool",
+                error,
+            })?;
 
-#[derive(Clone, Copy)]
-struct BufferPtrs {
-    tx: *mut u8,
-    rx: *mut u8,
+        let tx_ring_base = checked_dma_range32(
+            tx_ring.dma_addr().as_u64(),
+            tx_ring.bytes_len() as u64,
+            "tx descriptor ring",
+        )?;
+        let rx_ring_base = checked_dma_range32(
+            rx_ring.dma_addr().as_u64(),
+            rx_ring.bytes_len() as u64,
+            "rx descriptor ring",
+        )?;
+        let tx_buf_base = checked_dma_range32(
+            tx_buffers.dma_addr().as_u64(),
+            tx_buffers.bytes_len() as u64,
+            "tx buffer pool",
+        )?;
+        let rx_buf_base = checked_dma_range32(
+            rx_buffers.dma_addr().as_u64(),
+            rx_buffers.bytes_len() as u64,
+            "rx buffer pool",
+        )?;
+
+        Ok(Self {
+            tx_ring: ManuallyDrop::new(tx_ring),
+            rx_ring: ManuallyDrop::new(rx_ring),
+            tx_buffers: ManuallyDrop::new(tx_buffers),
+            rx_buffers: ManuallyDrop::new(rx_buffers),
+            tx_ring_base,
+            rx_ring_base,
+            tx_buf_base,
+            rx_buf_base,
+            quarantined: false,
+        })
+    }
+
+    fn tx_desc_ptr(&self, index: usize) -> *mut u32 {
+        unsafe { self.tx_ring.as_ptr().as_ptr().add(index * DESC_WORDS) }
+    }
+
+    fn rx_desc_ptr(&self, index: usize) -> *mut u32 {
+        unsafe { self.rx_ring.as_ptr().as_ptr().add(index * DESC_WORDS) }
+    }
+
+    fn tx_buf_ptr(&self, index: usize) -> *mut u8 {
+        unsafe { self.tx_buffers.as_ptr().as_ptr().add(index * BUFFER_SIZE) }
+    }
+
+    fn rx_buf_ptr(&self, index: usize) -> *mut u8 {
+        unsafe { self.rx_buffers.as_ptr().as_ptr().add(index * BUFFER_SIZE) }
+    }
+
+    fn tx_buf_addr(&self, index: usize) -> u32 {
+        self.tx_buf_base + (index * BUFFER_SIZE) as u32
+    }
+
+    fn rx_buf_addr(&self, index: usize) -> u32 {
+        self.rx_buf_base + (index * BUFFER_SIZE) as u32
+    }
+
+    fn quarantine(&mut self) {
+        self.quarantined = true;
+    }
 }
 
-unsafe impl Send for BufferPtrs {}
-unsafe impl Sync for BufferPtrs {}
+impl Drop for GmacDmaStorage {
+    fn drop(&mut self) {
+        if self.quarantined {
+            return;
+        }
+        // SAFETY: Shutdown confirmed DMA reset before drop.
+        unsafe {
+            ManuallyDrop::drop(&mut self.tx_ring);
+            ManuallyDrop::drop(&mut self.rx_ring);
+            ManuallyDrop::drop(&mut self.tx_buffers);
+            ManuallyDrop::drop(&mut self.rx_buffers);
+        }
+    }
+}
 
 struct GmacState {
     regs: GmacRegs,
-    rings: RingPtrs,
-    buffers: BufferPtrs,
+    dma: GmacDmaStorage,
     tx_buffers: [Option<DmaBuffer>; RING_SIZE],
     rx_buffers: [Option<DmaBuffer>; RING_SIZE],
     tx_next: usize,
@@ -807,11 +889,10 @@ struct GmacState {
 }
 
 impl GmacState {
-    fn new(regs: GmacRegs, rings: RingPtrs, buffers: BufferPtrs) -> Self {
+    fn new(regs: GmacRegs, dma: GmacDmaStorage) -> Self {
         Self {
             regs,
-            rings,
-            buffers,
+            dma,
             tx_buffers: core::array::from_fn(|_| None),
             rx_buffers: core::array::from_fn(|_| None),
             tx_next: 0,
@@ -857,6 +938,12 @@ impl ITxQueue for GmacTxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
         let len = buffer.len();
         if len == 0 || len > BUFFER_SIZE || len > DESC_SIZE1_MASK as usize {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
@@ -872,17 +959,15 @@ impl ITxQueue for GmacTxQueue {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
-        let desc = unsafe { inner.rings.tx.add(idx).read_volatile() };
+        let desc_ptr = inner.dma.tx_desc_ptr(idx);
+        let desc = unsafe { read_desc(desc_ptr) };
         if desc.owned_by_dma() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
         let ring_end = idx == RING_SIZE - 1;
-        let tx_buf = buffer_ptr(inner.buffers.tx, idx);
-        let tx_bus_addr = match dma_addr32_net(tx_buf) {
-            Ok(address) => address,
-            Err(error) => return Err(SubmitError::new(buffer, error)),
-        };
+        let tx_buf = inner.dma.tx_buf_ptr(idx);
+        let tx_bus_addr = inner.dma.tx_buf_addr(idx);
         buffer.read_with_cpu(len, |packet| unsafe {
             tx_buf.copy_from_nonoverlapping(packet.as_ptr(), len);
         });
@@ -896,16 +981,11 @@ impl ITxQueue for GmacTxQueue {
         let length = len as u32 & DESC_SIZE1_MASK;
 
         unsafe {
-            write_desc_cpu_owned(
-                inner.rings.tx.add(idx),
-                status & !DESC_OWN_BY_DMA,
-                length,
-                tx_bus_addr,
-            );
+            write_desc_cpu_owned(desc_ptr, status & !DESC_OWN_BY_DMA, length, tx_bus_addr);
         }
         dma_barrier();
         unsafe {
-            set_desc_status(inner.rings.tx.add(idx), status);
+            set_desc_status(desc_ptr, status);
         }
         dma_barrier();
 
@@ -936,19 +1016,20 @@ impl ITxQueue for GmacTxQueue {
         let mut inner = self.inner.lock_irqsave();
         let idx = inner.tx_busy;
         inner.tx_buffers[idx].as_ref()?;
-        let desc = unsafe { inner.rings.tx.add(idx).read_volatile() };
+        let desc_ptr = inner.dma.tx_desc_ptr(idx);
+        let desc = unsafe { read_desc(desc_ptr) };
         if desc.owned_by_dma() {
             return None;
         }
 
         let ring_end = idx == RING_SIZE - 1;
         unsafe {
-            inner.rings.tx.add(idx).write_volatile(DmaDesc {
-                status: if ring_end { TX_DESC_END_OF_RING } else { 0 },
-                length: 0,
-                buffer1: 0,
-                buffer2: 0,
-            });
+            write_desc_cpu_owned(
+                desc_ptr,
+                if ring_end { TX_DESC_END_OF_RING } else { 0 },
+                0,
+                0,
+            );
         }
         let buffer = inner.tx_buffers[idx].take().expect("checked above");
         inner.tx_busy = ring_next(idx);
@@ -974,6 +1055,7 @@ impl ITxQueue for GmacTxQueue {
             );
         }
 
+        let _ = buffer.complete_from_cpu();
         Some(buffer)
     }
 }
@@ -997,6 +1079,13 @@ impl IRxQueue for GmacRxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if buffer.is_quarantined() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.is_in_flight() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        // CPU-copy path: GMAC DMAs into `inner.dma.rx_buffers`, never into `buffer`.
         if buffer.capacity() < BUFFER_SIZE {
             warn!(
                 "{DEVICE_NAME}: reject rx buffer len={}, required={BUFFER_SIZE}",
@@ -1012,29 +1101,23 @@ impl IRxQueue for GmacRxQueue {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
-        let desc = unsafe { inner.rings.rx.add(idx).read_volatile() };
+        let desc_ptr = inner.dma.rx_desc_ptr(idx);
+        let desc = unsafe { read_desc(desc_ptr) };
         if desc.owned_by_dma() {
             warn!("{DEVICE_NAME}: rx desc {idx} is still owned by DMA");
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
 
         let ring_end = idx == RING_SIZE - 1;
-        let rx_buf = buffer_ptr(inner.buffers.rx, idx);
-        let rx_bus_addr = match dma_addr32_net(rx_buf) {
-            Ok(address) => address,
-            Err(error) => {
-                warn!("{DEVICE_NAME}: rx buffer {idx} is not usable by GMAC: {error:?}");
-                return Err(SubmitError::new(buffer, error));
-            }
-        };
+        let rx_bus_addr = inner.dma.rx_buf_addr(idx);
         let length =
             (BUFFER_SIZE as u32 & DESC_SIZE1_MASK) | if ring_end { RX_DESC_END_OF_RING } else { 0 };
         unsafe {
-            write_desc_cpu_owned(inner.rings.rx.add(idx), 0, length, rx_bus_addr);
+            write_desc_cpu_owned(desc_ptr, 0, length, rx_bus_addr);
         }
         dma_barrier();
         unsafe {
-            set_desc_status(inner.rings.rx.add(idx), DESC_OWN_BY_DMA);
+            set_desc_status(desc_ptr, DESC_OWN_BY_DMA);
         }
         dma_barrier();
 
@@ -1061,7 +1144,8 @@ impl IRxQueue for GmacRxQueue {
         let mut inner = self.inner.lock_irqsave();
         let idx = inner.rx_busy;
         inner.rx_buffers[idx].as_ref()?;
-        let desc = unsafe { inner.rings.rx.add(idx).read_volatile() };
+        let desc_ptr = inner.dma.rx_desc_ptr(idx);
+        let desc = unsafe { read_desc(desc_ptr) };
         if desc.owned_by_dma() {
             return None;
         }
@@ -1069,12 +1153,12 @@ impl IRxQueue for GmacRxQueue {
 
         let ring_end = idx == RING_SIZE - 1;
         unsafe {
-            inner.rings.rx.add(idx).write_volatile(DmaDesc {
-                status: 0,
-                length: if ring_end { RX_DESC_END_OF_RING } else { 0 },
-                buffer1: 0,
-                buffer2: 0,
-            });
+            write_desc_cpu_owned(
+                desc_ptr,
+                0,
+                if ring_end { RX_DESC_END_OF_RING } else { 0 },
+                0,
+            );
         }
         let mut buffer = inner.rx_buffers[idx].take().expect("checked above");
         inner.rx_busy = ring_next(idx);
@@ -1093,7 +1177,7 @@ impl IRxQueue for GmacRxQueue {
         }
 
         let len = desc.rx_length().min(buffer.capacity());
-        let rx_buf = buffer_ptr(inner.buffers.rx, idx);
+        let rx_buf = inner.dma.rx_buf_ptr(idx);
         buffer.write_with_cpu(|target| unsafe {
             target.as_mut_ptr().copy_from_nonoverlapping(rx_buf, len);
         });
@@ -1112,29 +1196,9 @@ impl IRxQueue for GmacRxQueue {
     }
 }
 
-#[repr(C, align(64))]
-struct AlignedGmacRing(GmacRing);
-
-#[repr(C, align(64))]
-struct GmacBuffers {
-    tx: [[u8; BUFFER_SIZE]; RING_SIZE],
-    rx: [[u8; BUFFER_SIZE]; RING_SIZE],
-}
-
-impl GmacBuffers {
-    const fn new() -> Self {
-        Self {
-            tx: [[0; BUFFER_SIZE]; RING_SIZE],
-            rx: [[0; BUFFER_SIZE]; RING_SIZE],
-        }
-    }
-}
-
-#[unsafe(link_section = ".dma_uncached")]
-static mut GMAC_RING: AlignedGmacRing = AlignedGmacRing(GmacRing::new());
-
-#[unsafe(link_section = ".dma_uncached")]
-static mut GMAC_BUFFERS: GmacBuffers = GmacBuffers::new();
+// Coherent DMA rings and packet buffers are allocated per probe from the
+// requester's bound `DeviceDma` instead of relying on an unproven linker
+// section name.
 
 fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, plat_dev) = probe.into_parts();
@@ -1167,16 +1231,12 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         info.node.name(),
     );
 
-    let dev = GmacNet::new(mmio, resource_paddr, mac_address).map_err(|err| {
-        OnProbeError::other(format!("failed to init {DEVICE_NAME} from FDT: {err}"))
-    })?;
     let binding_info = gmac_binding_info(&info)?;
     let irq_source_count = binding_info.irq_sources().len();
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u64::MAX),
-    ));
+    let dma = crate::fdt_device_dma(&info, dma_api::DmaConstraints::new(HW_DMA_MASK_32))?;
+    let dev = GmacNet::new(mmio, resource_paddr, mac_address, &dma).map_err(|err| {
+        OnProbeError::other(format!("failed to init {DEVICE_NAME} from FDT: {err}"))
+    })?;
     plat_dev.register_net_with_info(DEVICE_NAME, dev, dma, binding_info)?;
     info!(
         "registered {DEVICE_NAME} network device: irq_sources={irq_source_count}, \
@@ -1240,98 +1300,71 @@ fn valid_unicast_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac[0] & 1 == 0
 }
 
-fn ring_ptrs() -> RingPtrs {
-    unsafe {
-        let ring = addr_of_mut!(GMAC_RING.0);
-        let tx_cached = addr_of_mut!((*ring).tx).cast::<DmaDesc>();
-        let rx_cached = addr_of_mut!((*ring).rx).cast::<DmaDesc>();
-        RingPtrs {
-            tx: tx_cached,
-            rx: rx_cached,
-        }
-    }
-}
-
-fn buffer_ptrs() -> BufferPtrs {
-    unsafe {
-        let buffers = addr_of_mut!(GMAC_BUFFERS);
-        let tx_cached = addr_of_mut!((*buffers).tx).cast::<u8>();
-        let rx_cached = addr_of_mut!((*buffers).rx).cast::<u8>();
-        BufferPtrs {
-            tx: tx_cached,
-            rx: rx_cached,
-        }
-    }
-}
-
-fn buffer_ptr(base: *mut u8, index: usize) -> *mut u8 {
-    unsafe { base.add(index * BUFFER_SIZE) }
-}
-
-fn init_tx_ring(tx: *mut DmaDesc) {
+fn init_tx_ring(tx: *mut u32) {
     for i in 0..RING_SIZE {
         let ring_end = i == RING_SIZE - 1;
         unsafe {
-            tx.add(i).write_volatile(DmaDesc {
-                status: if ring_end { TX_DESC_END_OF_RING } else { 0 },
-                length: 0,
-                buffer1: 0,
-                buffer2: 0,
-            });
+            write_desc_cpu_owned(
+                tx.add(i * DESC_WORDS),
+                if ring_end { TX_DESC_END_OF_RING } else { 0 },
+                0,
+                0,
+            );
         }
     }
 }
 
-fn init_rx_ring(rx: *mut DmaDesc) {
+fn init_rx_ring(rx: *mut u32) {
     for i in 0..RING_SIZE {
         let ring_end = i == RING_SIZE - 1;
         unsafe {
-            rx.add(i).write_volatile(DmaDesc {
-                status: 0,
-                length: if ring_end { RX_DESC_END_OF_RING } else { 0 },
-                buffer1: 0,
-                buffer2: 0,
-            });
+            write_desc_cpu_owned(
+                rx.add(i * DESC_WORDS),
+                0,
+                if ring_end { RX_DESC_END_OF_RING } else { 0 },
+                0,
+            );
         }
     }
 }
 
-unsafe fn write_desc_cpu_owned(desc: *mut DmaDesc, status: u32, length: u32, buffer1: u32) {
+unsafe fn read_desc(desc: *mut u32) -> DmaDesc {
     unsafe {
-        desc.write_volatile(DmaDesc {
-            status,
-            length,
-            buffer1,
-            buffer2: 0,
-        });
+        DmaDesc {
+            status: desc.read_volatile(),
+            length: desc.add(1).read_volatile(),
+            buffer1: desc.add(2).read_volatile(),
+            buffer2: desc.add(3).read_volatile(),
+        }
     }
 }
 
-unsafe fn set_desc_status(desc: *mut DmaDesc, status: u32) {
+unsafe fn write_desc_cpu_owned(desc: *mut u32, status: u32, length: u32, buffer1: u32) {
     unsafe {
-        let status_ptr = addr_of_mut!((*desc).status);
-        status_ptr.write_volatile(status);
+        desc.write_volatile(status);
+        desc.add(1).write_volatile(length);
+        desc.add(2).write_volatile(buffer1);
+        desc.add(3).write_volatile(0);
     }
 }
 
-fn dma_addr32(ptr: *const u8, name: &'static str) -> Result<u32, GmacError> {
-    let paddr = dma_paddr(ptr);
-    if paddr > HW_DMA_MASK_32 {
-        return Err(GmacError::DmaAddressTooHigh { name, addr: paddr });
+unsafe fn set_desc_status(desc: *mut u32, status: u32) {
+    unsafe {
+        desc.write_volatile(status);
     }
-    Ok(paddr as u32)
 }
 
-fn dma_addr32_net(ptr: *const u8) -> Result<u32, NetError> {
-    let paddr = dma_paddr(ptr);
-    if paddr > HW_DMA_MASK_32 {
-        return Err(NetError::NoMemory);
+/// Verifies that the entire inclusive byte range `[base, base + bytes - 1]`
+/// fits within the GMAC's 32-bit descriptor address width.
+fn checked_dma_range32(base: u64, bytes: u64, name: &'static str) -> Result<u32, GmacError> {
+    let end = bytes
+        .checked_sub(1)
+        .and_then(|offset| base.checked_add(offset))
+        .unwrap_or(u64::MAX);
+    if base > HW_DMA_MASK_32 || end > HW_DMA_MASK_32 {
+        return Err(GmacError::AddressTooHigh { name });
     }
-    Ok(paddr as u32)
-}
-
-fn dma_paddr(ptr: *const u8) -> u64 {
-    axklib::mem::virt_to_phys((ptr as usize).into()).as_usize() as u64
+    Ok(base as u32)
 }
 
 fn ring_next(index: usize) -> usize {
@@ -1363,6 +1396,23 @@ fn dma_barrier() {
 
 const _: () = {
     assert!(size_of::<DmaDesc>() == 16);
-    assert!(size_of::<AlignedGmacRing>().is_multiple_of(BUFFER_ALIGN));
-    assert!(size_of::<GmacBuffers>().is_multiple_of(BUFFER_ALIGN));
+    assert!(core::mem::size_of::<DmaDesc>() == DESC_WORDS * core::mem::size_of::<u32>());
+    assert!((RING_SIZE * DESC_WORDS * core::mem::size_of::<u32>()).is_multiple_of(BUFFER_ALIGN));
+    assert!((RING_SIZE * BUFFER_SIZE).is_multiple_of(BUFFER_ALIGN));
 };
+
+#[cfg(test)]
+mod tests {
+    use super::checked_dma_range32;
+
+    #[test]
+    fn checked_dma_range32_rejects_end_above_32bit() {
+        assert_eq!(
+            checked_dma_range32(0xffff_f000, 0x1000, "ok").unwrap(),
+            0xffff_f000
+        );
+        assert!(checked_dma_range32(0xffff_f800, 0x1000, "straddle").is_err());
+        assert!(checked_dma_range32(0x1_0000_0000, 0x1000, "high").is_err());
+        assert!(checked_dma_range32(0x1000, 0, "empty").is_err());
+    }
+}

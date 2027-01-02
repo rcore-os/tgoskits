@@ -107,7 +107,7 @@ U-Boot 和 Board 测试不属于普通 QEMU 快速上手的必做步骤。它们
 
 ## 3. U-Boot 测试
 
-需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board-<板卡>-<客户机>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus-linux.toml`。
+需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board/<板卡>/<客户机>/board-<板卡>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus.toml`。
 
 当前 `test uboot` 已维护的板型组合示例：
 
@@ -169,7 +169,7 @@ tftpboot ${loadaddr} tftp-smoke.txt
 
 ### 3.2 运行与分阶段判定
 
-OrangePi 的 Linux VM 配置 `os/axvisor/configs/vms/orangepi-5-plus/linux-smp1.toml` 至少需要两项客户机资源：
+OrangePi 的 Linux VM 配置 `platforms/axplat-dyn/boards/orangepi-5-plus/axvisor/guests/linux-smp1.toml` 至少需要两项客户机资源：
 
 - `${env:AXVISOR_GUEST_ASSETS}/linux/orangepi-5-plus`：Linux 客户机内核；
 - `${env:AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio`：客户机 initramfs。
@@ -216,7 +216,7 @@ cargo xtask axvisor test uboot \
   --uboot-config tmp/orangepi-5-plus-uboot.toml
 ```
 
-`--uboot-config` 指向刚才创建的本地串口和网络配置；用例本身使用 `test-suit/axvisor/board/orangepi-5-plus/linux/board-orangepi-5-plus-linux.toml`，由其中的 `cmdline`、`shell_check_steps` 等字段驱动启动与检查。
+`--uboot-config` 指向刚才创建的本地串口和网络配置；用例本身使用 `tests/system/axvisor/board/orangepi-5-plus/linux/board-orangepi-5-plus.toml`，由其中的 `cmdline`、`shell_check_steps` 等字段驱动启动与检查。
 
 判断依据如下：
 
@@ -232,15 +232,15 @@ cargo xtask axvisor test uboot \
 ## 4. Board 测试
 
 `test board` 依赖已有板级环境或 self-hosted runner。这里的命令按
-test-suit 中的板卡名选择平台；指定 `--board` 后，会依次运行测试命名空间中匹配的
+tests/system 中的板卡名选择平台；指定 `--board` 后，会依次运行测试命名空间中匹配的
 `board-*.toml` 测例。`test board` 不再扫描 `apps/axvisor/`，因此下面的 OrangePi
 命令只运行测试套件中的匹配用例，不包含 PCIe 网卡直通应用。
 
 当前 `test board` 使用板卡名：
 
 ```bash
-cargo xtask axvisor test board --board orangepi-5-plus-linux
-cargo xtask axvisor test board --board rock-4d-linux
+cargo xtask axvisor test board --board orangepi-5-plus --test-case linux
+cargo xtask axvisor test board --board rock-4d --test-case linux
 ```
 
 应用使用独立的 `app` 入口。先列出应用，再运行 PCIe 网卡直通；`-t` 相对

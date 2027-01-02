@@ -7,20 +7,17 @@ keywords = ["os", "driver"]
 license = "MIT"
 name = "rdif-eth"
 repository.workspace = true
-version = "0.6.0"
+version = "0.7.0"
 
 [dependencies]
-dma-api = { workspace = true }
+dma-api = { workspace = true, features = ["pool"] }
 rdif-base = { workspace = true }
 thiserror.workspace = true
 zeroize.workspace = true
-
-[dev-dependencies]
-dma-api = { workspace = true, features = ["pool"] }
 
 [features]
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 # Path-only test support is stripped from published packages, avoiding a cycle
 # through the runtime's driver dependencies.
-ax-runtime = { path = "../../../os/arceos/modules/axruntime", features = ["host-test"] }
+ax-runtime = { path = "../../../components/runtime/ax-runtime", features = ["host-test"] }

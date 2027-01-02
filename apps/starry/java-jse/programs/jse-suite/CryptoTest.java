@@ -16,7 +16,7 @@ import javax.crypto.spec.*;
  * the original. No external I/O, no network, no /dev/random blocking, no JIT or
  * timing dependence. Asymmetric keys are embedded (PKCS#8 / X.509 DER) so there
  * is no runtime key generation cost except one cheap EC P-256 keygen, and
- * SecureRandom is always explicitly seeded (SHA1PRNG) -> musl / StarryOS safe.
+ * SecureRandom is always explicitly seeded (SHA1PRNG) -> musl / Starry safe.
  *
  * Coverage matrix:
  *   MessageDigest (java.security)   MD5 / SHA-1 / SHA-224/256/384/512 /
@@ -82,7 +82,7 @@ public class CryptoTest {
 
     /* A freshly seeded SHA1PRNG. Used everywhere randomness is needed so the carpet
      * never touches the platform default SecureRandom (which would read the OS entropy
-     * device); this keeps every operation non-blocking on StarryOS. */
+     * device); this keeps every operation non-blocking on Starry. */
     static SecureRandom seededRng(long seed) throws Exception {
         SecureRandom r = SecureRandom.getInstance("SHA1PRNG");
         r.setSeed(seed);
@@ -332,7 +332,7 @@ public class CryptoTest {
     static void cipherRoundTrip() throws Exception {
         SecretKeySpec key = new SecretKeySpec(unhex("000102030405060708090a0b0c0d0e0f"), "AES");
         byte[] iv16 = unhex("0f0e0d0c0b0a09080706050403020100");
-        byte[] msg = utf8("StarryOS carpet-grade cipher round trip payload #1");
+        byte[] msg = utf8("Starry carpet-grade cipher round trip payload #1");
 
         for (String tf : new String[]{"AES/CBC/PKCS5Padding", "AES/ECB/PKCS5Padding",
                                       "AES/CTR/NoPadding", "AES/CFB/NoPadding", "AES/OFB/NoPadding"}) {

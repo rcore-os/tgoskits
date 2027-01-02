@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(board_rknpu_resources C)
+add_executable(syscall-test-rknpu-resources main.c)
+add_executable(rknpu-submit-access
+    "${CMAKE_CURRENT_LIST_DIR}/../../../../../../../apps/starry/aka-rk3588/tests/rknpu-submit-access.c")
+foreach(probe syscall-test-rknpu-resources rknpu-submit-access)
+    target_compile_options(${probe} PRIVATE -Wall -Wextra -Werror)
+    target_link_options(${probe} PRIVATE -static)
+    install(TARGETS ${probe} RUNTIME DESTINATION usr/bin/starry-test-suit)
+endforeach()

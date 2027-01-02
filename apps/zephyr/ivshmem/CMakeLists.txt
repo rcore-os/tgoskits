@@ -25,12 +25,12 @@ if(CONFIG_TGOS_IVSHMEM)
   # to the committed root lock.
   file(GLOB_RECURSE TGOS_IVSHMEM_RUST_INPUTS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/rust/src/*.rs"
-    "${TGOSKITS_ROOT}/virtualization/axivshmem/src/*.rs")
+    "${TGOSKITS_ROOT}/components/virtualization/axivshmem/src/*.rs")
   list(APPEND TGOS_IVSHMEM_RUST_INPUTS
     "${TGOS_IVSHMEM_RUST_MANIFEST}"
     "${TGOSKITS_ROOT}/Cargo.lock"
     "${TGOSKITS_ROOT}/rust-toolchain.toml"
-    "${TGOSKITS_ROOT}/virtualization/axivshmem/Cargo.toml"
+    "${TGOSKITS_ROOT}/components/virtualization/axivshmem/Cargo.toml"
     "${TGOSKITS_ROOT}/Cargo.toml")
 
   add_custom_command(

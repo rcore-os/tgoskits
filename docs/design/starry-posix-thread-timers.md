@@ -1,4 +1,4 @@
-# StarryOS 线程定向 POSIX 定时器
+# Starry 线程定向 POSIX 定时器
 
 ## 问题与验收
 

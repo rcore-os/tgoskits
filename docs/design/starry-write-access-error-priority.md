@@ -58,16 +58,16 @@ zero failures.
 
 The dispatch path is:
 
-1. `os/StarryOS/kernel/src/syscall/mod.rs` selects `sys_write`, `sys_writev`,
+1. `kernels/starry/src/syscall/mod.rs` selects `sys_write`, `sys_writev`,
    `sys_pwritev`, `sys_pwritev2`, or `sys_io_uring_enter`.
-2. `os/StarryOS/kernel/src/syscall/fs/io.rs` resolves the descriptor, validates
+2. `kernels/starry/src/syscall/fs/io.rs` resolves the descriptor, validates
    operation-specific arguments, imports user memory, applies Memfd seal
    policy, and executes the write.
-3. `os/StarryOS/kernel/src/file/mod.rs` exposes the `FileLike` capability
+3. `kernels/starry/src/file/mod.rs` exposes the `FileLike` capability
    boundary. Every implementation must explicitly declare its write-access
    result; file-backed wrappers delegate to their underlying `File`, while
    special descriptors return their object-specific error.
-4. `os/StarryOS/kernel/src/syscall/fs/io_uring.rs` routes
+4. `kernels/starry/src/syscall/fs/io_uring.rs` routes
    `IORING_OP_WRITEV` through `sys_pwritev2` and stream `IORING_OP_WRITE`
    through `sys_write`, so `io_uring_enter` observes the same validation.
 

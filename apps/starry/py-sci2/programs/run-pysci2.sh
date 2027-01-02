@@ -24,7 +24,7 @@ export NUMEXPR_NUM_THREADS=1
 
 # glibc conda stack: generate /etc/ld.so.cache so ctypes.util.find_library("c") (used by
 # threadpoolctl -> scikit-learn) resolves libc.so.6 like a normal glibc box instead of returning
-# None and falling into the CDLL(None, RTLD_NOLOAD) dlopen path that fails on StarryOS.
+# None and falling into the CDLL(None, RTLD_NOLOAD) dlopen path that fails on Starry.
 [ -x /sbin/ldconfig ] && /sbin/ldconfig 2>/dev/null
 
 # Optional glibc conda bring-up probe (present only on PYSCI2_CONDA x86_64/aarch64 builds).

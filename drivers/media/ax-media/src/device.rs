@@ -7,8 +7,7 @@ use alloc::{
 use core::any::Any;
 
 use ax_sync::Mutex;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 
 use crate::{
     Result, V4l2Error,
@@ -39,12 +38,12 @@ struct Sessions {
 /// State owned by one open video file description. Duplicated descriptors share it.
 pub struct VideoFile {
     fh: Mutex<V4l2Fh>,
-    event_poll: Arc<PollSet>,
+    event_poll: Arc<Source>,
 }
 
 impl VideoFile {
     /// The event readiness source for this file description.
-    pub fn event_poll_set(&self) -> &Arc<PollSet> {
+    pub fn event_poll_set(&self) -> &Arc<Source> {
         &self.event_poll
     }
 
@@ -59,9 +58,9 @@ impl VideoDevice {
     pub fn new(driver: Arc<Mutex<dyn V4L2DriverOps>>, name: &'static str) -> Self {
         Self {
             driver,
-            dispatcher: Mutex::new(IoctlDispatcher::new()),
+            dispatcher: Mutex::new_initialized(IoctlDispatcher::new()),
             name,
-            sessions: Mutex::new(Sessions {
+            sessions: Mutex::new_initialized(Sessions {
                 files: Vec::new(),
                 exclusive: false,
                 owner: None,
@@ -91,8 +90,11 @@ impl VideoDevice {
                     let mut driver = self.driver.lock();
                     let mut fh = file.fh.lock();
                     driver.subscribe_event(&mut fh, &sub)?;
-                    if fh.pending() > 0 {
-                        unsafe { file.event_poll.wake(IoEvents::PRI) };
+                    let pending = fh.pending() > 0;
+                    drop(fh);
+                    drop(driver);
+                    if pending {
+                        file.event_poll.notify(IoEvents::PRI);
                     }
                     return Ok(());
                 }
@@ -190,18 +192,16 @@ impl VideoDevice {
                 sessions.owner = None;
             }
         }
+        // A failed start may have rolled the buffer queue back to stopped.
+        if matches!(
+            (cmd, result.is_ok()),
+            (VideoIoctl::Modern(IoctlCmd::StreamOff), true)
+                | (VideoIoctl::Modern(IoctlCmd::StreamOn), false)
+        ) && let Some(source) = self.vb_poll_set()
+        {
+            source.notify_all(IoEvents::IN | IoEvents::ERR);
+        }
         result
-    }
-
-    fn max_priority(&self) -> u32 {
-        self.sessions
-            .lock()
-            .files
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|file| file.fh.lock().prio())
-            .max()
-            .unwrap_or(0)
     }
 
     /// Reject configuration changes by a file below the current device priority.
@@ -212,6 +212,24 @@ impl VideoDevice {
         } else {
             Ok(())
         }
+    }
+
+    fn max_priority(&self) -> u32 {
+        self.live_files()
+            .into_iter()
+            .map(|file| file.fh.lock().prio())
+            .max()
+            .unwrap_or(0)
+    }
+
+    // Keep upgraded references alive until the session lock has been released.
+    fn live_files(&self) -> Vec<Arc<VideoFile>> {
+        self.sessions
+            .lock()
+            .files
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     /// 禁用指定 ioctl。
@@ -244,7 +262,7 @@ impl VideoDevice {
     }
 
     /// 获取 vb2 唤醒源。
-    pub fn vb_poll_set(&self) -> Option<Arc<PollSet>> {
+    pub fn vb_poll_set(&self) -> Option<Arc<Source>> {
         self.driver.lock().vb_poll_set()
     }
 
@@ -259,8 +277,8 @@ impl VideoDevice {
             self.driver.lock().open()?;
         }
         let file = Arc::new(VideoFile {
-            fh: Mutex::new(V4l2Fh::new()),
-            event_poll: Arc::new(PollSet::new()),
+            fh: Mutex::new_initialized(V4l2Fh::new()),
+            event_poll: Arc::new(Source::new()),
         });
         sessions.files.push(Arc::downgrade(&file));
         sessions.exclusive = exclusive;
@@ -280,26 +298,30 @@ impl VideoDevice {
         if was_owner {
             sessions.owner = None;
         }
-        if sessions.files.is_empty() {
-            self.driver.lock().release();
+        let last = sessions.files.is_empty();
+        if !last && !was_owner {
+            return;
+        }
+        let driver = self.driver.lock();
+        let source = driver.vb_poll_set();
+        if last {
+            driver.release();
             sessions.exclusive = false;
-        } else if was_owner {
-            self.driver.lock().close_owner();
+        } else {
+            driver.close_owner();
+        }
+        drop(driver);
+        drop(sessions);
+        if let Some(source) = source {
+            source.notify_all(IoEvents::IN | IoEvents::ERR);
         }
     }
 
     /// 投递事件。
     pub fn queue_event(&self, ev: &Event) {
-        let files = self
-            .sessions
-            .lock()
-            .files
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>();
-        for file in files {
+        for file in self.live_files() {
             if file.fh.lock().queue_event(*ev) != QueueOutcome::NoSubscription {
-                unsafe { file.event_poll.wake(IoEvents::PRI) };
+                file.event_poll.notify(IoEvents::PRI);
             }
         }
     }

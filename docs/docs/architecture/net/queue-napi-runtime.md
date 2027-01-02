@@ -19,7 +19,7 @@ sidebar_label: "队列级 NAPI 运行时"
 - 物理网卡只支持完整 IRQ 模式。缺少 IRQ、固定 affinity、mask/rearm 或 worker pin 能力时初始化失败。
 - 本次不保留旧 polling、OOB wake、动态 queue 创建、设备级 IRQ 控制或同步 protocol poll 的兼容入口。
 
-这项改动属于高风险架构变更：它同时改变公开驱动接口、IRQ 生命周期、DMA 所有权、SMP 调度和 StarryOS socket 唤醒路径。实现和验证应按本文的阶段边界独立审查。
+这项改动属于高风险架构变更：它同时改变公开驱动接口、IRQ 生命周期、DMA 所有权、SMP 调度和 Starry socket 唤醒路径。实现和验证应按本文的阶段边界独立审查。
 
 ## 2. 问题、用户与成功标准
 
@@ -37,9 +37,9 @@ PR #1775 曾实际暴露生产初始化与 split-route helper 各启动一个永
 ### 2.2 直接用户
 
 - `rdif-eth` 和 `rd-net` 的可移植网卡驱动与适配层。
-- ArceOS/StarryOS/Axvisor 的网络运行时。
+- ArceOS/Starry/Axvisor 的网络运行时。
 - virtio-net、E1000、RTL8125、FXMAC、Loongson GMAC 与 AIC8800/SDIO 后端。
-- 依赖 Linux socket readiness、errno、信号中断与 restart 语义的 StarryOS 用户态程序。
+- 依赖 Linux socket readiness、errno、信号中断与 restart 语义的 Starry 用户态程序。
 
 ### 2.3 成功标准
 
@@ -509,14 +509,11 @@ AP/STA confirmation 已由同一 owner executor 中的 command/RX 有限状态�
 ### 14.1 virtio-net
 
 - 只有 `QUEUE_INTERRUPT` 才返回 `Schedule`；configuration-only 或空 status 为 `Spurious`。
-- IRQ 无法进入 transport gate 时设置 deferred probe 位并返回 `ProbeDeferred`，不得自旋。
-- task poll 期间关闭 virtqueue callback；`rearm_and_check()` 开启 callback 后立即检查 used ring 和 deferred transport status。
-- 锁定的 `virtio-drivers 0.13.0` 中，`poll_receive()`/`poll_transmit()` 只调用
-  `VirtQueue::peek_used()`，不会推进 `last_used_idx` 或释放 descriptor；它们只用于
-  rearm 窗口的非消费 pending 检查。只有 queue reclaim 调用
-  `receive_complete()`/`transmit_complete()` 后，`pop_used()` 才消费 completion 并归还
-  inflight token。
-- transport ACK、queue used-ring 检查与 callback rearm 全在 group owner CPU。
+- 硬中断端点独占确认寄存器，不需要借用设备控制端点，也不等待队列锁。
+- 轮询期间关闭队列通知；`rearm_and_check()` 重新使能后立即复查队列进度和已发布的中断状态。
+- `ax-virtio-queue` 的非消费检查不推进已用索引、不释放描述符。只有队列所有者
+  校验完成项并回收描述符链后，才能归还对应的在途缓冲区。
+- 中断确认、队列完成检查与重新使能在同一轮询组的所有者 CPU 上执行。
 
 ### 14.2 E1000
 
@@ -618,7 +615,7 @@ Loom 或等价穷举模型覆盖：
 - source scan 确认网络注册无 `IrqAffinity::Any`、无 remote wake。
 - shared IRQ spurious、mask-before-poll、under-budget rearm、pending-after-rearm、独立子预算、submit error 归还 token、stop 后拒绝调度。
 
-### 16.4 StarryOS Linux ABI
+### 16.4 Starry Linux ABI
 
 真实 syscall 回归覆盖 blocking/nonblocking connect、accept、send/recv、poll/epoll wake、peer/concurrent close、signal interruption 与 restart。断言返回值、errno、事件消费、signal mask 和 syscall restart；不以“程序最终退出 0”替代中间语义断言。
 

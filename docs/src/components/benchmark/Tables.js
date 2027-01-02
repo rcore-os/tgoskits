@@ -9,14 +9,23 @@ import {formatPercent, formatUnit, formatValue} from '../../lib/benchmark/index.
 const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
 
 /** Current value, baseline, change and trend for every visible series. */
-export function ComparisonTable({groups, windowBuilds, windowStart, hidden}) {
+export function ComparisonTable({
+  groups,
+  windowBuilds,
+  windowStart,
+  currentIndex,
+  hidden,
+}) {
+  const hasLinux = groups.some(({items}) =>
+    items.some((item) => !hidden.has(item.seriesId) && item.series.linux),
+  );
   const body = [];
   for (const {group, items} of groups) {
     const visible = items.filter((item) => !hidden.has(item.seriesId));
     if (visible.length === 0) continue;
     body.push(
       <tr className={styles.groupRow} key={group.id}>
-        <th colSpan={6} title={group.path}>
+        <th colSpan={hasLinux ? 7 : 6} title={group.path}>
           {group.title}
           {group.details.map((detail) => (
             <code key={detail}>{detail}</code>
@@ -33,6 +42,8 @@ export function ComparisonTable({groups, windowBuilds, windowStart, hidden}) {
           unit={group.unit}
           color={SERIES_COLORS[index % SERIES_COLORS.length]}
           values={item.series.values.slice(windowStart, windowStart + windowBuilds.length)}
+          currentIndex={currentIndex}
+          showLinux={hasLinux}
         />,
       );
     });
@@ -46,6 +57,13 @@ export function ComparisonTable({groups, windowBuilds, windowStart, hidden}) {
           <tr>
             <th>指标</th>
             <th className={styles.num}>当前值</th>
+            {hasLinux && (
+              <th
+                className={`${styles.num} ${styles.linuxValue}`}
+                title="同一构建的 Linux 实测对照；历史缺失显示 —">
+                Linux（同轮）
+              </th>
+            )}
             <th className={styles.num}>基线</th>
             <th className={styles.num}>变化</th>
             <th>状态</th>
@@ -58,8 +76,9 @@ export function ComparisonTable({groups, windowBuilds, windowStart, hidden}) {
   );
 }
 
-function ComparisonRow({item, unit, color, values}) {
+function ComparisonRow({item, unit, color, values, currentIndex, showLinux}) {
   const {series} = item;
+  const linuxValue = series.linux?.values[currentIndex] ?? null;
   return (
     <tr>
       <td title={series.id}>
@@ -67,6 +86,13 @@ function ComparisonRow({item, unit, color, values}) {
         {series.title !== series.label && <span className={styles.mono}> {series.label}</span>}
       </td>
       <td className={styles.num}>{formatValue(item.current, unit)}</td>
+      {showLinux && (
+        <td
+          className={`${styles.num} ${styles.linuxValue}`}
+          title={series.linux?.id ?? '同轮无 Linux 对照'}>
+          {formatValue(linuxValue, unit)}
+        </td>
+      )}
       <td className={styles.num}>{formatValue(item.baseline, unit)}</td>
       <td className={styles.num}>{item.delta === null ? '—' : formatPercent(item.delta)}</td>
       <td>
@@ -79,7 +105,7 @@ function ComparisonRow({item, unit, color, values}) {
   );
 }
 
-/** Every build in the window as a row, one column per visible series. */
+/** Every build in the window as a row, with any paired Linux columns next to their series. */
 export function TrendTable({
   group,
   items,
@@ -106,9 +132,16 @@ export function TrendTable({
           </a>
         </td>
         {visible.map((item) => (
-          <td className={styles.num} key={item.seriesId}>
-            {formatValue(item.series.values[index], group.unit)}
-          </td>
+          <React.Fragment key={item.seriesId}>
+            <td className={styles.num}>
+              {formatValue(item.series.values[index], group.unit)}
+            </td>
+            {item.series.linux && (
+              <td className={`${styles.num} ${styles.linuxValue}`}>
+                {formatValue(item.series.linux.values[index], group.unit)}
+              </td>
+            )}
+          </React.Fragment>
         ))}
       </tr>,
     );
@@ -123,9 +156,16 @@ export function TrendTable({
             <th>日期</th>
             <th>修订</th>
             {visible.map((item) => (
-              <th className={styles.num} key={item.seriesId}>
-                {item.series.title}
-              </th>
+              <React.Fragment key={item.seriesId}>
+                <th className={styles.num}>{item.series.title}</th>
+                {item.series.linux && (
+                  <th
+                    className={`${styles.num} ${styles.linuxValue}`}
+                    title={item.series.linux.id}>
+                    {item.series.title} · Linux（同轮）
+                  </th>
+                )}
+              </React.Fragment>
             ))}
           </tr>
         </thead>

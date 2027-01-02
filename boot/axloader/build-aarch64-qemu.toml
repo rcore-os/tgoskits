@@ -1,0 +1,10 @@
+target = "aarch64-unknown-none-softfloat"
+to_bin = true
+features = [
+  "arceos-direct",
+  "qemu-fail-202-write",
+  "ax-driver/virtio-blk",
+  "ax-driver/virtio-net",
+]
+log = "Info"
+max_cpu_num = 1

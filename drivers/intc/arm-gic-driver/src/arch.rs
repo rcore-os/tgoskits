@@ -3,7 +3,7 @@
 #[cfg(target_arch = "aarch64")]
 use aarch64_cpu::{
     asm::barrier,
-    registers::{CurrentEL, MPIDR_EL1, Readable},
+    registers::{CurrentEL, MPIDR_EL1, Read},
 };
 
 #[inline]

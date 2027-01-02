@@ -1,49 +1,37 @@
-//! VirtIO GPU discovery, DMA preparation and IRQ transport gate.
+//! VirtIO GPU discovery, DMA preparation and IRQ endpoint ownership.
 
 extern crate alloc;
 
-use alloc::{boxed::Box, format, string::ToString, sync::Arc};
-use core::{
-    num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
-};
+use alloc::{boxed::Box, format, string::ToString};
+use core::num::NonZeroUsize;
 
-use ax_sync::RawSpinLock;
-use dma_api::{DmaCoherency, DmaMapping};
+use ax_virtio_transport::{Device, DeviceType};
+use dma_api::{DeviceDma, DmaMapping};
 use rdif_display::transaction;
 use rdrive::{PlatformDevice, probe::OnProbeError};
-use virtio_drivers::{
-    PhysAddr, Result as VirtIoResult,
-    transport::{DeviceStatus, InterruptStatus, Transport},
-};
 use virtio_gpu::{
     VirtIoGpu,
-    render::{
-        BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity, RenderDevice, VirtIoGpuDevice,
-    },
+    render::{BusIdentity, GpuIrqEndpoint, PciIdentity, RenderDevice, VirtIoGpuDevice},
 };
-use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
-    BindingInfo,
+    BindingInfo, PciIrqRequirement, binding_info_from_pci,
     display::{GraphicsOwner, PlatformDeviceGraphics},
 };
-#[cfg(feature = "pci")]
-use crate::{PciIrqRequirement, binding_info_from_pci};
 
-struct VirtioGraphics<T: Transport> {
+struct VirtioGraphics {
     // Drop the interrupt mask owner before tearing down the transport.
     intx: Option<crate::pci::VirtioPciIntxControl>,
-    device: VirtIoGpuDevice<T>,
+    device: VirtIoGpuDevice,
 }
 
-impl<T: Transport + Send + 'static> rdrive::DriverGeneric for VirtioGraphics<T> {
+impl rdrive::DriverGeneric for VirtioGraphics {
     fn name(&self) -> &str {
         rdrive::DriverGeneric::name(&self.device)
     }
 }
 
-impl<T: Transport + Send + 'static> GraphicsOwner for VirtioGraphics<T> {
+impl GraphicsOwner for VirtioGraphics {
     fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
         Some(&mut self.device)
     }
@@ -118,12 +106,6 @@ impl<T: Transport + Send + 'static> GraphicsOwner for VirtioGraphics<T> {
     }
 }
 
-struct TransportOptions {
-    doorbell: bool,
-    intx: Option<crate::pci::VirtioPciIntxControl>,
-}
-
-#[cfg(feature = "pci")]
 crate::model_register!(
     name: "VirtIO GPU",
     level: ProbeLevel::PostKernel,
@@ -131,12 +113,9 @@ crate::model_register!(
     probe_kinds: &[ProbeKind::Pci { on_probe: probe_pci }],
 );
 
-#[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
     let endpoint = probe.endpoint();
-    if crate::pci::virtio_endpoint_type(endpoint)
-        != Some(virtio_drivers::transport::DeviceType::GPU)
-    {
+    if crate::pci::virtio::virtio_endpoint_type(endpoint) != Some(DeviceType::GPU) {
         return Err(OnProbeError::NotMatch);
     }
     let class = endpoint.revision_and_class();
@@ -155,34 +134,39 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // 3D face degrades to "no mappable blobs".
     let pci_info = probe.info();
     let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
-    if pci_info.iommu.is_some() {
+    let dma = super::require_direct_coherent_pci_dma(&probe, "VirtIO GPU")?;
+    // Sizing PCI BARs writes config space. VirtIO does not otherwise
+    // identify the physical scanout, so revoke before touching the BARs.
+    if !crate::display::claim_native_display(None) {
         return Err(OnProbeError::other(
-            "VirtIO GPU requires guest-physical DMA",
+            "firmware display owns the boot aperture",
         ));
     }
-    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
-    let coherency = if pci_info.dma_coherent {
-        DmaCoherency::Coherent
-    } else {
-        DmaCoherency::NonCoherent
-    };
+    let taken = crate::pci::virtio::take_virtio_gpu_transport(probe.endpoint_mut())?;
     register_transport_prepared(
         probe.into_platform_device(),
         taken.transport,
         taken.shm,
         info,
-        coherency,
+        dma,
         bus,
-        TransportOptions {
-            doorbell: taken.cursor_notify,
-            intx: Some(taken.intx),
-        },
+        Some(taken.intx),
     )
 }
 
-/// Registers a VirtIO GPU transport without firmware IRQ or DMA metadata.
+pub(super) fn register_fdt_transport(
+    info: &rdrive::register::FdtInfo<'_>,
+    platform: PlatformDevice,
+    device: Device,
+) -> Result<(), OnProbeError> {
+    let dma = super::require_direct_coherent_fdt_dma(info, "virtio-gpu")?;
+    let binding = crate::binding_info_from_fdt(info)?;
+    register_transport_with_info(platform, device, binding, dma)
+}
+
+/// Registers a VirtIO GPU transport without firmware IRQ metadata.
 ///
-/// The platform's default DMA coherency is used, no shared host-memory region
+/// The platform supplies the DMA binding. No shared host-memory region
 /// is attached, and the resulting display is published under the `virtio-gpu`
 /// platform bus identity.
 ///
@@ -190,24 +174,22 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
 ///
 /// Returns [`OnProbeError`] if the VirtIO GPU cannot be initialized or its
 /// outputs cannot be enumerated.
-pub fn register_transport<T: Transport + Send + 'static>(
+pub fn register_transport(
     platform: PlatformDevice,
-    transport: T,
+    device: Device,
+    dma: DeviceDma,
 ) -> Result<(), OnProbeError> {
     register_transport_prepared(
         platform,
-        transport,
+        device,
         None,
         BindingInfo::empty(),
-        crate::binding_resolver::platform_default_dma_coherency(),
+        dma,
         BusIdentity::Platform {
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
-        TransportOptions {
-            doorbell: false,
-            intx: None,
-        },
+        None,
     )
 }
 
@@ -220,44 +202,40 @@ pub fn register_transport<T: Transport + Send + 'static>(
 ///
 /// Returns [`OnProbeError`] if the VirtIO GPU cannot be initialized or its
 /// outputs cannot be enumerated.
-pub fn register_transport_with_info<T: Transport + Send + 'static>(
+pub fn register_transport_with_info(
     platform: PlatformDevice,
-    transport: T,
+    device: Device,
     info: BindingInfo,
-    coherency: DmaCoherency,
+    dma: DeviceDma,
 ) -> Result<(), OnProbeError> {
     register_transport_prepared(
         platform,
-        transport,
+        device,
         None,
         info,
-        coherency,
+        dma,
         BusIdentity::Platform {
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
-        TransportOptions {
-            doorbell: true,
-            intx: None,
-        },
+        None,
     )
 }
 
-fn register_transport_prepared<T: Transport + Send + 'static>(
+fn register_transport_prepared(
     platform: PlatformDevice,
-    transport: T,
+    device: Device,
     shm: Option<crate::pci::VirtioShmRegion>,
     info: BindingInfo,
-    coherency: DmaCoherency,
+    dma: DeviceDma,
     bus: BusIdentity,
-    cursor: TransportOptions,
+    intx: Option<crate::pci::VirtioPciIntxControl>,
 ) -> Result<(), OnProbeError> {
-    if coherency != DmaCoherency::Coherent {
+    if !matches!(bus, BusIdentity::Pci(_)) && !crate::display::claim_native_display(None) {
         return Err(OnProbeError::other(
-            "VirtIO GPU queues require coherent DMA",
+            "firmware display owns the boot aperture",
         ));
     }
-    let (transport, irq_endpoint) = SharedGpuTransport::new(transport);
     // The monotonic clock bounds the driver's blocking waits (`wait_fence`,
     // teardown drains), so a stalled host unwedges the holder of the GPU lock
     // with a typed timeout instead of spinning forever.
@@ -265,16 +243,11 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
     // These checks establish transport availability, not backend semantics.
-    let mut raw = VirtIoGpu::<_>::new(
-        transport,
+    let mut raw = VirtIoGpu::new(
+        device,
         axklib::time::monotonic_nanos,
-        cfg!(feature = "virtio-gpu-cursor") && cursor.doorbell && info.irq().is_some(),
-        || {
-            super::bind_guest_dma("virtio-gpu").map_err(|error| {
-                log::error!("virtio-gpu DMA: {error:?}");
-                virtio_gpu::Error::DmaError
-            })
-        },
+        cfg!(feature = "virtio-gpu-cursor") && info.irq().is_some(),
+        || Ok(dma),
     )
     .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
     let dma = raw.dma().clone();
@@ -289,201 +262,13 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
             length: region.length,
         });
     }
-    let mut identity = VirtIoGpuDevice::<SharedGpuTransport<T>>::virtual_identity();
+    let mut identity = VirtIoGpuDevice::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
     let count = raw.output_count();
-    let device = VirtIoGpuDevice::new(raw, identity, Some(irq_endpoint))
+    let device = VirtIoGpuDevice::new(raw, identity)
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
-    let irq = platform.register_graphics(
-        VirtioGraphics {
-            device,
-            intx: cursor.intx,
-        },
-        dma,
-        info,
-    );
+    let irq = platform.register_graphics(VirtioGraphics { device, intx }, dma, info);
     log::info!("registered virtio GPU outputs={count} irq={irq:?}");
     Ok(())
-}
-
-struct SharedGpuTransport<T: Transport + Send + 'static> {
-    inner: Arc<GpuTransportCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> SharedGpuTransport<T> {
-    fn new(transport: T) -> (Self, Box<dyn GpuIrqEndpoint>) {
-        let inner = Arc::new(GpuTransportCell::new(transport));
-        (
-            Self {
-                inner: Arc::clone(&inner),
-            },
-            Box::new(GpuIrq { inner }),
-        )
-    }
-}
-
-impl<T: Transport + Send + 'static> Drop for SharedGpuTransport<T> {
-    fn drop(&mut self) {
-        self.inner.shutting_down.store(true, Ordering::Release);
-    }
-}
-
-struct GpuTransportCell<T: Transport + Send + 'static> {
-    transport: RawSpinLock<T>,
-    ack_deferred: AtomicBool,
-    pending_status: AtomicU32,
-    shutting_down: AtomicBool,
-}
-
-impl<T: Transport + Send + 'static> GpuTransportCell<T> {
-    fn new(transport: T) -> Self {
-        Self {
-            transport: RawSpinLock::new(transport),
-            ack_deferred: AtomicBool::new(false),
-            pending_status: AtomicU32::new(0),
-            shutting_down: AtomicBool::new(false),
-        }
-    }
-
-    fn with_task<R>(&self, operation: impl FnOnce(&mut T) -> R) -> R {
-        let mut transport = self.transport.lock_irqsave();
-        self.ack_deferred(&mut transport);
-        let result = operation(&mut transport);
-        self.ack_deferred(&mut transport);
-        result
-    }
-
-    fn ack_deferred(&self, transport: &mut T) {
-        if self.ack_deferred.swap(false, Ordering::AcqRel) {
-            let status = transport.ack_interrupt();
-            self.pending_status
-                .fetch_or(status.bits(), Ordering::Release);
-        }
-    }
-
-    fn handle_irq(&self) -> GpuIrqEvent {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return GpuIrqEvent {
-                handled: false,
-                work_pending: false,
-            };
-        }
-        // A shared IRQ cannot wait for a task or another CPU to finish.
-        let Some(mut transport) = self.transport.try_lock_irqsave() else {
-            self.ack_deferred.store(true, Ordering::Release);
-            return GpuIrqEvent {
-                handled: false,
-                work_pending: true,
-            };
-        };
-        let status = transport.ack_interrupt();
-        self.pending_status
-            .fetch_or(status.bits(), Ordering::Release);
-        GpuIrqEvent {
-            handled: !status.is_empty(),
-            work_pending: !status.is_empty(),
-        }
-    }
-}
-
-struct GpuIrq<T: Transport + Send + 'static> {
-    inner: Arc<GpuTransportCell<T>>,
-}
-
-impl<T: Transport + Send + 'static> GpuIrqEndpoint for GpuIrq<T> {
-    fn handle_irq(&self) -> GpuIrqEvent {
-        self.inner.handle_irq()
-    }
-}
-
-impl<T: Transport + Send + 'static> Transport for SharedGpuTransport<T> {
-    fn device_type(&self) -> virtio_drivers::transport::DeviceType {
-        self.inner.with_task(|transport| transport.device_type())
-    }
-
-    fn read_device_features(&mut self) -> u64 {
-        self.inner.with_task(Transport::read_device_features)
-    }
-
-    fn write_driver_features(&mut self, features: u64) {
-        self.inner
-            .with_task(|transport| transport.write_driver_features(features));
-    }
-
-    fn max_queue_size(&mut self, queue: u16) -> u32 {
-        self.inner
-            .with_task(|transport| transport.max_queue_size(queue))
-    }
-
-    fn notify(&mut self, queue: u16) {
-        self.inner.with_task(|transport| transport.notify(queue));
-    }
-
-    fn get_status(&self) -> DeviceStatus {
-        self.inner.with_task(|transport| transport.get_status())
-    }
-
-    fn set_status(&mut self, status: DeviceStatus) {
-        self.inner
-            .with_task(|transport| transport.set_status(status));
-    }
-
-    fn set_guest_page_size(&mut self, size: u32) {
-        self.inner
-            .with_task(|transport| transport.set_guest_page_size(size));
-    }
-
-    fn requires_legacy_layout(&self) -> bool {
-        self.inner
-            .with_task(|transport| transport.requires_legacy_layout())
-    }
-
-    fn queue_set(
-        &mut self,
-        queue: u16,
-        size: u32,
-        descriptors: PhysAddr,
-        driver_area: PhysAddr,
-        device_area: PhysAddr,
-    ) {
-        self.inner.with_task(|transport| {
-            transport.queue_set(queue, size, descriptors, driver_area, device_area)
-        });
-    }
-
-    fn queue_unset(&mut self, queue: u16) {
-        self.inner
-            .with_task(|transport| transport.queue_unset(queue));
-    }
-
-    fn queue_used(&mut self, queue: u16) -> bool {
-        self.inner
-            .with_task(|transport| transport.queue_used(queue))
-    }
-
-    fn ack_interrupt(&mut self) -> InterruptStatus {
-        let direct = self.inner.with_task(Transport::ack_interrupt);
-        let pending = self.inner.pending_status.swap(0, Ordering::AcqRel);
-        direct | InterruptStatus::from_bits_retain(pending)
-    }
-
-    fn read_config_generation(&self) -> u32 {
-        self.inner
-            .with_task(|transport| transport.read_config_generation())
-    }
-
-    fn read_config_space<U: FromBytes + IntoBytes>(&self, offset: usize) -> VirtIoResult<U> {
-        self.inner
-            .with_task(|transport| transport.read_config_space(offset))
-    }
-
-    fn write_config_space<U: IntoBytes + Immutable>(
-        &mut self,
-        offset: usize,
-        value: U,
-    ) -> VirtIoResult<()> {
-        self.inner
-            .with_task(|transport| transport.write_config_space(offset, value))
-    }
 }

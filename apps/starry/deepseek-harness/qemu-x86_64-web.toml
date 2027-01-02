@@ -1,0 +1,25 @@
+args = [
+    "-machine",
+    "q35,accel=kvm:tcg",
+    # The musl Koffi addon uses SSE4.1.
+    "-cpu", "Nehalem",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0,hostfwd=tcp:127.0.0.1:3080-10.0.2.15:3080",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b']
+timeout = 0
+
+[rootfs_preparation]
+# Leave space for interactive workspaces, dependencies and session data.
+min_free_mib = 8192

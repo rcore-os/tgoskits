@@ -14,7 +14,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Prepare a local rootfs for the StarryOS Codex CLI example.
+Prepare a local rootfs for the Starry Codex CLI example.
 
 Options:
   --auth-json PATH     Host auth.json to inject as /root/.codex/auth.json
@@ -100,8 +100,10 @@ if [[ -n "$env_file" ]]; then
     env_file="$(workspace_path "$env_file")"
 fi
 
+need_cmd cmp
 need_cmd cp
 need_cmd debugfs
+need_cmd grep
 need_cmd install
 need_cmd mktemp
 need_cmd stat
@@ -123,17 +125,10 @@ ensure_default_rootfs() {
     fi
 }
 
-if [[ ! -f "$rootfs" ]]; then
+source_rootfs="$rootfs"
+if [[ ! -f "$source_rootfs" ]]; then
     ensure_default_rootfs
-    if [[ "$rootfs" != "$default_rootfs" ]]; then
-        mkdir -p "$(dirname "$rootfs")"
-        cp --reflink=auto "$default_rootfs" "$rootfs" 2>/dev/null || cp "$default_rootfs" "$rootfs"
-    fi
-fi
-
-if [[ ! -f "$rootfs" ]]; then
-    echo "error: rootfs not found: $rootfs" >&2
-    exit 1
+    source_rootfs="$default_rootfs"
 fi
 
 "$script_dir/prepare_codex_assets.sh"
@@ -146,7 +141,8 @@ if [[ ! -x "$codex_bin" || ! -x "$rg_bin" ]]; then
 fi
 
 mkdir -p "$(dirname "$rootfs")"
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/starry-codex-rootfs.XXXXXX")"
+# Keep the verified image on the destination filesystem for a single rename.
+tmp_dir="$(mktemp -d "$(dirname "$rootfs")/.starry-codex-rootfs.XXXXXX")"
 cleanup() {
     rm -rf "$tmp_dir"
 }
@@ -156,6 +152,7 @@ overlay="$tmp_dir/overlay"
 mkdir -p "$overlay/usr/local/bin" "$overlay/root/.codex"
 install -m 0755 "$codex_bin" "$overlay/usr/local/bin/codex"
 install -m 0755 "$rg_bin" "$overlay/usr/local/bin/rg"
+install -Dm0755 "$script_dir/tests/offline-smoke.sh" "$overlay/usr/bin/codex-offline-smoke.sh"
 if [[ -n "$auth_json" ]]; then
     install -m 0600 "$auth_json" "$overlay/root/.codex/auth.json"
 fi
@@ -189,22 +186,32 @@ else
 fi
 
 tmp_rootfs="$tmp_dir/rootfs.img"
-cp --reflink=auto "$rootfs" "$tmp_rootfs" 2>/dev/null || cp "$rootfs" "$tmp_rootfs"
+cp --reflink=auto "$source_rootfs" "$tmp_rootfs" 2>/dev/null || cp "$source_rootfs" "$tmp_rootfs"
 
+# Use relative host paths in debugfs commands even when the destination contains spaces.
+cd "$overlay"
+find . -type f | sort > "$tmp_dir/files"
 debugfs_script="$tmp_dir/inject.debugfs"
 {
-    find "$overlay" -type d | sort | while IFS= read -r dir; do
-        rel="${dir#"$overlay"}"
+    find . -type d | sort | while IFS= read -r dir; do
+        rel="${dir#.}"
         [[ -z "$rel" ]] && continue
-        printf 'mkdir %s\n' "$rel"
+        # Repeating mkdir on an existing directory can leave an orphan inode in debugfs 1.47.0.
+        info="$(LC_ALL=C debugfs -R "stat $rel" "$tmp_rootfs" 2>&1)"
+        if [[ "$info" == *"File not found"* ]]; then
+            printf 'mkdir %s\n' "$rel"
+        elif [[ "$info" != *"Type: directory"* ]]; then
+            echo "error: cannot verify rootfs directory $rel: $info" >&2
+            exit 1
+        fi
     done
-    find "$overlay" -type f | sort | while IFS= read -r file; do
-        rel="${file#"$overlay"}"
+    while IFS= read -r file; do
+        rel="${file#.}"
         mode="$(stat -c '%a' "$file")"
         printf 'rm %s\n' "$rel"
         printf 'write %s %s\n' "$file" "$rel"
         printf 'sif %s mode 0100%s\n' "$rel" "$mode"
-    done
+    done < "$tmp_dir/files"
     printf 'quit\n'
 } > "$debugfs_script"
 
@@ -213,7 +220,21 @@ if ! debugfs -w -f "$debugfs_script" "$tmp_rootfs" >"$debugfs_log" 2>&1; then
     cat "$debugfs_log" >&2
     exit 1
 fi
-mv "$tmp_rootfs" "$rootfs"
+
+# debugfs can exit successfully after a short write, even with the expected inode size.
+while IFS= read -r file; do
+    rel="${file#.}"
+    mode="$(stat -c '%a' "$file")"
+    if ! LC_ALL=C debugfs -R "stat $rel" "$tmp_rootfs" 2>>"$debugfs_log" |
+        grep -E "Type: +regular +Mode: +0$mode " >/dev/null ||
+        ! debugfs -R "cat $rel" "$tmp_rootfs" 2>>"$debugfs_log" | cmp -s "$file" -; then
+        echo "error: failed to verify $rel in the prepared rootfs" >&2
+        cat "$debugfs_log" >&2
+        exit 1
+    fi
+done < "$tmp_dir/files"
+
+mv -fT "$tmp_rootfs" "$rootfs"
 
 display_rootfs="$rootfs"
 case "$display_rootfs" in

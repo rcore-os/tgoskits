@@ -8,7 +8,7 @@ args = [
 uefi = true
 to_bin = true
 fail_regex = ['(?m)^NESTED_BOOT_FAILED', '(?i)panicked at', '(?i)segmentation fault']
-timeout = 480
+timeout = 960
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"

@@ -91,8 +91,8 @@ mod duplex {
     use std::{collections::BTreeMap, sync::Mutex};
 
     use dma_api::{
-        DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-        DmaDomainId, DmaMapHandle, DmaOp,
+        DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
+        DmaDeviceInfo, DmaDirection, DmaDomainId, DmaMapHandle, DmaStreaming,
     };
     use rdif_audio::{
         AudioDevice, ControlStep, Direction, Error as AudioError, Finish, Parts, Run,
@@ -119,7 +119,7 @@ mod duplex {
         freed: Mutex<Vec<u64>>,
     }
 
-    impl DmaOp for FakeDma {
+    unsafe impl DmaAllocation for FakeDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -128,29 +128,34 @@ mod duplex {
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> core::result::Result<DmaAllocHandle, DmaError> {
             // SAFETY: The DMA API supplied a validated nonzero layout.
-            let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })?;
+            let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+                .ok_or(DmaError::NoMemory)?;
             let address = ptr.as_ptr() as u64;
-            assert_eq!(constraints.addr_mask, u64::MAX);
+            assert_eq!(constraints.max_dma_addr, u64::MAX);
             assert!(address.is_multiple_of(constraints.align as u64));
             self.allocations.fetch_add(1, Ordering::Relaxed);
             // SAFETY: The identity-mapped fake device uses the exact allocation
             // returned above, with the same live pointer and layout.
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(address), layout) })
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(address), layout) })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(
+            &self,
+            handle: DmaAllocHandle,
+        ) -> core::result::Result<(), DmaError> {
             self.freed.lock().unwrap().push(handle.dma_addr().as_u64());
             // SAFETY: The allocator provided this pointer with this exact layout.
             unsafe { std::alloc::dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
+        ) -> core::result::Result<DmaAllocHandle, DmaError> {
             // SAFETY: This fake has unified CPU and device memory.
             unsafe { self.alloc_contiguous(constraints, layout) }
         }
@@ -160,10 +165,11 @@ mod duplex {
             handle: DmaAllocHandle,
         ) -> core::result::Result<(), DmaError> {
             // SAFETY: The original allocation came from alloc_contiguous above.
-            unsafe { self.dealloc_contiguous(handle) };
-            Ok(())
+            unsafe { self.dealloc_contiguous(handle) }
         }
+    }
 
+    unsafe impl DmaStreaming for FakeDma {
         unsafe fn map_streaming(
             &self,
             _: DmaConstraints,
@@ -174,8 +180,14 @@ mod duplex {
             Err(DmaError::MappingFailed)
         }
 
-        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _: DmaMapHandle) -> core::result::Result<(), DmaError> {
+            Ok(())
+        }
     }
+
+    impl DmaBinding for FakeDma {}
+
+    impl DmaCache for FakeDma {}
 
     #[derive(Default)]
     struct Registers {

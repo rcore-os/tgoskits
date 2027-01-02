@@ -5,6 +5,8 @@ sidebar_label: "设备直接访存"
 
 # 设备直接访存接口设计
 
+共享页的设备绑定与作业访问是不同生命周期。完整契约见 [共享 DMA 的所有权与迁移](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/shared-dma.md)。
+
 本文面向第一次接触设备直接访存的读者。这里的“设备直接访存”是指：网卡、硬盘控制器、图形处理器等设备，不经过处理器逐字节搬运，直接读写内存。代码中沿用通用缩写 `DMA`。
 
 ## 1. 先理解问题
@@ -73,30 +75,29 @@ flowchart LR
 
 1. 设备地址属于哪个地址空间。
 2. 设备和处理器是否自动保持缓存一致。
-3. 设备地址、对齐、边界和单段长度限制。
+3. 设备地址、对齐、边界、单段长度和段数限制。
 
 ```rust
-let info = DmaDeviceInfo::new(
-    DmaDomainId::Direct,
-    DmaCoherency::NonCoherent,
-    DmaConstraints::new(u32::MAX as u64)
-        .with_align(64)
-        .with_boundary(0x1_0000)
-        .with_max_segment_size(0x4000),
-);
-let dma = DeviceDma::new(info, axklib::dma::op());
+// The controller can encode 32-bit addresses and 16 KiB segments.
+let constraints = DmaConstraints::new(u32::MAX as u64)
+    .with_align(64)
+    .with_boundary(0x1_0000)
+    .with_max_segment_size(0x4000);
+let dma = ax_driver::fdt_device_dma(info, constraints)?;
 ```
 
-`DeviceDma` 只接受完整描述和系统实现，不再接受一组容易错位的零散参数。块设备队列也直接携带同一个 `DmaDeviceInfo`，文件系统不再把设备域、一致性和地址限制重新拼装一遍。
+这里的 `info` 来自实际 DMA 主设备的 FDT 探测回调。ACPI 平台设备使用 `ax_driver::acpi_device_dma`，PCI 设备使用枚举时的主桥、桥路径和端点地址。控制器能力应优先从硬件读取；示例中的限制只用于说明。队列和注册入口共用同一份 `DeviceDma`，只按硬件限制收窄，不分别创建。
 
 ### 4.1 地址空间只有两种明确情况
 
 `DmaDomainId` 不再使用“历史全局值”或数字零回退。
 
-- `DmaDomainId::Direct`：设备地址就是物理地址。当前未启用设备地址转换的平台使用这一项。
-- `DmaDomainId::Translated(编号)`：为以后接入设备地址转换保留的明确类型。当前实现还没有建立这种转换空间，不能因为填写了编号就认为已经完成地址转换或设备隔离；真正接入后，编号必须来自已建立并绑定到设备的转换空间。
+- `DmaDomainId::Direct`：不经过 IOMMU 页表。设备通过总线窗口访问物理页，窗口可能带有偏移。只有经过验证的恒等窗口才能直接使用相同数值。
+- `DmaDomainId::Translated(编号)`：由已绑定的 IOMMU 域分配设备虚拟地址。使用 `DeviceDma::new_shared` 持有相应后端，后端域与设备描述必须匹配。
 
-这样可以避免把一个随手填写的数字误认为已经实现了设备隔离。将来接入地址转换硬件时，也必须从真正的转换空间取得编号，不能继续借用全局占位值。
+即使两台设备处在同一个域，也不能互换令牌。队列从设备能力克隆或收窄约束，不从相同的描述重新创建一份能力。映射失败时不能改用物理地址继续提交。
+
+移植时先找出真正发起读写的控制器，再从固件和总线获取地址关系。例如 CPU 通过 `reg` 看到网卡的寄存器，并不说明网卡能用什么地址访问内存。设备树看 DMA 父链的 `dma-ranges`，ACPI 看请求者或祖先的 `_DMA`，PCI 还要核对主桥和请求者 ID。未声明窗口时只能使用有依据的平台总线规则和实际可用内存；声明损坏或要求的转换不可用时应报告错误，不能以物理地址兜底。驱动只接收探测所得的 `DeviceDma`，不再调用全局直连构造器。
 
 ### 4.2 缓存一致性是设备属性
 
@@ -104,16 +105,19 @@ let dma = DeviceDma::new(info, axklib::dma::op());
 
 它不是由处理器种类单独决定的。同一种处理器上，不同设备也可能具有不同属性。这个值应来自设备树、固件表、总线信息或明确的平台配置。
 
+`DeviceDma::cache_support()` 把设备属性与后端能力放在一起判断。硬件一致时返回 `HardwareCoherent`，需要且能做缓存维护时返回 `Explicit`。若返回 `Unavailable`，写回缓冲区分配和临时映射会在进入后端前返回 `DmaError::Unsupported`。平台已证明的非缓存映射仍可用。即使硬件一致，使用反弹缓冲区时仍须复制数据。
+
 ### 4.3 地址限制必须检查整个范围
 
 `DmaConstraints` 包含：
 
-- `addr_mask`：设备能表示的地址范围。
+- `max_dma_addr`：设备可以访问的最后一个字节地址，包含该字节。
 - `align`：设备地址起点必须满足的对齐。
 - `boundary`：一个连续段不能跨过的边界。
 - `max_segment_size`：单个连续段的最大长度。
+- `max_segments`：一次映射允许的设备段数；提交时还要满足硬件队列的段数上限。
 
-检查必须覆盖最后一个字节。只检查起始地址会漏掉“开头在范围内、末尾已经越界”的情况。平台分配返回不合规地址时，`DeviceDma` 会先收回该分配，再向驱动返回明确错误。
+`DmaConstraints::intersect` 取两个上限中较小的一个，不能按位与。例如上限 `0x2fff` 允许访问 `0x1000..=0x11ff`。`validate_range` 检查末地址溢出、越界、段长度和边界，`validate_segment` 还检查起点对齐。平台返回不合规地址时，`DeviceDma` 会先请求撤销，再向驱动返回错误；撤销失败的资源不能重新分配。
 
 ## 5. 内存所有权怎样切换
 
@@ -193,6 +197,20 @@ stateDiagram-v2
 
 无法证明设备已经停止时，宁可隔离这块内存，也不能把它重新交给分配器。否则设备可能继续写入已经被别处使用的页面，造成难以复现的数据破坏。
 
+### 7.1 迁移到 `dma-api` 0.11
+
+- **操作系统**：核心只需 `no_std`、`alloc` 和指针宽度原子。`DmaAccessPool` 不需要锁提供者。开启 `pool` 后，最终系统通过 `dma_api::sync` 提供 `ax-sync` 的 `SpinOps` 和 `ContextOps`；已绑定的系统直接复用。增长池可能申请后备，只能在允许分配的任务上下文使用。
+- **描述符**：`DmaPod` 采用 `bytemuck::Pod`。不能只派生 `Copy`；把隐式填充改成显式保留字段，对受限值使用整数并在读取时验证。类型检查不能替代硬件要求的偏移、步长和端序检查。
+- **网卡**：`rdif-eth` 0.7 的 `DmaBuffer` 直接持有池令牌。用 `ContiguousBufferPool::new_fixed` 一次备齐后备，或用 `new_with_growth` 显式设置增长上限。固定池耗尽应停止补充并等待归还；不要临时装箱或重映射。发送只交接有效前缀，接收先交出可写容量，再取回已写前缀。软件写入的接收包走 `RxCompletion::from_cpu`，不能再次失效处理器刚写入的数据。
+- **块设备**：`rdif-block` 0.14 的请求持有全部数据。`PreparedDma::prepare_scatter` 接收有序的独占缓冲区，失败时从错误中取回原缓冲区。`segments()` 借用设备段；`single_segment()` 只证明设备地址连续，不证明处理器后备只有一个。完成后用 `try_into_cpu_buffer()` 或 `into_cpu_buffers()` 取回后备，不把多段拼成一个新缓冲区。
+- **共享设备**：`DmaAccessPool::new_with_limits` 分别限制租约、每批输入和在途批次。`prepare_batch_iter` 可以直接遍历已登记视图。准备失败撤回未发布访问；发布后必须保留批次，匹配完成或确认停机后才能退休。记录身份是池、槽位和代际三者的组合，不能只比较代际。
+
+### 7.2 哪些数据可以共享
+
+写回单个缓存帧时，设备写接口只需要只读字节。快照与缓存帧共享字节、独立保存脏位和代际。写回期间第一次并发修改才复制帧，后续写入复用新副本；旧完成不能清除新写入。为分离副本预留的预算不足时，仍持锁就地写回。
+
+这种写时复制只用于处理器管理的私有数据。不能在设备已取得地址后替换后备页，也不能让 PRIME 或共享映射的写入变成私有改动。普通切片经过中转区、连续写接口要求拼接多帧、用户命令必须固定快照时，仍可能需要复制。
+
 ## 8. 系统实现具体怎样同步
 
 当前调用链为：
@@ -220,7 +238,7 @@ stateDiagram-v2
 
 - 删除 `DeviceDma::new_legacy`。
 - 删除 `DmaDomainId::legacy_global` 和数字零自动回退。
-- 删除 `axklib::dma::device_with_mask`，改为传入完整设备描述。
+- 删除 `axklib::dma::device_with_mask`、`device` 和 `op`，改为从探测结果绑定。
 - 删除公开的 `sync_for_device`、`sync_for_cpu` 及仅转调的整块别名。
 - `DmaAllocHandle` 只保留一个构造入口，明确给出处理器访问地址、分配器释放地址和设备地址。
 - 块设备队列只保存一个 `DmaDeviceInfo`，不再复制其中字段。
@@ -245,14 +263,17 @@ stateDiagram-v2
 
 | 文件 | 作用 |
 | --- | --- |
-| `memory/dma-api/src/def.rs` | 设备描述、地址空间、限制和错误类型 |
-| `memory/dma-api/src/lib.rs` | 设备能力入口和统一检查 |
-| `memory/dma-api/src/array.rs` | 数组缓冲区及范围所有权转换 |
-| `memory/dma-api/src/dbox.rs` | 固定大小缓冲区 |
-| `memory/dma-api/src/streaming.rs` | 已有内存的临时映射 |
-| `memory/dma-api/src/owned.rs` | 异步请求状态变化 |
-| `components/axklib/src/dma.rs` | 内核内存、地址和缓存能力连接 |
-| `os/arceos/modules/axruntime/src/klib.rs` | 内核运行时实现 |
+| `components/memory/dma-api/src/def.rs` | 设备描述、地址空间、限制和错误类型 |
+| `components/memory/dma-api/src/capability.rs` | 设备能力、身份与缓存能力检查 |
+| `components/memory/dma-api/src/constraints.rs` | 约束交集、地址范围与分段校验 |
+| `components/memory/dma-api/src/op/mod.rs` | 将分配、流式映射、共享绑定和缓存维护组合为 `DmaOp` |
+| `components/memory/dma-api/src/access/batch.rs` | 发布前回滚、批次归还与拒绝时的令牌恢复 |
+| `components/memory/dma-api/src/array.rs` | 数组缓冲区及范围所有权转换 |
+| `components/memory/dma-api/src/dbox.rs` | 固定大小缓冲区 |
+| `components/memory/dma-api/src/streaming.rs` | 已有内存的临时映射 |
+| `components/memory/dma-api/src/owned.rs` | 异步请求状态变化 |
+| `components/base/axklib/src/dma.rs` | 内核内存、地址和缓存能力连接 |
+| `components/runtime/ax-runtime/src/klib.rs` | 内核运行时实现 |
 | `platforms/axplat-dyn/src/mem.rs` | 动态平台转接 |
-| `platforms/somehal/src/cache.rs` | 平台硬件抽象入口 |
-| `platforms/someboot/src/mem/mod.rs` | 各处理器缓存操作入口 |
+| `platforms/common/somehal/src/cache.rs` | 平台硬件抽象入口 |
+| `boot/someboot/src/mem/mod.rs` | 各处理器缓存操作入口 |

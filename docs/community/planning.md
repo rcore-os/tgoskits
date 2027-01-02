@@ -197,13 +197,13 @@ Labels 用于标记任务性质、领域和季度。维护者负责建立和维�
 
 每次稳定版本发布同时提供 `tgoskits-vxx.xx.xx`、`axvisor-vxx.xx.xx`、`starry-vxx.xx.xx`、`arceos-vxx.xx.xx` 四个源码压缩包，分别交付 TGOSKits 工作区和三个系统的源码。
 
-![一个季度稳定版本包含 TGOSKits、Axvisor、StarryOS 和 ArceOS 四个源码压缩包](./images/stable-release-sources.svg)
+![一个季度稳定版本包含 TGOSKits、Axvisor、Starry 和 ArceOS 四个源码压缩包](./images/stable-release-sources.svg)
 
 包名中的 `vxx.xx.xx` 替换为对应的稳定版本号，文件扩展名按实际压缩格式添加。四个源码包共同构成该季度的源码交付范围。
 
 发布前核对四个源码压缩包是否齐全，并确认其源码与对应稳定版本一致。发布说明应列出各压缩包的下载入口及对应的源码提交或标签，便于使用者获取和追溯。
 
-发布说明应包含版本号、发布范围、已完成的 Issue 与 PR、兼容性变化、已知限制和验证结论。季度稳定版本须通过项目整体验收。单个软件包的版本更新和自动发布机制见[软件包发布](/docs/ci/publishing/releases)。
+发布说明应包含版本号、发布范围、已完成的 Issue 与 PR、兼容性变化、已知限制和验证结论。季度稳定版本须通过项目整体验收。单个 crate 独立确定版本。维护者在 `dev` 手动生成并合入版本 PR，选定提交通过预检并合入 `main` 后自动发布。该流程不生成季度源码压缩包，具体步骤见[软件包发布](/docs/ci/publishing/releases)。
 
 ### 3.3 季度复盘
 

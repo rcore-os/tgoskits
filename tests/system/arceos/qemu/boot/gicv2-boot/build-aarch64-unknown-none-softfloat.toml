@@ -1,0 +1,7 @@
+package = "arceos-helloworld"
+features = []
+# Mapping diagnostics use the live early UART until the runtime takes it over.
+log = "Debug"
+target = "aarch64-unknown-none-softfloat"
+max_cpu_num = 4
+to_bin = true

@@ -1,0 +1,20 @@
+features = [
+  "starry/fat",
+  "starry/boot-cpu-partition",
+  "graphics",
+  "rtc",
+  "ax-driver/serial",
+  "ax-driver/nvme",
+  "ax-driver/virtio-blk",
+  "ax-driver/virtio-net",
+  "ax-driver/virtio-gpu",
+  "ax-driver/virtio-input",
+  "ax-driver/virtio-socket",
+  "ax-driver/xhci-pci",
+  "rga",
+  "tls",
+  "kexec",
+]
+max_cpu_num = 4
+log = "Warn"
+target = "aarch64-unknown-none-softfloat"

@@ -5,7 +5,7 @@ sidebar_label: "平台资源"
 
 # 平台资源与设备绑定
 
-平台资源层把固件描述和内核能力转换为驱动可使用的寄存器映射、DMA 上下文、时钟、复位、引脚和中断来源。`drivers/ax-driver/src/` 保存现有绑定实现，`memory/mmio-api/` 与 `memory/dma-api/` 提供内存资源抽象。绑定成功不自动保证所有设备状态已经就绪。
+平台资源层把固件描述和内核能力转换为驱动可使用的寄存器映射、DMA 上下文、时钟、复位、引脚和中断来源。`drivers/ax-driver/src/` 保存现有绑定实现，`components/memory/mmio-api/` 与 `components/memory/dma-api/` 提供内存资源抽象。绑定成功不自动保证所有设备状态已经就绪。
 
 ## 1. 来源与绑定
 
@@ -51,11 +51,11 @@ FDT 属性、ACPI 资源和 PCI 配置空间使用不同命名与地址空间。
 
 ## 3. DMA 上下文
 
-`memory/dma-api/src/lib.rs` 的 `DeviceDma` 保存平台 `DmaOp` 和 `DmaDeviceInfo`。上下文同时约束地址域、一致性和缓冲布局，不能用一个裸 `dma_mask` 表达全部行为。
+`components/memory/dma-api/src/capability.rs` 的 `DeviceDma` 保存平台 `DmaOp` 和 `DmaDeviceInfo`。同一后端实现 `DmaAllocation`、`DmaStreaming`、`DmaBinding` 和 `DmaCache` 后自动满足 `DmaOp` 的操作要求。设备能力同时约束地址域、一致性和缓冲布局，不能用一个地址上限表达全部行为。
 
 ### 3.1 地址域与约束
 
-`memory/dma-api/src/def.rs` 定义 `DmaDomainId::Direct` 和 `Translated`，`DmaConstraints` 保存 `addr_mask`、`align`、`boundary` 和 `max_segment_size`。同一 CPU 地址不意味着可在不同设备域中直接复用映射。
+`components/memory/dma-api/src/def.rs` 定义 `DmaDomainId::Direct` 和 `Translated`，`DmaConstraints` 保存含末字节的地址上限 `max_dma_addr`、`align`、`boundary`、`max_segment_size` 和 `max_segments`。同一 CPU 地址不意味着可在不同设备域中直接复用映射。
 
 `DeviceDma::with_constraints()` 从既有上下文派生资源约束，具体调用者需正确组合设备与队列限制。例如网络 `queue_dma()` 采用设备与队列更严格的地址范围；不能把该组合策略当作所有调用者自动完成的行为。
 
@@ -68,7 +68,7 @@ DMA API 提供一致性数组、连续内存、streaming 映射和缓冲池。�
 | 创建描述符数组 | `coherent_array_zero()` | 类型布局、对齐及设备可达性 |
 | 创建连续 backing | `contiguous_array_zero()` | 物理连续及设备约束 |
 | 映射已有内存 | `map_streaming_slice()` | 域、方向和映射生命周期 |
-| CPU/设备交接 | `DmaOp` 的同步操作 | 区间不能越过实际容量 |
+| CPU/设备交接 | `DmaCache` 的同步操作 | 区间不能越过实际容量 |
 | 释放或解映射 | 相应资源所有者 | 硬件已停止访问且引用已处理 |
 
 一致性属性与描述符发布屏障不是同一个条件。xHCI TD 发布中的 `mb()` 不替代平台缓存同步，反过来也不能仅凭 coherent 分配推导所有字段对硬件的发布顺序。
@@ -79,7 +79,7 @@ xHCI `Xhci::new()` 读取 AC64 并构造 DMA mask，使用传入一致性属性�
 
 网络 `prepare_device()` 为 group 建立 `ToDevice` TX 池和 `FromDevice` RX 池，`QueueConfig` 决定大小、对齐和 ring 参数，可用容量为 `ring_size - 1`。`RxQueue::reclaim()` 的 CPU 同步范围限制为报告长度、配置大小与实际容量的最小值，同时保留原始长度供上层校验。
 
-块运行时的 DMA 逻辑位于 `fs/ax-block/src/block/runtime/dma.rs`，owned 请求及完成归还合同位于 `rdif-block`。网络容量公式不能用于推导块队列或 USB 环深度。
+块运行时的 DMA 逻辑位于 `components/fs/ax-block/src/block/runtime/dma.rs`，owned 请求及完成归还合同位于 `rdif-block`。网络容量公式不能用于推导块队列或 USB 环深度。
 
 ## 4. 控制资源
 

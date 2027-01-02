@@ -13,7 +13,7 @@ import java.util.random.*;
  * Every assertion checks an exact, deterministic value (==, equals, a known
  * constant, or a tight epsilon for transcendental functions). No external
  * I/O, no network, no JIT/timing dependence. Threads are bounded (<=8) and
- * always joined, so results are deterministic. musl / StarryOS safe: only
+ * always joined, so results are deterministic. musl / Starry safe: only
  * heap buffers (no direct/native), only built-in charsets, explicit
  * Locale.US / explicit DecimalFormatSymbols (no host-locale dependence).
  *

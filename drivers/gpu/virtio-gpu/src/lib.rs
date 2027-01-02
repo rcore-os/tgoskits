@@ -20,7 +20,7 @@
 //! descriptor consumption evidence. Image lifetime and display transactions
 //! are the responsibility of the display owner.
 //!
-//! The transport uses `virtio-drivers`. Both queues and all control
+//! The transport uses `ax-virtio-transport`. Both queues and all control
 //! payloads are allocated through the device's coherent DMA capability.
 //! The split rings validate the full 32-bit used ID before recycling a slot.
 //!
@@ -33,7 +33,7 @@
 //! and serializes on it.
 //!
 //! The crate is `#![no_std]` and only needs `alloc`. It has no dependency on
-//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `render`
+//! `rdrive`, Starry, ArceOS or the Linux DRM UAPI. The optional `render`
 //! feature provides managed VirtIO resources and contexts, plus the native display
 //! transaction implementation over the same protocol object.
 //!
@@ -73,7 +73,7 @@ mod wire;
 
 pub use ctrl::ControlToken;
 pub use cursor::{CursorCommand, CursorSubmission};
-pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
+pub use device::{DisplayControl, GpuInterrupt, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
 pub use error::Error;
 pub use wire::Resource2dFormat;
 
@@ -272,42 +272,4 @@ pub struct CapsetInfo {
     pub max_version: u32,
     /// Maximum size in bytes of one capset data blob.
     pub max_size: u32,
-}
-
-/// Interrupts acknowledged from the device, decoupled from the transport.
-///
-/// This is the crate's own view of an interrupt: an adapter maps it onto its
-/// platform event type instead of depending on the virtio transport type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IrqEvent {
-    /// The device completed one or more virtqueue buffers.
-    pub queue: bool,
-    /// The device configuration, such as the display state, changed.
-    pub configuration: bool,
-    /// A `VIRTIO_GPU_EVENT_DISPLAY` config event was pending, so the display
-    /// configuration changed. Only meaningful while `configuration` is set; the
-    /// device reports it separately from the transport's status bits, and an
-    /// unreadable `events_read` register conservatively sets it.
-    pub display_changed: bool,
-}
-
-impl IrqEvent {
-    /// An event with nothing to report.
-    pub const fn none() -> Self {
-        Self {
-            queue: false,
-            configuration: false,
-            display_changed: false,
-        }
-    }
-
-    /// Whether the acknowledged status carries no information at all.
-    ///
-    /// Only `queue` and `configuration` decide this. A configuration interrupt
-    /// is handled even when it carried no display event, so an unrelated or
-    /// unknown config bit must not make the driver report the interrupt as
-    /// unhandled.
-    pub const fn is_empty(&self) -> bool {
-        !self.queue && !self.configuration
-    }
 }

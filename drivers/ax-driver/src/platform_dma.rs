@@ -1,4 +1,4 @@
-//! Platform-provided direct DMA capabilities for device tree devices.
+//! Platform-provided direct DMA capabilities and bus defaults.
 //!
 //! A device tree node describes where one device's registers are and how the
 //! buses above it translate addresses. It cannot describe which machine, board
@@ -47,7 +47,57 @@ use ax_lazyinit::LazyInit;
 pub use dma_api::{
     DeviceDma, DirectWindow, DirectWindows, DmaAddr, DmaCoherency, DmaConstraints, DmaPhysAddr,
 };
-use rdrive::{probe::OnProbeError, register::FdtInfo};
+use rdrive::{
+    probe::{OnProbeError, fdt::NodeType, pci::PciAddress},
+    register::FdtInfo,
+};
+
+/// The requester or host bridge whose bus rules are needed after route checks.
+pub enum DmaBus<'a> {
+    /// A non-PCI master described by the device tree.
+    Fdt(NodeType<'a>),
+    /// The enumerating device tree host bridge and its requester.
+    PciFdt(NodeType<'a>, PciAddress),
+    /// The full namespace path of an ACPI device.
+    Acpi(&'a str),
+    /// An enumerated ACPI requester, including whether AML was available.
+    PciAcpi(PciAddress, bool),
+}
+
+/// Missing fields are not permission to assume identity or coherence.
+#[derive(Default)]
+pub struct BusDmaDefaults {
+    /// Direct windows restricted to DMA-accessible RAM, if proven.
+    pub windows: Option<DirectWindows>,
+    /// Default cache policy when firmware specifies none.
+    pub coherency: Option<DmaCoherency>,
+}
+
+/// Supplies only missing bus facts, never a replacement for broken firmware.
+pub type BusDmaProvider = for<'a> fn(DmaBus<'a>) -> Result<BusDmaDefaults, OnProbeError>;
+
+static BUS_DEFAULTS: LazyInit<BusDmaProvider> = LazyInit::new();
+
+/// Installs the platform's direct bus rules before driver probing.
+///
+/// # Safety
+/// For each supported bus the provider must guarantee the returned translation
+/// over the full reported RAM ranges and the default cache policy for that bus.
+/// Unknown facts must remain absent. A contradiction must return an error.
+pub unsafe fn install_bus_dma(provider: BusDmaProvider) -> Result<(), ProviderInstallError> {
+    BUS_DEFAULTS
+        .call_once(|| provider)
+        .map(|_| ())
+        .ok_or(ProviderInstallError::AlreadyInstalled)
+}
+
+/// Ask for missing facts only after checking the requester's firmware route.
+pub(crate) fn bus_defaults(bus: DmaBus<'_>) -> Result<BusDmaDefaults, OnProbeError> {
+    match BUS_DEFAULTS.get() {
+        Some(provider) => provider(bus),
+        None => Ok(BusDmaDefaults::default()),
+    }
+}
 
 /// One platform's answer for a requesting device tree node.
 ///
@@ -130,6 +180,9 @@ pub unsafe fn install_guest_ram_windows(
 
 #[cfg(any(
     feature = "virtio-gpu-base",
+    feature = "virtio-input",
+    feature = "virtio-socket",
+    feature = "virtio-snd",
     feature = "virtio-net",
     feature = "virtio-blk"
 ))]

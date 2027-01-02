@@ -1,0 +1,18 @@
+[package]
+name = "ax-virtio-input"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Portable VirtIO input frontend"
+
+[dependencies]
+ax-virtio-queue.workspace = true
+ax-virtio-transport.workspace = true
+dma-api.workspace = true
+log.workspace = true
+mbarrier.workspace = true
+rdif-input.workspace = true
+
+[dev-dependencies]
+ax-virtio-queue = { workspace = true, features = ["test-support"] }

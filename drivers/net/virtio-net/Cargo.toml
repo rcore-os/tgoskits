@@ -1,0 +1,20 @@
+[package]
+name = "ax-virtio-net"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Portable VirtIO network queues and fixed-owner RDIF endpoints"
+
+[dependencies]
+ax-virtio-queue.workspace = true
+ax-virtio-transport.workspace = true
+dma-api = { workspace = true, features = ["pool"] }
+log.workspace = true
+mbarrier.workspace = true
+rdif-eth.workspace = true
+
+[dev-dependencies]
+ax-virtio-queue = { workspace = true, features = ["test-support"] }
+ax-crate-interface.workspace = true
+dma-api = { workspace = true, features = ["host-test"] }

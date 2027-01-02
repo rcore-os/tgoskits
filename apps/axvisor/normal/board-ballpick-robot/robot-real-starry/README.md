@@ -1,6 +1,6 @@
-# AxVisor StarryOS 单客户机 USB 捡球应用
+# AxVisor Starry 单客户机 USB 捡球应用
 
-本应用在 RK3588 板卡上启动单个 StarryOS 客户机，由客户机通过 USB 摄像头采集图片、
+本应用在 RK3588 板卡上启动单个 Starry 客户机，由客户机通过 USB 摄像头采集图片、
 使用 NPU 推理，并通过 Feetech USB 控制器驱动车轮和机械臂。宿主启动、手工检查与
 自动用例共用本目录的构建和客户机配置。
 
@@ -22,7 +22,7 @@ USB 控制器可能呈现 USB 串口节点，实际控制设备由运行包自�
 ## 2. 运行前确认
 
 宿主继续使用板卡的 `/dev/mmcblk0p2`，客户机通过 VirtIO 块设备挂载
-`/guest/rootfs-aarch64-orangepi-jammy-1.img`，StarryOS 使用 `root=/dev/vda` 选择这块虚拟根盘。
+`/guest/rootfs-aarch64-orangepi-jammy-1.img`，Starry 使用 `root=/dev/vda` 选择这块虚拟根盘。
 切换板卡前，在原生 Linux 中核对宿主根设备、内核、镜像和程序目录。
 
 ### 2.1 客户机内核
@@ -40,7 +40,7 @@ cargo xtask starry build \
 ```
 
 [guest.toml](guest.toml) 直接引用工作站产物
-`target/aarch64-unknown-none-softfloat/release/starryos.bin`，宿主构建会将其打包进
+`target/aarch64-unknown-none-softfloat/release/starry.bin`，宿主构建会将其打包进
 initramfs，无需覆盖板端 `/guest/starry/`。修改客户机源码后，交互流程重新执行上述构建
 和宿主启动；自动入口会先完成同一构建，不依赖其他 CI 任务残留的内核产物。
 
@@ -68,11 +68,11 @@ ls /home/orangepi/robot/aka-rk3588-single/config
 
 宿主独占 eMMC 及其文件系统，客户机仅访问自己的 ext4 镜像。
 客户机配置的 `devices.disabled` 排除 `/mmc@fe2c0000` 和 `/mmc@fe2e0000`，
-`devices.virtual` 使用现有 `virtio-blk` 文件后端提供根盘，StarryOS 通过 `/dev/vda` 选择第一块 VirtIO 磁盘。
+`devices.virtual` 使用现有 `virtio-blk` 文件后端提供根盘，Starry 通过 `/dev/vda` 选择第一块 VirtIO 磁盘。
 USB 摄像头、NPU 和 Feetech USB 控制器仍按原有配置直通。
 
 复用板端已有的客户机镜像，保留配套 Ubuntu 用户态、内核模块及 `/usr/bin/setsid`，
-仅向镜像部署本机机器人运行包。Linux 使用 `jammy-0.img`，StarryOS 使用 `jammy-1.img`。
+仅向镜像部署本机机器人运行包。Linux 使用 `jammy-0.img`，Starry 使用 `jammy-1.img`。
 准备期间不得有客户机使用该镜像；在原生 Linux 中执行。运行包目录已存在时停止，
 先核对其中的标定与程序，避免覆盖已有部署：
 
@@ -148,7 +148,7 @@ test -s /home/orangepi/robot/aka-rk3588-single/models/tennis.rknn
 ls /home/orangepi/robot/aka-rk3588-single/config
 ```
 
-任一检查失败时先核对客户机镜像和镜像内的部署目录。StarryOS 使用 root Shell，脚本从包内 `lib/` 加载运行库。
+任一检查失败时先核对客户机镜像和镜像内的部署目录。Starry 使用 root Shell，脚本从包内 `lib/` 加载运行库。
 
 ### 4.2 执行完整捡球程序
 
@@ -198,5 +198,5 @@ echo $?
 | --- | --- |
 | [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | 构建 AxVisor 并打包 VM1 配置 |
 | [guest.toml](guest.toml) | 客户机内核、独立根盘、CPU、内存和设备分配 |
-| [configs/starry-guest-build.toml](configs/starry-guest-build.toml) | 单 CPU StarryOS 客户机构建，Error 日志及机器人功能项 |
+| [configs/starry-guest-build.toml](configs/starry-guest-build.toml) | 单 CPU Starry 客户机构建，Error 日志及机器人功能项 |
 | [configs/uboot-shell.toml](configs/uboot-shell.toml) | 保留人工串口会话，不注入业务命令 |

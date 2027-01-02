@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{self, AtomicU64, Ordering},
 };
 
-use ax_std::os::arceos::modules::ax_hal::{self, mem::PhysAddr};
+use ax_plat::mem::PhysAddr;
 use axivshmem::{IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemLaneLayout};
 
 const ECAM_SIZE: usize = 0x10_0000;
@@ -1005,7 +1005,7 @@ impl Mapping {
     }
 
     fn from_virt(
-        mapping: Result<ax_hal::mem::VirtAddr, ax_mm::MmError>,
+        mapping: Result<ax_plat::mem::VirtAddr, ax_mm::MmError>,
         size: usize,
         region: &'static str,
     ) -> Result<Self, IvshmemPciError> {
@@ -1385,13 +1385,18 @@ fn msix_field_range(field: u32, len: u64, bar1_size: u64) -> Result<Range<u64>, 
 }
 
 fn configured_pci_host() -> Result<PciHost, IvshmemPciError> {
-    let fdt = ax_hal::dtb::get_fdt().ok_or(IvshmemPciError::NoBootFdt)?;
-    let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]);
+    let fdt = ax_plat::boot::get_fdt().ok_or(IvshmemPciError::NoBootFdt)?;
+    let fdt = fdt_parser::cache::Fdt::from_bytes(fdt.as_slice())
+        .map_err(|_| IvshmemPciError::InvalidPciHost)?;
+    let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]).into_iter();
     let node = hosts.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if hosts.next().is_some() {
         return Err(IvshmemPciError::MultiplePciHosts);
     }
-    let mut registers = node.reg().ok_or(IvshmemPciError::InvalidPciHost)?;
+    let mut registers = node
+        .reg()
+        .map_err(|_| IvshmemPciError::InvalidPciHost)?
+        .into_iter();
     let ecam = registers.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if registers.next().is_some()
         || ecam.size != Some(ECAM_SIZE)
@@ -1399,32 +1404,47 @@ fn configured_pci_host() -> Result<PciHost, IvshmemPciError> {
     {
         return Err(IvshmemPciError::InvalidPciHost);
     }
-    let pci = node.into_pci().ok_or(IvshmemPciError::InvalidPciHost)?;
-    if pci.bus_range() != Some(0..0) {
+    let fdt_parser::cache::Node::Pci(pci) = node else {
+        return Err(IvshmemPciError::InvalidPciHost);
+    };
+    if pci.bus_range() != Some(0..0)
+        || pci
+            .find_property("bus-range")
+            .is_none_or(|property| property.raw_value().len() < 8)
+    {
         return Err(IvshmemPciError::InvalidPciHost);
     }
-    let mut ranges = pci.ranges().map_err(|_| IvshmemPciError::InvalidPciHost)?;
+    // The typed PCI parser assumes two parent address cells and treats
+    // configuration space as memory32. Keep the generic cell-aware decoder.
+    let ranges =
+        fdt_parser::cache::NodeBase::ranges(&pci).ok_or(IvshmemPciError::InvalidPciHost)?;
+    let mut ranges = ranges.iter();
     let memory = ranges.next().ok_or(IvshmemPciError::InvalidPciHost)?;
+    let mut child = memory.child_bus_address();
+    let flags = child.next().ok_or(IvshmemPciError::InvalidPciHost)?;
+    let high = child.next().ok_or(IvshmemPciError::InvalidPciHost)?;
+    let low = child.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if ranges.next().is_some()
-        || memory.space != fdt_parser::PciSpace::Memory32
-        || memory.prefetchable
+        || child.next().is_some()
+        || (flags >> 24) & 3 != 2
+        || flags & (1 << 30) != 0
         || memory.size == 0
     {
         return Err(IvshmemPciError::InvalidPciHost);
     }
-    memory
-        .bus_address
+    let memory_bus = (u64::from(high) << 32) | u64::from(low);
+    let memory_cpu = memory.parent_bus_address().as_u64();
+    memory_bus
         .checked_add(memory.size)
         .filter(|end| *end <= 1 << 32)
         .ok_or(IvshmemPciError::InvalidPciHost)?;
-    memory
-        .cpu_address
+    memory_cpu
         .checked_add(memory.size)
         .ok_or(IvshmemPciError::InvalidPciHost)?;
     Ok(PciHost {
         ecam_base: usize::try_from(ecam.address).map_err(|_| IvshmemPciError::InvalidPciHost)?,
-        memory_bus: memory.bus_address,
-        memory_cpu: memory.cpu_address,
+        memory_bus,
+        memory_cpu,
         memory_size: memory.size,
     })
 }

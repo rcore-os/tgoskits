@@ -1,6 +1,0 @@
-package = "arceos-helloworld"
-features = []
-log = "Info"
-target = "aarch64-unknown-none-softfloat"
-max_cpu_num = 4
-to_bin = true

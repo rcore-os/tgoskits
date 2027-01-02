@@ -1,0 +1,314 @@
+// Copyright 2025 The Axvisor Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! axklib — small kernel-helper abstractions used across the microkernel
+//!
+//! This crate exposes a tiny, no_std-compatible trait (`Klib`) that the
+//! platform/board layer must implement. The trait provides a handful of
+//! common kernel helpers such as memory mapping helpers, timing utilities,
+//! and IRQ registration. The implementation is supplied by the platform
+//! (see `modules/axklib-impl`) and consumed by drivers and other modules.
+//!
+//! The crate also provides small convenience modules (`mem`, `time`, `irq`)
+//! that re-export the trait methods with shorter names to make call sites
+//! more ergonomic.
+//!
+//! Example usage:
+//!
+//! ```ignore
+//! // map 4K of device MMIO at physical address `paddr`
+//! let vaddr = axklib::mem::iomap(paddr, 0x1000)?;
+//!
+//! // busy-wait for 100 microseconds
+//! axklib::time::busy_wait(core::time::Duration::from_micros(100));
+//!
+//! // request a shared IRQ action
+//! let irq = axklib::irq::try_legacy_irq(32)?;
+//! let handle = axklib::irq::request_shared(irq, my_irq_handler)?;
+//! ```
+
+#![no_std]
+// The DMA backend boxes its release records fallibly: a record that cannot be
+// allocated must fail the request instead of aborting the kernel, and it must be
+// reserved before a platform mapping starts owning pages that only that record can
+// release.
+#![feature(allocator_ext)]
+// #![allow(missing_docs)]
+
+extern crate alloc;
+
+use core::time::Duration;
+
+pub use ax_alloc::PageRequest;
+pub use ax_memory_addr::{PhysAddr, VirtAddr};
+pub use irq_framework::{
+    AutoEnable as IrqAutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId as IrqCpuId,
+    CpuMask as IrqCpuMask, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId,
+    IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqStatus,
+    ShareMode as IrqShareMode,
+};
+use trait_ffi::def_extern_trait;
+
+mod error;
+pub use error::{KlibError, KlibResult};
+
+/// Compatibility IRQ domain used while non-domainized callers migrate.
+pub const LEGACY_IRQ_DOMAIN: irq_framework::IrqDomainId = irq_framework::IrqDomainId(0);
+
+/// Creates a legacy IRQ id without truncating the raw IRQ number.
+pub fn try_legacy_irq(raw: usize) -> Result<IrqId, IrqError> {
+    let hwirq = u32::try_from(raw).map_err(|_| IrqError::InvalidIrq)?;
+    Ok(IrqId::new(LEGACY_IRQ_DOMAIN, irq_framework::HwIrq(hwirq)))
+}
+
+/// Compatibility constructor for legacy numeric IRQ users.
+pub fn legacy_irq(raw: usize) -> Result<IrqId, IrqError> {
+    try_legacy_irq(raw)
+}
+
+/// Returns the legacy raw IRQ number when this id is in the legacy domain.
+pub const fn legacy_irq_raw(irq: IrqId) -> Option<usize> {
+    if irq.domain.0 == LEGACY_IRQ_DOMAIN.0 {
+        Some(irq.hwirq.0 as usize)
+    } else {
+        None
+    }
+}
+
+/// Legacy constructor kept only for upper-layer compatibility.
+#[allow(non_snake_case)]
+pub fn IrqNumber(raw: usize) -> Result<IrqId, IrqError> {
+    legacy_irq(raw)
+}
+
+/// Kernel DMA operation provider backed by [`Klib`].
+pub mod dma;
+/// Kernel MMIO mapping provider backed by [`Klib`].
+pub mod mmio;
+
+/// The kernel helper trait that platform implementations must provide.
+#[def_extern_trait]
+pub trait Klib {
+    /// Map a physical memory region into the kernel's virtual address space.
+    ///
+    /// Parameters:
+    /// - `addr`: The physical start address of the region to map.
+    /// - `size`: The size in bytes of the region to map. Typically page-aligned.
+    ///
+    /// Returns:
+    /// - `Ok(VirtAddr)` with the virtual address corresponding to the mapped
+    ///   physical region on success.
+    /// - `Err(_)` with a [`KlibError`] on failure.
+    ///
+    /// Notes:
+    /// - The returned `VirtAddr` is page-aligned when the underlying mapping
+    ///   mechanism requires it.
+    /// - The actual mapping behavior is platform-specific; callers should
+    ///   treat this as an allocation-like operation and ensure the mapping
+    ///   is later cleaned up if the platform/ABI requires it.
+    fn mem_iomap(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr>;
+
+    /// Translates a kernel virtual address to the corresponding physical address.
+    fn mem_virt_to_phys(addr: VirtAddr) -> PhysAddr;
+
+    /// Proves that `[addr, addr + size)` is backed by one contiguous write-back
+    /// RAM run directly addressable by the kernel linear map.
+    ///
+    /// Implementations must be non-blocking, allocation-free, and non-recursive.
+    /// Returning `None` rejects in-place streaming DMA and forces a constrained
+    /// bounce buffer instead.
+    #[doc(hidden)]
+    fn dma_prove_contiguous_wb_ram(_addr: VirtAddr, _size: usize) -> Option<PhysAddr> {
+        None
+    }
+
+    /// Cleans a CPU cache range before device ownership.
+    fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
+
+    /// Invalidates a CPU cache range after device writes.
+    fn dma_cache_invalidate(_addr: VirtAddr, _size: usize) {}
+
+    /// Cleans and invalidates a CPU cache range for bidirectional DMA.
+    fn dma_cache_clean_invalidate(_addr: VirtAddr, _size: usize) {}
+
+    /// Reports whether the cache maintenance operations of this platform are real.
+    ///
+    /// [`Klib::dma_cache_clean`], [`Klib::dma_cache_invalidate`] and
+    /// [`Klib::dma_cache_clean_invalidate`] have empty default bodies, so a
+    /// platform that does not implement them answers `false` here. A DMA backend
+    /// then refuses to hand cacheable memory to a non-coherent device instead of
+    /// publishing a buffer whose ownership transition no cache operation can
+    /// enforce.
+    fn dma_has_cache_maintenance() -> bool;
+
+    /// Allocates one contiguous run with canonical non-cacheable CPU attributes.
+    ///
+    /// `request` describes physical placement, independent of any device address.
+    /// A direct backend derives it from its verified bus window; an IOMMU backend
+    /// allocates physical backing before installing its own translations. The run
+    /// must satisfy the request without exposing allocator padding.
+    ///
+    /// The returned owner keeps the actual pages and attributes together. Only
+    /// [`crate::dma::NonCacheableDmaOwner::release`] may return them to the page
+    /// allocator after use; implementations must not add an uncached alias of
+    /// memory that keeps an incompatible cacheable mapping.
+    fn dma_alloc_non_cacheable(
+        request: PageRequest,
+    ) -> KlibResult<alloc::boxed::Box<dyn crate::dma::NonCacheableDmaOwner>>;
+
+    /// Busy-wait the current execution context for the provided duration.
+    ///
+    /// This is intended for short delays where sleeping or timer-based
+    /// suspension is not available or not appropriate (for example, very
+    /// early boot or simple spin-waits). Implementations should aim to be
+    /// reasonably accurate for small durations but exact timing guarantees
+    /// are platform-dependent.
+    fn time_busy_wait(dur: Duration);
+
+    /// Returns monotonic time in nanoseconds.
+    fn time_monotonic_nanos() -> u64;
+
+    /// Initializes the wall-clock epoch offset from an absolute epoch time.
+    fn time_try_init_epoch_offset(epoch_time_nanos: u64) -> bool;
+
+    /// Enable or disable a CPU-local platform IRQ. Global lines require their handle.
+    fn irq_set_enable(irq: IrqId, enabled: bool) -> KlibResult;
+
+    /// Request a shared IRQ action and return its handle on success.
+    /// Queued messages can cause `ResourceBusy`. Allow the worker to run
+    /// before retrying with a new handler in task context.
+    fn irq_request_shared(irq: IrqId, handler: BoxedIrqHandler) -> KlibResult<IrqHandle>;
+
+    /// Request a shared IRQ action without enabling it. The same queued
+    /// message and retry rules as [`crate::irq::request_shared`] apply.
+    fn irq_request_shared_disabled(irq: IrqId, handler: BoxedIrqHandler) -> KlibResult<IrqHandle>;
+
+    /// Request a per-CPU IRQ action and return its handle on success.
+    fn irq_request_percpu(
+        irq: IrqId,
+        cpus: IrqCpuMask,
+        handler: ConcurrentBoxedIrqHandler,
+    ) -> KlibResult<IrqHandle>;
+
+    /// Free an IRQ action previously returned by a request function.
+    fn irq_free(handle: IrqHandle) -> KlibResult;
+
+    /// Enable an IRQ action by handle.
+    fn irq_enable(handle: IrqHandle) -> KlibResult;
+
+    /// Disable an IRQ action by handle.
+    fn irq_disable(handle: IrqHandle) -> KlibResult;
+
+    /// Runs a raw thunk synchronously on the requested CPU.
+    ///
+    /// This is an owner-context bridge for driver runtimes that must keep all
+    /// register access on a fixed CPU. Platform glue should override this when
+    /// cross-CPU IPI execution is available.
+    ///
+    /// # Safety
+    ///
+    /// `arg` must stay valid until the function returns, and `f` must be safe
+    /// to execute in the target CPU's IRQ/IPI context.
+    unsafe fn irq_run_on_cpu_sync(
+        cpu: IrqCpuId,
+        f: unsafe fn(*mut ()),
+        arg: *mut (),
+    ) -> Result<(), IrqError> {
+        if cpu.0 == 0 {
+            unsafe { f(arg) };
+            Ok(())
+        } else {
+            Err(IrqError::Unsupported)
+        }
+    }
+
+    /// Resolves a firmware CPU id to the kernel's dense logical CPU index.
+    ///
+    /// Firmware ids are the identifiers the boot firmware and device tree use
+    /// for CPUs: the `reg` value of a `/cpus` child node on device-tree
+    /// platforms (the AArch64 MPIDR affinity value, a RISC-V hart id, ...).
+    /// The kernel — not the device tree — assigns logical CPU indices (the
+    /// boot hart becomes logical CPU 0, the remaining firmware ids follow in
+    /// firmware order), and per-CPU kernel state such as scheduler counters is
+    /// keyed by that index. Drivers that attribute per-logical-CPU data to
+    /// hardware resources must resolve ids through this mapping instead of
+    /// assuming a `/cpus` enumeration order.
+    ///
+    /// Returns `None` when the platform provides no such mapping or no online
+    /// CPU runs the given firmware id.
+    fn cpu_resolve_logical_index(_hardware_id: usize) -> Option<usize> {
+        None
+    }
+}
+
+/// Convenience re-exports for CPU topology queries.
+pub mod cpu {
+    pub use super::klib::cpu_resolve_logical_index as resolve_logical_index;
+}
+
+/// Convenience re-export for memory IO mapping.
+pub mod mem {
+    pub use super::klib::{mem_iomap as iomap, mem_virt_to_phys as virt_to_phys};
+}
+
+/// Convenience re-export for busy-wait timing.
+pub mod time {
+    pub use super::klib::{
+        time_busy_wait as busy_wait, time_monotonic_nanos as monotonic_nanos,
+        time_try_init_epoch_offset as try_init_epoch_offset,
+    };
+}
+
+/// Convenience re-exports for IRQ operations.
+pub mod irq {
+    pub use super::{
+        BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqAffinity, IrqAutoEnable as AutoEnable,
+        IrqContext, IrqCpuId as CpuId, IrqCpuMask as CpuMask, IrqError, IrqExecution, IrqHandle,
+        IrqId, IrqNumber, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope,
+        IrqShareMode as ShareMode, IrqStatus,
+        klib::{
+            irq_disable as disable, irq_enable as enable, irq_free as free,
+            irq_run_on_cpu_sync as run_on_cpu_sync, irq_set_enable as set_enable,
+        },
+        legacy_irq, legacy_irq_raw, try_legacy_irq,
+    };
+
+    /// Request a shared IRQ action and return its handle on success.
+    /// Queued messages can cause `ResourceBusy`. Allow the worker to run
+    /// before retrying with a new handler in task context.
+    pub fn request_shared(
+        irq: IrqId,
+        handler: impl FnMut(IrqContext) -> IrqReturn + Send + 'static,
+    ) -> super::KlibResult<IrqHandle> {
+        super::klib::irq_request_shared(irq, alloc::boxed::Box::new(handler))
+    }
+
+    /// Request a shared IRQ action without enabling it. The same queued
+    /// message and retry rules as [`crate::irq::request_shared`] apply.
+    pub fn request_shared_disabled(
+        irq: IrqId,
+        handler: impl FnMut(IrqContext) -> IrqReturn + Send + 'static,
+    ) -> super::KlibResult<IrqHandle> {
+        super::klib::irq_request_shared_disabled(irq, alloc::boxed::Box::new(handler))
+    }
+
+    /// Request a per-CPU IRQ action and return its handle on success.
+    pub fn request_percpu(
+        irq: IrqId,
+        cpus: CpuMask,
+        handler: impl Fn(IrqContext) -> IrqReturn + Send + Sync + 'static,
+    ) -> super::KlibResult<IrqHandle> {
+        super::klib::irq_request_percpu(irq, cpus, alloc::boxed::Box::new(handler))
+    }
+}

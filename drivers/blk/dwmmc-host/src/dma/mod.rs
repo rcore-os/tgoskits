@@ -426,8 +426,12 @@ impl DwMmc {
             }
         };
         let dma_addr = backing.dma_addr().as_u64();
-        let in_flight = unsafe { backing.prepare_for_device().into_in_flight() };
-        self.submit_idmac_transfer_mapped(transfer, dma_addr)?;
+        let prepared = backing.prepare_for_device();
+        let desc_dma = self.prepare_idmac_transfer(transfer, dma_addr)?;
+        // SAFETY: Publication is now infallible. Only completion or verified
+        // reset may hand this buffer back to the CPU.
+        let in_flight = unsafe { prepared.into_in_flight() };
+        self.publish_idmac_transfer(transfer, desc_dma);
         Ok(data_request(
             transfer,
             id,
@@ -445,45 +449,56 @@ impl DwMmc {
         dma: &DeviceDma,
         id: RequestId,
     ) -> Result<BlockRequest, PreparedDmaSubmitError> {
-        if buffer.direction() != transfer.dma_direction()
+        if !buffer.belongs_to(dma)
+            || buffer.direction() != transfer.dma_direction()
             || buffer.domain_id() != dma.info().domain()
             || buffer.len() != transfer.byte_count
         {
             return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
         }
-        match self.submit_idmac_transfer_mapped(transfer, buffer.dma_addr().as_u64()) {
-            Ok(()) => {}
+        let Some(dma_addr) = buffer.single_dma_addr() else {
+            return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
+        };
+        let desc_dma = match self.prepare_idmac_transfer(transfer, dma_addr.as_u64()) {
+            Ok(desc_dma) => desc_dma,
             Err(error) => return Err(PreparedDmaSubmitError::new(error, buffer)),
-        }
+        };
+        // SAFETY: No error path after this point can return a prepared
+        // buffer that has already been exposed to IDMAC.
         let buffer = unsafe { buffer.into_in_flight() };
+        self.publish_idmac_transfer(transfer, desc_dma);
         Ok(data_request(transfer, id, DmaRequestBuffer::Owned(buffer)))
     }
 
-    fn submit_idmac_transfer_mapped(
+    fn prepare_idmac_transfer(
         &mut self,
         transfer: DmaDataTransfer,
         buffer_dma: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
+        self.check_command_ready()?;
         let phase = transfer.phase();
-        let mut ring = self.idmac_ring.take().ok_or(Error::UnsupportedCommand)?;
-        let desc_dma = match ring.prepare(buffer_dma, transfer.byte_count.get()) {
-            Ok(desc_dma) => desc_dma,
-            Err(err) => {
-                self.idmac_ring = Some(ring);
-                return Err(err);
-            }
-        };
-        self.idmac_ring = Some(ring);
+        if self.idmac_ring.is_none() {
+            return Err(Error::UnsupportedCommand);
+        }
 
-        self.clear_all_int_status();
+        self.prepare_irq_for_request();
         self.regs.idsts().write(IDMAC_INT_CLR);
         self.irq.state.clear(u32::MAX);
         self.program_data_phase(transfer.block_size, transfer.block_count);
+        // Reset the internal DMA engine before mutating or publishing the ring
+        // so an active engine can never observe a partially rewritten descriptor.
         if let Err(err) = self.reset_dma_engine(phase) {
             self.poison_dma();
             return Err(err);
         }
 
+        self.idmac_ring
+            .as_mut()
+            .ok_or(Error::UnsupportedCommand)?
+            .prepare(buffer_dma, transfer.byte_count.get())
+    }
+
+    fn publish_idmac_transfer(&mut self, transfer: DmaDataTransfer, desc_dma: u32) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.regs.dbaddr().write(desc_dma);
         self.regs.ctrl().update(|r| {
@@ -503,15 +518,7 @@ impl DwMmc {
         self.data_blocks_remaining = transfer.block_count;
         self.controller_data_complete = false;
         self.idmac_data_complete = false;
-        match self.submit_command(&transfer.command) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.disable_idmac();
-                let _ = self.recover_after_idmac_error(phase);
-                self.clear_all_int_status();
-                Err(err)
-            }
-        }
+        self.start_checked_command(&transfer.command);
     }
 
     fn finish_block_request(
@@ -542,6 +549,9 @@ impl DwMmc {
                 self.controller_data_complete = false;
                 self.idmac_data_complete = false;
                 if quiesced {
+                    if let Some(ring) = self.idmac_ring.as_mut() {
+                        ring.complete_after_device();
+                    }
                     buffer.complete(true)
                 } else {
                     buffer.abort(true, false)
@@ -559,6 +569,9 @@ impl DwMmc {
                 self.controller_data_complete = false;
                 self.idmac_data_complete = false;
                 if quiesced {
+                    if let Some(ring) = self.idmac_ring.as_mut() {
+                        ring.complete_after_device();
+                    }
                     buffer.complete(false)
                 } else {
                     buffer.abort(false, false)
@@ -705,7 +718,10 @@ impl DwMmc {
                 Ok(())
             }
             (Err(err), _) | (_, Err(err)) => {
-                self.reset_and_init_preserving_irq()?;
+                if let Err(reset_err) = self.reset_and_init_preserving_irq() {
+                    self.poison_dma();
+                    return Err(reset_err);
+                }
                 warn!(
                     "dwmmc: recovered IDMAC {:?} error by controller reset: {err:?}",
                     phase
@@ -800,13 +816,14 @@ fn map_dma_error(err: dma_api::DmaError, phase: Phase) -> Error {
         }
         dma_api::DmaError::LayoutError(_)
         | dma_api::DmaError::DirectLengthTooLarge { .. }
-        | dma_api::DmaError::DmaMaskNotMatch { .. }
+        | dma_api::DmaError::AddressOutOfRange { .. }
         | dma_api::DmaError::AlignMismatch { .. }
         | dma_api::DmaError::DirectAlignUnsupported { .. }
         | dma_api::DmaError::SegmentTooLarge { .. }
         | dma_api::DmaError::BoundaryCross { .. }
         | dma_api::DmaError::NullPointer
         | dma_api::DmaError::ZeroSizedBuffer => Error::InvalidArgument,
+        dma_api::DmaError::Unsupported(_) => Error::UnsupportedCommand,
     }
 }
 

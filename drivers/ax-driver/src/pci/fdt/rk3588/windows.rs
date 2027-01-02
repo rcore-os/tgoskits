@@ -143,18 +143,6 @@ pub(super) fn config_window(
         .ok_or_else(|| OnProbeError::other("RK3588 PCIe host has no config window"))
 }
 
-pub(super) fn bus_range_info(bus_range: Option<core::ops::Range<u32>>) -> (u8, u8) {
-    let Some(bus_range) = bus_range else {
-        return (0, u8::MAX);
-    };
-    let bus_base = bus_range.start.min(u32::from(u8::MAX)) as u8;
-    let logical_end = bus_range
-        .end
-        .saturating_sub(bus_range.start)
-        .clamp(1, u32::from(u8::MAX)) as u8;
-    (bus_base, logical_end)
-}
-
 pub(super) fn program_memory_windows(
     host: &Rk3588PcieHost,
     ranges: &[PciRange],

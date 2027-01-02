@@ -29,7 +29,7 @@ fn queue_info_with(limits: QueueLimits) -> QueueInfo {
 /// identity is all they need from the device.
 struct NoAllocDmaOp;
 
-impl dma_api::DmaOp for NoAllocDmaOp {
+unsafe impl dma_api::DmaAllocation for NoAllocDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -38,18 +38,23 @@ impl dma_api::DmaOp for NoAllocDmaOp {
         &self,
         _constraints: dma_api::DmaConstraints,
         _layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        None
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+        Err(dma_api::DmaError::NoMemory)
     }
 
-    unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {}
+    unsafe fn dealloc_contiguous(
+        &self,
+        _handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: dma_api::DmaConstraints,
         _layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        None
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+        Err(dma_api::DmaError::NoMemory)
     }
 
     unsafe fn dealloc_coherent(
@@ -58,7 +63,9 @@ impl dma_api::DmaOp for NoAllocDmaOp {
     ) -> Result<(), dma_api::DmaError> {
         Ok(())
     }
+}
 
+unsafe impl dma_api::DmaStreaming for NoAllocDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: dma_api::DmaConstraints,
@@ -69,8 +76,17 @@ impl dma_api::DmaOp for NoAllocDmaOp {
         Err(dma_api::DmaError::NoMemory)
     }
 
-    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+    unsafe fn unmap_streaming(
+        &self,
+        _handle: dma_api::DmaMapHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
 }
+
+impl dma_api::DmaBinding for NoAllocDmaOp {}
+
+impl dma_api::DmaCache for NoAllocDmaOp {}
 
 /// Creates one queue-side DMA capability for the metadata-only tests.
 fn capability() -> dma_api::DeviceDma {
