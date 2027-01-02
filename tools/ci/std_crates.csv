@@ -108,6 +108,8 @@ alsa-pcm-uapi
 kvm-uapi
 ax-media
 media-uvc
+esp32s31-es8311
+esp32s31-audio
 sg2002-tpu
 sg200x-jpu
 intel-itco-watchdog

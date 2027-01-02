@@ -13,9 +13,22 @@ use crate::{
     registration::{BoundDevice, TakeRegistered, register_bound_device},
 };
 
+#[cfg(all(feature = "esp32s31-audio", target_arch = "riscv32"))]
+mod esp32s31;
+#[cfg(all(feature = "esp32s31-audio", target_arch = "riscv32"))]
+pub use esp32s31::register_esp32s31_audio;
+#[cfg(all(feature = "esp32s31-audio", target_arch = "riscv32"))]
+pub use esp32s31_audio::{
+    AudioLayout, AudioLeaseState, DmaResource, Esp32s31AudioLease, Esp32s31AudioResources,
+    GdmaChannelResource, GpioPins, MmioResource,
+};
 #[cfg(feature = "intel-hda")]
 mod hda;
-#[cfg(any(feature = "sg200x-audio", feature = "virtio-snd"))]
+#[cfg(any(
+    feature = "sg200x-audio",
+    feature = "virtio-snd",
+    all(feature = "esp32s31-audio", target_arch = "riscv32")
+))]
 mod locking;
 #[cfg(any(feature = "intel-hda", feature = "virtio-snd"))]
 mod pci;

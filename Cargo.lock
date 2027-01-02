@@ -1159,6 +1159,7 @@ dependencies = [
  "dma-api",
  "dwmac",
  "dwmmc-host",
+ "esp32s31-audio",
  "eth-intel",
  "fdt-edit",
  "fxmac_rs",
@@ -3869,6 +3870,22 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "esp32s31-audio"
+version = "0.1.0"
+dependencies = [
+ "rdif-audio",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "esp32s31-es8311"
+version = "0.1.0"
+dependencies = [
+ "rdif-audio",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

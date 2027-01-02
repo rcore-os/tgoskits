@@ -1,0 +1,28 @@
+[package]
+name = "esp32s31-audio"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+description = "Board-level I2C, I2S and GDMA primitives for ESP32-S31 audio"
+keywords = ["esp32s31", "audio", "i2s", "gdma", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-none"
+target = "x86_64-unknown-none"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32imac-none"
+target = "riscv32imac-unknown-none-elf"
+
+[features]
+host-test = ["rdif-audio/host-test"]
+
+[dependencies]
+rdif-audio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rdif-audio = { workspace = true, features = ["host-test"] }

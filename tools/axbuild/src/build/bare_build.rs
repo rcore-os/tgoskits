@@ -12,6 +12,25 @@ pub(crate) struct CargoBuildTarget {
 
 /// Resolves workspace-owned freestanding and custom UEFI target specifications.
 pub(crate) fn bare_build_target_for(target: &str) -> Option<CargoBuildTarget> {
+    if target == "riscv32imac-unknown-none-elf" {
+        return Some(CargoBuildTarget {
+            target: Path::new("scripts/targets/bare")
+                .join(format!("{target}.json"))
+                .display()
+                .to_string(),
+            cargo_args: vec![
+                "-Z".to_string(),
+                "json-target-spec".to_string(),
+                "-Z".to_string(),
+                "build-std=core,alloc".to_string(),
+            ],
+            rustflags: Vec::new(),
+            env: HashMap::from([(
+                "CARGO_UNSTABLE_JSON_TARGET_SPEC".to_string(),
+                "true".to_string(),
+            )]),
+        });
+    }
     if matches!(target, "loongarch64-unknown-uefi" | "riscv64-unknown-uefi") {
         return Some(CargoBuildTarget {
             target: Path::new("tools/targets/uefi")
@@ -77,4 +96,49 @@ pub(crate) fn freestanding_build_target_for(target: &str) -> CargoBuildTarget {
         rustflags: Vec::new(),
         env: HashMap::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bare_build_target_for;
+
+    #[test]
+    fn codec_rv32_uses_the_shared_json_target_policy() {
+        let target = bare_build_target_for("riscv32imac-unknown-none-elf").unwrap();
+        assert_eq!(
+            target.target,
+            "scripts/targets/bare/riscv32imac-unknown-none-elf.json"
+        );
+        assert_eq!(
+            target.cargo_args,
+            ["-Z", "json-target-spec", "-Z", "build-std=core,alloc"]
+        );
+        assert!(target.rustflags.is_empty());
+        assert_eq!(
+            target.env.get("CARGO_UNSTABLE_JSON_TARGET_SPEC"),
+            Some(&"true".to_string())
+        );
+    }
+
+    #[test]
+    fn uefi_targets_keep_their_separate_target_directory() {
+        let target = bare_build_target_for("riscv64-unknown-uefi").unwrap();
+        assert_eq!(
+            target.target,
+            "scripts/targets/uefi/riscv64-unknown-uefi.json"
+        );
+        assert_eq!(
+            target.env.get("CARGO_PROFILE_DEV_LTO"),
+            Some(&"false".to_string())
+        );
+        assert_eq!(
+            target.env.get("CARGO_PROFILE_RELEASE_LTO"),
+            Some(&"false".to_string())
+        );
+    }
+
+    #[test]
+    fn unknown_target_is_not_claimed_by_bare_target_resolution() {
+        assert!(bare_build_target_for("riscv32imafdc-unknown-none-elf").is_none());
+    }
 }
