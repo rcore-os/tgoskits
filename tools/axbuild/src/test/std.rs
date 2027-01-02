@@ -534,7 +534,8 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         "ax-plat" | "ax-time" => Some(HOST_TEST_FEATURE_PROFILES),
         "ax-driver" => Some(AX_DRIVER_FEATURE_PROFILES),
         // Keep the default kernel profile. File handles, quotas and task
-        // snapshots only exist with the optional device consumers enabled.
+        // snapshots only exist with the optional device consumers enabled,
+        // and `/dev/kvm` memslot accounting only exists with `kvm`.
         "starry" => Some(&[
             PackageFeatureProfile {
                 name: "default",
@@ -545,6 +546,11 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
                 name: "rknpu+jpeg+rga",
                 no_default_features: false,
                 features: &["rknpu", "jpeg", "rga"],
+            },
+            PackageFeatureProfile {
+                name: "kvm",
+                no_default_features: false,
+                features: &["kvm"],
             },
         ]),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
