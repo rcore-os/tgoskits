@@ -106,7 +106,7 @@ slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映
 
 VMM 可用 `KVM_SET_SREGS` 一次装入长模式现场，也可让客户机从保护模式执行 `MOV CR4`、`MOV CR3`、`WRMSR`、`MOV CR0` 和远跳转。两条路径共用[状态校验](../../kernels/starry/src/virt/x86/state.rs)。开启分页且设置 EFER.LME 时，CR0.PE、CR4.PAE 和 EFER.LMA 必须同时置位。远跳转前允许 CS.L 为 0。导入无效组合返回 `EINVAL` 并保留原现场，客户机的非法写入则在原 RIP 投递 `#GP`。规则对照 [Linux 的 kvm_is_valid_sregs](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L12258-L12302)。
 
-[Starry 的 x86 模型](../../kernels/starry/src/virt/x86/model.rs) 固定使用 36 位物理地址和 48 位线性地址。`KVM_GET_SUPPORTED_CPUID` 用这两个值生成 `0x80000008.EAX[15:0]`。`KVM_SET_CPUID2` 先检查 flags，再逐项核对表中所有地址叶。宽度不符时返回 `EINVAL`，保留原表。省略地址叶或仅提供旧版叶 2 的表可原样读回。CR3 和 APIC 基址仍按 36 位检查。
+[Starry 的 x86 模型](../../kernels/starry/src/virt/x86/model.rs) 固定使用 36 位物理地址和 48 位线性地址。`KVM_GET_SUPPORTED_CPUID` 用这两个值生成 `0x80000008.EAX[15:0]`。`KVM_SET_CPUID2` 先检查 flags，再逐项核对表中所有地址叶。宽度不符时返回 `EINVAL`，保留原表。省略地址叶或仅提供旧版叶 2 的表可原样读回。CR3 和 APIC 基址仍按 36 位检查。用 QEMU 6.2 的 `qemu64` 模型在 Starry 上启动 64 位 KVM 客机时，在内层 `-cpu` 参数中加入 `phys-bits=36`。该配置与四级分页的 48 位线性地址匹配。
 
 客户机执行 `MOV from CR0`、`MOV from CR4` 和 `SMSW` 时，处理器根据 [VMCS 的掩码和读影子](../../kernels/starry/src/virt/x86/vmx.rs) 返回客户机视图。读取 CR3 和 CR8 则触发 VM 退出，由软件模拟。
 
