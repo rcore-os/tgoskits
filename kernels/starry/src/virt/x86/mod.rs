@@ -1,10 +1,13 @@
 //! One backend is selected per VM. The device sees only a stopped x86 state
-//! and owned exits, never a VMCS, an EPT pointer or a hardware lease.
+//! and owned exits, never a VMCS/VMCB, a nested root pointer or a hardware lease.
 
 mod ept;
 mod model;
+mod nested;
+mod npt;
 mod pages;
 mod state;
+mod svm;
 mod vmx;
 
 use alloc::sync::Arc;
@@ -62,28 +65,48 @@ impl State {
 
 pub(crate) enum Vcpu {
     Vmx(vmx::Cpu),
+    Svm(svm::Cpu),
 }
 
 impl Vcpu {
     pub(crate) fn state(&mut self) -> &mut State {
         match self {
             Self::Vmx(cpu) => &mut cpu.state,
+            Self::Svm(cpu) => &mut cpu.state,
         }
     }
 
     pub(crate) fn set_sregs(&mut self, regs: KvmSregs) -> StarryResult {
         match self {
             Self::Vmx(cpu) => cpu.set_sregs(regs),
+            Self::Svm(cpu) => cpu.set_sregs(regs),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendKind {
+    Vmx,
+    Svm,
+}
+
+fn detect_backend() -> Option<BackendKind> {
+    if vmx::available() {
+        Some(BackendKind::Vmx)
+    } else if svm::available() {
+        Some(BackendKind::Svm)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn available() -> bool {
-    vmx::available()
+    detect_backend().is_some()
 }
 
 enum Engine {
     Vmx(HostVm<ept::Ept>),
+    Svm(HostVm<npt::Npt>),
 }
 
 pub(crate) struct Machine {
@@ -93,11 +116,12 @@ pub(crate) struct Machine {
 
 impl Machine {
     pub(crate) fn new(pin: &MmPin, cpus: Arc<CpuSet>) -> StarryResult<Self> {
-        if !available() {
-            return Err(Errno::ENODEV.into());
-        }
+        let engine = match detect_backend().ok_or(Errno::ENODEV)? {
+            BackendKind::Vmx => Engine::Vmx(HostVm::new(pin, cpus, nested::FOUR_LEVEL_GPA_LIMIT)?),
+            BackendKind::Svm => Engine::Svm(HostVm::new(pin, cpus, npt::max_guest_physical_end())?),
+        };
         Ok(Self {
-            engine: Engine::Vmx(HostVm::new(pin, cpus, 1usize << 48)?),
+            engine,
             pending: Mutex::new(None),
         })
     }
@@ -105,18 +129,21 @@ impl Machine {
     pub(crate) fn create_vcpu(&self) -> StarryResult<Vcpu> {
         match &self.engine {
             Engine::Vmx(host) => vmx::Cpu::new(host.cpus.clone()).map(Vcpu::Vmx),
+            Engine::Svm(host) => svm::Cpu::new(host.cpus.clone()).map(Vcpu::Svm),
         }
     }
 
     pub(crate) fn update(&self, pin: &MmPin, regions: &[UserRegion]) -> StarryResult {
         match &self.engine {
             Engine::Vmx(host) => host.replace_memory(pin, regions),
+            Engine::Svm(host) => host.replace_memory(pin, regions),
         }
     }
 
     pub(crate) fn needs_root(&self) -> bool {
         match &self.engine {
             Engine::Vmx(host) => host.memory.lock().root().is_err(),
+            Engine::Svm(host) => host.memory.lock().root().is_err(),
         }
     }
 
@@ -129,6 +156,7 @@ impl Machine {
         drop(pending);
         match &self.engine {
             Engine::Vmx(host) => host.kick(),
+            Engine::Svm(host) => host.kick(),
         }
         Ok(())
     }
@@ -139,7 +167,8 @@ impl Machine {
 
     pub(crate) fn begin<'a>(&'a self, pin: &'a MmPin) -> StarryResult<Session<'a>> {
         let runner = match &self.engine {
-            Engine::Vmx(host) => host.begin_run(pin)?,
+            Engine::Vmx(host) => SessionRunner::Vmx(host.begin_run(pin)?),
+            Engine::Svm(host) => SessionRunner::Svm(host.begin_run(pin)?),
         };
         Ok(Session {
             runner,
@@ -148,9 +177,14 @@ impl Machine {
     }
 }
 
+enum SessionRunner<'a> {
+    Vmx(Runner<'a, ept::Ept>),
+    Svm(Runner<'a, npt::Npt>),
+}
+
 /// Stays alive throughout one ioctl, including signal checks between entries.
 pub(crate) struct Session<'a> {
-    runner: Runner<'a, ept::Ept>,
+    runner: SessionRunner<'a>,
     pending: &'a Mutex<Option<u8>>,
 }
 
@@ -159,13 +193,24 @@ impl Session<'_> {
         // The runner can decline entry before calling the backend.
         cpu.state().delivered = false;
         let pending = *self.pending.lock();
-        let result = match cpu {
-            Vcpu::Vmx(vmx) => self.runner.run_on(vmx, |vmx, root, resume| {
-                if !resume() {
-                    return Ok(Exit::Interrupt);
-                }
-                vmx.enter(root, pending, window)
-            }),
+        let result = match (&mut self.runner, &mut *cpu) {
+            (SessionRunner::Vmx(runner), Vcpu::Vmx(vmx)) => {
+                runner.run_on(vmx, |vmx, root, resume| {
+                    if !resume() {
+                        return Ok(Exit::Interrupt);
+                    }
+                    vmx.enter(root, pending, window)
+                })
+            }
+            (SessionRunner::Svm(runner), Vcpu::Svm(svm)) => {
+                runner.run_on(svm, |svm, root, resume| {
+                    if !resume() {
+                        return Ok(Exit::Interrupt);
+                    }
+                    svm.enter(root, pending, window)
+                })
+            }
+            _ => return Err(Errno::EINVAL.into()),
         };
         // Unloading is complete. A decode error cannot undo delivery. Only
         // this session can consume the slot, and queue() never replaces it.

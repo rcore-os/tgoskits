@@ -1,6 +1,6 @@
-# StarryOS 的 KVM 设备与 VMX 执行机制
+# StarryOS 的 KVM 设备与 x86 双后端执行机制
 
-同一份用户程序在 Intel 和 AMD 上应能打开同一个设备，创建一台 VM，登记内存，再创建 vCPU。两份旧实现分别注册了字符设备 10:232，直接合并会让设备号、运行页和退出处理都有两个所有者。E 从 [#3463 的 ba129a18](https://github.com/gytgyt0213/tgoskits/tree/ba129a18/os/StarryOS/kernel/src) 迁移已验证的调用方，按 [#3543 分工](https://github.com/rcore-os/tgoskits/issues/3543#issuecomment-8031188960) 收敛成一个入口，先验证 x86_64 上的单 vCPU。
+同一份用户程序在 Intel 和 AMD 上应能打开同一个设备，创建一台 VM，登记内存，再创建 vCPU。两份旧实现分别注册了字符设备 10:232，直接合并会让设备号、运行页和退出处理都有两个所有者。E 从 [#3463 的 ba129a18](https://github.com/gytgyt0213/tgoskits/tree/ba129a18/os/StarryOS/kernel/src) 迁移已验证的调用方，按 [#3543 分工](https://github.com/rcore-os/tgoskits/issues/3543#issuecomment-8031188960) 收敛成一个入口，F 在同一套设备与会话之上接入 AMD SVM 和四级 NPT。
 
 ## 1. 谁负责什么
 
@@ -18,7 +18,7 @@ flowchart TD
   F --> R[KVM_RUN]
   R --> D[Starry HostVm 与 Runner]
   D --> C[axvm-execution 运行会话]
-  C --> X[VMX 或后续 SVM]
+  C --> X[VMX 或 SVM]
   V --> M[用户页授权与二阶段页表]
   D --> M
   X -->|卸载后交回 VmExit| R
@@ -28,7 +28,7 @@ flowchart TD
 
 - [A #3596](https://github.com/rcore-os/tgoskits/pull/3596) 提供唯一的 Linux 编号和布局。用类型和字段偏移访问共享页，去掉原来内核里的 abi.rs。A 不依赖 Starry。
 - [C #3627](https://github.com/rcore-os/tgoskits/pull/3627) 持有独占会话、每核租约、退出和卸载顺序。[D #3668](https://github.com/rcore-os/tgoskits/pull/3668) 处理地址空间、授权、固定 CPU 和撤销。沿用 D 的整表撤销，首版以回收可证明为先。
-- E 管文件、slot、运行页、用户参数、errno 和设备策略。VM 创建时确定后端，vCPU 只能由该 VM 创建。F 加入 SVM 时沿用同一份设备、待完成记录和测试，只补底层控制状态、NPT、选择分支和能力差异。
+- E 管文件、slot、运行页、用户参数、errno 和设备策略。`virt::x86::Machine` 在创建 VM 时通过 `detect_backend` 确定 `Engine::Vmx` 或 `Engine::Svm`，vCPU 只能由该 VM 创建。F 沿用同一份设备、`Pending` 待完成记录和测试，在 `virt/x86/nested.rs` 中由 EPT 与 NPT 共用 4 KiB 二阶段页表适配，并在 `virt/x86/npt.rs` 与 `virt/x86/svm.rs` 中要求宿主同时提供嵌套分页（`NP`）与下一条指令地址保存（`NRIPS`），补充四级 NPT 客户机物理地址宽度上界、VMCB 12 位段属性、非零客户机 ASID、`PerCpu` 的 `EFER.SVME` 与 `VM_HSAVE_PA` 生命周期以及 `exit_int_info` 事件重注入。
 
 ### 1.2 取舍与权限
 
@@ -72,7 +72,7 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 2. 加载并清除已支持的脏寄存器组，再检查用户态中断控制器提供的 `cr8`。无效 `cr8` 不回滚已消费的通用寄存器，也不消费待完成的读。
 3. 从 vCPU 的私有记录取回类型、位置和宽度。只有读操作从共享页接收数据。跨页还剩下一段时先发布新退出，整条指令补全后才推进 RIP。
 4. 没有更早的错误或后续分片时，才按入口采样值决定是否返回 `EINTR`。进入前检查信号，共享层发布物理 CPU 并复查请求。固定期间不睡眠、不访问用户指针。
-5. 客户机实际运行并退出后，VMX 趁 VMCS 仍绑定在原 CPU 上，先确认中断投递结果并保存停机现场，再解码退出原因。未进入客户机、进入失败或投递被打断时，原中断仍留在队列里。
+5. 客户机实际运行并退出后，VMX 与 SVM 趁控制块仍绑定在原 CPU 上，先确认中断投递结果并保存停机现场，再解码退出原因。未进入客户机、进入失败或投递被打断时，原中断仍留在队列里。
 6. `Runner::run_on` 完成失效、卸载和关停后，`Session::step` 先移除本次确认投递的中断，再返回执行结果。即使解码返回 `EOPNOTSUPP`，用户态也能读到最新的段寄存器，恢复执行时不会重放中断。
 7. 按返回路径写回中断状态、标志、`cr8`、`apic_base` 和用户请求的寄存器组。共享页不能转成 Rust 结构体引用，用户改写退出原因和偏移也不能改变内核读取位置。
 
@@ -90,9 +90,9 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 在 IF 为 0 时执行 `STI; HLT`，处理器拦截 HLT 时，STI 对下一条指令的中断屏蔽还在。内核模拟完成 HLT 后，这段屏蔽就应结束。此时若用户态排入中断，客户机恢复时应先处理中断，再执行 HLT 后的第一条普通指令。
 
-[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
+[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、INVD/WBINVD、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
 
-I/O 补全后可能立即退出，此时 VMCS 尚未绑定。写回运行页和 VMX 注入中断都检查最新的 IF、临时屏蔽和待投递的 `#GP`。写回 `ready_for_interrupt_injection` 还要求中断槽为空。下次进入前，VMX 先同步已解除的 STI 和 MOV SS 位，保留其他位，再决定是否注入。
+I/O 补全后可能立即退出，此时 VMCS 或 VMCB 尚未绑定。写回运行页以及 VMX 与 SVM 注入中断都检查最新的 IF、临时屏蔽和待投递异常。写回 `ready_for_interrupt_injection` 还要求中断槽为空。下次进入前，VMX 与 SVM 先将已解除的指令级中断阴影同步回硬件控制块，再决定是否注入。
 
 硬件退出原因也从同一入口传给用户态。`X86Exit::Unknown` 保留 64 位原始值，写入 `KvmExitHw::hardware_exit_reason` 时可以容纳 SVM 的完整退出码。
 
@@ -122,6 +122,6 @@ slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映
 
 ### 3.2 交接与回滚
 
-E 使用 A 的接口、C 的执行会话和 D 的内存管理。F 接入 SVM 时，先在 AMD 主机上复用第 3.1 节的单 vCPU 用例，记录 CPU、嵌套配置、实际加速方式和退出结果。G 再按相同的验收项对照两个后端。多 vCPU 和内核中断控制器由 H 单独验证，性能优化由 I 基于 G 的结果对照。
+E 使用 A 的接口、C 的执行会话和 D 的内存管理。F 已在 `virt::x86` 下接入 `svm::Cpu` 与 `npt::Npt`，使用 `tests/system/starry/qemu/x86_64/kvm-svm/run.sh` 和 `apps/starry/nested-qemu/run.sh --kvm` 在 AMD 主机上执行第 3.1 节的同一份单 vCPU 用例及 FreeRTOS 负载。G 再按相同的验收项对照两个后端。多 vCPU 和内核中断控制器由 H 单独验证，性能优化由 I 基于 G 的结果对照。
 
 需要撤回设备时，关闭 `starry/kvm` 并重新构建。C、D 的执行和内存管理接口仍可独立使用。当前没有需要迁移的持久化客户机快照。
