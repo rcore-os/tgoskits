@@ -53,6 +53,8 @@ pub(crate) mod display;
 pub(crate) mod session;
 pub(crate) mod sync;
 #[cfg(all(test, not(axtest)))]
+mod test_dma;
+#[cfg(all(test, not(axtest)))]
 mod test_file_ops;
 #[cfg(all(test, not(axtest)))]
 mod test_support;

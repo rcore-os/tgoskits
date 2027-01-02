@@ -79,12 +79,7 @@ impl<'a> DirectPagePlan<'a> {
         // unexpressible device alignment into an expressible one and then check
         // every later address against that rewritten constraint instead of the
         // requested one.
-        let device_align = constraints.align.max(1);
-        if !device_align.is_power_of_two() {
-            return Err(DmaError::DirectAlignUnsupported {
-                align: device_align,
-            });
-        }
+        let device_align = normalized_align(constraints.align)?;
         // Both alignments hold for one block start, so the request asks for the
         // stronger of the two instead of relaxing either.
         let align = device_align.max(layout.align());
@@ -102,14 +97,7 @@ impl<'a> DirectPagePlan<'a> {
             .ok_or(DmaError::DirectLengthTooLarge {
                 len: transfer.get(),
             })?;
-        if let Some(max) = constraints.max_segment_size
-            && layout.size() > max
-        {
-            return Err(DmaError::SegmentTooLarge {
-                size: layout.size(),
-                max,
-            });
-        }
+        constraints.validate_range(DmaAddr::from(0), layout.size())?;
         let boundary = constraints
             .boundary
             .map(|period| boundary_period(period, layout.size()))
@@ -284,6 +272,19 @@ impl<'a> DirectPagePlan<'a> {
     }
 }
 
+/// Normalizes and validates one alignment of a [`DmaConstraints`] value.
+///
+/// A zero alignment keeps the older meaning of "no requirement", so it becomes one;
+/// every other value has to be a power of two, because the page planner expresses an
+/// alignment as a mask.
+pub(super) fn normalized_align(align: usize) -> Result<usize, DmaError> {
+    let align = align.max(1);
+    if !align.is_power_of_two() {
+        return Err(DmaError::DirectAlignUnsupported { align });
+    }
+    Ok(align)
+}
+
 /// Validates a periodic device boundary for one transfer.
 ///
 /// Only a power-of-two period has an exact mask, and a transfer longer than its
@@ -291,7 +292,7 @@ impl<'a> DirectPagePlan<'a> {
 /// approximated. No candidate start exists yet, which is why the diagnostic
 /// reports device address zero together with the period that cannot be
 /// satisfied.
-fn boundary_period(period: usize, transfer: usize) -> Result<NonZeroUsize, DmaError> {
+pub(super) fn boundary_period(period: usize, transfer: usize) -> Result<NonZeroUsize, DmaError> {
     if let Some(period) = NonZeroUsize::new(period)
         && period.is_power_of_two()
         && transfer <= period.get()
@@ -421,7 +422,7 @@ mod tests {
         let trimmed = DirectPagePlan::new(
             &windows,
             DmaConstraints {
-                addr_mask: 0x8000_1FFF,
+                max_dma_addr: 0x8000_1FFF,
                 ..constraints()
             },
             layout(PAGE_SIZE_4K, PAGE_SIZE_4K),
@@ -611,5 +612,27 @@ mod tests {
                 boundary: PAGE_SIZE_4K,
             })
         );
+    }
+
+    #[test]
+    fn identity_placement_includes_zero_and_preserves_the_device_boundary() {
+        let windows = DirectWindows::new(alloc::vec![window(0, 0, 2 * PAGE_SIZE_4K)]).unwrap();
+        let constraints = DmaConstraints::new(0x1fff).with_boundary(PAGE_SIZE_4K);
+        let plan = DirectPagePlan::new(&windows, constraints, layout(64, 1)).unwrap();
+        let request = plan.page_requests().next().unwrap();
+        assert_eq!(
+            request.physical_boundary,
+            Some(ax_alloc::PhysicalBoundary {
+                period: nz(PAGE_SIZE_4K),
+                offset: 0,
+                length: nz(64),
+            })
+        );
+        let zero = PageSegment {
+            physical_start: ax_memory_addr::PhysAddr::from_usize(0),
+            virtual_start: ax_memory_addr::VirtAddr::from_usize(PAGE_SIZE_4K),
+            page_count: nz(1),
+        };
+        assert_eq!(plan.map_segment(zero).unwrap().as_u64(), 0);
     }
 }

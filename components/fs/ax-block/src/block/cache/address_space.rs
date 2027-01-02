@@ -221,9 +221,9 @@ impl BlockAddressSpace {
         Ok(())
     }
 
-    /// Copies contiguous full folios under the same budget as individual
-    /// snapshots. One reservation covers the run through completion, while
-    /// ordinary writes remain free to redirty the data behind the snapshot.
+    /// Gathers contiguous full folios into one contiguous buffer under the
+    /// same budget as individual snapshots. The copy is required because
+    /// `BlockDevice::write_block` accepts only a single `&[u8]` slice.
     fn writeback_full_run<T: BlockDevice + ?Sized>(
         &self,
         dev: &mut T,
@@ -262,10 +262,11 @@ impl BlockAddressSpace {
         }
         let mut generations = Vec::new();
         let mut bytes = Vec::new();
+        let Some(total_bytes) = pins.len().checked_mul(self.geometry.folio_size()) else {
+            return Ok(0);
+        };
         if generations.try_reserve_exact(pins.len()).is_err()
-            || bytes
-                .try_reserve_exact(pins.len() * self.geometry.folio_size())
-                .is_err()
+            || bytes.try_reserve_exact(total_bytes).is_err()
         {
             return Ok(0);
         }
@@ -273,12 +274,12 @@ impl BlockAddressSpace {
         // for any overlapping fill or writeback to finish.
         let _io = self.io_ranges.lock(frames[0], frames[pins.len() - 1])?;
         for pin in &pins {
-            let mut folio = pin.entry.data.lock();
+            let folio = pin.entry.data.lock();
             if folio.dirty_runs().next() != Some((0, self.geometry.slots())) {
                 return Ok(0);
             }
             generations.push(folio.dirty_generation());
-            bytes.extend_from_slice(folio.slot_bytes_mut(0, self.geometry.slots()));
+            bytes.extend_from_slice(folio.slot_bytes(0, self.geometry.slots()));
         }
         // On an indeterminate failure every generation remains dirty. The
         // permits outlive `bytes`, including this error path.
@@ -326,13 +327,14 @@ impl BlockAddressSpace {
             Some(writeback) => self.writeback_dirty(writeback, Some((first, count)))?,
             None => self.writeback_dirty(dev, Some((first, count)))?,
         };
-        match submit(dev, first, src) {
-            Ok(()) => self.apply_direct(first, count, src, false),
-            Err(error) => {
-                self.invalidate_range(first, count)?;
-                Err(error)
-            }
+        let result =
+            submit(dev, first, src).and_then(|()| self.apply_direct(first, count, src, false));
+        if result.is_err() {
+            // A failed cache update after a successful device write also
+            // leaves the old cached image without authority.
+            self.invalidate_range(first, count)?;
         }
+        result
     }
 
     /// Excludes cache access across a batch, preserving dirty neighbors before
@@ -483,20 +485,25 @@ impl BlockAddressSpace {
         }
         let base = self.geometry.frame_base_block(frame);
         if let Some(permit) = self.budget.acquire() {
-            let mut snapshot = folio.snapshot()?;
+            let snapshot = folio.snapshot()?;
             drop(folio);
-            while let Some((slot, count)) = snapshot.dirty_runs().next() {
-                dev.write_block(base + slot as u64, snapshot.slot_bytes_mut(slot, count))?;
+            let result = snapshot.dirty_runs().try_for_each(|(slot, count)| {
+                dev.write_block(base + slot as u64, snapshot.slot_bytes(slot, count))?;
                 entry.data.lock().finish_writeback(&snapshot, slot, count);
-                snapshot.clear_dirty_slots(slot, count);
-            }
+                Ok(())
+            });
+            // A writer can be between allocating and installing its private
+            // copy. Wait for that handoff before returning the frame budget,
+            // including when the device write failed.
+            let _folio = entry.data.lock();
             drop(snapshot);
             drop(permit);
+            return result;
         } else {
             // A full budget cannot allocate a hidden extra frame. Write this
             // one folio in place; unrelated folios and index hits still run.
             while let Some((slot, count)) = folio.dirty_runs().next() {
-                dev.write_block(base + slot as u64, folio.slot_bytes_mut(slot, count))?;
+                dev.write_block(base + slot as u64, folio.slot_bytes(slot, count))?;
                 folio.clear_dirty_slots(slot, count);
             }
         }
@@ -520,10 +527,12 @@ impl BlockAddressSpace {
             let begin = (self.geometry.frame_base_block(frame) + lo as u64 - first) as usize
                 * self.geometry.block_size;
             let end = begin + (hi - lo) * self.geometry.block_size;
-            pin.entry
-                .data
-                .lock()
-                .overlay_external(lo, hi - lo, &data[begin..end], preserve_dirty);
+            pin.entry.data.lock().overlay_external(
+                lo,
+                hi - lo,
+                &data[begin..end],
+                preserve_dirty,
+            )?;
         }
         Ok(())
     }
@@ -583,6 +592,20 @@ impl BlockAddressSpace {
     pub(super) fn allocated_frames(&self) -> usize {
         self.budget.used()
     }
+
+    #[cfg(test)]
+    pub(super) fn folio_data_ptr(&self, frame: u64) -> Option<*const u8> {
+        let entry = self.folios.lock().get(&frame).cloned()?;
+        let ptr = entry.data.lock().data_ptr();
+        Some(ptr)
+    }
+
+    #[cfg(test)]
+    pub(super) fn folio_data_ref_count(&self, frame: u64) -> Option<usize> {
+        let entry = self.folios.lock().get(&frame).cloned()?;
+        let refs = entry.data.lock().data_ref_count();
+        Some(refs)
+    }
 }
 
 /// Reads the not-yet-uptodate slots of a request region from the device
@@ -609,7 +632,7 @@ fn fill_missing_slots<T: BlockDevice>(
         }
         let run_len = cursor - run_start;
         let lba = geometry.frame_base_block(frame) + run_start as u64;
-        dev.read_block(lba, folio.slot_bytes_mut(run_start, run_len))?;
+        dev.read_block(lba, folio.slot_bytes_mut(run_start, run_len)?)?;
         folio.mark_slots_uptodate(run_start, run_len);
     }
     Ok(())

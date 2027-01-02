@@ -203,10 +203,15 @@ impl DeviceRef {
         let mut completion = senders
             .pop_front()
             .expect("single-request completion group has one sender");
+        let multi_segment = request
+            .data
+            .as_ref()
+            .is_some_and(|data| data.segments().len() > 1);
         completion.account(super::super::io_stats::RequestAccounting::new(
             Arc::clone(&self.inner.io_metrics),
             request.op,
             super::sectors_for_blocks(info.device.logical_block_size, request.block_count),
+            multi_segment,
         ));
         let mut submission = Some(Submission {
             request,

@@ -8,7 +8,6 @@ use std::{
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 // Bump when cache interpretation changes, independently of crate publishing.
 const CACHE_VERSION: u32 = 2;
@@ -23,9 +22,7 @@ struct Artifact {
     key: String,
     sha256: String,
 }
-pub(super) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub(super) use crate::support::fingerprint::sha256_hex as digest;
 pub(super) fn file_hash(path: &Path) -> anyhow::Result<String> {
     Ok(digest(&fs::read(path).with_context(|| {
         format!("read build input {}", path.display())

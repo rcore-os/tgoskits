@@ -59,11 +59,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let mut host = unsafe { Sdhci::new(mmio_base) };
     install_host_timer(&mut host);
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let config = sdhci_rdif::dma_config("k230-sdhci", 0, &dma);
     host.configure_dma(dma).map_err(|err| {
         OnProbeError::other(format!("k230-sdhci ADMA2 configuration failed: {err:?}"))

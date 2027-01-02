@@ -53,8 +53,7 @@ virtio-block-lifecycle = [
     "dep:dma-api",
     "dep:rdif-block",
     "dep:rdrive",
-    "dep:virtio-drivers",
-    "dep:zerocopy",
+    "dep:ax-virtio-transport",
 ]
 # Same block ownership, launched against a legacy virtio-mmio transport.
 virtio-block-lifecycle-legacy = [
@@ -67,8 +66,7 @@ virtio-block-lifecycle-legacy = [
     "dep:dma-api",
     "dep:rdif-block",
     "dep:rdrive",
-    "dep:virtio-drivers",
-    "dep:zerocopy",
+    "dep:ax-virtio-transport",
 ]
 # A hardware console shared with a read-only IRQ observer.
 plic0-uart-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/alloc", "dep:someboot", "dep:somehal"]
@@ -96,10 +94,13 @@ nvme-qemu = [
     "dep:ax-block",
 ]
 iommu-dma = [
+    "dep:ax-fs-ng",
+    "dep:ax-block",
     "ax-std",
     "ax-driver/nvme",
     "ax-driver/arm-smmu-v3",
     "ax-driver/iommu-dma-test",
+    "dep:ax-mm",
     "ax-std/alloc",
     "ax-std/fatfs",
     "dep:dma-api",
@@ -150,8 +151,7 @@ rdif-block = { workspace = true, optional = true }
 rdrive = { workspace = true, optional = true }
 someboot = { workspace = true, optional = true }
 somehal = { workspace = true, optional = true }
-virtio-drivers = { workspace = true, optional = true }
-zerocopy = { workspace = true, optional = true }
+ax-virtio-transport = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
 ax-sync = { workspace = true, features = ["mutex"], optional = true }

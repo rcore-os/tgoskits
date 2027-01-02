@@ -18,7 +18,7 @@ smp = []
 
 [dependencies]
 ax-sched.workspace = true
-intrusive-collections = { version = "0.9.7", default-features = false, features = ["alloc"] }
+intrusive-collections = { version = "0.10", default-features = false, features = ["alloc"] }
 axpanic = { workspace = true, optional = true }
 log.workspace = true
 thiserror.workspace = true

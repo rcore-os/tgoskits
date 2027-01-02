@@ -72,21 +72,27 @@ fn discover_pmu_ppi() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
         "arm,cortex-a72-pmu",
         "arm,cortex-a76-pmu",
     ]) {
-        if !matches!(
-            node.find_property("status").map(|property| property.str()),
-            None | Some("okay" | "ok")
-        ) {
+        let node = node.map_err(|_| IrqError::InvalidIrq)?;
+        let status = optional_fdt_property(node.find_property("status"))?
+            .map(|property| property.str())
+            .transpose()
+            .map_err(|_| IrqError::InvalidIrq)?;
+        if !matches!(status, None | Some("okay" | "ok")) {
             continue;
         }
-        if let Some(property) = node.find_property("interrupt-affinity") {
+        if let Some(property) = optional_fdt_property(node.find_property("interrupt-affinity"))? {
             if property.raw_value().is_empty() || !property.raw_value().len().is_multiple_of(4) {
                 return Err(IrqError::InvalidIrq);
             }
             for phandle in property.u32_list() {
                 let cpu = fdt
                     .get_node_by_phandle(phandle.into())
-                    .ok_or(IrqError::InvalidIrq)?;
-                if cpu.find_property("device_type").map(|p| p.str()) != Some("cpu") {
+                    .map_err(|_| IrqError::InvalidIrq)?;
+                let device_type = cpu
+                    .find_property("device_type")
+                    .and_then(|property| property.str())
+                    .map_err(|_| IrqError::InvalidIrq)?;
+                if device_type != "cpu" {
                     return Err(IrqError::InvalidIrq);
                 }
                 if !affinity.contains(&phandle) {
@@ -96,29 +102,51 @@ fn discover_pmu_ppi() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
         } else {
             all_cpus = true;
         }
-        let parent = node.interrupt_parent().ok_or(IrqError::InvalidIrq)?;
-        if parent
-            .node
+        // Resolve the inherited phandle directly: fdt-parser 0.5.1's base
+        // interrupt_parent() misclassifies standard interrupt-controller nodes.
+        if let Some(property) = optional_fdt_property(node.find_property("interrupt-parent"))?
+            && property.raw_value().len() != 4
+        {
+            return Err(IrqError::InvalidIrq);
+        }
+        let parent = fdt
+            .get_node_by_phandle(
+                node.get_interrupt_parent_phandle()
+                    .ok_or(IrqError::InvalidIrq)?,
+            )
+            .map_err(|_| IrqError::InvalidIrq)?;
+        let interrupt_cells = parent
             .find_property("#interrupt-cells")
-            .map(|property| property.u32())
-            != Some(3)
-            || !parent.node.compatibles().any(|compatible| {
-                matches!(
-                    compatible,
-                    "arm,gic-v3" | "arm,cortex-a15-gic" | "arm,gic-400"
-                )
-            })
+            .map_err(|_| IrqError::InvalidIrq)?;
+        if interrupt_cells.raw_value().len() != 4
+            || interrupt_cells.u32().map_err(|_| IrqError::InvalidIrq)? != 3
+            || !parent
+                .compatibles()
+                .map_err(|_| IrqError::InvalidIrq)?
+                .any(|compatible| {
+                    matches!(
+                        compatible,
+                        "arm,gic-v3" | "arm,cortex-a15-gic" | "arm,gic-400"
+                    )
+                })
         {
             return Err(IrqError::Unsupported);
         }
-        let mut rows = node.interrupts().ok_or(IrqError::InvalidIrq)?;
-        let mut cells = rows.next().ok_or(IrqError::InvalidIrq)?;
+        // Read complete GIC triples ourselves rather than using the affected
+        // typed-controller path or silently dropping a partial trailing row.
+        let interrupts = node
+            .find_property("interrupts")
+            .map_err(|_| IrqError::InvalidIrq)?;
+        if interrupts.raw_value().is_empty() || !interrupts.raw_value().len().is_multiple_of(12) {
+            return Err(IrqError::InvalidIrq);
+        }
+        let mut cells = interrupts.u32_list();
         let kind = cells.next().ok_or(IrqError::InvalidIrq)?;
         let number = cells.next().ok_or(IrqError::InvalidIrq)?;
         let flags = cells.next().ok_or(IrqError::InvalidIrq)?;
         // Per-core SPI and partitioned-PPI routing need a platform affinity
         // owner. Do not invent one from a CPU index or fall back to IRQ 23.
-        if kind != 1 || number >= 16 || rows.next().is_some() {
+        if kind != 1 || number >= 16 || cells.next().is_some() {
             return Err(IrqError::Unsupported);
         }
         let trigger = match flags & 15 {
@@ -139,17 +167,28 @@ fn discover_pmu_ppi() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
         // does not manufacture a CPU-mask owner for a partial PMU topology.
         let mut found_cpu = false;
         for cpu in fdt.all_nodes() {
-            if cpu.find_property("device_type").map(|p| p.str()) != Some("cpu")
-                || !matches!(
-                    cpu.find_property("status").map(|p| p.str()),
-                    None | Some("okay" | "ok")
-                )
-            {
+            let cpu = cpu.map_err(|_| IrqError::InvalidIrq)?;
+            let device_type = optional_fdt_property(cpu.find_property("device_type"))?
+                .map(|property| property.str())
+                .transpose()
+                .map_err(|_| IrqError::InvalidIrq)?;
+            if device_type != Some("cpu") {
+                continue;
+            }
+            let status = optional_fdt_property(cpu.find_property("status"))?
+                .map(|property| property.str())
+                .transpose()
+                .map_err(|_| IrqError::InvalidIrq)?;
+            if !matches!(status, None | Some("okay" | "ok")) {
                 continue;
             }
             found_cpu = true;
-            let handle = cpu.find_property("phandle").ok_or(IrqError::Unsupported)?;
-            if handle.raw_value().len() != 4 || !affinity.contains(&handle.u32()) {
+            let handle = cpu
+                .find_property("phandle")
+                .map_err(|_| IrqError::Unsupported)?;
+            if handle.raw_value().len() != 4
+                || !affinity.contains(&handle.u32().map_err(|_| IrqError::InvalidIrq)?)
+            {
                 return Err(IrqError::Unsupported);
             }
         }
@@ -160,4 +199,15 @@ fn discover_pmu_ppi() -> Result<ax_plat::irq::IrqId, ax_plat::irq::IrqError> {
     let irq = ax_plat::irq::resolve_percpu(HwIrq(number))?;
     ax_plat::irq::set_trigger(irq, trigger)?;
     Ok(irq)
+}
+
+/// Keeps an absent optional property distinct from malformed firmware.
+fn optional_fdt_property<T>(
+    property: Result<T, ax_plat::boot::FdtError>,
+) -> Result<Option<T>, ax_plat::irq::IrqError> {
+    match property {
+        Ok(property) => Ok(Some(property)),
+        Err(ax_plat::boot::FdtError::NotFound) => Ok(None),
+        Err(_) => Err(ax_plat::irq::IrqError::InvalidIrq),
+    }
 }

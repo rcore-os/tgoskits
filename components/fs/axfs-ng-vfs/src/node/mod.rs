@@ -454,7 +454,7 @@ impl fmt::Debug for DentryPosition {
 
 /// Type-erased per-inode storage keyed by Rust [`TypeId`].
 #[derive(Default, Clone)]
-pub struct TypeMap(SmallVec<[(TypeId, Arc<dyn Any + Send + Sync>); 2]>);
+pub struct TypeMap(SmallVec<(TypeId, Arc<dyn Any + Send + Sync>), 2>);
 impl TypeMap {
     /// Creates an empty type map.
     pub fn new() -> Self {

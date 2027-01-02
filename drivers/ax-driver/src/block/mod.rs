@@ -23,5 +23,8 @@ mod rockchip;
 #[cfg(feature = "starfive-jh7110-dwmmc")]
 mod starfive_mmc;
 
+#[cfg(all(test, any(feature = "phytium-mci", feature = "rockchip-sdhci")))]
+mod test_support;
+
 pub use binding::*;
 pub use irq_bound::IrqBoundBlock;

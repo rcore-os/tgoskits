@@ -74,7 +74,8 @@ impl LoanablePages {
             segment,
             size,
             DIRECT_MAP_WRITE_BACK_FLAGS,
-        )?;
+        )
+        .map_err(|error| error.into_mm_error())?;
         let mut scratch = MovableScratch(LeafReplacementScratch::new());
         scratch
             .0
@@ -118,7 +119,7 @@ impl LoanablePages {
             }
             SwitchOutcome::NotStarted(error) => {
                 self.access = Access::Host;
-                Err(error)
+                Err(error.into_mm_error())
             }
             SwitchOutcome::Unconfirmed(error) => Err(error),
         }
@@ -165,7 +166,8 @@ impl LoanablePages {
                 self.access = Access::Host;
                 Ok(())
             }
-            SwitchOutcome::NotStarted(error) | SwitchOutcome::Unconfirmed(error) => Err(error),
+            SwitchOutcome::NotStarted(error) => Err(error.into_mm_error()),
+            SwitchOutcome::Unconfirmed(error) => Err(error),
         }
     }
 }

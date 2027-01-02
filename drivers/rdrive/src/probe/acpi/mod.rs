@@ -49,10 +49,14 @@ use crate::{
 };
 
 mod aarch64;
+mod dma;
+mod dma_remap;
 mod loongarch64;
 mod x86_64;
 
 pub use aarch64::{ArmGenericTimerIrq, ArmGenericTimerKind, GicV2Resources};
+pub use dma::{AcpiDmaConfig, AcpiDmaRange};
+pub use dma_remap::AcpiSmmuV3Route;
 pub use loongarch64::{AcpiEioPic, AcpiLioPic, AcpiPchPic};
 pub use x86_64::{AcpiIoApic, AcpiIsaIrqOverride};
 use x86_64::{
@@ -65,7 +69,10 @@ use x86_64::{
 /// A route with Global System Interrupt `gsi` uses
 /// `PCI_INTX_VECTOR_BASE + gsi`.
 pub const PCI_INTX_VECTOR_BASE: usize = 0x30;
-const PCI_ROOT_FALLBACK_PATHS: &[&str] = &["\\_SB.PCI0", "\\_SB.PCI1", "\\_SB.PC00", "\\_SB.PC01"];
+// Use the four-byte NameSeg spelling emitted by `AmlName::as_string`.
+// Otherwise a bridge with both a HID and _PRT appears under two identities.
+const PCI_ROOT_FALLBACK_PATHS: &[&str] =
+    &["\\_SB_.PCI0", "\\_SB_.PCI1", "\\_SB_.PC00", "\\_SB_.PC01"];
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
 static NULL_LOCK: RawSpinLock<()> = RawSpinLock::new(());
@@ -128,6 +135,21 @@ pub struct AcpiPciEcam {
 }
 
 impl AcpiPciEcam {
+    /// Returns the physical base address corresponding to `bus_start`.
+    ///
+    /// Standard ACPI MCFG stores the segment's bus-0 base address, so a
+    /// non-zero `bus_start` advances the mapped ECAM aperture by
+    /// `bus_start << 20`. Loongson CFG1 apertures keep type-0 root-bus
+    /// registers at offset 0 of the controller base.
+    pub fn mapped_base_address(&self) -> Option<u64> {
+        match self.layout {
+            ConfigSpaceLayout::Ecam => self
+                .base_address
+                .checked_add(u64::from(self.bus_start) << 20),
+            ConfigSpaceLayout::Loongson => Some(self.base_address),
+        }
+    }
+
     /// Returns the byte size of the configuration-space window covered by this
     /// ECAM region.
     pub fn size(&self) -> usize {
@@ -464,6 +486,18 @@ impl AcpiInfo<'_> {
     pub fn dma_coherent(&self) -> Option<bool> {
         self.device.and_then(|device| device.dma_coherent)
     }
+
+    /// Evaluates ACPI DMA configuration facts (`_DMA`, `_CRS`, and inherited
+    /// `_CCA`) for this device without falling back to MCFG windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if the device path is missing from the loaded
+    /// AML namespace, `_DMA` lacks `_CRS`, a resource descriptor is invalid, or
+    /// `_DMA`/`_CRS`/`_CCA` evaluation fails.
+    pub fn dma_config(&self) -> Result<AcpiDmaConfig, OnProbeError> {
+        dma::read_device_dma_config(self.root, self.path)
+    }
 }
 
 impl From<AcpiDeviceInfo> for AcpiResourceDevice {
@@ -666,7 +700,7 @@ impl AcpiHandler {
             .layout
             .register_offset(local_address, offset)
             .and_then(|offset| {
-                usize::try_from(region.base_address)
+                usize::try_from(region.mapped_base_address()?)
                     .ok()?
                     .checked_add(offset)
             });
@@ -918,6 +952,8 @@ pub struct System {
     interpreter: Option<Interpreter<AcpiHandler>>,
     handler: AcpiHandler,
     pci: Option<AcpiPciNamespace>,
+    pci_error: Option<String>,
+    dma_remap: Result<dma_remap::AcpiDmaRemap, dma_remap::DmaRemapError>,
     probed_names: RawSpinLock<BTreeSet<&'static str>>,
     populated_paths: RawSpinLock<BTreeMap<String, DeviceId>>,
     populated_resources: RawSpinLock<BTreeMap<AcpiResourceAddress, DeviceId>>,
@@ -934,6 +970,7 @@ struct AcpiPciNamespace {
 struct AcpiPciRoot {
     segment: u16,
     bus: u8,
+    bus_ranges: Vec<(u8, u8)>,
     path: String,
     dma_coherent: Option<bool>,
     prt: Option<PciRoutingTable>,
@@ -966,25 +1003,26 @@ impl System {
             unsafe { AcpiTables::from_rsdp(handler.clone(), root.rsdp) }.map_err(acpi_error)?;
         let mut ecam_regions = read_pci_ecam_regions(&tables)?;
         let routing = read_interrupt_routing(&tables)?;
+        let dma_remap = dma_remap::parse_tables(&tables, &handler);
         let namespace_handler = root.handler_with_pci_ecam(ecam_regions.clone());
-        let (interpreter, pci) = if load_aml {
+        let (interpreter, pci, pci_error) = if load_aml {
             let platform =
                 AcpiPlatform::new(tables, namespace_handler.clone()).map_err(acpi_error)?;
             let interpreter = load_aml_interpreter(&platform)?;
             interpreter.initialize_namespace();
-            let pci = match read_pci_namespace(&interpreter) {
-                Ok(pci) => Some(pci),
+            let (pci, pci_error) = match read_pci_namespace(&interpreter) {
+                Ok(pci) => (Some(pci), None),
                 Err(err) => {
                     warn!("failed to discover ACPI PCI namespace: {err:?}");
-                    None
+                    (None, Some(format!("{err:?}")))
                 }
             };
             if let Some(pci) = &pci {
                 apply_pci_root_dma_coherency(&mut ecam_regions, pci)?;
             }
-            (Some(interpreter), pci)
+            (Some(interpreter), pci, pci_error)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         Ok(Self {
@@ -993,6 +1031,8 @@ impl System {
             interpreter,
             handler: namespace_handler,
             pci,
+            pci_error,
+            dma_remap,
             probed_names: RawSpinLock::new_initialized(BTreeSet::new()),
             populated_paths: RawSpinLock::new_initialized(BTreeMap::new()),
             populated_resources: RawSpinLock::new_initialized(BTreeMap::new()),
@@ -1150,6 +1190,26 @@ impl System {
             intx_route,
             gsi: route,
         }))
+    }
+
+    /// Resolves ACPI DMA configuration facts for a PCI endpoint using its
+    /// segment, root bus, and root-to-parent bridge path.
+    ///
+    /// `bridges` must be ordered from the root side to the immediate parent
+    /// bridge and must not include `address`. MCFG windows are never treated as
+    /// DMA memory windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if the PCI namespace failed to load, the bridge
+    /// path or root matching is invalid or ambiguous, or AML `_DMA`/`_CRS`/`_CCA`
+    /// validation fails.
+    pub fn pci_dma_config(
+        &self,
+        address: PciAddress,
+        bridges: &[PciAddress],
+    ) -> Result<AcpiDmaConfig, OnProbeError> {
+        dma::read_pci_dma_config(self, address, bridges)
     }
 
     fn resolve_endpoint_gsi(
@@ -1419,13 +1479,21 @@ fn read_pci_ecam_regions(
         "ACPI MCFG: OEM {:?}/{:?}, revision {oem_revision:#x}",
         header.oem_id, header.oem_table_id,
     );
-    Ok(mcfg
-        .entries()
-        .iter()
-        .map(|region| AcpiPciEcam {
-            segment_group: region.pci_segment_group,
-            bus_start: region.bus_number_start,
-            bus_end: region.bus_number_end,
+    let mut regions = Vec::with_capacity(mcfg.entries().len());
+    for region in mcfg.entries() {
+        let segment_group = region.pci_segment_group;
+        let bus_start = region.bus_number_start;
+        let bus_end = region.bus_number_end;
+        if bus_start > bus_end {
+            return Err(DriverError::Unknown(format!(
+                "ACPI MCFG segment {} has inverted bus range {}..={}",
+                segment_group, bus_start, bus_end
+            )));
+        }
+        regions.push(AcpiPciEcam {
+            segment_group,
+            bus_start,
+            bus_end,
             base_address: region.base_address,
             layout: if loongarch64::uses_loongson_pci_layout(&header, region.pci_segment_group) {
                 ConfigSpaceLayout::Loongson
@@ -1433,8 +1501,9 @@ fn read_pci_ecam_regions(
                 ConfigSpaceLayout::Ecam
             },
             dma_coherent: None,
-        })
-        .collect())
+        });
+    }
+    Ok(regions)
 }
 
 fn read_interrupt_routing(tables: &AcpiTables<AcpiHandler>) -> Result<AcpiRouting, DriverError> {
@@ -1567,7 +1636,7 @@ fn read_device_resources(
 
 fn read_pci_namespace(
     interpreter: &Interpreter<AcpiHandler>,
-) -> Result<AcpiPciNamespace, AcpiError> {
+) -> Result<AcpiPciNamespace, DriverError> {
     let mut roots = Vec::new();
     let mut device_paths = Vec::new();
     {
@@ -1579,12 +1648,13 @@ fn read_pci_namespace(
                 }
                 device_paths.push(path.clone());
                 if is_pci_root(interpreter, path) {
-                    let segment =
-                        eval_integer_child(interpreter, path, "_SEG")?.unwrap_or(0) as u16;
-                    let bus = eval_integer_child(interpreter, path, "_BBN")?.unwrap_or(0) as u8;
+                    let segment = eval_integer_child(interpreter, path, "_SEG")?.unwrap_or(0);
+                    let bus = eval_integer_child(interpreter, path, "_BBN")?.unwrap_or(0);
                     roots.push(AcpiPciRoot {
-                        segment,
-                        bus,
+                        segment: u16::try_from(segment)
+                            .map_err(|_| AmlError::InvalidResourceDescriptor)?,
+                        bus: u8::try_from(bus).map_err(|_| AmlError::InvalidResourceDescriptor)?,
+                        bus_ranges: Vec::new(),
                         path: path.as_string(),
                         dma_coherent: inherited_device_cca(interpreter, path, &device_paths),
                         prt: None,
@@ -1593,30 +1663,33 @@ fn read_pci_namespace(
                 }
                 Ok(true)
             })
-            .map_err(AcpiError::Aml)?;
+            .map_err(|err| DriverError::Unknown(format!("{err:?}")))?;
     }
 
     for root in &mut roots {
-        root.prt = read_pci_routing_table(interpreter, &root.path)?;
-        root.link_prt = read_pci_link_routing_table(interpreter, &root.path)?;
+        let root_name = AmlName::from_str(&root.path)
+            .map_err(|err| DriverError::Unknown(format!("{err:?}")))?;
+        root.bus_ranges = dma::read_pci_root_bus_ranges(interpreter, &root_name)?;
+        root.prt = read_pci_routing_table(interpreter, &root.path).map_err(acpi_error)?;
+        root.link_prt = read_pci_link_routing_table(interpreter, &root.path).map_err(acpi_error)?;
     }
     for path in PCI_ROOT_FALLBACK_PATHS {
         if roots.iter().any(|root| root.path == *path) {
             continue;
         }
-        let Some(prt) = read_pci_routing_table(interpreter, path)? else {
+        let Some(prt) = read_pci_routing_table(interpreter, path).map_err(acpi_error)? else {
             continue;
         };
-        let link_prt = read_pci_link_routing_table(interpreter, path)?;
+        let link_prt = read_pci_link_routing_table(interpreter, path).map_err(acpi_error)?;
+        let root_name =
+            AmlName::from_str(path).map_err(|err| DriverError::Unknown(format!("{err:?}")))?;
+        let bus_ranges = dma::read_pci_root_bus_ranges(interpreter, &root_name)?;
         roots.push(AcpiPciRoot {
             segment: 0,
             bus: 0,
+            bus_ranges,
             path: path.to_string(),
-            dma_coherent: inherited_device_cca(
-                interpreter,
-                &AmlName::from_str(path).map_err(AcpiError::Aml)?,
-                &device_paths,
-            ),
+            dma_coherent: inherited_device_cca(interpreter, &root_name, &device_paths),
             prt: Some(prt),
             link_prt,
         });
@@ -2587,6 +2660,7 @@ pub fn acpi_polarity(polarity: Polarity) -> AcpiIrqPolarity {
 
 #[cfg(test)]
 mod tests {
+    mod dma_config;
     mod pci_config;
 
     use alloc::{
@@ -2798,6 +2872,8 @@ mod tests {
             interpreter: Some(interpreter_with_devices(handler.clone())),
             handler,
             pci: None,
+            pci_error: None,
+            dma_remap: Ok(Default::default()),
             probed_names: RawSpinLock::new_initialized(alloc::collections::BTreeSet::new()),
             populated_paths: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
             populated_resources: RawSpinLock::new_initialized(alloc::collections::BTreeMap::new()),
@@ -2966,6 +3042,7 @@ mod tests {
             roots: vec![AcpiPciRoot {
                 segment: 0,
                 bus: 0,
+                bus_ranges: Vec::new(),
                 path: String::from("\\\\_SB.PCI0"),
                 dma_coherent: Some(true),
                 prt: None,
@@ -2991,6 +3068,7 @@ mod tests {
         let root = |bus, dma_coherent| AcpiPciRoot {
             segment: 0,
             bus,
+            bus_ranges: Vec::new(),
             path: format!("\\\\_SB.PC{bus:02x}"),
             dma_coherent: Some(dma_coherent),
             prt: None,

@@ -14,7 +14,7 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use super::{ProbeFdtUsbHost, usb_device_dma, usb_runtime};
+use super::{ProbeFdtUsbHost, usb_runtime};
 use crate::mmio::iomap;
 
 const DRIVER_NAME: &str = "usb-rockchip-ehci";
@@ -46,7 +46,8 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     deassert_resets(&resources.resets);
 
     let mmio = map_reg(resources.ctrl)?;
-    let dma = usb_device_dma(crate::binding_resolver::dma_coherency_from_fdt(info));
+    // The EHCI backend encodes 32-bit link pointers (`EHCI_DMA_MASK = u32::MAX`).
+    let dma = crate::fdt_device_dma(info, dma_api::DmaConstraints::new(u32::MAX as u64))?;
     let host = crab_usb::USBHost::new_ehci(EhciNewParams {
         mmio,
         dma,

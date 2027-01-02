@@ -157,6 +157,22 @@ pub trait IommuDomain: Send + Sync {
     /// Returns the IOVA window available to mappings in this domain.
     fn window(&self) -> IovaWindow;
 
+    /// Inclusive physical output limit for RAM in this domain, independent
+    /// of the IOVA window. A provider without a proven limit must return
+    /// `None`: shared-page placement cannot assume that every PA is encodable.
+    fn physical_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether ordinary RAM mappings preserve the incoming bus attributes
+    /// without selecting a cache policy in their page tables. This is not
+    /// support for installing an explicit `NORMAL_NC` descriptor. Only a
+    /// route proven compatible with the original non-cacheable CPU aliases
+    /// may opt in.
+    fn preserves_ram_attributes(&self) -> bool {
+        false
+    }
+
     /// Map a physically contiguous, page-aligned range of 4 KiB pages.
     ///
     /// A single-page call must leave that page unmapped on error. Callers

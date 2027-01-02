@@ -633,13 +633,12 @@ mod tests {
             process::Command,
         };
 
-        use sha2::{Digest, Sha256};
         use tempfile::tempdir;
 
         use super::*;
         use crate::{
             app::starry::{StarryAppCase, StarryAppKind, prepare_qemu_app_case},
-            support::download::test_support,
+            support::{download::test_support, fingerprint::sha256_hex},
         };
 
         const CHILD_ROOT: &str = "AXBUILD_TEST_MANAGED_ROOTFS_DIR";
@@ -771,10 +770,6 @@ url = "https://example.invalid/fixture.tar.gz"
                 requires: Vec::new(),
                 benchmark: false,
             }
-        }
-
-        fn sha256_hex(bytes: &[u8]) -> String {
-            format!("{:x}", Sha256::digest(bytes))
         }
 
         fn file_sha256_hex(path: &Path) -> String {

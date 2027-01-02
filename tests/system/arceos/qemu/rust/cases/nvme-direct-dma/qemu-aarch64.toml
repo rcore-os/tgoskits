@@ -27,7 +27,10 @@ success_regex = ["PCI_DIRECT_DMA_BIND address=0000:00:01\\.0 dma_start=0x0040000
 success_regex = ["NVMe block device registered at [^\\n]* with [1-9][0-9]* MSI-X vectors"]
 
 [[shell_check_steps]]
-success_regex = ["PCI_DIRECT_WINDOW ceiling=0x7fffffff outside_window_refused=true"]
+success_regex = ["PCI_DIRECT_WINDOW ceiling=0x5fffffff outside_window_refused=true"]
+
+[[shell_check_steps]]
+success_regex = ["NVME_DEVICE_IO read_ios=[1-9][0-9]* read_sectors=[1-9][0-9]* sg_reads=[1-9][0-9]* write_ios=[1-9][0-9]* write_sectors=[1-9][0-9]* sg_writes=[1-9][0-9]*"]
 
 [[shell_check_steps]]
 success_regex = ["NVME_DIRECT_DMA_OK address=0000:00:01\\.0"]

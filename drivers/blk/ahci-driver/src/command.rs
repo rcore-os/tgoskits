@@ -39,7 +39,7 @@ const IDENTIFY_FLUSH_EXT_SUPPORTED: u16 = 1 << 13;
 const IDENTIFY_FUA_SUPPORTED: u16 = 1 << 6;
 const IDENTIFY_VALID_COMMAND_SET: u16 = 0x4000;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(super) struct CommandHeader {
     options: u32,
@@ -52,7 +52,7 @@ pub(super) struct CommandHeader {
 pub(super) type CommandList = [CommandHeader; 32];
 pub(super) type ReceivedFis = [u8; 256];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct PhysicalRegionDescriptor {
     address_low: u32,
@@ -61,7 +61,7 @@ struct PhysicalRegionDescriptor {
     byte_count_and_flags: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(super) struct CommandTable {
     command_fis: [u8; 64],
@@ -384,10 +384,35 @@ impl RegisterHostToDeviceFis {
     }
 }
 
-const _: () = assert!(size_of::<CommandHeader>() == 32);
-const _: () = assert!(size_of::<CommandList>() == 1024);
-const _: () = assert!(size_of::<CommandTable>() == 1024);
-const _: () = assert!(size_of::<RegisterHostToDeviceFis>() == 20);
+const _: () = {
+    use core::mem::{align_of, offset_of};
+    assert!(size_of::<CommandHeader>() == 32);
+    assert!(align_of::<CommandHeader>() == 4);
+    assert!(offset_of!(CommandHeader, options) == 0);
+    assert!(offset_of!(CommandHeader, transferred_bytes) == 4);
+    assert!(offset_of!(CommandHeader, table_address_low) == 8);
+    assert!(offset_of!(CommandHeader, table_address_high) == 12);
+    assert!(offset_of!(CommandHeader, reserved) == 16);
+
+    assert!(size_of::<CommandList>() == 1024);
+    assert!(size_of::<ReceivedFis>() == 256);
+
+    assert!(size_of::<PhysicalRegionDescriptor>() == 16);
+    assert!(align_of::<PhysicalRegionDescriptor>() == 4);
+    assert!(offset_of!(PhysicalRegionDescriptor, address_low) == 0);
+    assert!(offset_of!(PhysicalRegionDescriptor, address_high) == 4);
+    assert!(offset_of!(PhysicalRegionDescriptor, reserved) == 8);
+    assert!(offset_of!(PhysicalRegionDescriptor, byte_count_and_flags) == 12);
+
+    assert!(size_of::<CommandTable>() == 1024);
+    assert!(align_of::<CommandTable>() == 4);
+    assert!(offset_of!(CommandTable, command_fis) == 0);
+    assert!(offset_of!(CommandTable, atapi_command) == 64);
+    assert!(offset_of!(CommandTable, reserved) == 80);
+    assert!(offset_of!(CommandTable, descriptors) == 128);
+
+    assert!(size_of::<RegisterHostToDeviceFis>() == 20);
+};
 
 #[cfg(test)]
 mod tests {

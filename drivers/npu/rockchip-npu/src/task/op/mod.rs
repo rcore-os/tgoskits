@@ -15,10 +15,10 @@ enum Precision {
     Float32 = 0x5,
 }
 
-/// High-level NPU operation prepared for submission.
+/// High-level operation that encodes NPU register commands.
 pub enum Operation {
     /// Signed 8-bit matrix multiplication with signed 32-bit output.
-    MatMulu8(MatMul<i8, i32>),
+    MatMulu8(MatMul),
 }
 
 impl Operation {

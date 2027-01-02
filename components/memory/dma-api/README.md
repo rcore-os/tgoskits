@@ -1,5 +1,7 @@
 # DMA API
 
+For the in-tree shared-page providers, see the [mapping and access contract](../../../docs/design/shared-dma.md).
+
 `dma-api` provides typed DMA ownership primitives for drivers. The public
 surface separates three different concepts that should not be mixed:
 
@@ -39,18 +41,27 @@ buffer itself passes its own release record to
 (and, for a translated handle, after invalidation). A missing or foreign record
 returns the handle unchanged instead of releasing it.
 
-## Constraints
+## 1. Device constraints
 
-Every allocation and mapping is checked against `DmaConstraints`:
+`DeviceDma` binds one device scope to its backend. Cloning or narrowing
+that capability preserves its identity; constructing it again does not.
+`DmaConstraints` describes what the device can address:
 
 ```rust,ignore
 pub struct DmaConstraints {
-    pub addr_mask: u64,
+    pub max_dma_addr: u64,
     pub align: usize,
     pub boundary: Option<usize>,
     pub max_segment_size: Option<usize>,
+    pub max_segments: Option<core::num::NonZeroUsize>,
 }
 ```
+
+`max_dma_addr` is the highest reachable byte, not a bit mask. For example,
+the interval `0x1000..=0x11ff` fits below `0x2fff`. Use `intersect` to narrow
+constraints, `validate_range` to check the final byte, size and boundary,
+and `validate_segment` to check the starting alignment as well. An
+overflowing end address is never valid.
 
 `DmaDeviceInfo` keeps a device's address domain, cache coherency, and constraints
 together. Construct `DeviceDma` from that complete description and the platform
@@ -60,29 +71,68 @@ operation implementation:
 let info = DmaDeviceInfo::new(
     DmaDomainId::Direct,
     coherency,
-    DmaConstraints::new(dma_mask),
+    DmaConstraints::new(max_dma_addr),
 );
 let dma = DeviceDma::new(info, op);
 ```
 
-Use `DmaDomainId::Direct` only when device addresses are physical addresses.
+Use `DmaDomainId::Direct` for verified bus windows, which may have an offset.
 Use `DmaDomainId::Translated(id)` only with an ID supplied by a real IOMMU
 domain. `coherency` is a required device property obtained from firmware or the
 bus; it is separate from address and layout constraints. Use `with_constraints`
 when a specific queue or transfer has stronger requirements.
 
-### Migrating from 0.9
+### 1.1 Migrating from 0.10
+
+Select `ContiguousBufferPool::new_fixed` for strict preallocation or
+`new_with_growth` for bounded growth. Propagate initialization errors.
+Use `PreparedDma::prepare_scatter` to transfer ownership of several buffers;
+`segments()` borrows the logical layout, not the payload. Use `single_segment`
+for one-descriptor hardware and `try_into_cpu_buffer` for a single CPU backing.
+Those conditions are different. `DeviceDma::validate_segments` checks exact
+length and limits, not ownership or permissions.
+
+Use `DmaAccessPool::new_with_limits` to bound leases, input count and concurrent
+batches independently. `prepare_batch_iter` consumes borrowed inputs once.
+Keep the published batch until confirmed stop. A generation alone cannot
+identify an access: retain the full pool, slot and generation token.
+`retire_batch_after_stop` consumes the token only on success. If it rejects a
+batch, `RetireBatchError::into_parts()` returns the reason and the original
+token. Return it to the issuing pool only after proving that access stopped.
+Empty batches have no slot or generation (`None`) and consume no capacity.
+Dropping a nonempty token never proves completion.
+
+### Porting a driver or OS to 0.11
+
+The core uses `no_std` with `alloc` and pointer-width atomics. `DmaAccessPool`
+does not require a lock provider. Enable `pool` for `ContiguousBufferPool`.
+Use `dma_api::sync` to bind the original `ax-sync` spin and context contracts
+with `impl_extern_trait`. The final image supplies exactly one `SpinOps` and
+one `ContextOps` implementation. Reuse existing bindings; do not register a
+second provider for DMA. The IRQ-save scope already disables preemption and
+local interrupts. Restore the previous context on the same CPU after unlocking.
+Never sleep in the critical section. Growable pools may allocate on checkout:
+use them only in task contexts that allow allocation. A fixed pool never grows.
+
+`DmaPod` adopts `bytemuck::Pod`, not `Copy`. Use a fixed layout and derive
+`Zeroable` and `Pod` for device records. Make reserved bytes explicit and
+initialize them. Use integer fields for restricted values such as booleans,
+then validate the protocol values after completion. Check wire offsets,
+stride and endianness independently; `Pod` does not prove hardware layout.
+Use a local wire representation for external types without such a guarantee.
+
+### 1.2 Migrating from 0.9
 
 This release intentionally replaces the legacy global-domain API instead of
 keeping a second compatibility path:
 
 - Replace `DmaDomainId::legacy_global()` and `DmaDomainId::from_raw(0)` with
-  `DmaDomainId::Direct` only for devices whose DMA addresses are physical
-  addresses.
+  `DmaDomainId::Direct` only for devices with verified direct windows.
 - Replace a nonzero raw domain value with `DmaDomainId::Translated(id)` only
   when `id` comes from a real IOMMU domain already attached to the device.
 - Build one `DmaDeviceInfo` from the device domain, coherency property, and
-  constraints, then call `DeviceDma::new(info, op)`.
+  constraints, then call `DeviceDma::new(info, op)` for static direct backends
+  or `DeviceDma::new_shared(info, op)?` for a retained backend.
 - Replace public `sync_for_device` / `sync_for_cpu` calls with
   `prepare_for_device(range)` / `complete_for_cpu(range)` ownership
   transitions.
@@ -91,11 +141,11 @@ There is no automatic translation from an arbitrary legacy domain number: a
 direct device and an IOMMU-translated device have different address semantics,
 so callers must select the case supported by their platform.
 
-Backends must never hand a driver a DMA address outside the requested mask. For
+Backends must never hand a driver a DMA address above the requested limit. For
 example, a device whose constraints use `u32::MAX as u64` must only return
 32-bit reachable DMA addresses. Streaming mappings may use a fast path when the
 original buffer already satisfies the constraints; otherwise they should
-allocate an in-mask bounce buffer.
+allocate a reachable bounce buffer.
 
 For `DmaCoherency::Coherent`, coherent allocations retain the normal contiguous
 CPU mapping and explicit cache synchronization is skipped. For
@@ -103,69 +153,41 @@ CPU mapping and explicit cache synchronization is skipped. For
 CPU mapping. Bounce-buffer copies occur for either property; only non-coherent
 devices perform cache maintenance around those copies.
 
-## Backend Contract
+## 2. Platform backends
 
-Implement `DmaOp` once for the platform:
+Implement the following four contracts on **one** `Send + Sync + 'static`
+backend. It implements `DmaOp` automatically; do not add a separate
+implementation. `DeviceDma` retains the backend for the lifetime of the
+device resources.
 
-```rust,ignore
-use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
-use dma_api::{
-    DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-};
+| Contract | Responsibility |
+| --- | --- |
+| `DmaAllocation` | Own contiguous and coherent storage until the matching release. |
+| `DmaStreaming` | Map an existing exclusive borrow and release the mapping and any bounce storage. |
+| `DmaBinding` | Identify the domain, prove direct placement or bind pinned shared pages. |
+| `DmaCache` | Report real maintenance support and synchronize access in the required direction. |
 
-struct MyDma;
+### 2.1 Failure and release
 
-impl DmaOp for MyDma {
-    fn page_size(&self) -> usize {
-        4096
-    }
+`DmaAllocation` and `DmaStreaming` are unsafe to implement: the backend must
+guarantee the lifetime, layout, address translation and exclusive release of
+each handle. Allocation, mapping and release each use one `Result` method.
+Report `Unsupported` for missing capabilities, `NoMemory` or `NoIova` for
+exhausted resources, and `MappingFailed` or `UnmapFailed` for translation
+failures. A failed release does not return a reusable handle. Keep storage
+quarantined whenever translation invalidation cannot be confirmed.
 
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        todo!("allocate normal mapped, device-visible contiguous DMA memory")
-    }
+### 2.2 Cache support
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        todo!("free alloc_contiguous memory")
-    }
+`DeviceDma::cache_support()` distinguishes `HardwareCoherent`, `Explicit`
+and `Unavailable`. A non-coherent device needs real `CacheOps` from
+`DmaCache::cache_ops()` before using write-back allocations or streaming
+mappings. Without them those requests fail before acquiring backend
+resources. A verified non-cacheable coherent allocation remains possible.
+A barrier is not cache maintenance. The default streaming sync methods
+still copy bounce data for coherent devices.
 
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        todo!("create the coherent CPU mapping required by a non-coherent device")
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        todo!("restore mapping policy and free alloc_coherent memory")
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        constraints: DmaConstraints,
-        addr: NonNull<u8>,
-        size: NonZeroUsize,
-        direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        todo!("map the existing buffer or create an in-constraint bounce buffer")
-    }
-
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
-        todo!("unmap and release any bounce allocation")
-    }
-}
-```
-
-The default streaming sync methods accept the device coherency property,
-perform cache maintenance only for non-coherent devices, and handle
-bounce-buffer copying for both. Platforms can override them if the architecture
-needs a different policy.
-
-## Driver Usage
+## 3. Driver usage
 
 Descriptor/control memory:
 
@@ -214,7 +236,7 @@ They are intended for repeated owned data buffers such as network RX/TX pools
 or block read buffers. Reusing a buffer does not imply that the memory is
 zeroed again; callers own the content and the explicit sync points.
 
-## Choosing A Primitive
+## 4. Choosing a primitive
 
 Use `Coherent*` for hardware metadata whose CPU and device ownership flips
 frequently and where per-transfer cache maintenance would be wrong or too
@@ -229,7 +251,7 @@ Use `StreamingMap` for caller-owned buffers whose lifetime is tied to one DMA
 operation: USB transfer buffers, SDHCI/DWMMC/Phytium MCI block request slices,
 or any buffer allocated outside the DMA API.
 
-## Long-lived mappings and hardware access
+## 5. Long-lived mappings and hardware access
 
 A `DmaMapping` owns a persistent device mapping, separate from the permission
 to use its DMA addresses. Create one `DmaAccessPool` per device owner and
@@ -264,6 +286,12 @@ offset-specific limits.
    directions and reclaim them with `retire_after_stop` only after actual
    stop/isolation, including draining already issued DMA. Do not re-create
    the pool to bypass quarantine or treat a timeout or reset request as proof.
+   `pool.quarantine()` is pool-local and recoverable once hardware stop is
+   confirmed (used by owned/exclusive mappings and recoverable stops). When a
+   terminal fault makes a shared backing unsafe for any further CPU or device
+   access, call `pool.quarantine_backings()` instead so every recorded mapping's
+   shared access gate is also permanently quarantined without releasing any
+   pages, IOVAs, or live leases.
 
 Each lease covers the whole mapping. Reads of the same mapping can coexist and
 share one reservation; a writer and every other mapping of the same storage are
@@ -293,7 +321,7 @@ recoverable quarantine instead. Neither this API nor `DmaOp` can turn a
 bounce mapping into a shared zero-copy attachment or retry a failed backend
 unmap after the backend consumed the handle.
 
-## 支持独立 CPU 映射的共享字节
+## 6. 支持独立 CPU 映射的共享字节
 
 如果用户态 `mmap` 可以在 DMA 期间访问存储，就不能按排他方式导入它。
 平台或操作系统可为这些字节实现同一个 `DmaMappingBacking` 契约，以

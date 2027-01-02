@@ -16,9 +16,9 @@ use crate::TestResult;
 const WINDOW_START: u64 = 0x4000_0000;
 const WINDOW_LEN: u64 = 0x2000_0000;
 
-/// Inclusive highest device address that window can produce, rounded up to an
-/// all-ones mask. This is the ceiling the published binding carries.
-const WINDOW_CEILING: u64 = 0x7fff_ffff;
+/// Inclusive last byte. Rounding up to a bit mask would incorrectly
+/// advertise another 512 MiB beyond the end of the fixture's RAM.
+const WINDOW_CEILING: u64 = WINDOW_START + WINDOW_LEN - 1;
 
 pub fn run() -> TestResult {
     let address = verify_direct_binding()?;

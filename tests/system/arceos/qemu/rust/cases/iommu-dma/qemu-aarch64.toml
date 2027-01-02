@@ -19,4 +19,7 @@ fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
 success_regex = ["NVMe block device registered at [^\\n]* with [0-9]+ MSI-X vectors"]
 
 [[shell_check_steps]]
+success_regex = ["NVME_DEVICE_IO read_ios=[1-9][0-9]* read_sectors=[1-9][0-9]* sg_reads=[1-9][0-9]* write_ios=[1-9][0-9]* write_sectors=[1-9][0-9]* sg_writes=[1-9][0-9]*"]
+
+[[shell_check_steps]]
 success_regex = ["IOMMU_DMA_TEST_OK"]

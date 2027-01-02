@@ -147,7 +147,7 @@ pub(crate) fn file_sha256(path: &Path) -> anyhow::Result<String> {
         hasher.update(&buffer[..bytes_read]);
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 async fn download_file_inner(

@@ -140,7 +140,15 @@ register_bitfields! [
 
 ];
 
+/// Byte spacing of adjacent doorbells in a single controller BAR.
+#[derive(Clone, Copy)]
+pub(crate) struct DoorbellStride(usize);
+
 impl NvmeReg {
+    pub(crate) fn doorbell_stride(&self) -> DoorbellStride {
+        DoorbellStride(4 << self.controller_capabilities.read(CAP::DSTRD))
+    }
+
     const QUEUE_BASE_MASK: u64 = !0xfff;
 
     pub fn version(&self) -> (usize, usize, usize) {
@@ -238,23 +246,23 @@ impl NvmeReg {
         }
     }
 
-    // write submission queue doorbell to notify nvme device
-    pub fn write_sq_y_tail_doolbell(&self, y: usize, tail: u32) {
-        let dstrd = self.controller_capabilities.read(CAP::DSTRD) as usize;
-        unsafe {
-            let ptr = (self as *const NvmeReg as *const u8).add(0x1000 + (2 * y * (4 << dstrd)))
-                as usize as *mut u32;
-            ptr.write_volatile(tail);
-        }
+    pub(crate) fn write_sq_tail_doorbell(&self, qid: usize, tail: u32, stride: DoorbellStride) {
+        self.write_doorbell(2 * qid, stride, tail);
     }
 
-    pub fn write_cq_y_head_doolbell(&self, y: usize, head: u32) {
-        let dstrd = self.controller_capabilities.read(CAP::DSTRD) as usize;
-        unsafe {
-            let ptr = (self as *const NvmeReg as *const u8)
-                .add(0x1000 + ((2 * y + 1) * (4 << dstrd))) as usize
-                as *mut u32;
-            ptr.write_volatile(head);
-        }
+    pub(crate) fn write_cq_head_doorbell(&self, qid: usize, head: u32, stride: DoorbellStride) {
+        self.write_doorbell(2 * qid + 1, stride, head);
+    }
+
+    fn write_doorbell(&self, index: usize, stride: DoorbellStride, value: u32) {
+        let offset = 0x1000 + index * stride.0;
+        let ptr = core::ptr::from_ref(self)
+            .wrapping_byte_add(offset)
+            .cast_mut()
+            .cast::<u32>();
+        // SAFETY: The queue supplies its own controller's stride and an active
+        // queue index. The mapped BAR covers the doorbells, each aligned to
+        // at least four bytes. Publish exactly one 32-bit MMIO write.
+        unsafe { ptr.write_volatile(value) };
     }
 }

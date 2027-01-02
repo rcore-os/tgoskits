@@ -81,6 +81,25 @@ fn block_request_slot_rejects_second_request_until_completed() {
 }
 
 #[test]
+fn removed_card_rejects_dma_before_touching_the_ring_or_doorbell() {
+    let mut mmio = [0u32; 256];
+    mmio[20] = 1; // CDETECT: removed
+    let before = mmio;
+    let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
+    // SAFETY: the simulated registers outlive the host and this request.
+    let mut host = unsafe { DwMmc::new(base) };
+    let transfer = DmaDataTransfer::read_blocks(0, NonZeroUsize::new(512).unwrap()).unwrap();
+
+    // Card validation must precede even looking up the ring: this host
+    // deliberately has no ring, and a reset would time out in this model.
+    assert_eq!(
+        host.prepare_idmac_transfer(transfer, 0x1000),
+        Err(Error::NoCard)
+    );
+    assert_eq!(mmio, before);
+}
+
+#[test]
 fn stopping_idmac_preserves_controller_completion_irqs() {
     let mut mmio = [0u32; 256];
     let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
@@ -240,4 +259,16 @@ fn controller_and_idmac_completion_must_both_arrive() {
         host.consume_dma_completion(18, Phase::DataRead).unwrap(),
         BlockProgress::Complete
     );
+}
+
+#[test]
+fn failed_dma_recovery_poisons_controller() {
+    let mut mmio = [0u32; 256];
+    let base = NonNull::new(mmio.as_mut_ptr().cast()).unwrap();
+    let mut host = unsafe { DwMmc::new(base) };
+    // Leave FIFO/DMA reset bits latched so recovery cannot confirm hardware stopped.
+    host.regs.ctrl().update(|r| r.with_dma_reset(true));
+
+    assert!(host.recover_after_idmac_error(Phase::DataRead).is_err());
+    assert!(host.check_not_poisoned().is_err());
 }

@@ -24,10 +24,13 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use super::{ProbeFdtUsbHost, usb_device_dma, usb_runtime};
+use super::{ProbeFdtUsbHost, usb_runtime};
 use crate::mmio::iomap;
 
 const DRIVER_NAME: &str = "usb-dwc-xhci";
+const DWC3_GHWPARAMS0_OFFSET: usize = 0xc140;
+const DWC3_GHWPARAMS0_AWIDTH_SHIFT: u32 = 24;
+const DWC3_GHWPARAMS0_AWIDTH_MASK: u32 = 0xff;
 
 crate::model_register!(
     name: "USB DWC xHCI",
@@ -96,7 +99,6 @@ struct DwcResources {
 
 fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
-    let dma = usb_device_dma(crate::binding_resolver::dma_coherency_from_fdt(info));
     match prop_str(info.node.as_node(), "dr_mode") {
         // Starry does not expose a USB gadget/role-switch backend. On boards
         // where firmware describes the physically host-facing port as OTG,
@@ -121,6 +123,13 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     enable_clocks(&resources.clocks)?;
 
     let ctrl = map_reg(resources.ctrl)?;
+    let dma_requester = dma_requester_node(info)?;
+    let dma_mask = read_dwc3_dma_mask(ctrl, resources.ctrl, &info.node.path())?;
+    let dma = crate::binding_resolver::fdt_device_dma_for_node(
+        info,
+        dma_requester,
+        dma_api::DmaConstraints::new(dma_mask),
+    )?;
     let phy = map_reg(resources.usbdp.reg)?;
     let u2phy_grf = map_phandle_reg(fdt, resources.usbdp.u2phy_grf, "rockchip,u2phy-grf")?;
     let usb_grf = map_phandle_reg(fdt, resources.usbdp.usb_grf, "rockchip,usb-grf")?;
@@ -449,11 +458,92 @@ fn map_phandle_reg(
 }
 
 fn map_reg(reg: RegFixed) -> Result<NonNull<u8>, OnProbeError> {
-    let size = align_up_4k((reg.size.unwrap_or(0x1000) as usize).max(1));
-    iomap(reg.address as usize, size)
+    let start = usize::try_from(reg.address)
+        .map_err(|_| OnProbeError::other("unrepresentable DWC3 register base"))?;
+    let size = usize::try_from(reg.size.unwrap_or(0x1000))
+        .ok()
+        .filter(|size| *size != 0)
+        .and_then(|size| size.checked_next_multiple_of(0x1000))
+        .filter(|size| start.checked_add(*size).is_some())
+        .ok_or_else(|| OnProbeError::other("invalid DWC3 register extent"))?;
+    iomap(start, size)
 }
 
-fn align_up_4k(size: usize) -> usize {
-    const MASK: usize = 0xfff;
-    (size + MASK) & !MASK
+/// Resolves the actual DMA requester node for a DWC3 core node.
+///
+/// Per Linux's `snps,dwc3` binding, `linux,sysdev_is_parent` moves DMA
+/// addressing, coherency, and IOMMU ownership to the glue parent node.
+fn dma_requester_node<'a>(
+    info: &FdtInfo<'a>,
+) -> Result<rdrive::probe::fdt::NodeType<'a>, OnProbeError> {
+    if let Some(flag) = info.node.as_node().get_property("linux,sysdev_is_parent") {
+        if !flag.data.is_empty() {
+            return Err(OnProbeError::other(format!(
+                "[{}] invalid linux,sysdev_is_parent flag",
+                info.node.path()
+            )));
+        }
+        return info.node.parent().ok_or_else(|| {
+            OnProbeError::other(format!(
+                "[{}] declares linux,sysdev_is_parent without a parent node",
+                info.node.path()
+            ))
+        });
+    }
+    Ok(info.node)
+}
+
+/// Reads DWC3 `GHWPARAMS0.AWIDTH` from mapped controller registers and converts
+/// it to an inclusive DMA address ceiling.
+fn read_dwc3_dma_mask(ctrl: NonNull<u8>, reg: RegFixed, path: &str) -> Result<u64, OnProbeError> {
+    let min_bytes = DWC3_GHWPARAMS0_OFFSET + core::mem::size_of::<u32>();
+    // Page padding is not part of the controller's register window.
+    let mapped_bytes = reg.size.unwrap_or(0);
+    if mapped_bytes < min_bytes as u64 || !ctrl.as_ptr().cast::<u32>().is_aligned() {
+        return Err(OnProbeError::other(format!(
+            "[{path}] DWC3 register window ({mapped_bytes:#x} bytes) does not cover GHWPARAMS0 at \
+             {DWC3_GHWPARAMS0_OFFSET:#x}"
+        )));
+    }
+    // SAFETY: Clocks are enabled and `mapped_bytes` covers the 32-bit read-only
+    // `GHWPARAMS0` register at offset 0xc140 within the MMIO mapping.
+    let ghwparams0 = unsafe {
+        ctrl.as_ptr()
+            .add(DWC3_GHWPARAMS0_OFFSET)
+            .cast::<u32>()
+            .read_volatile()
+    };
+    let awidth = (ghwparams0 >> DWC3_GHWPARAMS0_AWIDTH_SHIFT) & DWC3_GHWPARAMS0_AWIDTH_MASK;
+    dwc3_dma_mask_from_awidth(awidth, path)
+}
+
+fn dwc3_dma_mask_from_awidth(awidth: u32, path: &str) -> Result<u64, OnProbeError> {
+    match awidth {
+        1..=63 => Ok((1_u64 << awidth) - 1),
+        64 => Ok(u64::MAX),
+        _ => Err(OnProbeError::other(format!(
+            "[{path}] invalid DWC3 GHWPARAMS0.AWIDTH value {awidth}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dwc3_dma_mask_from_awidth;
+
+    #[test]
+    fn dwc3_dma_mask_from_awidth_validates_range() {
+        assert_eq!(
+            dwc3_dma_mask_from_awidth(32, "/usb").unwrap(),
+            u32::MAX as u64
+        );
+        assert_eq!(
+            dwc3_dma_mask_from_awidth(40, "/usb").unwrap(),
+            (1_u64 << 40) - 1
+        );
+        assert_eq!(dwc3_dma_mask_from_awidth(64, "/usb").unwrap(), u64::MAX);
+        assert!(dwc3_dma_mask_from_awidth(0, "/usb").is_err());
+        assert!(dwc3_dma_mask_from_awidth(65, "/usb").is_err());
+        assert!(dwc3_dma_mask_from_awidth(0xff, "/usb").is_err());
+    }
 }

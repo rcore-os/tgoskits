@@ -5,9 +5,12 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{fmt, ptr::NonNull};
+use core::{fmt, num::NonZeroUsize, ptr::NonNull};
+
+mod queue_stop;
 
 pub use dma_api;
+pub use queue_stop::QueueStopState;
 pub use rdif_base::{DriverGeneric, KError, io};
 use zeroize::Zeroize;
 
@@ -92,6 +95,47 @@ impl From<dma_api::DmaError> for NetError {
         }
     }
 }
+
+impl From<dma_api::DmaAccessError> for NetError {
+    fn from(value: dma_api::DmaAccessError) -> Self {
+        match value {
+            dma_api::DmaAccessError::Dma(err) => err.into(),
+            dma_api::DmaAccessError::Full | dma_api::DmaAccessError::Busy => NetError::Retry,
+            dma_api::DmaAccessError::Quarantined | dma_api::DmaAccessError::Closed => {
+                NetError::Stopped
+            }
+            dma_api::DmaAccessError::Unsupported(_) => NetError::NotSupported,
+            dma_api::DmaAccessError::IdExhausted => NetError::NoMemory,
+            dma_api::DmaAccessError::RetirementFailed => NetError::DmaShutdownUnconfirmed,
+            dma_api::DmaAccessError::CoherencyMismatch
+            | dma_api::DmaAccessError::LengthOverflow
+            | dma_api::DmaAccessError::TooManySegments { .. }
+            | dma_api::DmaAccessError::WrongOwner
+            | dma_api::DmaAccessError::Direction { .. }
+            | dma_api::DmaAccessError::InvalidArgument(_)
+            | dma_api::DmaAccessError::CpuAccessUnsupported
+            | dma_api::DmaAccessError::UnknownLease => NetError::InvalidParts,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DmaHandoffRollbackError {
+    handoff: NetError,
+    rollback: NetError,
+}
+
+impl fmt::Display for DmaHandoffRollbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "DMA handoff failed: {}; restoring CPU ownership also failed: {}",
+            self.handoff, self.rollback
+        )
+    }
+}
+
+impl core::error::Error for DmaHandoffRollbackError {}
 
 // ---------------------------------------------------------------------------
 // DMA buffer helpers
@@ -209,15 +253,11 @@ pub struct TxChecksumOffload {
 
 /// Move-only DMA ownership token passed between a runtime and one driver queue.
 ///
-/// The token uniquely owns CPU access to the mapped range while it is outside
-/// the device. Submitting it transfers that ownership to the queue; reclaiming
-/// returns the same token. It intentionally does not implement `Clone` or
-/// `Copy`.
+/// The token wraps a small preallocated pool handle by value (no per-packet
+/// heap boxing) and uniquely tracks ownership across CPU, prepared, in-flight,
+/// and quarantined states. It intentionally does not implement `Clone` or `Copy`.
 pub struct DmaBuffer {
-    // Keep the move-only queue token small. The backing allocation is boxed
-    // once while the runtime constructs its preallocated pools; submit/reclaim
-    // and error return paths only move this pointer and never allocate.
-    buffer: Box<dma_api::ContiguousBuffer>,
+    buffer: dma_api::ContiguousBuffer,
     /// Logical packet/mapping length visible to the current owner.
     len: usize,
 }
@@ -229,21 +269,19 @@ impl fmt::Debug for DmaBuffer {
             .field("bus_addr", &self.bus_addr())
             .field("len", &self.len)
             .field("capacity", &self.capacity())
+            .field("state", &self.handoff_state())
             .finish()
     }
 }
 
 impl DmaBuffer {
-    /// Creates a unique DMA ownership token.
+    /// Creates a unique DMA ownership token without heap allocation.
     ///
-    /// Returns the boxed allocation unchanged when `len` exceeds its capacity.
-    /// Boxing happens before queues or IRQs become live; moving the resulting
-    /// token across queue boundaries does not allocate.
+    /// Returns the original pool handle unchanged when `len` exceeds its capacity.
     pub fn new(
         buffer: dma_api::ContiguousBuffer,
         len: usize,
-    ) -> Result<Self, Box<dma_api::ContiguousBuffer>> {
-        let buffer = Box::new(buffer);
+    ) -> Result<Self, dma_api::ContiguousBuffer> {
         if len > buffer.len() {
             return Err(buffer);
         }
@@ -264,11 +302,39 @@ impl DmaBuffer {
     ///
     /// A queue may only publish a buffer whose device address was produced by the
     /// same capability it programmed its rings with; any other address names
-    /// memory the device never agreed to reach. The answer is the owning
-    /// allocation's own scope comparison, so a caller does not need the raw
-    /// allocation to ask.
+    /// memory the device never agreed to reach.
     pub fn belongs_to(&self, device: &dma_api::DeviceDma) -> bool {
         self.buffer.belongs_to(device)
+    }
+
+    /// Returns the monotonic pool checkout generation of this token.
+    pub fn generation(&self) -> u64 {
+        self.buffer.generation()
+    }
+
+    /// Returns the owning pool's unique identifier.
+    pub fn pool_id(&self) -> NonZeroUsize {
+        self.buffer.pool_id()
+    }
+
+    /// Returns the current ownership and cache-synchronization phase.
+    pub fn handoff_state(&self) -> dma_api::BufferHandoffState {
+        self.buffer.handoff_state()
+    }
+
+    /// Returns the DMA transfer direction configured for this token's pool.
+    pub fn direction(&self) -> dma_api::DmaDirection {
+        self.buffer.direction()
+    }
+
+    /// Reports whether this token or its backing pool is quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.buffer.is_quarantined()
+    }
+
+    /// Reports whether this token is currently owned by hardware.
+    pub fn is_in_flight(&self) -> bool {
+        self.buffer.is_in_flight()
     }
 
     /// Returns the mapped range length.
@@ -287,37 +353,190 @@ impl DmaBuffer {
     }
 
     /// Updates the logical length without changing allocation ownership.
+    ///
+    /// Expanding beyond an earlier prepared prefix clears that prepared state so
+    /// the next device handoff publishes the full range.
     pub fn set_len(&mut self, len: usize) -> Result<(), NetError> {
+        if self.is_quarantined() {
+            return Err(NetError::Stopped);
+        }
+        if self.is_in_flight() {
+            return Err(NetError::Retry);
+        }
         if len > self.capacity() {
             return Err(NetError::InvalidParts);
         }
+        self.buffer.invalidate_prepared_if_expanded(len);
         self.len = len;
         Ok(())
     }
 
+    /// Builds a single contiguous DMA segment covering the leading `len` bytes.
+    pub fn segment(&self, len: usize) -> Result<dma_api::DmaSegment, NetError> {
+        if len == 0 || len > self.capacity() {
+            return Err(NetError::InvalidParts);
+        }
+        let nz_len = NonZeroUsize::new(len).ok_or(NetError::InvalidParts)?;
+        Ok(dma_api::DmaSegment::new(self.buffer.dma_addr(), nz_len))
+    }
+
+    /// Validates quarantine status, transfer direction, device scope, and segment geometry
+    /// before publication.
+    pub fn validate_for_device(
+        &self,
+        device: &dma_api::DeviceDma,
+        len: usize,
+        max_segments: NonZeroUsize,
+        expected_direction: dma_api::DmaDirection,
+    ) -> Result<(), NetError> {
+        if self.is_quarantined() {
+            return Err(NetError::Stopped);
+        }
+        let direction = self.direction();
+        let direction_ok = match expected_direction {
+            dma_api::DmaDirection::ToDevice => {
+                matches!(
+                    direction,
+                    dma_api::DmaDirection::ToDevice | dma_api::DmaDirection::Bidirectional
+                )
+            }
+            dma_api::DmaDirection::FromDevice => {
+                matches!(
+                    direction,
+                    dma_api::DmaDirection::FromDevice | dma_api::DmaDirection::Bidirectional
+                )
+            }
+            dma_api::DmaDirection::Bidirectional => {
+                direction == dma_api::DmaDirection::Bidirectional
+            }
+        };
+        if !direction_ok {
+            return Err(NetError::InvalidParts);
+        }
+        if !self.belongs_to(device) {
+            return Err(NetError::InvalidParts);
+        }
+        let nz_len = NonZeroUsize::new(len).ok_or(NetError::InvalidParts)?;
+        let segment = self.segment(len)?;
+        device.validate_segments(&[segment], nz_len, max_segments)?;
+        Ok(())
+    }
+
     /// Runs a CPU write closure over the logical prefix.
+    ///
+    /// Writing to a previously prepared buffer transitions it back to CPU-owned
+    /// state so the next submission re-publishes the modified bytes.
     pub fn write_with_cpu<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
-        self.buffer.write_with_cpu(self.len, f)
+        self.buffer.write_cpu_checked(self.len, f)
     }
 
     /// Runs a CPU read closure over `len` bytes of the allocation.
     pub fn read_with_cpu<R>(&self, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        assert!(!self.is_quarantined(), "DMA read on quarantined buffer");
         assert!(len <= self.capacity(), "DMA read exceeds buffer capacity");
         self.buffer.read_with_cpu(len, f)
     }
 
-    /// Publishes the logical prefix to the device for non-coherent DMA.
-    pub fn prepare_for_device(&self) {
-        self.buffer.prepare_for_device(0..self.len);
+    /// Publishes the logical prefix to the device once for non-coherent DMA.
+    pub fn prepare_for_device(&self) -> Result<(), NetError> {
+        self.buffer
+            .prepare_prefix_for_device(self.len)
+            .map_err(NetError::from)
     }
 
-    /// Makes a completed device-written prefix visible to the CPU.
-    pub fn complete_for_cpu(&self, len: usize) {
-        assert!(
-            len <= self.capacity(),
-            "DMA completion exceeds buffer capacity"
-        );
-        self.buffer.complete_for_cpu(0..len);
+    /// Prepares this buffer for DMA and transfers its ownership to the device.
+    ///
+    /// If the ownership transition fails after preparation, restores CPU
+    /// ownership before returning. A failed restoration is retained in the
+    /// returned error rather than discarded.
+    pub fn prepare_and_mark_in_flight(&self) -> Result<(), NetError> {
+        self.prepare_for_device()?;
+        if let Err(handoff) = self.buffer.mark_in_flight() {
+            let handoff = NetError::from(handoff);
+            return match self.buffer.rollback_to_cpu() {
+                Ok(()) => Err(handoff),
+                Err(rollback) => Err(NetError::Other(Box::new(DmaHandoffRollbackError {
+                    handoff,
+                    rollback: NetError::from(rollback),
+                }))),
+            };
+        }
+        Ok(())
+    }
+
+    /// Transitions a prepared token into hardware-owned state prior to doorbell publication.
+    pub fn mark_in_flight(&self) -> Result<(), NetError> {
+        self.buffer.mark_in_flight().map_err(NetError::from)
+    }
+
+    /// Rolls back an unpublished prepared token to CPU ownership without invalidation.
+    pub fn rollback_to_cpu(&self) -> Result<(), NetError> {
+        self.buffer.rollback_to_cpu().map_err(NetError::from)
+    }
+
+    /// Rolls back a token marked in flight before a fallible submission rejected
+    /// publication to hardware.
+    ///
+    /// # Safety
+    ///
+    /// The caller must prove the descriptor chain was never published to
+    /// hardware and no device DMA can access this buffer.
+    pub unsafe fn rollback_unpublished_to_cpu(&self) {
+        // SAFETY: caller proves no hardware descriptor references this buffer.
+        unsafe { self.buffer.rollback_unpublished_to_cpu() };
+    }
+
+    /// Makes a completed device-written prefix visible to the CPU exactly once.
+    ///
+    /// # Safety
+    ///
+    /// If the token is in flight, the caller must prove the device has completed
+    /// accessing this buffer or DMA has been confirmed stopped, and that any
+    /// device writes lie within `0..len` for `FromDevice` or `Bidirectional` pools.
+    pub unsafe fn complete_for_cpu(&self, len: usize) {
+        // SAFETY: caller upholds device completion/stop and valid prefix bounds.
+        unsafe { self.buffer.complete_prefix_for_cpu(len) };
+    }
+
+    /// Completes a transmit buffer back to CPU ownership without cache invalidation.
+    ///
+    /// # Safety
+    ///
+    /// If the token is in flight, the caller must prove the device has completed
+    /// reading the transmit descriptor or DMA has been confirmed stopped.
+    pub unsafe fn complete_tx(&self) {
+        // SAFETY: caller upholds TX descriptor completion or confirmed DMA stop.
+        unsafe { self.buffer.complete_prefix_for_cpu(0) };
+    }
+
+    /// Transitions an unpublished token back to CPU ownership without cache invalidation.
+    ///
+    /// Rejects in-flight and quarantined tokens so safe callers cannot bypass
+    /// post-publication completion requirements.
+    pub fn complete_from_cpu(&self) -> Result<(), NetError> {
+        self.buffer.complete_from_cpu().map_err(NetError::from)
+    }
+
+    /// Transitions an in-flight token back to CPU ownership without cache invalidation
+    /// after confirmed hardware stop or software-copied transport completion.
+    ///
+    /// # Safety
+    ///
+    /// The caller must prove hardware is no longer accessing this buffer and no
+    /// un-invalidated device-written bytes will be read.
+    pub unsafe fn complete_from_cpu_after_stop(&self) {
+        // SAFETY: caller proves hardware quiescence and absence of live DMA writes.
+        unsafe { self.buffer.complete_from_cpu_after_stop() };
+    }
+
+    /// Permanently quarantines this token so it can never be reused or freed.
+    pub fn quarantine(&self) {
+        self.buffer.quarantine();
+    }
+
+    /// Consumes this token and returns the underlying pool handle.
+    pub fn into_inner(self) -> dma_api::ContiguousBuffer {
+        self.buffer
     }
 }
 
@@ -1088,14 +1307,29 @@ pub struct RxCompletion {
 impl RxCompletion {
     /// Synchronize the device-written prefix exactly once. Preserve the raw
     /// reported length so the protocol owner can reject malformed frames.
-    pub fn from_dma(buffer: DmaBuffer, packet_len: usize) -> Self {
-        buffer.complete_for_cpu(packet_len.min(buffer.len()));
+    ///
+    /// # Safety
+    ///
+    /// If `buffer` is in flight, the caller must prove hardware has completed
+    /// writing the frame or DMA has been confirmed stopped before calling.
+    pub unsafe fn from_dma(buffer: DmaBuffer, packet_len: usize) -> Self {
+        // SAFETY: caller proves hardware completion/stop for `buffer`.
+        unsafe { buffer.complete_for_cpu(packet_len.min(buffer.len())) };
         Self { buffer, packet_len }
     }
 
     /// The queue already owns CPU-visible data, including any edits it made.
     /// Invalidating this range again could discard dirty cache lines.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buffer` is still marked in flight.
     pub fn from_cpu(buffer: DmaBuffer, packet_len: usize) -> Self {
+        if !buffer.is_quarantined() {
+            buffer
+                .complete_from_cpu()
+                .expect("cannot complete an in-flight DMA buffer from CPU");
+        }
         Self { buffer, packet_len }
     }
 }

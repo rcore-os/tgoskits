@@ -20,6 +20,14 @@ use axklib::{
 
 struct HostLocks;
 
+// SAFETY: these host test binaries have no kernel mutex provider. Their
+// sessions may block host threads, and the wait hook does not re-enter.
+#[cfg(all(
+    any(feature = "rknpu", feature = "virtio-net"),
+    not(target_os = "none")
+))]
+ax_sync::bind_host_mutex!(unsafe || {});
+
 // SAFETY: this host fixture uses atomics for exclusive access and supplies
 // no kernel scheduling or IRQ operations. Every success is paired with one
 // Release store, using the same originating host thread's acquisition token.
@@ -126,7 +134,6 @@ unsafe impl RwLockOps for HostLocks {
 
 // SAFETY: this host fixture does not run kernel preemption or IRQ handling.
 // No external CPU state is changed; every simulated enter has a paired exit.
-#[cfg(not(all(feature = "host-test", feature = "virtio-net")))]
 #[ax_sync::impl_extern_trait]
 unsafe impl ax_sync::context::ContextOps for HostLocks {
     fn enter(_context: u8) -> ax_sync::context::ContextState {

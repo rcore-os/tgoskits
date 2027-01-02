@@ -94,22 +94,23 @@ cargo info dma-api
 
 ## 直接内存访问模式
 
-操作系统适配层实现：
+同一个平台后端实现 `DmaAllocation`、`DmaStreaming`、`DmaBinding` 和 `DmaCache` 后自动组合为 `DmaOp`，无需再手写组合实现。`DmaAllocation` 与 `DmaStreaming` 的非安全实现必须证明地址有效、存储保活、失效完成及唯一释放。`DmaConstraints::new` 接收的是含末字节的设备地址上限。以已验证的静态直连后端为例：
 
 ```rust
-impl dma_api::DmaOp for DmaImpl { /* 平台分配与缓存操作 */ }
-```
-
-设备设置创建：
-
-```rust
-let dma = dma_api::DeviceDma::new(dma_mask, &DMA_IMPL);
+let info = dma_api::DmaDeviceInfo::new(
+    dma_api::DmaDomainId::Direct,
+    coherency,
+    dma_api::DmaConstraints::new(max_dma_addr),
+);
+let dma = dma_api::DeviceDma::new(info, &DMA_IMPL);
 ```
 
 驱动核心使用 `DeviceDma` 和 `dma-api` 抽象：
 
-- `DArray` 或 `DBox`：一致性描述符环、命令缓冲区和固定直接内存访问数据；
-- `map_single_array` 或 `SArrayPtr`：映射现有缓冲区；
+- `CoherentArray` 或 `CoherentBox`：一致性描述符环和命令缓冲区；
+- `ContiguousArray` 或 `ContiguousBox`：设备地址连续的自有数据；
+- `StreamingMap`：临时映射借用的现有缓冲区；
+- `DmaMapping` 和 `DmaAccessPool`：长期登记的映射及单次设备访问；
 - `DmaDirection::{ToDevice, FromDevice, Bidirectional}`：明确缓存同步方向；
 - `DmaAddr`：设备可见总线地址。
 

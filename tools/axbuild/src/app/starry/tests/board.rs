@@ -7,9 +7,12 @@ use super::{
     MAX_STARRY_BENCHMARK_COMMAND_BYTES, STARRY_BENCHMARK_COMPLETION_REGEX,
     STARRY_BENCHMARK_FAILURE_REGEX, STARRY_BENCHMARK_RUNNER_PATH, STARRY_BENCHMARK_TEMPLATE_PATH,
     benchmark_board_script, configure_board_init_step, merge_board_init_command,
-    prepare_starry_benchmark_board, resolve_board_case, sha256_hex,
+    prepare_starry_benchmark_board, resolve_board_case,
 };
-use crate::starry::app::test_support::{write_benchmark_case_file, write_minimal_board_case};
+use crate::{
+    starry::app::test_support::{write_benchmark_case_file, write_minimal_board_case},
+    support::fingerprint::sha256_hex,
+};
 
 #[test]
 fn resolves_board_case_from_apps_dir() {

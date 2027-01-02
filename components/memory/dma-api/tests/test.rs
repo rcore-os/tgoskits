@@ -4,6 +4,10 @@ mod test_helpers;
 
 #[path = "support/host_sync.rs"]
 mod host_sync;
+#[path = "support/shared_binding.rs"]
+mod shared_binding;
+
+use core::num::NonZeroUsize;
 
 use dma_api::*;
 use test_helpers::{
@@ -11,13 +15,31 @@ use test_helpers::{
     shared_backing, shared_backing_segments,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Descriptor {
     addr: u64,
     len: u32,
     flags: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Descriptor>() == 16);
+    assert!(align_of::<Descriptor>() == align_of::<u64>());
+    assert!(offset_of!(Descriptor, addr) == 0);
+    assert!(offset_of!(Descriptor, len) == 8);
+    assert!(offset_of!(Descriptor, flags) == 12);
+};
+
+const _: () = {
+    assert_dma_pod::<Descriptor>();
+    assert_dma_pod::<[u8; 3]>();
+    assert_dma_pod::<[u8; 48]>();
+    assert_dma_pod::<[Descriptor; 3]>();
+};
+
+const fn assert_dma_pod<T: dma_api::DmaPod>() {}
 
 fn device(dma_mask: u64, coherency: DmaCoherency, op: &'static dyn DmaOp) -> DeviceDma {
     DeviceDma::new(
@@ -340,7 +362,38 @@ fn allocation_rejects_backend_address_outside_mask() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .coherent_array_zero_with_align::<u8>(4096, 4096);
 
-    assert!(matches!(result, Err(DmaError::DmaMaskNotMatch { .. })));
+    assert_eq!(
+        result.err(),
+        Some(DmaError::AddressOutOfRange {
+            addr: DmaAddr::from(0x1_0000_0000),
+            max_dma_addr: u32::MAX as u64,
+        })
+    );
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::DeallocCoherent { .. }))
+            .count(),
+        1
+    );
+
+    tracker.clear();
+    tracker.fail_coherent_release();
+    tracker.force_next_dma_addr(0x1_0000_0000);
+    let result = dev
+        .with_constraints(DmaConstraints::new(u32::MAX as u64))
+        .coherent_array_zero_with_align::<u8>(4096, 4096);
+
+    assert_eq!(result.err(), Some(DmaError::CoherentReleaseFailed));
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::DeallocCoherent { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -563,17 +616,33 @@ fn streaming_map_rejects_backend_address_outside_mask() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .map_streaming_slice(&mut backing, 64, DmaDirection::FromDevice);
 
-    assert!(matches!(result, Err(DmaError::DmaMaskNotMatch { .. })));
+    assert_eq!(
+        result.err(),
+        Some(DmaError::AddressOutOfRange {
+            addr: DmaAddr::from(0x1_0000_0000),
+            max_dma_addr: u32::MAX as u64,
+        })
+    );
+    assert_eq!(
+        tracker
+            .operations()
+            .iter()
+            .filter(|op| matches!(op, DmaOperation::UnmapStreaming { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn pool_reuses_contiguous_buffers_without_implicit_zeroing() {
     let (dev, tracker) = new_tracking_device();
-    let pool = dev.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dev.clone(),
         core::alloc::Layout::from_size_align(64, 64).unwrap(),
         DmaDirection::ToDevice,
         1,
-    );
+    )
+    .unwrap();
 
     {
         let mut buff = pool.alloc().unwrap();
@@ -745,7 +814,7 @@ fn imported_mapping_respects_the_device_segment_limit() {
             .constraints()
             .with_max_segments(core::num::NonZeroUsize::new(1).unwrap()),
     );
-    let narrow_pool = DmaAccessPool::new(
+    let mut narrow_pool = DmaAccessPool::new(
         one_segment.clone(),
         core::num::NonZeroUsize::new(1).unwrap(),
     )
@@ -789,6 +858,15 @@ fn imported_mapping_respects_the_device_segment_limit() {
         "a mapping within the limit keeps both real device segments"
     );
     unsafe { pool.retire_after_stop(&id) }.unwrap();
+    assert!(matches!(
+        narrow_pool.begin_access(&mapping, DmaDirection::ToDevice),
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+    assert!(matches!(
+        narrow_pool.prepare_batch(&[(&mapping, DmaDirection::ToDevice)]),
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+    assert_eq!(narrow_pool.records().len(), 0);
 
     // A device without a segment bound keeps accepting multi-segment imports.
     let unbounded_pool =
@@ -857,6 +935,204 @@ fn shared_mapping_never_exposes_rust_bytes() {
 }
 
 #[test]
+fn batch_deduplicates_mapping_handles_and_unites_device_directions() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mut pool = DmaAccessPool::new(dev.clone(), NonZeroUsize::new(2).unwrap()).unwrap();
+    let mapping = shared_view(&dev, &storage, DmaDirection::Bidirectional);
+    let other = shared_view(&dev, &other_storage, DmaDirection::ToDevice);
+    let clone = mapping.clone();
+    let prepared = pool
+        .prepare_batch(&[
+            (&mapping, DmaDirection::ToDevice),
+            (&other, DmaDirection::ToDevice),
+            (&clone, DmaDirection::FromDevice),
+        ])
+        .unwrap();
+    assert_eq!(prepared.segments(0).unwrap(), &[storage.segment()]);
+    assert_eq!(prepared.segments(1).unwrap(), &[other_storage.segment()]);
+    assert_eq!(prepared.segments(2).unwrap(), prepared.segments(0).unwrap());
+    assert!(matches!(
+        prepared.segments(3),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+
+    let published = prepared.publish().unwrap();
+    assert_eq!(pool.records().len(), 2);
+    assert_eq!(
+        pool.records().next().unwrap().direction(),
+        DmaDirection::Bidirectional
+    );
+    // SAFETY: The test has no DMA hardware and never submits this batch.
+    unsafe { pool.retire_batch_after_stop(published) }.unwrap();
+    assert_eq!(pool.records().len(), 0);
+    assert_eq!(
+        storage.cache_ops(),
+        [
+            SharedCacheOp::ForDevice(DmaDirection::Bidirectional),
+            SharedCacheOp::ForCpu(DmaDirection::Bidirectional)
+        ]
+    );
+    assert_eq!(
+        other_storage.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::ToDevice)]
+    );
+}
+
+#[test]
+fn batch_rejects_bad_views_and_capacity_before_cache_handover() {
+    let (dev, tracker) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let foreign = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    let mut pool = DmaAccessPool::new(dev.clone(), NonZeroUsize::new(1).unwrap()).unwrap();
+    let first = shared_view(&dev, &storage, DmaDirection::ToDevice);
+    let same_storage = shared_view(&dev, &storage, DmaDirection::ToDevice);
+    let second = shared_view(&dev, &other_storage, DmaDirection::ToDevice);
+    let wrong_device = shared_view(&foreign, &other_storage, DmaDirection::ToDevice);
+    assert!(first.shares_access_gate(&same_storage));
+    assert!(!first.shares_access_gate(&second));
+    let try_matching_view = |pool: &mut DmaAccessPool, view: &DmaMapping| {
+        pool.prepare_batch(&[
+            (&first, DmaDirection::ToDevice),
+            (view, DmaDirection::ToDevice),
+        ])
+        .map(drop)
+    };
+    assert!(matches!(
+        try_matching_view(&mut pool, &same_storage),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        try_matching_view(&mut pool, &wrong_device),
+        Err(DmaAccessError::WrongOwner)
+    ));
+    assert!(matches!(
+        try_matching_view(&mut pool, &second),
+        Err(DmaAccessError::Full)
+    ));
+    assert!(matches!(
+        pool.prepare_batch(&[
+            (&first, DmaDirection::ToDevice),
+            (&first, DmaDirection::FromDevice)
+        ]),
+        Err(DmaAccessError::Direction { .. })
+    ));
+    assert_eq!(pool.records().len(), 0);
+    assert!(storage.cache_ops().is_empty());
+    assert!(other_storage.cache_ops().is_empty());
+}
+
+#[test]
+fn batch_rolls_back_prepared_writes_without_invalidating_or_releasing_other_work() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let reserved = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mut pool = shared_pool(&dev);
+    let write = shared_view(&dev, &storage, DmaDirection::FromDevice);
+    let existing = shared_view(&dev, &reserved, DmaDirection::Bidirectional);
+    let id = pool
+        .begin_access(&existing, DmaDirection::ToDevice)
+        .unwrap();
+    assert!(matches!(
+        pool.prepare_batch(&[
+            (&write, DmaDirection::FromDevice),
+            (&existing, DmaDirection::FromDevice)
+        ]),
+        Err(DmaAccessError::Busy)
+    ));
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(pool.segments(&id).unwrap(), &[reserved.segment()]);
+
+    let prepared = pool
+        .prepare_batch(&[(&write, DmaDirection::FromDevice)])
+        .unwrap();
+    drop(prepared);
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(
+        storage.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::FromDevice); 2]
+    );
+    assert_eq!(
+        reserved.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::ToDevice)]
+    );
+    // SAFETY: The test never submits either access to hardware.
+    unsafe { pool.retire_after_stop(&id) }.unwrap();
+}
+
+#[test]
+fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mapping = shared_view(&dev, &storage, DmaDirection::FromDevice);
+    let other = shared_view(&dev, &other_storage, DmaDirection::FromDevice);
+    let mut pool = shared_pool(&dev);
+    let mut replacement = shared_pool(&dev);
+    let published = pool
+        .prepare_batch(&[(&mapping, DmaDirection::FromDevice)])
+        .unwrap()
+        .publish()
+        .unwrap();
+    let replacement_batch = replacement
+        .prepare_batch(&[(&other, DmaDirection::FromDevice)])
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(
+        pool.records().next().unwrap().id().generation(),
+        replacement.records().next().unwrap().id().generation()
+    );
+
+    // SAFETY: No real device can observe this batch, including on failure.
+    let error = unsafe { replacement.retire_batch_after_stop(published) }.unwrap_err();
+    assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+    let (reason, published) = error.into_parts();
+    assert!(matches!(reason, DmaAccessError::WrongOwner));
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(replacement.records().len(), 1);
+    {
+        let _lost = replacement_batch;
+    }
+    assert!(matches!(
+        pool.begin_access(&mapping, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    assert!(matches!(
+        replacement.begin_access(&other, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    assert_eq!(storage.cache_ops().len(), 1);
+    assert_eq!(other_storage.cache_ops().len(), 1);
+
+    // SAFETY: Retry with the issuing pool; no DMA was ever submitted.
+    unsafe { pool.retire_batch_after_stop(published) }.unwrap();
+    assert_eq!(pool.records().len(), 0);
+    assert_eq!(storage.cache_ops().len(), 2);
+    assert_eq!(replacement.records().len(), 1);
+
+    replacement.quarantine();
+    let record = replacement.records().next().unwrap();
+    assert_eq!(record.state(), DmaAccessState::Quarantined);
+    let id = record.id().clone();
+    // SAFETY: Simulated device-wide stop: no address was ever submitted.
+    unsafe { replacement.retire_after_stop(&id) }.unwrap();
+    assert_eq!(replacement.records().len(), 0);
+}
+
+fn shared_view(
+    dev: &DeviceDma,
+    storage: &std::sync::Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+) -> DmaMapping {
+    // SAFETY: The helper retains the actual storage and access gate, presents
+    // this device's test view, and no real hardware can reach it.
+    unsafe { DmaMapping::from_backing(dev, shared_backing(dev, storage, direction)) }.unwrap()
+}
+
+#[test]
 fn owned_leases_stay_exclusive_and_quarantine_keeps_retirement() {
     let (dev, tracker) = new_tracking_device();
     let mut pool = DmaAccessPool::new(dev, core::num::NonZeroUsize::new(4).unwrap()).unwrap();
@@ -903,3 +1179,89 @@ fn owned_leases_stay_exclusive_and_quarantine_keeps_retirement() {
     unsafe { pool.retire_after_stop(&quarantined) }.unwrap();
     assert_eq!(mapping.with_cpu_bytes(|bytes| bytes.len()).unwrap(), 64);
 }
+
+#[test]
+fn non_coherent_without_cache_ops_rejects_write_back_before_backend_and_keeps_coherent_alloc() {
+    let op = Box::leak(Box::new(NoCacheDmaOp(TrackingDmaOp::new())));
+    let dev = device(u64::MAX, DmaCoherency::NonCoherent, op);
+    assert_eq!(dev.cache_support(), CacheSupport::Unavailable);
+
+    assert!(matches!(
+        dev.contiguous_array_zero::<u8>(64, DmaDirection::ToDevice),
+        Err(DmaError::Unsupported(_))
+    ));
+    let mut backing = [0u8; 16];
+    assert!(matches!(
+        dev.map_streaming_slice(&mut backing, 16, DmaDirection::ToDevice),
+        Err(DmaError::Unsupported(_))
+    ));
+    assert!(op.0.operations().is_empty());
+
+    let coherent = dev.coherent_array_zero::<u8>(64).unwrap();
+    assert!(
+        op.0.operations()
+            .iter()
+            .any(|entry| matches!(entry, DmaOperation::AllocCoherent { size: 64, .. }))
+    );
+    op.0.clear();
+    drop(coherent);
+    assert!(
+        op.0.operations()
+            .iter()
+            .any(|entry| matches!(entry, DmaOperation::DeallocCoherent { size: 64 }))
+    );
+}
+
+struct NoCacheDmaOp(TrackingDmaOp);
+
+// SAFETY: Delegates allocation ownership and lifetime guarantees to TrackingDmaOp.
+unsafe impl DmaAllocation for NoCacheDmaOp {
+    fn page_size(&self) -> usize {
+        self.0.page_size()
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        unsafe { self.0.alloc_contiguous(constraints, layout) }
+    }
+
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        unsafe { self.0.dealloc_contiguous(handle) }
+    }
+
+    unsafe fn alloc_coherent(
+        &self,
+        constraints: DmaConstraints,
+        layout: core::alloc::Layout,
+    ) -> Result<DmaAllocHandle, DmaError> {
+        unsafe { self.0.alloc_coherent(constraints, layout) }
+    }
+
+    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+        unsafe { self.0.dealloc_coherent(handle) }
+    }
+}
+
+// SAFETY: Delegates streaming mapping ownership and bounce lifetime to TrackingDmaOp.
+unsafe impl DmaStreaming for NoCacheDmaOp {
+    unsafe fn map_streaming(
+        &self,
+        constraints: DmaConstraints,
+        addr: core::ptr::NonNull<u8>,
+        size: NonZeroUsize,
+        direction: DmaDirection,
+    ) -> Result<DmaMapHandle, DmaError> {
+        unsafe { self.0.map_streaming(constraints, addr, size, direction) }
+    }
+
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
+        unsafe { self.0.unmap_streaming(handle) }
+    }
+}
+
+impl DmaBinding for NoCacheDmaOp {}
+
+impl DmaCache for NoCacheDmaOp {}

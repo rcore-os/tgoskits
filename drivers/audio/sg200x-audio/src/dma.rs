@@ -222,7 +222,7 @@ impl Channel {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C, align(64))]
 struct Descriptor {
     source: u64,
@@ -235,6 +235,21 @@ struct Descriptor {
     writeback: u64,
     reserved: u64,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Descriptor>() == 64);
+    assert!(align_of::<Descriptor>() == 64);
+    assert!(offset_of!(Descriptor, source) == 0);
+    assert!(offset_of!(Descriptor, destination) == 8);
+    assert!(offset_of!(Descriptor, block_ts) == 16);
+    assert!(offset_of!(Descriptor, next) == 24);
+    assert!(offset_of!(Descriptor, control) == 32);
+    assert!(offset_of!(Descriptor, source_status) == 40);
+    assert!(offset_of!(Descriptor, destination_status) == 44);
+    assert!(offset_of!(Descriptor, writeback) == 48);
+    assert!(offset_of!(Descriptor, reserved) == 56);
+};
 
 pub(super) struct Ring {
     pub config: Config,
@@ -320,6 +335,7 @@ pub(super) fn fifo_address(i2s: &Mmio) -> Result<u64, Error> {
 fn allocation_error(error: DmaError) -> Error {
     match error {
         DmaError::NoMemory | DmaError::NoIova => Error::NoMemory,
+        DmaError::Unsupported(_) => Error::Unsupported,
         _ => Error::Device,
     }
 }

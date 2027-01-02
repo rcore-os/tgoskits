@@ -1,7 +1,7 @@
 //! Boot resource access through the platform interface.
 
 use alloc::boxed::Box;
-use core::{fmt, num::NonZeroUsize, ptr::NonNull};
+use core::{fmt, num::NonZeroUsize};
 
 use ax_lazyinit::{LazyLock, OnceLock};
 use ax_plat::{
@@ -23,7 +23,7 @@ pub struct BootResources;
 
 impl BootIf for BootResources {
     fn bootargs() -> Option<&'static str> {
-        somehal::bootargs().or_else(|| Self::get_fdt()?.chosen()?.bootargs())
+        somehal::bootargs().or_else(|| Self::get_fdt()?.chosen().ok()?.bootargs().ok())
     }
 
     fn try_get_bootarg() -> Option<usize> {
@@ -31,10 +31,8 @@ impl BootIf for BootResources {
     }
 
     fn get_fdt() -> Option<&'static Fdt<'static>> {
-        static CACHED_FDT: LazyLock<Option<Fdt<'static>>> = LazyLock::new(|| {
-            let ptr = NonNull::new(somehal::fdt_addr()?)?;
-            Fdt::from_ptr(ptr).ok()
-        });
+        static CACHED_FDT: LazyLock<Option<Fdt<'static>>> =
+            LazyLock::new(|| Fdt::from_bytes(BootResources::fdt_bytes()?).ok());
         BOOTARG.get()?;
         CACHED_FDT.as_ref()
     }

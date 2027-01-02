@@ -25,4 +25,18 @@ target_include_directories(
 )
 target_compile_options(test-aarch64-signal-fpsimd PRIVATE -Wall -Wextra -Werror)
 
+if(CMAKE_C_COMPILER_TARGET MATCHES "aarch64")
+    # Static, no interpreter: the kernel jumps straight to fp_exec_entry,
+    # which snapshots V0-V31/FPCR/FPSR before CRT or libc can run. The
+    # execve initial-state check must sample at the earliest assembly
+    # entry, not at main, so user startup code cannot mask a missing
+    # kernel reset.
+    target_link_options(
+        test-aarch64-signal-fpsimd
+        PRIVATE
+        -static
+        -Wl,-e,fp_exec_entry
+    )
+endif()
+
 install(TARGETS test-aarch64-signal-fpsimd RUNTIME DESTINATION usr/bin/starry-test-suit)

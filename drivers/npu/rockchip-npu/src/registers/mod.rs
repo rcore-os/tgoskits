@@ -36,9 +36,7 @@ use consts::*;
 use mbarrier::mb;
 use tock_registers::interfaces::{Readable, Writeable};
 
-use crate::{JobMode, RknpuError, Submit, SubmitRef, data::RknpuData, registers::int::IntRegs};
-
-const RKNPU_PC_DATA_EXTRA_AMOUNT: u32 = 4;
+use crate::{JobMode, RknpuError, SubmitRef, data::RknpuData, registers::int::IntRegs};
 
 #[derive(Clone)]
 /// Immutable view over the RKNN register window.
@@ -131,8 +129,7 @@ impl RknpuCore {
         config: &RknpuData,
         args: &SubmitRef,
     ) -> Result<(), RknpuError> {
-        let pc_data_amount_scale = config.pc_data_amount_scale;
-
+        let amount = pc_register_amount(config, args.base.regcfg_amount)?;
         self.pc().base_address.set(1);
 
         let task_pp_en = if args.base.flags.contains(JobMode::PINGPONG) {
@@ -156,10 +153,6 @@ impl RknpuCore {
         debug!("Set PC BASE_ADDRESS to {:#x}", pc_base_addr);
 
         self.pc().base_address.set(pc_base_addr);
-
-        let amount = (args.base.regcfg_amount + RKNPU_PC_DATA_EXTRA_AMOUNT)
-            .div_ceil(pc_data_amount_scale)
-            - 1;
 
         debug!("Set PC REGISTER_AMOUNTS to {:#x}", amount);
 
@@ -187,18 +180,6 @@ impl RknpuCore {
         Ok(())
     }
 
-    /// Submits `args` through this core's PC command parser.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `args.tasks.len()` exceeds `config.max_submit_number`.
-    pub fn submit(&mut self, config: &RknpuData, args: &Submit) -> Result<(), RknpuError> {
-        if args.tasks.len() > config.max_submit_number as usize {
-            todo!()
-        }
-        self.submit_pc(config, &args.as_ref())
-    }
-
     /// Reads and clears this core's PC interrupts, returning the normalized status.
     pub fn handle_interrupt(&self) -> u32 {
         let int_status = self.pc().interrupt_status.get();
@@ -206,6 +187,16 @@ impl RknpuCore {
         self.pc().interrupt_clear.set(INT_CLEAR_ALL);
         rknpu_fuzz_status(int_status)
     }
+}
+
+pub(crate) fn pc_register_amount(config: &RknpuData, words: u32) -> Result<u32, RknpuError> {
+    let words = words
+        .checked_add(PC_DATA_EXTRA_AMOUNT)
+        .ok_or(RknpuError::InvalidParameter)?;
+    let amount = words.div_ceil(config.pc_data_amount_scale) - 1;
+    u16::try_from(amount)
+        .map(u32::from)
+        .map_err(|_| RknpuError::InvalidParameter)
 }
 
 /// Normalizes interrupt bits by replicating each 2-bit group's presence to both bits.

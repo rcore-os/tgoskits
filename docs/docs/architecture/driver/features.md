@@ -52,14 +52,24 @@ flowchart LR
 
 ### 2.1 网络与 VirtIO
 
-VirtIO 网络、显示、输入和 socket 开关都组合 `virtio` 与 `pci`；`virtio` 是 `virtio-core` 的别名。不能凭命名惯例编造当前 Cargo 文件没有定义的 `virtio-gpu-mmio` 或 `virtio-gpu-pci` feature。
+`ax-driver` 的 `virtio` 只启用共享传输与发现能力。具体设备开关可以叠加；编入 PCI 支持并不强制设备走 PCI。例如，同时启用 `virtio-blk` 和 `virtio-net` 时，块设备仍从设备树发现，网卡可从设备树或 PCI 发现。
+
+| feature | 同时启用的关键能力 | 自动注册入口 |
+| --- | --- | --- |
+| `virtio` 或 `virtio` + `pci` | 共享传输；有 PCI 时提供端点交接 | 无 |
+| `virtio-blk` | `block`、`virtio` | FDT MMIO，需 IRQ |
+| `virtio-net` | `net`、`virtio`、`pci` | FDT MMIO、PCI |
+| `virtio-gpu-base` | `gpu`、`display`、`virtio`、`pci` | FDT MMIO、PCI |
+| `virtio-input` | `input`、`virtio`、`pci` | FDT MMIO、PCI |
+| `virtio-socket` | `vsock`、`virtio`、`pci` | FDT MMIO、PCI |
+| `virtio-snd` | `audio`、`virtio`、`pci` | PCI |
+
+`virtio-gpu` 经 `virtio-gpu-cursor` 启用 `virtio-gpu-base`。只开 `display` 可使用显示所需的渲染类型，不注册 VirtIO GPU。显示和输入还可由平台显式调用 `register_static_mmio` 接入，这不是另一条自动探测路径。
+
+其他网卡使用各自的硬件开关：
 
 | feature | 关键依赖或组合 |
 | --- | --- |
-| `virtio-net` | `net`、`virtio`、`pci`、同步能力 |
-| `virtio-gpu` | `display`、`virtio`、`pci` |
-| `virtio-input` | `input`、`virtio`、`pci` |
-| `virtio-socket` | `vsock`、`virtio`、`pci` |
 | `ls2k1000-gmac` | `net` 与同步能力 |
 | `fxmac` | `net`、`fxmac_rs`、分配及接口适配 |
 | `intel-net` | `net`、`pci`、`eth-intel` |
@@ -70,7 +80,7 @@ VirtIO 网络、显示、输入和 socket 开关都组合 `virtio` 与 `pci`；`
 
 ### 2.2 块设备
 
-当前 Cargo 文件公开 AHCI、NVMe 和多种 SD/MMC 控制器 feature。公开入口仅证明可选择该实现，不能据此宣称已经完成所有板卡和写入组合验证。
+除上节的 `virtio-blk` 外，当前 Cargo 文件还公开 AHCI、NVMe 和多种 SD/MMC 控制器 feature。公开入口仅证明可选择该实现，不能据此宣称已经完成所有板卡和写入组合验证。
 
 | feature | 主要路径 |
 | --- | --- |
@@ -138,7 +148,7 @@ feature 选择依赖，注册模块选择实际 probe。硬件核心与绑定可
 
 | 实现 | 核心或适配位置 | 平台绑定 |
 | --- | --- | --- |
-| VirtIO-net | `drivers/ax-driver/src/virtio/net.rs` | 同文件传输构造与 probe |
+| VirtIO-net | `drivers/ax-driver/src/virtio/net.rs` | PCI 探测与网络绑定；FDT 入口见 `drivers/ax-driver/src/virtio/fdt.rs` |
 | Intel E1000 | `drivers/net/eth-intel/src/e1000/mod.rs` | `drivers/ax-driver/src/net/intel.rs` |
 | RTL8125 | `drivers/net/realtek-rtl8125/src/lib.rs` | `drivers/ax-driver/src/net/realtek.rs` |
 | Phytium Fxmac | `drivers/ax-driver/src/net/fxmac.rs` | 同文件包装 `fxmac_rs` |

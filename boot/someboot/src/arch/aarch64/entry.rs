@@ -32,7 +32,7 @@ core::arch::global_asm!(
     record_abi = const RECORD_ABI,
 );
 
-use aarch64_cpu::registers::{CurrentEL, Readable};
+use aarch64_cpu::registers::{CurrentEL, Read};
 
 use super::{switch_to_elx, switch_to_elx_secondary};
 #[cfg(not(feature = "hv"))]

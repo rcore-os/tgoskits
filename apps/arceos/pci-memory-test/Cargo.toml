@@ -11,5 +11,5 @@ arceos = ["ax-plat/fdt", "dep:ax-mm", "dep:ax-std", "ax-std/arceos", "dep:fdt-pa
 [dependencies]
 ax-plat.workspace = true
 ax-mm = { workspace = true, optional = true }
-fdt-parser = { version = "0.4", optional = true }
+fdt-parser = { version = "0.5", optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }

@@ -13,7 +13,6 @@ pub use ax_config::{CommonConfig, LogLevel};
 use cargo_metadata::{Metadata, Package};
 use ostool::build::config::Cargo;
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 
 use crate::context::axbuild_tmp_dir;
 #[cfg(test)]

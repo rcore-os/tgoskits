@@ -20,7 +20,7 @@ const RX_PACKET_LEN_MASK: u32 = 0x3fff;
 const ETH_FCS_LEN: usize = 4;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TxDesc {
     pub opts1: u32,
     pub opts2: u32,
@@ -73,12 +73,27 @@ impl TxDesc {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RxDesc {
     pub opts1: u32,
     pub opts2: u32,
     pub addr: u64,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<TxDesc>() == 16);
+    assert!(align_of::<TxDesc>() == align_of::<u64>());
+    assert!(offset_of!(TxDesc, opts1) == 0);
+    assert!(offset_of!(TxDesc, opts2) == 4);
+    assert!(offset_of!(TxDesc, addr) == 8);
+
+    assert!(size_of::<RxDesc>() == 16);
+    assert!(align_of::<RxDesc>() == align_of::<u64>());
+    assert!(offset_of!(RxDesc, opts1) == 0);
+    assert!(offset_of!(RxDesc, opts2) == 4);
+    assert!(offset_of!(RxDesc, addr) == 8);
+};
 
 impl RxDesc {
     pub fn new_cpu_owned(addr: u64, len: usize, ring_end: bool) -> Self {
@@ -110,9 +125,12 @@ impl RxDesc {
         self.opts1 & (FIRST_FRAG | LAST_FRAG) == FIRST_FRAG | LAST_FRAG
     }
 
+    pub fn dma_written_len(&self) -> usize {
+        (self.opts1 & RX_PACKET_LEN_MASK) as usize
+    }
+
     pub fn packet_len(&self) -> usize {
-        let len = (self.opts1 & RX_PACKET_LEN_MASK) as usize;
-        len.saturating_sub(ETH_FCS_LEN)
+        self.dma_written_len().saturating_sub(ETH_FCS_LEN)
     }
 }
 

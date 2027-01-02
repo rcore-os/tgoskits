@@ -521,16 +521,12 @@ pub unsafe extern "C" fn dma_buf_end_cpu_access(dmabuf: *mut DmaBuf, direction: 
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use core::{
-        alloc::Layout,
         ffi::{c_int, c_void},
         num::NonZeroUsize,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use dma_api::{
-        DmaAccessPool, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId,
-        DmaError, DmaMapHandle, DmaOp,
-    };
+    use dma_api::DmaAccessPool;
 
     use super::*;
     use crate::compat::drm::{
@@ -553,60 +549,6 @@ mod tests {
     static UNMAPS: AtomicUsize = AtomicUsize::new(0);
     static BEGINS: AtomicUsize = AtomicUsize::new(0);
     static ENDS: AtomicUsize = AtomicUsize::new(0);
-
-    struct TestDma;
-
-    impl DmaOp for TestDma {
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        unsafe fn alloc_contiguous(
-            &self,
-            _: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            // SAFETY: The pool supplies a nonempty layout and keeps this allocation
-            // until the last mapping or device access drops.
-            unsafe {
-                let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
-                // The simulated device uses the allocation's CPU address.
-                Some(DmaAllocHandle::new(
-                    ptr,
-                    ptr,
-                    (ptr.as_ptr() as u64).into(),
-                    layout,
-                ))
-            }
-        }
-
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-            // SAFETY: This handle describes the same live allocation and original layout.
-            unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-        }
-
-        unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
-            unreachable!("test device is coherent")
-        }
-
-        unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
-            unreachable!("test device is coherent")
-        }
-
-        unsafe fn map_streaming(
-            &self,
-            _: DmaConstraints,
-            _: NonNull<u8>,
-            _: NonZeroUsize,
-            _: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            Err(DmaError::MappingFailed)
-        }
-
-        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
-            unreachable!("no streaming mappings created")
-        }
-    }
 
     /// # Safety
     /// The test caller retains the device capability from which `key` was formed.
@@ -733,14 +675,7 @@ mod tests {
         assert_eq!(unsafe { dma_buf_end_cpu_access(dmabuf, 0) }, 0);
         assert_eq!(BEGINS.load(Ordering::SeqCst), 1);
         assert_eq!(ENDS.load(Ordering::SeqCst), 1);
-        let dma = DeviceDma::new(
-            DmaDeviceInfo::new(
-                DmaDomainId::Direct,
-                DmaCoherency::Coherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &TestDma,
-        );
+        let dma = crate::compat::drm::test_dma::device();
         // SAFETY: The all-zero driver has no callbacks or strings. We install
         // the real PRIME backend and a resolver for the live test capability.
         let mut driver: DrmDriver = unsafe { core::mem::zeroed() };

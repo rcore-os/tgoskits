@@ -157,7 +157,7 @@ impl CqhciQueue {
             || supplied.coherency() != dma_info.coherency()
             || config.device.logical_block_size != 512
             || config.limits.max_blocks_per_request == 0
-            || limits.addr_mask & !host.addr_mask != 0
+            || limits.max_dma_addr > host.max_dma_addr
             || host.align == 0
             || limits.align == 0
             || !limits.align.is_multiple_of(host.align)
@@ -211,7 +211,7 @@ impl CqhciQueue {
             requests.push_front(request);
             return Err(BlkError::Retry);
         };
-        let Some(segment) = request.data.as_ref().map(|data| data.segment()) else {
+        let Some(segment) = request.data.as_ref().and_then(|data| data.single_segment()) else {
             self.free_tags.push(tag);
             requests.push_front(request);
             return Err(BlkError::InvalidRequest);
@@ -527,16 +527,12 @@ impl CommandQueueAccelerator for CqhciQueue {
             .min(u32::from(u16::MAX))
             .min(descriptor_blocks);
         let constraints = config.limits.dma.constraints();
-        config.limits.dma = config.limits.dma.with_constraints(dma_api::DmaConstraints {
-            addr_mask: constraints.addr_mask & u64::from(u32::MAX),
-            max_segment_size: Some(
-                constraints
-                    .max_segment_size
-                    .unwrap_or(usize::MAX)
-                    .min(config.limits.max_blocks_per_request as usize * 512),
+        config.limits.dma = config.limits.dma.with_constraints(
+            constraints.intersect(
+                dma_api::DmaConstraints::new(u64::from(u32::MAX))
+                    .with_max_segment_size(config.limits.max_blocks_per_request as usize * 512),
             ),
-            ..constraints
-        });
+        );
         config.limits.supports_flush = true;
         config.limits.max_write_zeroes_blocks = 0;
         // FUA and PREFLUSH require hardware/task semantics not encoded here.
@@ -777,8 +773,9 @@ mod tests {
     use std::alloc::{alloc_zeroed, dealloc};
 
     use dma_api::{
-        CpuDmaBuffer, DeviceDma, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo,
-        DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+        CacheOps, CpuDmaBuffer, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
+        DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError,
+        DmaMapHandle, DmaStreaming,
     };
     use rdif_block::{BatchSubmitDisposition, CompletedRequest, RequestFlags, SubmissionSink};
     use sdmmc_host::{HostEvent, HostEventKind, SdMmcIrqHandle};
@@ -1410,7 +1407,7 @@ mod tests {
     };
     static NEXT_DMA_ADDRESS: AtomicU64 = AtomicU64::new(0x1000_0000);
 
-    impl DmaOp for TestDma {
+    unsafe impl DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             4096
         }
@@ -1419,34 +1416,36 @@ mod tests {
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let handle = allocate_test_dma(constraints, layout)?;
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let handle = allocate_test_dma(constraints, layout).ok_or(DmaError::NoMemory)?;
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            Some(handle)
+            Ok(handle)
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
             self.deallocations.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the allocation was created by this backend with the
             // exact layout stored in the consumed handle.
             unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             constraints: DmaConstraints,
             layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let handle = allocate_test_dma(constraints, layout)?;
+        ) -> Result<DmaAllocHandle, DmaError> {
+            let handle = allocate_test_dma(constraints, layout).ok_or(DmaError::NoMemory)?;
             self.allocations.fetch_add(1, Ordering::Relaxed);
-            Some(handle)
+            Ok(handle)
         }
 
         unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            unsafe { self.dealloc_contiguous(handle) };
-            Ok(())
+            unsafe { self.dealloc_contiguous(handle) }
         }
+    }
 
+    unsafe impl DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: DmaConstraints,
@@ -1457,7 +1456,23 @@ mod tests {
             Err(DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for TestDma {}
+
+    impl DmaCache for TestDma {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    impl CacheOps for TestDma {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
     }
 
     fn allocate_test_dma(constraints: DmaConstraints, layout: Layout) -> Option<DmaAllocHandle> {

@@ -425,7 +425,7 @@ fn provider(info: &FdtInfo<'_>) -> Result<Option<DeviceDma>, OnProbeError> {
 }
 
 /// Reports whether one node declares a compatible string.
-fn declares_compatible(node: NodeType<'_>, compatible: &str) -> bool {
+pub(super) fn declares_compatible(node: NodeType<'_>, compatible: &str) -> bool {
     node.as_node()
         .compatibles()
         .any(|declared| declared == compatible)
@@ -437,7 +437,7 @@ fn declares_compatible(node: NodeType<'_>, compatible: &str) -> bool {
 /// whose `status` is `"okay"`. Every other value — an alternate spelling, a
 /// failure state, or data that is not a string — is not `okay`, so such a node is
 /// never a candidate for a machine device.
-pub(super) fn is_enabled(node: NodeType<'_>) -> bool {
+pub(crate) fn is_enabled(node: NodeType<'_>) -> bool {
     match node
         .as_node()
         .get_property("status")
@@ -450,7 +450,7 @@ pub(super) fn is_enabled(node: NodeType<'_>) -> bool {
 }
 
 /// Walks up to the root node of the tree that holds `node`.
-fn root_of<'a>(node: NodeType<'a>) -> NodeType<'a> {
+pub(super) fn root_of<'a>(node: NodeType<'a>) -> NodeType<'a> {
     let mut root = node;
     while let Some(parent) = root.parent() {
         root = parent;
@@ -995,7 +995,7 @@ fn read_transport(path: &str, slot: u64) -> Result<LiveTransport, OnProbeError> 
 
 /// The platform projects free and reclaimable RAM from the boot inventory.
 /// The window describes reachability only. Ownership still requires allocation.
-fn identity_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
+pub(super) fn identity_windows(requester: &str) -> Result<DirectWindows, OnProbeError> {
     let mut windows = Vec::new();
     for (start, size) in ax_plat::mem::phys_ram_ranges() {
         let Some(len) = NonZeroU64::new(size as u64) else {
