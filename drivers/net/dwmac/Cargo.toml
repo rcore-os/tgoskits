@@ -16,3 +16,7 @@ mbarrier.workspace = true
 mmio-api.workspace = true
 rdif-eth.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+ax-runtime = { path = "../../../components/runtime/ax-runtime", features = ["host-test"] }
+dma-api = { workspace = true, features = ["host-test"] }

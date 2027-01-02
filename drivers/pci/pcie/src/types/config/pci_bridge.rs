@@ -11,14 +11,16 @@ pub struct PciPciBridge {
     base: Option<PciHeaderBase>,
     header: Option<PciPciBridgeHeader>,
     is_root: bool,
+    root_bus: u8,
 }
 
 impl PciPciBridge {
-    pub(crate) fn root() -> Self {
+    pub(crate) fn root(bus_start: u8) -> Self {
         Self {
             base: None,
             header: None,
             is_root: true,
+            root_bus: bus_start,
         }
     }
 
@@ -30,6 +32,7 @@ impl PciPciBridge {
             base: Some(base),
             header: Some(header),
             is_root: false,
+            root_bus: 0,
         }
     }
 
@@ -44,7 +47,7 @@ impl PciPciBridge {
     /// Returns the primary bus number, or `0` for the synthetic root bridge.
     pub fn primary_bus_number(&self) -> u8 {
         if self.is_root {
-            return 0;
+            return self.root_bus;
         }
         self.header().primary_bus_number(self.access())
     }
@@ -52,7 +55,7 @@ impl PciPciBridge {
     /// Returns the secondary bus number, or `0` for the synthetic root bridge.
     pub fn secondary_bus_number(&self) -> u8 {
         if self.is_root {
-            return 0;
+            return self.root_bus;
         }
         self.header().secondary_bus_number(self.access())
     }

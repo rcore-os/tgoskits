@@ -1,8 +1,9 @@
-use core::array;
+use core::{array, mem::ManuallyDrop, num::NonZeroUsize};
 
 use dma_api::{CoherentArray, DeviceDma};
 use rdif_eth::{
-    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
+    DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, QueueStopState, RxCompletion,
+    SubmitError,
 };
 
 use crate::{
@@ -11,15 +12,18 @@ use crate::{
 };
 
 pub(crate) struct Ring {
-    words: CoherentArray<u32>,
+    dma: DeviceDma,
+    words: ManuallyDrop<CoherentArray<u32>>,
     buffers: [Option<DmaBuffer>; RING_SIZE],
     next_submit: usize,
     next_reclaim: usize,
     dma_mask: u64,
+    stop: QueueStopState,
+    exposed: bool,
 }
 
 impl Ring {
-    pub(crate) fn new(dma: &DeviceDma) -> Result<Self, NetError> {
+    pub(crate) fn new(dma: &DeviceDma, stop: QueueStopState) -> Result<Self, NetError> {
         let words = dma
             .coherent_array_zero_with_align(RING_SIZE * DESCRIPTOR_WORDS, DMA_ALIGN)
             .map_err(NetError::from)?;
@@ -30,16 +34,27 @@ impl Ring {
             return Err(NetError::InvalidParts);
         }
         Ok(Self {
-            words,
+            dma: dma.clone(),
+            words: ManuallyDrop::new(words),
             buffers: array::from_fn(|_| None),
             next_submit: 0,
             next_reclaim: 0,
-            dma_mask: dma.info().constraints().addr_mask,
+            dma_mask: dma.info().constraints().max_dma_addr,
+            stop,
+            exposed: false,
         })
     }
 
     pub(crate) fn base(&self) -> u64 {
         self.words.dma_addr().as_u64()
+    }
+
+    pub(crate) fn mark_exposed(&mut self) {
+        self.exposed = true;
+    }
+
+    fn is_running(&self) -> bool {
+        self.stop.is_running()
     }
 
     fn config(&self, rx: bool) -> QueueConfig {
@@ -59,6 +74,7 @@ impl Ring {
             .set_cpu(index * 4 + 1, ((address >> 32) as u32).to_le());
         self.words.set_cpu(index * 4 + 2, length.to_le());
         self.buffers[index] = Some(buffer);
+        self.exposed = true;
         // Publish all address, length and packet writes before giving DMA OWN.
         mbarrier::wmb();
         self.words.set_cpu(index * 4 + 3, (control | OWN).to_le());
@@ -88,11 +104,32 @@ impl Ring {
         self.buffers[self.next_submit].is_none()
     }
 
-    fn address_fits(&self, buffer: &DmaBuffer, length: usize) -> bool {
-        buffer
-            .bus_addr()
-            .checked_add(length.saturating_sub(1) as u64)
-            .is_some_and(|last| last & !self.dma_mask == 0)
+    fn accepts_buffer(
+        &self,
+        buffer: &DmaBuffer,
+        length: usize,
+        direction: dma_api::DmaDirection,
+    ) -> Result<(), NetError> {
+        buffer.validate_for_device(&self.dma, length, NonZeroUsize::MIN, direction)
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        if self.exposed && !self.stop.is_stopped() {
+            for buffer in self.buffers.iter().flatten() {
+                buffer.quarantine();
+            }
+            return;
+        }
+        for buffer in self.buffers.iter_mut().filter_map(Option::take) {
+            // SAFETY: either no descriptor was ever published or `shutdown()`
+            // confirmed the DMA reset completed before releasing queued buffers.
+            unsafe { buffer.complete_from_cpu_after_stop() };
+        }
+        // SAFETY: either the ring was never exposed to hardware or
+        // `shutdown()` confirmed the DMA reset completed before freeing it.
+        unsafe { ManuallyDrop::drop(&mut self.words) };
     }
 }
 
@@ -116,14 +153,25 @@ impl ITxQueue for TxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+        if !self.ring.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
         let length = buffer.len();
-        if length == 0 || length > 1518 || !self.ring.address_fits(&buffer, length) {
+        if length == 0 || length > 1518 {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
+        }
+        if let Err(error) =
+            self.ring
+                .accepts_buffer(&buffer, length, dma_api::DmaDirection::ToDevice)
+        {
+            return Err(SubmitError::new(buffer, error));
         }
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        buffer.prepare_for_device();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         self.ring.publish(
             buffer,
             length as u32 | 1 << 31,
@@ -139,7 +187,10 @@ impl ITxQueue for TxQueue {
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {
         self.ring.completed()?;
-        self.ring.take_completed()
+        let buffer = self.ring.take_completed()?;
+        // SAFETY: `completed()` confirmed the hardware OWN bit cleared.
+        unsafe { buffer.complete_tx() };
+        Some(buffer)
     }
 }
 
@@ -168,13 +219,24 @@ impl IRxQueue for RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        if buffer.len() < BUFFER_SIZE || !self.ring.address_fits(&buffer, BUFFER_SIZE) {
+        if !self.ring.is_running() {
+            return Err(SubmitError::new(buffer, NetError::Stopped));
+        }
+        if buffer.len() < BUFFER_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
+        }
+        if let Err(error) =
+            self.ring
+                .accepts_buffer(&buffer, BUFFER_SIZE, dma_api::DmaDirection::FromDevice)
+        {
+            return Err(SubmitError::new(buffer, error));
         }
         if !self.ring.has_room() {
             return Err(SubmitError::new(buffer, NetError::Retry));
         }
-        buffer.prepare_for_device();
+        if let Err(error) = buffer.prepare_and_mark_in_flight() {
+            return Err(SubmitError::new(buffer, error));
+        }
         self.ring.publish(buffer, 0, 1 << 24 | 1 << 30);
         if self.posted < RING_SIZE {
             self.posted += 1;
@@ -203,7 +265,49 @@ impl IRxQueue for RxQueue {
         let length = (status & 0x7fff) as usize;
         let valid = status & (1 << 29 | 1 << 28 | 1 << 15) == (1 << 29 | 1 << 28)
             && (4..=BUFFER_SIZE).contains(&length);
-        let packet_len = if valid { length - 4 } else { 0 };
-        Some(RxCompletion::from_dma(buffer, packet_len))
+        let (dma_len, packet_len) = if valid {
+            (length, length - 4)
+        } else {
+            (BUFFER_SIZE, 0)
+        };
+        // SAFETY: `completed()` confirmed hardware returned the RX descriptor;
+        // `dma_len` covers the raw device-written bytes (including FCS) or the full
+        // posted range on error/malformed descriptors.
+        unsafe { buffer.complete_for_cpu(dma_len.min(buffer.len())) };
+        Some(RxCompletion::from_cpu(buffer, packet_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate ax_runtime as _;
+    use dma_api::host::CountingDma;
+
+    use super::*;
+
+    #[test]
+    fn ring_drop_retains_exposed_descriptors_until_stop_is_confirmed() {
+        static DMA: CountingDma = CountingDma::new();
+        let dma = DMA.device();
+        let before = DMA.live();
+
+        let unexposed = Ring::new(&dma, QueueStopState::new()).unwrap();
+        drop(unexposed);
+        assert_eq!(DMA.live(), before);
+
+        let stop_failed = QueueStopState::new();
+        let mut exposed_unconfirmed = Ring::new(&dma, stop_failed.clone()).unwrap();
+        exposed_unconfirmed.mark_exposed();
+        stop_failed.begin_shutdown();
+        drop(exposed_unconfirmed);
+        assert_eq!(DMA.live(), before + 1);
+
+        let stop_ok = QueueStopState::new();
+        let mut exposed_stopped = Ring::new(&dma, stop_ok.clone()).unwrap();
+        exposed_stopped.mark_exposed();
+        stop_ok.begin_shutdown();
+        stop_ok.confirm_stopped();
+        drop(exposed_stopped);
+        assert_eq!(DMA.live(), before + 1);
     }
 }

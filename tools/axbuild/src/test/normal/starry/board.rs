@@ -99,6 +99,21 @@ impl Starry {
             return Ok(());
         }
 
+        let cli_params = super::board_params::parse_cli_params(&args.case_param)?;
+        let dtb_override = args
+            .dtb_file
+            .as_deref()
+            .map(super::board_params::resolve_dtb_override)
+            .transpose()?;
+        if let Some(dtb) = &dtb_override {
+            println!(
+                "[axbuild] board dtb override: path={} size={} sha256={}",
+                dtb.canonical_path.display(),
+                dtb.size,
+                dtb.sha256
+            );
+        }
+
         let mut run_state = board_test::BoardTestRunState::new("starry", groups.len());
         let mut runnable = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
@@ -121,6 +136,32 @@ impl Starry {
             runnable.push((index, group_label, group));
         }
 
+        if !cli_params.is_empty() && runnable.is_empty() {
+            anyhow::bail!("--case-param provided but no runnable board test cases were selected");
+        }
+        let mut param_inputs = Vec::with_capacity(runnable.len());
+        for (_, _, group) in &runnable {
+            let raw_toml =
+                std::fs::read_to_string(&group.board_test_config_path).with_context(|| {
+                    format!(
+                        "failed to read board test config `{}`",
+                        group.board_test_config_path.display()
+                    )
+                })?;
+            let param_input =
+                super::board_params::extract_params_table(&raw_toml).with_context(|| {
+                    format!(
+                        "failed to parse board test parameters in `{}`",
+                        group.board_test_config_path.display()
+                    )
+                })?;
+            param_inputs.push(param_input);
+        }
+        let declared_across_batch: Vec<_> = param_inputs
+            .iter()
+            .map(|input| &input.declared_params)
+            .collect();
+        super::board_params::validate_batch_cli_params(&cli_params, &declared_across_batch)?;
         let mut build_groups = BTreeMap::<PathBuf, Vec<usize>>::new();
         let mut resolved_build_configs = HashMap::<usize, PathBuf>::new();
         let mut build_config_errors = HashMap::<usize, String>::new();
@@ -216,7 +257,9 @@ impl Starry {
         }
 
         let mut batches = Vec::new();
-        for (position, (_, group_label, group)) in runnable.into_iter().enumerate() {
+        for (position, ((_, group_label, group), param_input)) in
+            runnable.into_iter().zip(param_inputs).enumerate()
+        {
             let board_test_config = group.board_test_config_path.clone();
             let board_test_config_summary = board_test_config.display().to_string();
             if let Some(error) = build_config_errors.get(&position) {
@@ -252,10 +295,44 @@ impl Starry {
             };
 
             let result = async {
-                let (config, config_path) = self
-                    .load_board_config(&prepared.cargo, Some(board_test_config.as_path()))
+                let resolved_params = super::board_params::resolve_case_params(
+                    &param_input.declared_params,
+                    &cli_params,
+                );
+                let load_path = if let Some(stripped) = param_input.stripped_toml {
+                    let temp_path = artifact_directory
+                        .path()
+                        .join(format!("board-config-{position}.toml"));
+                    std::fs::write(&temp_path, stripped).with_context(|| {
+                        format!(
+                            "failed to write materialized board config `{}`",
+                            temp_path.display()
+                        )
+                    })?;
+                    temp_path
+                } else {
+                    board_test_config.clone()
+                };
+                let (mut config, _) = self
+                    .load_board_config(&prepared.cargo, Some(load_path.as_path()))
                     .await?;
+                let config_path = board_test_config.clone();
                 let case_dir = config_path.parent().context("board config has no parent")?;
+                super::board_params::apply_case_params(&mut config, &resolved_params)?;
+                if let Some(dtb) = &dtb_override {
+                    super::board_params::apply_dtb_override(&mut config, dtb);
+                } else if let Some(raw_dtb) = config.dtb_file.clone()
+                    && !raw_dtb.starts_with("${")
+                    && !Path::new(&raw_dtb).is_absolute()
+                {
+                    // Shared board DTBs live under the workspace's platforms tree.
+                    let base = if Path::new(&raw_dtb).starts_with("platforms") {
+                        self.app.workspace_root()
+                    } else {
+                        case_dir
+                    };
+                    config.dtb_file = Some(base.join(raw_dtb).to_string_lossy().into_owned());
+                }
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),
                     target_dir: self.app.target_dir(),

@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(
             limits.dma.constraints(),
             DmaConstraints {
-                addr_mask: 0xffff,
+                max_dma_addr: 0xffff,
                 align: 1024,
                 boundary: Some(4096),
                 max_segment_size: Some(256),

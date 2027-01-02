@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -257,6 +258,8 @@ static int close_owned(int *fd)
     *fd = -1; /* Linux close never permits retrying the descriptor number. */
     return close(owned);
 }
+
+static int check_unattached_dmabuf(int dma_fd);
 
 int main(void) {
     TEST_START("test-drm-perbuf-dumb");
@@ -505,6 +508,8 @@ int main(void) {
                  "DMA_HEAP_IOCTL_ALLOC for PRIME import");
     dma_fd = (int)heap.fd;
     REQUIRE(dma_fd >= 0, "allocation returns an owned dma-heap descriptor");
+    if (!check_unattached_dmabuf(dma_fd))
+        goto cleanup;
     struct drm_prime_handle heap_import = { .fd = dma_fd };
     REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &heap_import),
                  "PRIME_FD_TO_HANDLE dma-heap buffer");
@@ -730,4 +735,46 @@ cleanup:
     if (fd >= 0)
         CHECK_CLEANUP(close_owned(&fd) == 0, "close card0");
     TEST_DONE();
+}
+
+/* Release both temporary descriptors before testing the last source close. */
+static int check_unattached_dmabuf(int dma_fd)
+{
+    int epoll_fd = -1, complete = 0;
+    int duplicate = dup(dma_fd);
+    REQUIRE(duplicate >= 0, "dup dma-heap dma-buf fd");
+
+    /* Starry enforces one paired CPU session per open file description. */
+    uint64_t sync = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END;
+    CHECK_ERR(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync), EINVAL,
+              "unpaired DMA_BUF_SYNC_END is rejected");
+    sync = DMA_BUF_SYNC_RW;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "begin CPU access to unattached dma-heap buffer");
+    CHECK_ERR(ioctl(duplicate, DMA_BUF_IOCTL_SYNC, &sync), EBUSY,
+              "dup cannot start a nested CPU session");
+    sync |= DMA_BUF_SYNC_END;
+    REQUIRE_ZERO(ioctl(duplicate, DMA_BUF_IOCTL_SYNC, &sync),
+                 "end CPU access to unattached dma-heap buffer through dup");
+
+    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    REQUIRE(epoll_fd >= 0, "create epoll instance for dma-buf readiness");
+    struct epoll_event watched = { .events = EPOLLIN | EPOLLOUT, .data.u64 = 0x5a17 };
+    REQUIRE_ZERO(epoll_ctl(epoll_fd, EPOLL_CTL_ADD, dma_fd, &watched),
+                 "register dma-buf fd with epoll");
+    struct epoll_event ready = {0};
+    REQUIRE(epoll_wait(epoll_fd, &ready, 1, 0) == 1, "idle dma-buf is immediately epoll-ready");
+    CHECK(ready.events == watched.events, "idle dma-buf reports IN and OUT without errors");
+    CHECK(ready.data.u64 == watched.data.u64, "epoll returns registered user data");
+    REQUIRE_ZERO(epoll_ctl(epoll_fd, EPOLL_CTL_DEL, dma_fd, NULL),
+                 "remove dma-buf fd from epoll");
+    CHECK(epoll_wait(epoll_fd, &ready, 1, 0) == 0, "deleted dma-buf watch is no longer returned");
+    complete = 1;
+
+cleanup:
+    if (epoll_fd >= 0)
+        CHECK_CLEANUP(close_owned(&epoll_fd) == 0, "close dma-buf epoll instance");
+    if (duplicate >= 0)
+        CHECK_CLEANUP(close_owned(&duplicate) == 0, "close duplicated dma-heap fd");
+    return complete;
 }

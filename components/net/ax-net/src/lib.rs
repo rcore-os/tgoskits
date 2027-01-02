@@ -98,7 +98,7 @@ use ax_task::sync::WaitQueue;
 use axpoll::{IoEvents, Source};
 pub use error::{NetError, NetResult};
 use rand_chacha::ChaCha20Rng;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 pub use rd_net::{
     NetPollGroupId, NetRxMode, WifiLinkPolicy, WifiOperation, WifiTransaction, Wpa2Pmk,
 };

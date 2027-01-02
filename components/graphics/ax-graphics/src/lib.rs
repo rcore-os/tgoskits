@@ -48,7 +48,7 @@ pub use session::{
 pub use shared_framebuffer::SharedFramebuffer;
 use sync::{Mutex, WaitQueue};
 pub use virtio_gpu::render;
-use virtio_gpu::render::{GpuError, GpuIdentity, GpuIrqEndpoint};
+use virtio_gpu::render::{GpuError, GpuIdentity};
 
 /// Prepared device and its DMA domain supplied by platform discovery.
 pub struct GpuRegistration {
@@ -100,7 +100,9 @@ pub enum DisplayError {
 impl GpuRuntime {
     fn ensure_running(&self) -> Result<(), GpuError> {
         match self.boot_path {
-            BootPath::Stopping | BootPath::Stopped => Err(GpuError::DeviceLost),
+            // Closing admission does not prove that device DMA has stopped.
+            BootPath::Stopping => Err(GpuError::Io),
+            BootPath::Stopped => Err(GpuError::DeviceLost),
             _ => Ok(()),
         }
     }
@@ -119,7 +121,6 @@ struct RegisteredGraphics {
 pub struct RegisteredGpu {
     control: Mutex<GpuRuntime>,
     irq: Option<IrqId>,
-    endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     work_pending: AtomicBool,
     completion_wait: WaitQueue,
     completion_notify: LazyInit<fn()>,
@@ -259,12 +260,11 @@ fn register_gpu(
 
 fn register_owner(
     registry: &mut Registry<RegisteredGpu>,
-    mut device: Box<dyn GraphicsOwner>,
+    device: Box<dyn GraphicsOwner>,
     dma: Option<DeviceDma>,
     irq: Option<IrqId>,
     boot_path: BootPath,
 ) -> DeviceId {
-    let endpoint = device.take_irq_endpoint();
     registry
         .register(RegisteredGpu {
             control: Mutex::new(GpuRuntime {
@@ -273,7 +273,6 @@ fn register_owner(
                 boot_path,
             }),
             irq,
-            endpoint,
             work_pending: AtomicBool::new(false),
             completion_wait: WaitQueue::new(),
             completion_notify: LazyInit::new(),
@@ -676,11 +675,7 @@ pub fn irq_sources() -> Vec<(IrqId, Arc<RegisteredGpu>)> {
     GRAPHICS
         .devices
         .iter()
-        .filter_map(|(_, owner)| {
-            let irq = owner.irq?;
-            owner.endpoint.as_ref()?;
-            Some((irq, owner))
-        })
+        .filter_map(|(_, owner)| Some((owner.irq?, owner)))
         .collect()
 }
 
@@ -701,18 +696,21 @@ impl RegisteredGpu {
         }
     }
 
-    /// Hard IRQ entry: acknowledges only this source and wakes deferred work.
-    pub fn handle_irq(&self) -> bool {
-        let Some(endpoint) = self.endpoint.as_ref() else {
-            return false;
-        };
-        let event = endpoint.handle_irq();
-        if event.work_pending {
-            self.work_pending.store(true, Ordering::Release);
-            if GPU_WORK_NOTIFY.is_inited() {
-                (*GPU_WORK_NOTIFY)();
+    /// Transfers the destructive interrupt reader to a non-reentrant action.
+    /// Only setup takes the task lock. The action owns its endpoint and never
+    /// accesses queue memory, even when the owner is stopping the device.
+    pub fn take_irq_action(self: &Arc<Self>) -> Option<impl FnMut() -> bool + Send + 'static> {
+        let mut endpoint = self.control.lock().device.take_irq_endpoint()?;
+        let owner = Arc::clone(self);
+        Some(move || {
+            let event = endpoint.handle_irq();
+            if event.work_pending {
+                owner.work_pending.store(true, Ordering::Release);
+                if GPU_WORK_NOTIFY.is_inited() {
+                    (*GPU_WORK_NOTIFY)();
+                }
             }
-        }
-        event.handled
+            event.handled
+        })
     }
 }

@@ -1,5 +1,4 @@
 use core::{
-    mem,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -11,7 +10,7 @@ use tock_registers::register_bitfields;
 use crate::{
     command::{self, Feature},
     err::*,
-    registers::NvmeReg,
+    registers::{DoorbellStride, NvmeReg},
 };
 
 static ID_FACTORY: AtomicU32 = AtomicU32::new(0);
@@ -48,7 +47,7 @@ register_bitfields! [
 ];
 
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct NvmeSubmission([u8; 64]);
 
 pub trait Submission {
@@ -56,7 +55,7 @@ pub trait Submission {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 // 64B
 pub struct CommandSet {
     pub cdw0: u32,
@@ -213,12 +212,12 @@ impl CommandSet {
 
 impl Submission for CommandSet {
     fn to_submission(self) -> NvmeSubmission {
-        unsafe { mem::transmute(self) }
+        bytemuck::cast(self)
     }
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct NvmeCompletion {
     pub result: u64,
     pub sq_head: u16,
@@ -228,8 +227,40 @@ pub(crate) struct NvmeCompletion {
 }
 
 #[repr(transparent)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct CompletionStatus(pub u16);
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<NvmeSubmission>() == 64);
+    assert!(align_of::<NvmeSubmission>() == 1);
+
+    assert!(size_of::<CommandSet>() == 64);
+    assert!(align_of::<CommandSet>() == align_of::<u64>());
+    assert!(offset_of!(CommandSet, cdw0) == 0);
+    assert!(offset_of!(CommandSet, nsid) == 4);
+    assert!(offset_of!(CommandSet, cdw2) == 8);
+    assert!(offset_of!(CommandSet, metadata) == 16);
+    assert!(offset_of!(CommandSet, prp1) == 24);
+    assert!(offset_of!(CommandSet, prp2) == 32);
+    assert!(offset_of!(CommandSet, cdw10) == 40);
+    assert!(offset_of!(CommandSet, cdw11) == 44);
+    assert!(offset_of!(CommandSet, cdw12) == 48);
+    assert!(offset_of!(CommandSet, cdw13) == 52);
+    assert!(offset_of!(CommandSet, cdw14) == 56);
+    assert!(offset_of!(CommandSet, cdw15) == 60);
+
+    assert!(size_of::<CompletionStatus>() == 2);
+    assert!(align_of::<CompletionStatus>() == 2);
+
+    assert!(size_of::<NvmeCompletion>() == 16);
+    assert!(align_of::<NvmeCompletion>() == align_of::<u64>());
+    assert!(offset_of!(NvmeCompletion, result) == 0);
+    assert!(offset_of!(NvmeCompletion, sq_head) == 8);
+    assert!(offset_of!(NvmeCompletion, sq_id) == 10);
+    assert!(offset_of!(NvmeCompletion, command_id) == 12);
+    assert!(offset_of!(NvmeCompletion, status) == 14);
+};
 
 impl CompletionStatus {
     pub fn phase(&self) -> bool {
@@ -254,6 +285,7 @@ pub struct NvmeQueue {
     sq: SubmitQueue,
     cq: CompleteQueue,
     reg: NonNull<NvmeReg>,
+    doorbell_stride: DoorbellStride,
     publish_state: DoorbellPublishState,
 }
 
@@ -282,11 +314,16 @@ impl NvmeQueue {
         let submit_queue = SubmitQueue::new(dma, sq, page_size)?;
         let complete_queue = CompleteQueue::new(dma, cq, page_size)?;
 
+        // CAP.DSTRD describes the BAR layout and stays fixed for this queue.
+        // SAFETY: The controller has already read CAP from this aligned BAR
+        // to size the queue and keeps the mapping live during construction.
+        let doorbell_stride = unsafe { reg.as_ref() }.doorbell_stride();
         Ok(NvmeQueue {
             sq: submit_queue,
             cq: complete_queue,
             qid,
             reg,
+            doorbell_stride,
             publish_state: DoorbellPublishState::default(),
         })
     }
@@ -312,7 +349,8 @@ impl NvmeQueue {
             return;
         };
         wmb();
-        self.reg().write_sq_y_tail_doolbell(self.qid as _, tail);
+        self.reg()
+            .write_sq_tail_doorbell(self.qid as _, tail, self.doorbell_stride);
     }
 
     /// Takes one CQ entry after the owning maintenance task receives an IRQ.
@@ -328,7 +366,8 @@ impl NvmeQueue {
             return;
         };
         wmb();
-        self.reg().write_cq_y_head_doolbell(self.qid as _, head);
+        self.reg()
+            .write_cq_head_doorbell(self.qid as _, head, self.doorbell_stride);
     }
 
     pub(crate) fn depth(&self) -> usize {

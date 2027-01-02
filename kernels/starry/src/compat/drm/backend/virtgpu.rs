@@ -149,7 +149,12 @@ pub(crate) unsafe extern "C" fn postclose(dev: *mut DrmDevice, file: *mut DrmFil
         let owner = unsafe { private_from_device(dev) }
             .and_then(|p| p.gpu().ok())
             .expect("open context has a DRM owner");
-        destroy_context_before_drop(&owner.render, context);
+        if let Err(error) = destroy_context_before_drop(&owner.render, context) {
+            // The file is going away, but the host can still address these
+            // objects. Never run the last GEM put without teardown evidence.
+            log::error!("VirtGPU context stop unconfirmed ({error}); isolating attached GEM pins");
+            core::mem::forget(core::mem::take(&mut private.state.get_mut().attached));
+        }
     }
     // Dropping the table now releases even attachments retained on detach errors.
 }
@@ -550,46 +555,29 @@ fn attach_resource(
 /// Destroy a closing file's context before dropping the GEM references that
 /// keep its attached resources/backing alive. VirtIO RDIF removes only
 /// confirmed detaches from its table before returning Busy, so retry is safe.
-fn destroy_context_before_drop(render: &RenderSession, context: ContextHandle) {
-    let mut logged = None;
+fn destroy_context_before_drop(render: &RenderSession, context: ContextHandle) -> Result<(), GpuError> {
+    let start = ax_time::monotonic_time_nanos();
     loop {
         let result = render.with_device(|device| {
             let virgl = device.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.destroy_context(context);
             virgl.ctrl_notify();
             result
-        });
+        }).flatten();
         match result {
-            Ok(Ok(())) => return,
-            Ok(Err(GpuError::Busy)) => {
-                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
-                    crate::compat::drm::runtime::worker::yield_now();
-                }
-            }
-            // RDIF guarantees DeviceLost means the device has stopped all DMA.
-            Ok(Err(GpuError::DeviceLost)) | Err(GpuError::DeviceLost) => return,
-            // The context was created by this adapter and cannot normally
-            // disappear except after successful destruction or device loss.
-            // Preserve bounded diagnostics without spinning on an invariant
-            // violation; the driver must not release the attached GEM refs.
-            Ok(Err(error)) => {
-                if logged != Some(error) {
-                    log::error!("VirtGPU context cleanup stalled: {error}");
-                    logged = Some(error);
+            // DeviceLost, unlike Io, is a whole-device stop proof.
+            Ok(()) | Err(GpuError::DeviceLost) => return Ok(()),
+            Err(GpuError::Busy) => {
+                if ax_time::monotonic_time_nanos().saturating_sub(start)
+                    >= ax_graphics::GPU_WAIT_TIMEOUT.as_nanos() as u64
+                {
+                    return Err(GpuError::TimedOut);
                 }
                 if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
                     crate::compat::drm::runtime::worker::yield_now();
                 }
             }
-            Err(error) => {
-                if error != GpuError::NotAvailable && logged != Some(GpuError::NotAvailable) {
-                    log::error!("VirtGPU context cleanup unavailable: errno {error}");
-                    logged = Some(GpuError::NotAvailable);
-                }
-                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
-                    crate::compat::drm::runtime::worker::yield_now();
-                }
-            }
+            Err(error) => return Err(error),
         }
     }
 }

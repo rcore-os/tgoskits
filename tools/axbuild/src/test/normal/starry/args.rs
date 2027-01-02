@@ -110,6 +110,20 @@ pub struct ArgsTestBoard {
     #[arg(long)]
     pub port: Option<u16>,
 
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Override dtb_file consistently for all selected board test cases"
+    )]
+    pub dtb_file: Option<PathBuf>,
+
+    #[arg(
+        long = "case-param",
+        value_name = "KEY=VALUE",
+        help = "Override a declared board test case parameter (repeatable)"
+    )]
+    pub case_param: Vec<String>,
+
     #[arg(short = 'l', long, help = "List discovered Starry board test cases")]
     pub list: bool,
 }

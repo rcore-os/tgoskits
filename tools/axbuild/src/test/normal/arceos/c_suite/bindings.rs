@@ -4,9 +4,9 @@ use std::{
 };
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 
 use super::catalog::{Catalog, Selection};
+use crate::support::fingerprint::sha256_hex;
 
 pub(super) struct Bindings {
     pub declarations: String,
@@ -50,13 +50,15 @@ impl Bindings {
         }
     }
     pub fn identity(&self) -> String {
-        digest(&(self.declarations.clone() + &self.selected))
+        sha256_hex((self.declarations.clone() + &self.selected).as_bytes())
     }
     pub fn write(&self, root: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
-        let declarations = root.join("declarations").join(digest(&self.declarations));
+        let declarations = root
+            .join("declarations")
+            .join(sha256_hex(self.declarations.as_bytes()));
         let selected = root
             .join("selected")
-            .join(digest(&self.selected))
+            .join(sha256_hex(self.selected.as_bytes()))
             .join("suite_selected.h");
         write_unchanged(
             &declarations.join("suite_declarations.h"),
@@ -68,9 +70,6 @@ impl Bindings {
 }
 pub(super) fn literal(value: &str) -> String {
     serde_json::to_string(value).expect("C string literal")
-}
-fn digest(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 fn write_unchanged(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if fs::read(path).is_ok_and(|existing| existing == bytes) {

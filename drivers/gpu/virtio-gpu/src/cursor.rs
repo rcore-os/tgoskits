@@ -6,7 +6,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering, fence},
 };
 
-use virtio_drivers::{PAGE_SIZE, transport::Transport};
+use ax_virtio_transport::{Device, Doorbell, Error as TransportError, PAGE_SIZE, QueueAddresses};
+use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
+use mbarrier::mb;
 use zerocopy::{
     Immutable, IntoBytes,
     byteorder::little_endian::{I32, U32, U64},
@@ -86,40 +88,6 @@ struct CursorRequest {
     padding: U32,
 }
 
-impl CursorRequest {
-    fn encode(command: CursorCommand, scanout_count: u32) -> Result<Self, Error> {
-        let (opcode, scanout, resource, position, hotspot) = match command {
-            CursorCommand::Update {
-                scanout,
-                resource,
-                position,
-                hotspot,
-            } => (UPDATE_CURSOR, scanout, resource.get(), position, hotspot),
-            CursorCommand::Move {
-                scanout,
-                resource,
-                position,
-            } => (MOVE_CURSOR, scanout, resource.get(), position, [0; 2]),
-            CursorCommand::Hide { scanout } => (UPDATE_CURSOR, scanout, 0, [0; 2], [0; 2]),
-        };
-        if scanout >= scanout_count || hotspot.into_iter().any(|value| value >= CURSOR_SIDE) {
-            return Err(Error::InvalidParam);
-        }
-        Ok(Self {
-            command: opcode.into(),
-            header_tail: [0; 20],
-            scanout: scanout.into(),
-            x: position[0].into(),
-            y: position[1].into(),
-            position_padding: 0.into(),
-            resource: resource.into(),
-            hot_x: hotspot[0].into(),
-            hot_y: hotspot[1].into(),
-            padding: 0.into(),
-        })
-    }
-}
-
 #[repr(C)]
 #[derive(Immutable, IntoBytes)]
 struct Descriptor {
@@ -143,7 +111,9 @@ const _: () = {
 };
 
 pub(crate) struct CursorQueue {
-    dma: dma_api::ContiguousArray<u8>,
+    dma: ContiguousArray<u8>,
+    addresses: QueueAddresses,
+    doorbell: Doorbell,
     slots: u16,
     pending: [Option<CursorSubmission>; MAX_SLOTS],
     avail_idx: u16,
@@ -155,17 +125,18 @@ pub(crate) struct CursorQueue {
 impl CursorQueue {
     /// Allocates without publishing any DMA addresses to the device.
     pub(crate) fn allocate(
-        device: &dma_api::DeviceDma,
-        max: u32,
+        device: &mut Device,
+        dma: &DeviceDma,
         event_idx: bool,
-    ) -> Result<Self, Error> {
-        debug_assert!(max > 0);
-        let slots = 1 << max.min(MAX_SLOTS as u32).ilog2();
-        let dma = device
+    ) -> Result<Option<Self>, Error> {
+        let Some((slots, doorbell)) = Self::prepare(device)? else {
+            return Ok(None);
+        };
+        let dma = dma
             .contiguous_array_zero_with_align::<u8>(
                 PAGE_SIZE,
                 PAGE_SIZE,
-                dma_api::DmaDirection::Bidirectional,
+                DmaDirection::Bidirectional,
             )
             .map_err(|_| Error::DmaError)?;
         // The descriptor table needs 16-byte alignment, and the CPU performs
@@ -176,8 +147,23 @@ impl CursorQueue {
         {
             return Err(Error::DmaError);
         }
+        let address = |offset| {
+            dma.dma_addr()
+                .as_u64()
+                .checked_add(offset as u64)
+                .ok_or(Error::Overflow)
+        };
+        let addresses = QueueAddresses {
+            descriptors: address(DESCRIPTORS)?.into(),
+            driver: address(AVAILABLE)?.into(),
+            device: address(USED)?.into(),
+        };
+        // Validate the entire command area before publishing the ring.
+        address(COMMANDS + usize::from(slots) * size_of::<CursorRequest>() - 1)?;
         let queue = Self {
             dma,
+            addresses,
+            doorbell,
             slots,
             pending: [None; MAX_SLOTS],
             avail_idx: 0,
@@ -188,7 +174,7 @@ impl CursorQueue {
         for slot in 0..usize::from(slots) {
             let cmd_offset = COMMANDS + slot * size_of::<CursorRequest>();
             let descriptor = Descriptor {
-                address: queue.address(cmd_offset)?.into(),
+                address: (addresses.descriptors.as_u64() + cmd_offset as u64).into(),
                 length: (size_of::<CursorRequest>() as u32).into(),
                 flags_and_next: 0.into(),
             };
@@ -197,16 +183,17 @@ impl CursorQueue {
                 descriptor.as_bytes(),
             );
         }
-        Ok(queue)
+        Ok(Some(queue))
     }
 
-    pub(crate) fn publish(&self, transport: &mut impl Transport) -> Result<(), Error> {
-        let desc = self.address(DESCRIPTORS)?;
-        let avail = self.address(AVAILABLE)?;
-        let used = self.address(USED)?;
-        fence(Ordering::Release);
-        transport.queue_set(CURSOR_QUEUE, self.slots.into(), desc, avail, used);
-        Ok(())
+    /// # Safety
+    /// Use the same device that prepared the queue, before any reset or other
+    /// publication. Keep this queue alive until that device confirms reset.
+    pub(crate) unsafe fn publish(&self, device: &mut Device) {
+        mb();
+        // SAFETY: allocation prepared this queue on this device and checked
+        // all offsets. The GPU retains this page until it confirms reset.
+        unsafe { device.enable_queue(CURSOR_QUEUE, self.slots, self.addresses) };
     }
 
     pub(crate) fn is_usable(&self) -> bool {
@@ -215,7 +202,6 @@ impl CursorQueue {
 
     pub(crate) fn submit(
         &mut self,
-        transport: &mut impl Transport,
         command: CursorCommand,
         scanout_count: u32,
     ) -> Result<CursorSubmission, Error> {
@@ -243,8 +229,7 @@ impl CursorQueue {
         fence(Ordering::Release);
         self.avail_idx = self.avail_idx.wrapping_add(1);
         self.write_ring_u16(AVAILABLE + 2, self.avail_idx);
-        fence(Ordering::SeqCst);
-        transport.notify(CURSOR_QUEUE);
+        self.notify();
         Ok(submission)
     }
 
@@ -292,18 +277,25 @@ impl CursorQueue {
         Ok(Some(submission))
     }
 
-    fn break_queue(&mut self, reason: &str) -> Error {
-        self.broken = true;
-        log::error!("virtio-gpu: cursorq broken ({reason}); reset required");
-        Error::QueueBroken
+    fn prepare(device: &mut Device) -> Result<Option<(u16, Doorbell)>, Error> {
+        // Queue 1 is optional. Try the largest supported power of two without
+        // publishing addresses; a missing queue or unusable doorbell rejects
+        // even one descriptor. Other faults, such as an active queue, remain
+        // initialization errors.
+        let mut slots = MAX_SLOTS as u16;
+        while slots != 0 {
+            match device.prepare_queue(CURSOR_QUEUE, slots) {
+                Ok(doorbell) => return Ok(Some((slots, doorbell))),
+                Err(TransportError::BadQueue) => slots >>= 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
     }
 
-    fn address(&self, offset: usize) -> Result<u64, Error> {
-        self.dma
-            .dma_addr()
-            .as_u64()
-            .checked_add(offset as u64)
-            .ok_or(Error::Overflow)
+    fn notify(&self) {
+        mb();
+        self.doorbell.notify();
     }
 
     fn write_bytes(&self, offset: usize, data: &[u8]) {
@@ -330,5 +322,45 @@ impl CursorQueue {
         // SAFETY: offset USED + 2 names the aligned u16 producer index in
         // the allocated used area; volatility is required for device writes.
         u16::from_le(unsafe { ptr.add(USED + 2).cast::<u16>().read_volatile() })
+    }
+
+    fn break_queue(&mut self, reason: &str) -> Error {
+        self.broken = true;
+        log::error!("virtio-gpu: cursorq broken ({reason}); reset required");
+        Error::QueueBroken
+    }
+}
+
+impl CursorRequest {
+    fn encode(command: CursorCommand, scanout_count: u32) -> Result<Self, Error> {
+        let (opcode, scanout, resource, position, hotspot) = match command {
+            CursorCommand::Update {
+                scanout,
+                resource,
+                position,
+                hotspot,
+            } => (UPDATE_CURSOR, scanout, resource.get(), position, hotspot),
+            CursorCommand::Move {
+                scanout,
+                resource,
+                position,
+            } => (MOVE_CURSOR, scanout, resource.get(), position, [0; 2]),
+            CursorCommand::Hide { scanout } => (UPDATE_CURSOR, scanout, 0, [0; 2], [0; 2]),
+        };
+        if scanout >= scanout_count || hotspot.into_iter().any(|value| value >= CURSOR_SIDE) {
+            return Err(Error::InvalidParam);
+        }
+        Ok(Self {
+            command: opcode.into(),
+            header_tail: [0; 20],
+            scanout: scanout.into(),
+            x: position[0].into(),
+            y: position[1].into(),
+            position_padding: 0.into(),
+            resource: resource.into(),
+            hot_x: hotspot[0].into(),
+            hot_y: hotspot[1].into(),
+            padding: 0.into(),
+        })
     }
 }

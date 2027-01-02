@@ -119,7 +119,7 @@ SVM 当前对 guest 隐藏 MTRR、EXTAPIC 和 IBS。`setup_msr_bitmap()` 拦截 
 | 启动加载器 | `boot/someboot/src/**` | 入口二进制接口、重定位、内存映射、分页、陷阱、对称多处理、电源 |
 | 处理器运行时 | `components/arch/ax-cpu/src/arch/<arch>/**` | 陷阱帧布局、上下文切换、浮点或向量、用户返回、页表格式和地址转换缓存语义 |
 | 动态平台 | `platforms/{axplat-dyn,somehal}/**` | 从固件取得的运行时内存、中断、定时器和电源事实 |
-| 驱动 | `drivers/**`、`patches/virtio-drivers/**` | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
+| 驱动 | `drivers/**`（VirtIO 探测见 `drivers/ax-driver/`，传输见 `drivers/virtio-transport/`） | 设备资源映射、直接内存访问、外围部件互连总线命令位、虚拟输入输出传输 |
 
 高层出现启动失败时仍要审计低层契约。例如 Starry 根文件系统失败可能由外围部件互连总线命令位造成，Axvisor 挂起也可能来自 someboot 退出固件服务后的交接。
 
@@ -1096,6 +1096,10 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `someboot::handoff::load_options` 编码受交接协议约束的命令行。`efi-boot::publish`
   持有配置表、LoadOptions 和 LoadFile2 的 EFI 发布操作，宿主测试覆盖其中的设备路径和
   LoadFile2 回调。someboot 的 `handoff/firmware` 编排实际调用、发布和撤销事务。
+  排查 initrd 发布失败时，核对 `boot/efi-boot/src/publish/payload.rs` 是否在同一
+  句柄上成组安装和撤销 Device Path 与 LoadFile2。撤销失败时固件仍可能引用提供者，
+  不能释放其内存。`ResetSystem` 可能返回；若交接失败后复位未生效，应停在复位
+  路径，不得继续交接或调用可能已经退出的启动服务。
 - LoongArch 的 EFI 地址别名、重置和继承入口由 `arch/loongarch64/efi` 管理。
   `arch/loongarch64/efi/handoff.rs` 持有原生 EFI 及继承交接上下文，按
   `efi-handoff` 启用。通用配置表、initramfs 和退出启动服务继续由
@@ -1285,7 +1289,7 @@ AArch64 的 PMU `exclude_kernel` 只过滤计数事件；[IRQ 是异步异常](h
 
 x86 的启动异常由 `ax_cpu::boot::BootVectorTable` 和共享 GPR 保存片段维护。IDT 门保存绝对代码地址，因此必须在实际使用的映射下构造；不能在移除低地址启动映射后重装旧表。调用方保持表地址不变，恢复原 IDT 后才能释放。`cpu/paging` 通过实际 INT3、someboot 策略返回和恢复运行期 IDT 验证该契约。最终栈切换由 `boot::jump_to` 安装满足 ABI 对齐的零返回槽。
 
-LoongArch 和 RISC-V 的早期异常入口也归 CPU，someboot 仅实现 `BootTrapHandler` 的处理策略。LoongArch 启动与运行期使用同一四级 walker/refill；启动表安装和 DA/PG 转换分别通过 CPU boot 接口完成。RISC-V 的 T-Head 维护接收 `PhysicalCacheRange`，地址转换及 DMA 方向由平台决定，不能将虚拟地址直接交给物理 cache 指令。
+LoongArch 和 RISC-V 的早期异常入口也归 CPU，someboot 仅实现 `BootTrapHandler` 的处理策略。LoongArch 启动与运行期使用同一四级 walker/refill；启动表安装和 DA/PG 转换分别通过 CPU boot 接口完成。RISC-V 的 T-Head 维护接收 `PhysicalCacheRange`，地址转换及 DMA 方向由平台决定，不能将虚拟地址直接交给物理 cache 指令；局部失效与 AArch64 共用 `ax_cpu::cache::plan_dcache_invalidate`，仅对完整对齐行执行 `dcache.ipa`，非对齐边缘行执行 `dcache.cipa` 以免丢弃相邻脏字节，且存在边缘清理时在维护前发出方向屏障。
 
 四架构的 AxVM 映射变更由控制 owner 准备新的页表根，关闭入场并逐 owner 确认卸载；设备和在途内存访问也静默后才安装新根。收齐可能缓存旧翻译的 pCPU 失效确认，发布新 revision 后才退休旧根和 backing。安装或失效失败保持入口关闭并保留新旧资源；SVM 依赖每次 VMRUN 必经 FlushAll 的逻辑退休契约。LoongArch 的客体域采用 `INVTLB_ALLGID`，不能将宿主 INVTLB 视为所有 guest ID 的失效证明。
 

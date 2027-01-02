@@ -342,3 +342,175 @@ fn failed_hctx_start_keeps_current_and_trailing_queues_until_controller_shutdown
         &["invalid_queue_drop", "trailing_queue_drop"],
     );
 }
+
+#[test]
+fn multi_segment_submission_error_returns_all_parts_without_accounting_sg_io() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(log);
+    *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
+    TEST_IRQ_REGISTRAR
+        .fail_registration
+        .store(false, Ordering::Release);
+    set_irq_registrar(&TEST_IRQ_REGISTRAR);
+
+    let irq = IrqId::new(IrqDomainId(1), HwIrq(18));
+    let info = sg_rollback_queue_info();
+    let controller = SgRollbackController {
+        info,
+        queue: Some(SgRollbackQueue { info }),
+    };
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "sg-rollback",
+        [BlockIrqSource { source_id: 0, irq }],
+        Box::new(controller),
+    ))
+    .unwrap();
+
+    let payload = (0..64 * 1024)
+        .map(|index| (index / 16384 + 0x21) as u8)
+        .collect::<Vec<_>>();
+    #[cfg(any(feature = "cache", axtest))]
+    let prepared =
+        match crate::block::runtime::dma::prepare_write(test_dma(), info.limits, &payload) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("expected multi-segment write payload: {error:?}"),
+        };
+    #[cfg(not(any(feature = "cache", axtest)))]
+    let prepared =
+        match crate::block::runtime::dma::prepare_read(test_dma(), info.limits, payload.len()) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("expected multi-segment read payload: {error:?}"),
+        };
+    assert_eq!(prepared.part_count(), 4);
+    assert_eq!(prepared.segments().len(), 4);
+
+    // Direction mismatch forces rejection before hardware enqueue.
+    #[cfg(any(feature = "cache", axtest))]
+    let bad_op = RequestOp::Read;
+    #[cfg(not(any(feature = "cache", axtest)))]
+    let bad_op = RequestOp::Write;
+    let mut batch = OwnedRequestBatch::with_capacity(1);
+    batch.push_back(OwnedRequest {
+        op: bad_op,
+        lba: 0,
+        block_count: (payload.len() / info.device.logical_block_size) as u32,
+        data: Some(prepared),
+        flags: RequestFlags::NONE,
+    });
+    let error = match handle.submit_batch_owned_retained(batch, None) {
+        Ok(_) => panic!("direction mismatch must reject before submission"),
+        Err(error) => error,
+    };
+    assert_eq!(error.error, BlkError::InvalidRequest);
+    let mut returned = error.into_batch();
+    let request = returned.pop_front().expect("request returned on rejection");
+    assert!(returned.is_empty());
+    let data = request.data.expect("DMA ownership returned on rejection");
+    assert_eq!(data.part_count(), 4);
+    assert_eq!(data.segments().len(), 4);
+    let parts = data.into_cpu_buffers();
+    assert_eq!(parts.len(), 4);
+    #[cfg(any(feature = "cache", axtest))]
+    for (index, part) in parts.iter().enumerate() {
+        let start = index * 16 * 1024;
+        assert_eq!(part.as_slice_cpu(), &payload[start..start + 16 * 1024]);
+    }
+    let stats = handle.io_stats();
+    assert_eq!((stats.sg_reads, stats.sg_writes), (0, 0));
+    let _ = handle.shutdown();
+}
+
+struct SgRollbackQueue {
+    info: QueueInfo,
+}
+
+impl HardwareQueue for SgRollbackQueue {
+    fn id(&self) -> usize {
+        self.info.id
+    }
+
+    fn info(&self) -> QueueInfo {
+        self.info
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
+    fn submit_batch_owned(
+        &mut self,
+        _requests: &mut OwnedRequestBatch,
+        _sink: &mut dyn SubmissionSink,
+    ) -> BatchSubmitResult {
+        BatchSubmitResult::new(0, BatchSubmitDisposition::QueueFull)
+    }
+
+    fn commit_submissions(&mut self) -> Result<(), BlkError> {
+        Ok(())
+    }
+
+    fn drain_completions(&mut self, _sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        Ok(())
+    }
+}
+
+struct SgRollbackController {
+    info: QueueInfo,
+    queue: Option<SgRollbackQueue>,
+}
+
+impl DriverGeneric for SgRollbackController {
+    fn name(&self) -> &str {
+        "sg-rollback"
+    }
+}
+
+impl BlockController for SgRollbackController {
+    fn device_info(&self) -> DeviceInfo {
+        self.info.device
+    }
+
+    fn max_io_queues(&self) -> usize {
+        1
+    }
+
+    fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        match event {
+            ControllerEvent::Start { .. } => Ok(ControllerUpdate::with_resources(
+                ControllerState::Ready,
+                vec![Box::new(self.queue.take().ok_or(BlkError::Io)?)],
+                Vec::new(),
+            )),
+            ControllerEvent::Shutdown | ControllerEvent::Watchdog { .. } => {
+                Ok(ControllerUpdate::state(ControllerState::Shutdown))
+            }
+            _ => Ok(ControllerUpdate::state(ControllerState::Ready)),
+        }
+    }
+}
+
+fn sg_rollback_queue_info() -> QueueInfo {
+    let mut limits = QueueLimits::simple(512, test_dma_info());
+    limits.dma = limits.dma.with_constraints(dma_api::DmaConstraints {
+        max_segment_size: Some(64 * 1024),
+        max_segments: Some(NonZeroUsize::new(4).unwrap()),
+        ..limits.dma.constraints()
+    });
+    limits.dma_length_alignment = 512;
+    limits.max_inflight = 4;
+    limits.max_submit_batch = 4;
+    limits.max_blocks_per_request = 256;
+    limits.max_segments = 4;
+    limits.supports_flush = true;
+    QueueInfo {
+        id: 0,
+        device: DeviceInfo::new(256, 512),
+        limits,
+    }
+}

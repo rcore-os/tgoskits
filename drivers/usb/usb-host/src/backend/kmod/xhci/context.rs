@@ -1,10 +1,124 @@
 use alloc::vec::Vec;
 
+use bytemuck::{Pod, Zeroable};
 use dma_api::{CoherentArray, CoherentBox, ContiguousArray, DmaDirection};
-use xhci::context::{Device32Byte, Device64Byte, Input32Byte, Input64Byte, InputHandler};
+use xhci::context::{
+    DeviceHandler, EndpointHandler, InputControlHandler, InputHandler, SlotHandler,
+};
 
 use super::SlotId;
 use crate::{err::*, osal::Kernel};
+
+const NUM_ENDPOINT_CONTEXTS: usize = 31;
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub(crate) struct RawContextEntry<const WORDS: usize>([u32; WORDS]);
+
+impl<const WORDS: usize> AsRef<[u32]> for RawContextEntry<WORDS> {
+    fn as_ref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl<const WORDS: usize> AsMut<[u32]> for RawContextEntry<WORDS> {
+    fn as_mut(&mut self) -> &mut [u32] {
+        &mut self.0
+    }
+}
+
+impl<const WORDS: usize> InputControlHandler for RawContextEntry<WORDS> {}
+impl<const WORDS: usize> SlotHandler for RawContextEntry<WORDS> {}
+impl<const WORDS: usize> EndpointHandler for RawContextEntry<WORDS> {}
+
+macro_rules! define_raw_contexts {
+    ($device:ident, $input:ident, $words:literal) => {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+        pub(crate) struct $device {
+            slot: RawContextEntry<$words>,
+            endpoints: [RawContextEntry<$words>; NUM_ENDPOINT_CONTEXTS],
+        }
+
+        impl DeviceHandler for $device {
+            fn slot(&self) -> &dyn SlotHandler {
+                &self.slot
+            }
+
+            fn slot_mut(&mut self) -> &mut dyn SlotHandler {
+                &mut self.slot
+            }
+
+            fn endpoint(&self, dci: usize) -> &dyn EndpointHandler {
+                assert_dci(dci);
+                &self.endpoints[dci - 1]
+            }
+
+            fn endpoint_mut(&mut self, dci: usize) -> &mut dyn EndpointHandler {
+                assert_dci(dci);
+                &mut self.endpoints[dci - 1]
+            }
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+        pub(crate) struct $input {
+            control: RawContextEntry<$words>,
+            device: $device,
+        }
+
+        impl InputHandler for $input {
+            fn control(&self) -> &dyn InputControlHandler {
+                &self.control
+            }
+
+            fn control_mut(&mut self) -> &mut dyn InputControlHandler {
+                &mut self.control
+            }
+
+            fn device(&self) -> &dyn DeviceHandler {
+                &self.device
+            }
+
+            fn device_mut(&mut self) -> &mut dyn DeviceHandler {
+                &mut self.device
+            }
+        }
+    };
+}
+
+define_raw_contexts!(RawDeviceContext32, RawInputContext32, 8);
+define_raw_contexts!(RawDeviceContext64, RawInputContext64, 16);
+
+const _: () = {
+    assert!(core::mem::size_of::<RawDeviceContext32>() == 1024);
+    assert!(core::mem::align_of::<RawDeviceContext32>() == 4);
+    assert!(core::mem::offset_of!(RawDeviceContext32, slot) == 0);
+    assert!(core::mem::offset_of!(RawDeviceContext32, endpoints) == 32);
+
+    assert!(core::mem::size_of::<RawDeviceContext64>() == 2048);
+    assert!(core::mem::align_of::<RawDeviceContext64>() == 4);
+    assert!(core::mem::offset_of!(RawDeviceContext64, slot) == 0);
+    assert!(core::mem::offset_of!(RawDeviceContext64, endpoints) == 64);
+
+    assert!(core::mem::size_of::<RawInputContext32>() == 1056);
+    assert!(core::mem::align_of::<RawInputContext32>() == 4);
+    assert!(core::mem::offset_of!(RawInputContext32, control) == 0);
+    assert!(core::mem::offset_of!(RawInputContext32, device) == 32);
+
+    assert!(core::mem::size_of::<RawInputContext64>() == 2112);
+    assert!(core::mem::align_of::<RawInputContext64>() == 4);
+    assert!(core::mem::offset_of!(RawInputContext64, control) == 0);
+    assert!(core::mem::offset_of!(RawInputContext64, device) == 64);
+};
+
+fn assert_dci(dci: usize) {
+    assert_ne!(
+        dci, 0,
+        "Call `DeviceHandler::slot` to get a handler of Slot Context."
+    );
+    assert!(dci <= NUM_ENDPOINT_CONTEXTS, "DCI must be less than 32.");
+}
 
 pub struct DeviceContextList {
     dcbaa: CoherentArray<u64>,
@@ -12,13 +126,13 @@ pub struct DeviceContextList {
 }
 
 pub(crate) struct Context32 {
-    out: CoherentBox<Device32Byte>,
-    input: CoherentBox<Input32Byte>,
+    out: CoherentBox<RawDeviceContext32>,
+    input: CoherentBox<RawInputContext32>,
 }
 
 pub(crate) struct Context64 {
-    out: CoherentBox<Device64Byte>,
-    input: CoherentBox<Input64Byte>,
+    out: CoherentBox<RawDeviceContext64>,
+    input: CoherentBox<RawInputContext64>,
 }
 pub(crate) enum ContextData {
     Context32(Context32),
@@ -46,12 +160,12 @@ impl ContextData {
     {
         match self {
             ContextData::Context32(ctx) => {
-                let mut input = Input32Byte::new_32byte();
+                let mut input = RawInputContext32::zeroed();
                 f(&mut input);
                 ctx.input.write_cpu(input);
             }
             ContextData::Context64(ctx) => {
-                let mut input = Input64Byte::new_64byte();
+                let mut input = RawInputContext64::zeroed();
                 f(&mut input);
                 ctx.input.write_cpu(input);
             }
@@ -169,5 +283,72 @@ impl ScratchpadBufferArray {
 
     pub fn bus_addr(&self) -> u64 {
         self.entries.dma_addr().as_u64()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xhci::context::{EndpointType, Input32Byte, Input64Byte, InputHandler};
+
+    use super::{RawInputContext32, RawInputContext64};
+
+    #[test]
+    fn xhci_raw_input_contexts_match_external_handler_encoding() {
+        let mut local32: RawInputContext32 = bytemuck::Zeroable::zeroed();
+        let mut ext32 = Input32Byte::new_32byte();
+        populate_sample_input(&mut local32);
+        populate_sample_input(&mut ext32);
+        assert_input_parity(&local32, &ext32);
+
+        let mut local64: RawInputContext64 = bytemuck::Zeroable::zeroed();
+        let mut ext64 = Input64Byte::new_64byte();
+        populate_sample_input(&mut local64);
+        populate_sample_input(&mut ext64);
+        assert_input_parity(&local64, &ext64);
+    }
+
+    fn populate_sample_input(input: &mut dyn InputHandler) {
+        let ctrl = input.control_mut();
+        ctrl.set_add_context_flag(0);
+        ctrl.set_add_context_flag(1);
+        ctrl.set_drop_context_flag(3);
+        ctrl.set_configuration_value(2);
+        ctrl.set_interface_number(1);
+        ctrl.set_alternate_setting(4);
+
+        let slot = input.device_mut().slot_mut();
+        slot.set_route_string(0x12345);
+        slot.set_speed(3);
+        slot.set_multi_tt();
+        slot.set_hub();
+        slot.set_context_entries(5);
+        slot.set_root_hub_port_number(2);
+        slot.set_number_of_ports(4);
+        slot.set_parent_hub_slot_id(1);
+        slot.set_parent_port_number(3);
+        slot.set_tt_think_time(2);
+
+        let ep = input.device_mut().endpoint_mut(3);
+        ep.set_interval(6);
+        ep.set_endpoint_type(EndpointType::BulkIn);
+        ep.set_max_packet_size(512);
+        ep.set_error_count(3);
+        ep.set_average_trb_length(1024);
+        ep.set_tr_dequeue_pointer(0x0012_3400);
+        ep.set_dequeue_cycle_state();
+    }
+
+    fn assert_input_parity(local: &dyn InputHandler, external: &dyn InputHandler) {
+        assert_eq!(local.control().as_ref(), external.control().as_ref());
+        assert_eq!(
+            local.device().slot().as_ref(),
+            external.device().slot().as_ref()
+        );
+        for dci in 1..=31 {
+            assert_eq!(
+                local.device().endpoint(dci).as_ref(),
+                external.device().endpoint(dci).as_ref()
+            );
+        }
     }
 }

@@ -50,8 +50,13 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         cmd
     });
 
-    let dev = Rtl8125::new(bar.start as u64, bar.count(), dma, axklib::mmio::op())
-        .map_err(|err| OnProbeError::other(alloc::format!("failed to create RTL8125: {err:?}")))?;
+    let dev = Rtl8125::new(
+        bar.start as u64,
+        bar.count(),
+        dma.clone(),
+        axklib::mmio::op(),
+    )
+    .map_err(|err| OnProbeError::other(alloc::format!("failed to create RTL8125: {err:?}")))?;
 
     let status = dev.status();
     if status.link_up() {
@@ -63,7 +68,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         );
     }
 
-    probe.register_net(DRIVER_NAME, dev, PciIrqRequirement::Required)?;
+    probe.register_net(DRIVER_NAME, dev, dma, PciIrqRequirement::Required)?;
     debug!("RTL8125 PCI network device registered at {address}");
     Ok(())
 }

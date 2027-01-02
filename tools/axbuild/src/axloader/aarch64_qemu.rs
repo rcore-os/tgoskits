@@ -18,9 +18,9 @@ use super::{
         build_preset, fresh_run_id, fresh_seed_hex, require_cmdline,
     },
     serial,
-    v7_client::{QEMU_202_WRITE_FAILURE_BOOT_ID, V7Client, sha256_hex},
+    v7_client::{QEMU_202_WRITE_FAILURE_BOOT_ID, V7Client},
 };
-use crate::context::WorkspaceContext;
+use crate::{context::WorkspaceContext, support::fingerprint::sha256_hex};
 
 const EXT4_HOSTNAME_CONTENT: &[u8] = b"axloader-qemu-ext4\n";
 const EXT4_IMAGE_SIZE: &str = "16M";

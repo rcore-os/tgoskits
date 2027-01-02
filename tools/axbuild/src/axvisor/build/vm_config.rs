@@ -6,10 +6,10 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use ostool::variables::{VariableScope, expand_path_variables};
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::AXVISOR_PLATFORM_DIR;
+use crate::support::fingerprint::sha256_hex;
 
 pub(super) fn resolve_vmconfigs(
     configured_paths: &[PathBuf],
@@ -148,8 +148,8 @@ fn install_resolved_config(
     output_dir: &Path,
     resolved: &str,
 ) -> anyhow::Result<PathBuf> {
-    let digest = Sha256::digest(source.as_os_str().as_encoded_bytes());
-    let output = output_dir.join(format!("{digest:x}.toml"));
+    let digest = sha256_hex(source.as_os_str().as_encoded_bytes());
+    let output = output_dir.join(format!("{digest}.toml"));
     if fs::read_to_string(&output).is_ok_and(|current| current == resolved) {
         return Ok(output);
     }

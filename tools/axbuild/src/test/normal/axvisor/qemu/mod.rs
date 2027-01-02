@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::Context;
 use ostool::{build::config::Cargo, run::qemu::QemuConfig};
-use sha2::Digest;
 
 use super::{
     AxvisorQemuCase,
@@ -24,6 +23,7 @@ use crate::{
     axvisor::{ArgsTestQemu, Axvisor, build, rootfs},
     context::{AxvisorCliArgs, ResolvedAxvisorRequest, SnapshotPersistence},
     execution::{case as test_case, qemu as test_qemu},
+    support::fingerprint::sha256_hex,
 };
 
 const VCPU_RUNTIME_ERROR: &str = r"VM\[\d+\] run VCpu\[\d+\] get error";
@@ -323,8 +323,8 @@ impl Axvisor {
                     self.app.target_dir(),
                 )
                 .await?;
-                let digest = sha2::Sha256::digest(std::fs::read(case_artifact.build_artifact)?);
-                println!("Axvisor kernel sha256={digest:x} case={case_name}");
+                let digest = sha256_hex(&std::fs::read(case_artifact.build_artifact)?);
+                println!("Axvisor kernel sha256={digest} case={case_name}");
                 self.run_qemu_case(
                     &case_request,
                     &build_group.cargo,

@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 
 use super::{
     Bindings, Catalog, arceos_c_test_suit_build_config_path, arceos_c_test_suit_qemu_config_path,
@@ -10,6 +9,7 @@ use super::{
 use crate::{
     arceos::{ArceOS, cbuild},
     context::{BuildCliArgs, SnapshotPersistence},
+    support::fingerprint::sha256_hex,
 };
 
 pub(crate) fn render_listing(
@@ -96,7 +96,7 @@ pub(crate) fn print_plan(
             )],
         );
         let identity = serde_json::json!({"arch":arch,"target":target,"build":build,"features":features,"cargo":cargo,"bindings":bindings.identity()});
-        runs.push(serde_json::json!({"batch":selection.id,"members":selection.members(),"features":features,"cargo_features":cargo.features,"cargo_environment":cargo.env,"runtime_checks":checks,"build_identity":format!("{:x}",Sha256::digest(serde_json::to_vec(&identity)?)),"generated_identity":bindings.identity(),"completion":selection.completion(),"build_config":build_path,"qemu_config":qemu_path,"build_configuration":build,"runtime_configuration":runtime,"host_fixtures":if runtime.get("host_http_server").is_some(){vec!["http-server"]}else{vec![]}}));
+        runs.push(serde_json::json!({"batch":selection.id,"members":selection.members(),"features":features,"cargo_features":cargo.features,"cargo_environment":cargo.env,"runtime_checks":checks,"build_identity":sha256_hex(&serde_json::to_vec(&identity)?),"generated_identity":bindings.identity(),"completion":selection.completion(),"build_config":build_path,"qemu_config":qemu_path,"build_configuration":build,"runtime_configuration":runtime,"host_fixtures":if runtime.get("host_http_server").is_some(){vec!["http-server"]}else{vec![]}}));
     }
     println!(
         "{}",

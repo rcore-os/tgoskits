@@ -6,12 +6,13 @@ use core::{
 };
 
 use uefi::{
-    Guid, Status,
+    Status,
     boot::{MemoryAttribute, MemoryDescriptor},
-    guid,
     table::cfg::ConfigTableEntry,
 };
 use uefi_raw::table::{
+    configuration::ConfigurationTable,
+    rt_properties::{RtPropertiesTable, RtSupported},
     runtime::{ResetType, RuntimeServices},
     system::SystemTable,
 };
@@ -99,34 +100,30 @@ pub(crate) unsafe fn reset_using_system_table(system: NonNull<SystemTable>, stat
     }
 }
 
-#[repr(C)]
-struct RuntimeProperties {
-    version: u16,
-    length: u16,
-    supported: u32,
-}
-
 /// # Safety
 /// Each matching EFI table must point to a readable header and the bytes
 /// described by its length field for the duration of this call.
 pub unsafe fn supports_virtual_address_map(
     tables: &[ConfigTableEntry],
 ) -> core::result::Result<bool, Status> {
-    const RT_PROPERTIES_GUID: Guid = guid!("eb66918a-7eef-402a-842e-931d21c38ae9");
-    const SET_VIRTUAL_ADDRESS_MAP: u32 = 0x0080;
-    let Some(table) = tables.iter().find(|table| table.guid == RT_PROPERTIES_GUID) else {
+    let Some(table) = tables
+        .iter()
+        .find(|table| table.guid == ConfigurationTable::RT_PROPERTIES_GUID)
+    else {
         return Ok(true);
     };
-    let ptr = table.address.cast::<RuntimeProperties>();
+    let ptr = table.address.cast::<RtPropertiesTable>();
     if ptr.is_null() || !ptr.is_aligned() {
         return Err(Status::COMPROMISED_DATA);
     }
     // SAFETY: the caller provides the header. Read the mask only after verifying its length.
     let (version, length) = unsafe { ((*ptr).version, (*ptr).length) };
-    if version != 1 || usize::from(length) != size_of::<RuntimeProperties>() {
+    if version != RtPropertiesTable::VERSION
+        || usize::from(length) != size_of::<RtPropertiesTable>()
+    {
         return Err(Status::COMPROMISED_DATA);
     }
-    Ok(unsafe { (*ptr).supported } & SET_VIRTUAL_ADDRESS_MAP != 0)
+    Ok(unsafe { (*ptr).runtime_services_supported }.contains(RtSupported::SET_VIRTUAL_ADDRESS_MAP))
 }
 
 /// Compacts descriptors marked EFI_MEMORY_RUNTIME in place, retaining each
@@ -178,5 +175,10 @@ pub unsafe fn reset(
         (bytes.len(), bytes.as_ptr())
     });
     // SAFETY: the input slice is live and the caller owns the firmware context.
-    unsafe { (table.reset_system)(kind, status, size, pointer) }
+    unsafe { (table.reset_system)(kind, status, size, pointer) };
+    // Unsupported runtime resets may return after ExitBootServices. Never
+    // resume a failed handoff or release resources still owned by firmware.
+    loop {
+        core::hint::spin_loop();
+    }
 }

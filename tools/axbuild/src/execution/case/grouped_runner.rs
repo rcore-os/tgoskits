@@ -95,8 +95,5 @@ fn grouped_command_label(command: &str) -> String {
     hasher.update(trimmed.len().to_le_bytes());
     hasher.update(trimmed.as_bytes());
     let digest = hasher.finalize();
-    format!(
-        "inline-command:{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    )
+    format!("inline-command:{}", hex::encode(&digest[..4]))
 }

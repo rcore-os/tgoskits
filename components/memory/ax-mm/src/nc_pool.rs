@@ -459,7 +459,34 @@ fn allocate_exact(request: PageRequest) -> MmResult<NonCacheableAllocation> {
         .allocate_pages(request.with_usage(ax_alloc::UsageKind::NonCacheable))
         .map_err(map_alloc_error)?;
     let segment = contiguous(&pages)?;
-    dedicated(pages, segment, usage)
+    // SAFETY: this call is the only owner of the pages and has published nothing from
+    // them. The proof that no other agent can reach their frames is the caller's,
+    // stated once in `allocate`, and it covers the whole converted run.
+    let Some(owner) =
+        exact_conversion_candidate(unsafe { NonCacheablePages::convert_with_status(pages) })?
+    else {
+        // On a multi-page-leaf direct map, a sub-leaf fallback page cannot be
+        // converted without touching neighbouring frames. Report `NoMemory` so
+        // callers iterating direct DMA windows continue to the next window.
+        return Err(MmError::NoMemory);
+    };
+    account_logical_run(usage, segment.page_count);
+    Ok(NonCacheableAllocation {
+        segment,
+        backing: Backing::Dedicated { owner, usage },
+    })
+}
+
+/// Maps a sub-leaf exact fallback miss to `Ok(None)` so multi-window direct DMA
+/// searches can move on, while keeping quarantine and real state errors fatal.
+fn exact_conversion_candidate(
+    result: Result<NonCacheablePages, ConversionError>,
+) -> MmResult<Option<NonCacheablePages>> {
+    match result {
+        Ok(owner) => Ok(Some(owner)),
+        Err(ConversionError::NotWholeLeaf) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The one contiguous segment of `pages`, or the state error that names the request.
@@ -958,6 +985,64 @@ mod tests {
             },
             request,
         )
+    }
+
+    #[test]
+    fn sub_leaf_exact_conversion_allows_candidate_fallback() {
+        use ConversionError::{NotWholeLeaf, Quarantined, Restored};
+
+        assert!(matches!(
+            exact_conversion_candidate(Err(NotWholeLeaf)),
+            Ok(None)
+        ));
+        assert_eq!(
+            exact_conversion_candidate(Err(Quarantined)).unwrap_err(),
+            MmError::BadState("direct-map attribute switch for DMA pages is unconfirmed")
+        );
+        for error in [MmError::Unsupported, MmError::BadState("invalid root")] {
+            assert_eq!(
+                exact_conversion_candidate(Err(Restored(error))).unwrap_err(),
+                error
+            );
+        }
+
+        // Mimic SharedBuffer::allocate_for_device iterating two direct windows:
+        // a sub-leaf window returning NotWholeLeaf (-> NoMemory) lets the search
+        // advance to the second window instead of aborting with BadState.
+        let first = PageRequest::contiguous(nz(1), UsageKind::Dma).within(PhysAddrRange::new(
+            PhysAddr::from_usize(0x10_0000),
+            PhysAddr::from_usize(0x18_0000),
+        ));
+        let second = PageRequest::contiguous(nz(1), UsageKind::Dma).within(PhysAddrRange::new(
+            PhysAddr::from_usize(0x20_0000),
+            PhysAddr::from_usize(0x40_0000),
+        ));
+        let windows = [first, second];
+        let mut tried = Vec::new();
+        let chosen = ax_alloc::allocate_from_candidates(
+            || windows.iter().copied(),
+            |request| {
+                tried.push(request);
+                let outcome = if request.placement == first.placement {
+                    match exact_conversion_candidate(Err(NotWholeLeaf)) {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => Err(MmError::NoMemory),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(())
+                };
+                match outcome {
+                    Ok(()) => Some(Ok(request)),
+                    Err(MmError::NoMemory) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            },
+        );
+        assert_eq!(chosen.unwrap().unwrap().placement, second.placement);
+        assert_eq!(tried.len(), 2);
+        assert_eq!(tried[0].placement, first.placement);
+        assert_eq!(tried[1].placement, second.placement);
     }
 
     #[test]

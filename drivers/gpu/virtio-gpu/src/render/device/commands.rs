@@ -3,11 +3,10 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use dma_api::{DmaDirection, DmaMapping};
-use virtio_drivers::transport::Transport;
 
 use super::{
     GuestAccess, ReclaimedResource, Resource, ResourceKind, ResourceTeardownRequest,
-    VirtIoGpuDevice, map_error, scanout_format,
+    VirtIoGpuDevice, scanout_format,
 };
 use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
@@ -18,13 +17,13 @@ use crate::{
     },
 };
 
-impl<T: Transport + Send + 'static> DriverGeneric for VirtIoGpuDevice<T> {
+impl DriverGeneric for VirtIoGpuDevice {
     fn name(&self) -> &str {
         &self.identity.device_name
     }
 }
 
-impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
+impl RenderDevice for VirtIoGpuDevice {
     fn identity(&self) -> GpuIdentity {
         self.identity.clone()
     }
@@ -72,25 +71,22 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
-            return Err(map_error(error));
+            return Err(self.command_error(error));
         }
         // SAFETY: The mapping stays live through confirmed cleanup or moves
         // into the table. ATTACH does not read the bytes; subsequent fenced
         // uploads hold their own read leases.
-        if let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, &entries) } {
-            self.cleanup_failed_create(id);
-            return Err(map_error(error));
-        }
-        self.resources.insert(
-            handle.id().get(),
+        let attach = unsafe { self.raw.resource_attach_backing_segments(id, &entries) };
+        self.finish_attach(
+            handle,
             Resource {
                 id,
                 backing: Some(backing),
                 kind: ResourceKind::TwoD(desc),
                 attached: true,
             },
-        );
-        Ok(handle)
+            attach,
+        )
     }
 
     fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<DmaMapping>, GpuError> {
@@ -116,11 +112,15 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 
     fn service_retirements(&mut self) -> bool {
-        if self.teardowns.is_empty() {
-            return false;
-        }
-        if self.transactions.is_none() && self.service_resource_teardowns().is_err() {
-            return true;
+        if self.transactions.is_none() {
+            if self.lost && !self.raw.is_reset() {
+                // An ambiguous command can stop this owner without creating
+                // a retirement job. Ask the worker to keep checking readback.
+                return self.try_stop_dma().is_err();
+            }
+            if self.service_resource_teardowns().is_err() {
+                return true;
+            }
         }
         self.resource_teardown_deadline_ns().is_some()
     }
@@ -159,7 +159,9 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 
     fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
-        self.irq_endpoint.take()
+        self.irq_endpoint
+            .take()
+            .map(|endpoint| Box::new(endpoint) as Box<dyn GpuIrqEndpoint>)
     }
 
     fn service_pending(&mut self) -> Result<(), GpuError> {
@@ -174,7 +176,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         self.pump_render_completions()?;
         if self.transactions.is_none() {
             // The display service owns configuration interrupts once selected.
-            self.raw.ack_interrupt();
+            self.raw.take_display_change();
         }
         Ok(())
     }
@@ -184,7 +186,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
+impl VirtGpuRender for VirtIoGpuDevice {
     fn command_resource_id(&self, resource: BufferHandle) -> Result<u32, GpuError> {
         self.resource_id(resource)
     }
@@ -198,7 +200,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         let (id, handle) = self.alloc_context()?;
         self.raw
             .ctx_create(id, name, context_init)
-            .map_err(map_error)?;
+            .map_err(|error| self.command_error(error))?;
         self.contexts.insert(handle.id().get(), id);
         Ok(handle)
     }
@@ -224,10 +226,9 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
                 Err(Error::QueueBusy) => return Err(GpuError::Busy),
                 Err(_) => {
                     // The teardown is ambiguous; the host may still use the
-                    // attached resources. Stop DMA before their backing can be
-                    // released by a closing file.
-                    self.mark_lost();
-                    return Err(GpuError::DeviceLost);
+                    // attached resources. Do not report stop proof before
+                    // reset, even when the closing file is waiting for it.
+                    return Err(self.mark_lost());
                 }
             }
             self.attachments.remove(&(owner, key));
@@ -236,8 +237,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             Ok(()) => {}
             Err(Error::QueueBusy) => return Err(GpuError::Busy),
             Err(_) => {
-                self.mark_lost();
-                return Err(GpuError::DeviceLost);
+                return Err(self.mark_lost());
             }
         }
         // Deliver the teardown batch and drain: a closing file releases the
@@ -280,28 +280,26 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
-            return Err(map_error(error));
+            return Err(self.command_error(error));
         }
-        if let Some((_, entries)) = &prepared
+        let attach = if let Some((_, entries)) = &prepared {
             // SAFETY: The mapping remains live through attach and rollback
             // or moves into the table. Commands that access it are leased
             // before publication.
-            && let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, entries) }
-        {
-            self.cleanup_failed_create(id);
-            return Err(map_error(error));
-        }
-        let attached = prepared.is_some();
-        self.resources.insert(
-            handle.id().get(),
+            unsafe { self.raw.resource_attach_backing_segments(id, entries) }
+        } else {
+            Ok(())
+        };
+        self.finish_attach(
+            handle,
             Resource {
                 id,
+                attached: prepared.is_some(),
                 backing: prepared.map(|(backing, _)| backing),
                 kind: ResourceKind::ThreeD(desc),
-                attached,
             },
-        );
-        Ok(handle)
+            attach,
+        )
     }
 
     fn create_blob(
@@ -414,22 +412,11 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
                     // SAFETY: CREATE_BLOB was not published.
                     unsafe { self.retire_render_access(&access) };
                 }
-                Err(map_error(error))
+                Err(self.command_error(error))
             }
-            Err(_) => {
-                // An unfenced UNREF used entry cannot prove that DMA has
-                // stopped. Native service owns reset and retains the backing
-                // until it confirms stop, even when no IRQ arrives.
-                if self.transactions.is_some() {
-                    self.lost = true;
-                } else {
-                    // Legacy GEM teardown treats DeviceLost as stop proof.
-                    // Until that path is removed, wait for confirmed reset
-                    // before returning it, including on a stalled device.
-                    self.mark_lost();
-                }
-                Err(GpuError::DeviceLost)
-            }
+            // An ambiguous CREATE has already taken ownership of backing.
+            // A bounded reset attempt must not return it without stop proof.
+            Err(_) => Err(self.mark_lost()),
         }
     }
 
@@ -469,7 +456,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         }
         self.raw
             .ctx_attach_resource(ctx_id, resource_id)
-            .map_err(map_error)?;
+            .map_err(|error| self.command_error(error))?;
         self.attachments.insert(pair);
         Ok(())
     }
@@ -490,7 +477,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         self.reap_render_completions();
         // On rejection or an ambiguous completion keep the attachment in
         // the next submit's access set (or leave the broken queue closed).
-        result.map_err(map_error)?;
+        result.map_err(|error| self.command_error(error))?;
         self.attachments.remove(&pair);
         Ok(())
     }
@@ -531,7 +518,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         self.ensure_ready()?;
         let result = self.raw.wait_fence(fence);
         self.reap_render_completions();
-        result.map_err(map_error)
+        result.map_err(|error| self.command_error(error))
     }
 
     fn fence_completed(&mut self, fence: u64) -> Result<bool, GpuError> {
@@ -550,7 +537,10 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
 
     fn capset_info(&mut self, index: u32) -> Result<CapsetInfo, GpuError> {
         self.ensure_ready()?;
-        let info = self.raw.get_capset_info(index).map_err(map_error)?;
+        let info = self
+            .raw
+            .get_capset_info(index)
+            .map_err(|error| self.command_error(error))?;
         Ok(CapsetInfo {
             id: info.capset_id,
             max_version: info.max_version,
@@ -560,7 +550,9 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
 
     fn capset(&mut self, id: u32, version: u32, size: u32) -> Result<Vec<u8>, GpuError> {
         self.ensure_ready()?;
-        self.raw.get_capset(id, version, size).map_err(map_error)
+        self.raw
+            .get_capset(id, version, size)
+            .map_err(|error| self.command_error(error))
     }
 
     fn submit_ring(
@@ -576,7 +568,9 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn map_blob(&mut self, resource: BufferHandle, offset: u64) -> Result<u32, GpuError> {
         self.ensure_ready()?;
         let resource_id = self.resource_id(resource)?;
-        self.raw.map_blob(resource_id, offset).map_err(map_error)
+        self.raw
+            .map_blob(resource_id, offset)
+            .map_err(|error| self.command_error(error))
     }
 
     fn host_memory_region(&self) -> Option<HostMemoryRegion> {
@@ -591,11 +585,29 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     }
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
+impl VirtIoGpuDevice {
+    fn finish_attach(
+        &mut self,
+        handle: BufferHandle,
+        resource: Resource,
+        attach: Result<(), Error>,
+    ) -> Result<BufferHandle, GpuError> {
+        if let Err(error) = attach {
+            if !self.cleanup_failed_create(resource.id) {
+                // No handle was returned, but the host may still have the
+                // addresses. Keep the owner available for retry or isolation.
+                self.resources.insert(handle.id().get(), resource);
+            }
+            return Err(self.command_error(error));
+        }
+        self.resources.insert(handle.id().get(), resource);
+        Ok(handle)
+    }
+
     fn pump_render_completions(&mut self) -> Result<(), GpuError> {
         let result = self.raw.pump_completions();
         self.reap_render_completions();
-        result.map_err(map_error)
+        result.map_err(|error| self.command_error(error))
     }
 
     fn transfer_command(&self, transfer: Transfer3d) -> Result<crate::Transfer3d, GpuError> {

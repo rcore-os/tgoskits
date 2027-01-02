@@ -12,7 +12,6 @@ keywords = ["sg2002", "cvitek", "tpu", "ion"]
 [dependencies]
 ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-memory-addr = { workspace = true }
-axklib.workspace = true
 dma-api.workspace = true
 bytemuck = { workspace = true, features = [
     "derive",

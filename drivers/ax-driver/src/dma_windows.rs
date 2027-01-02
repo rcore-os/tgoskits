@@ -118,17 +118,7 @@ use alloc::{format, vec::Vec};
 use core::num::NonZeroU64;
 
 use dma_api::{DirectWindow, DirectWindows, DmaAddr, DmaPhysAddr};
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 use fdt_edit::PciSpace;
 use rdrive::probe::{
     OnProbeError,
@@ -155,45 +145,15 @@ const MAX_SUPPORTED_CELLS: u32 = 2;
 ///
 /// The declared `#address-cells` of such a node never changes this width, so the
 /// same count is used for every tagged entry.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_ADDRESS_CELLS: u32 = 3;
 
 /// Size cells a PCI bus always uses, as `of_bus_pci_count_cells` reports.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_SIZE_CELLS: u32 = 2;
 
 /// Tag bits that carry the PCI space class (`ss` of `npt000ss`).
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_SPACE_CLASS_MASK: u32 = 0x0300_0000;
 
 /// Tag bits that state a firmware relocation or aliasing of the entry.
@@ -201,46 +161,16 @@ const PCI_SPACE_CLASS_MASK: u32 = 0x0300_0000;
 /// `of_bus_pci_get_flags` never reads them, and no source this resolver relies on
 /// pins their meaning, so a declaration that sets one is refused instead of being
 /// read as a fixed mapping.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_UNINTERPRETED_MASK: u32 = 0xa000_0000;
 
 /// Tag bits the PCI bus binding reserves, which a declaration must leave zero.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_RESERVED_MASK: u32 = 0x1c00_0000;
 
 /// Tag bits that select a bus, device, function and register instead of naming an
 /// address inside the bus.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 const PCI_SELECTOR_MASK: u32 = 0x00ff_ffff;
 
 /// One `(child, parent, length)` entry of a bus `dma-ranges` property.
@@ -271,17 +201,7 @@ impl DmaRange {
 }
 
 /// One PCI bus address a tagged `dma-ranges` entry declares.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 struct PciTaggedAddress {
     /// Space class the tag declares, which fixes the width of the address.
     space: PciSpace,
@@ -289,17 +209,7 @@ struct PciTaggedAddress {
     address: u64,
 }
 
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 impl PciTaggedAddress {
     /// Decodes the tagged child address of one PCI `dma-ranges` entry.
     ///
@@ -395,17 +305,7 @@ struct WindowFragment {
 /// the requester, because that is the only place where a `dma-ranges` entry
 /// describes the requester's own DMA addresses instead of a bridge's view of a
 /// downstream bus.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 struct TaggedBus<'a> {
     /// The bus itself, carried for diagnostics.
     node: NodeType<'a>,
@@ -441,6 +341,35 @@ impl<'a> TranslationStep<'a> {
     }
 }
 
+/// Outcome of reading non-PCI `dma-ranges` declarations along a requester's chain.
+///
+/// Distinguishes non-empty translation windows, an explicit empty `dma-ranges;`
+/// (identity pass-through with no declared RAM bounds), and complete absence
+/// (not a declaration).
+#[derive(Debug)]
+pub(crate) enum FdtDmaRanges {
+    /// At least one ancestor declared non-empty `dma-ranges`.
+    Windows(DirectWindows),
+    /// At least one crossed bus declared an empty `dma-ranges;` and none
+    /// declared non-empty windows.
+    Empty,
+    /// Neither the requester nor any crossed bus declared `dma-ranges`.
+    Missing,
+}
+
+/// Resolves the non-PCI `dma-ranges` state for one explicit requester node.
+pub(crate) fn fdt_dma_ranges<'a>(
+    requester: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<FdtDmaRanges, OnProbeError> {
+    let (steps, saw_empty) = declared_translation_steps(requester, by_phandle)?;
+    match windows_from_steps(requester, &steps)? {
+        Some(windows) => Ok(FdtDmaRanges::Windows(windows)),
+        None if saw_empty => Ok(FdtDmaRanges::Empty),
+        None => Ok(FdtDmaRanges::Missing),
+    }
+}
+
 /// Resolves the direct DMA windows one FDT device may use.
 ///
 /// The result is built from the non-empty `dma-ranges` declarations of the
@@ -453,11 +382,10 @@ impl<'a> TranslationStep<'a> {
 pub(crate) fn dma_windows_from_fdt(
     info: &FdtInfo<'_>,
 ) -> Result<Option<DirectWindows>, OnProbeError> {
-    let by_phandle = |phandle| info.get_by_phandle(phandle);
-    windows_from_steps(
-        info.node,
-        &declared_translation_steps(info.node, &by_phandle)?,
-    )
+    match fdt_dma_ranges(info.node, &|phandle| info.get_by_phandle(phandle))? {
+        FdtDmaRanges::Windows(windows) => Ok(Some(windows)),
+        FdtDmaRanges::Empty | FdtDmaRanges::Missing => Ok(None),
+    }
 }
 
 /// Reads the tagged PCI root window set of one requester.
@@ -468,23 +396,31 @@ pub(crate) fn dma_windows_from_fdt(
 /// window set is only ever returned for the firmware view of the same requester and
 /// the same root; the module documentation lists the shape it requires and the tag
 /// bits it refuses.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 pub(crate) fn endpoint_dma_windows<'a>(
     requester: NodeType<'a>,
     root: NodeId,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<Option<DirectWindows>, OnProbeError> {
     windows_from_steps(requester, &tagged_root_steps(requester, root, by_phandle)?)
+}
+
+/// Reads the tagged PCI root window set directly from the enumerating root
+/// controller node, including for endpoints without an independent device tree
+/// node or endpoints enumerated behind PCI-to-PCI bridges.
+#[cfg(any(test, pci_dma))]
+pub(crate) fn root_dma_windows<'a>(
+    root: NodeType<'a>,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Option<DirectWindows>, OnProbeError> {
+    if !is_tagged_pci_bus(root) {
+        return Err(OnProbeError::other(format!(
+            "[{}] is not a tagged PCI bus, so its dma-ranges cannot be read as PCI root windows",
+            root.path()
+        )));
+    }
+    let steps = collect_tagged_steps(root, root.id(), false, by_phandle)?;
+    windows_from_steps(root, &steps)
 }
 
 /// Composes one crossed-step chain into the window set of its requester.
@@ -514,14 +450,14 @@ fn windows_from_steps(
 /// tagged PCI bus is never an identity link: a window it declares cannot be read
 /// as plain cells, and a hop that declares none proves nothing about how its
 /// clients reach the CPU.
-#[cfg(any(test, feature = "virtio-blk", feature = "virtio-net"))]
 fn declared_translation_steps<'a>(
     requester: NodeType<'a>,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
-) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
+) -> Result<(Vec<TranslationStep<'a>>, bool), OnProbeError> {
     let mut steps = Vec::new();
     let mut visited: Vec<NodeId> = Vec::new();
     let mut tagged_pci_hop: Option<NodeType<'a>> = None;
+    let mut saw_empty = false;
     let mut node = requester;
     loop {
         if visited.contains(&node.id()) {
@@ -534,10 +470,8 @@ fn declared_translation_steps<'a>(
         visited.push(node.id());
 
         let dma_parent = next_dma_parent(by_phandle, node);
-        let declared = node
-            .as_node()
-            .get_property("dma-ranges")
-            .filter(|property| !property.data.is_empty());
+        let property = node.as_node().get_property("dma-ranges");
+        let declared = property.filter(|property| !property.data.is_empty());
         let tagged = is_tagged_pci_bus(node);
         if let Some(property) = declared {
             if tagged {
@@ -556,9 +490,12 @@ fn declared_translation_steps<'a>(
             // The root is not a link: it owns no child address space.
             tagged_pci_hop = Some(node);
         } else if !tagged && node.id() != requester.id() && node.parent().is_some() {
-            // Every other crossed bus is an identity step. The device node is
-            // not one: its cells describe its children, not its own address
-            // space, and the root has no parent side.
+            // Distinguish an explicit empty `dma-ranges;` (identity link) from
+            // an omitted property while keeping both as identity hops when an
+            // ancestor supplies a real translation layer.
+            if property.is_some() {
+                saw_empty = true;
+            }
             steps.push(TranslationStep::Identity { node, dma_parent });
         }
 
@@ -577,7 +514,7 @@ fn declared_translation_steps<'a>(
             hop.path()
         )));
     }
-    Ok(steps)
+    Ok((steps, saw_empty))
 }
 
 /// Collects the steps of one requester under a tagged PCI root.
@@ -588,26 +525,26 @@ fn declared_translation_steps<'a>(
 /// it, and every width on the chain is declared. A tagged bus that declares no
 /// window still contributes nothing, so a chain without a declared window reports
 /// `None` just like the numeric entry.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 fn tagged_root_steps<'a>(
     requester: NodeType<'a>,
     root: NodeId,
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
 ) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
+    collect_tagged_steps(requester, root, true, by_phandle)
+}
+
+#[cfg(any(test, pci_dma))]
+fn collect_tagged_steps<'a>(
+    start: NodeType<'a>,
+    expected_root: NodeId,
+    require_direct_child: bool,
+    by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
+) -> Result<Vec<TranslationStep<'a>>, OnProbeError> {
     let mut steps: Vec<TranslationStep<'a>> = Vec::new();
     let mut visited: Vec<NodeId> = Vec::new();
     let mut tagged_bus: Option<TaggedBus<'a>> = None;
-    let mut node = requester;
+    let mut node = start;
     loop {
         if visited.contains(&node.id()) {
             return Err(OnProbeError::other(format!(
@@ -628,7 +565,7 @@ fn tagged_root_steps<'a>(
                 return Err(OnProbeError::other(format!(
                     "[{}] crosses two tagged PCI buses ({} and {}), and PCI-to-PCI bridge \
                      translation is not part of a dma-ranges chain",
-                    requester.path(),
+                    start.path(),
                     previous.node.path(),
                     node.path(),
                 )));
@@ -636,22 +573,22 @@ fn tagged_root_steps<'a>(
             // Only a root bus that directly parents the requester can describe
             // its DMA addresses: a bus deeper in a PCI hierarchy would need the
             // bridge translation this reader does not model.
-            if requester.parent().map(|parent| parent.id()) != Some(node.id()) {
+            if require_direct_child && start.parent().map(|parent| parent.id()) != Some(node.id()) {
                 return Err(OnProbeError::other(format!(
                     "[{}] reaches the tagged PCI bus {} through another bus, but only a PCI root \
                      that directly parents the requester describes its DMA addresses",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
             // The chain has to cross the very controller that enumerated this
             // requester, so a second root with an equal-looking window cannot
             // stand in for it.
-            if node.id() != root {
+            if node.id() != expected_root {
                 return Err(OnProbeError::other(format!(
                     "[{}] is parented by the tagged PCI bus {}, which is not the controller that \
                      enumerated it",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
@@ -662,7 +599,7 @@ fn tagged_root_steps<'a>(
                 return Err(OnProbeError::other(format!(
                     "[{}] declares its own dma-ranges below the tagged PCI root {}, whose child \
                      side would then have to live inside the PCI address space",
-                    requester.path(),
+                    start.path(),
                     node.path(),
                 )));
             }
@@ -683,7 +620,7 @@ fn tagged_root_steps<'a>(
                 dma_parent,
                 &property.data,
             )?));
-        } else if node.id() != requester.id() && node.parent().is_some() {
+        } else if node.id() != start.id() && node.parent().is_some() {
             steps.push(TranslationStep::Identity { node, dma_parent });
         }
 
@@ -700,7 +637,7 @@ fn tagged_root_steps<'a>(
         return Err(OnProbeError::other(format!(
             "[{}] numeric dma-ranges cannot be described across the tagged PCI bus {}, which \
              declares no window of its own",
-            requester.path(),
+            start.path(),
             tagged.node.path(),
         )));
     }
@@ -715,17 +652,7 @@ fn tagged_root_steps<'a>(
 /// absent property. The two readings differ, so a tagged chain that leaves a width
 /// implicit is refused instead of being resolved under the weaker rule. The tagged
 /// bus itself is exempt, because `of_bus_pci_count_cells` fixes its widths.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 fn require_declared_chain_widths<'a>(
     steps: &[TranslationStep<'a>],
     by_phandle: &dyn Fn(Phandle) -> Option<NodeType<'a>>,
@@ -754,17 +681,7 @@ fn require_declared_chain_widths<'a>(
 }
 
 /// Requires one cell-width property to be declared instead of defaulted.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 fn require_declared_width(node: NodeType<'_>, property: &str) -> Result<(), OnProbeError> {
     if node.as_node().get_property(property).is_none() {
         return Err(OnProbeError::other(format!(
@@ -856,17 +773,7 @@ fn parse_translation_layer<'a>(
 /// `of_bus_pci_count_cells` forces the widths of such a bus, so the declared
 /// widths are only checked against them, and every child address is read through
 /// [`PciTaggedAddress`] instead of being treated as plain cells.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 fn parse_pci_translation_layer<'a>(
     node: NodeType<'a>,
     dma_parent: Option<NodeType<'a>>,
@@ -983,17 +890,7 @@ fn validated_layer<'a>(
 /// A declaration that disagrees is refused instead of ignored: reading the
 /// property with the declared width would misread every entry. An absent
 /// declaration is accepted, because the bus type already fixes the width.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(any(test, pci_dma))]
 fn require_pci_cell_width(
     path: &str,
     node: NodeType<'_>,
@@ -1620,5 +1517,37 @@ mod tests {
             "which is not the controller that enumerated it",
         );
         assert!(windows(&fdt, requester, bus).unwrap().is_some());
+    }
+
+    #[test]
+    fn root_dma_windows_reads_tagged_root_without_child_node() {
+        let mut fdt = Fdt::new();
+        let (bus, _) = tagged_root(
+            &mut fdt,
+            "pci-nodeless-root",
+            &[0x0200_0000, 0, 0x8000_0000, 0, 0x4000_0000, 0, 0x2000_0000],
+        );
+        let root = fdt.all_nodes().find(|node| node.id() == bus).unwrap();
+        let resolved = super::root_dma_windows(root, &|_| None)
+            .unwrap()
+            .expect("tagged root declares a window");
+        let facts: Vec<_> = resolved
+            .windows()
+            .iter()
+            .map(|window| {
+                (
+                    window.dma_start().as_u64(),
+                    window.phys_start().as_u64(),
+                    window.len().get(),
+                )
+            })
+            .collect();
+        assert_eq!(facts, [(0x8000_0000, 0x4000_0000, 0x2000_0000)]);
+
+        let untagged = fdt
+            .all_nodes()
+            .find(|node| node.id() == fdt.root_id())
+            .unwrap();
+        assert!(super::root_dma_windows(untagged, &|_| None).is_err());
     }
 }

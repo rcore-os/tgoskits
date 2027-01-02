@@ -509,14 +509,11 @@ AP/STA confirmation 已由同一 owner executor 中的 command/RX 有限状态�
 ### 14.1 virtio-net
 
 - 只有 `QUEUE_INTERRUPT` 才返回 `Schedule`；configuration-only 或空 status 为 `Spurious`。
-- IRQ 无法进入 transport gate 时设置 deferred probe 位并返回 `ProbeDeferred`，不得自旋。
-- task poll 期间关闭 virtqueue callback；`rearm_and_check()` 开启 callback 后立即检查 used ring 和 deferred transport status。
-- 锁定的 `virtio-drivers 0.13.0` 中，`poll_receive()`/`poll_transmit()` 只调用
-  `VirtQueue::peek_used()`，不会推进 `last_used_idx` 或释放 descriptor；它们只用于
-  rearm 窗口的非消费 pending 检查。只有 queue reclaim 调用
-  `receive_complete()`/`transmit_complete()` 后，`pop_used()` 才消费 completion 并归还
-  inflight token。
-- transport ACK、queue used-ring 检查与 callback rearm 全在 group owner CPU。
+- 硬中断端点独占确认寄存器，不需要借用设备控制端点，也不等待队列锁。
+- 轮询期间关闭队列通知；`rearm_and_check()` 重新使能后立即复查队列进度和已发布的中断状态。
+- `ax-virtio-queue` 的非消费检查不推进已用索引、不释放描述符。只有队列所有者
+  校验完成项并回收描述符链后，才能归还对应的在途缓冲区。
+- 中断确认、队列完成检查与重新使能在同一轮询组的所有者 CPU 上执行。
 
 ### 14.2 E1000
 

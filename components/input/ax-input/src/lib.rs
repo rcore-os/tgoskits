@@ -15,9 +15,10 @@ use core::mem;
 
 use ax_lazyinit::LazyInit;
 use ax_task::sync::RawSpinLock;
-pub use device::{ErasedInputDevice, InputDevice, InputError, InputIrqEvent, InputResult};
+pub use device::{ErasedInputDevice, InputDevice, InputError, InputResult};
 pub use event::{AbsInfo, Event, EventType};
 pub use id::InputDeviceId;
+pub use rdif_input::{Event as InputIrqEvent, HardIrqHandler as InputIrqHandler};
 
 static DEVICES: LazyInit<RawSpinLock<Vec<ErasedInputDevice>>> = LazyInit::new();
 

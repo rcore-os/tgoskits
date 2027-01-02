@@ -10,6 +10,7 @@ repository.workspace = true
 version = "0.1.0"
 
 [dependencies]
+bytemuck = { workspace = true, features = ["derive"], optional = true }
 dma-api.workspace = true
 mmio-api.workspace = true
 thiserror.workspace = true
@@ -20,4 +21,4 @@ configurations = [{ name = "x86_64-none", target = "x86_64-unknown-none", featur
 
 [features]
 default = ["rdif"]
-rdif = ["dep:rdif-audio"]
+rdif = ["dep:rdif-audio", "dep:bytemuck"]
