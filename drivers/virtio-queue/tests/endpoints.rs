@@ -20,8 +20,8 @@ use ax_virtio_transport::{
     QueueAddresses, Registers, Result, VERSION_1,
 };
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency, DmaConstraints,
-    DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
+    DeviceDma, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaStreaming,
 };
 
 #[test]
@@ -74,13 +74,17 @@ fn queue_endpoints_preserve_selection_publication_and_completion_ownership() {
     other_ring.notify();
     assert_eq!(state.lock().unwrap().notifications, vec![0, 1]);
 
-    let first = state.lock().unwrap().addresses[0].unwrap();
-    let other = state.lock().unwrap().addresses[1].unwrap();
+    let (used, other_used) = {
+        let state = state.lock().unwrap();
+        (
+            host_dma_ptr(state.programmed_queue(0).device),
+            host_dma_ptr(state.programmed_queue(1).device),
+        )
+    };
     // SAFETY: these addresses are the CPU-identical host DMA allocations
     // programmed above. The fixture is the sole device-side writer and every
     // offset is inside the four-slot used area; no access is concurrent.
     unsafe {
-        let used = first.device.as_u64() as usize as *mut u8;
         used.add(USED_RING)
             .cast::<u32>()
             .write_volatile(u32::from(token).to_le());
@@ -97,7 +101,6 @@ fn queue_endpoints_preserve_selection_publication_and_completion_ownership() {
     // SAFETY: restore a valid publication in this synchronous fixture, then
     // publish a foreign head and an oversized length at the same used slot.
     unsafe {
-        let used = first.device.as_u64() as usize as *mut u8;
         used.add(USED_IDX)
             .cast::<u16>()
             .write_volatile(1u16.to_le());
@@ -108,7 +111,6 @@ fn queue_endpoints_preserve_selection_publication_and_completion_ownership() {
     assert_eq!(ring.reclaim(token, Some(8)), Err(Error::WrongToken));
     // SAFETY: same live used slot as above.
     unsafe {
-        let used = first.device.as_u64() as usize as *mut u8;
         used.add(USED_RING)
             .cast::<u32>()
             .write_volatile(u32::from(token).to_le());
@@ -120,19 +122,20 @@ fn queue_endpoints_preserve_selection_publication_and_completion_ownership() {
     assert_eq!(ring.available_desc(), 2);
     // SAFETY: same live used slots, each published once in its own queue.
     unsafe {
-        let used = first.device.as_u64() as usize as *mut u8;
         used.add(USED_RING + 4)
             .cast::<u32>()
             .write_volatile(8u32.to_le());
         used.cast::<u16>().write_volatile(1u16.to_le());
-        let used = other.device.as_u64() as usize as *mut u8;
-        used.add(USED_RING)
+        other_used
+            .add(USED_RING)
             .cast::<u32>()
             .write_volatile(u32::from(other_token).to_le());
-        used.add(USED_RING + 4)
+        other_used
+            .add(USED_RING + 4)
             .cast::<u32>()
             .write_volatile(4u32.to_le());
-        used.add(USED_IDX)
+        other_used
+            .add(USED_IDX)
             .cast::<u16>()
             .write_volatile(1u16.to_le());
     }
@@ -152,10 +155,18 @@ fn queue_endpoints_preserve_selection_publication_and_completion_ownership() {
 fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
     const DEPTH: usize = 64;
     let Fixture {
-        mut device, dma, ..
+        mut device,
+        dma,
+        state,
+        ..
     } = Fixture::new(DEPTH as u16);
     // SAFETY: The test owns the ring and resets the stub before release.
     let mut ring = unsafe { SplitRing::<DEPTH>::new(&mut device, 0, &dma) }.unwrap();
+    // The programmed addresses name queue 0's aligned host allocations.
+    // Only this test touches these areas, and the ring owns them through reset.
+    let addresses = state.lock().unwrap().programmed_queue(0);
+    let driver = host_dma_ptr(addresses.driver);
+    let used = host_dma_ptr(addresses.device);
     let mut in_flight = VecDeque::new();
     for slot in 0..DEPTH {
         let backing = dma
@@ -165,11 +176,8 @@ fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
         // SAFETY: The test retains each buffer through reclaim.
         let token = unsafe { ring.add(&[buffer]) }.unwrap();
         assert!(in_flight.iter().all(|(previous, _)| token != *previous));
-        // SAFETY: This slot was just published by the idle fake ring.
-        assert_eq!(
-            unsafe { read_u16(ring.driver_area(), AVAIL_RING + 2 * slot) },
-            token
-        );
+        // SAFETY: The ring just published this aligned slot within its driver area.
+        assert_eq!(unsafe { read_u16(driver, AVAIL_RING + 2 * slot) }, token);
         in_flight.push_back((token, backing));
     }
     assert_eq!(ring.available_desc(), 0);
@@ -183,16 +191,8 @@ fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
     let rounds = 2 * DEPTH + 3;
     for step in 0..rounds + DEPTH {
         let (token, backing) = in_flight.pop_front().unwrap();
-        // SAFETY: The test owns the used ring and returns exactly its live head.
-        unsafe {
-            device_returns(
-                ring.device_area(),
-                (step + 1) as u16,
-                step % DEPTH,
-                token,
-                8,
-            )
-        };
+        // SAFETY: The used slot is inside the live ring and this test is its only writer.
+        unsafe { device_returns(used, (step + 1) as u16, step % DEPTH, token, 8) };
         assert_eq!(ring.used_count(), 1);
         if step == 0 {
             let other = in_flight.front().unwrap().0;
@@ -207,9 +207,9 @@ fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
             // the same allocation through the new publication.
             let next = unsafe { ring.add(&[buffer]) }.unwrap();
             assert!(in_flight.iter().all(|(previous, _)| next != *previous));
-            // SAFETY: This slot was just published by the idle fake ring.
+            // SAFETY: The modulo wraps within the live driver area's aligned slots.
             assert_eq!(
-                unsafe { read_u16(ring.driver_area(), AVAIL_RING + 2 * (step % DEPTH)) },
+                unsafe { read_u16(driver, AVAIL_RING + 2 * (step % DEPTH)) },
                 next
             );
             in_flight.push_back((next, backing));
@@ -224,7 +224,10 @@ fn shared_ring_handles_sixty_four_live_chains_across_slot_wraps() {
 fn shared_ring_never_reclaims_a_continuation_as_a_chain_head() {
     const DEPTH: usize = 16;
     let Fixture {
-        mut device, dma, ..
+        mut device,
+        dma,
+        state,
+        ..
     } = Fixture::new(DEPTH as u16);
     // SAFETY: The test owns the ring and resets the stub before release.
     let mut ring = unsafe { SplitRing::<DEPTH>::new(&mut device, 0, &dma) }.unwrap();
@@ -238,13 +241,17 @@ fn shared_ring_never_reclaims_a_continuation_as_a_chain_head() {
     let response = Buffer::new(reply.dma_addr(), 1, true).unwrap();
     // SAFETY: The test retains all chain backing through reclaim.
     let head = unsafe { ring.add(&[buffer, buffer, response]) }.unwrap();
-    let table = ring.descriptor_table();
-    let driver = ring.driver_area();
+    // These three aligned regions belong to the live ring until after reset.
+    // The synthetic device performs no concurrent access.
+    let addresses = state.lock().unwrap().programmed_queue(0);
+    let table = host_dma_ptr(addresses.descriptors);
+    let driver = host_dma_ptr(addresses.driver);
+    let used = host_dma_ptr(addresses.device);
     // SAFETY: The test owns the descriptor table for all of these fields.
     let before = unsafe { descriptor_snapshot(table) };
     for other in [head + 1, head + 2, head + 3] {
         // SAFETY: Only the test writes these allocated used-ring fields.
-        unsafe { device_returns(ring.device_area(), 1, 0, other, 1) };
+        unsafe { device_returns(used, 1, 0, other, 1) };
         assert_eq!(ring.reclaim(head, Some(1)), Err(Error::WrongToken));
         assert_eq!(ring.reclaim(other, Some(1)), Err(Error::WrongToken));
         assert_eq!(ring.available_desc(), DEPTH - 3);
@@ -256,7 +263,7 @@ fn shared_ring_never_reclaims_a_continuation_as_a_chain_head() {
         }
     }
     // SAFETY: Only the test writes these allocated used-ring fields.
-    unsafe { device_returns(ring.device_area(), 1, 0, head, 1) };
+    unsafe { device_returns(used, 1, 0, head, 1) };
     assert_eq!(ring.reclaim(head, Some(1)), Ok(1));
     assert_eq!(ring.available_desc(), DEPTH);
     assert_eq!(ring.used_count(), 0);
@@ -416,17 +423,25 @@ struct Bell {
 impl Notify for Bell {
     fn notify(&self) {
         let mut state = self.state.lock().unwrap();
-        let driver = state.addresses[self.index as usize].unwrap().driver;
+        let driver = host_dma_ptr(state.programmed_queue(self.index as usize).driver);
         // SAFETY: the fixture retains this queue's host DMA allocations while
         // it is enabled. The available index is aligned and inside that area.
-        let index = unsafe {
-            (driver.as_u64() as usize as *const u16)
-                .add(1)
-                .read_volatile()
-        };
+        let index = unsafe { driver.add(AVAIL_IDX).cast::<u16>().read_volatile() };
         assert_eq!(u16::from_le(index), 1, "doorbell preceded ring publication");
         state.notifications.push(self.index);
     }
+}
+
+impl State {
+    fn programmed_queue(&self, index: usize) -> QueueAddresses {
+        self.addresses[index].expect("fixture queue was not programmed")
+    }
+}
+
+fn host_dma_ptr(address: DmaAddr) -> *mut u8 {
+    // Memory exposes the host allocation's provenance when creating its DMA address.
+    // The raw pointer does not keep the allocation alive; the ring owner does.
+    ptr::with_exposed_provenance_mut(usize::try_from(address.as_u64()).unwrap())
 }
 
 struct NoInterrupt;
@@ -458,8 +473,9 @@ unsafe impl DmaAllocation for Memory {
         // exclusively retains the allocation until dealloc_contiguous.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         self.live.fetch_add(1, Ordering::Relaxed);
+        let address = ptr.as_ptr().expose_provenance() as u64;
         // SAFETY: host-only identity device addressing; never sent to hardware.
-        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout) })
+        Ok(unsafe { DmaAllocHandle::new(ptr, ptr, address.into(), layout) })
     }
     unsafe fn dealloc_contiguous(
         &self,
