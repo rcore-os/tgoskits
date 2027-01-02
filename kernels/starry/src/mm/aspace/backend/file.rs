@@ -710,6 +710,34 @@ impl FileRollbackOwner {
 }
 
 impl FileBackend {
+    pub(super) fn pte_flags_for_protect(&self, new_flags: MappingFlags) -> MappingFlags {
+        // The first store after mprotect must still pass through write-fault accounting.
+        new_flags - MappingFlags::WRITE
+    }
+
+    fn prepare_page(&self, addr: VirtAddr, pn: u32, write: bool) -> StarryResult<PreparedPteOwner> {
+        let pin = self.0.cache.pin_page_or_insert(pn)?;
+        let paddr = PhysAddr::from(pin.paddr());
+        let page = self.0.get_or_create_page_object(pn, pin)?;
+        let owner = PreparedPteOwner::installed(
+            addr,
+            paddr,
+            PAGE_SIZE_4K,
+            page,
+            Some(self.rss_kind()),
+            ProviderPublication::Pending,
+        );
+        if !write {
+            return Ok(owner);
+        }
+        let generation = owner.page.writeback_generation();
+        if let Err(error) = self.0.cache.mark_mmap_dirty_page(pn) {
+            self.0.cancel_page_publication(addr, &owner.page)?;
+            return Err(error.into());
+        }
+        Ok(owner.with_writeback_generation(generation))
+    }
+
     fn with_coordinates(&self, start: VirtAddr, offset_page: u32) -> Self {
         Self(Arc::new(FileBackendInner {
             mapping_id: self.0.mapping_id,
@@ -1125,6 +1153,8 @@ impl MappingExecution for FileBackend {
             return Ok(FaultMaterialization::empty());
         }
 
+        let is_write_access =
+            access_flags.contains(MappingFlags::WRITE) && flags.contains(MappingFlags::WRITE);
         match preimage {
             FaultPteSnapshot::Mapped {
                 paddr,
@@ -1134,13 +1164,12 @@ impl MappingExecution for FileBackend {
                 if page_size != PAGE_SIZE_4K {
                     return Err(StarryError::BadState);
                 }
-                if access_flags.contains(MappingFlags::WRITE)
-                    && !page_flags.contains(MappingFlags::WRITE)
-                {
+                if is_write_access && !page_flags.contains(MappingFlags::WRITE) {
                     let page = self
                         .0
                         .page_object_for_va(range.start, paddr)
                         .ok_or(StarryError::BadState)?;
+                    let generation = page.writeback_generation();
                     self.0.cache.mark_mmap_dirty_page(page_number)?;
                     let owner = PreparedPteOwner::updated(
                         range.start,
@@ -1148,7 +1177,8 @@ impl MappingExecution for FileBackend {
                         PAGE_SIZE_4K,
                         page,
                         Some(self.rss_kind()),
-                    );
+                    )
+                    .with_writeback_generation(generation);
                     Ok(FaultMaterialization::with_owner(1, owner, flags))
                 } else {
                     Ok(FaultMaterialization::satisfied(usize::from(
@@ -1157,22 +1187,12 @@ impl MappingExecution for FileBackend {
                 }
             }
             FaultPteSnapshot::NotMapped => {
-                let map_flags = if self.0.cache.in_memory() {
+                let map_flags = if is_write_access {
                     flags
                 } else {
                     flags - MappingFlags::WRITE
                 };
-                let page_pin = self.0.cache.pin_page_or_insert(page_number)?;
-                let paddr = PhysAddr::from(page_pin.paddr());
-                let page = self.0.get_or_create_page_object(page_number, page_pin)?;
-                let owner = PreparedPteOwner::installed(
-                    range.start,
-                    paddr,
-                    PAGE_SIZE_4K,
-                    page,
-                    Some(self.rss_kind()),
-                    ProviderPublication::Pending,
-                );
+                let owner = self.prepare_page(range.start, page_number, is_write_access)?;
                 Ok(FaultMaterialization::with_owner(1, owner, map_flags))
             }
         }
@@ -1211,6 +1231,8 @@ impl MappingExecution for FileBackend {
         // Pages at or beyond EOF must not be eagerly backed (Linux SIGBUS past EOF;
         // without this bound MAP_POPULATE over a sparse mapping exhausts RAM).
         let eof_page = self.0.cache.file_len()?.div_ceil(PAGE_SIZE_4K as u64);
+        let is_write_access =
+            access_flags.contains(MappingFlags::WRITE) && flags.contains(MappingFlags::WRITE);
         for (i, addr) in pages_in(range, PAGE_SIZE_4K)?.enumerate() {
             let pn = start_page
                 .checked_add(u32::try_from(i).map_err(|_| StarryError::InvalidInput)?)
@@ -1223,25 +1245,27 @@ impl MappingExecution for FileBackend {
                     if page_size != PAGE_SIZE_4K {
                         return Err(StarryError::BadState);
                     }
-                    if access_flags.contains(MappingFlags::WRITE)
-                        && !page_flags.contains(MappingFlags::WRITE)
-                    {
+                    if is_write_access && !page_flags.contains(MappingFlags::WRITE) {
                         let page = self
                             .0
                             .page_object_for_va(addr, paddr)
                             .ok_or(StarryError::BadState)?;
+                        let generation = page.writeback_generation();
                         self.0.cache.mark_mmap_dirty_page(pn)?;
                         page.prepare_executable_mapping(paddr, PAGE_SIZE_4K, flags);
-                        if pt.remap_page(addr, paddr, flags)? != PAGE_SIZE_4K {
-                            return Err(StarryError::BadState);
-                        }
-                        materialization.push(PreparedPteOwner::updated(
-                            addr,
-                            paddr,
-                            PAGE_SIZE_4K,
-                            page,
-                            Some(self.rss_kind()),
-                        ));
+                        // Defer hardware WRITE until slot publication verifies writeback_generation
+                        // under `mapping_graph`.
+                        materialization.push(
+                            PreparedPteOwner::updated(
+                                addr,
+                                paddr,
+                                PAGE_SIZE_4K,
+                                page,
+                                Some(self.rss_kind()),
+                            )
+                            .with_writeback_generation(generation)
+                            .with_deferred_write_flags(flags),
+                        );
                         materialization.increment_satisfied(1)?;
                     } else if page_flags.contains(access_flags) {
                         materialization.increment_satisfied(1)?;
@@ -1249,30 +1273,22 @@ impl MappingExecution for FileBackend {
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
-                    let map_flags = if self.0.cache.in_memory() {
-                        // For in memory files, we don't need to (and also
-                        // musn't) mark them dirty, so we can use the original
-                        // flags.
-                        flags
-                    } else {
-                        flags - MappingFlags::WRITE
-                    };
-                    let page_pin = self.0.cache.pin_page_or_insert(pn)?;
-                    let paddr = PhysAddr::from(page_pin.paddr());
-                    let page_object = self.0.get_or_create_page_object(pn, page_pin)?;
-                    page_object.prepare_executable_mapping(paddr, PAGE_SIZE_4K, map_flags);
-                    if let Err(error) = pt.map_page(addr, paddr, PAGE_SIZE_4K, map_flags) {
-                        self.0.cancel_page_publication(addr, &page_object)?;
+                    // Always install read-only first; hardware WRITE is upgraded under
+                    // `mapping_graph` once rmap and writeback_generation are verified.
+                    let initial_flags = flags - MappingFlags::WRITE;
+                    let mut owner = self.prepare_page(addr, pn, is_write_access)?;
+                    if is_write_access {
+                        owner = owner.with_deferred_write_flags(flags);
+                    }
+                    owner
+                        .page
+                        .prepare_executable_mapping(owner.paddr, PAGE_SIZE_4K, flags);
+                    if let Err(error) = pt.map_page(addr, owner.paddr, PAGE_SIZE_4K, initial_flags)
+                    {
+                        self.0.cancel_page_publication(addr, &owner.page)?;
                         return Err(error.into());
                     }
-                    materialization.push(PreparedPteOwner::installed(
-                        addr,
-                        paddr,
-                        PAGE_SIZE_4K,
-                        page_object,
-                        Some(self.rss_kind()),
-                        ProviderPublication::Pending,
-                    ));
+                    materialization.push(owner);
                     materialization.increment_satisfied(1)?;
                 }
                 Err(_) => return Err(StarryError::BadAddress),

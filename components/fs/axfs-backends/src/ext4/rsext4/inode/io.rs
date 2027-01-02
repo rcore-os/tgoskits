@@ -70,9 +70,7 @@ impl RegularFileOps for Inode {
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
         let (_operation, _) = self.admit_regular_data()?;
-        // An open-unlinked regular file stays alive by inode number, not by a
-        // directory entry.
-        let mut resize = rsext4::InodeResize::new(self.number(), len);
+        let mut resize = rsext4::InodeResize::new(self.number(), len).without_timestamps();
         self.mutate(|ext4| ext4.resize_inode(&mut resize))
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()

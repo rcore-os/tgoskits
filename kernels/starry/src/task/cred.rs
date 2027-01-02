@@ -10,10 +10,10 @@ use alloc::sync::Arc;
 #[cfg(any(feature = "rknpu", all(test, not(axtest), feature = "rga")))]
 use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
-    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
-    CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP, CAP_SETUID,
-    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE,
-    CAP_SYS_RESOURCE, CAP_SYS_TIME,
+    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_IPC_LOCK,
+    CAP_KILL, CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP,
+    CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE,
+    CAP_SYS_PTRACE, CAP_SYS_RESOURCE, CAP_SYS_TIME,
 };
 
 use crate::{
@@ -434,6 +434,11 @@ impl Cred {
     /// ownership checks (equivalent to `CAP_FOWNER`).
     pub fn has_cap_fowner(&self) -> bool {
         self.has_cap(CAP_FOWNER)
+    }
+
+    /// Whether writes may preserve set-id bits.
+    pub fn has_cap_fsetid(&self) -> bool {
+        self.has_cap(CAP_FSETID)
     }
 
     /// Check whether the caller may adjust capability sets.

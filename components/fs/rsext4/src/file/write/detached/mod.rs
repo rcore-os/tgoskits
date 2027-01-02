@@ -19,6 +19,7 @@ pub(crate) struct CompletedFileWrite {
 }
 
 struct WriteMetadata {
+    policy: WriteMetadataPolicy,
     inode: InodeNumber,
     end: u64,
     unwritten: Option<PreparedUnwrittenWrite>,
@@ -30,6 +31,7 @@ impl PreparedFileWrite {
         fs: &mut Ext4FileSystem,
         number: InodeNumber,
         bytes: core::ops::Range<u64>,
+        policy: WriteMetadataPolicy,
     ) -> Ext4Result<Self> {
         let block_bytes = fs.block_size() as u64;
         let start =
@@ -66,6 +68,7 @@ impl PreparedFileWrite {
         device.discard_detached_data_image()?;
         Ok(Self {
             metadata: WriteMetadata {
+                policy,
                 inode: number,
                 end: bytes.end,
                 unwritten,
@@ -107,7 +110,7 @@ impl CompletedFileWrite {
         self.result?;
         device.discard_detached_data_image()?;
         if let Some(unwritten) = &mut self.metadata.unwritten {
-            return unwritten.finish_detached(device, fs, self.metadata.end);
+            return unwritten.finish_detached(device, fs, self.metadata.end, self.metadata.policy);
         }
         let number = self.metadata.inode;
         let mut inode = fs.get_inode_by_num(device, number)?;
@@ -119,7 +122,7 @@ impl CompletedFileWrite {
             device,
             number,
             &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
+            self.metadata.policy.metadata_update(),
         )
     }
 }

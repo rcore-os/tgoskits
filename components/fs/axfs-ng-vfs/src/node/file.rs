@@ -123,16 +123,17 @@ pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
-    /// Writes a number of bytes starting from a given offset.
+    /// Allocates blocks, persists data, converts unwritten extents and updates
+    /// size and checksums. The VFS owns mtime, ctime and set-id clearing.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
 
-    /// Appends data to the file.
+    /// Appends data with the same storage-only contract as [`Self::write_at`].
     ///
     /// Returns `(written, offset)` where `written` is the number of bytes
     /// written and `offset` is the new file size.
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
 
-    /// Sets the size of the file.
+    /// Resizes storage without changing VFS-owned timestamps or set-id bits.
     fn set_len(&self, len: u64) -> VfsResult<()>;
 
     /// Applies one storage or mapping operation to a byte range.

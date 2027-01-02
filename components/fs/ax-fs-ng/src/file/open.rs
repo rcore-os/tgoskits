@@ -72,6 +72,8 @@ impl OpenResult {
     }
 }
 
+type TruncateFn = fn(&FileBackend, &dyn AccessPolicy) -> VfsResult<()>;
+
 /// Options and flags which can be used to configure how a file is opened.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -80,7 +82,7 @@ pub struct OpenOptions {
     write: bool,
     append: bool,
     truncate: bool,
-    truncate_with: Option<fn(&FileBackend) -> VfsResult<()>>,
+    truncate_with: Option<TruncateFn>,
     create: bool,
     create_new: bool,
     directory: bool,
@@ -145,7 +147,7 @@ impl OpenOptions {
     /// The operation must truncate to zero or return an error. This lets an
     /// inode policy serialize its checks and the resize under the same lock.
     /// Only [`Self::truncate`] requests truncation.
-    pub fn truncate_with(&mut self, truncate: fn(&FileBackend) -> VfsResult<()>) -> &mut Self {
+    pub fn truncate_with(&mut self, truncate: TruncateFn) -> &mut Self {
         self.truncate_with = Some(truncate);
         self
     }
@@ -298,8 +300,8 @@ impl OpenOptions {
             };
             if will_truncate {
                 match self.truncate_with {
-                    Some(truncate) => truncate(&backend)?,
-                    None => backend.set_len(0)?,
+                    Some(truncate) => truncate(&backend, credentials)?,
+                    None => backend.set_len_with_policy(0, credentials)?,
                 }
             }
             let mut file = File::from_admitted(backend, flags, pin);
@@ -689,7 +691,7 @@ impl OpenOptions {
         }
         // No pathname operation or second DAC admission after this point.
         // The pin stays live throughout factory preparation and truncation.
-        self._open(admitted.pin, &AllowAllPolicy, true, admitted.newly_created)
+        self._open(admitted.pin, credentials, true, admitted.newly_created)
     }
 
     fn will_truncate(&self, location: &Location, newly_created: bool) -> bool {

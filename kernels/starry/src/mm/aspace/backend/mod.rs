@@ -420,10 +420,22 @@ pub(super) struct PreparedPteOwner {
     pub page: Arc<super::objects::PageObject>,
     pub resident_kind: Option<RssKind>,
     pub transition: PteOwnerTransition,
+    pub expected_writeback_generation: Option<u64>,
+    pub deferred_write_flags: Option<MappingFlags>,
     pub provider_publication: ProviderPublication,
 }
 
 impl PreparedPteOwner {
+    pub(super) fn with_writeback_generation(mut self, generation: u64) -> Self {
+        self.expected_writeback_generation = Some(generation);
+        self
+    }
+
+    pub(super) fn with_deferred_write_flags(mut self, flags: MappingFlags) -> Self {
+        self.deferred_write_flags = Some(flags);
+        self
+    }
+
     pub(super) fn installed(
         va: VirtAddr,
         paddr: PhysAddr,
@@ -438,6 +450,8 @@ impl PreparedPteOwner {
             page_size,
             page,
             resident_kind,
+            expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Installed,
             provider_publication,
         }
@@ -457,6 +471,8 @@ impl PreparedPteOwner {
             page_size,
             page,
             resident_kind,
+            expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Replaced,
             provider_publication,
         }
@@ -475,6 +491,8 @@ impl PreparedPteOwner {
             page_size,
             page,
             resident_kind,
+            expected_writeback_generation: None,
+            deferred_write_flags: None,
             transition: PteOwnerTransition::Updated,
             provider_publication: ProviderPublication::Complete,
         }
@@ -1112,6 +1130,14 @@ impl MappingOperation {
         MappingExecution::validate_protect(self, range, pt)
     }
 
+    fn pte_flags_for_protect(&self, new_flags: MappingFlags) -> MappingFlags {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) => cow.pte_flags_for_protect(new_flags),
+            MappingOperationKind::File(f) => f.pte_flags_for_protect(new_flags),
+            _ => new_flags,
+        }
+    }
+
     pub(crate) fn protect_range(
         &self,
         range: VirtAddrRange,
@@ -1119,10 +1145,7 @@ impl MappingOperation {
         pt: &mut PageTable,
     ) -> StarryResult {
         MappingExecution::on_protect(self, range, new_flags, pt)?;
-        let pte_flags = match &self.kind {
-            MappingOperationKind::Cow(cow) => cow.pte_flags_for_protect(new_flags),
-            _ => new_flags,
-        };
+        let pte_flags = self.pte_flags_for_protect(new_flags);
         // VMA metadata may cover an enormous sparse range.  Protect only the
         // materialized leaves collected before the first PTE write; probing
         // every 4 KiB address would turn an otherwise metadata-only mprotect
@@ -1957,10 +1980,7 @@ impl MappingBackend for MappingOperation {
             warn!("Failed to protect area: {:?}", err);
             return false;
         }
-        let pte_flags = match &self.kind {
-            MappingOperationKind::Cow(c) => c.pte_flags_for_protect(new_flags),
-            _ => new_flags,
-        };
+        let pte_flags = self.pte_flags_for_protect(new_flags);
         pt.protect_region(start, size, pte_flags).is_ok()
     }
 

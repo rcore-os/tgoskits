@@ -56,7 +56,7 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
 }
 
 #[test]
-fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
+fn read_publishes_atime_before_close_without_forcing_a_filesystem_commit() {
     ax_block::os::task::install_test_runtime_ops();
     let sentinel = FileTime::new(1_700_000_100, 111_000_000).unwrap();
 
@@ -86,8 +86,7 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     filesystem.sync_to_disk().unwrap();
     let before = flushes.load(Ordering::Relaxed);
 
-    // Pure read followed by close updates only atime, leaving mtime and ctime
-    // unchanged without forcing an immediate disk flush, and persists on sync.
+    // The read publishes atime without forcing a flush. Close must not replay it.
     let file = OpenOptions::new()
         .read(true)
         .direct(true)
@@ -96,9 +95,8 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .into_file()
         .unwrap();
     let mut bytes = [0; 5];
-    assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
     let lo_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
-    drop(file);
+    assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
     let hi_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
 
     assert_eq!(&bytes, b"hello");
@@ -107,6 +105,12 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     assert_ne!(after_read.atime, sentinel);
     assert_eq!(after_read.mtime, sentinel);
     assert_eq!(after_read.ctime, sentinel);
+    drop(file);
+    let closed = entry.metadata().unwrap();
+    assert_eq!(
+        (closed.atime, closed.mtime, closed.ctime),
+        (after_read.atime, sentinel, sentinel)
+    );
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     entry.sync(false).unwrap();
     assert!(flushes.load(Ordering::Relaxed) > before);
@@ -119,8 +123,13 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     assert_eq!(persisted_read_meta.mtime, sentinel);
     assert_eq!(persisted_read_meta.ctime, sentinel);
 
-    // Write followed by delayed close updates both mtime and ctime with one
-    // clock sample and persists identically across remount.
+    let persisted_times = || {
+        entry.sync(false).unwrap();
+        let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
+        let (_, root) = mount_background(snapshot, Arc::new(AtomicUsize::new(0)));
+        let meta = root.lookup_no_follow("input").unwrap().metadata().unwrap();
+        (meta.atime, meta.mtime, meta.ctime)
+    };
     let writer = OpenOptions::new()
         .write(true)
         .direct(true)
@@ -128,9 +137,18 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap()
         .into_file()
         .unwrap();
+    let lo_write = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
     assert_eq!(writer.write(&b"world"[..]).unwrap(), 5);
-    // Stamp sentinel timestamps before close so the delayed Drop update is
-    // unambiguously distinguished from the earlier write_at timestamp.
+    let hi_write = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
+    let written = entry.metadata().unwrap();
+    assert!(written.mtime >= lo_write && written.mtime <= hi_write);
+    assert_ne!(written.mtime, sentinel);
+    assert_eq!(written.ctime, written.mtime);
+    assert_eq!(written.atime, after_read.atime);
+    assert_eq!(
+        persisted_times(),
+        (written.atime, written.mtime, written.ctime)
+    );
     entry
         .update_metadata(MetadataUpdate {
             atime: Some(sentinel),
@@ -139,22 +157,11 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
             ..Default::default()
         })
         .unwrap();
-    let lo_write = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
     drop(writer);
-    let hi_write = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
-
-    let after_write = entry.metadata().unwrap();
-    assert!(after_write.mtime >= lo_write && after_write.mtime <= hi_write);
-    assert_ne!(after_write.mtime, sentinel);
-    assert_eq!(after_write.ctime, after_write.mtime);
-    entry.sync(false).unwrap();
-    let snapshot_after_write = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
-    let (_rec_write, rec_root_write) =
-        mount_background(snapshot_after_write, Arc::new(AtomicUsize::new(0)));
-    let persisted_write = rec_root_write.lookup_no_follow("input").unwrap();
-    let persisted_write_meta = persisted_write.metadata().unwrap();
-    assert_eq!(persisted_write_meta.mtime, after_write.mtime);
-    assert_eq!(persisted_write_meta.ctime, after_write.ctime);
+    let closed = entry.metadata().unwrap();
+    let expected = (sentinel, sentinel, sentinel);
+    assert_eq!((closed.atime, closed.mtime, closed.ctime), expected);
+    assert_eq!(persisted_times(), expected);
 }
 
 fn assert_metadata(file: &Location, update: &MetadataUpdate, expected_ctime: FileTime) {

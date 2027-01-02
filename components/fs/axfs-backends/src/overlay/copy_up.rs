@@ -544,6 +544,16 @@ pub(super) fn apply_upper_metadata_raw(upper: &Location, update: MetadataUpdate)
     upper.entry().apply_metadata_raw(update)
 }
 
+pub(super) fn touch_upper_atime_raw(
+    upper: &Location,
+    atime: axfs_ng_vfs::FileTime,
+) -> VfsResult<()> {
+    if upper.is_readonly() {
+        return Err(VfsError::ReadOnlyFilesystem);
+    }
+    upper.entry().touch_atime_raw(atime)
+}
+
 fn copy_xattrs(src: &Location, dst: &Location) -> VfsResult<()> {
     let names = match src.list_xattrs() {
         Ok(names) => names,

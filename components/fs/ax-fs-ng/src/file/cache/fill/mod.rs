@@ -21,6 +21,10 @@ impl CacheIo {
             .map(|_| ())
     }
 
+    pub(super) fn populate_page_for_pin(&self, pn: u32) -> VfsResult<bool> {
+        self.fill_page_window(&self.file, pn, 1, FillPurpose::Demand)
+    }
+
     /// Advises the page cache that `[start_pn, end_pn)` will soon be read.
     ///
     /// Non-resident disk-backed pages within the current file length are
@@ -178,14 +182,13 @@ impl CacheIo {
                     drop(prepared);
                     return owner.finish(Ok(())).map(|_| false);
                 }
-                let result = prepared.and_then(|mut pages| {
+                let result = prepared.map(|mut pages| {
                     // Publish the demand page last so a small retention target
                     // cannot evict it while inserting this same readahead run.
                     pages.rotate_left(1);
                     for (number, page) in pages {
-                        self.insert_prepared_page_locked(file, number, page)?;
+                        self.install_page_locked(number, page, |_, _| {});
                     }
-                    Ok(())
                 });
                 drop(io);
                 if result.is_ok() && purpose == FillPurpose::Demand {

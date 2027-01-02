@@ -28,7 +28,7 @@ use crate::{
     sync::{Mutex, RawSpinRwLock},
     syscall::signal::check_sigset_size,
     task::{
-        PidIdentityId,
+        Cred, PidIdentityId,
         future::{
             UserWaitOutcome, block_on, block_on_user_until, monotonic_deadline_from_time,
             try_poll_shared,
@@ -138,6 +138,7 @@ enum AioOperation {
     },
     Write {
         target: AioWriteTarget,
+        cred: Arc<Cred>,
         offset: u64,
         data: Vec<u8>,
     },
@@ -643,20 +644,23 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
-    let read = file.inner().read_at(&mut data[..], offset)?;
+    let read = file.inner().read_for_io(&mut data[..], offset)?;
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
 }
 
 // Execute a positioned write to a regular file or memfd.
-fn execute_write(target: &AioWriteTarget, offset: u64, data: &[u8]) -> StarryResult<isize> {
-    match target {
-        AioWriteTarget::File(file) => {
-            let file = file.inner().access(FileFlags::WRITE)?;
-            Ok(file.write_at(data, offset).map(|n| n as isize)?)
-        }
-        AioWriteTarget::Memfd(memfd) => memfd.write_at(data, offset).map(|n| n as isize),
-    }
+fn execute_write(
+    target: &AioWriteTarget,
+    offset: u64,
+    data: &[u8],
+    policy: &Cred,
+) -> StarryResult<isize> {
+    let written = match target {
+        AioWriteTarget::File(file) => file.inner().write_at_with_policy(data, offset, policy)?,
+        AioWriteTarget::Memfd(memfd) => memfd.write_at_with_policy(data, offset, policy)?,
+    };
+    Ok(written as isize)
 }
 
 // Execute fsync or fdatasync against a supported target.
@@ -1068,6 +1072,7 @@ fn prepare_request(
             let data = read_user_region(&context.aspace, start, len)?;
             AioOperation::Write {
                 target: write_target_from_fd(fd)?,
+                cred: current.as_thread().cred(),
                 offset: u64_to_offset(cb.offset)?,
                 data,
             }
@@ -1122,6 +1127,7 @@ fn prepare_request(
             let data = read_user_segments(&context.aspace, &src)?;
             AioOperation::Write {
                 target: write_target_from_fd(fd)?,
+                cred: current.as_thread().cred(),
                 offset: u64_to_offset(cb.offset)?,
                 data,
             }
@@ -1245,6 +1251,7 @@ fn execute_request(context: &AioContext, request: &AioRequest) -> StarryResult<i
         }
         AioOperation::Write {
             target,
+            cred,
             offset,
             data,
         } => {
@@ -1253,7 +1260,7 @@ fn execute_request(context: &AioContext, request: &AioRequest) -> StarryResult<i
                 offset,
                 data.len()
             );
-            execute_write(target, *offset, data)
+            execute_write(target, *offset, data, cred.as_ref())
         }
         AioOperation::Fsync { target, data_only } => {
             debug!("execute_request: FSYNC data_only={}", data_only);

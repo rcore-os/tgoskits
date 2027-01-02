@@ -5,9 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -634,6 +636,279 @@ cleanup:
 	TEST_DONE();
 }
 
+static const struct timespec fixed[2] = { { 123, 456 }, { 789, 123 } };
+
+static void check_final_close(const char *path, int sync_file, int duplicate)
+{
+	int fd = sys_open_at(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	int last = duplicate ? dup(fd) : fd;
+	CHECK(last >= 0, "dup");
+	CHECK_RET(write(fd, "a", 1), 1, "initial write");
+	if (duplicate) {
+		char byte;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before read");
+		CHECK_RET(lseek(fd, 0, SEEK_SET), 0, "rewind for read");
+		CHECK_RET(syscall(SYS_read, fd, &byte, 1), 1, "read before utimensat");
+		CHECK(timespec_gt(fd_status(last).st_atim, fixed[0]),
+		      "read did not publish atime before close");
+	}
+	CHECK_RET(fchmod(fd, 04755), 0, "set mode after write");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "set times after write");
+	if (last >= 0 && duplicate)
+		CHECK_RET(close(fd), 0, "close original");
+	if (last < 0)
+		last = fd;
+	struct stat before = fd_status(last), after = { 0 };
+	if (sync_file)
+		CHECK_RET(fsync(last), 0, "fsync");
+	CHECK_RET(close(last), 0, "last close");
+	CHECK_RET(stat(path, &after), 0, "stat after close");
+	CHECK((after.st_mode & 07777) == 04755, "close changed mode");
+	CHECK(timespec_eq(after.st_atim, fixed[0]), "close changed atime");
+	CHECK(timespec_eq(after.st_mtim, fixed[1]), "close changed mtime");
+	CHECK(timespec_eq(after.st_ctim, before.st_ctim), "close changed ctime");
+	CHECK_CLEANUP(unlink(path) == 0, "unlink close target");
+}
+
+enum { AIO_CMD_PREAD = 0, AIO_CMD_PREADV = 7 };
+struct aio_event_abi { uint64_t data, obj; int64_t res, res2; };
+struct aio_iocb_abi {
+	uint64_t aio_data, aio_key_flags;
+	uint16_t aio_lio_opcode;
+	int16_t aio_reqprio;
+	uint32_t aio_fildes;
+	uint64_t aio_buf, aio_nbytes;
+	int64_t aio_offset;
+	uint64_t aio_reserved2;
+	uint32_t aio_flags, aio_resfd;
+};
+_Static_assert(sizeof(off_t) == 8, "off_t size");
+_Static_assert(sizeof(struct aio_event_abi) == 32, "io_event size");
+_Static_assert(sizeof(struct aio_iocb_abi) == 64, "iocb size");
+
+static void check_aio_read_atime(unsigned long ctx, int fd, const char *path,
+				 uint16_t op, uint64_t buf, uint64_t nbytes,
+				 int expect_advance, const char *msg)
+{
+	struct aio_iocb_abi cb = { .aio_lio_opcode = op, .aio_fildes = (uint32_t)fd,
+				   .aio_buf = buf, .aio_nbytes = nbytes };
+	struct aio_iocb_abi *cbs[1] = { &cb };
+	struct aio_event_abi ev = { 0 };
+	struct timespec timeout = { .tv_sec = 5, .tv_nsec = 0 };
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before aio read");
+	long sub = syscall(SYS_io_submit, ctx, 1L, cbs);
+	CHECK_RET(sub, 1, "io_submit read");
+	if (sub == 1) {
+		CHECK_RET(syscall(SYS_io_getevents, ctx, 1L, 1L, &ev, &timeout), 1, "io_getevents read");
+		CHECK_RET(ev.res, (long)nbytes, "aio read result");
+	}
+	struct timespec got = fd_status(fd).st_atim;
+	CHECK(expect_advance ? timespec_gt(got, fixed[0]) : timespec_eq(got, fixed[0]), msg);
+}
+
+static void check_write_mode(int fd, mode_t mode, gid_t gid, mode_t expected)
+{
+	CHECK_RET(fchmod(fd, mode), 0, "set write mode");
+	CHECK((fd_status(fd).st_mode & 07777) == mode, "initial set-id mode");
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork writer");
+	if (pid == 0) {
+		/* The inherited descriptor stays writable after dropping privileges. */
+		if (gid && (syscall(SYS_setgroups, 0, NULL) ||
+			    syscall(SYS_setresgid, gid, gid, gid) ||
+			    syscall(SYS_setresuid, 1000, 1000, 1000)))
+			_exit(2);
+		_exit(pwrite(fd, "b", 1, 0) != 1);
+	}
+	int status = 0;
+	if (pid > 0)
+		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+			      WEXITSTATUS(status) == 0, "child write");
+	CHECK_RET(fd_status(fd).st_mode & 07777, expected, "mode after pwrite");
+}
+
+static void test_write_metadata(const char *name, const char *dir)
+{
+	TEST_START(name);
+	char path[256];
+	int n = snprintf(path, sizeof(path), "%s/write-meta-%ld", dir, (long)getpid());
+	CHECK(n > 0 && (size_t)n < sizeof(path), "format write target");
+	sys_unlink_ignore(path);
+	check_final_close(path, 1, 0);
+	check_final_close(path, 0, 0);
+	check_final_close(path, 0, 1);
+	check_final_close(path, 1, 1);
+
+	int fd = sys_open_at(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	CHECK_RET(fchown(fd, (uid_t)-1, 1001), 0, "set file group");
+	check_write_mode(fd, 06755, 0, 06755);
+	check_write_mode(fd, 06755, 1001, 0755);
+	check_write_mode(fd, 06644, 1001, 02644);
+	check_write_mode(fd, 02644, 1001, 02644);
+	check_write_mode(fd, 02644, 1002, 0644);
+	check_write_mode(fd, 06644, 1002, 0644);
+
+	char byte;
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pread");
+	CHECK_RET(syscall(SYS_pread64, fd, &byte, 1, 0), 1, "pread after write");
+	CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "pread did not publish atime");
+	struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before preadv");
+	CHECK_RET(syscall(SYS_preadv, fd, &iov, 1, 0, 0), 1, "preadv after write");
+	CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "preadv did not publish atime");
+	int pfd[2] = { -1, -1 };
+	CHECK_RET(pipe(pfd), 0, "pipe for splice");
+	if (pfd[0] >= 0) {
+		off_t off_in = 0;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before splice");
+		long sr = splice(fd, &off_in, pfd[1], NULL, 1, 0);
+		CHECK_RET(sr, 1, "splice from offset");
+		if (sr == 1)
+			CHECK_RET(read(pfd[0], &byte, 1), 1, "drain spliced byte");
+		CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "splice did not publish atime");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before zero splice");
+		CHECK_RET(splice(fd, &off_in, pfd[1], NULL, 0, 0), 0, "zero splice from offset");
+		CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "zero splice changed atime");
+		int c0 = close(pfd[0]), c1 = close(pfd[1]);
+		CHECK_CLEANUP(c0 == 0 && c1 == 0, "close splice pipe");
+	}
+	char dst_path[272];
+	int cn = snprintf(dst_path, sizeof(dst_path), "%s.copy", path);
+	CHECK(cn > 0 && (size_t)cn < sizeof(dst_path), "format copy target");
+	sys_unlink_ignore(dst_path);
+	int dst_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	CHECK(dst_fd >= 0, "open copy target");
+	if (dst_fd >= 0) {
+		off_t off_in = 0, off_out = 0;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before copy_file_range");
+		CHECK_RET(syscall(SYS_copy_file_range, fd, &off_in, dst_fd, &off_out, 1UL, 0U), 1, "copy_file_range");
+		CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "copy_file_range did not publish atime");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before eof copy_file_range");
+		CHECK_RET(syscall(SYS_copy_file_range, fd, &off_in, dst_fd, &off_out, 1UL, 0U), 0, "eof copy_file_range");
+		CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "eof copy_file_range changed atime");
+		int ro_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_RDONLY, 0);
+		CHECK(ro_fd >= 0, "open readonly copy target");
+		if (ro_fd >= 0) {
+			off_in = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, fd, &off_in, ro_fd, &off_out, 1UL, 0U),
+				  EBADF, "readonly target copy_file_range");
+			CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "failed copy_file_range changed atime");
+			CHECK_CLEANUP(close(ro_fd) == 0, "close readonly copy target");
+		}
+		/* Same-inode short copy clamped at EOF must not be misclassified as overlapping. */
+		int same_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_RDWR, 0);
+		CHECK(same_fd >= 0, "open second same-inode copy fd");
+		if (same_fd >= 0) {
+			CHECK_RET(ftruncate(dst_fd, 0), 0, "truncate same-inode copy file");
+			CHECK_RET(pwrite(dst_fd, "abcd", 4, 0), 4, "seed same-inode copy file");
+			off_t s_in = 3, s_out = 4;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  1, "same-inode short copy at eof");
+			CHECK(s_in == 4 && s_out == 5, "same-inode short copy offsets");
+			char content[6] = { 0 };
+			CHECK_RET(pread(dst_fd, content, sizeof(content), 0), 5, "read same-inode copy result");
+			CHECK(memcmp(content, "abcdd", 5) == 0, "same-inode short copy bytes");
+
+			/* Source already at EOF with equal offsets returns 0 without advancing atime. */
+			CHECK_RET(utimensat(AT_FDCWD, dst_path, fixed, 0), 0, "reset before same-inode eof copy");
+			s_in = 5;
+			s_out = 5;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  0, "same-inode eof equal-offset copy");
+			CHECK(s_in == 5 && s_out == 5, "same-inode eof copy offsets");
+			CHECK(timespec_eq(fd_status(dst_fd).st_atim, fixed[0]),
+			      "same-inode eof copy changed atime");
+
+			/* Actual overlap on the clamped range still returns EINVAL. */
+			s_in = 1;
+			s_out = 2;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  EINVAL, "same-inode overlapping copy");
+
+			/* Raw unsigned wrap, negative offset, past-EOF INT64_MAX source, and INT64_MAX target. */
+			s_in = -1;
+			s_out = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EOVERFLOW, "wrapping offset copy_file_range");
+			s_in = -2;
+			s_out = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EINVAL, "negative offset copy_file_range");
+			s_in = INT64_MAX;
+			s_out = 0;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  0, "past-eof INT64_MAX source copy_file_range");
+			CHECK(timespec_eq(fd_status(dst_fd).st_atim, fixed[0]),
+			      "past-eof INT64_MAX source copy_file_range changed atime");
+			s_in = 0;
+			s_out = INT64_MAX;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EFBIG, "INT64_MAX target copy_file_range");
+			s_in = -2;
+			s_out = INT64_MAX;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EFBIG, "negative-in INT64_MAX-target copy_file_range");
+			CHECK_CLEANUP(close(same_fd) == 0, "close second same-inode copy fd");
+		}
+		int cd = close(dst_fd), ud = unlink(dst_path);
+		CHECK_CLEANUP(cd == 0 && ud == 0, "cleanup copy target");
+	}
+	unsigned long aio_ctx = 0;
+	CHECK_RET(syscall(SYS_io_setup, 1, &aio_ctx), 0, "io_setup");
+	if (aio_ctx != 0) {
+		struct statfs sfs = { 0 };
+		check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREAD, (uintptr_t)&byte, 1, 1,
+				     "aio pread did not publish atime");
+		if (fstatfs(fd, &sfs) == 0 && (unsigned long)sfs.f_type == EXT4_SUPER_MAGIC_VAL)
+			check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREAD, (uintptr_t)&byte, 0, 0,
+					     "zero aio pread changed atime");
+		check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREADV, (uintptr_t)&iov, 1, 1,
+				     "aio preadv did not publish atime");
+		CHECK_CLEANUP(syscall(SYS_io_destroy, aio_ctx) == 0, "io_destroy");
+	}
+
+	CHECK_RET(fchmod(fd, 0644), 0, "ordinary mode");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pwrite");
+	struct stat before = fd_status(fd);
+	wait_timestamp_tick();
+	CHECK_RET(pwrite(fd, "c", 1, 0), 1, "overwrite");
+	struct stat written = fd_status(fd);
+	CHECK(timespec_gt(written.st_mtim, fixed[1]) &&
+		      timespec_gt(written.st_ctim, before.st_ctim), "overwrite times");
+
+	CHECK_RET(fchmod(fd, 06755), 0, "set mode before mmap");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before mmap");
+	before = fd_status(fd);
+	volatile char *map = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED, "shared mmap");
+	if (map != MAP_FAILED) {
+		CHECK(map[0] == 'c', "mapped read");
+		CHECK(timespec_eq(fd_status(fd).st_mtim, fixed[1]), "read changed mtime");
+		wait_timestamp_tick();
+		map[0] = 'd';
+		written = fd_status(fd);
+		CHECK(timespec_gt(written.st_mtim, fixed[1]) &&
+			      timespec_gt(written.st_ctim, before.st_ctim), "shared store times");
+		CHECK_RET(mprotect((void *)map, 1, PROT_READ), 0, "revoke write");
+		CHECK_RET(mprotect((void *)map, 1, PROT_READ | PROT_WRITE), 0, "restore write");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset after mprotect");
+		map[0] = 'e';
+		written = fd_status(fd);
+		CHECK(timespec_gt(written.st_mtim, fixed[1]), "store after mprotect");
+		CHECK_RET(msync((void *)map, 1, MS_SYNC), 0, "msync");
+		CHECK_RET(munmap((void *)map, 1), 0, "munmap");
+	}
+	CHECK_RET(close(fd), 0, "close mapped file");
+	struct stat after = { 0 };
+	CHECK_RET(stat(path, &after), 0, "stat after msync and close");
+	CHECK((after.st_mode & 07777) == 06755, "shared store changed mode");
+	CHECK(timespec_eq(after.st_atim, fixed[0]) &&
+		      timespec_eq(after.st_mtim, written.st_mtim) &&
+		      timespec_eq(after.st_ctim, written.st_ctim), "shared times replayed");
+	CHECK_CLEANUP(unlink(path) == 0, "unlink write target");
+	TEST_DONE();
+}
+
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
@@ -648,6 +923,7 @@ int main(void)
 		failed_tests++;
 	} else {
 		test_utimens_abi_on_dir("utimens_abi_ext4", ext4_dir, 1);
+		test_write_metadata("write_metadata_ext4", ext4_dir);
 		if (rmdir(ext4_dir) != 0) {
 			perror("FAIL:main: cleanup_failure rmdir ext4_dir");
 			cleanup_failures++;
@@ -658,6 +934,7 @@ int main(void)
 	const char *tmpfs_dir =
 		(workspace != NULL && workspace[0] == '/') ? workspace : "/tmp";
 	test_utimens_abi_on_dir("utimens_abi_tmpfs", tmpfs_dir, 0);
+	test_write_metadata("write_metadata_tmpfs", tmpfs_dir);
 	test_utimensat_non_owner_permissions();
 
 	if (cleanup_failures)

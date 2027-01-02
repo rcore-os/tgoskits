@@ -13,7 +13,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OverlayFs,
-    copy_up::{apply_upper_metadata_raw, open_read, open_write},
+    copy_up::{apply_upper_metadata_raw, open_read, open_write, touch_upper_atime_raw},
     owner::InodeOwner,
 };
 
@@ -135,6 +135,13 @@ impl NodeOps for OverlayFile {
         apply_upper_metadata_raw(&self.ensure_upper()?, update)
     }
 
+    fn touch_atime(&self, atime: axfs_ng_vfs::FileTime) -> VfsResult<()> {
+        let Some(upper) = self.owner.upper() else {
+            return Ok(());
+        };
+        touch_upper_atime_raw(&upper, atime)
+    }
+
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.fs.as_ref()
     }
@@ -206,15 +213,21 @@ impl RegularFileOps for OverlayFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        open_write(self.ensure_upper()?)?.write_at(buf, offset)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .write_storage_at(buf, offset)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        open_write(self.ensure_upper()?)?.backend()?.append(buf)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .append_storage(buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?.set_len(len)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .set_len_storage(len)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {

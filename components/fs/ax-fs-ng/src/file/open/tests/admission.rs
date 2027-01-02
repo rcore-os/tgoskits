@@ -1880,9 +1880,12 @@ fn policy_open_and_create_hooks_gate_opens_before_side_effects() {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static TRUNCATE_CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn record_truncate(backend: &crate::file::FileBackend) -> VfsResult<()> {
+    fn record_truncate(
+        backend: &crate::file::FileBackend,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<()> {
         TRUNCATE_CALLS.fetch_add(1, Ordering::Relaxed);
-        backend.set_len(0)
+        backend.set_len_with_policy(0, policy)
     }
 
     struct Policy {

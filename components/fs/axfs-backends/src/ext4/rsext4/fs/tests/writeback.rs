@@ -71,6 +71,9 @@ fn periodic_writeback_flushes_cached_overwrites_only_on_its_own_mount() {
         let (second, _, second_file) = cached_background_test_file();
         first_file.write_at(b"first".as_slice(), 0).unwrap();
         second_file.write_at(b"other".as_slice(), 0).unwrap();
+        // Leave only the data pages dirty for the mount-local worker.
+        first.sync_to_disk().unwrap();
+        second.sync_to_disk().unwrap();
         assert!(!first.lock().dirty);
         assert!(!second.lock().dirty);
 
@@ -444,4 +447,91 @@ fn assert_backing_bytes(file: &CachedFile, expected: &[u8; 5]) {
         Ok(5)
     );
     assert_eq!(&bytes, expected);
+}
+
+#[test]
+fn cached_overwrites_and_shared_faults_update_times_before_writeback() {
+    use axfs_ng_vfs::{FileTime, MetadataUpdate};
+
+    with_test_page_provider(true, |_| {
+        let (_, file) = cached_test_file();
+        let entry = file.location();
+        let old = FileTime::new(-1, 123).unwrap();
+        let reset = |mode| {
+            entry
+                .update_metadata(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(mode)),
+                    mtime: Some(old),
+                    ctime: Some(old),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        for (mode, expected) in [(0o644, 0o644), (0o6755, 0o755), (0o6644, 0o2644)] {
+            reset(mode);
+            assert_eq!(file.write_at(&b"dirty"[..], 0), Ok(5));
+            let meta = entry.metadata().unwrap();
+            assert_eq!(meta.mode.bits(), expected);
+            assert!(meta.mtime > old && meta.mtime == meta.ctime);
+        }
+        reset(0o6644);
+        assert_eq!(file.append(&b"x"[..]), Ok((1, 6)));
+        assert_eq!(entry.metadata().unwrap().mode.bits(), 0o2644);
+        file.writeback().unwrap();
+        reset(0o6755);
+        let _pin = file.pin_page_or_insert(0).unwrap();
+        assert_eq!(entry.metadata().unwrap().mtime, old);
+        file.mark_mmap_dirty_page(0).unwrap();
+        let mapped = entry.metadata().unwrap();
+        assert_eq!(mapped.mode.bits(), 0o6755);
+        assert!(mapped.mtime > old && mapped.mtime == mapped.ctime);
+        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
+    });
+}
+
+#[test]
+fn cached_writeback_preserves_later_chmod_and_times_on_disk() {
+    use ax_fs_ng::file::{File, FileBackend, FileFlags};
+    use axfs_ng_vfs::{FileTime, MetadataUpdate};
+
+    with_test_page_provider(true, |_| {
+        let (storage, flushes) = formatted_test_storage();
+        let (mut fs, _) = mount_test_storage(storage.clone(), flushes, false);
+        fs.lock().ext4.enable_background_writeback().unwrap();
+        fs.writeback = Writeback::new(true);
+        let (filesystem, _, cached) = cache_on_filesystem(fs);
+        let file = File::new(FileBackend::Cached(cached.clone()), FileFlags::WRITE);
+        assert_eq!(file.write(&b"dirty"[..]).unwrap(), 5);
+        let atime = FileTime::from_secs(100);
+        let mtime = FileTime::new(123, 456).unwrap();
+        let ctime = FileTime::new(789, 123).unwrap();
+        file.location()
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o4755)),
+                atime: Some(atime),
+                mtime: Some(mtime),
+                ctime: Some(ctime),
+                ..Default::default()
+            })
+            .unwrap();
+        filesystem.periodic_writeback().unwrap();
+        assert!(cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        file.sync(false).unwrap();
+        drop(file);
+        filesystem.sync_to_disk().unwrap();
+        let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
+        let (fresh, _) = mount_test_storage(snapshot, Arc::new(AtomicUsize::new(0)), false);
+        let (_, vfs) = publish_fixture(fresh);
+        let root = Mountpoint::new_root(&vfs).root_location();
+        let persisted = root.lookup_no_follow("input").unwrap();
+        let meta = persisted.metadata().unwrap();
+        assert_eq!(meta.mode.bits(), 0o4755);
+        assert_eq!((meta.atime, meta.mtime, meta.ctime), (atime, mtime, ctime));
+        let mut bytes = [0; 5];
+        assert_eq!(
+            persisted.entry().as_file().unwrap().read_at(&mut bytes, 0),
+            Ok(5)
+        );
+        assert_eq!(&bytes, b"dirty");
+    });
 }

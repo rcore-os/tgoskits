@@ -274,7 +274,7 @@ pub fn sys_truncate(
         .write(true)
         .open_loc(location)?
         .into_file()?;
-    file.set_len(length as _)?;
+    file.set_len_with_policy(length as _, cred.as_ref())?;
     Ok(0)
 }
 
@@ -306,7 +306,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    super::with_current_cred_policy(|policy| f.inner().set_len_with_policy(length as _, policy))?;
     Ok(0)
 }
 
@@ -382,7 +382,9 @@ pub fn sys_fallocate(
                     return Err(StarryError::OperationNotSupported);
                 }
                 if new_len != old_len {
-                    file.set_len(new_len)?;
+                    super::with_current_cred_policy(|policy| {
+                        file.set_len_with_policy(new_len, policy)
+                    })?;
                 }
             } else {
                 let mode = if keep_size {
@@ -535,7 +537,7 @@ pub(crate) fn sys_pread64(
     f.wait_device_readable(current)?;
     let read = f
         .inner()
-        .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
+        .read_for_io(VmBytesMut::new(current, buf, len), offset as _)?;
     Ok(read as _)
 }
 
@@ -576,7 +578,11 @@ pub(crate) fn sys_pwrite64(
     check_access(buf as usize, len)?;
     memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
     let data = copy_user_read_buf(current, buf, len)?;
-    let write = f.inner().write_at(data.as_slice(), offset as _)?;
+    let write = f.inner().write_at_with_policy(
+        data.as_slice(),
+        offset as _,
+        current.as_thread().cred().as_ref(),
+    )?;
     Ok(write as _)
 }
 
@@ -648,7 +654,7 @@ pub(crate) fn sys_preadv2(
         let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         f.wait_device_readable(current)?;
         Ok(f.inner()
-            .read_at(destination.into_io(), offset as _)
+            .read_for_io(destination.into_io(), offset as _)
             .map(|n| n as _)?)
     }
 }
@@ -693,7 +699,11 @@ pub(crate) fn sys_pwritev2(
         } else {
             memfd_checks_before_write_at(&file_like, offset as u64, source.byte_len() as u64)?;
             let data = copy_user_iov_read_buf(source)?;
-            Ok(file.inner().write_at(data.as_slice(), offset as _)? as _)
+            Ok(file.inner().write_at_with_policy(
+                data.as_slice(),
+                offset as _,
+                current.as_thread().cred().as_ref(),
+            )? as _)
         }
     }
 }
@@ -781,7 +791,6 @@ impl SendFileSource<'_> {
         &mut self,
         current: &UserTaskRef,
         dst: &mut SendFileDestination,
-        mode: &TransferMode,
         buf: &mut [u8],
     ) -> StarryResult<(usize, usize)> {
         let read = match self {
@@ -818,11 +827,7 @@ impl SendFileSource<'_> {
             }
             Self::Offset { file, position, .. } => {
                 file.wait_device_readable(current)?;
-                if matches!(mode, TransferMode::Sendfile) {
-                    file.inner().read_for_io(&mut *buf, **position)?
-                } else {
-                    file.inner().read_at(&mut *buf, **position)?
-                }
+                file.inner().read_for_io(&mut *buf, **position)?
             }
         };
         if read == 0 {
@@ -842,7 +847,11 @@ impl SendFileDestination {
             SendFileDestination::Offset(file, user, pos) => {
                 let file_like: Arc<dyn FileLike> = file.clone();
                 super::memfd::memfd_checks_before_write_at(&file_like, *pos, buf.len() as u64)?;
-                let bytes_written = file.inner().write_at(buf, *pos)?;
+                let bytes_written = file.inner().write_at_with_policy(
+                    buf,
+                    *pos,
+                    current.as_thread().cred().as_ref(),
+                )?;
                 *pos += bytes_written as u64;
                 user.vm_write(current, *pos)?;
                 Ok(bytes_written)
@@ -889,7 +898,7 @@ fn do_send(
         }
         let to_read = buf.len().min(remaining);
         let (bytes_read, bytes_written) =
-            match src.transfer_chunk(current, &mut dst, &mode, &mut buf[..to_read]) {
+            match src.transfer_chunk(current, &mut dst, &mut buf[..to_read]) {
                 Ok((0, _)) => break,
                 Ok(progress) => progress,
                 // sendfile reports the accepted prefix even if a later chunk fails.
@@ -1041,7 +1050,10 @@ pub fn sys_copy_file_range(
         return Err(StarryError::InvalidInput);
     }
 
-    if file_out.inner().access(FileFlags::APPEND).is_ok() {
+    if file_in.inner().access(FileFlags::READ).is_err()
+        || file_out.inner().access(FileFlags::WRITE).is_err()
+        || file_out.inner().access(FileFlags::APPEND).is_ok()
+    {
         return Err(StarryError::BadFileDescriptor);
     }
 
@@ -1057,20 +1069,31 @@ pub fn sys_copy_file_range(
         off_out.vm_read(current)?
     };
 
+    // Match Linux v6.12 generic_copy_file_checks + rw_verify_area:
+    // check raw unsigned offset wrap first, enforce target max_offset before
+    // negative-offset rejection, clamp to source EOF and target max_offset,
+    // then check same-inode overlap.
+    let raw_len = len as u64;
+    if pos_in.checked_add(raw_len).is_none() || pos_out.checked_add(raw_len).is_none() {
+        return Err(StarryError::from(Errno::EOVERFLOW));
+    }
+    let max_offset = i64::MAX as u64;
+    if pos_out == max_offset {
+        return Err(StarryError::from(Errno::EFBIG));
+    }
+    if (pos_in as i64) < 0 || (pos_out as i64) < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+
+    let size_in = file_in.inner().backend()?.len()?;
+    let len = len
+        .min(size_in.saturating_sub(pos_in).min(usize::MAX as u64) as usize)
+        .min((max_offset - pos_out).min(usize::MAX as u64) as usize);
+
     if len > 0 && meta_in.device == meta_out.device && meta_in.inode == meta_out.inode {
-        let copy_last = (len as u64)
-            .checked_sub(1)
-            .ok_or(StarryError::InvalidInput)?;
-
-        let in_end = pos_in
-            .checked_add(copy_last)
-            .ok_or(StarryError::InvalidInput)?;
-
-        let out_end = pos_out
-            .checked_add(copy_last)
-            .ok_or(StarryError::InvalidInput)?;
-
-        if in_end >= pos_out && pos_in <= out_end {
+        let in_end = pos_in + len as u64;
+        let out_end = pos_out + len as u64;
+        if in_end > pos_out && pos_in < out_end {
             return Err(StarryError::InvalidInput);
         }
     }

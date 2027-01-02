@@ -19,7 +19,7 @@ use axfs_ng_vfs::{
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
     backing::{OverlayBacking, OverlayFile},
-    copy_up::apply_upper_metadata_raw,
+    copy_up::{apply_upper_metadata_raw, touch_upper_atime_raw},
     owner::InodeOwner,
 };
 
@@ -272,6 +272,13 @@ impl NodeOps for OverlayDir {
     }
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         apply_upper_metadata_raw(&self.ensure_upper()?, update)
+    }
+
+    fn touch_atime(&self, atime: axfs_ng_vfs::FileTime) -> VfsResult<()> {
+        let Some(upper) = self.upper() else {
+            return Ok(());
+        };
+        touch_upper_atime_raw(&upper, atime)
     }
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.fs.as_ref()

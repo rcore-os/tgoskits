@@ -569,9 +569,26 @@ impl PageObject {
         }
     }
 
-    pub(crate) fn check_slot_publishable_under_graph(&self) -> StarryResult {
+    pub(crate) fn check_publishable(
+        &self,
+        expected_writeback_generation: Option<u64>,
+    ) -> StarryResult {
+        Self::classify_publish_state(self.state())?;
+        // A completed protection round can leave a clean page back in Present.
+        if expected_writeback_generation.is_some_and(|g| g != self.writeback_generation()) {
+            return Err(StarryError::ResourceBusy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_slot_publish_graph(
+        &self,
+        expected_writeback_generation: Option<u64>,
+        apply_pte: impl FnOnce() -> StarryResult,
+    ) -> StarryResult {
         let _graph = self.mapping_graph.lock_irqsave();
-        Self::classify_publish_state(self.state())
+        self.check_publishable(expected_writeback_generation)?;
+        apply_pte()
     }
 
     /// Serializes fault page-state validation, optional rmap publication for
@@ -585,13 +602,14 @@ impl PageObject {
     pub(crate) fn with_fault_pte_graph<C, T, E>(
         &self,
         write_access: bool,
+        expected_writeback_generation: Option<u64>,
         publish: Option<FaultSlotPublication<'_, '_, '_>>,
         ctx: &mut C,
         preimage_matches: impl Fn(&C) -> bool,
         apply_pte: impl FnOnce(&mut C) -> Result<T, E>,
     ) -> Result<(T, bool), FaultPteGuardError<E>> {
         let _graph = self.mapping_graph.lock_irqsave();
-        if Self::classify_publish_state(self.state()).is_err() {
+        if self.check_publishable(expected_writeback_generation).is_err() {
             return Err(FaultPteGuardError::PageUnavailable);
         }
         if !preimage_matches(ctx) {
@@ -685,30 +703,39 @@ impl PageObject {
         }
     }
 
-    pub(crate) fn publish_slot_graph_checked(&self, key: MappingSlotKey) -> StarryResult {
+    pub(crate) fn publish_slot_graph_checked(
+        &self,
+        key: MappingSlotKey,
+        expected_writeback_generation: Option<u64>,
+        apply_pte: impl FnOnce() -> StarryResult,
+    ) -> StarryResult {
         let mut reservation = self
             .rmap
             .prepare_replace(1)
             .map_err(|_| StarryError::NoMemory)?;
         let result = {
             let _graph = self.mapping_graph.lock_irqsave();
-            Self::classify_publish_state(self.state()).and_then(|()| {
-                let current = self.mapping_refs.load(Ordering::Acquire);
-                let next = current.checked_add(1).ok_or(StarryError::BadState)?;
-                self.rmap
-                    .replace_reserved(&[], &[key], &mut reservation)
-                    .map_err(|_| StarryError::BadState)?;
-                match Self::classify_publish_state(self.state()) {
-                    Ok(()) => {
-                        self.mapping_refs.store(next, Ordering::Release);
-                        Ok(())
+            self.check_publishable(expected_writeback_generation)
+                .and_then(|()| {
+                    let current = self.mapping_refs.load(Ordering::Acquire);
+                    let next = current.checked_add(1).ok_or(StarryError::BadState)?;
+                    self.rmap
+                        .replace_reserved(&[], &[key], &mut reservation)
+                        .map_err(|_| StarryError::BadState)?;
+                    match self
+                        .check_publishable(expected_writeback_generation)
+                        .and_then(|()| apply_pte())
+                    {
+                        Ok(()) => {
+                            self.mapping_refs.store(next, Ordering::Release);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let _ = self.rmap.replace_reserved(&[key], &[], &mut reservation);
+                            Err(error)
+                        }
                     }
-                    Err(error) => {
-                        let _ = self.rmap.replace_reserved(&[key], &[], &mut reservation);
-                        Err(error)
-                    }
-                }
-            })
+                })
         };
         // Preparation may leave the old vector allocation in the token.
         // Release it only after the IRQ-saving graph guard has gone away.
@@ -717,7 +744,7 @@ impl PageObject {
     }
 
     fn publish_slot_graph(&self, key: MappingSlotKey) -> bool {
-        self.publish_slot_graph_checked(key).is_ok()
+        self.publish_slot_graph_checked(key, None, || Ok(())).is_ok()
     }
 
     fn detach_slot_graph(&self, key: MappingSlotKey) -> bool {
@@ -879,6 +906,10 @@ impl PageObject {
             return Err(EvictionError::Busy);
         }
         Ok(EvictionLease { page: self.clone() })
+    }
+
+    pub(crate) fn writeback_generation(&self) -> u64 {
+        self.writeback_generation.load(Ordering::Acquire)
     }
 
     /// Begins one writeback protection generation.  While this lease exists a
@@ -1225,7 +1256,11 @@ impl MappingSlot {
             .store(RssKind::slot_value(kind), Ordering::Release);
     }
 
-    pub(crate) fn publish_checked(&self) -> StarryResult {
+    pub(crate) fn publish_checked(
+        &self,
+        expected_writeback_generation: Option<u64>,
+        apply_pte: impl FnOnce() -> StarryResult,
+    ) -> StarryResult {
         if self
             .state
             .compare_exchange(
@@ -1238,10 +1273,14 @@ impl MappingSlot {
         {
             return Err(StarryError::BadState);
         }
-        match self.page.publish_slot_graph_checked(MappingSlotKey {
-            space_id: self.mm_id,
-            va: self.va,
-        }) {
+        match self.page.publish_slot_graph_checked(
+            MappingSlotKey {
+                space_id: self.mm_id,
+                va: self.va,
+            },
+            expected_writeback_generation,
+            apply_pte,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = self.state.compare_exchange(
@@ -1257,7 +1296,7 @@ impl MappingSlot {
 
     #[cfg(test)]
     pub(crate) fn publish(&self) -> bool {
-        self.publish_checked().is_ok()
+        self.publish_checked(None, || Ok(())).is_ok()
     }
 
     pub(crate) fn detach(&self) -> bool {
@@ -1474,7 +1513,7 @@ mod tests {
             page.clone(),
             Some(RssKind::Anon),
         );
-        assert!(slot_a.publish_checked().is_ok());
+        assert!(slot_a.publish_checked(None, || Ok(())).is_ok());
         assert_eq!(slot_a.state(), SlotState::Present);
         assert_eq!(page.mapping_refs(), 1);
 
@@ -1482,6 +1521,7 @@ mod tests {
         let mut pte_written = false;
         let result = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot_b,
                 reservation: &mut reservation,
@@ -1662,11 +1702,12 @@ mod tests {
         );
         let mut pte_calls = 0usize;
 
-        assert!(matches!(slot.publish_checked(), Err(StarryError::BadState)));
+        assert!(matches!(slot.publish_checked(None, || Ok(())), Err(StarryError::BadState)));
         assert_eq!(slot.state(), SlotState::Reserved);
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 None,
                 &mut pte_calls,
                 |_| true,
@@ -1683,7 +1724,7 @@ mod tests {
 
         let writeback = page.writeback_lease().unwrap();
         assert!(matches!(
-            slot.publish_checked(),
+            slot.publish_checked(None, || Ok(())),
             Err(StarryError::ResourceBusy)
         ));
         assert_eq!(slot.state(), SlotState::Reserved);
@@ -1692,6 +1733,7 @@ mod tests {
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 None,
                 &mut pte_calls,
                 |_| true,
@@ -1706,6 +1748,7 @@ mod tests {
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 Some(FaultSlotPublication {
                     slot: &slot,
                     reservation: &mut wb_reservation,
@@ -1728,13 +1771,14 @@ mod tests {
 
         let eviction = page.eviction_lease().unwrap();
         assert!(matches!(
-            slot.publish_checked(),
+            slot.publish_checked(None, || Ok(())),
             Err(StarryError::ResourceBusy)
         ));
         assert_eq!(slot.state(), SlotState::Reserved);
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 None,
                 &mut pte_calls,
                 |_| true,
@@ -1749,7 +1793,7 @@ mod tests {
         assert!(eviction.cancel());
 
         assert!(page.mark_lazy_free());
-        assert!(slot.publish_checked().is_ok());
+        assert!(slot.publish_checked(None, || Ok(())).is_ok());
         assert_eq!(slot.state(), SlotState::Present);
         assert_eq!(page.mapping_refs(), 1);
         assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
@@ -1769,13 +1813,14 @@ mod tests {
             None,
         );
         assert!(matches!(
-            retired_slot.publish_checked(),
+            retired_slot.publish_checked(None, || Ok(())),
             Err(StarryError::BadState)
         ));
         assert_eq!(retired_slot.state(), SlotState::Reserved);
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 None,
                 &mut pte_calls,
                 |_| true,
@@ -1814,6 +1859,7 @@ mod tests {
         let mut stale_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let stale = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut stale_reservation,
@@ -1836,6 +1882,7 @@ mod tests {
         let unchanged_update = page.with_fault_pte_graph(
             true,
             None,
+            None,
             &mut pte_written,
             |written| !*written,
             |_written| Err::<(), &str>("unchanged-update"),
@@ -1853,6 +1900,7 @@ mod tests {
         let mut unchanged_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let unchanged_install = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut unchanged_reservation,
@@ -1879,6 +1927,7 @@ mod tests {
         let mut partial_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let partial_install = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut partial_reservation,

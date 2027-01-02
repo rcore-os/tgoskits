@@ -1,7 +1,14 @@
-use crate::{CreateSpec, Location, NodePermission, OpenAccess, RenameOptions, VfsResult};
+use crate::{
+    CreateSpec, Location, Metadata, NodePermission, NodeType, OpenAccess, RenameOptions, VfsResult,
+};
 
 /// Filesystem access and mutation authorization supplied by the caller.
 pub trait AccessPolicy {
+    /// Returns a replacement mode if a content write must clear set-id bits.
+    fn mode_after_content_modification(&self, metadata: &Metadata) -> Option<NodePermission> {
+        default_cleared_setid_mode(metadata)
+    }
+
     /// Authorizes access to a resolved node. The mask uses the low three mode bits.
     fn check_access(&self, node: &Location, required: NodePermission) -> VfsResult<()>;
 
@@ -60,6 +67,17 @@ pub trait AccessPolicy {
     ) -> VfsResult<()> {
         Ok(())
     }
+}
+
+fn default_cleared_setid_mode(metadata: &Metadata) -> Option<NodePermission> {
+    if metadata.node_type != NodeType::RegularFile {
+        return None;
+    }
+    let mut mode = metadata.mode - NodePermission::SET_UID;
+    if mode.contains(NodePermission::GROUP_EXEC) {
+        mode.remove(NodePermission::SET_GID);
+    }
+    (mode.bits() != metadata.mode.bits()).then_some(mode)
 }
 
 /// Access policy for trusted callers such as the initial root filesystem loader.

@@ -297,10 +297,13 @@ enum PtePublicationPolicy {
 
 struct PreparedSlotPublication {
     key: MappingSlotKey,
+    paddr: PhysAddr,
     previous: Option<Arc<MappingSlot>>,
     replacement: Option<Arc<MappingSlot>>,
     resident_kind: Option<RssKind>,
     provider_publication: ProviderPublication,
+    expected_writeback_generation: Option<u64>,
+    deferred_write_flags: Option<MappingFlags>,
     mapping_delta: MappingDelta,
     resident_delta: ResidentDelta,
 }
@@ -3121,10 +3124,13 @@ impl AddrSpace {
         let owner_page = &owner.page;
         let PreparedSlotPublication {
             key,
+            paddr: _,
             previous,
             replacement,
             resident_kind,
             provider_publication,
+            expected_writeback_generation: _,
+            deferred_write_flags: _,
             mapping_delta,
             resident_delta,
         } = slot_publication;
@@ -3319,7 +3325,7 @@ impl AddrSpace {
                 Ok(_) | Err(_) => return Err(StarryError::BadState),
             }
         }
-        PageObject::classify_publish_state(page.state())?;
+        page.check_publishable(owner.expected_writeback_generation)?;
 
         let key = MappingSlotKey {
             space_id: self.id,
@@ -3417,10 +3423,13 @@ impl AddrSpace {
         resident_delta.checked_add_assign(ResidentDelta::for_pages(resident_kind, pages))?;
         Ok(PreparedSlotPublication {
             key,
+            paddr,
             previous,
             replacement,
             resident_kind,
             provider_publication,
+            expected_writeback_generation: owner.expected_writeback_generation,
+            deferred_write_flags: owner.deferred_write_flags,
             mapping_delta,
             resident_delta,
         })
@@ -3433,13 +3442,25 @@ impl AddrSpace {
     ) -> StarryResult {
         let PreparedSlotPublication {
             key,
+            paddr,
             previous,
             replacement,
             resident_kind,
             provider_publication,
+            expected_writeback_generation,
+            deferred_write_flags,
             mapping_delta: _,
             resident_delta: _,
         } = publication;
+        let pt = &mut self.pt;
+        let upgrade_write_pte = || -> StarryResult {
+            if let Some(write_flags) = deferred_write_flags
+                && pt.remap_page(key.va, paddr, write_flags)? != PAGE_SIZE_4K
+            {
+                return Err(StarryError::BadState);
+            }
+            Ok(())
+        };
         let Some(replacement) = replacement else {
             let current = self.mapping_slots.get(&key).ok_or(StarryError::BadState)?;
             if previous
@@ -3448,7 +3469,9 @@ impl AddrSpace {
             {
                 return Err(StarryError::BadState);
             }
-            current.page.check_slot_publishable_under_graph()?;
+            current
+                .page
+                .with_slot_publish_graph(expected_writeback_generation, upgrade_write_pte)?;
             current.set_resident_kind(resident_kind);
             current.page.set_resident_kind(resident_kind);
             if provider_publication == ProviderPublication::Pending {
@@ -3469,7 +3492,9 @@ impl AddrSpace {
             return Err(StarryError::BadState);
         }
 
-        if let Err(error) = replacement.publish_checked() {
+        if let Err(error) =
+            replacement.publish_checked(expected_writeback_generation, upgrade_write_pte)
+        {
             if let Some(previous) = previous
                 && (!previous.restore() || self.mapping_slots.insert(key, previous).is_some())
             {
@@ -4574,9 +4599,13 @@ impl AddrSpace {
                 )
                 .map(|()| AddressSpaceMutationOutcome::Complete);
         }
-        if populate
-            && let Err(populate_error) =
-                self.apply_populate_area(start, size, permissions.current, None)
+        // Eager population of shared file mappings must not simulate a store.
+        let access = if populate && backend.shared_file_lease().is_some() {
+            permissions.current - MappingFlags::WRITE
+        } else {
+            permissions.current
+        };
+        if populate && let Err(populate_error) = self.apply_populate_area(start, size, access, None)
         {
             return self
                 .abort_unpublished_parked_mapping_mutation(
@@ -7091,7 +7120,15 @@ impl AddrSpace {
         if attempt.prepared().materialization.owner().is_none() {
             return PageFaultApplyOutcome::Cancel(FaultResult::Handled);
         }
-        let (owner_va, owner_paddr, owner_page_size, owner_transition, desired_flags, owner_page) = {
+        let (
+            owner_va,
+            owner_paddr,
+            owner_page_size,
+            owner_transition,
+            desired_flags,
+            owner_page,
+            expected_generation,
+        ) = {
             let prepared = attempt.prepared();
             let owner = prepared
                 .materialization
@@ -7107,6 +7144,7 @@ impl AddrSpace {
                 owner.transition,
                 desired_flags,
                 owner.page.clone(),
+                owner.expected_writeback_generation,
             )
         };
         let mapping_preimage = match self.capture_mapping_preimage(range) {
@@ -7211,6 +7249,7 @@ impl AddrSpace {
                     .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
                 match owner_page.with_fault_pte_graph(
                     write_access,
+                    expected_generation,
                     publish,
                     pt,
                     |pt| fault_preimage.matches(range.start, pt),
@@ -8115,6 +8154,162 @@ mod tests {
 
     #[cfg(axtest)]
     #[axtest::axtest]
+    fn completed_writeback_invalidates_prepared_write_fault() {
+        use super::{
+            AddrSpace, FaultResult, MappingFlags, MappingOperation, PageFaultApplyOutcome,
+            PagingError,
+        };
+        use ax_fs_ng::file::{CachedFile, FileFlags};
+        use ax_plat::arch::trap::PageFaultFlags;
+
+        // Keep tmpfs as independent backing and exercise the disk cache above it.
+        let backing = create_test_cached_file("fault-writeback-complete", 0x5a, 1);
+        let location = backing.location().clone();
+        let resident = core::mem::take(&mut *location.user_data());
+        let cache = CachedFile::get_or_create(location.clone()).unwrap();
+        let detached = core::mem::replace(&mut *location.user_data(), resident);
+        drop(detached);
+        assert!(!cache.in_memory());
+        let start = VirtAddr::from(0x7400_0000);
+        let mut space = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let op = MappingOperation::new_file(
+            start,
+            cache.clone(),
+            FileFlags::READ | FileFlags::WRITE,
+            0,
+            true,
+        )
+        .unwrap();
+        space.map(start, PAGE_SIZE_4K, flags, false, op).unwrap();
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let plan = space
+            .plan_page_fault(start, write, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        assert!(cache.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        let mut attempt = prepared.into_apply_attempt();
+        assert!(matches!(
+            space.apply_prepared_page_fault(&mut attempt),
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        attempt.cancel().unwrap();
+        assert!(matches!(space.pt.query(start), Err(PagingError::NotMapped)));
+        assert!(matches!(
+            space.handle_page_fault_result(start, write),
+            FaultResult::Handled
+        ));
+        assert!(
+            space
+                .pt
+                .query(start)
+                .unwrap()
+                .1
+                .contains(MappingFlags::WRITE)
+        );
+        space.write(start, &[0x72]).unwrap();
+        space.reset_uninstalled_for_loader().unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        let mut byte = [0];
+        assert_eq!(backing.read_at(&mut byte[..], 0), Ok(1));
+        assert_eq!(byte, [0x72]);
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn completed_writeback_invalidates_populate_write_publication() {
+        use super::{
+            AddrSpace, MappingFlags, MappingOperation, PagingError, PopulateRequest,
+            PtePublicationPolicy, StarryError, VirtAddrRange,
+        };
+        use ax_fs_ng::file::{CachedFile, FileFlags};
+
+        let backing = create_test_cached_file("populate-writeback-complete", 0x5a, 1);
+        let location = backing.location().clone();
+        let resident = core::mem::take(&mut *location.user_data());
+        let cache = CachedFile::get_or_create(location.clone()).unwrap();
+        let detached = core::mem::replace(&mut *location.user_data(), resident);
+        drop(detached);
+        assert!(!cache.in_memory());
+        let start = VirtAddr::from(0x7400_0000);
+        let range = VirtAddrRange::from_start_size(start, PAGE_SIZE_4K);
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let op = MappingOperation::new_file(
+            start,
+            cache.clone(),
+            FileFlags::READ | FileFlags::WRITE,
+            0,
+            true,
+        )
+        .unwrap();
+        let mut space = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        space.map(start, PAGE_SIZE_4K, flags, false, op).unwrap();
+
+        // 1. NotMapped -> WRITE populate keeps hardware PTE read-only before publication,
+        //    and rejects stale writeback_generation inside `mapping_graph`.
+        let backend = space.vma_root.lookup_entry(start).unwrap().operation_clone();
+        let preimage = space.capture_mapping_preimage(range).unwrap();
+        let request = PopulateRequest::area(range, backend.page_size()).unwrap();
+        let mat = backend
+            .populate(space.id, request, flags, MappingFlags::WRITE, &mut space.pt)
+            .unwrap();
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        let prepared = space
+            .prepare_pte_owner_publications(&backend, range, &mat, PtePublicationPolicy::Strict)
+            .unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        assert!(cache.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        assert!(matches!(
+            space.apply_pte_owner_publications(&backend, prepared, PtePublicationPolicy::Strict),
+            Err(StarryError::ResourceBusy)
+        ));
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        space.restore_mapping_preimage(range, preimage).unwrap();
+        assert!(matches!(space.pt.query(start), Err(PagingError::NotMapped)));
+
+        // 2. Mapped RO -> WRITE populate keeps PTE read-only until graph-locked apply,
+        //    and rejects stale writeback_generation inside `with_slot_publish_graph`.
+        space
+            .populate_area(start, PAGE_SIZE_4K, MappingFlags::READ)
+            .unwrap();
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        let preimage = space.capture_mapping_preimage(range).unwrap();
+        let request = PopulateRequest::area(range, backend.page_size()).unwrap();
+        let mat = backend
+            .populate(space.id, request, flags, MappingFlags::WRITE, &mut space.pt)
+            .unwrap();
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        let prepared = space
+            .prepare_pte_owner_publications(&backend, range, &mat, PtePublicationPolicy::Strict)
+            .unwrap();
+        let page = mat.owners()[0].page.clone();
+        assert!(page.writeback_lease().unwrap().complete().is_ok());
+        assert_eq!(page.state(), super::PageState::Present);
+        assert!(matches!(
+            space.apply_pte_owner_publications(&backend, prepared, PtePublicationPolicy::Strict),
+            Err(StarryError::ResourceBusy)
+        ));
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        space.restore_mapping_preimage(range, preimage).unwrap();
+        assert!(!space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+
+        // 3. A clean retry upgrades hardware WRITE under `mapping_graph` and persists writes.
+        space
+            .populate_area(start, PAGE_SIZE_4K, MappingFlags::WRITE)
+            .unwrap();
+        assert!(space.pt.query(start).unwrap().1.contains(MappingFlags::WRITE));
+        space.write(start, &[0x6d]).unwrap();
+        space.reset_uninstalled_for_loader().unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        let mut byte = [0];
+        assert_eq!(backing.read_at(&mut byte[..], 0), Ok(1));
+        assert_eq!(byte, [0x6d]);
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
     fn fault_retries_cleanly_while_writeback_lease_is_active() {
         use ax_fs_ng::vfs::FileFlags;
         use ax_plat::arch::trap::PageFaultFlags;
@@ -8252,8 +8447,8 @@ mod tests {
         use alloc::sync::Arc;
 
         use ax_fs_ng::vfs::FileBackend;
-        use ax_io::{IoBuf, Read};
         use ax_plat::arch::trap::PageFaultFlags;
+        use axfs_ng_vfs::{AccessPolicy, Location, Metadata, NodePermission, VfsResult};
 
         use super::{
             AddrSpace, FaultResult, MappingFlags, MappingOperation, MappingSlotKey,
@@ -8261,29 +8456,32 @@ mod tests {
         };
         use crate::sync::Mutex;
 
-        struct ApplyDuringWrite<F> {
-            byte: u8,
-            left: usize,
-            on_read: Option<F>,
-        }
-        impl<F: FnOnce()> IoBuf for ApplyDuringWrite<F> {
-            fn remaining(&self) -> usize {
-                self.left
-            }
-        }
-        impl<F: FnOnce()> Read for ApplyDuringWrite<F> {
-            fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
-                if let Some(run) = self.on_read.take() {
+        struct ApplyDuringGrow<F>(Mutex<Option<F>>);
+        impl<F: FnOnce()> AccessPolicy for ApplyDuringGrow<F> {
+            fn mode_after_content_modification(
+                &self,
+                _metadata: &Metadata,
+            ) -> Option<NodePermission> {
+                if let Some(run) = self.0.lock().take() {
                     run();
                 }
-                let n = buf.len().min(self.left);
-                buf[..n].fill(self.byte);
-                self.left -= n;
-                Ok(n)
+                None
+            }
+
+            fn check_access(&self, _node: &Location, _required: NodePermission) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn check_sticky_delete(&self, _parent: &Location, _node: &Location) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn check_hard_link(&self, _node: &Location) -> VfsResult<()> {
+                Ok(())
             }
         }
 
-        let cache = create_test_cached_file("private-cache-fork-busy", 0x5a, 4);
+        let cache = create_test_cached_file("private-cache-fork-busy", 0x5a, 1);
         let start = VirtAddr::from_usize(0x7490_0000);
         let size = PAGE_SIZE_4K * 4;
         let rw_flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
@@ -8315,31 +8513,32 @@ mod tests {
             prepared.materialization.owner().unwrap().resident_kind,
             Some(RssKind::File)
         );
-        let mut attempt = Some(prepared.into_apply_attempt());
-        cache
-            .write_at(
-                ApplyDuringWrite {
-                    byte: 0x11,
-                    left: PAGE_SIZE_4K,
-                    on_read: Some(|| {
-                        let mut active = attempt.take().unwrap();
-                        assert!(matches!(
-                            parent.lock().apply_prepared_page_fault(&mut active),
-                            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
-                        ));
-                        assert!(parent.lock().mapping_slots.is_empty());
-                        assert!(!parent.lock().mutation_gate.needs_repair());
-                        active.cancel().unwrap();
-                    }),
-                },
-                0,
-            )
+        let attempt = Mutex::new(Some(prepared.into_apply_attempt()));
+        let policy = ApplyDuringGrow(Mutex::new(Some(|| {
+            let mut active = attempt.lock().take().unwrap();
+            assert!(
+                parent
+                    .lock()
+                    .page_fault_plan_is_current(&active.prepared().plan)
+            );
+            assert!(matches!(
+                parent.lock().apply_prepared_page_fault(&mut active),
+                PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+            ));
+            assert!(parent.lock().mapping_slots.is_empty());
+            assert!(!parent.lock().mutation_gate.needs_repair());
+            active.cancel().unwrap();
+        })));
+        let page1 = alloc::vec![0x22u8; PAGE_SIZE_4K];
+        FileBackend::Cached(cache.clone())
+            .write_at_with_policy(page1.as_slice(), PAGE_SIZE_4K as u64, &policy)
             .unwrap();
+        assert!(attempt.lock().is_none());
 
-        for (idx, fill) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
+        for (idx, fill) in [(0usize, 0x11u8), (2, 0x33), (3, 0x44)] {
             let buf = alloc::vec![fill; PAGE_SIZE_4K];
             cache
-                .write_at(buf.as_slice(), ((idx + 1) * PAGE_SIZE_4K) as u64)
+                .write_at(buf.as_slice(), (idx * PAGE_SIZE_4K) as u64)
                 .unwrap();
         }
         let [va0, va1, va2, va3] = [0, 1, 2, 3].map(|i| start + PAGE_SIZE_4K * i);

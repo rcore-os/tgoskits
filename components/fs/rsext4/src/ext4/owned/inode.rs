@@ -412,14 +412,40 @@ where
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
+        self.write_inode_with_policy(
+            number,
+            offset,
+            input,
+            WriteMetadataPolicy::UpdateWriteAccess,
+        )
+    }
+
+    /// Like [`Self::write_inode`] with timestamps and set-id bits managed by the VFS.
+    pub fn write_inode_without_timestamps(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+    ) -> Ext4Result<()> {
+        self.write_inode_with_policy(number, offset, input, WriteMetadataPolicy::Preserve)
+    }
+
+    fn write_inode_with_policy(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+        policy: WriteMetadataPolicy,
+    ) -> Ext4Result<()> {
         self.ensure_writable("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
-        write_inode_data(
+        write_inode_data_with_policy(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             input,
+            policy,
         )
     }
 

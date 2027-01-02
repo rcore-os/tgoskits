@@ -255,7 +255,9 @@ impl Ext4Filesystem {
             state.ext4.disable_background_writeback()?;
         }
         state.dirty = true;
-        let result = state.ext4.write_inode(inode, offset, bytes);
+        let result = state
+            .ext4
+            .write_inode_without_timestamps(inode, offset, bytes);
         if self.writeback.enabled {
             // Re-enable without another mount-time sync. The caller retains
             // exclusion, so no mutation can observe the temporary mode.
