@@ -968,7 +968,7 @@ upload_xtask_bin_artifact = true
                 self.assertNotIn("test-axvisor-riscv64-qemu-smoke-ipi", rows)
                 self.assertFalse(any(check_id.startswith("suite-") for check_id in rows))
                 self.assertEqual(
-                    rows[ci_plan.SYSTEM_CATALOG_CHECK_ID]["command"], "cargo xtask test check"
+                    rows[ci_plan.SYSTEM_CATALOG_CHECK_ID]["command"], "cargo xtask ci check"
                 )
                 self.assertIn(
                     "cargo xtask test qemu --os starry --arch aarch64 --resource default",

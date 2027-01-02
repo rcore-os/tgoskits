@@ -18,6 +18,7 @@ PROFILE_FIELDS = {
     "required_owner",
     "require_kvm",
     "allow_fork_pull_request",
+    "capabilities",
 }
 REQUIRED_PROFILE_FIELDS = {"runs_on", "environment"}
 
@@ -93,6 +94,10 @@ def validate_runner_profile(profile: dict[str, Any], location: str) -> None:
             f"{location} self_hosted_owner requires a self-hosted runner"
         )
     fallback = profile.get("fallback_environment")
+    if fallback is None and profile.get("self_hosted_owner"):
+        raise RunnerProfileError(
+            f"{location} self_hosted_owner requires fallback_environment"
+        )
     if fallback is not None:
         if not profile.get("self_hosted_owner"):
             raise RunnerProfileError(
@@ -113,10 +118,55 @@ def validate_runner_profile(profile: dict[str, Any], location: str) -> None:
             f"{location} field 'allow_fork_pull_request' must be boolean"
         )
     if allow_fork and (
-        not {"self-hosted", "board"}.issubset(runs_on)
+        not is_board_runner(profile)
         or not profile.get("required_owner")
     ):
         raise RunnerProfileError(
             f"{location} allow_fork_pull_request requires a self-hosted board "
             "runner and required_owner"
         )
+    capabilities = profile.get("capabilities", [])
+    if (
+        not isinstance(capabilities, list)
+        or any(not isinstance(name, str) for name in capabilities)
+        or len(set(capabilities)) != len(capabilities)
+    ):
+        raise RunnerProfileError(f"{location} capabilities must be a unique string array")
+    unsupported = set(capabilities) - _possible_capabilities(profile)
+    if unsupported:
+        raise RunnerProfileError(
+            f"{location} runner setup cannot provide capabilities: {', '.join(sorted(unsupported))}"
+        )
+
+
+def is_board_runner(profile: dict[str, Any]) -> bool:
+    return profile["environment"] == "host" and {"self-hosted", "linux", "board"}.issubset(
+        profile["runs_on"]
+    )
+
+
+def fallback_capabilities(environment: str) -> set[str]:
+    # The matrix planner always sends fallback jobs to ubuntu-latest.
+    return _possible_capabilities({"runs_on": ["ubuntu-latest"], "environment": environment})
+
+
+def _possible_capabilities(profile: dict[str, Any]) -> set[str]:
+    labels = set(profile["runs_on"])
+    environment = profile["environment"]
+    possible = set()
+    if labels == {"ubuntu-latest"}:
+        # An isolated GitHub-hosted VM avoids shared-host audio timing stalls.
+        possible.add("exclusive-audio")
+    if environment == "axvisor-lvz":
+        possible.add("lvz")
+    if (
+        {"self-hosted", "linux", "kvm"}.issubset(labels)
+        and environment == "host"
+        and profile.get("require_kvm")
+    ):
+        vendor = labels & {"intel", "amd"}
+        if vendor == {"intel"}:
+            possible.update(("kvm", "vmx"))
+        if vendor == {"amd"}:
+            possible.update(("kvm", "svm"))
+    return possible

@@ -29,6 +29,7 @@ from ci_impact import (
 from ci_runner_profiles import (
     GLOBAL_DEFAULT_RUNNER,
     RunnerProfileError,
+    is_board_runner,
     load_runner_profiles,
 )
 from ci_suite import (
@@ -45,6 +46,7 @@ from ci_suite import (
     validate_suite_catalog,
 )
 from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
+from ci_system_routes import SystemRoute
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_REPOSITORY = "rcore-os/tgoskits"
@@ -200,6 +202,18 @@ def load_catalog(
     *,
     workspace_packages: Mapping[str, Path] | None = None,
 ) -> list[dict[str, Any]]:
+    checks = load_check_documents(manifests)
+    _validate_artifact_contract(checks)
+    _validate_impact_contract(checks, workspace_packages)
+    try:
+        validate_suite_catalog(WORKSPACE_ROOT, checks)
+    except SuiteRouteError as error:
+        raise PlanError(str(error)) from error
+    return checks
+
+
+def load_check_documents(manifests: Iterable[Path]) -> list[dict[str, Any]]:
+    """Parse and normalize the shared documents without loading product sources."""
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     runner_profiles = _load_runner_profiles(RUNNER_PROFILES_MANIFEST)
@@ -246,6 +260,7 @@ def load_catalog(
             check["phase"] = phase
             # A shared manifest can route checks to different matrix groups.
             check["group"] = check.get("group", group)
+            check["manifest_group"] = group
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
                 _validate_benchmark_command(check, location)
@@ -256,12 +271,6 @@ def load_catalog(
                 check["nightly_only"] = True
             checks.append(check)
 
-    _validate_artifact_contract(checks)
-    _validate_impact_contract(checks, workspace_packages)
-    try:
-        validate_suite_catalog(WORKSPACE_ROOT, checks)
-    except SuiteRouteError as error:
-        raise PlanError(str(error)) from error
     return checks
 
 
@@ -692,6 +701,13 @@ def _validate_check(
             raise PlanError(f"{location} cannot mix system and non-system suites")
         if "command" in check or pull_request_command is not None:
             raise PlanError(f"{location} system suite cannot declare a command override")
+        board_runner = is_board_runner(check)
+        if any(item["kind"].endswith("-board") != board_runner for item in system):
+            raise PlanError(
+                f"{location} physical board runners and board system suites must be paired"
+            )
+        if board_runner and check.get("fallback_environment"):
+            raise PlanError(f"{location} board system suite cannot fall back to a hosted VM")
     elif "command" not in check:
         raise PlanError(f"{location} must declare a command or system suites")
 
@@ -780,7 +796,7 @@ def _validate_suite_registrations(suite: Any, phase: str, location: str) -> None
             expected_tier = "nightly" if phase == "nightly" else None
             if registration.get("tier") != expected_tier:
                 raise PlanError(f"{suite_location} tier must match the manifest phase")
-            key = (kind, arch, board, resource)
+            key = SystemRoute.from_registration(registration)
             if key in system_groups:
                 raise PlanError(f"{suite_location} duplicates a system group")
             system_groups.add(key)
@@ -1208,14 +1224,17 @@ def _system_since_for_check(check: dict[str, Any], context: PlanContext) -> Syst
 
 
 def _check_command(
-    check: dict[str, Any], context: PlanContext, system_since: SystemSince | None = None
+    check: dict[str, Any], context: PlanContext | None, system_since: SystemSince | None = None
 ) -> str:
-    override = _incremental_command_override(check, context)
+    override = _incremental_command_override(check, context) if context is not None else None
     if override is not None:
         return override
     if "command" in check:
         return check["command"]
-    groups = [_system_suite_command(suite, system_since) for suite in check["suite"]]
+    groups = [
+        _system_suite_command(suite, system_since, explicit_tier=context is None)
+        for suite in check["suite"]
+    ]
     if len(groups) == 1:
         return groups[0]
     # This script runs under bash -e. Accumulate independent group failures
@@ -1232,19 +1251,19 @@ def _check_command(
 
 
 def _system_suite_command(
-    suite: dict[str, Any], since: SystemSince | None
+    suite: dict[str, Any], since: SystemSince | None, *, explicit_tier: bool = False
 ) -> str:
-    os_name, platform = suite["kind"].split("-")
-    target = "arch" if platform == "qemu" else "board"
+    route = SystemRoute.from_registration(suite)
+    target_flag = "--arch" if route.env == "qemu" else "--board"
     args = [
-        "cargo", "xtask", "test", platform, "--os", os_name,
-        f"--{target}", suite[target], "--resource", suite.get("resource", "default"),
+        "cargo", "xtask", "test", route.env, "--os", route.os,
+        target_flag, route.target, "--resource", route.resource,
     ]
-    if "tier" in suite:
-        args.extend(("--tier", suite["tier"]))
+    if explicit_tier or "tier" in suite:
+        args.extend(("--tier", route.tier))
     # Rust owns case matching and broadens selection if the runner cannot
     # diff this commit, or if a changed file is shared or lacks an owner.
-    if since is not None and since.os_name == os_name:
+    if since is not None and since.os_name == route.os:
         args.extend(("--since", since.base_commit))
     return shlex.join(args)
 

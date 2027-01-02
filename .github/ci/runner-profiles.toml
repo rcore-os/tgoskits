@@ -1,8 +1,11 @@
 schema_version = 3
 
+# Capabilities are checked against runner labels and the execution environment.
+# Per-job inputs such as Wi-Fi secrets are validated separately.
 [profile.ubuntu-base]
 runs_on = ["ubuntu-latest"]
 environment = "base"
+capabilities = ["exclusive-audio"]
 
 [profile.ubuntu-host]
 runs_on = ["ubuntu-latest"]
@@ -11,6 +14,7 @@ environment = "host"
 [profile.ubuntu-axvisor-lvz]
 runs_on = ["ubuntu-latest"]
 environment = "axvisor-lvz"
+capabilities = ["lvz"]
 
 [profile.qcs]
 runs_on = ["self-hosted", "linux", "qcs"]
@@ -29,9 +33,11 @@ runs_on = ["self-hosted", "linux", "intel", "kvm"]
 environment = "host"
 required_owner = "rcore-os"
 require_kvm = true
+capabilities = ["kvm", "vmx"]
 
 [profile.kvm-amd]
 runs_on = ["self-hosted", "linux", "amd", "kvm"]
 environment = "host"
 required_owner = "rcore-os"
 require_kvm = true
+capabilities = ["kvm", "svm"]
