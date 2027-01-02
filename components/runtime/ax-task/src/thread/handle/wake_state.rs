@@ -133,6 +133,10 @@ impl ThreadCore {
         self.park_generation.load(Ordering::Acquire)
     }
 
+    pub(crate) fn park_sequence(&self) -> u64 {
+        self.park_sequence.load(Ordering::Acquire)
+    }
+
     pub(crate) fn state(&self) -> ThreadState {
         self.state.state()
     }

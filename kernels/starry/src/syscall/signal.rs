@@ -17,7 +17,7 @@ use crate::{
     signal::{SignalInfo, SignalSet, SignalStack, Signo},
     task::{
         PgidNumber, PidIdentity, ProcessGroup, ROOT_PID_NS, SignalCheckOutcome, TgidNumber,
-        TidNumber, UserTaskRef, block_next_signal, check_signals, check_signals_with_outcome,
+        TidNumber, UserTaskRef, check_signals, check_signals_with_outcome,
         current_pid_view,
         future::{UserWaitOutcome, block_on_user, block_on_user_timeout},
         get_user_task_by_number, process_identities, send_signal_to_process_data,
@@ -488,7 +488,6 @@ pub fn sys_rt_sigreturn(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
 ) -> crate::StarryResult<isize> {
-    block_next_signal();
     let mut user_memory = UserMemoryProvider::new(current);
     #[cfg(target_arch = "x86_64")]
     {
@@ -531,9 +530,8 @@ const SIGFRAME_ALIGNMENT: usize = 16;
 /// Reports the SIGSEGV Linux injects for a rejected `rt_sigreturn` frame.
 ///
 /// Linux `badframe` never turns a rejected frame into a syscall error: it
-/// reports SIGSEGV at the saved SP if decoded, or the frame SP if not. Delivery must
-/// happen before userspace resumes, so the restart guard armed by
-/// `block_next_signal` is consumed first.
+/// reports SIGSEGV at the saved SP if decoded, or the frame SP if not, and
+/// delivers it before userspace resumes.
 ///
 /// The interrupted FP state stays live. Linux only invalidates the CPU
 /// ownership of the saved state (`fpsimd_save_and_flush_current_state` ->
@@ -545,7 +543,6 @@ fn sigreturn_badframe(
     uctx: &mut UserContext,
     fault_address: usize,
 ) -> crate::StarryResult<isize> {
-    let _ = current.as_thread().unblock_next_signal_check();
     let code = frame_fault_code(current, fault_address);
     raise_signal_fatal(
         SignalInfo::new_fault(Signo::SIGSEGV, code, fault_address),

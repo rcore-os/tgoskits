@@ -8,8 +8,9 @@ use syscalls::Sysno;
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
     FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
-    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
-    ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
+    check_signals, check_signals_with_outcome, current_user_task,
+    handle_initial_ptrace_stop_current, ptrace_stop_current, ptrace_syscall_stop_current,
+    raise_signal_fatal,
 };
 use crate::{
     mm::{FaultResult, VmMutPtr, VmPtr},
@@ -71,6 +72,8 @@ pub fn new_user_task(
         let curr = current_user_task();
         let mut uctx = UserExecutionContext::bind(uctx)
             .expect("user register image must bind to its current runtime context");
+        let thr = curr.as_thread();
+        thr.publish_user_trap(&uctx, false);
         let mut futex_context = FutexContext::new(&curr);
 
         if let Some(tid) = (set_child_tid as *mut u32).nullable() {
@@ -79,52 +82,82 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let thr = curr.as_thread();
-        let resumed_from_initial_ptrace_stop =
-            if thr.proc_data.ptrace_stop_signo_for(thr.tid()).is_some() {
-                wait_existing_ptrace_stop_current(thr, &mut uctx);
-                true
-            } else if thr.tid().pid_number() == thr.proc_data.proc.pid().pid_number()
-                && thr.proc_data.ptrace_stop_signo().is_some()
-            {
-                let _ = ptrace_stop_current(thr, Signo::SIGSTOP, &mut uctx);
-                true
-            } else {
-                false
-            };
-        if resumed_from_initial_ptrace_stop {
+        if let Some(resume_signo) = handle_initial_ptrace_stop_current(thr, &mut uctx) {
             // `block_on_user` consumes the interruption that aborted the stop.
             // Re-scan pending signals before the first user instruction so an
-            // un-interceptable SIGKILL cannot be replaced by a racing `_exit(0)`.
+            // un-interceptable SIGKILL or a tracer-injected resume signal is
+            // delivered before userspace runs.
             while check_signals(&curr, &mut uctx, None, None) {}
+            if let Some(signo) = resume_signo {
+                // Clear any unconsumed bypass (e.g. if `signo` was ignored) so
+                // a later signal with the same number is never bypassed.
+                let _ = thr
+                    .proc_data
+                    .take_ptrace_resume_signal_bypass_for(thr.tid(), signo);
+            }
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut hw_singlestep_armed = false;
         while !thr.pending_exit() {
-            if thr.proc_data.has_ptrace_singlestep_work() {
-                let tid = thr.tid();
-                let is_ptraced =
-                    thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached();
-                if thr.proc_data.is_ptrace_singlestep_for(tid) && is_ptraced {
-                    #[cfg(any(
-                        target_arch = "riscv64",
-                        target_arch = "aarch64",
-                        target_arch = "loongarch64"
-                    ))]
+            if let Some(tid) = thr
+                .proc_data
+                .singlestep_if_active(|| (thr.tid(), thr.pid_identity()))
+            {
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                {
+                    // An IRQ can return here after the stepped branch reached
+                    // the planted breakpoint PC but before the breakpoint trap
+                    // was delivered. Report that as the completed single-step
+                    // instead of restoring the breakpoint and running past it.
+                    if crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
+                        &thr.proc_data,
+                        &thr.pid_identity(),
+                        &mut uctx,
+                    ) && ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx).is_some()
                     {
-                        // An IRQ can return here after the stepped branch reached
-                        // the planted breakpoint PC but before the breakpoint trap
-                        // was delivered. Report that as the completed single-step
-                        // instead of restoring the breakpoint and running past it.
-                        if crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
-                            &thr.proc_data,
-                            tid,
-                            &mut uctx,
-                        ) && ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx).is_some()
-                        {
-                            continue;
-                        }
+                        continue;
                     }
 
+                    match crate::syscall::ptrace_prepare_return_to_user(
+                        &thr.proc_data,
+                        &thr.pid_identity(),
+                        tid,
+                        &mut uctx,
+                        true,
+                    ) {
+                        crate::syscall::PtraceReturnPrep::XolArmed => {}
+                        crate::syscall::PtraceReturnPrep::EmulatedStepStop => {
+                            thr.publish_user_trap(&uctx, false);
+                            let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
+                            continue;
+                        }
+                        crate::syscall::PtraceReturnPrep::NoForeignBreakpoint => {
+                            crate::syscall::ptrace_setup_singlestep(&thr.proc_data, tid, &mut uctx);
+                        }
+                    }
+                }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
                     crate::syscall::ptrace_setup_singlestep(&thr.proc_data, tid, &mut uctx);
+                    hw_singlestep_armed = true;
+                }
+            } else {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if hw_singlestep_armed {
+                    let _ = uctx.clear_single_step_after_debug();
+                    hw_singlestep_armed = false;
+                }
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                if thr.proc_data.has_any_ptrace_ss_saved_insn() {
+                    let tid = thr.tid();
+                    crate::syscall::ptrace_cancel_singlestep_breakpoint(&thr.proc_data, tid);
+                    let _ = crate::syscall::ptrace_prepare_return_to_user(
+                        &thr.proc_data,
+                        &thr.pid_identity(),
+                        tid,
+                        &mut uctx,
+                        false,
+                    );
                 }
             }
 
@@ -132,70 +165,129 @@ pub fn new_user_task(
                 .enter()
                 .expect("return-to-user validation must match the current task and address space");
 
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            let mut xol_syscall_step_stop = false;
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            if thr.proc_data.has_any_ptrace_xol_step() {
+                let exc_kind = match &reason {
+                    ReturnReason::Exception(info) => info.kind(),
+                    _ => ExceptionKind::Other,
+                };
+                match crate::syscall::ptrace_handle_xol_return(
+                    &thr.proc_data,
+                    &thr.pid_identity(),
+                    thr.tid(),
+                    &mut uctx,
+                    exc_kind,
+                    matches!(reason, ReturnReason::Syscall),
+                ) {
+                    crate::syscall::PtraceXolReturnAction::Normal => {}
+                    crate::syscall::PtraceXolReturnAction::Continue => continue,
+                    crate::syscall::PtraceXolReturnAction::SingleStepStop => {
+                        thr.publish_user_trap(&uctx, false);
+                        let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
+                        continue;
+                    }
+                    crate::syscall::PtraceXolReturnAction::SyscallWithStepStop => {
+                        xol_syscall_step_stop = true;
+                    }
+                }
+            }
+
             let saved_a0 = uctx.arg0();
             let saved_sysno = uctx.sysno();
-            let continuation_ip = uctx.ip();
+            let mut executed_a0 = saved_a0;
+            let mut executed_sysno = saved_sysno;
+            let mut executed_continuation_ip = uctx.ip();
             let is_syscall = matches!(reason, ReturnReason::Syscall);
-            let mut syscall_restart = SyscallRestart::Allowed;
-
-            if stop_for_pending_ptrace_event(thr, &mut uctx) {
-                continue;
+            let mut trap_published = false;
+            if is_syscall {
+                thr.publish_syscall_trap(&uctx, saved_sysno, saved_a0, executed_continuation_ip);
+                trap_published = true;
+            } else if !matches!(reason, ReturnReason::Interrupt) {
+                thr.publish_user_trap(&uctx, false);
+                trap_published = true;
             }
+            let mut syscall_restart = SyscallRestart::Allowed;
 
             match reason {
                 ReturnReason::Syscall => {
-                    let ptrace_trace = thr.proc_data.ptrace.syscall_trace_if_active(|| thr.tid());
-                    if matches!(ptrace_trace, Some((_, SyscallTraceState::Entry)))
-                        && let Some(resume_signo) =
-                            ptrace_syscall_stop_current(thr, Signo::SIGTRAP, &mut uctx, saved_sysno)
-                    {
-                        enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
+                    let ptrace_trace = thr
+                        .proc_data
+                        .ptrace
+                        .syscall_trace_if_active(|| (thr.tid(), thr.pid_identity()));
+                    if matches!(ptrace_trace, Some((_, SyscallTraceState::Entry))) {
+                        if let Some(resume_signo) = ptrace_syscall_stop_current(
+                            thr,
+                            Signo::SIGTRAP,
+                            &mut uctx,
+                            super::PtraceSyscallPhase::Entry,
+                            saved_sysno,
+                            saved_a0,
+                        ) {
+                            enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
+                        }
+                        // The tracer may replace the syscall number, arguments, or
+                        // return PC while the entry stop is active. Capture the
+                        // actually-dispatched syscall metadata once before dispatch
+                        // so exit-stop metadata, restart eligibility, and
+                        // `SyscallRestartInfo` all observe the same registers.
+                        executed_sysno = uctx.sysno();
+                        executed_a0 = uctx.arg0();
+                        executed_continuation_ip = uctx.ip();
                     }
 
-                    // The tracer may replace the syscall number and arguments
-                    // while the entry stop is active.
-                    let syscall_no = uctx.sysno();
-                    let syscall_arg0 = uctx.arg0();
-                    let address_space_replaced = syscall_no == Sysno::execve as usize
-                        || syscall_no == Sysno::execveat as usize;
-                    if ptrace_trace.is_some()
-                        && let Some(exit_code) = ptrace_exit_event_code(syscall_no, syscall_arg0)
-                        && crate::syscall::ptrace_notify_exit(thr.tid(), exit_code)
+                    let address_space_replaced = executed_sysno == Sysno::execve as usize
+                        || executed_sysno == Sysno::execveat as usize;
+                    if let Some(exit_code) = ptrace_exit_event_code(executed_sysno, executed_a0)
+                        && thr.proc_data.has_any_ptraced_thread()
+                        && crate::syscall::ptrace_notify_exit(&thr.pid_identity(), exit_code)
                     {
                         let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
                     }
 
                     syscall_restart = handle_syscall(&curr, &mut uctx, &futex_context);
+                    if executed_sysno == Sysno::rt_sigreturn as usize {
+                        trap_published = false;
+                    }
                     if address_space_replaced {
                         uctx.refresh_address_space()
                             .expect("execve must leave a valid current address space");
                         futex_context = FutexContext::new(&curr);
-                    }
-                    if let Some((tid, _)) = ptrace_trace {
-                        if stop_for_pending_ptrace_event(thr, &mut uctx) {
-                            continue;
-                        }
-                        if let Some(former_tid) = thr.proc_data.take_ptrace_exec_stop_pending() {
-                            let _is_event =
-                                crate::syscall::ptrace_notify_exec(thr.tid(), former_tid);
+                        if thr.proc_data.has_any_ptraced_thread()
+                            && let Some(former_tid) = thr.proc_data.take_ptrace_exec_stop_pending()
+                        {
+                            let _is_event = crate::syscall::ptrace_notify_exec(
+                                &thr.pid_identity(),
+                                former_tid,
+                            );
                             if let Some(_resume_sig) =
                                 ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx)
                             {
                                 continue;
                             }
                         }
-                        if matches!(
-                            thr.proc_data.ptrace_syscall_trace_state_for(tid),
-                            SyscallTraceState::Exit
-                        ) {
-                            let resume_signo = ptrace_syscall_stop_current(
-                                thr,
-                                Signo::SIGTRAP,
-                                &mut uctx,
-                                syscall_no,
-                            );
-                            enqueue_ptrace_syscall_resume_signal(thr, resume_signo.flatten());
-                        }
+                    }
+                    if thr.proc_data.has_ptrace_pending_event()
+                        && stop_for_pending_syscall_ptrace_event(thr, &mut uctx)
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        thr.proc_data
+                            .ptrace
+                            .syscall_trace_if_active(|| (thr.tid(), thr.pid_identity())),
+                        Some((_, SyscallTraceState::Exit))
+                    ) {
+                        let resume_signo = ptrace_syscall_stop_current(
+                            thr,
+                            Signo::SIGTRAP,
+                            &mut uctx,
+                            super::PtraceSyscallPhase::Exit,
+                            executed_sysno,
+                            executed_a0,
+                        );
+                        enqueue_ptrace_syscall_resume_signal(thr, resume_signo.flatten());
                     }
                 }
                 ReturnReason::PageFault(addr, flags) => {
@@ -214,17 +306,22 @@ pub fn new_user_task(
                 }
             }
 
-            if !thr.unblock_next_signal_check() && thr.has_user_return_work() {
+            let mut syscall_restarted = false;
+            let mut signal_handler_installed = false;
+            if thr.has_user_return_work() {
+                if !trap_published {
+                    thr.publish_user_trap(&uctx, false);
+                }
                 let eintr_code = -(crate::Errno::EINTR.into_raw() as isize);
                 let restart = if is_syscall
                     && (uctx.retval() as isize) == eintr_code
                     && syscall_restart.is_allowed()
-                    && syscall_allows_signal_restart(saved_sysno)
+                    && syscall_allows_signal_restart(executed_sysno)
                 {
                     Some(SyscallRestartInfo {
-                        saved_a0,
-                        saved_sysno,
-                        continuation_ip,
+                        saved_a0: executed_a0,
+                        saved_sysno: executed_sysno,
+                        continuation_ip: executed_continuation_ip,
                         without_handler: syscall_restart.can_restart_without_handler(),
                     })
                 } else {
@@ -234,6 +331,7 @@ pub fn new_user_task(
                 // Kernel-only processing preserves that internal restart
                 // class; other syscall classes retain their existing policy.
                 let mut pending_restart = restart.as_ref();
+                let mut ptrace_stopped_without_signal = false;
                 let mut deferred_mask_restore = thr.take_deferred_signal_mask_restore();
                 loop {
                     // Match Linux's recalc_sigpending()/TIF_SIGPENDING
@@ -243,6 +341,19 @@ pub fn new_user_task(
                     // pass, so returning to userspace cannot erase the sole
                     // wake reason for a subsequent interruptible syscall.
                     let interrupt_snapshot = thr.interrupt_snapshot();
+                    // Deliver asynchronous PTRACE_EVENT_STOP (from
+                    // PTRACE_INTERRUPT) on the user-return path, after any
+                    // current syscall/fault/exception has completed so an
+                    // in-flight trap is never dropped or skipped. Preserve
+                    // `pending_restart` so a syscall interrupted only by a
+                    // ptrace event stop restarts transparently on resume when
+                    // no signal is delivered (matching Linux).
+                    if can_stop_for_pending_ptrace_event(thr)
+                        && stop_for_pending_ptrace_event(thr, &mut uctx)
+                    {
+                        ptrace_stopped_without_signal = true;
+                        continue;
+                    }
                     loop {
                         let outcome = check_signals_with_outcome(
                             &curr,
@@ -263,10 +374,11 @@ pub fn new_user_task(
                                 // finds no user handler, including after a
                                 // stop/continue cycle or a consumed wakeup.
                                 if let Some(info) = pending_restart
-                                    && info.without_handler
+                                    && (info.without_handler || ptrace_stopped_without_signal)
                                 {
                                     info.restore_context(&mut uctx);
                                     pending_restart = None;
+                                    syscall_restarted = true;
                                 }
                                 break;
                             }
@@ -275,6 +387,7 @@ pub fn new_user_task(
                                 // syscall-entry mask through rt_sigreturn.
                                 deferred_mask_restore = None;
                                 pending_restart = None;
+                                signal_handler_installed = true;
                             }
                             SignalCheckOutcome::HandledInKernel => {
                                 // Keep the temporary mask until a handler owns
@@ -288,10 +401,41 @@ pub fn new_user_task(
                         }
                     }
                     thr.acknowledge_interrupt(interrupt_snapshot);
-                    if !thr.interrupted() {
+                    if thr.pending_exit()
+                        || (!thr.interrupted()
+                            && !(can_stop_for_pending_ptrace_event(thr)
+                                && has_deliverable_ptrace_pending_event(thr)))
+                    {
                         break;
                     }
                 }
+            }
+
+            // On Linux (`arch_syscall_exit_tracehook` / `user_fastforward_single_step`),
+            // completing a syscall instruction under `PTRACE_SINGLESTEP` stops
+            // with `SIGTRAP` before executing the following user instruction.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let maybe_syscall_step = is_syscall && hw_singlestep_armed;
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            let maybe_syscall_step = is_syscall && xol_syscall_step_stop;
+            if maybe_syscall_step
+                && !thr.pending_exit()
+                && !syscall_restarted
+                && !signal_handler_installed
+                && thr
+                    .proc_data
+                    .singlestep_if_active(|| (thr.tid(), thr.pid_identity()))
+                    .is_some()
+            {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
+                    let _ = uctx.clear_single_step_after_debug();
+                    hw_singlestep_armed = false;
+                }
+                thr.proc_data
+                    .clear_ptrace_singlestep_for(&thr.pid_identity());
+                thr.publish_user_trap(&uctx, false);
+                let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
             }
         }
     }
@@ -328,40 +472,45 @@ fn handle_user_exception(
         }
         _ => {}
     }
-    if matches!(kind, ExceptionKind::Breakpoint)
-        && (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
-    {
-        #[cfg(any(
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "loongarch64"
-        ))]
+    if matches!(kind, ExceptionKind::Breakpoint) {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         {
-            let _ = crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
+            let completed_own = thr.proc_data.is_thread_ptraced(&thr.pid_identity())
+                && crate::syscall::ptrace_complete_singlestep_breakpoint_if_at_ip(
+                    &thr.proc_data,
+                    &thr.pid_identity(),
+                    uctx,
+                );
+            if completed_own {
+                if let Some(_resume_sig) = ptrace_stop_current(thr, Signo::SIGTRAP, uctx) {
+                    return;
+                }
+            } else if crate::syscall::ptrace_is_foreign_singlestep_breakpoint_at_ip(
                 &thr.proc_data,
                 thr.tid(),
                 uctx,
-            );
+            ) {
+                // Another thread owns a temporary single-step breakpoint here;
+                // return to the loop so `ptrace_prepare_return_to_user` steps
+                // this thread over the displaced instruction out-of-line
+                // without delivering a spurious SIGTRAP.
+                return;
+            }
         }
-        if let Some(_resume_sig) = ptrace_stop_current(thr, Signo::SIGTRAP, uctx) {
+        if thr.proc_data.is_thread_ptraced(&thr.pid_identity())
+            && ptrace_stop_current(thr, Signo::SIGTRAP, uctx).is_some()
+        {
             return;
         }
     }
-    // On x86_64, PTRACE_SINGLESTEP sets TF in RFLAGS;
-    // the resulting #DB exception arrives here.
-    // ExceptionKind::Debug and uctx.rflags only exist on
-    // x86_64, so this whole block is arch-gated.
-    #[cfg(target_arch = "x86_64")]
+    // On x86_64 (`RFLAGS.TF` -> `#DB`) and AArch64 (`PSTATE.SS` + `MDSCR_EL1.SS`
+    // -> `SoftwareStepLowerEL`), per-thread hardware single-step arrives here.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if matches!(kind, ExceptionKind::Debug)
-        && (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
+        && thr.proc_data.is_thread_ptraced(&thr.pid_identity())
     {
-        // Clear TF (bit 8) in the saved RFLAGS.  The Intel
-        // SDM (Vol 3A §17.3.2) states the CPU clears TF
-        // when delivering a TF-induced #DB, but QEMU may
-        // not always honour this.  Clearing explicitly
-        // prevents an unwanted extra single-step on resume.
         let _ = uctx.clear_single_step_after_debug();
-        thr.proc_data.set_ptrace_singlestep_for(thr.tid(), false);
+        thr.proc_data.clear_ptrace_singlestep_for(&thr.pid_identity());
         if let Some(_resume_sig) = ptrace_stop_current(thr, Signo::SIGTRAP, uctx) {
             return;
         }
@@ -436,20 +585,46 @@ fn handle_user_exception(
     raise_signal_fatal(sig_info, uctx).expect("Failed to send fatal exception signal");
 }
 
+#[inline]
 fn ptrace_exit_event_code(sysno: usize, arg0: usize) -> Option<i32> {
-    match Sysno::new(sysno) {
-        Some(Sysno::exit | Sysno::exit_group) => Some((arg0 as i32) << 8),
-        _ => None,
+    if sysno == Sysno::exit as usize || sysno == Sysno::exit_group as usize {
+        Some((arg0 as i32) << 8)
+    } else {
+        None
     }
 }
 
 #[inline]
+fn can_stop_for_pending_ptrace_event(thr: &super::Thread) -> bool {
+    !thr.pending_exit()
+        && !thr.has_exit_request()
+        && !thr.signal().is_exiting()
+        && thr.proc_data.signal.group_exit_status().is_none()
+        && !thr.signal().pending().has(Signo::SIGKILL)
+}
+
+#[inline]
+fn has_deliverable_ptrace_pending_event(thr: &super::Thread) -> bool {
+    if !thr.proc_data.has_ptrace_pending_event() {
+        return false;
+    }
+    thr.proc_data.is_thread_ptraced(&thr.pid_identity())
+        && thr.proc_data.has_ptrace_pending_event_for(thr.tid())
+}
+
+#[inline]
 fn stop_for_pending_ptrace_event(thr: &super::Thread, uctx: &mut UserContext) -> bool {
+    has_deliverable_ptrace_pending_event(thr)
+        && ptrace_stop_current(thr, Signo::SIGTRAP, uctx).is_some()
+}
+
+#[inline]
+fn stop_for_pending_syscall_ptrace_event(thr: &super::Thread, uctx: &mut UserContext) -> bool {
     if !thr.proc_data.has_ptrace_pending_event() {
         return false;
     }
     let tid = thr.tid();
-    thr.proc_data.has_ptrace_pending_event_for(tid)
+    thr.proc_data.has_ptrace_pending_syscall_event_for(tid)
         && ptrace_stop_current(thr, Signo::SIGTRAP, uctx).is_some()
 }
 

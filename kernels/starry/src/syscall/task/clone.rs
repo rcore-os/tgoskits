@@ -605,6 +605,7 @@ impl CloneArgs {
         // process (pid/tid pinned to 1, scheduler id higher). Signal delivery
         // and ptrace below look this up in the tid-keyed task table.
         let parent_tid = curr.as_thread().tid_number();
+        let parent_identity = curr.as_thread().pid_identity();
         let ptrace_event = if flags.contains(CloneFlags::THREAD) {
             super::ptrace::PTRACE_EVENT_CLONE
         } else if flags.contains(CloneFlags::VFORK) {
@@ -612,20 +613,14 @@ impl CloneArgs {
         } else {
             super::ptrace::PTRACE_EVENT_FORK
         };
-        let trace_clone =
-            super::ptrace::ptrace_notify_clone(parent_pid, parent_tid, &identity, ptrace_event);
-        if trace_clone && let Some(tracer) = curr.as_thread().proc_data.ptrace_tracer_identity() {
-            if !flags.contains(CloneFlags::THREAD) {
-                new_proc_data.set_ptrace_tracer(&tracer);
-                let attach_mode = if curr.as_thread().proc_data.is_ptrace_seized() {
-                    crate::task::PtraceAttachMode::Seize
-                } else {
-                    crate::task::PtraceAttachMode::Attach
-                };
-                new_proc_data.set_ptrace_attach_mode(attach_mode);
-            }
-            new_proc_data.set_ptrace_stop(root_tid, crate::signal::Signo::SIGSTOP, &new_uctx);
-        }
+        let trace_clone = super::ptrace::ptrace_inherit_clone(
+            &curr.as_thread().proc_data,
+            &parent_identity,
+            &new_proc_data,
+            &identity,
+            ptrace_event,
+            &new_uctx,
+        );
 
         cgroup_guard.commit();
         clone_transaction.commit();
@@ -657,7 +652,11 @@ impl CloneArgs {
 
         // Block the parent until the child exec's or exits.
         if needs_vfork_block && task.as_thread().wait_vfork_done(current) {
-            let _ = super::ptrace::ptrace_notify_vfork_done(parent_pid, parent_tid, &identity);
+            let _ = super::ptrace::ptrace_notify_vfork_done(
+                parent_pid,
+                &parent_identity,
+                &identity,
+            );
         }
 
         Ok(parent_visible_tid.get() as _)

@@ -78,21 +78,19 @@ pub(crate) fn get_user_task_by_number(tid: TidNumber) -> StarryResult<UserTaskRe
 /// `ptrace_stop_current()` so it can continue without consulting the dead
 /// tracer again.
 pub fn detach_live_tracees_of(tracer: &Arc<PidIdentity>) {
-    if !tracer.may_have_ptrace_tracees() {
+    // Permanently close this tracer to new ptrace relationships BEFORE checking
+    // `may_have_ptrace_tracees_seqcst()` and BEFORE taking the `processes()`
+    // snapshot. Concurrent attach / clone / fork inheritance publishes its
+    // child and relation (or `mark_ptrace_tracee_registered`) before reading
+    // `is_ptrace_tracer_exiting()` with SeqCst ordering, so either the
+    // inheritance sees exit and aborts/rolls back, or this scan observes the
+    // child and detaches it.
+    tracer.close_ptrace_tracer_for_exit();
+    if !tracer.may_have_ptrace_tracees_seqcst() {
         return;
     }
     for tracee in processes() {
-        if !tracee
-            .ptrace_tracer_identity()
-            .is_some_and(|registered| Arc::ptr_eq(&registered, tracer))
-        {
-            continue;
-        }
-        tracee.clear_ptrace_stop();
-        tracee.clear_ptrace_traceme();
-        tracee.clear_ptrace_attached();
-        tracee.clear_ptrace_tracer();
-        tracee.set_ptrace_options(0);
+        tracee.detach_all_ptraced_threads_of(tracer);
     }
 }
 
@@ -638,6 +636,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             )
         });
     super::cgroup_exit_invariant::enforce(cgroup_exit);
+    if !matches!(thread_exit, ThreadExit::Last(_)) {
+        // Clean up this exiting thread's ptrace membership and per-TID runtime
+        // state without disturbing surviving siblings.
+        thr.proc_data.remove_ptraced_thread(&task_identity);
+    }
     if let ThreadExit::Last(exit_owner) = thread_exit {
         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));
         if process.pid().get() == 1 {
@@ -719,7 +722,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         // Freeze all Linux-visible exit data in the generation-specific PID
         // identity. This is the sole Live -> Zombie state transition.
         let zombie_cred = thr.cred();
-        let ptrace_tracer = thr.proc_data.ptrace_tracer_identity();
         let is_clone_child = thr.proc_data.is_clone_child();
         let wait_parent_tid = thr.proc_data.wait_parent_tid();
         let (zombie_nice, leader_tid_lease) = thr.proc_data.take_retired_leader_for_zombie();
@@ -742,6 +744,16 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         // have quiesced, so this path cannot clear a root still in use.
         thr.proc_data.retire_mm_owner();
 
+        // Keep the exiting thread's ptrace relation live across `clear_proc_shm`
+        // and `retire_mm_owner` until AFTER `publish_zombie` atomically switches
+        // the PID identity from `Live` to `Zombie { ptrace_tracer }`. Removing it
+        // earlier leaves a window where a non-parent tracer calling `waitpid`
+        // observes neither a live ptraced thread nor a traced zombie (`ECHILD`).
+        let ptrace_tracer = thr
+            .proc_data
+            .ptrace_tracer_for_thread(&task_identity)
+            .or_else(|| thr.proc_data.ptrace_any_tracer_identity());
+
         publish_zombie(
             &thr.proc_data,
             ZombieSnapshot {
@@ -757,6 +769,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             },
         )
         .expect("last process thread must own one live PID identity");
+        thr.proc_data.remove_ptraced_thread(&task_identity);
         if let Some(parent) = process.parent()
             && let Some(parent_data) = parent.identity().live_data()
         {

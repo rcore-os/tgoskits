@@ -656,6 +656,7 @@ impl PidReservation {
             bindings: identity_bindings,
             thread_pidfd_event: Arc::new(Source::new()),
             ptrace_tracees_registered: AtomicBool::new(false),
+            ptrace_tracer_exiting: AtomicBool::new(false),
             state: RawSpinLock::new(PidIdentityState {
                 publication: PidIdentityPublication::Reserved,
                 runtime: RuntimeTaskLink::Reserved,
@@ -812,6 +813,11 @@ pub struct PidIdentity {
     /// been published before this release store, allowing ordinary wait and
     /// exit paths to avoid a global PID snapshot entirely.
     ptrace_tracees_registered: AtomicBool,
+    /// Permanently closed once this process identity enters tracer-exit detach
+    /// cleanup, paired with `ptrace_tracees_registered` via SeqCst so concurrent
+    /// attach or cross-process fork/vfork inheritance cannot outlive the exit
+    /// scan and strand a child in an unresumable stop.
+    ptrace_tracer_exiting: AtomicBool,
     state: RawSpinLock<PidIdentityState>,
 }
 
@@ -834,11 +840,23 @@ impl PidIdentity {
 
     pub(crate) fn mark_ptrace_tracee_registered(&self) {
         self.ptrace_tracees_registered
-            .store(true, Ordering::Release);
+            .store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn may_have_ptrace_tracees(&self) -> bool {
         self.ptrace_tracees_registered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn may_have_ptrace_tracees_seqcst(&self) -> bool {
+        self.ptrace_tracees_registered.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn close_ptrace_tracer_for_exit(&self) {
+        self.ptrace_tracer_exiting.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_ptrace_tracer_exiting(&self) -> bool {
+        self.ptrace_tracer_exiting.load(Ordering::SeqCst)
     }
 
     pub fn active_namespace(&self) -> PidNamespaceRef {

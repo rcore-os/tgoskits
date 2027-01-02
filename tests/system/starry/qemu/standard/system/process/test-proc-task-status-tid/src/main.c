@@ -1,129 +1,94 @@
 #define _GNU_SOURCE
 
-#include <errno.h>
-#include <pthread.h>
+#include "common.h"
+
+#include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
-struct thread_sync {
-    pthread_mutex_t lock;
-    pthread_cond_t ready;
-    pthread_cond_t done;
-    pid_t tid;
-    int should_exit;
-};
+static const char *volatile g_current_stage = "init";
 
-static int fail(const char *msg)
+void test_set_stage(const char *stage)
 {
-    printf("FAIL: %s: errno=%d (%s)\n", msg, errno, strerror(errno));
-    return 1;
+    g_current_stage = (stage != NULL) ? stage : "unknown";
 }
 
-static pid_t raw_gettid(void)
+static void write_all_async_safe(int fd, const char *s)
 {
-    return (pid_t)syscall(SYS_gettid);
-}
-
-static void *worker_main(void *arg)
-{
-    struct thread_sync *sync = arg;
-    pid_t tid = raw_gettid();
-
-    pthread_mutex_lock(&sync->lock);
-    sync->tid = tid;
-    pthread_cond_signal(&sync->ready);
-    while (!sync->should_exit) {
-        pthread_cond_wait(&sync->done, &sync->lock);
+    size_t len = 0;
+    while (s[len] != '\0') {
+        ++len;
     }
-    pthread_mutex_unlock(&sync->lock);
-    return NULL;
-}
-
-static int read_status_value(pid_t tid, const char *key)
-{
-    char path[128];
-    snprintf(path, sizeof(path), "/proc/self/task/%ld/status", (long)tid);
-
-    FILE *file = fopen(path, "r");
-    if (file == NULL) {
-        return -1;
-    }
-
-    char line[256];
-    int value = -1;
-    while (fgets(line, sizeof(line), file) != NULL) {
-        if (sscanf(line, "Tgid:\t%d", &value) == 1 && strcmp(key, "Tgid") == 0) {
-            fclose(file);
-            return value;
+    while (len > 0) {
+        ssize_t n = write(fd, s, len);
+        if (n <= 0) {
+            break;
         }
-        if (sscanf(line, "Pid:\t%d", &value) == 1 && strcmp(key, "Pid") == 0) {
-            fclose(file);
-            return value;
-        }
+        s += n;
+        len -= (size_t)n;
     }
-
-    fclose(file);
-    errno = ENOENT;
-    return -1;
 }
 
-static void stop_worker(struct thread_sync *sync, pthread_t worker)
+static void watchdog_handler(int sig)
 {
-    pthread_mutex_lock(&sync->lock);
-    sync->should_exit = 1;
-    pthread_cond_signal(&sync->done);
-    pthread_mutex_unlock(&sync->lock);
-    pthread_join(worker, NULL);
+    (void)sig;
+    write_all_async_safe(STDOUT_FILENO, "FAIL: internal watchdog timeout during stage ");
+    write_all_async_safe(STDOUT_FILENO, g_current_stage);
+    write_all_async_safe(STDOUT_FILENO, "\n");
+    _exit(124);
 }
 
 int main(void)
 {
-    struct thread_sync sync = {
-        .lock = PTHREAD_MUTEX_INITIALIZER,
-        .ready = PTHREAD_COND_INITIALIZER,
-        .done = PTHREAD_COND_INITIALIZER,
-        .tid = 0,
-        .should_exit = 0,
-    };
-    pthread_t worker;
+    int passed = 0;
+    int skipped = 0;
 
-    if (pthread_create(&worker, NULL, worker_main, &sync) != 0) {
-        return fail("pthread_create");
-    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
 
-    pthread_mutex_lock(&sync.lock);
-    while (sync.tid == 0) {
-        pthread_cond_wait(&sync.ready, &sync.lock);
-    }
-    pid_t worker_tid = sync.tid;
-    pthread_mutex_unlock(&sync.lock);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = watchdog_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGALRM, &sa, NULL);
+    alarm(30);
 
-    int tgid = read_status_value(worker_tid, "Tgid");
-    int pid = read_status_value(worker_tid, "Pid");
-    if (tgid < 0 || pid < 0) {
-        int saved_errno = errno;
-        stop_worker(&sync, worker);
-        errno = saved_errno;
-        return fail("read /proc/self/task/<tid>/status");
-    }
-
-    pid_t process_pid = getpid();
-    if (tgid != process_pid) {
-        printf("FAIL: expected task status Tgid %ld, got %d\n", (long)process_pid, tgid);
-        stop_worker(&sync, worker);
+    test_set_stage("1/5:task_status");
+    if (run_task_status_checks() != 0) {
         return 1;
     }
-    if (pid != worker_tid) {
-        printf("FAIL: expected task status Pid %ld, got %d\n", (long)worker_tid, pid);
-        stop_worker(&sync, worker);
+    ++passed;
+
+    test_set_stage("2/5:syscall_snapshot");
+    if (run_syscall_snapshot_checks() != 0) {
         return 1;
     }
+    ++passed;
 
-    stop_worker(&sync, worker);
+    test_set_stage("3/5:syscall_cache");
+    if (run_syscall_cache_checks(&skipped) != 0) {
+        return 1;
+    }
+    ++passed;
 
-    printf("DONE: 1 pass, 0 fail\n");
+    test_set_stage("4/5:syscall_permission");
+    if (run_syscall_permission_checks(&skipped) != 0) {
+        return 1;
+    }
+    ++passed;
+
+    test_set_stage("5/5:ptrace_registers");
+    if (run_ptrace_register_checks() != 0) {
+        return 1;
+    }
+    ++passed;
+
+    alarm(0);
+    if (skipped > 0) {
+        printf("DONE: %d pass, 0 fail, %d skip\n", passed, skipped);
+    } else {
+        printf("DONE: %d pass, 0 fail\n", passed);
+    }
     return 0;
 }

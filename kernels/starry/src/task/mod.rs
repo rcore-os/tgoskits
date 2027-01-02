@@ -43,7 +43,19 @@ mod user_wait;
 use alloc::sync::Arc;
 use core::any::Any;
 
-pub(crate) use process_ptrace::{PtraceAttachMode, PtraceWaitAction, PtraceWaitStop};
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) use process_ptrace::{
+    PtraceSinglestepBreakpoint, PtraceSinglestepMappingId, PtraceSinglestepState,
+    PtraceXolPage, PtraceXolStep,
+};
+pub(crate) use process_ptrace::{
+    InitialPtraceStop, PtraceAccessMode, PtraceAttachMode, PtraceRelationToken, PtraceResumeMode,
+    PtraceStopCommit, PtraceStopKind, PtraceStopSnapshot,
+    PtraceStopUpdateError, PtraceSyscallPhase, PtraceTargetContext, PtraceVerifiedStopToken,
+    PtraceWaitAction,
+    PtraceWaitStop, capture_current_fp_for_ptrace, ptrace_authorize_context, ptrace_may_access,
+    restore_ptrace_fp_data,
+};
 pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
 
 #[cfg(target_arch = "aarch64")]
@@ -58,6 +70,7 @@ pub(crate) use self::{
     pid::*,
     process_identity::*,
     process_memory::{PreparedProcessMemory, scheduler_address_space},
+    thread::{SyscallTrapInfo, UserTrapSnapshot},
 };
 use self::{
     job_control::ProcessJobControl, process_accounting::ProcessAccountingState,

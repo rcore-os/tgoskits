@@ -13,22 +13,20 @@ use ax_memory_addr::PAGE_SIZE_4K;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 use ax_mm::paging::MappingFlags;
 
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
-use crate::task::PtraceStopFpData;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+use crate::task::{
+    PtraceSinglestepBreakpoint, PtraceSinglestepMappingId, PtraceSinglestepState, PtraceXolPage,
+    PtraceXolStep,
+};
 use crate::task::PtraceStopFpData;
 use crate::{
     Errno, StarryError, StarryResult,
     mm::{AddrSpace, IoVec, VmMutPtr, VmPtr, vm_read_slice, vm_write_slice},
     signal::{SignalInfo, Signo},
     task::{
-        Cred, PidIdentity, PidNumber, PidSnapshot, ProcessData, Tgid, TgidNumber, TidNumber,
-        UserTaskRef, get_process_data_by_number, get_task_by_number, get_user_task_by_number,
-        send_signal_to_process_data,
+        PidIdentity, PidNumber, PidSnapshot, ProcessData, PtraceAccessMode, Tgid, TgidNumber,
+        TidNumber, UserTaskRef, get_process_data_by_number, get_user_task_by_number,
+        ptrace_may_access, send_signal_to_process_data,
     },
 };
 
@@ -73,9 +71,9 @@ const NT_FPREGSET: usize = 2;
 const NT_X86_XSTATE: usize = 0x202;
 
 const PTRACE_O_TRACESYSGOOD: usize = 1;
-const PTRACE_O_TRACEFORK: usize = 1 << 1;
-const PTRACE_O_TRACEVFORK: usize = 1 << 2;
-const PTRACE_O_TRACECLONE: usize = 1 << 3;
+pub(crate) const PTRACE_O_TRACEFORK: usize = 1 << 1;
+pub(crate) const PTRACE_O_TRACEVFORK: usize = 1 << 2;
+pub(crate) const PTRACE_O_TRACECLONE: usize = 1 << 3;
 const PTRACE_O_TRACEEXEC: usize = 1 << 4;
 const PTRACE_O_TRACEVFORKDONE: usize = 1 << 5;
 const PTRACE_O_TRACEEXIT: usize = 1 << 6;
@@ -98,10 +96,20 @@ const PTRACE_OPTION_MASK: usize = PTRACE_O_TRACESYSGOOD
 
 #[cfg(target_arch = "riscv64")]
 const EBREAK_INSN: u16 = 0x9002;
-#[cfg(target_arch = "aarch64")]
-const AARCH64_BRK_INSN: u32 = 0xd4200000;
+#[cfg(target_arch = "riscv64")]
+const EBREAK32_INSN: u32 = 0x0010_0073;
 #[cfg(target_arch = "loongarch64")]
 const LOONGARCH_BREAK_INSN: u32 = 0x002a0000;
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) const SINGLESTEP_BREAKPOINT_INSN: usize = EBREAK_INSN as usize;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u16>();
+
+#[cfg(target_arch = "loongarch64")]
+pub(crate) const SINGLESTEP_BREAKPOINT_INSN: usize = LOONGARCH_BREAK_INSN as usize;
+#[cfg(target_arch = "loongarch64")]
+pub(crate) const SINGLESTEP_BREAKPOINT_LEN: usize = size_of::<u32>();
 
 #[cfg(target_arch = "riscv64")]
 type ArchUserRegs = RiscvUserRegs;
@@ -346,15 +354,15 @@ pub fn sys_ptrace(
 
 fn ptrace_traceme(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
     let curr = current;
-    let proc_data = &curr.as_thread().proc_data;
-    if proc_data.proc.parent().is_none()
-        || proc_data.is_ptrace_traceme()
-        || proc_data.is_ptrace_attached()
-        || proc_data.ptrace_tracer_identity().is_some()
-    {
+    let thread = curr.as_thread();
+    let proc_data = &thread.proc_data;
+    let self_identity = thread.pid_identity();
+    if proc_data.proc.parent().is_none() || proc_data.is_thread_ptraced(&self_identity) {
         return Err(StarryError::from(Errno::EPERM));
     }
-    proc_data.set_ptrace_traceme();
+    if !proc_data.set_ptrace_traceme_for(&self_identity) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
     Ok(0)
 }
 
@@ -369,82 +377,90 @@ fn ptrace_resume_signo(data: usize) -> StarryResult<u32> {
 
 fn ptrace_cont(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    tracee.set_ptrace_singlestep_for(tid, false);
-    tracee.set_ptrace_syscall_trace_for(tid, false);
-    tracee.resume_ptrace_stop_with_signal_for(tid, signo);
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.resume_ptrace_thread(
+        &target_identity,
+        &tracer,
+        crate::task::PtraceResumeMode::Cont,
+        signo,
+    ) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     crate::task::yield_now();
     Ok(0)
 }
 
 fn ptrace_kill(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let (tracee, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    let was_ptraced = tracee.is_ptrace_traceme() || tracee.is_ptrace_attached();
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.is_thread_ptraced_by(&target_identity, &tracer) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     use crate::signal::SignalInfo;
 
     // Publish SIGKILL before releasing the ptrace stop. Otherwise the tracee
     // can execute user code in the gap between the stop wake and fatal signal.
     let _ = send_signal_to_process_data(&tracee, Some(SignalInfo::new_kernel(Signo::SIGKILL)));
-    if was_ptraced {
-        tracee.clear_ptrace_stop();
-        tracee.clear_ptrace_traceme();
-        tracee.clear_ptrace_attached();
-    }
+    tracee.detach_all_ptraced_threads_of(&tracer);
     Ok(0)
 }
 
 fn ptrace_singlestep(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    tracee.set_ptrace_singlestep_for(tid, true);
-    tracee.set_ptrace_syscall_trace_for(tid, false);
-    tracee.resume_ptrace_stop_with_signal_for(tid, signo);
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.resume_ptrace_thread(
+        &target_identity,
+        &tracer,
+        crate::task::PtraceResumeMode::Singlestep,
+        signo,
+    ) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     Ok(0)
 }
 
 fn ptrace_attach(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let tracer_identity = current.as_thread().proc_data.identity();
-    let tracer = current.as_thread().proc_data.clone();
-    let (tracee, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if !ptrace_may_attach(current, &tracer, &tracee) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    tracee.set_ptrace_tracer(&tracer_identity);
-    tracee.set_ptrace_attach_mode(crate::task::PtraceAttachMode::Attach);
+    let (tracee, target_task) = ptrace_authorize_and_install_tracer(
+        current,
+        pid,
+        crate::task::PtraceAttachMode::Attach,
+        None,
+    )?;
     use crate::signal::SignalInfo;
-    let _ = send_signal_to_process_data(&tracee, Some(SignalInfo::new_kernel(Signo::SIGSTOP)));
+    // Deliver SIGSTOP to the exact authorized target thread so attaching one
+    // member of a thread group does not stop untraced siblings.
+    let _ = crate::task::send_signal_to_task(
+        &target_task,
+        Some(tracee.identity()),
+        Some(SignalInfo::new_kernel(Signo::SIGSTOP)),
+    );
     Ok(0)
 }
 
 fn ptrace_detach(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    tracee.clear_ptrace_traceme();
-    tracee.clear_ptrace_attached();
-    tracee.clear_ptrace_tracer();
-    tracee.set_ptrace_singlestep_for(tid, false);
-    tracee.set_ptrace_syscall_trace_for(tid, false);
-    tracee.set_ptrace_options(0);
-    tracee.resume_ptrace_stop_with_signal_for(tid, signo);
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.detach_ptrace_thread(&target_identity, &tracer, signo) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     Ok(0)
 }
 
 fn ptrace_syscall(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    tracee.set_ptrace_singlestep_for(tid, false);
-    if tracee.ptrace_stop_is_syscall_for(tid) {
-        tracee.advance_ptrace_syscall_trace_for(tid);
-    } else {
-        tracee.set_ptrace_syscall_trace_for(tid, true);
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.resume_ptrace_thread(
+        &target_identity,
+        &tracer,
+        crate::task::PtraceResumeMode::Syscall,
+        signo,
+    ) {
+        return Err(StarryError::from(Errno::ESRCH));
     }
-    tracee.resume_ptrace_stop_with_signal_for(tid, signo);
     Ok(0)
 }
 
@@ -453,10 +469,19 @@ fn ptrace_setoptions(
     pid: PtraceTarget,
     options: usize,
 ) -> StarryResult<isize> {
-    let tracee = ptrace_stopped_tracee(current, pid)?;
-    ptrace_validate_options(options)?;
-    tracee.set_ptrace_options(options);
-    Ok(0)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.set_ptrace_options_for_stopped_thread(&target_identity, &tracer, || {
+        ptrace_validate_options(options)?;
+        Ok(options)
+    }) {
+        Ok(()) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
+    }
 }
 
 fn ptrace_geteventmsg(
@@ -464,17 +489,21 @@ fn ptrace_geteventmsg(
     pid: PtraceTarget,
     data: usize,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
-    let msg = tracee.ptrace_event_msg_for(tid, &view);
+    let msg = tracee
+        .ptrace_event_msg_for_tracer(&target_identity, &tracer, &view)
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     (data as *mut usize).vm_write(current, msg)?;
     Ok(0)
 }
 
 fn ptrace_getsiginfo(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let siginfo = tracee
-        .ptrace_stop_siginfo_for(tid)
+        .ptrace_stop_siginfo_for_tracer(&target_identity, &tracer)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
 
     #[cfg(any(
@@ -510,13 +539,24 @@ fn ptrace_setsiginfo(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> S
     if data == 0 {
         return Err(StarryError::InvalidInput);
     }
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, token) = ptrace_stopped_tracee_with_token(current, pid)?;
     let siginfo = ptrace_read_user_siginfo(current, data)?;
     let signo = ptrace_siginfo_signo(&siginfo)?;
-    if !tracee.set_ptrace_stop_siginfo_for(tid, signo, siginfo) {
-        return Err(crate::StarryError::from(crate::Errno::ESRCH));
+    match tracee.set_ptrace_stop_siginfo_for_tracer(
+        &target_identity,
+        &tracer,
+        Some(token),
+        signo,
+        siginfo,
+    ) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop
+            | crate::task::PtraceStopUpdateError::Invalid(()),
+        ) => Err(crate::StarryError::from(crate::Errno::ESRCH)),
     }
-    Ok(0)
 }
 
 #[cfg(not(any(
@@ -701,21 +741,12 @@ fn ptrace_seize(
     }
     ptrace_validate_options(options)?;
 
-    let tracer_identity = current.as_thread().proc_data.identity();
-    let tracer = current.as_thread().proc_data.clone();
-    let (tracee, _tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    if !ptrace_may_attach(current, &tracer, &tracee) {
-        return Err(StarryError::from(Errno::EPERM));
-    }
-    tracee.set_ptrace_tracer(&tracer_identity);
-    tracee.set_ptrace_options(options);
-    tracee.set_ptrace_attach_mode(crate::task::PtraceAttachMode::Seize);
+    let _tracee = ptrace_authorize_and_install_tracer(
+        current,
+        pid,
+        crate::task::PtraceAttachMode::Seize,
+        Some(options),
+    )?;
     Ok(0)
 }
 
@@ -726,69 +757,88 @@ fn ptrace_validate_options(options: usize) -> StarryResult {
     Ok(())
 }
 
-fn ptrace_may_attach(current: &UserTaskRef, tracer: &ProcessData, tracee: &ProcessData) -> bool {
-    if tracee
-        .proc
-        .parent()
-        .is_some_and(|parent| Arc::ptr_eq(&parent, &tracer.proc))
-    {
-        return true;
-    }
-
-    let tracer_cred = current.as_thread().cred();
-    if tracer_cred.has_cap_sys_ptrace() {
-        return true;
-    }
-
-    if tracee.dumpable() != 1 {
-        return false;
-    }
-
-    let Some(tracee_task) = tracee.identity().live_task() else {
-        return false;
-    };
-    let tracee_cred = tracee_task.as_thread().cred();
-    ptrace_creds_match_for_attach(&tracer_cred, &tracee_cred)
+/// Resolves `pid` through the caller's generation-aware `PidView` and retains
+/// the exact target `UserTaskRef` (only the group leader when the request
+/// actually names the TGID), avoiding any leader-substituted credential check
+/// or numeric PID reuse race.
+fn ptrace_target_task(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<UserTaskRef> {
+    let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
+    let identity = view
+        .resolve_identity(pid.number())
+        .map_err(|_| StarryError::from(Errno::ESRCH))?;
+    identity
+        .live_task()
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))
 }
 
-fn ptrace_creds_match_for_attach(tracer: &Cred, tracee: &Cred) -> bool {
-    tracer.uid == tracee.uid
-        && tracer.euid == tracee.euid
-        && tracer.suid == tracee.suid
-        && tracer.fsuid == tracee.fsuid
-        && tracer.uid == tracer.euid
-        && tracer.uid == tracer.suid
-        && tracer.uid == tracer.fsuid
+/// Authorizes `PTRACE_ATTACH`/`PTRACE_SEIZE` against the exact target task and
+/// publishes the per-thread trace relationship bound to its [`PidIdentity`]
+/// under `tracee.exec_lock()`, serializing liveness, credential/dumpable
+/// checks, and attach publication against concurrent foreign `execve`.
+fn ptrace_authorize_and_install_tracer(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+    mode: crate::task::PtraceAttachMode,
+    options: Option<usize>,
+) -> StarryResult<(Arc<ProcessData>, UserTaskRef)> {
+    let caller = current.as_thread();
+    let tracer_identity = caller.proc_data.identity();
+    let target_task = ptrace_target_task(current, pid)?;
+    let target_identity = target_task.as_thread().pid_identity();
+    let tracee = target_task.as_thread().proc_data.clone();
+    if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+
+    let _exec_guard = tracee
+        .exec_lock()
+        .lock_interruptible(|| {
+            caller.has_exit_request() || caller.signal().pending().has(Signo::SIGKILL)
+        })
+        .map_err(|_| StarryError::Interrupted)?;
+
+    if target_task.as_thread().pending_exit() || target_identity.live_task().is_none() {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
+    if tracee.is_thread_ptraced(&target_identity) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+    if !ptrace_may_access(current, &target_task, PtraceAccessMode::AttachReal) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+    if !tracee.attach_ptrace_thread(
+        &target_identity,
+        &tracer_identity,
+        mode,
+        options.unwrap_or(0),
+    ) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
+    drop(_exec_guard);
+    Ok((tracee, target_task))
 }
 
 fn ptrace_interrupt(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let (tracee, tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (tracee, target_identity, tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let tracer = current.as_thread().proc_data.identity();
-    if !tracee
-        .ptrace_tracer_identity()
-        .is_some_and(|registered| Arc::ptr_eq(&registered, &tracer))
-    {
-        return Err(StarryError::from(Errno::ESRCH));
-    }
-    if !tracee.is_ptrace_seized() {
-        return Err(StarryError::from(Errno::EIO));
-    }
-    if tracee.ptrace_stop_signo_for(tracee_tid).is_some() {
+    let should_wake = tracee
+        .queue_ptrace_interrupt_for(&target_identity, &tracer)
+        .map_err(StarryError::from)?;
+    if !should_wake {
         return Ok(0);
     }
-
-    tracee.set_ptrace_pending_event(tracee_tid, PTRACE_EVENT_STOP, 0);
     // PTRACE_INTERRUPT creates a ptrace event stop, not a user-visible
-    // SIGTRAP. Interrupt the target so its user-return path consumes the
-    // pending event without leaving a second signal-delivery stop queued. A
-    // A tracee parked as the job-stop waiter cannot return to userspace, so
-    // wake that wait loop to publish its event stop. Process-level stopped
-    // state is insufficient here: a sibling may instead be blocked elsewhere
-    // and must be interrupted directly.
+    // SIGTRAP. Interrupt the target outside all ptrace locks so its user-return
+    // path consumes the pending event without leaving a second signal-delivery
+    // stop queued. A tracee parked as the job-stop waiter cannot return to
+    // userspace, so wake that wait loop to publish its event stop.
     if tracee.is_job_stop_waiter(tracee_tid) {
         tracee.wake_job_stop_waiter();
     } else {
-        get_task_by_number(tracee_tid)?.interrupt();
+        target_identity
+            .live_task()
+            .ok_or_else(|| StarryError::from(Errno::ESRCH))?
+            .interrupt();
     }
     Ok(0)
 }
@@ -889,26 +939,17 @@ fn ptrace_setregset_prstatus(
     target_arch = "loongarch64",
     target_arch = "x86_64"
 ))]
-fn ptrace_read_stopped_user_regs(
-    current: &UserTaskRef,
-    pid: PtraceTarget,
-) -> StarryResult<ArchUserRegs> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let uctx = tracee
-        .ptrace_stop_user_context_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    let regs = ArchUserRegs::from(&uctx);
+fn arch_user_regs_from_parts(
+    uctx: &ax_cpu::user::UserContext,
+    kind: crate::task::PtraceStopKind,
+) -> ArchUserRegs {
+    let regs = ArchUserRegs::from(uctx);
     #[cfg(target_arch = "x86_64")]
     let regs = {
         let mut regs = regs;
-        if tracee.ptrace_stop_is_syscall_for(tid) {
-            regs.orig_rax = tracee
-                .ptrace_stop_syscall_number_for(tid)
-                .ok_or_else(|| StarryError::from(Errno::ESRCH))? as u64;
-            if matches!(
-                tracee.ptrace_syscall_trace_state_for(tid),
-                crate::task::SyscallTraceState::Entry
-            ) {
+        if let crate::task::PtraceStopKind::Syscall { phase, number, .. } = kind {
+            regs.orig_rax = number as u64;
+            if phase == crate::task::PtraceSyscallPhase::Entry {
                 // Linux exposes the incoming syscall number through `orig_rax` while
                 // presenting `-ENOSYS` in `rax` at a syscall-entry stop.
                 regs.rax = -(Errno::ENOSYS.into_raw() as i64) as u64;
@@ -916,7 +957,90 @@ fn ptrace_read_stopped_user_regs(
         }
         regs
     };
-    Ok(regs)
+    #[cfg(target_arch = "loongarch64")]
+    let regs = {
+        let mut regs = regs;
+        if let crate::task::PtraceStopKind::Syscall { original_arg0, .. } = kind {
+            regs.orig_a0 = original_arg0 as u64;
+        }
+        regs
+    };
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let _ = kind;
+    regs
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn apply_arch_user_regs_to_stop(
+    regs: &ArchUserRegs,
+    uctx: &mut ax_cpu::user::UserContext,
+    kind: &mut crate::task::PtraceStopKind,
+) -> StarryResult<()> {
+    regs.write_to(uctx)?;
+    #[cfg(target_arch = "x86_64")]
+    if let crate::task::PtraceStopKind::Syscall {
+        phase,
+        number,
+        original_arg0,
+    } = kind
+    {
+        let updated_sysno = regs.orig_rax as usize;
+        if *phase == crate::task::PtraceSyscallPhase::Entry {
+            // `rax` is the synthetic syscall-entry return value. The tracer
+            // changes the syscall to execute through Linux's `orig_rax` field.
+            uctx.set_sysno(updated_sysno);
+        }
+        *number = updated_sysno;
+        // On x86_64, `rdi` (arg0) is distinct from `rax` (retval).
+        *original_arg0 = uctx.arg0();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if let crate::task::PtraceStopKind::Syscall {
+        phase: crate::task::PtraceSyscallPhase::Entry,
+        number,
+        original_arg0,
+    } = kind
+    {
+        *number = uctx.sysno();
+        *original_arg0 = uctx.arg0();
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn ptrace_read_stopped_user_regs_with_tracee(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+) -> StarryResult<(Arc<ProcessData>, ArchUserRegs)> {
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, snap) = tracee
+        .ptrace_stop_regs_snapshot_for_tracer(&target_identity, &tracer, None)
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
+    Ok((tracee, arch_user_regs_from_parts(&snap.uctx, snap.kind)))
+}
+
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+fn ptrace_read_stopped_user_regs(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+) -> StarryResult<ArchUserRegs> {
+    ptrace_read_stopped_user_regs_with_tracee(current, pid).map(|(_tracee, regs)| regs)
 }
 
 #[cfg(any(
@@ -951,29 +1075,21 @@ fn ptrace_write_stopped_user_regs(
     pid: PtraceTarget,
     regs: ArchUserRegs,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let mut uctx = tracee
-        .ptrace_stop_user_context_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    regs.write_to(&mut uctx)?;
-    #[cfg(target_arch = "x86_64")]
-    if tracee.ptrace_stop_is_syscall_for(tid) {
-        if !tracee.set_ptrace_stop_syscall_number_for(tid, regs.orig_rax as usize) {
-            return Err(StarryError::from(Errno::ESRCH));
-        }
-        if matches!(
-            tracee.ptrace_syscall_trace_state_for(tid),
-            crate::task::SyscallTraceState::Entry
-        ) {
-            // `rax` is the synthetic syscall-entry return value. The tracer
-            // changes the syscall to execute through Linux's `orig_rax` field.
-            uctx.set_sysno(regs.orig_rax as usize);
-        }
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_user_regs_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |uctx, kind| apply_arch_user_regs_to_stop(&regs, uctx, kind),
+    ) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
     }
-    if !tracee.set_ptrace_stop_user_context_for(tid, uctx) {
-        return Err(StarryError::from(Errno::ESRCH));
-    }
-    Ok(0)
 }
 
 #[cfg(any(
@@ -1065,9 +1181,10 @@ fn ptrace_getregset_x86_xstate(
         return Err(StarryError::InvalidInput);
     }
 
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, fp_data) = tracee
+        .ptrace_stop_fp_data_for_tracer(&target_identity, &tracer, None)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     let bytes = fp_data.0.user_bytes().ok_or(StarryError::NoSuchDevice)?;
     let copy_len = requested.min(bytes.len());
@@ -1103,15 +1220,25 @@ fn ptrace_setregset_x86_xstate(
     // error before this conversion.
     let bytes = unsafe { slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
 
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let mut fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
-        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    if !fp_data.0.replace_user_bytes(bytes) {
-        return Err(StarryError::InvalidInput);
-    }
-    if !tracee.set_ptrace_stop_fp_data_for(tid, fp_data) {
-        return Err(StarryError::from(Errno::ESRCH));
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_fp_data_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |fp_data| {
+            if !fp_data.0.replace_user_bytes(bytes) {
+                return Err(StarryError::InvalidInput);
+            }
+            Ok(())
+        },
+    ) {
+        Ok(_) => {}
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => return Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => return Err(err),
     }
 
     iov.iov_len = user_size as isize;
@@ -1129,9 +1256,10 @@ fn ptrace_read_stopped_fp_regs(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<ArchFpRegs> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    let fp_data = tracee
-        .ptrace_stop_fp_data_for(tid)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (_token, fp_data) = tracee
+        .ptrace_stop_fp_data_for_tracer(&target_identity, &tracer, None)
         .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
     Ok(ArchFpRegs::from(fp_data))
 }
@@ -1199,34 +1327,41 @@ fn ptrace_write_stopped_fp_regs(
     pid: PtraceTarget,
     regs: ArchFpRegs,
 ) -> StarryResult<isize> {
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    #[cfg(target_arch = "loongarch64")]
-    let fp_data = {
-        let mut fp_data = tracee
-            .ptrace_stop_fp_data_for(tid)
-            .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-        fp_data.regs = regs.fpr;
-        fp_data.fcc = loongarch_unpack_fcc(regs.fcc);
-        fp_data.fcsr = regs.fcsr;
-        fp_data
-    };
-    #[cfg(target_arch = "x86_64")]
-    let fp_data = {
-        let mut fp_data = tracee
-            .ptrace_stop_fp_data_for(tid)
-            .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-        if !fp_data.0.replace_fxsave_area(regs.0) {
-            return Err(StarryError::InvalidInput);
-        }
-        fp_data
-    };
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "x86_64")))]
-    let fp_data = PtraceStopFpData::from(regs);
-
-    if !tracee.set_ptrace_stop_fp_data_for(tid, fp_data) {
-        return Err(StarryError::from(Errno::ESRCH));
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_fp_data_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |fp_data| {
+            #[cfg(target_arch = "loongarch64")]
+            {
+                fp_data.regs = regs.fpr;
+                fp_data.fcc = loongarch_unpack_fcc(regs.fcc);
+                fp_data.fcsr = regs.fcsr;
+                Ok(())
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !fp_data.0.replace_fxsave_area(regs.0) {
+                    return Err(StarryError::InvalidInput);
+                }
+                Ok(())
+            }
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "x86_64")))]
+            {
+                *fp_data = PtraceStopFpData::from(regs);
+                Ok(())
+            }
+        },
+    ) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
     }
-    Ok(0)
 }
 
 fn ptrace_peekdata(
@@ -1419,7 +1554,7 @@ fn process_vm_tracee(
 fn ptrace_tracee_by_pid_or_tid(
     current: &UserTaskRef,
     pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
+) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, TidNumber)> {
     let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
     let identity = view
         .resolve_identity(pid.number())
@@ -1433,7 +1568,7 @@ fn ptrace_tracee_by_pid_or_tid(
             .map(|task| task.as_thread().proc_data.clone())
     }
     .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    Ok((proc_data, root_tid))
+    Ok((proc_data, identity, root_tid))
 }
 
 fn read_iovecs(
@@ -1490,26 +1625,19 @@ fn ptrace_stopped_tracee(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<Arc<ProcessData>> {
-    ptrace_stopped_tracee_with_tid(current, pid).map(|(tracee, _tid)| tracee)
+    ptrace_stopped_tracee_with_token(current, pid).map(|(tracee, _id, _tok)| tracee)
 }
 
-fn ptrace_stopped_tracee_with_tid(
+fn ptrace_stopped_tracee_with_token(
     current: &UserTaskRef,
     pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
+) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, crate::task::PtraceVerifiedStopToken)> {
     let tracer = current.as_thread().proc_data.identity();
-    let (tracee, pid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    let is_tracer = (tracee.is_ptrace_traceme() || tracee.is_ptrace_attached())
-        && tracee
-            .ptrace_tracer_identity()
-            .is_some_and(|registered| Arc::ptr_eq(&registered, &tracer));
-    if !is_tracer || tracee.ptrace_stop_signo_for(pid).is_none() {
-        return Err(StarryError::from(Errno::ESRCH));
-    }
-    // Stop publication by a sibling may change the legacy selection cursor.
-    // The requested, resolved TID remains the authority for this operation.
-    tracee.select_ptrace_stop(pid);
-    Ok((tracee, pid))
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let token = tracee
+        .verify_stopped_ptrace_thread(&target_identity, &tracer)
+        .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
+    Ok((tracee, target_identity, token))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1528,235 +1656,958 @@ pub fn ptrace_setup_singlestep(
     uctx.rflags |= 1 << 8;
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(target_arch = "aarch64")]
 pub fn ptrace_setup_singlestep(
-    tracee: &ProcessData,
-    tid: TidNumber,
+    _tracee: &ProcessData,
+    _tid: TidNumber,
     uctx: &mut ax_cpu::user::UserContext,
 ) {
+    // Arm per-thread EL0 hardware single-step (`PSTATE.SS` + `MDSCR_EL1.SS`
+    // scoped to `UserContext::run_unchecked`), matching Linux arm64
+    // `user_enable_single_step` so concurrent threads never patch shared text.
+    uctx.set_single_step();
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ptrace_read_singlestep_insn_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult<usize> {
+    ptrace_read_u16_unlocked(aspace, addr).map(usize::from)
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn ptrace_read_singlestep_insn_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult<usize> {
+    ptrace_read_u32_unlocked(aspace, addr).map(|insn| insn as usize)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ptrace_write_singlestep_insn_unlocked(
+    aspace: &mut AddrSpace,
+    addr: usize,
+    insn: usize,
+) -> StarryResult {
+    ptrace_write_u16_unlocked(aspace, addr, insn as u16)
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn ptrace_write_singlestep_insn_unlocked(
+    aspace: &mut AddrSpace,
+    addr: usize,
+    insn: usize,
+) -> StarryResult {
+    ptrace_write_u32_unlocked(aspace, addr, insn as u32)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ptrace_singlestep_next_pc_unlocked(
+    aspace: &mut AddrSpace,
+    uctx: &ax_cpu::user::UserContext,
+) -> Option<usize> {
     let pc = uctx.ip();
-    let Ok(aspace) = tracee.pin_aspace() else {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        return;
-    };
-    let mut aspace = aspace.lock();
-
-    let saved = tracee.take_ptrace_ss_saved_insn_for(tid);
-    if let Some((saved_addr, saved_insn)) = saved {
-        let _ = ptrace_write_u16_unlocked(&mut aspace, saved_addr, saved_insn as u16);
-        let _ = aspace.sync_modified_text(VirtAddr::from_usize(saved_addr), size_of::<u16>());
-    }
-
-    let first_half = match ptrace_read_u16_unlocked(&mut aspace, pc) {
-        Ok(half) => half,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
+    let first_half = ptrace_read_u16_unlocked(aspace, pc).ok()?;
     let insn_len = riscv_insn_len(first_half);
     let current_insn = if insn_len == 2 {
         first_half as u32
     } else {
-        match ptrace_read_u32_unlocked(&mut aspace, pc) {
-            Ok(word) => word,
-            Err(_) => {
-                tracee.set_ptrace_ss_saved_insn_for(tid, None);
-                return;
-            }
-        }
+        ptrace_read_u32_unlocked(aspace, pc).ok()?
     };
     let next_insn_addr = riscv_next_pc(current_insn, insn_len, pc, uctx);
-    if next_insn_addr == pc {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        return;
-    }
-    let orig_insn = match ptrace_read_u16_unlocked(&mut aspace, next_insn_addr) {
-        Ok(half) => half,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
-    if orig_insn == EBREAK_INSN {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        let _ = aspace.sync_modified_text(VirtAddr::from_usize(next_insn_addr), size_of::<u16>());
-        return;
-    }
-
-    if ptrace_write_u16_unlocked(&mut aspace, next_insn_addr, EBREAK_INSN).is_err() {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        return;
-    }
-    tracee.set_ptrace_ss_saved_insn_for(tid, Some((next_insn_addr, orig_insn as usize)));
-    let _ = aspace.sync_modified_text(VirtAddr::from_usize(next_insn_addr), size_of::<u16>());
-}
-
-#[cfg(target_arch = "aarch64")]
-pub fn ptrace_setup_singlestep(
-    tracee: &ProcessData,
-    tid: TidNumber,
-    uctx: &mut ax_cpu::user::UserContext,
-) {
-    let pc = uctx.ip();
-    let Ok(aspace) = tracee.pin_aspace() else {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        return;
-    };
-    let mut aspace = aspace.lock();
-
-    let saved = tracee.take_ptrace_ss_saved_insn_for(tid);
-    if let Some((saved_addr, saved_insn)) = saved {
-        let _ = ptrace_write_u32_unlocked(&mut aspace, saved_addr, saved_insn as u32);
-        let _ = aspace.sync_modified_text(VirtAddr::from_usize(saved_addr), size_of::<u32>());
-    }
-
-    let current_insn = match ptrace_read_u32_unlocked(&mut aspace, pc) {
-        Ok(insn) => insn,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
-    let next_insn_addr = aarch64_next_pc(current_insn, pc, uctx);
-    let orig_insn = match ptrace_read_u32_unlocked(&mut aspace, next_insn_addr) {
-        Ok(insn) => insn,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
-    if orig_insn == AARCH64_BRK_INSN {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        let _ = aspace.sync_modified_text(VirtAddr::from_usize(next_insn_addr), size_of::<u32>());
-        return;
-    }
-
-    if ptrace_write_u32_unlocked(&mut aspace, next_insn_addr, AARCH64_BRK_INSN).is_err() {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        return;
-    }
-    tracee.set_ptrace_ss_saved_insn_for(tid, Some((next_insn_addr, orig_insn as usize)));
-    let _ = aspace.sync_modified_text(VirtAddr::from_usize(next_insn_addr), size_of::<u32>());
+    (next_insn_addr != pc).then_some(next_insn_addr)
 }
 
 #[cfg(target_arch = "loongarch64")]
+fn ptrace_singlestep_next_pc_unlocked(
+    aspace: &mut AddrSpace,
+    uctx: &ax_cpu::user::UserContext,
+) -> Option<usize> {
+    let pc = uctx.ip();
+    let current_insn = ptrace_read_u32_unlocked(aspace, pc).ok()?;
+    Some(loongarch_next_pc(current_insn, pc, uctx))
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinglestepReleaseOutcome {
+    NotMatched,
+    Released,
+    RestoreFailed,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn ptrace_singlestep_mapping_id_unlocked(
+    aspace: &AddrSpace,
+    addr: usize,
+) -> Option<PtraceSinglestepMappingId> {
+    let start = VirtAddr::from_usize(addr);
+    let end_inclusive = VirtAddr::from_usize(addr.checked_add(SINGLESTEP_BREAKPOINT_LEN - 1)?);
+    let vma = aspace.find_area_snapshot(start)?;
+    if !vma.contains(end_inclusive) {
+        return None;
+    }
+    let intra_vma_offset = start.as_usize().checked_sub(vma.range.start.as_usize())?;
+    let source_offset = vma.source_offset.get().checked_add(intra_vma_offset)?;
+    Some(PtraceSinglestepMappingId {
+        space_id: aspace.address_space_id(),
+        mapping_id: vma.group.id,
+        source_offset,
+    })
+}
+
+/// Unified software single-step release path for re-setup, hit completion, and
+/// cancellation.
+///
+/// Caller MUST hold `aspace` so mapping validation, holder inspection,
+/// instruction restoration, icache synchronization, and `ss_saved_insn` commit
+/// all serialize under the same `aspace -> ss_saved_insn` lock order as
+/// `ptrace_setup_singlestep`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn release_singlestep_breakpoint_with(
+    tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    tid: TidNumber,
+    expected_ip: Option<usize>,
+    mut write_insn: impl FnMut(&mut AddrSpace, usize, usize) -> StarryResult,
+    mut sync_text: impl FnMut(&AddrSpace, usize) -> StarryResult,
+) -> SinglestepReleaseOutcome {
+    let Some(record) =
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| saved_insns.get(&tid).copied())
+    else {
+        return SinglestepReleaseOutcome::NotMatched;
+    };
+    if expected_ip.is_some_and(|ip| ip != record.addr) {
+        return SinglestepReleaseOutcome::NotMatched;
+    }
+
+    // Validate the MM mapping identity under the address-space lock so unmap,
+    // MAP_FIXED replacement, mremap, or address-space switch cannot alias a
+    // stale record onto a new mapping at the same virtual address.
+    if ptrace_singlestep_mapping_id_unlocked(aspace, record.addr) != Some(record.mapping) {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            if saved_insns.get(&tid).copied() == Some(record) {
+                saved_insns.remove(&tid);
+            }
+        });
+        return if expected_ip.is_some() {
+            SinglestepReleaseOutcome::NotMatched
+        } else {
+            SinglestepReleaseOutcome::Released
+        };
+    }
+
+    match record.state {
+        PtraceSinglestepState::SyncPending => {
+            if sync_text(aspace, record.addr).is_err() {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+            tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                if saved_insns.get(&tid).copied() == Some(record) {
+                    saved_insns.remove(&tid);
+                }
+            });
+            SinglestepReleaseOutcome::Released
+        }
+        PtraceSinglestepState::Armed => {
+            let Ok(current_insn) = ptrace_read_singlestep_insn_unlocked(aspace, record.addr) else {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            };
+            if current_insn != SINGLESTEP_BREAKPOINT_INSN {
+                // Code within the same mapping was overwritten after the
+                // breakpoint was planted; drop our stale occupancy without
+                // clobbering the modified instruction.
+                tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                    if saved_insns.get(&tid).copied() == Some(record) {
+                        saved_insns.remove(&tid);
+                    }
+                });
+                return if expected_ip.is_some() {
+                    SinglestepReleaseOutcome::NotMatched
+                } else {
+                    SinglestepReleaseOutcome::Released
+                };
+            }
+
+            let shared = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                let shared = saved_insns.iter().any(|(&other_tid, other)| {
+                    other_tid != tid
+                        && other.addr == record.addr
+                        && other.mapping == record.mapping
+                        && other.state == PtraceSinglestepState::Armed
+                });
+                if shared {
+                    if saved_insns.get(&tid).copied() == Some(record) {
+                        saved_insns.remove(&tid);
+                    }
+                    return true;
+                }
+                false
+            });
+            if shared {
+                return SinglestepReleaseOutcome::Released;
+            }
+
+            if write_insn(aspace, record.addr, record.orig_insn).is_err() {
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+            if sync_text(aspace, record.addr).is_err() {
+                // The original instruction is already written back; record
+                // `SyncPending` so later retries only retry icache sync and
+                // never overwrite subsequent code modifications.
+                tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                    if let Some(entry) = saved_insns.get_mut(&tid)
+                        && *entry == record
+                    {
+                        entry.state = PtraceSinglestepState::SyncPending;
+                    }
+                });
+                return SinglestepReleaseOutcome::RestoreFailed;
+            }
+
+            tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+                if saved_insns.get(&tid).copied() == Some(record) {
+                    saved_insns.remove(&tid);
+                }
+            });
+            SinglestepReleaseOutcome::Released
+        }
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn release_singlestep_breakpoint_locked(
+    tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    tid: TidNumber,
+    expected_ip: Option<usize>,
+) -> SinglestepReleaseOutcome {
+    release_singlestep_breakpoint_with(
+        tracee,
+        aspace,
+        tid,
+        expected_ip,
+        ptrace_write_singlestep_insn_unlocked,
+        |aspace, addr| {
+            aspace.sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
+        },
+    )
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub fn ptrace_setup_singlestep(
     tracee: &ProcessData,
     tid: TidNumber,
     uctx: &mut ax_cpu::user::UserContext,
 ) {
-    let pc = uctx.ip();
     let Ok(aspace) = tracee.pin_aspace() else {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
         return;
     };
     let mut aspace = aspace.lock();
 
-    let saved = tracee.take_ptrace_ss_saved_insn_for(tid);
-    if let Some((saved_addr, saved_insn)) = saved {
-        let _ = ptrace_write_u32_unlocked(&mut aspace, saved_addr, saved_insn as u32);
-    }
-
-    let current_insn = match ptrace_read_u32_unlocked(&mut aspace, pc) {
-        Ok(insn) => insn,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
-    let next_insn_addr = loongarch_next_pc(current_insn, pc, uctx);
-    let orig_insn = match ptrace_read_u32_unlocked(&mut aspace, next_insn_addr) {
-        Ok(insn) => insn,
-        Err(_) => {
-            tracee.set_ptrace_ss_saved_insn_for(tid, None);
-            return;
-        }
-    };
-    if orig_insn == LOONGARCH_BREAK_INSN {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
-        ax_cpu::cache::flush_icache_all();
+    if release_singlestep_breakpoint_locked(tracee, &mut aspace, tid, None)
+        == SinglestepReleaseOutcome::RestoreFailed
+    {
         return;
     }
 
-    if ptrace_write_u32_unlocked(&mut aspace, next_insn_addr, LOONGARCH_BREAK_INSN).is_err() {
-        tracee.set_ptrace_ss_saved_insn_for(tid, None);
+    let Some(next_insn_addr) = ptrace_singlestep_next_pc_unlocked(&mut aspace, uctx) else {
+        return;
+    };
+    let Some(mapping) = ptrace_singlestep_mapping_id_unlocked(&aspace, next_insn_addr) else {
+        return;
+    };
+    let Ok(orig_insn) = ptrace_read_singlestep_insn_unlocked(&mut aspace, next_insn_addr) else {
+        return;
+    };
+
+    if orig_insn == SINGLESTEP_BREAKPOINT_INSN {
+        // Reuse an existing breakpoint only when another stepping thread holds
+        // an Armed record for the exact same `(mapping, addr)`; ignore stale
+        // mappings and `SyncPending` entries, and leave native breakpoints
+        // untouched.
+        let reused = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            let existing_orig = saved_insns.iter().find_map(|(&other_tid, other)| {
+                (other_tid != tid
+                    && other.addr == next_insn_addr
+                    && other.mapping == mapping
+                    && other.state == PtraceSinglestepState::Armed)
+                    .then_some(other.orig_insn)
+            });
+            if let Some(saved_orig) = existing_orig {
+                saved_insns.insert(
+                    tid,
+                    PtraceSinglestepBreakpoint {
+                        addr: next_insn_addr,
+                        orig_insn: saved_orig,
+                        mapping,
+                        state: PtraceSinglestepState::Armed,
+                    },
+                );
+                return true;
+            }
+            false
+        });
+        if reused {
+            let _ = aspace.sync_modified_text(
+                VirtAddr::from_usize(next_insn_addr),
+                SINGLESTEP_BREAKPOINT_LEN,
+            );
+        }
         return;
     }
-    tracee.set_ptrace_ss_saved_insn_for(tid, Some((next_insn_addr, orig_insn as usize)));
-    ax_cpu::cache::flush_icache_all();
+
+    if ptrace_write_singlestep_insn_unlocked(
+        &mut aspace,
+        next_insn_addr,
+        SINGLESTEP_BREAKPOINT_INSN,
+    )
+    .is_err()
+    {
+        return;
+    }
+    tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+        // The non-breakpoint instruction we just read proves any prior Armed
+        // occupancy at `(mapping, addr)` was already overwritten; drop those
+        // obsolete records so every Armed holder at this slot agrees on
+        // `orig_insn`.
+        saved_insns.retain(|_, record| {
+            !(record.addr == next_insn_addr
+                && record.mapping == mapping
+                && record.state == PtraceSinglestepState::Armed)
+        });
+        saved_insns.insert(
+            tid,
+            PtraceSinglestepBreakpoint {
+                addr: next_insn_addr,
+                orig_insn,
+                mapping,
+                state: PtraceSinglestepState::Armed,
+            },
+        );
+    });
+    let _ = aspace.sync_modified_text(
+        VirtAddr::from_usize(next_insn_addr),
+        SINGLESTEP_BREAKPOINT_LEN,
+    );
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+    tracee: &ProcessData,
+    target: &Arc<PidIdentity>,
+    uctx: &ax_cpu::user::UserContext,
+    write_insn: impl FnMut(&mut AddrSpace, usize, usize) -> StarryResult,
+    sync_text: impl FnMut(&AddrSpace, usize) -> StarryResult,
+) -> bool {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return false;
+    }
+    let tid = TidNumber::from(target.root_number());
+    let ip = uctx.ip();
+    let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
+        return false;
+    };
+
+    let outcome = {
+        let mut aspace = aspace.lock();
+        release_singlestep_breakpoint_with(
+            tracee,
+            &mut aspace,
+            tid,
+            Some(ip),
+            write_insn,
+            sync_text,
+        )
+    };
+
+    match outcome {
+        SinglestepReleaseOutcome::NotMatched => false,
+        SinglestepReleaseOutcome::Released => {
+            tracee.clear_ptrace_singlestep_for(target);
+            true
+        }
+        SinglestepReleaseOutcome::RestoreFailed => true,
+    }
+}
+
+/// Completes a software single-step when `target` holds a saved breakpoint at
+/// the current user PC.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
+    tracee: &ProcessData,
+    target: &Arc<PidIdentity>,
+    uctx: &mut ax_cpu::user::UserContext,
+) -> bool {
+    ptrace_complete_singlestep_breakpoint_if_at_ip_with(
+        tracee,
+        target,
+        uctx,
+        ptrace_write_singlestep_insn_unlocked,
+        |aspace, addr| {
+            aspace.sync_modified_text(VirtAddr::from_usize(addr), SINGLESTEP_BREAKPOINT_LEN)
+        },
+    )
+}
+
+/// Cancels any pending software single-step breakpoint occupied by `tid`.
+///
+/// Must be called without holding `traced_threads` or `stops`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_cancel_singlestep_breakpoint(tracee: &ProcessData, tid: TidNumber) {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return;
+    }
+    let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.remove(&tid);
+        });
+        return;
+    };
+    let mut aspace = aspace.lock();
+    let _ = release_singlestep_breakpoint_locked(tracee, &mut aspace, tid, None);
+}
+
+/// Cancels pending software single-step breakpoints occupied by `tids` under
+/// one `aspace` lock acquisition.
+///
+/// Must be called without holding `traced_threads` or `stops`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_cancel_singlestep_breakpoints(tracee: &ProcessData, tids: &[TidNumber]) {
+    if tids.is_empty() || !tracee.has_any_ptrace_ss_saved_insn() {
+        return;
+    }
+    let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            for &tid in tids {
+                saved_insns.remove(&tid);
+            }
+        });
+        return;
+    };
+    let mut aspace = aspace.lock();
+    for &tid in tids {
+        let _ = release_singlestep_breakpoint_locked(tracee, &mut aspace, tid, None);
+    }
+}
+
+/// Cancels all pending software single-step breakpoints on `tracee`.
+///
+/// Must be called without holding `traced_threads` or `stops`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_cancel_all_singlestep_breakpoints(tracee: &ProcessData) {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return;
+    }
+    let Ok(aspace) = tracee.pin_aspace() else {
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+            saved_insns.clear();
+        });
+        return;
+    };
+    let mut aspace = aspace.lock();
+    let tids: Vec<TidNumber> =
+        tracee.with_ptrace_ss_saved_insns(|saved_insns| saved_insns.keys().copied().collect());
+    for tid in tids {
+        let _ = release_singlestep_breakpoint_locked(tracee, &mut aspace, tid, None);
+    }
+}
+
+/// Outcome of inspecting `uctx.ip()` for another thread's active temporary
+/// software single-step breakpoint before entering user space.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtraceReturnPrep {
+    /// Current PC does not hold a foreign temporary breakpoint (or a foreign
+    /// PC-relative instruction was emulated while continuing without stop).
+    NoForeignBreakpoint,
+    /// Current PC held a foreign temporary breakpoint and an out-of-line slot
+    /// (`[orig_insn, break_insn]`) is armed in `uctx.ip()`.
+    XolArmed,
+    /// Current PC held a foreign temporary breakpoint over a PC-relative or
+    /// control-flow instruction while `want_singlestep` was true; the
+    /// instruction was emulated in `uctx`, single-step was cleared, and the
+    /// caller should publish the single-step `SIGTRAP` stop immediately.
+    EmulatedStepStop,
+}
+
+/// Action required in `user.rs` immediately after `uctx.enter()` returns from
+/// an out-of-line single-step slot.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtraceXolReturnAction {
+    /// No active XOL step completed (or XOL was aborted on fault/IRQ and `ip`
+    /// has already been restored to `orig_pc`); handle the return normally.
+    Normal,
+    /// Out-of-line instruction executed once for a `PTRACE_CONT`/untraced
+    /// thread; `ip` is now `return_pc` and no `SIGTRAP` should be delivered.
+    Continue,
+    /// Out-of-line instruction executed once for a `PTRACE_SINGLESTEP` thread;
+    /// `ip` is now `return_pc`, single-step has been cleared, and the caller
+    /// should deliver one `SIGTRAP` stop.
+    SingleStepStop,
+    /// Out-of-line `ecall`/`syscall` executed for a `PTRACE_SINGLESTEP` thread;
+    /// `ip` is now `return_pc`, run normal syscall handling and then deliver
+    /// the single-step `SIGTRAP` stop on syscall completion.
+    SyscallWithStepStop,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn find_foreign_armed_breakpoint_unlocked(
+    tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    tid: TidNumber,
+    addr: usize,
+) -> Option<(PtraceSinglestepMappingId, usize)> {
+    let mapping = ptrace_singlestep_mapping_id_unlocked(aspace, addr)?;
+    let current_insn = ptrace_read_singlestep_insn_unlocked(aspace, addr).ok()?;
+    if current_insn != SINGLESTEP_BREAKPOINT_INSN {
+        return None;
+    }
+    let orig_slot = tracee.with_ptrace_ss_saved_insns(|saved_insns| {
+        saved_insns.iter().find_map(|(&other_tid, other)| {
+            (other_tid != tid
+                && other.addr == addr
+                && other.mapping == mapping
+                && other.state == PtraceSinglestepState::Armed)
+                .then_some(other.orig_insn)
+        })
+    })?;
+    Some((mapping, orig_slot))
 }
 
 #[cfg(target_arch = "riscv64")]
-pub fn ptrace_restore_singlestep_insn(
+fn decode_foreign_orig_insn_unlocked(
+    tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    addr: usize,
+    orig_slot: usize,
+) -> Option<(u32, usize)> {
+    let lo = orig_slot as u16;
+    if lo == EBREAK_INSN {
+        return None;
+    }
+    let len = riscv_insn_len(lo);
+    if len == 2 {
+        return Some((u32::from(lo), 2));
+    }
+    let hi_addr = addr.checked_add(2)?;
+    let raw_hi = ptrace_read_u16_unlocked(aspace, hi_addr).ok()?;
+    let hi = if raw_hi == EBREAK_INSN {
+        if let Some(hi_mapping) = ptrace_singlestep_mapping_id_unlocked(aspace, hi_addr) {
+            tracee
+                .with_ptrace_ss_saved_insns(|saved_insns| {
+                    saved_insns.values().find_map(|rec| {
+                        (rec.addr == hi_addr
+                            && rec.mapping == hi_mapping
+                            && rec.state == PtraceSinglestepState::Armed)
+                            .then_some(rec.orig_insn as u16)
+                    })
+                })
+                .unwrap_or(raw_hi)
+        } else {
+            raw_hi
+        }
+    } else {
+        raw_hi
+    };
+    let full = u32::from(lo) | (u32::from(hi) << 16);
+    if full == EBREAK32_INSN {
+        return None;
+    }
+    Some((full, 4))
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn decode_foreign_orig_insn_unlocked(
+    _tracee: &ProcessData,
+    _aspace: &mut AddrSpace,
+    _addr: usize,
+    orig_slot: usize,
+) -> Option<(u32, usize)> {
+    let insn = orig_slot as u32;
+    // Any native `break` instruction (opcode bits 31..15 == 0x0054) must trap
+    // natively rather than being emulated or skipped as a foreign step.
+    if (insn >> 15) == 0x0054 {
+        return None;
+    }
+    Some((insn, 4))
+}
+
+/// Returns whether `uctx.ip()` currently points at another thread's active
+/// temporary single-step breakpoint (and not a native program breakpoint).
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_is_foreign_singlestep_breakpoint_at_ip(
     tracee: &ProcessData,
     tid: TidNumber,
-    addr: usize,
-    insn: usize,
+    uctx: &ax_cpu::user::UserContext,
 ) -> bool {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return false;
+    }
     let Ok(aspace) = tracee.pin_aspace() else {
-        tracee.set_ptrace_ss_saved_insn_for(tid, Some((addr, insn)));
         return false;
     };
     let mut aspace = aspace.lock();
-    let restored = ptrace_write_u16_unlocked(&mut aspace, addr, insn as u16).is_ok();
-    let synced = aspace
-        .sync_modified_text(VirtAddr::from_usize(addr), size_of::<u16>())
-        .is_ok();
-    if !(restored && synced) {
-        tracee.set_ptrace_ss_saved_insn_for(tid, Some((addr, insn)));
-    }
-    restored && synced
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
-pub fn ptrace_restore_singlestep_insn(
-    tracee: &ProcessData,
-    tid: TidNumber,
-    addr: usize,
-    insn: usize,
-) -> bool {
-    let Ok(aspace) = tracee.pin_aspace() else {
-        tracee.set_ptrace_ss_saved_insn_for(tid, Some((addr, insn)));
+    let pc = uctx.ip();
+    let Some((_, orig_slot)) = find_foreign_armed_breakpoint_unlocked(tracee, &mut aspace, tid, pc)
+    else {
         return false;
     };
-    let mut aspace = aspace.lock();
-    let restored = ptrace_write_u32_unlocked(&mut aspace, addr, insn as u32).is_ok();
-    let synced = aspace
-        .sync_modified_text(VirtAddr::from_usize(addr), size_of::<u32>())
-        .is_ok();
-    if !(restored && synced) {
-        tracee.set_ptrace_ss_saved_insn_for(tid, Some((addr, insn)));
-    }
-    restored && synced
+    decode_foreign_orig_insn_unlocked(tracee, &mut aspace, pc, orig_slot).is_some()
 }
 
-/// Completes a software single-step when the saved breakpoint is already at the
-/// current user PC.
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
-pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
+/// Ensures the process has a valid lazy `[ptrace-xol]` user-RX page mapped in
+/// `aspace` and reserves one 16-byte XOL slot for `tid`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn alloc_ptrace_xol_slot_unlocked(
     tracee: &ProcessData,
+    aspace: &mut AddrSpace,
+    tid: TidNumber,
+) -> Option<(ax_memory_addr::VirtAddr, usize, crate::mm::AddressSpaceId)> {
+    let space_id = aspace.address_space_id();
+    let existing = tracee.with_ptrace_singlestep_table(|table| {
+        let _ = table.release_xol_step(tid);
+        table.xol_page
+    });
+    let page_valid = existing.is_some_and(|page| {
+        page.space_id == space_id
+            && aspace
+                .find_area_snapshot(page.base)
+                .is_some_and(|vma| vma.group.id == page.mapping_id)
+    });
+
+    if !page_valid {
+        let base = crate::kprobe::map_user_exec_xol_page(aspace, "[ptrace-xol]").ok()?;
+        let mapping_id = aspace.find_area_snapshot(base)?.group.id;
+        tracee.with_ptrace_singlestep_table(|table| {
+            table.xol_page = Some(PtraceXolPage {
+                space_id,
+                mapping_id,
+                base,
+                used_slots: [0; 4],
+            });
+            table.xol_steps.retain(|_, step| step.space_id == space_id);
+        });
+    }
+
+    tracee.with_ptrace_singlestep_table(|table| {
+        let page = table.xol_page.as_mut()?;
+        let (slot_index, slot_va) = page.alloc_slot()?;
+        Some((slot_va, slot_index, space_id))
+    })
+}
+
+/// Prepares a return to user space when `uctx.ip()` may hold another thread's
+/// active temporary software single-step breakpoint.
+///
+/// Reuses the existing `(AddressSpaceId, MappingId, source_offset)` mapping
+/// identity and `ss_saved_insn` table under strict `aspace -> ss_saved_insn`
+/// lock order. PC-relative and control-flow instructions are emulated directly
+/// on `uctx`; all other instructions execute once out-of-line in a lazily
+/// allocated `[ptrace-xol]` user-RX slot (`[orig_insn, break_insn]`).
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_prepare_return_to_user(
+    tracee: &ProcessData,
+    target: &Arc<PidIdentity>,
     tid: TidNumber,
     uctx: &mut ax_cpu::user::UserContext,
-) -> bool {
-    let Some((addr, insn)) = tracee.take_ptrace_ss_saved_insn_for(tid) else {
-        return false;
+    want_singlestep: bool,
+) -> PtraceReturnPrep {
+    if !tracee.has_any_ptrace_ss_saved_insn() {
+        return PtraceReturnPrep::NoForeignBreakpoint;
+    }
+    let Ok(aspace) = tracee.pin_aspace() else {
+        return PtraceReturnPrep::NoForeignBreakpoint;
     };
 
-    if addr != uctx.ip() {
-        tracee.set_ptrace_ss_saved_insn_for(tid, Some((addr, insn)));
+    let mut aspace = aspace.lock();
+    // Bound consecutive PC-relative emulations in case a tight loop of branches
+    // crosses multiple foreign breakpoints in one `PTRACE_CONT` return.
+    for _ in 0..8 {
+        let pc = uctx.ip();
+        let Some((_, orig_slot)) =
+            find_foreign_armed_breakpoint_unlocked(tracee, &mut aspace, tid, pc)
+        else {
+            return PtraceReturnPrep::NoForeignBreakpoint;
+        };
+        let Some((orig_insn, orig_len)) =
+            decode_foreign_orig_insn_unlocked(tracee, &mut aspace, pc, orig_slot)
+        else {
+            return PtraceReturnPrep::NoForeignBreakpoint;
+        };
+
+        if try_emulate_pc_relative_or_branch(orig_insn, orig_len, pc, uctx) {
+            if want_singlestep {
+                drop(aspace);
+                tracee.clear_ptrace_singlestep_for(target);
+                return PtraceReturnPrep::EmulatedStepStop;
+            }
+            continue;
+        }
+
+        let Some((slot_va, slot_index, space_id)) =
+            alloc_ptrace_xol_slot_unlocked(tracee, &mut aspace, tid)
+        else {
+            return PtraceReturnPrep::NoForeignBreakpoint;
+        };
+
+        let mut slot_bytes = [0u8; 8];
+        let total_len = encode_xol_slot(orig_insn, orig_len, &mut slot_bytes);
+        if aspace.write(slot_va, &slot_bytes[..total_len]).is_err()
+            || aspace.sync_modified_text(slot_va, total_len).is_err()
+        {
+            tracee.with_ptrace_singlestep_table(|table| {
+                if let Some(page) = table.xol_page.as_mut()
+                    && page.space_id == space_id
+                {
+                    page.free_slot(slot_index);
+                }
+            });
+            return PtraceReturnPrep::NoForeignBreakpoint;
+        }
+
+        let trap_va = VirtAddr::from_usize(slot_va.as_usize() + orig_len);
+        let return_pc = pc.wrapping_add(orig_len);
+        tracee.with_ptrace_singlestep_table(|table| {
+            table.xol_steps.insert(
+                tid,
+                PtraceXolStep {
+                    space_id,
+                    slot_index,
+                    slot_va,
+                    trap_va,
+                    orig_pc: pc,
+                    return_pc,
+                    stop_after_step: want_singlestep,
+                },
+            );
+        });
+        uctx.set_ip(slot_va.as_usize());
+        return PtraceReturnPrep::XolArmed;
+    }
+
+    PtraceReturnPrep::NoForeignBreakpoint
+}
+
+/// Fixes up `uctx.ip()` and releases any active out-of-line step slot
+/// immediately after `uctx.enter()` returns to kernel mode.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn ptrace_handle_xol_return(
+    tracee: &ProcessData,
+    target: &Arc<PidIdentity>,
+    tid: TidNumber,
+    uctx: &mut ax_cpu::user::UserContext,
+    exception_kind: ax_cpu::user::ExceptionKind,
+    is_syscall: bool,
+) -> PtraceXolReturnAction {
+    let Some(step) = tracee.take_ptrace_xol_step(tid) else {
+        return PtraceXolReturnAction::Normal;
+    };
+
+    let ip = uctx.ip();
+    if is_syscall && ip == step.trap_va.as_usize() {
+        uctx.set_ip(step.return_pc);
+        return if step.stop_after_step {
+            PtraceXolReturnAction::SyscallWithStepStop
+        } else {
+            PtraceXolReturnAction::Normal
+        };
+    }
+
+    if matches!(exception_kind, ax_cpu::user::ExceptionKind::Breakpoint)
+        && ip == step.trap_va.as_usize()
+    {
+        uctx.set_ip(step.return_pc);
+        return if step.stop_after_step {
+            tracee.clear_ptrace_singlestep_for(target);
+            PtraceXolReturnAction::SingleStepStop
+        } else {
+            PtraceXolReturnAction::Continue
+        };
+    }
+
+    // Any IRQ, page fault, or synchronous fault during the XOL slot must see
+    // the original user PC so the internal `[ptrace-xol]` VA never leaks.
+    if ip == step.slot_va.as_usize() {
+        uctx.set_ip(step.orig_pc);
+    } else if ip == step.trap_va.as_usize() {
+        uctx.set_ip(step.return_pc);
+    }
+    PtraceXolReturnAction::Normal
+}
+
+#[cfg(target_arch = "riscv64")]
+fn encode_xol_slot(orig_insn: u32, orig_len: usize, out: &mut [u8; 8]) -> usize {
+    if orig_len == 2 {
+        out[0..2].copy_from_slice(&(orig_insn as u16).to_ne_bytes());
+        out[2..4].copy_from_slice(&EBREAK_INSN.to_ne_bytes());
+        4
+    } else {
+        out[0..4].copy_from_slice(&orig_insn.to_ne_bytes());
+        out[4..6].copy_from_slice(&EBREAK_INSN.to_ne_bytes());
+        6
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn encode_xol_slot(orig_insn: u32, _orig_len: usize, out: &mut [u8; 8]) -> usize {
+    out[0..4].copy_from_slice(&orig_insn.to_ne_bytes());
+    out[4..8].copy_from_slice(&LOONGARCH_BREAK_INSN.to_ne_bytes());
+    8
+}
+
+#[cfg(target_arch = "riscv64")]
+fn try_emulate_pc_relative_or_branch(
+    insn: u32,
+    insn_len: usize,
+    pc: usize,
+    uctx: &mut ax_cpu::user::UserContext,
+) -> bool {
+    if insn_len == 2 {
+        let c = insn as u16;
+        let quadrant = c & 0x3;
+        let funct3 = (c >> 13) & 0x7;
+        match (quadrant, funct3) {
+            // RV64C: C.J (0x5), C.BEQZ (0x6), C.BNEZ (0x7). (0x1 is C.ADDIW.)
+            (0x1, 0x5..=0x7) => {
+                let next_pc = riscv_compressed_next_pc(c, pc, uctx);
+                uctx.set_ip(next_pc);
+                return true;
+            }
+            // C.JR / C.JALR share quadrant=2, funct3=4, rs2=0, rs1!=0.
+            (0x2, 0x4) => {
+                let rs1 = ((c >> 7) & 0x1f) as usize;
+                let rs2 = ((c >> 2) & 0x1f) as usize;
+                if rs1 != 0 && rs2 == 0 {
+                    let next_pc = riscv_reg(uctx, rs1) & !0x1;
+                    if ((c >> 12) & 0x1) != 0 {
+                        riscv_set_reg(uctx, 1, pc.wrapping_add(2));
+                    }
+                    uctx.set_ip(next_pc);
+                    return true;
+                }
+            }
+            _ => {}
+        }
         return false;
     }
 
-    let restored = ptrace_restore_singlestep_insn(tracee, tid, addr, insn);
-    if restored {
-        tracee.set_ptrace_singlestep_for(tid, false);
+    match insn & 0x7f {
+        // AUIPC rd, imm20
+        0x17 => {
+            let rd = ((insn >> 7) & 0x1f) as usize;
+            let imm = ((insn & 0xffff_f000) as i32) as isize;
+            riscv_set_reg(uctx, rd, riscv_add_pc(pc, imm));
+            uctx.set_ip(pc.wrapping_add(4));
+            true
+        }
+        // Conditional branches (BEQ/BNE/BLT/BGE/BLTU/BGEU)
+        0x63 => {
+            let next_pc = riscv_next_pc(insn, 4, pc, uctx);
+            uctx.set_ip(next_pc);
+            true
+        }
+        // JALR rd, rs1, imm12 (compute target before writing rd in case rd == rs1)
+        0x67 => {
+            let rd = ((insn >> 7) & 0x1f) as usize;
+            let next_pc = riscv_next_pc(insn, 4, pc, uctx);
+            riscv_set_reg(uctx, rd, pc.wrapping_add(4));
+            uctx.set_ip(next_pc);
+            true
+        }
+        // JAL rd, imm20
+        0x6f => {
+            let rd = ((insn >> 7) & 0x1f) as usize;
+            let next_pc = riscv_next_pc(insn, 4, pc, uctx);
+            riscv_set_reg(uctx, rd, pc.wrapping_add(4));
+            uctx.set_ip(next_pc);
+            true
+        }
+        _ => false,
     }
-    true
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn try_emulate_pc_relative_or_branch(
+    insn: u32,
+    _insn_len: usize,
+    pc: usize,
+    uctx: &mut ax_cpu::user::UserContext,
+) -> bool {
+    // PCADDI (0x0c), PCALAU12I (0x0d), PCADDU12I (0x0e), PCADDU18I (0x0f).
+    match insn >> 25 {
+        0x0c => {
+            let rd = (insn & 0x1f) as usize;
+            let offset = ptrace_sign_extend((insn >> 5) & 0x000f_ffff, 20) << 2;
+            loongarch_set_reg(uctx, rd, ptrace_add_offset(pc, offset));
+            uctx.set_ip(pc.wrapping_add(4));
+            return true;
+        }
+        0x0d => {
+            let rd = (insn & 0x1f) as usize;
+            let offset = ptrace_sign_extend((insn >> 5) & 0x000f_ffff, 20) << 12;
+            loongarch_set_reg(uctx, rd, ptrace_add_offset(pc & !0xfffusize, offset));
+            uctx.set_ip(pc.wrapping_add(4));
+            return true;
+        }
+        0x0e => {
+            let rd = (insn & 0x1f) as usize;
+            let offset = ptrace_sign_extend((insn >> 5) & 0x000f_ffff, 20) << 12;
+            loongarch_set_reg(uctx, rd, ptrace_add_offset(pc, offset));
+            uctx.set_ip(pc.wrapping_add(4));
+            return true;
+        }
+        0x0f => {
+            let rd = (insn & 0x1f) as usize;
+            let offset = ptrace_sign_extend((insn >> 5) & 0x000f_ffff, 20) << 18;
+            loongarch_set_reg(uctx, rd, ptrace_add_offset(pc, offset));
+            uctx.set_ip(pc.wrapping_add(4));
+            return true;
+        }
+        _ => {}
+    }
+
+    match insn >> 26 {
+        // BEQZ / BNEZ / BEQ / BNE / BLT / BGE / BLTU / BGEU / B
+        0x10 | 0x11 | 0x14 | 0x16..=0x1b => {
+            let next_pc = loongarch_next_pc(insn, pc, uctx);
+            uctx.set_ip(next_pc);
+            true
+        }
+        // BCEQZ / BCNEZ (floating-point condition flag branch)
+        0x12 => {
+            let cj = ((insn >> 5) & 0x7) as usize;
+            let is_nonzero = ((insn >> 8) & 0x1) != 0;
+            let fcc_bit = crate::task::capture_current_fp_for_ptrace()
+                .is_some_and(|fp| (fp.fcc[cj] & 1) != 0);
+            let imm = ((insn & 0x1f) << 16) | ((insn >> 10) & 0xffff);
+            let next_pc = if fcc_bit == is_nonzero {
+                ptrace_add_offset(pc, ptrace_sign_extend(imm, 21) << 2)
+            } else {
+                pc.wrapping_add(4)
+            };
+            uctx.set_ip(next_pc);
+            true
+        }
+        // JIRL rd, rj, offs16 (compute target before writing rd in case rd == rj)
+        0x13 => {
+            let rd = (insn & 0x1f) as usize;
+            let next_pc = loongarch_next_pc(insn, pc, uctx);
+            loongarch_set_reg(uctx, rd, pc.wrapping_add(4));
+            uctx.set_ip(next_pc);
+            true
+        }
+        // BL offs26 (writes link register r1)
+        0x15 => {
+            let next_pc = loongarch_next_pc(insn, pc, uctx);
+            loongarch_set_reg(uctx, 1, pc.wrapping_add(4));
+            uctx.set_ip(next_pc);
+            true
+        }
+        _ => false,
+    }
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -1826,7 +2677,8 @@ fn riscv_compressed_next_pc(insn: u16, pc: usize, uctx: &ax_cpu::user::UserConte
 
     if quadrant == 0x1 {
         match funct3 {
-            0x1 | 0x5 => {
+            // On RV64C, funct3 == 0x1 is C.ADDIW (not C.JAL); only 0x5 is C.J.
+            0x5 => {
                 return riscv_add_pc(pc, riscv_sign_extend(riscv_cj_imm(insn) as u32, 12));
             }
             0x6 | 0x7 => {
@@ -1932,111 +2784,57 @@ fn riscv_reg(uctx: &ax_cpu::user::UserContext, index: usize) -> usize {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(target_arch = "riscv64")]
+fn riscv_set_reg(uctx: &mut ax_cpu::user::UserContext, index: usize, value: usize) {
+    match index {
+        0 => {}
+        1 => uctx.regs.ra = value,
+        2 => uctx.regs.sp = value,
+        3 => uctx.regs.gp = value,
+        4 => uctx.regs.tp = value,
+        5 => uctx.regs.t0 = value,
+        6 => uctx.regs.t1 = value,
+        7 => uctx.regs.t2 = value,
+        8 => uctx.regs.s0 = value,
+        9 => uctx.regs.s1 = value,
+        10 => uctx.regs.a0 = value,
+        11 => uctx.regs.a1 = value,
+        12 => uctx.regs.a2 = value,
+        13 => uctx.regs.a3 = value,
+        14 => uctx.regs.a4 = value,
+        15 => uctx.regs.a5 = value,
+        16 => uctx.regs.a6 = value,
+        17 => uctx.regs.a7 = value,
+        18 => uctx.regs.s2 = value,
+        19 => uctx.regs.s3 = value,
+        20 => uctx.regs.s4 = value,
+        21 => uctx.regs.s5 = value,
+        22 => uctx.regs.s6 = value,
+        23 => uctx.regs.s7 = value,
+        24 => uctx.regs.s8 = value,
+        25 => uctx.regs.s9 = value,
+        26 => uctx.regs.s10 = value,
+        27 => uctx.regs.s11 = value,
+        28 => uctx.regs.t3 = value,
+        29 => uctx.regs.t4 = value,
+        30 => uctx.regs.t5 = value,
+        31 => uctx.regs.t6 = value,
+        _ => {}
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
 fn ptrace_sign_extend(value: u32, bits: u32) -> isize {
     let shift = usize::BITS - bits;
     ((value as usize) << shift) as isize >> shift
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(target_arch = "loongarch64")]
 fn ptrace_add_offset(base: usize, offset: isize) -> usize {
     if offset >= 0 {
         base.wrapping_add(offset as usize)
     } else {
         base.wrapping_sub((-offset) as usize)
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn aarch64_next_pc(insn: u32, pc: usize, uctx: &ax_cpu::user::UserContext) -> usize {
-    if insn & 0x7c00_0000 == 0x1400_0000 {
-        return ptrace_add_offset(pc, ptrace_sign_extend(insn & 0x03ff_ffff, 26) << 2);
-    }
-
-    if insn & 0xff00_0010 == 0x5400_0000 {
-        let cond = (insn & 0xf) as u8;
-        let offset = ptrace_sign_extend((insn >> 5) & 0x7ffff, 19) << 2;
-        return if aarch64_condition_holds(cond, uctx.spsr) {
-            ptrace_add_offset(pc, offset)
-        } else {
-            pc.wrapping_add(4)
-        };
-    }
-
-    if insn & 0x7e00_0000 == 0x3400_0000 {
-        let rt = (insn & 0x1f) as usize;
-        let value = aarch64_reg(uctx, rt);
-        let is_64bit = insn & (1 << 31) != 0;
-        let is_nonzero = insn & (1 << 24) != 0;
-        let value_is_zero = if is_64bit {
-            value == 0
-        } else {
-            (value as u32) == 0
-        };
-        let take = value_is_zero != is_nonzero;
-        let offset = ptrace_sign_extend((insn >> 5) & 0x7ffff, 19) << 2;
-        return if take {
-            ptrace_add_offset(pc, offset)
-        } else {
-            pc.wrapping_add(4)
-        };
-    }
-
-    if insn & 0x7e00_0000 == 0x3600_0000 {
-        let rt = (insn & 0x1f) as usize;
-        let bit_pos = (((insn >> 31) & 0x1) << 5) | ((insn >> 19) & 0x1f);
-        let bit_is_set = ((aarch64_reg(uctx, rt) >> bit_pos) & 1) != 0;
-        let take_if_set = insn & (1 << 24) != 0;
-        let offset = ptrace_sign_extend((insn >> 5) & 0x3fff, 14) << 2;
-        return if bit_is_set == take_if_set {
-            ptrace_add_offset(pc, offset)
-        } else {
-            pc.wrapping_add(4)
-        };
-    }
-
-    if insn & 0xffff_fc1f == 0xd61f_0000
-        || insn & 0xffff_fc1f == 0xd63f_0000
-        || insn & 0xffff_fc1f == 0xd65f_0000
-    {
-        return aarch64_reg(uctx, ((insn >> 5) & 0x1f) as usize);
-    }
-
-    pc.wrapping_add(4)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn aarch64_condition_holds(cond: u8, pstate: u64) -> bool {
-    let n = pstate & (1 << 31) != 0;
-    let z = pstate & (1 << 30) != 0;
-    let c = pstate & (1 << 29) != 0;
-    let v = pstate & (1 << 28) != 0;
-
-    match cond {
-        0x0 => z,
-        0x1 => !z,
-        0x2 => c,
-        0x3 => !c,
-        0x4 => n,
-        0x5 => !n,
-        0x6 => v,
-        0x7 => !v,
-        0x8 => c && !z,
-        0x9 => !c || z,
-        0xa => n == v,
-        0xb => n != v,
-        0xc => !z && n == v,
-        0xd => z || n != v,
-        _ => true,
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn aarch64_reg(uctx: &ax_cpu::user::UserContext, index: usize) -> usize {
-    if index < 31 {
-        uctx.x[index] as usize
-    } else {
-        0
     }
 }
 
@@ -2127,6 +2925,45 @@ fn loongarch_reg(uctx: &ax_cpu::user::UserContext, index: usize) -> usize {
     }
 }
 
+#[cfg(target_arch = "loongarch64")]
+fn loongarch_set_reg(uctx: &mut ax_cpu::user::UserContext, index: usize, value: usize) {
+    match index {
+        0 => {}
+        1 => uctx.regs.ra = value,
+        2 => uctx.regs.tp = value,
+        3 => uctx.regs.sp = value,
+        4 => uctx.regs.a0 = value,
+        5 => uctx.regs.a1 = value,
+        6 => uctx.regs.a2 = value,
+        7 => uctx.regs.a3 = value,
+        8 => uctx.regs.a4 = value,
+        9 => uctx.regs.a5 = value,
+        10 => uctx.regs.a6 = value,
+        11 => uctx.regs.a7 = value,
+        12 => uctx.regs.t0 = value,
+        13 => uctx.regs.t1 = value,
+        14 => uctx.regs.t2 = value,
+        15 => uctx.regs.t3 = value,
+        16 => uctx.regs.t4 = value,
+        17 => uctx.regs.t5 = value,
+        18 => uctx.regs.t6 = value,
+        19 => uctx.regs.t7 = value,
+        20 => uctx.regs.t8 = value,
+        21 => uctx.regs.u0 = value,
+        22 => uctx.regs.fp = value,
+        23 => uctx.regs.s0 = value,
+        24 => uctx.regs.s1 = value,
+        25 => uctx.regs.s2 = value,
+        26 => uctx.regs.s3 = value,
+        27 => uctx.regs.s4 = value,
+        28 => uctx.regs.s5 = value,
+        29 => uctx.regs.s6 = value,
+        30 => uctx.regs.s7 = value,
+        31 => uctx.regs.s8 = value,
+        _ => {}
+    }
+}
+
 #[cfg(target_arch = "riscv64")]
 fn ptrace_read_u16_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult<u16> {
     ptrace_populate_remote_range(aspace, addr, size_of::<u16>(), MappingFlags::READ)?;
@@ -2135,11 +2972,7 @@ fn ptrace_read_u16_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult
     Ok(u16::from_ne_bytes(bytes))
 }
 
-#[cfg(any(
-    target_arch = "riscv64",
-    target_arch = "aarch64",
-    target_arch = "loongarch64"
-))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 fn ptrace_read_u32_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult<u32> {
     ptrace_populate_remote_range(aspace, addr, size_of::<u32>(), MappingFlags::READ)?;
     let mut bytes = [0u8; size_of::<u32>()];
@@ -2154,89 +2987,75 @@ fn ptrace_write_u16_unlocked(aspace: &mut AddrSpace, addr: usize, data: u16) -> 
     Ok(())
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(target_arch = "loongarch64")]
 fn ptrace_write_u32_unlocked(aspace: &mut AddrSpace, addr: usize, data: u32) -> StarryResult {
     ptrace_populate_remote_range(aspace, addr, size_of::<u32>(), MappingFlags::WRITE)?;
     aspace.write(VirtAddr::from_usize(addr), &data.to_ne_bytes())?;
     Ok(())
 }
 
-pub fn ptrace_notify_clone(
-    parent_tgid: TgidNumber,
-    parent_tid: TidNumber,
-    child_identity: &PidIdentity,
+pub fn ptrace_inherit_clone(
+    parent: &ProcessData,
+    parent_identity: &Arc<PidIdentity>,
+    child_proc: &ProcessData,
+    child_identity: &Arc<PidIdentity>,
     event: u32,
+    initial_uctx: &ax_cpu::user::UserContext,
 ) -> bool {
-    let Ok(parent) = get_process_data_by_number(parent_tgid) else {
-        return false;
-    };
-    if !parent.is_ptrace_traceme() && !parent.is_ptrace_attached() {
-        return false;
-    }
-    let options = parent.ptrace_options();
     let option_flag = match event {
         PTRACE_EVENT_FORK => PTRACE_O_TRACEFORK,
         PTRACE_EVENT_VFORK => PTRACE_O_TRACEVFORK,
         PTRACE_EVENT_CLONE => PTRACE_O_TRACECLONE,
         _ => return false,
     };
-    if options & option_flag == 0 {
+    let Some(inheritance) =
+        parent.prepare_ptrace_clone_inheritance(parent_identity, option_flag, event)
+    else {
         return false;
-    }
-    parent.set_ptrace_pending_pid_event(parent_tid, event, child_identity.snapshot());
-    true
+    };
+    parent.commit_ptrace_clone_inheritance(&inheritance, child_proc, child_identity, initial_uctx)
 }
 
-pub fn ptrace_notify_exec(tracee_tid: TidNumber, former_tid: PidSnapshot) -> bool {
-    let Ok(task) = get_task_by_number(tracee_tid) else {
+pub fn ptrace_notify_exec(tracee_identity: &Arc<PidIdentity>, former_tid: PidSnapshot) -> bool {
+    let Some(task) = tracee_identity.live_task() else {
         return false;
     };
     let tracee = &task.as_thread().proc_data;
-    let options = tracee.ptrace_options();
-    if options & PTRACE_O_TRACEEXEC == 0 {
-        return false;
-    }
-    tracee.set_ptrace_pending_pid_event(tracee_tid, PTRACE_EVENT_EXEC, former_tid);
-    true
+    tracee.queue_ptrace_pid_event_if_option(
+        tracee_identity,
+        PTRACE_O_TRACEEXEC,
+        PTRACE_EVENT_EXEC,
+        former_tid,
+    )
 }
 
-pub fn ptrace_notify_exit(tracee_tid: TidNumber, exit_code: i32) -> bool {
-    let Ok(task) = get_task_by_number(tracee_tid) else {
+pub fn ptrace_notify_exit(tracee_identity: &Arc<PidIdentity>, exit_code: i32) -> bool {
+    let Some(task) = tracee_identity.live_task() else {
         return false;
     };
     let tracee = &task.as_thread().proc_data;
-    if !tracee.is_ptrace_traceme() && !tracee.is_ptrace_attached() {
-        return false;
-    }
-    let options = tracee.ptrace_options();
-    if options & PTRACE_O_TRACEEXIT == 0 {
-        return false;
-    }
-    tracee.set_ptrace_pending_event(tracee_tid, PTRACE_EVENT_EXIT, exit_code as usize);
-    true
+    tracee.queue_ptrace_event_if_option(
+        tracee_identity,
+        PTRACE_O_TRACEEXIT,
+        PTRACE_EVENT_EXIT,
+        exit_code as usize,
+    )
 }
 
 pub fn ptrace_notify_vfork_done(
     parent_tgid: TgidNumber,
-    parent_tid: TidNumber,
+    parent_identity: &Arc<PidIdentity>,
     child_identity: &PidIdentity,
 ) -> bool {
     let Ok(parent) = get_process_data_by_number(parent_tgid) else {
         return false;
     };
-    if !parent.is_ptrace_traceme() && !parent.is_ptrace_attached() {
-        return false;
-    }
-    let options = parent.ptrace_options();
-    if options & PTRACE_O_TRACEVFORKDONE == 0 {
-        return false;
-    }
-    parent.set_ptrace_pending_pid_event(
-        parent_tid,
+    parent.queue_ptrace_pid_event_if_option(
+        parent_identity,
+        PTRACE_O_TRACEVFORKDONE,
         PTRACE_EVENT_VFORK_DONE,
         child_identity.snapshot(),
-    );
-    true
+    )
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -2347,7 +3166,7 @@ impl From<&ax_cpu::user::UserContext> for Aarch64UserRegs {
             regs: uctx.x,
             sp: uctx.sp,
             pc: uctx.elr,
-            pstate: uctx.spsr,
+            pstate: uctx.user_visible_spsr(),
         }
     }
 }
@@ -2360,6 +3179,7 @@ impl Aarch64UserRegs {
         updated.sp = self.sp;
         updated.elr = self.pc;
         updated.spsr = self.pstate;
+        let _ = updated.clear_single_step_after_debug();
         if !updated.has_interruptible_user_return_mode() {
             return Err(StarryError::InvalidInput);
         }
@@ -2615,15 +3435,30 @@ fn ptrace_pokeuser(
     if range.end > size_of::<X8664UserRegs>() {
         return Err(StarryError::from(Errno::EIO));
     }
-    let mut regs = ptrace_read_stopped_user_regs(current, pid)?;
-    let bytes = unsafe {
-        slice::from_raw_parts_mut(
-            (&mut regs as *mut ArchUserRegs).cast::<u8>(),
-            size_of::<ArchUserRegs>(),
-        )
-    };
-    bytes[range].copy_from_slice(&(data as u64).to_ne_bytes());
-    ptrace_write_stopped_user_regs(current, pid, regs)
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    match tracee.update_ptrace_stop_user_regs_for_tracer(
+        &target_identity,
+        &tracer,
+        None,
+        |uctx, kind| {
+        let mut regs = arch_user_regs_from_parts(uctx, *kind);
+        let bytes = unsafe {
+            slice::from_raw_parts_mut(
+                (&mut regs as *mut ArchUserRegs).cast::<u8>(),
+                size_of::<ArchUserRegs>(),
+            )
+        };
+        bytes[range].copy_from_slice(&(data as u64).to_ne_bytes());
+        apply_arch_user_regs_to_stop(&regs, uctx, kind)
+    }) {
+        Ok(_) => Ok(0),
+        Err(
+            crate::task::PtraceStopUpdateError::NotActive
+            | crate::task::PtraceStopUpdateError::StaleStop,
+        ) => Err(StarryError::from(Errno::ESRCH)),
+        Err(crate::task::PtraceStopUpdateError::Invalid(err)) => Err(err),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2631,8 +3466,7 @@ fn ptrace_read_stopped_user_area_x86_64(
     current: &UserTaskRef,
     pid: PtraceTarget,
 ) -> StarryResult<[u8; X86_64_USER_AREA_SIZE]> {
-    let regs = ptrace_read_stopped_user_regs(current, pid)?;
-    let (tracee, _tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
+    let (tracee, regs) = ptrace_read_stopped_user_regs_with_tracee(current, pid)?;
     let mut user = [0u8; X86_64_USER_AREA_SIZE];
     let regs_bytes = unsafe {
         slice::from_raw_parts(

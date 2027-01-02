@@ -217,24 +217,138 @@ pub fn ptrace_stop_current(
     ptrace_stop_current_impl(thr, signo, uctx, None)
 }
 
-pub fn ptrace_syscall_stop_current(
+pub(crate) fn ptrace_syscall_stop_current(
     thr: &Thread,
     signo: Signo,
     uctx: &mut UserContext,
+    phase: super::PtraceSyscallPhase,
     syscall_no: usize,
+    original_arg0: usize,
 ) -> Option<Option<Signo>> {
-    ptrace_stop_current_impl(thr, signo, uctx, Some(syscall_no))
+    ptrace_stop_current_impl(
+        thr,
+        signo,
+        uctx,
+        Some((phase, syscall_no, original_arg0)),
+    )
 }
 
-pub fn wait_existing_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) {
-    let tid = thr.tid();
-    if let Some(signo) = thr.proc_data.ptrace_stop_signo_for(tid) {
-        notify_ptrace_waiter(thr, signo);
+/// Handles an inherited initial ptrace stop once when a newly created user
+/// thread starts, distinguishing no stop, still stopped, and already resumed
+/// before first run.
+///
+/// Returns `None` if no initial ptrace stop existed. Returns
+/// `Some(resume_signo)` when an initial stop was handled; any non-zero
+/// `resume_signo` injected by the tracer on resume or detach is queued onto
+/// this thread before returning so the subsequent `check_signals` pass delivers
+/// it before the first user instruction.
+pub fn handle_initial_ptrace_stop_current(
+    thr: &Thread,
+    uctx: &mut UserContext,
+) -> Option<Option<Signo>> {
+    let resume_signo = handle_initial_ptrace_stop_with(
+        &thr.proc_data,
+        &thr.pid_identity(),
+        uctx,
+        |relation_id, signo, tracer, wait_uctx| {
+            notify_ptrace_waiter(thr, &tracer, signo);
+            wait_ptrace_resume(thr, thr.tid(), relation_id, wait_uctx, false)
+        },
+        |resumed_uctx, fp_data| {
+            publish_resumed_ptrace_context(thr, resumed_uctx, fp_data, false);
+        },
+    )?;
+    if let Some(signo) = resume_signo {
+        deliver_initial_ptrace_resume_signal_with(
+            &thr.proc_data,
+            &thr.pid_identity(),
+            thr.signal().signal_blocked(signo),
+            signo,
+            |sig| {
+                let _ = queue_thread_signal(thr, SignalInfo::new_kernel(sig));
+            },
+        );
     }
-    wait_ptrace_resume(thr, tid, uctx);
+    Some(resume_signo)
 }
 
-fn wait_ptrace_resume(thr: &Thread, tid: TidNumber, uctx: &mut UserContext) {
+pub(crate) fn deliver_initial_ptrace_resume_signal_with(
+    proc_data: &ProcessData,
+    target: &Arc<PidIdentity>,
+    signal_blocked: bool,
+    signo: Signo,
+    enqueue: impl FnOnce(Signo),
+) {
+    let tid = TidNumber::from(target.root_number());
+    // The inherited initial stop is a signal-delivery-stop for SIGSTOP
+    // (matching Linux `ptrace_init_task` -> `ptrace_signal`). When the tracer
+    // injects a non-zero signal on resume or detach, deliver it directly when
+    // unblocked without entering a second signal-delivery-stop; if the signal
+    // is currently blocked, queue it normally without bypassing future ptrace
+    // stops once unblocked.
+    if signo != Signo::SIGKILL && !signal_blocked && proc_data.is_thread_ptraced(target) {
+        proc_data.set_ptrace_resume_signal_bypass_for(tid, signo);
+    }
+    enqueue(signo);
+}
+
+pub(crate) fn handle_initial_ptrace_stop_with(
+    proc_data: &ProcessData,
+    target: &Arc<PidIdentity>,
+    uctx: &mut UserContext,
+    wait_stopped: impl FnOnce(
+        super::PtraceRelationToken,
+        Signo,
+        Arc<PidIdentity>,
+        &mut UserContext,
+    ) -> Option<Signo>,
+    on_resumed: impl FnOnce(&mut UserContext, Option<super::PtraceStopFpData>),
+) -> Option<Option<Signo>> {
+    match proc_data.inspect_initial_ptrace_stop_for(target) {
+        super::InitialPtraceStop::None => None,
+        super::InitialPtraceStop::Stopped {
+            relation_id,
+            signo,
+            tracer,
+        } => Some(wait_stopped(relation_id, signo, tracer, uctx)),
+        super::InitialPtraceStop::Resumed { relation_id } => {
+            let tid = TidNumber::from(target.root_number());
+            let resume_signo = if let Some((resume_uctx, fp_data, resume_signo)) =
+                proc_data.take_ptrace_stop_resume_state_for(tid, relation_id)
+            {
+                *uctx = resume_uctx;
+                on_resumed(uctx, fp_data);
+                resume_signo
+            } else {
+                None
+            };
+            Some(resume_signo)
+        }
+    }
+}
+
+fn publish_resumed_ptrace_context(
+    thr: &Thread,
+    uctx: &mut UserContext,
+    fp_data: Option<super::PtraceStopFpData>,
+    is_syscall_entry: bool,
+) {
+    if let Some(fp) = fp_data {
+        super::restore_ptrace_fp_data(fp, uctx);
+    }
+    // Publish the resumed user context as soon as the stop record is
+    // consumed so any subsequent ordinary blocked snapshot reflects
+    // tracer register edits rather than the pre-stop trap.
+    thr.publish_user_trap(uctx, is_syscall_entry);
+}
+
+fn wait_ptrace_resume(
+    thr: &Thread,
+    tid: TidNumber,
+    relation_id: super::PtraceRelationToken,
+    uctx: &mut UserContext,
+    is_syscall_entry: bool,
+) -> Option<Signo> {
     let task = current_user_task();
     loop {
         // TASK_TRACED is released by the tracer or fatal state, not by an
@@ -247,70 +361,87 @@ fn wait_ptrace_resume(thr: &Thread, tid: TidNumber, uctx: &mut UserContext) {
             || thr.proc_data.signal.group_exit_status().is_some()
             || thr.signal().pending().has(Signo::SIGKILL)
         {
-            thr.proc_data.clear_ptrace_stop();
-            return;
+            if thr.proc_data.signal.group_exit_status().is_some()
+                || thr.signal().pending().has(Signo::SIGKILL)
+            {
+                thr.proc_data.clear_ptrace_stop();
+            } else {
+                thr.proc_data
+                    .clear_ptrace_stop_for_relation(tid, relation_id);
+            }
+            return None;
         }
 
         // A direct interrupt also returns the scheduler park to this
-        // predicate. Only a tracer resume may bypass the fatal-state check.
+        // predicate. Only a tracer resume or relation release may bypass the
+        // fatal-state check.
         thr.proc_data.ptrace_stop_event().wait_until(|| {
-            thr.proc_data.ptrace_stop_signo_for(tid).is_none() || task.interrupted()
+            thr.proc_data.ptrace_stop_released_for(tid, relation_id) || task.interrupted()
         });
-        if thr.proc_data.ptrace_stop_signo_for(tid).is_none() {
+        if thr.proc_data.ptrace_stop_released_for(tid, relation_id) {
             break;
         }
     }
 
-    if let Some(resume_uctx) = thr.proc_data.take_ptrace_stop_user_context_for(tid) {
-        *uctx = resume_uctx;
-        thr.proc_data.restore_current_fp_for_ptrace(tid, uctx);
-    }
+    let (resume_uctx, fp_data, resume_signo) = thr
+        .proc_data
+        .take_ptrace_stop_resume_state_for(tid, relation_id)?;
+    *uctx = resume_uctx;
+    publish_resumed_ptrace_context(thr, uctx, fp_data, is_syscall_entry);
+    resume_signo
 }
 
 fn ptrace_stop_current_impl(
     thr: &Thread,
     signo: Signo,
     uctx: &mut UserContext,
-    syscall_no: Option<usize>,
+    syscall: Option<(super::PtraceSyscallPhase, usize, usize)>,
 ) -> Option<Option<Signo>> {
-    if !thr.proc_data.is_ptrace_traceme() && !thr.proc_data.is_ptrace_attached() {
-        return None;
-    }
-
+    let target_identity = thr.pid_identity();
     let tid = thr.tid();
-    while !thr.proc_data.claim_ptrace_stop(tid) {
-        thr.proc_data
-            .ptrace_stop_event()
-            .wait_until(|| !thr.proc_data.has_ptrace_stop(tid));
-    }
+    let relation_id = thr.proc_data.prepare_ptrace_stop_for(&target_identity)?;
+    let is_syscall_entry = matches!(syscall, Some((super::PtraceSyscallPhase::Entry, _, _)));
+    let kind = match syscall {
+        Some((phase, syscall_no, original_arg0)) => {
+            super::PtraceStopKind::syscall(phase, syscall_no, original_arg0)
+        }
+        None => super::PtraceStopKind::Signal,
+    };
 
-    #[cfg(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64",
-        target_arch = "x86_64"
-    ))]
-    {
-        thr.proc_data.save_current_fp_for_ptrace(tid);
-    }
-    if let Some(syscall_no) = syscall_no {
-        thr.proc_data
-            .set_ptrace_syscall_stop(tid, signo, uctx, syscall_no);
-    } else {
-        thr.proc_data.set_ptrace_stop(tid, signo, uctx);
-    }
-    notify_ptrace_waiter(thr, signo);
+    let tracer = loop {
+        // Capture FP state outside all ptrace locks; it is installed only if
+        // the atomic `traced_threads -> stops` commit succeeds for this exact
+        // relation token, so an aborted stop never leaks FP data or consumes a
+        // newer relation's pending event.
+        let fp_data = super::capture_current_fp_for_ptrace();
+        match thr.proc_data.commit_ptrace_stop_for(
+            &target_identity,
+            relation_id,
+            signo,
+            uctx,
+            kind,
+            fp_data,
+        ) {
+            super::PtraceStopCommit::Committed(tracer) => break tracer,
+            super::PtraceStopCommit::Aborted => return None,
+            super::PtraceStopCommit::Busy => {
+                thr.proc_data.ptrace_stop_event().wait_until(|| {
+                    !thr.proc_data.has_ptrace_stop(tid)
+                        || !thr
+                            .proc_data
+                            .is_ptrace_relation_active(&target_identity, relation_id)
+                });
+            }
+        }
+    };
 
-    wait_ptrace_resume(thr, tid, uctx);
-    Some(thr.proc_data.take_ptrace_resume_signo_for(tid))
+    notify_ptrace_waiter(thr, &tracer, signo);
+    let resume_signo = wait_ptrace_resume(thr, tid, relation_id, uctx, is_syscall_entry);
+    Some(resume_signo)
 }
 
-fn notify_ptrace_waiter(thr: &Thread, signo: Signo) {
-    let waiter = thr
-        .proc_data
-        .ptrace_tracer_identity()
-        .or_else(|| thr.proc_data.proc.parent().map(|parent| parent.identity()));
-    if let Some(parent_data) = waiter.and_then(|identity| identity.live_data()) {
+fn notify_ptrace_waiter(thr: &Thread, tracer: &Arc<PidIdentity>, signo: Signo) {
+    if let Some(parent_data) = tracer.live_data() {
         let sigchld = new_sigchld_for_receiver(
             &parent_data,
             thr.proc_data.proc.pid(),
@@ -578,14 +709,14 @@ fn do_job_stop(thr: &Thread, signo: Signo, uctx: &mut UserContext) {
     let cont_event = proc_data.cont_event();
     while proc_data.is_job_stopped() {
         if proc_data.has_ptrace_pending_event_for(tid) {
-            let resume_signo = ptrace_stop_current(thr, signo, uctx).flatten();
-            match resume_signo {
+            match ptrace_stop_current(thr, signo, uctx) {
                 // Linux re-reports a seized group stop after a tracer supplies
                 // SIGCONT to resume its PTRACE_EVENT_STOP. The signal is not a
                 // signal-delivery stop, so it must not release the job stop yet.
-                Some(Signo::SIGCONT) => {
-                    proc_data.set_ptrace_pending_event(
-                        tid,
+                Some(Some(Signo::SIGCONT)) => {
+                    let _ = proc_data.queue_ptrace_event_if_option(
+                        &thr.pid_identity(),
+                        0,
                         crate::syscall::ptrace::PTRACE_EVENT_STOP,
                         0,
                     );
@@ -593,7 +724,7 @@ fn do_job_stop(thr: &Thread, signo: Signo, uctx: &mut UserContext) {
                 // A subsequent zero-signal ptrace resume leaves the group stop
                 // and resumes user execution. There is no user-visible SIGCONT
                 // delivery to enqueue on this path.
-                None if proc_data.set_job_continued() => {
+                Some(None) if proc_data.set_job_continued() => {
                     notify_parent_job_change(
                         proc_data,
                         CLD_CONTINUED as i32,
@@ -609,10 +740,6 @@ fn do_job_stop(thr: &Thread, signo: Signo, uctx: &mut UserContext) {
             !proc_data.is_job_stopped() || proc_data.has_ptrace_pending_event_for(tid)
         });
     }
-}
-
-pub fn block_next_signal() {
-    current_user_task().as_thread().block_next_signal_check();
 }
 
 pub fn with_blocked_signals<R>(
@@ -683,7 +810,8 @@ fn queue_thread_signal_status(thread: &Thread, sig: SignalInfo) -> Option<bool> 
         if thread.signal().is_exiting() {
             return None;
         }
-        let defer_fatal = process.ptrace_tracer_identity().is_some() || process.is_job_stopped();
+        let defer_fatal = process.is_thread_ptraced(&thread.pid_identity())
+            || process.is_job_stopped();
         thread.signal().try_send_signal(sig, defer_fatal)?
     };
     Some(deliverable)
@@ -822,7 +950,7 @@ fn publish_process_signal(
     let wake_tid = {
         let _update = proc_data.thread_group_update();
         let defer_fatal =
-            proc_data.ptrace_tracer_identity().is_some() || proc_data.is_job_stopped();
+            proc_data.has_any_ptraced_thread() || proc_data.is_job_stopped();
         proc_data
             .signal
             .send_signal(sig, defer_fatal)
@@ -903,7 +1031,7 @@ pub(crate) fn force_current_signal(
 ) {
     let thread = current.as_thread();
     let signo = sig.signo();
-    let is_traced = thread.proc_data.ptrace_tracer_identity().is_some();
+    let is_traced = thread.proc_data.is_thread_ptraced(&thread.pid_identity());
     match disposition {
         ForcedSignalDisposition::Current => thread.signal().force_signal(sig, is_traced),
         ForcedSignalDisposition::Default => thread

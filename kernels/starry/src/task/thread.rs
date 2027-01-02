@@ -3,12 +3,12 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering, fence},
 };
 
 use ax_cpu::user::UserContext;
 use ax_percpu::CpuPin;
-use ax_std::os::arceos::task::sync::WaitQueue;
+use ax_std::os::arceos::task::{sync::WaitQueue, thread::ThreadState};
 use ax_time::TimeValue;
 use axpoll::Source;
 use scope_local::{ActiveScope, LocalItem, Scope};
@@ -179,7 +179,6 @@ struct ThreadLifecycle {
     interrupted: InterruptState,
     user_memory_access: UserMemoryAccessDepth,
     no_fault_user_read: UserMemoryAccessDepth,
-    block_next_signal_check: NextSignalCheckBlock,
     exit_event: Arc<Source>,
     vfork_done: RawSpinLock<Option<VforkDone>>,
     exit_request: OneShotFlag,
@@ -210,7 +209,6 @@ impl ThreadLifecycle {
             interrupted: InterruptState::new(),
             user_memory_access: UserMemoryAccessDepth::new(),
             no_fault_user_read: UserMemoryAccessDepth::new(),
-            block_next_signal_check: NextSignalCheckBlock::new(),
             exit_event: super::allocation::try_arc(Source::new())?,
             vfork_done: RawSpinLock::new(None),
             exit_request: OneShotFlag::new(),
@@ -266,8 +264,219 @@ impl ThreadSecurity {
     }
 }
 
+/// Syscall metadata passed when constructing a [`UserTrapSnapshot`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SyscallTrapInfo {
+    pub(crate) number: usize,
+    pub(crate) arg0: usize,
+}
+
+/// User registers retained while a thread handles its last userspace trap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UserTrapSnapshot {
+    pub(crate) syscall: Option<(i32, [usize; 6])>,
+    pub(crate) sp: usize,
+    pub(crate) pc: usize,
+}
+
+impl UserTrapSnapshot {
+    pub(crate) fn from_context(
+        context: &UserContext,
+        syscall: Option<SyscallTrapInfo>,
+    ) -> Self {
+        let syscall = syscall
+            .and_then(|info| {
+                i32::try_from(info.number as isize)
+                    .ok()
+                    .filter(|&nr| nr >= 0)
+                    .map(|nr| (nr, info.arg0))
+            })
+            .map(|(nr, arg0)| {
+                (
+                    nr,
+                    [
+                        arg0,
+                        context.arg1(),
+                        context.arg2(),
+                        context.arg3(),
+                        context.arg4(),
+                        context.arg5(),
+                    ],
+                )
+            });
+        Self {
+            syscall,
+            sp: context.sp(),
+            pc: context.ip(),
+        }
+    }
+}
+
+const TRAP_EMPTY: i32 = i32::MIN;
+const TRAP_NON_SYSCALL: i32 = -1;
+
+/// Lock-free single-writer seqlock storing a thread's most recent userspace
+/// trap registers (`nr, args[0..6], sp, pc`).
+///
+/// Only the owning thread publishes updates (on trap entry, after ptrace
+/// resume, or after `execve`). Foreign observers read without taking a
+/// spinlock or issuing atomic RMWs, rejecting any concurrent update via the
+/// odd/even sequence counter.
+#[repr(C, align(64))]
+struct UserTrapSlot {
+    seq: AtomicUsize,
+    nr: AtomicI32,
+    sp: AtomicUsize,
+    pc: AtomicUsize,
+    args: [AtomicUsize; 6],
+}
+
+impl UserTrapSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            nr: AtomicI32::new(TRAP_EMPTY),
+            args: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
+            sp: AtomicUsize::new(0),
+            pc: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn publish_syscall_context(
+        &self,
+        context: &UserContext,
+        sysno: usize,
+        arg0: usize,
+        pc: usize,
+    ) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let nr = i32::try_from(sysno as isize)
+            .ok()
+            .filter(|&nr| nr >= 0)
+            .unwrap_or(TRAP_NON_SYSCALL);
+        self.nr.store(nr, Ordering::Relaxed);
+        if nr >= 0 {
+            self.args[0].store(arg0, Ordering::Relaxed);
+            self.args[1].store(context.arg1(), Ordering::Relaxed);
+            self.args[2].store(context.arg2(), Ordering::Relaxed);
+            self.args[3].store(context.arg3(), Ordering::Relaxed);
+            self.args[4].store(context.arg4(), Ordering::Relaxed);
+            self.args[5].store(context.arg5(), Ordering::Relaxed);
+        }
+        self.sp.store(context.sp(), Ordering::Relaxed);
+        self.pc.store(pc, Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn publish_context(&self, context: &UserContext, in_syscall: bool) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        if in_syscall {
+            let nr = i32::try_from(context.sysno() as isize)
+                .ok()
+                .filter(|&nr| nr >= 0)
+                .unwrap_or(TRAP_NON_SYSCALL);
+            self.nr.store(nr, Ordering::Relaxed);
+            if nr >= 0 {
+                self.args[0].store(context.arg0(), Ordering::Relaxed);
+                self.args[1].store(context.arg1(), Ordering::Relaxed);
+                self.args[2].store(context.arg2(), Ordering::Relaxed);
+                self.args[3].store(context.arg3(), Ordering::Relaxed);
+                self.args[4].store(context.arg4(), Ordering::Relaxed);
+                self.args[5].store(context.arg5(), Ordering::Relaxed);
+            }
+        } else {
+            self.nr.store(TRAP_NON_SYSCALL, Ordering::Relaxed);
+        }
+        self.sp.store(context.sp(), Ordering::Relaxed);
+        self.pc.store(context.ip(), Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn publish_snapshot(&self, snapshot: UserTrapSnapshot) {
+        let prev = self.seq.load(Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        match snapshot.syscall {
+            Some((nr, args)) => {
+                self.nr.store(nr, Ordering::Relaxed);
+                for (slot, val) in self.args.iter().zip(args) {
+                    slot.store(val, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.nr.store(TRAP_NON_SYSCALL, Ordering::Relaxed);
+            }
+        }
+        self.sp.store(snapshot.sp, Ordering::Relaxed);
+        self.pc.store(snapshot.pc, Ordering::Relaxed);
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn seq(&self) -> usize {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn load_with_seq(&self) -> Option<(UserTrapSnapshot, usize)> {
+        const MAX_READ_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                return None;
+            }
+            let nr = self.nr.load(Ordering::Relaxed);
+            let snapshot = if nr == TRAP_EMPTY {
+                None
+            } else {
+                let syscall = (nr >= 0).then(|| {
+                    (
+                        nr,
+                        [
+                            self.args[0].load(Ordering::Relaxed),
+                            self.args[1].load(Ordering::Relaxed),
+                            self.args[2].load(Ordering::Relaxed),
+                            self.args[3].load(Ordering::Relaxed),
+                            self.args[4].load(Ordering::Relaxed),
+                            self.args[5].load(Ordering::Relaxed),
+                        ],
+                    )
+                });
+                Some(UserTrapSnapshot {
+                    syscall,
+                    sp: self.sp.load(Ordering::Relaxed),
+                    pc: self.pc.load(Ordering::Relaxed),
+                })
+            };
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return snapshot.map(|snap| (snap, s1));
+            }
+        }
+        None
+    }
+
+    fn load(&self) -> Option<UserTrapSnapshot> {
+        self.load_with_seq().map(|(snapshot, _)| snapshot)
+    }
+}
+
 /// Probe, crash-dump, and PMU state observed from trap or scheduler context.
 struct ThreadTrace {
+    user_trap: UserTrapSlot,
     fault_dump_signo: AtomicU8,
     kretprobe_stack:
         RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
@@ -278,11 +487,78 @@ struct ThreadTrace {
 impl ThreadTrace {
     fn new() -> Self {
         Self {
+            user_trap: UserTrapSlot::new(),
             fault_dump_signo: AtomicU8::new(0),
             kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
             perf: crate::perf::task_context::ThreadPerfContext::new(),
         }
+    }
+}
+
+fn sample_user_trap_with(
+    slot: &UserTrapSlot,
+    own_trap: bool,
+    mut ptrace_snapshot: impl FnMut() -> super::PtraceStopSnapshot,
+    mut thread_state: impl FnMut() -> ThreadState,
+    mut park_sequence: impl FnMut() -> u64,
+    mut after_slot_read: impl FnMut(),
+) -> Option<UserTrapSnapshot> {
+    match ptrace_snapshot() {
+        super::PtraceStopSnapshot::Active(snapshot) => return Some(snapshot),
+        super::PtraceStopSnapshot::Resuming => return None,
+        super::PtraceStopSnapshot::Absent => {}
+    }
+    if own_trap {
+        return slot.load();
+    }
+    if thread_state() != ThreadState::Blocked {
+        return None;
+    }
+    let park_before = park_sequence();
+    let (snapshot, trap_seq) = slot.load_with_seq()?;
+    after_slot_read();
+    // Recheck ptrace stop state, scheduler state, monotonic park-entry
+    // sequence, and trap publication sequence so a wakeup -> syscall B ->
+    // re-block, a spurious wakeup -> re-block within the same syscall, or a
+    // concurrent ptrace stop/resume handoff cannot masquerade as the same
+    // stable block (matching Linux `task_current_syscall` /
+    // `wait_task_inactive` stability semantics).
+    match ptrace_snapshot() {
+        super::PtraceStopSnapshot::Absent => {
+            if thread_state() == ThreadState::Blocked
+                && park_sequence() == park_before
+                && slot.seq() == trap_seq
+            {
+                Some(snapshot)
+            } else {
+                None
+            }
+        }
+        super::PtraceStopSnapshot::Active(_) | super::PtraceStopSnapshot::Resuming => None,
+    }
+}
+
+impl UserTaskRef {
+    /// Observes this exact thread's current user-register trap snapshot.
+    ///
+    /// While this TID has an active ptrace stop, the stop record under
+    /// `ptrace.stops` is the single source of truth so tracer register writes
+    /// (`PTRACE_SETREGS`/`PTRACE_SETREGSET`) are visible immediately without
+    /// maintaining a duplicate copy. Once no active stop exists for this TID,
+    /// observation falls back to the thread's lock-free [`UserTrapSlot`] only
+    /// while it stays in the same stable `Blocked` park (or samples itself).
+    pub(crate) fn sample_user_trap(&self, reader: &Self) -> Option<UserTrapSnapshot> {
+        let thread = self.as_thread();
+        let tid = thread.tid();
+        sample_user_trap_with(
+            &thread.trace.user_trap,
+            self.id() == reader.id(),
+            || thread.proc_data.ptrace_stop_trap_snapshot_for(tid),
+            || self.state(),
+            || self.park_sequence(),
+            || {},
+        )
     }
 }
 
@@ -325,23 +601,6 @@ impl OneShotFlag {
     }
 }
 
-/// A one-shot flag that suppresses exactly one signal check.
-struct NextSignalCheckBlock(OneShotFlag);
-
-impl NextSignalCheckBlock {
-    const fn new() -> Self {
-        Self(OneShotFlag::new())
-    }
-
-    fn block(&self) {
-        self.0.publish();
-    }
-
-    fn unblock(&self) -> bool {
-        self.0.consume()
-    }
-}
-
 /// The Starry state attached to one generation-bearing scheduler thread.
 pub struct Thread {
     identity: ThreadIdentity,
@@ -367,6 +626,24 @@ pub struct Thread {
 }
 
 impl Thread {
+    #[inline(always)]
+    pub(crate) fn publish_user_trap(&self, context: &UserContext, in_syscall: bool) {
+        self.trace.user_trap.publish_context(context, in_syscall);
+    }
+
+    #[inline(always)]
+    pub(crate) fn publish_syscall_trap(
+        &self,
+        context: &UserContext,
+        sysno: usize,
+        arg0: usize,
+        pc: usize,
+    ) {
+        self.trace
+            .user_trap
+            .publish_syscall_context(context, sysno, arg0, pc);
+    }
+
     /// Prepares this unpublished child's MM-release completion.
     pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
         let queue = super::allocation::try_arc(WaitQueue::new())?;
@@ -874,16 +1151,6 @@ impl Thread {
         self.lifecycle.rseq_signature.store(0, Ordering::SeqCst);
     }
 
-    /// Blocks the next signal check for this thread.
-    pub fn block_next_signal_check(&self) {
-        self.lifecycle.block_next_signal_check.block();
-    }
-
-    /// Consumes the one-shot signal-check block.
-    pub fn unblock_next_signal_check(&self) -> bool {
-        self.lifecycle.block_next_signal_check.unblock()
-    }
-
     /// Returns this thread's signal manager.
     pub fn signal(&self) -> &Arc<ThreadSignalManager> {
         &self.signals.manager
@@ -930,6 +1197,7 @@ impl Thread {
             || self.signal().has_pending_signal_work()
             || self.has_exit_request()
             || self.lifecycle.deadline_overrun.is_pending()
+            || self.proc_data.has_ptrace_pending_event()
             || self
                 .signals
                 .deferred_mask_restore_pending
@@ -1128,7 +1396,7 @@ mod axtests {
 mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{NextSignalCheckBlock, ThreadSecurity};
+    use super::ThreadSecurity;
     use crate::{sync::Mutex, task::SeccompStateStore};
 
     #[test]
@@ -1144,32 +1412,224 @@ mod tests {
     }
 
     #[test]
-    fn old_global_signal_check_block_leaks_between_threads() {
-        static OLD_BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
+    fn user_trap_slot_preserves_consistent_snapshots_and_rejects_in_progress_writes() {
+        use alloc::sync::Arc;
 
-        fn block_next_signal() {
-            OLD_BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::SeqCst);
+        use super::{UserTrapSlot, UserTrapSnapshot};
+
+        let slot = UserTrapSlot::new();
+        assert_eq!(slot.load(), None);
+
+        let snap_a = UserTrapSnapshot {
+            syscall: Some((0, [11, 12, 13, 14, 15, 16])),
+            sp: 0x7fff_0010,
+            pc: 0x4000_0010,
+        };
+        let snap_b = UserTrapSnapshot {
+            syscall: Some((39, [21, 22, 23, 24, 25, 26])),
+            sp: 0x7fff_0020,
+            pc: 0x4000_0020,
+        };
+        let snap_non_sys = UserTrapSnapshot {
+            syscall: None,
+            sp: 0x7fff_0030,
+            pc: 0x4000_0030,
+        };
+
+        slot.publish_snapshot(snap_a);
+        assert_eq!(slot.load(), Some(snap_a));
+        slot.publish_snapshot(snap_non_sys);
+        assert_eq!(slot.load(), Some(snap_non_sys));
+
+        // Simulate an in-progress update (odd sequence): reader must return None.
+        let prev = slot.seq.load(Ordering::Relaxed);
+        slot.seq.store(prev.wrapping_add(1), Ordering::Release);
+        assert_eq!(slot.load(), None);
+        slot.seq.store(prev.wrapping_add(2), Ordering::Release);
+        assert_eq!(slot.load(), Some(snap_non_sys));
+
+        // Concurrent writer/reader stress: every observed Some(snap) must be a
+        // complete snapshot (either snap_a or snap_b), never a torn mix.
+        let shared = Arc::new(UserTrapSlot::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let w_slot = Arc::clone(&shared);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 0..200_000usize {
+                w_slot.publish_snapshot(if i & 1 == 0 { snap_a } else { snap_b });
+            }
+            w_done.store(true, Ordering::Release);
+        });
+
+        let mut observed = 0usize;
+        while !done.load(Ordering::Acquire) {
+            if let Some(got) = shared.load() {
+                assert!(
+                    got == snap_a || got == snap_b,
+                    "observed torn UserTrapSnapshot: {got:?}"
+                );
+                observed += 1;
+            }
         }
-
-        fn unblock_next_signal() -> bool {
-            OLD_BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::SeqCst)
-        }
-
-        block_next_signal();
-        assert!(unblock_next_signal());
-        assert!(!unblock_next_signal());
+        writer.join().unwrap();
+        assert!(observed > 0);
+        let final_snap = shared.load().expect("final snapshot must be readable");
+        assert!(final_snap == snap_a || final_snap == snap_b);
     }
 
     #[test]
-    fn per_thread_signal_check_block_is_isolated() {
-        let thread_a = NextSignalCheckBlock::new();
-        let thread_b = NextSignalCheckBlock::new();
+    fn sample_user_trap_rejects_wakeup_reblock_and_ptrace_handoff_interleavings() {
+        use core::cell::Cell;
 
-        thread_a.block();
+        use ax_std::os::arceos::task::thread::ThreadState;
 
-        assert!(!thread_b.unblock());
-        assert!(thread_a.unblock());
-        assert!(!thread_a.unblock());
+        use super::{UserTrapSlot, UserTrapSnapshot, sample_user_trap_with};
+        use crate::task::PtraceStopSnapshot;
+
+        let snap_a = UserTrapSnapshot {
+            syscall: Some((0, [1, 2, 3, 4, 5, 6])),
+            sp: 0x7fff_1000,
+            pc: 0x40_1000,
+        };
+        let snap_b = UserTrapSnapshot {
+            syscall: Some((35, [7, 8, 9, 10, 11, 12])),
+            sp: 0x7fff_2000,
+            pc: 0x40_2000,
+        };
+
+        // 1. Stable Blocked park with unchanged park_sequence & trap_seq returns snap_a.
+        let slot = UserTrapSlot::new();
+        slot.publish_snapshot(snap_a);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || 10,
+                || {},
+            ),
+            Some(snap_a)
+        );
+
+        // 2. Controlled interleaving: A -> wake -> B -> Blocked(B) mid-sample.
+        // Both pre- and post-checks observe Blocked, yet park_sequence and
+        // trap_seq advanced; reader MUST return None ("running"), never stale A.
+        let park_seq = Cell::new(10u64);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || park_seq.get(),
+                || {
+                    slot.publish_snapshot(snap_b);
+                    park_seq.set(11);
+                },
+            ),
+            None
+        );
+
+        // 3. Controlled interleaving: spurious wake & re-block within the SAME
+        // syscall (trap_seq unchanged, park_sequence incremented) -> None.
+        let park_seq = Cell::new(20u64);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || park_seq.get(),
+                || park_seq.set(21),
+            ),
+            None
+        );
+
+        // 4. Controlled interleaving: target wakes and is Running at post-check -> None.
+        let state = Cell::new(ThreadState::Blocked);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || state.get(),
+                || 30,
+                || state.set(ThreadState::Running),
+            ),
+            None
+        );
+
+        // 5. Controlled interleaving: ptrace stop 1 -> Resuming -> re-stop 2,
+        // and Absent -> Active mid-sample.
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Active(snap_a),
+                || ThreadState::Blocked,
+                || 40,
+                || {},
+            ),
+            Some(snap_a)
+        );
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Resuming,
+                || ThreadState::Blocked,
+                || 40,
+                || {},
+            ),
+            None
+        );
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || PtraceStopSnapshot::Active(snap_b),
+                || ThreadState::Blocked,
+                || 41,
+                || {},
+            ),
+            Some(snap_b)
+        );
+        let ptrace_phase = Cell::new(0u8);
+        assert_eq!(
+            sample_user_trap_with(
+                &slot,
+                false,
+                || {
+                    if ptrace_phase.get() == 0 {
+                        PtraceStopSnapshot::Absent
+                    } else {
+                        PtraceStopSnapshot::Active(snap_b)
+                    }
+                },
+                || ThreadState::Blocked,
+                || 42,
+                || ptrace_phase.set(1),
+            ),
+            None
+        );
+
+        // 6. High-priority reader preempting a publisher at an odd sequence
+        // number exits in O(1) with None instead of spinning.
+        let odd_slot = UserTrapSlot::new();
+        odd_slot.seq.store(1, Ordering::Release);
+        assert_eq!(odd_slot.load_with_seq(), None);
+        assert_eq!(
+            sample_user_trap_with(
+                &odd_slot,
+                false,
+                || PtraceStopSnapshot::Absent,
+                || ThreadState::Blocked,
+                || 50,
+                || {},
+            ),
+            None
+        );
     }
 }
 

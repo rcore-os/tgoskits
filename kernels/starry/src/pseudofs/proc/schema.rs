@@ -44,13 +44,14 @@ pub(super) enum ThreadEntry {
     Setgroups,
     Cgroup,
     Ns,
+    Syscall,
     Net,
 }
 
 impl ThreadEntry {
     pub(super) fn mode(self) -> u16 {
         match self {
-            Self::Environ | Self::Auxv => 0o400,
+            Self::Environ | Self::Auxv | Self::Syscall => 0o400,
             Self::Mem => 0o600,
             Self::Comm | Self::OomScoreAdj | Self::UidMap | Self::GidMap | Self::Setgroups => 0o644,
             Self::Fd | Self::Fdinfo => 0o500,

@@ -409,7 +409,8 @@ pub(crate) fn do_execve(
         crate::cgroup::rename_task(proc_data, &old_task_identity, &leader_identity)
             .expect("de-threaded task must own the process's sole cgroup charge");
         let (_, leader_tid_lease) = proc_data.take_retired_leader_for_exec();
-        thr.transfer_pid_identity(curr, leader_identity, leader_tid_lease);
+        thr.transfer_pid_identity(curr, leader_identity.clone(), leader_tid_lease);
+        proc_data.rename_ptraced_thread(&old_task_identity, &leader_identity);
         proc_data
             .signal
             .rename_child(my_tid.get(), leader_tid.get());
@@ -498,6 +499,7 @@ pub(crate) fn do_execve(
     ax_runtime::thread::reset_current_user_fp_state()
         .unwrap_or_else(|error| panic!("exec committed without a resettable FPU owner: {error}"));
     *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
+    thr.publish_user_trap(uctx, false);
 
     debug!(
         "execve: path={} entry={:#x} sp={:#x} tp={} auxv_count={} auxv_has_ldso={}",
@@ -513,7 +515,7 @@ pub(crate) fn do_execve(
     // stop with SIGTRAP on execve (Linux ptrace(2)). PTRACE_O_TRACEEXEC
     // only controls whether the stop carries PTRACE_EVENT_EXEC data,
     // not whether the stop itself occurs.
-    if proc_data.is_ptrace_traceme() || proc_data.is_ptrace_attached() {
+    if proc_data.is_thread_ptraced(&thr.pid_identity()) {
         proc_data.set_ptrace_exec_stop_pending(former_tid);
     }
 

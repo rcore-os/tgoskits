@@ -69,7 +69,7 @@ fn render_thread_status(
     let name = task.name();
     let num_threads = proc_data.proc.threads().len() as u32;
     let tracer_pid = proc_data
-        .ptrace_tracer_identity()
+        .ptrace_tracer_for_thread(&thread.pid_identity())
         .and_then(|identity| view.visible_number(&identity))
         .map(TidNumber::from);
     let ppid = proc_data

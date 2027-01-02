@@ -174,18 +174,19 @@ pub(super) struct ProcMemFile {
 }
 
 impl ProcMemFile {
-    fn check_access(proc_data: &Arc<ProcessData>) -> VfsResult<()> {
+    fn check_access(target_task: &crate::task::UserTaskRef) -> VfsResult<()> {
         let current_task = current_user_task();
         let current_proc = &current_task.as_thread().proc_data;
+        let target_thread = target_task.as_thread();
+        let proc_data = &target_thread.proc_data;
         if Arc::ptr_eq(current_proc, proc_data) {
             return Ok(());
         }
 
-        let is_tracer = (proc_data.is_ptrace_traceme() || proc_data.is_ptrace_attached())
-            && proc_data
-                .ptrace_tracer_identity()
-                .is_some_and(|tracer| Arc::ptr_eq(&tracer, &current_proc.identity()))
-            && proc_data.ptrace_stop_signo().is_some();
+        let target_identity = target_thread.pid_identity();
+        let is_tracer = proc_data
+            .verify_stopped_ptrace_thread(&target_identity, &current_proc.identity())
+            .is_some();
         if is_tracer {
             Ok(())
         } else {
@@ -215,8 +216,8 @@ impl ProcMemFile {
 impl DirectRwFsFileOps for ProcMemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let task = require_proc_task(&self.task)?;
+        Self::check_access(&task)?;
         let proc_data = &task.as_thread().proc_data;
-        Self::check_access(proc_data)?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -230,8 +231,8 @@ impl DirectRwFsFileOps for ProcMemFile {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let task = require_proc_task(&self.task)?;
+        Self::check_access(&task)?;
         let proc_data = &task.as_thread().proc_data;
-        Self::check_access(proc_data)?;
         if buf.is_empty() {
             return Ok(0);
         }
