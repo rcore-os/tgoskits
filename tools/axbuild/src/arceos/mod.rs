@@ -354,7 +354,8 @@ impl ArceOS {
         match build::arceos_build_mode(&request.config)? {
             build::ArceosBuildMode::Rust => {
                 let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-                self.run_qemu_request_with_cargo(request, cargo).await
+                self.run_qemu_request_with_cargo(request, cargo, false)
+                    .await
             }
             build::ArceosBuildMode::AppC { app_dir, app_name } => {
                 self.run_c_app_qemu_request(request, app_dir, app_name)
@@ -363,7 +364,7 @@ impl ArceOS {
         }
     }
 
-    async fn run_board_request(
+    pub(crate) async fn run_board_request(
         &mut self,
         request: ResolvedBuildRequest,
         board_config_path: Option<PathBuf>,
@@ -428,10 +429,19 @@ impl ArceOS {
         }
     }
 
+    pub(crate) async fn run_app_qemu_request(
+        &mut self,
+        request: ResolvedBuildRequest,
+    ) -> anyhow::Result<()> {
+        let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
+        self.run_qemu_request_with_cargo(request, cargo, true).await
+    }
+
     async fn run_qemu_request_with_cargo(
         &mut self,
         request: ResolvedBuildRequest,
         cargo: Cargo,
+        isolate_default_fat32: bool,
     ) -> anyhow::Result<()> {
         self.app.set_debug_mode(request.debug)?;
         let mut qemu = self
@@ -458,22 +468,44 @@ impl ArceOS {
                 &mut qemu,
             )?;
         }
-        rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
-        rootfs::ensure_managed_qemu_rootfs_images(
-            self.app.workspace_root(),
-            self.app.target_dir(),
-            &request.arch,
-            &qemu,
-        )
-        .await?;
-        let _host_http_server = start_qemu_host_http_server(&request)?;
-        self.app
-            .qemu(
-                cargo,
-                request.config_path().map(Path::to_path_buf),
-                Some(qemu),
+        let fat32 = if isolate_default_fat32 {
+            rootfs::stage_app_qemu_fat32(self.app.workspace_root(), &mut qemu)?
+        } else {
+            rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
+            None
+        };
+        let result = async {
+            rootfs::ensure_managed_qemu_rootfs_images(
+                self.app.workspace_root(),
+                self.app.target_dir(),
+                &request.arch,
+                &qemu,
             )
-            .await
+            .await?;
+            let _host_http_server = start_qemu_host_http_server(&request)?;
+            self.app
+                .qemu(
+                    cargo,
+                    request.config_path().map(Path::to_path_buf),
+                    Some(qemu),
+                )
+                .await
+        }
+        .await;
+        if let Some(fat32) = fat32 {
+            let cleanup = fat32
+                .close()
+                .context("remove ArceOS application FAT32 staging");
+            if let Err(error) = cleanup {
+                return match result {
+                    Ok(()) => Err(error),
+                    Err(run) => {
+                        Err(run.context(format!("FAT32 staging cleanup also failed: {error:#}")))
+                    }
+                };
+            }
+        }
+        result
     }
 
     async fn run_build_request(&mut self, request: ResolvedBuildRequest) -> anyhow::Result<()> {

@@ -1,7 +1,7 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::{
-    arceos,
+    app, arceos,
     arceos::ArceOS,
     axloader,
     axloader::Axloader,
@@ -58,6 +58,11 @@ enum Commands {
     Axbt(axbt::AxbtArgs),
     /// Run host tests by default, or discover and run a system suite
     Test(test::suite::Args),
+    /// Discover and run applications independently of system tests
+    App {
+        #[command(subcommand)]
+        command: app::Command,
+    },
     /// Run statically linked workspace crate tests through qemu-user
     CrossTest(test::cross::CrossTestArgs),
     /// Run kernel axtest targets through QEMU or a remote board
@@ -134,12 +139,21 @@ async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
         } if !matches!(args.command, axvisor::TestCommand::Uboot(_)) => {
             legacy_suite("axvisor");
         }
+        Commands::Starry {
+            command: starry::Command::App(_),
+        } => legacy_app("starry"),
+        Commands::Axvisor {
+            command: axvisor::Command::App(_),
+        } => legacy_app("axvisor"),
         _ => {}
     }
     match cli.command {
         Commands::AgentReviewBench { command } => agent_review_bench::execute(command).await,
         Commands::Axbt(args) => axbt::run(args),
         Commands::Test(args) => test::suite::run(args).await,
+        Commands::App { command } => {
+            app::run(&crate::context::workspace_root_path()?, command).await
+        }
         Commands::CrossTest(args) => test::cross::run(args),
         Commands::Ktest(args) => ktest::run(args).await,
         Commands::Clippy(args) => clippy::run_workspace_clippy_command(&args),
@@ -158,6 +172,13 @@ fn legacy_suite(os: &str) {
     eprintln!(
         "Deprecated `{os} test` compatibility mode; for the full suite use `test qemu --os {os} \
          --arch <arch>` or `test board --os {os} --board <board>` (add --list for case IDs)"
+    );
+}
+
+fn legacy_app(os: &str) {
+    eprintln!(
+        "Deprecated `{os} app` compatibility mode; use `app qemu --os {os} --arch <arch> --list` \
+         or `app board --os {os} --board <board> --list`"
     );
 }
 

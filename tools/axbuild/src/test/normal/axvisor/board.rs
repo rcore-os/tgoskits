@@ -177,7 +177,7 @@ impl Axvisor {
         .await
     }
 
-    pub(super) async fn execute_board_groups(
+    pub(crate) async fn execute_board_groups(
         &mut self,
         label: &str,
         groups: Vec<BoardTestGroup>,

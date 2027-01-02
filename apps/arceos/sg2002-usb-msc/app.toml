@@ -1,0 +1,16 @@
+automatic = false
+
+[[variant]]
+name = "manual"
+env = "board"
+target = "aka-00-sg2002"
+build = "build-manual-riscv64gc-unknown-none-elf.toml"
+run = "board-manual-aka-00-sg2002.toml"
+
+[[variant]]
+name = "axtest"
+env = "board"
+target = "aka-00-sg2002"
+build = "build-aka-00-sg2002.toml"
+run = "board-aka-00-sg2002.toml"
+blocked = "this runtime belongs to `ktest board`; choose the `manual` variant for the application"

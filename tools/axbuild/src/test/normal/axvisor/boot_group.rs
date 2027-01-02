@@ -20,7 +20,7 @@ pub(super) struct BootGroup {
     pub(super) cases: Vec<PathBuf>,
 }
 
-pub(super) fn is_manifest(path: &Path) -> bool {
+pub(crate) fn is_manifest(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == MANIFEST)
 }
 
