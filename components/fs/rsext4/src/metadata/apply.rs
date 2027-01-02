@@ -7,6 +7,7 @@ use crate::{
     disknode::{Ext4Inode, Ext4TimeSpec},
     error::{Ext4Error, Ext4Result},
     ext4::Ext4FileSystem,
+    runtime::Clock,
     superblock::Ext4Superblock,
 };
 
@@ -113,6 +114,11 @@ impl Ext4FileSystem {
         Ok(inode)
     }
 
+    /// Updates `i_atime` on file reads unless `EXT4_NOATIME_FL` is set.
+    ///
+    /// Deduplicates repeated reads within the same second when `atime` is already
+    /// at or ahead of `mtime` and `ctime` (per-second deduplication, not full
+    /// Linux `relatime`). Reads `Clock::now` once and reuses that timestamp.
     pub(crate) fn touch_inode_atime_if_needed<B: BlockIo>(
         &mut self,
         device: &mut Jbd2Dev<B>,
@@ -122,9 +128,23 @@ impl Ext4FileSystem {
         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
             return Ok(());
         }
+        let inode_size = self.inode_disk_size();
+        let atime = inode.atime_ts(inode_size);
+        let mtime = inode.mtime_ts(inode_size);
+        let ctime = inode.ctime_ts(inode_size);
+        let now = device.now()?;
+        if atime.sec == now.sec
+            && (atime.sec, atime.nsec) >= (mtime.sec, mtime.nsec)
+            && (atime.sec, atime.nsec) >= (ctime.sec, ctime.nsec)
+        {
+            return Ok(());
+        }
 
-        let _ =
-            self.apply_inode_metadata(device, inode_num, Ext4InodeMetadataUpdate::read_access())?;
+        let _ = self.apply_inode_metadata(
+            device,
+            inode_num,
+            Ext4InodeMetadataUpdate::read_access_at(now),
+        )?;
         Ok(())
     }
 
