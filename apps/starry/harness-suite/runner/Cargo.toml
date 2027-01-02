@@ -18,3 +18,9 @@ name = "fake-agent"
 path = "src/bin/fake-agent.rs"
 
 [dependencies]
+starry-harness-terminal = { path = "../terminal" }
+
+[dev-dependencies]
+# `test-support` exposes `QueryResponder::feed` so tests can drive the fake TUI
+# input path with the exact reply bytes the PTY driver would write back.
+starry-harness-terminal = { path = "../terminal", features = ["test-support"] }

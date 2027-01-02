@@ -1,0 +1,10 @@
+model = "mock-model"
+model_provider = "mockprov"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[model_providers.mockprov]
+name = "mockprov"
+base_url = "{mock_url}/v1"
+env_key = "MOCK_KEY"
+wire_api = "responses"

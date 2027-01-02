@@ -13,16 +13,14 @@ use crate::{
         dimension::{DimCtx, DimResult, Dimension},
     },
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, describe_payload,
+        failure_reply, json_input, padded_payload, stress_kib,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
 
 /// Content written in round 0 and replaced in round 2.
 const CONTENT: &str = "你好";
-/// Expected final content: the edit appends a newline.
-const EDITED: &str = "你好\n";
 /// Distinctive terminal reply the harness must print for a `PASS`.
 const D1_DONE: &str = "d1 done";
 /// Prefix of every abort reply.
@@ -43,12 +41,9 @@ impl Dimension for D1Fs {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let write = tool_name(manifest, "write");
-        let read = tool_name(manifest, "read");
-        let edit = tool_name(manifest, "edit");
-
+        let (content, edited) = payloads(stress_kib());
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -84,15 +79,15 @@ impl Dimension for D1Fs {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-1".into(),
-                        name: write.clone(),
-                        input_json: json_input(&[("path", "d1.txt"), ("content", CONTENT)]),
+                        name: "write".into(),
+                        input_json: json_input(&[("path", "d1.txt"), ("content", content.as_str())]),
                     }])
                 }
                 1 => {
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-2".into(),
-                        name: read.clone(),
+                        name: "read".into(),
                         input_json: json_input(&[("path", "d1.txt")]),
                     }])
                 }
@@ -100,11 +95,11 @@ impl Dimension for D1Fs {
                     step = 3;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-3".into(),
-                        name: edit.clone(),
+                        name: "edit".into(),
                         input_json: json_input(&[
                             ("path", "d1.txt"),
-                            ("old", CONTENT),
-                            ("new", EDITED),
+                            ("old", content.as_str()),
+                            ("new", edited.as_str()),
                         ]),
                     }])
                 }
@@ -112,7 +107,7 @@ impl Dimension for D1Fs {
                     step = 4;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-4".into(),
-                        name: read.clone(),
+                        name: "read".into(),
                         input_json: json_input(&[("path", "d1.txt")]),
                     }])
                 }
@@ -132,7 +127,8 @@ impl Dimension for D1Fs {
         };
 
         let path = ctx.workdir.join("d1.txt");
-        let disk = assert_file_bytes(&path, EDITED.as_bytes());
+        let (_content, edited) = payloads(stress_kib());
+        let disk = assert_file_bytes(&path, edited.as_bytes());
         let mut problems = Vec::new();
 
         if !outcome.success() {
@@ -153,15 +149,23 @@ impl Dimension for D1Fs {
             DimResult::pass(
                 self.id(),
                 format!(
-                    "{} contains exactly {:?}; agent printed `{D1_DONE}`",
+                    "{} contains exactly {}; agent printed `{D1_DONE}`",
                     path.display(),
-                    EDITED
+                    describe_payload(&edited)
                 ),
             )
         } else {
             DimResult::fail(self.id(), problems.join("; "))
         }
     }
+}
+
+/// The D1 pair (write content, expected final content) under the stress knob:
+/// the edit appends a newline to the same padded payload.
+fn payloads(kib: usize) -> (String, String) {
+    let content = padded_payload(CONTENT, kib);
+    let edited = format!("{content}\n");
+    (content, edited)
 }
 
 #[cfg(test)]
@@ -265,5 +269,17 @@ mod tests {
             }
             other => panic!("expected failure text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stress_payloads_pad_under_load_and_keep_the_edit_shape() {
+        let (plain, plain_edited) = payloads(0);
+        assert_eq!(plain, CONTENT);
+        assert_eq!(plain_edited, format!("{CONTENT}\n"));
+
+        let (big, big_edited) = payloads(2);
+        assert!(big.starts_with(CONTENT));
+        assert_eq!(big.len(), CONTENT.len() + 2 * 1024);
+        assert_eq!(big_edited, format!("{big}\n"));
     }
 }

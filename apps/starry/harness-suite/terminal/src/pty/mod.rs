@@ -12,7 +12,8 @@ use std::{
 };
 
 pub use terminal::{
-    AnsiStream, QueryResponder, QuerySummary, has_exact_rule_width, slice_from_offset,
+    AnsiStream, KeyFilter, QueryResponder, QuerySummary, has_exact_rule_width, max_run_of,
+    slice_from_offset,
 };
 
 /// Interactive child process attached to a real Linux PTY master/slave pair.
@@ -55,6 +56,12 @@ impl PtySession {
 
     pub fn plain_len(&self) -> usize {
         self.stream.output().len()
+    }
+
+    /// ANSI-stripped screen transcript (append-only). Byte offsets taken via
+    /// [`PtySession::plain_len`] stay valid char boundaries into this text.
+    pub fn screen(&self) -> &str {
+        self.stream.output()
     }
 
     pub fn query_summary(&self) -> QuerySummary {
@@ -289,6 +296,77 @@ impl Drop for PtySession {
             let _ = self.child.wait();
             self.child_reaped = true;
         }
+    }
+}
+
+/// TUI-side helpers: raw mode, `SIGWINCH` notification and window-size
+/// queries for interactive apps spawned inside a [`PtySession`].
+pub mod ui {
+    use std::{
+        fs::File,
+        io,
+        sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    };
+
+    use super::sys;
+
+    static SIGWINCH_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" fn on_sigwinch(_sig: i32) {
+        let ptr = SIGWINCH_FLAG.load(Ordering::SeqCst);
+        if !ptr.is_null() {
+            // SAFETY: only ever stored from a `&'static AtomicBool`.
+            unsafe { &*ptr }.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// RAII raw-mode switch: disables ICANON/ECHO/ISIG on `tty` and restores
+    /// the previous terminal mode when dropped.
+    ///
+    /// The guard borrows the `File` it was created from, so the descriptor
+    /// cannot be closed before the restore runs; the stored `fd` is therefore
+    /// always still open while `Drop` uses it.
+    pub struct RawModeGuard<'tty> {
+        fd: i32,
+        saved: sys::Termios,
+        _tty: std::marker::PhantomData<&'tty File>,
+    }
+
+    /// Puts `tty` into raw mode so every keystroke (including `Ctrl-C`) is
+    /// delivered to the application as plain input.
+    pub fn set_raw_mode(tty: &File) -> io::Result<RawModeGuard<'_>> {
+        let saved = sys::get_termios(tty)?;
+        let mut raw = saved;
+        sys::make_raw(&mut raw);
+        sys::set_termios(tty, &raw)?;
+        Ok(RawModeGuard {
+            fd: sys::raw_fd(tty),
+            saved,
+            _tty: std::marker::PhantomData,
+        })
+    }
+
+    impl Drop for RawModeGuard<'_> {
+        fn drop(&mut self) {
+            // Restoring is best-effort: the process is usually exiting anyway.
+            let _ = sys::set_termios_fd(self.fd, &self.saved);
+        }
+    }
+
+    /// Installs a `SIGWINCH` handler that raises `flag`; the app polls the
+    /// flag and re-renders. Returns `false` when the platform has no signal
+    /// plumbing (the flag then never fires).
+    pub fn install_sigwinch_flag(flag: &'static AtomicBool) -> bool {
+        SIGWINCH_FLAG.store(
+            flag as *const AtomicBool as *mut AtomicBool,
+            Ordering::SeqCst,
+        );
+        sys::install_signal_handler(on_sigwinch)
+    }
+
+    /// Returns `(rows, cols)` of the terminal behind `tty`.
+    pub fn window_size(tty: &File) -> io::Result<(u16, u16)> {
+        sys::get_winsize(tty)
     }
 }
 

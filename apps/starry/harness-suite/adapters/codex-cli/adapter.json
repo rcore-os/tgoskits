@@ -1,0 +1,38 @@
+{
+  "id": "codex-cli",
+  "display_name": "Codex CLI",
+  "version": "0.115.0",
+  "protocol": "openai_responses",
+  "launch": {
+    "mode": "exec",
+    "cmd": ["{cli_dir}/codex", "exec", "--skip-git-repo-check", "{prompt}"],
+    "env": {
+      "CODEX_HOME": "{home}/codex-home",
+      "MOCK_KEY": "sk-mock"
+    }
+  },
+  "config_files": [
+    {
+      "path": "{home}/codex-home/config.toml",
+      "template": "config.toml.tmpl"
+    }
+  ],
+  "tools": {
+    "write": { "name": "exec_command", "input_template": "{\"cmd\":\"printf %s '{content}' > '{path}'\"}" },
+    "read": { "name": "exec_command", "input_template": "{\"cmd\":\"cat '{path}'\"}" },
+    "edit": { "name": "exec_command", "input_template": "{\"cmd\":\"python3 -c 'import sys; p,o,n=sys.argv[1:]; s=open(p).read(); assert o in s; open(p,\\\"w\\\").write(s.replace(o,n,1))' '{path}' '{old}' '{new}'\"}" },
+    "shell": { "name": "exec_command", "input_template": "{\"cmd\":\"{command}\"}" },
+    "search": null,
+    "git": null,
+    "fetch": null
+  },
+  "tool_result": {
+    "extract_after": "Output:\n",
+    "error_marker": "Process exited with code "
+  },
+  "ui": { "kind": "tui", "cmd": ["{cli_dir}/codex"], "exit": "/quit",
+    "width_style": "wrap", "startup_dismiss": "trust the contents of this directory" },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"],
+  "markers": { "success": [], "exit_code": 0 },
+  "timeouts": { "default_ms": 180000, "d6_ms": 120000 }
+}

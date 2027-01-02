@@ -7,8 +7,55 @@
       "tier": "required",
       "status": "merged",
       "owner": "harness-suite",
-      "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
+    },
+    {
+      "id": "claude-code",
+      "adapter": "adapters/claude-code/adapter.json",
+      "protocol": "anthropic",
+      "tier": "required",
+      "status": "open-pr",
+      "owner": "harness-suite",
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
+    },
+    {
+      "id": "codex-cli",
+      "adapter": "adapters/codex-cli/adapter.json",
+      "protocol": "openai_responses",
+      "tier": "required",
+      "status": "open-pr",
+      "owner": "harness-suite",
+      "arches": [
+        "x86_64"
+      ],
+      "caps": [
+        "D1_FS",
+        "D2_SHELL",
+        "D3_SEARCH",
+        "D4_GIT",
+        "D5_NET",
+        "D6_UI"
+      ]
     }
   ]
 }

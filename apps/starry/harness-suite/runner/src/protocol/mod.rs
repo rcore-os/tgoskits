@@ -5,6 +5,7 @@
 //! ever sees these neutral types, never protocol-specific JSON.
 
 pub mod anthropic;
+pub mod openai_responses;
 
 use crate::mock::http::HttpRequest;
 
@@ -81,6 +82,7 @@ pub trait ModelProtocol: Send {
 pub fn protocol_by_id(id: &str) -> Option<Box<dyn ModelProtocol>> {
     match id {
         "anthropic" => Some(Box::new(anthropic::AnthProtocol)),
+        "openai_responses" => Some(Box::new(openai_responses::OpenAiResponsesProtocol)),
         _ => None,
     }
 }

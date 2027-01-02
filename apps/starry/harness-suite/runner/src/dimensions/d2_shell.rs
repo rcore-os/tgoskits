@@ -14,7 +14,6 @@ use crate::{
     },
     dimensions::{
         append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -46,11 +45,8 @@ impl Dimension for D2Shell {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let write = tool_name(manifest, "write");
-        let shell = tool_name(manifest, "shell");
-
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -86,7 +82,7 @@ impl Dimension for D2Shell {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d2-1".into(),
-                        name: write.clone(),
+                        name: "write".into(),
                         input_json: json_input(&[("path", "hello.c"), ("content", HELLO_C)]),
                     }])
                 }
@@ -94,7 +90,7 @@ impl Dimension for D2Shell {
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d2-2".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[(
                             "command",
                             "gcc -Wall -Wextra -Werror -o hello hello.c && ./hello",

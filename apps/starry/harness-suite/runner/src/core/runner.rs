@@ -134,7 +134,31 @@ pub fn run_dimension(
             );
         }
     };
-    let mut server = match MockServer::start(protocol, dim.script(manifest)) {
+    // The scripted handler speaks abstract tool keys and inputs (path/old/new);
+    // translate each call into the concrete agent's tool names and input
+    // shapes before it reaches the wire.
+    let bindings = crate::adapter::manifest::tool_bindings(manifest);
+    let tool_result = manifest.tool_result.clone();
+    let body_shape = manifest.body_shape.clone();
+    let mut inner_script = dim.script(manifest);
+    let script = Box::new(move |req: &crate::protocol::ModelRequest| {
+        // Fold concrete tool results into the abstract shape before the
+        // scenario sees them (codex wraps stdout in exec_command metadata).
+        let mut req = req.clone();
+        for result in &mut req.tool_results {
+            tool_result.normalize(result);
+        }
+        // Same fold for the user body: claude-code wraps the typed line in
+        // runtime-injected `<system-reminder>` blocks.
+        req.prompt = body_shape.normalize(&req.prompt);
+        match inner_script(&req) {
+            crate::protocol::MockReply::Tools(calls) => crate::protocol::MockReply::Tools(
+                crate::adapter::manifest::translate_calls(&bindings, calls),
+            ),
+            other => other,
+        }
+    });
+    let mut server = match MockServer::start(protocol, script) {
         Ok(server) => server,
         Err(err) => {
             return stamp(
@@ -156,6 +180,7 @@ pub fn run_dimension(
     if let Err(err) = adapter.prepare() {
         let mut result = DimResult::fail(dim.id(), err);
         merge_stats(&mut result, server.stats());
+        dump_evidence(&root, &server);
         server.stop();
         return stamp(result, started);
     }
@@ -170,8 +195,21 @@ pub fn run_dimension(
     };
     let mut result = dim.run(&mut ctx);
     merge_stats(&mut result, server.stats());
+    dump_evidence(&root, &server);
     server.stop();
     stamp(result, started)
+}
+
+/// Write the mock's request-level evidence log beside the dimension workspace
+/// (`<base>/<dim>/event.log`) so runs leave citable tool-loop evidence even
+/// though the server itself is torn down at the end of the dimension.
+fn dump_evidence(root: &Path, server: &MockServer) {
+    let mut body = server.event_log().join("\n");
+    body.push('\n');
+    let path = root.join("event.log");
+    if let Err(err) = fs::write(&path, body) {
+        eprintln!("harness-suite: write evidence {}: {err}", path.display());
+    }
 }
 
 /// Remove `path` if present, then recreate it empty.

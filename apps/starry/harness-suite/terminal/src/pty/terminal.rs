@@ -32,6 +32,10 @@ impl QuerySummary {
     pub const fn has_kitty_keyboard(self) -> bool {
         (self.kinds_mask & QUERY_KIND_KITTY_KBD) != 0
     }
+
+    pub const fn has_cursor_position(self) -> bool {
+        (self.kinds_mask & QUERY_KIND_CPR) != 0
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +137,77 @@ impl QueryResponder {
             answered: self.queries_answered,
             kinds_mask: self.answered_kinds_mask,
         }
+    }
+}
+
+/// Input-side counterpart of [`QueryResponder`]: strips terminal query replies
+/// (and any other escape sequence) out of a TUI's raw input stream, leaving
+/// only real keystrokes. Reuses the same incremental CSI/OSC boundary rules —
+/// `ESC [` / `ESC ]` lead, the first byte in `0x40..=0x7E` (or BEL / `ESC \` for
+/// OSC) terminates — so lead and terminator bytes are never confused the way a
+/// naive "skip one byte after ESC" filter does. Incomplete sequences are held
+/// back until the rest of the input arrives, so callers may chunk input
+/// arbitrarily.
+#[derive(Default)]
+pub struct KeyFilter {
+    pending: Vec<u8>,
+}
+
+impl KeyFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw input bytes and return only the keystrokes to handle: complete
+    /// escape sequences are dropped whole, an incomplete trailing sequence is
+    /// kept for the next call.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut keys = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i] != 0x1b {
+                keys.push(self.pending[i]);
+                i += 1;
+                continue;
+            }
+            let rem = &self.pending[i..];
+            if rem.len() < 2 {
+                break;
+            }
+            match rem[1] {
+                b'[' => match scan_csi(rem) {
+                    CsiScan::Complete(end) => {
+                        i += end + 1;
+                    }
+                    CsiScan::AbortedAt(next_esc) => {
+                        i += next_esc;
+                    }
+                    CsiScan::Incomplete => {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
+                            break;
+                        }
+                        i += 2;
+                    }
+                },
+                b']' => match find_ctrl_str_end(rem, true) {
+                    Some(end) => {
+                        i += end + 1;
+                    }
+                    None => {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
+                            break;
+                        }
+                        i += 2;
+                    }
+                },
+                _ => {
+                    i += 2;
+                }
+            }
+        }
+        self.pending.drain(..i);
+        keys
     }
 }
 
@@ -306,6 +381,21 @@ pub fn slice_from_offset(text: &str, offset: usize) -> &str {
 }
 
 /// Checks whether `text` contains a maximal contiguous run of `U+2500` (`─`) of exact length `cols`.
+/// Maximal contiguous run length of `ch` in `text` (wrap-style width probe).
+pub fn max_run_of(text: &str, ch: char) -> usize {
+    let mut run = 0usize;
+    let mut best = 0usize;
+    for c in text.chars() {
+        if c == ch {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
 pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
     let mut run = 0usize;
     for ch in text.chars() {
@@ -324,6 +414,13 @@ pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_run_of_measures_longest_contiguous_run() {
+        assert_eq!(max_run_of("", 'x'), 0);
+        assert_eq!(max_run_of("abc", 'x'), 0);
+        assert_eq!(max_run_of("axxxbxxcxxx", 'x'), 3);
+    }
 
     #[test]
     fn query_responder_handles_split_escape_sequences() {

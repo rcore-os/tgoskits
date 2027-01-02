@@ -95,8 +95,10 @@ impl ModelProtocol for AnthProtocol {
                                 .and_then(Json::as_bool)
                                 .unwrap_or(false),
                         };
-                        // Keep only the most recent result per tool_use_id.
-                        tool_results.retain(|existing| existing.id != id);
+                        // Every listing is kept as sent: a duplicate id in one
+                        // request is a contradictory re-listing, and the
+                        // caller (check_tool_result) rules on it instead of the
+                        // parse silently picking a winner.
                         tool_results.push(result);
                     }
                 }
@@ -511,9 +513,21 @@ mod tests {
         );
         assert!(parsed.stream);
         assert_eq!(parsed.request_index, 0);
-        assert_eq!(parsed.tool_results.len(), 2);
+        // Listings are kept exactly as sent — including a duplicate id. The
+        // parse must not silently pick a winner for a contradictory
+        // re-listing; that ruling belongs to check_tool_result (see the
+        // duplicate-id regression in dimensions::tests).
+        assert_eq!(parsed.tool_results.len(), 3);
         assert_eq!(
             parsed.tool_results[0],
+            ToolResult {
+                id: "call_1".into(),
+                content: "first".into(),
+                is_error: false,
+            }
+        );
+        assert_eq!(
+            parsed.tool_results[1],
             ToolResult {
                 id: "call_2".into(),
                 content: "boom".into(),
@@ -521,7 +535,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parsed.tool_results[1],
+            parsed.tool_results[2],
             ToolResult {
                 id: "call_1".into(),
                 content: "second".into(),

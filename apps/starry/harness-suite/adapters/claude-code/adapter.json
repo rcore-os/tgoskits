@@ -1,0 +1,55 @@
+{
+  "id": "claude-code",
+  "display_name": "Claude Code",
+  "version": "2.1.331",
+  "protocol": "anthropic",
+  "launch": {
+    "mode": "exec",
+    "cmd": ["{cli_dir}/claude", "-p", "{prompt}", "--allowedTools", "Write Read Edit Bash"],
+    "env": {
+      "ANTHROPIC_BASE_URL": "{mock_url}",
+      "ANTHROPIC_API_KEY": "sk-mock",
+      "ANTHROPIC_SMALL_FAST_MODEL": "mock-model",
+      "CLAUDE_CONFIG_DIR": "{home}/claude-home",
+      "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+      "DISABLE_AUTOUPDATER": "1",
+      "DISABLE_ERROR_REPORTING": "1",
+      "DISABLE_TELEMETRY": "1",
+      "IS_SANDBOX": "1",
+      "SHELL": "/bin/bash"
+    }
+  },
+  "config_files": [
+    {
+      "path": "{home}/claude-home/settings.json",
+      "template": "settings.tmpl"
+    },
+    {
+      "path": "{home}/claude-home/.claude.json",
+      "template": "trust.tmpl"
+    },
+    {
+      "path": "{home}/.claude.json",
+      "template": "trust.tmpl"
+    },
+    {
+      "path": "{home}/.claude/settings.json",
+      "template": "settings.tmpl"
+    }
+  ],
+  "tools": {
+    "write": { "name": "Write", "input_template": "{\"file_path\":\"{path}\",\"content\":\"{content}\"}" },
+    "read": { "name": "Read", "input_template": "{\"file_path\":\"{path}\"}" },
+    "edit": { "name": "Edit", "input_template": "{\"file_path\":\"{path}\",\"old_string\":\"{old}\",\"new_string\":\"{new}\"}" },
+    "shell": "Bash",
+    "search": null,
+    "git": null,
+    "fetch": null
+  },
+  "ui": { "kind": "tui", "cmd": ["{cli_dir}/claude"], "exit": "/exit",
+    "startup_dismiss": "Allow external CLAUDE.md" },
+  "body_shape": { "strip_blocks": ["system-reminder"] },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"],
+  "markers": { "success": [], "exit_code": 0 },
+  "timeouts": { "default_ms": 180000, "d6_ms": 120000 }
+}

@@ -22,7 +22,8 @@ use harness_suite::{
     },
 };
 
-const USAGE: &str = "usage: fake-agent --prompt <text> --base-url <url> [--protocol anthropic]";
+const USAGE: &str = "usage: fake-agent --prompt <text> --base-url <url> [--protocol anthropic]\n\
+                    \x20      fake-agent --tui --base-url <url>";
 const MAX_ROUNDS: usize = 8;
 const MAX_TOKENS: u64 = 1024;
 const MODEL: &str = "mock-model";
@@ -37,6 +38,7 @@ struct Args {
 enum ParsedArgs {
     Help,
     Run(Args),
+    Tui { base_url: String },
 }
 
 fn main() -> ExitCode {
@@ -46,6 +48,15 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParsedArgs::Run(args)) => args,
+        Ok(ParsedArgs::Tui { base_url }) => {
+            return match tui::run(&base_url) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("fake-agent: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Err(err) => {
             eprintln!("fake-agent: {err}");
             eprintln!("{USAGE}");
@@ -65,6 +76,7 @@ fn main() -> ExitCode {
 fn parse_args() -> Result<ParsedArgs, String> {
     let mut prompt = None;
     let mut base_url = None;
+    let mut tui = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -72,6 +84,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
             "--help" | "-h" => return Ok(ParsedArgs::Help),
             "--prompt" => prompt = Some(next_value(&mut args, "--prompt")?),
             "--base-url" => base_url = Some(next_value(&mut args, "--base-url")?),
+            "--tui" => tui = true,
             "--protocol" => {
                 // `anthropic` is the default and the only implemented protocol.
                 let protocol = next_value(&mut args, "--protocol")?;
@@ -85,9 +98,13 @@ fn parse_args() -> Result<ParsedArgs, String> {
         }
     }
 
+    let base_url = base_url.ok_or_else(|| "missing --base-url".to_string())?;
+    if tui {
+        return Ok(ParsedArgs::Tui { base_url });
+    }
     Ok(ParsedArgs::Run(Args {
         prompt: prompt.ok_or_else(|| "missing --prompt".to_string())?,
-        base_url: base_url.ok_or_else(|| "missing --base-url".to_string())?,
+        base_url,
     }))
 }
 
@@ -612,4 +629,303 @@ mod tests {
         assert!(failed.is_error);
         assert!(failed.content.contains("boom"), "{}", failed.content);
     }
+}
+
+/// Minimal interactive TUI mode (`--tui`) for exercising the PTY driver (D6).
+///
+/// The screen is an append-only transcript: a width-fitting rule, the mock
+/// conversation and an `input:` line whose draft echoes keystrokes. Real TUI
+/// behavior on display: terminal capability probes on startup (DSR/DA1/Kitty),
+/// SIGWINCH re-render at the new width, `Ctrl-C` clearing the draft without
+/// killing the session, and `/exit` ending it cleanly.
+mod tui {
+    use super::*;
+    use starry_harness_terminal::ui as pty_ui;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    static WINCH: AtomicBool = AtomicBool::new(false);
+    const RULE: char = '─';
+
+    pub fn run(base_url: &str) -> Result<(), String> {
+        let tty = std::fs::File::open("/dev/tty").map_err(|e| format!("open /dev/tty: {e}"))?;
+        let _raw = pty_ui::set_raw_mode(&tty).map_err(|e| format!("raw mode: {e}"))?;
+        pty_ui::install_sigwinch_flag(&WINCH);
+
+        let (tx, rx) = mpsc::channel::<u8>();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &byte in &buf[..n] {
+                            if tx.send(byte).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut out = std::io::stdout();
+        // Probe the terminal like a real TUI; the PTY driver answers these.
+        out.write_all(b"\x1b[6n\x1b[c\x1b[?u")
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("write terminal probes: {e}"))?;
+        let mut cols = window_cols(&tty);
+        open_frame(&mut out, cols, "").map_err(|e| format!("render: {e}"))?;
+
+        let mut history: Vec<(String, String)> = Vec::new();
+        let mut input = DraftInput::new();
+
+        loop {
+            if WINCH.swap(false, Ordering::SeqCst) {
+                cols = window_cols(&tty);
+                let frame = format!(
+                    "\r\n{}\r\ninput: {}",
+                    RULE.to_string().repeat(cols as usize),
+                    input.draft()
+                );
+                out.write_all(frame.as_bytes())
+                    .and_then(|()| out.flush())
+                    .map_err(|e| format!("redraw after SIGWINCH: {e}"))?;
+            }
+            let byte = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(byte) => byte,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            for action in input.feed(&[byte]) {
+                match action {
+                    InputAction::Echo(byte) => {
+                        // Fixture prompts are ASCII; echo keeps the draft visible.
+                        out.write_all(&[byte])
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("echo: {e}"))?;
+                    }
+                    InputAction::Backspace => {
+                        out.write_all(b"\x08 \x08")
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("backspace render: {e}"))?;
+                    }
+                    // Ctrl-C clears the draft and keeps the session alive.
+                    InputAction::ClearDraft => {
+                        out.write_all(b"\r\n^C\r\ninput: ")
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("redraw after Ctrl-C: {e}"))?;
+                    }
+                    InputAction::Submit(text) => {
+                        history.push(("user".to_string(), text));
+                        let reply = chat_once(base_url, &history)?;
+                        history.push(("assistant".to_string(), reply.clone()));
+                        out.write_all(format!("\r\nmock: {reply}\r\ninput: ").as_bytes())
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("turn render: {e}"))?;
+                    }
+                    InputAction::Exit => {
+                        out.write_all(b"\r\n")
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("exit render: {e}"))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// One user-visible effect of feeding raw input to [`DraftInput`].
+    #[derive(Debug, PartialEq, Eq)]
+    enum InputAction {
+        /// Printable character appended to the draft (echo it).
+        Echo(u8),
+        /// Backspace erased the last draft character.
+        Backspace,
+        /// `Ctrl-C`: the draft was cleared, the session survives.
+        ClearDraft,
+        /// Enter on a non-empty draft: this exact text is the user body sent
+        /// to the mock — nothing else ever enters the conversation.
+        Submit(String),
+        /// Enter on `/exit`.
+        Exit,
+    }
+
+    /// Draft-line input processing for the fake TUI.
+    ///
+    /// Terminal query replies (DSR/DA1/Kitty answers) arrive as input glued to
+    /// ordinary keystrokes; the shared [`starry_harness_terminal::KeyFilter`]
+    /// drops whole escape sequences — lead bytes (`ESC [`) and terminator bytes
+    /// (`R` in `ESC [ 1 ; 1 R`) alike — so only real key bytes reach the draft
+    /// and therefore the submitted user body.
+    #[derive(Default)]
+    struct DraftInput {
+        keys: starry_harness_terminal::KeyFilter,
+        draft: String,
+    }
+
+    impl DraftInput {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn draft(&self) -> &str {
+            &self.draft
+        }
+
+        /// Feed raw input bytes (any chunking) and return the actions to run.
+        fn feed(&mut self, raw: &[u8]) -> Vec<InputAction> {
+            let mut actions = Vec::new();
+            for byte in self.keys.feed(raw) {
+                match byte {
+                    0x03 => {
+                        self.draft.clear();
+                        actions.push(InputAction::ClearDraft);
+                    }
+                    b'\r' | b'\n' => {
+                        let text = std::mem::take(&mut self.draft).trim().to_string();
+                        if text == "/exit" {
+                            actions.push(InputAction::Exit);
+                        } else if !text.is_empty() {
+                            actions.push(InputAction::Submit(text));
+                        }
+                    }
+                    0x7f | 0x08 => {
+                        self.draft.pop();
+                        actions.push(InputAction::Backspace);
+                    }
+                    byte if byte >= 0x20 => {
+                        self.draft.push(byte as char);
+                        actions.push(InputAction::Echo(byte));
+                    }
+                    _ => {}
+                }
+            }
+            actions
+        }
+    }
+
+    fn open_frame(out: &mut impl Write, cols: u16, draft: &str) -> std::io::Result<()> {
+        write!(
+            out,
+            "{}\r\nfake-tui\r\ninput: {draft}",
+            RULE.to_string().repeat(cols as usize)
+        )?;
+        out.flush()
+    }
+
+    fn window_cols(tty: &std::fs::File) -> u16 {
+        pty_ui::window_size(tty)
+            .map(|(_, cols)| cols)
+            .unwrap_or(120)
+    }
+
+
+    /// One mock chat round trip: the conversation so far plus the new user
+    /// message, answered with the assistant's text.
+    fn chat_once(base_url: &str, history: &[(String, String)]) -> Result<String, String> {
+        let messages: Vec<Json> = history
+            .iter()
+            .map(|(role, text)| {
+                Json::Obj(vec![
+                    ("role".into(), Json::Str(role.clone())),
+                    ("content".into(), Json::Arr(vec![text_block(text)])),
+                ])
+            })
+            .collect();
+        let response = post_messages(base_url, &request_body(&messages))?;
+        let events = parse_sse(&response.body).map_err(|err| format!("parse SSE: {err}"))?;
+        let turn = collect_turn(&events)?;
+        Ok(turn
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text.as_str()),
+                Block::ToolUse { .. } => None,
+            })
+            .collect())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use starry_harness_terminal::QueryResponder;
+
+        /// The real replies the PTY driver generates for the fake TUI's
+        /// startup probes — byte-for-byte what arrives glued to keystrokes.
+        fn probe_replies() -> Vec<u8> {
+            let mut responder = QueryResponder::default();
+            let replies = responder.feed(b"\x1b[6n\x1b[c\x1b[?u");
+            assert!(!replies.is_empty(), "probes must draw replies");
+            replies
+        }
+
+        fn submitted(input: &mut DraftInput, chunks: &[&[u8]]) -> Vec<String> {
+            let mut bodies = Vec::new();
+            for chunk in chunks {
+                for action in input.feed(chunk) {
+                    if let InputAction::Submit(text) = action {
+                        bodies.push(text);
+                    }
+                }
+            }
+            bodies
+        }
+
+        /// Query replies glued into typed text must vanish whole — lead byte
+        /// (`ESC [`) and terminator byte (`R`) alike — so the user body sent
+        /// to the mock is strictly the typed line.
+        #[test]
+        fn query_replies_glued_to_typing_never_enter_the_user_body() {
+            let replies = probe_replies();
+            let mut stream = Vec::new();
+            stream.extend_from_slice(&replies);
+            stream.extend_from_slice(b"d6-tu");
+            stream.extend_from_slice(&replies);
+            stream.extend_from_slice(b"rn-one");
+            stream.extend_from_slice(&replies);
+            stream.push(b'\r');
+            for size in 1..=stream.len() {
+                let chunks: Vec<&[u8]> = stream.chunks(size).collect();
+                let bodies = submitted(&mut DraftInput::new(), &chunks);
+                assert_eq!(
+                    bodies,
+                    vec!["d6-turn-one".to_string()],
+                    "chunk size {size} leaked reply bytes into the user body"
+                );
+            }
+        }
+
+        /// Byte-by-byte and arbitrary-fragment feeding, two rounds: every
+        /// submitted body is exactly the typed line, never the context.
+        #[test]
+        fn second_turn_body_is_strictly_the_typed_line() {
+            let replies = probe_replies();
+            let mut stream = Vec::new();
+            for turn in [b"d6-turn-one".as_slice(), b"d6-turn-two".as_slice()] {
+                stream.extend_from_slice(&replies);
+                stream.extend_from_slice(turn);
+                stream.extend_from_slice(&replies);
+                stream.push(b'\r');
+            }
+            let mut input = DraftInput::new();
+            // Byte-by-byte…
+            let by_byte: Vec<&[u8]> = stream.iter().map(std::slice::from_ref).collect();
+            assert_eq!(
+                submitted(&mut input, &by_byte),
+                vec!["d6-turn-one".to_string(), "d6-turn-two".to_string()],
+                "byte-by-byte feeding leaked reply bytes"
+            );
+            // …and arbitrary fragments, including splits inside a reply.
+            for size in [2usize, 3, 5, 8] {
+                let chunks: Vec<&[u8]> = stream.chunks(size).collect();
+                assert_eq!(
+                    submitted(&mut DraftInput::new(), &chunks),
+                    vec!["d6-turn-one".to_string(), "d6-turn-two".to_string()],
+                    "chunk size {size} leaked reply bytes"
+                );
+            }
+        }
+    }
+
 }

@@ -43,5 +43,18 @@ class RunAllFromEmptyTargetTest(unittest.TestCase):
                 stale.unlink(missing_ok=True)
 
 
+class RunAllModeTest(unittest.TestCase):
+    def test_run_all_is_directly_executable(self):
+        # The 100755 bit has been lost twice (fixed in 96a4874, regressed in
+        # edd89a5). `bash tools/run-all.sh` hides the bit — the documented
+        # usage is `tools/run-all.sh [agent-id...]`, which needs the exec bit.
+        if os.name == "nt":
+            self.skipTest("file mode bits are not meaningful on Windows")
+        mode = (ROOT / "tools" / "run-all.sh").stat().st_mode
+        self.assertTrue(
+            mode & 0o111, f"run-all.sh must be executable, got {oct(mode & 0o777)}"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -48,9 +48,13 @@ mod imp {
     const F_SETFL: c_int = 4;
 
     const TIOCSCTTY: IoctlReq = 0x540E as IoctlReq;
+    const TIOCGWINSZ: IoctlReq = 0x5413 as IoctlReq;
     const TIOCSWINSZ: IoctlReq = 0x5414 as IoctlReq;
     const TIOCSPTLCK: IoctlReq = 0x4004_5431u32 as IoctlReq;
     const TIOCGPTN: IoctlReq = 0x8004_5430u32 as IoctlReq;
+
+    const SIGWINCH: c_int = 28;
+    const TCSANOW: c_int = 0;
 
     #[repr(C)]
     struct Winsize {
@@ -67,6 +71,38 @@ mod imp {
         revents: c_short,
     }
 
+    // glibc/musl agree on this `termios` layout (NCCS = 32).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(in crate::pty) struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    // c_iflag
+    const IGNBRK: u32 = 0o1;
+    const BRKINT: u32 = 0o2;
+    const PARMRK: u32 = 0o10;
+    const ISTRIP: u32 = 0o40;
+    const INLCR: u32 = 0o100;
+    const IGNCR: u32 = 0o200;
+    const ICRNL: u32 = 0o400;
+    const IXON: u32 = 0o2000;
+    // c_oflag
+    const OPOST: u32 = 0o1;
+    // c_lflag
+    const ISIG: u32 = 0o1;
+    const ICANON: u32 = 0o2;
+    const ECHO: u32 = 0o10;
+    const ECHONL: u32 = 0o100;
+    const IEXTEN: u32 = 0o100000;
+
     // SAFETY: Standard POSIX / Linux libc C-ABI declarations matching musl and glibc on Linux.
     unsafe extern "C" {
         fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -77,6 +113,9 @@ mod imp {
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
         fn setsid() -> c_int;
         fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn tcgetattr(fd: c_int, termios: *mut Termios) -> c_int;
+        fn tcsetattr(fd: c_int, optional_actions: c_int, termios: *const Termios) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
     }
 
     /// Opens an existing PTY device path with `O_RDWR | O_NOCTTY | O_CLOEXEC` and owns the fd.
@@ -240,6 +279,70 @@ mod imp {
         }
     }
 
+    /// Reads the terminal window size from `tty` via `TIOCGWINSZ`.
+    pub(in crate::pty) fn get_winsize(tty: &File) -> io::Result<(u16, u16)> {
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `tty` owns a live fd; `TIOCGWINSZ` writes one aligned `Winsize`.
+        if unsafe { ioctl(tty.as_raw_fd(), TIOCGWINSZ, &mut ws as *mut Winsize) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((ws.ws_row, ws.ws_col))
+    }
+
+    pub(in crate::pty) fn raw_fd(file: &File) -> i32 {
+        file.as_raw_fd()
+    }
+
+    pub(in crate::pty) fn get_termios(tty: &File) -> io::Result<Termios> {
+        let mut t = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
+        };
+        // SAFETY: `tty` owns a live fd; `tcgetattr` writes one initialized `Termios`.
+        if unsafe { tcgetattr(tty.as_raw_fd(), &mut t as *mut Termios) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(t)
+    }
+
+    pub(in crate::pty) fn set_termios(tty: &File, t: &Termios) -> io::Result<()> {
+        set_termios_fd(tty.as_raw_fd(), t)
+    }
+
+    pub(in crate::pty) fn set_termios_fd(fd: i32, t: &Termios) -> io::Result<()> {
+        // SAFETY: `t` is a valid, initialized `Termios` readable for the call.
+        if unsafe { tcsetattr(fd, TCSANOW, t as *const Termios) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Clears the canonical/echo/signal/translate bits of `t` (a `cfmakeraw`).
+    pub(in crate::pty) fn make_raw(t: &mut Termios) {
+        t.c_iflag &= !(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        t.c_oflag &= !OPOST;
+        t.c_lflag &= !(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    }
+
+    /// Installs `handler` for `SIGWINCH`; returns `false` when unsupported.
+    pub(in crate::pty) fn install_signal_handler(handler: extern "C" fn(i32)) -> bool {
+        // SAFETY: `signal` takes plain integers/function pointers; the handler
+        // only touches one atomic pointer slot (async-signal-safe).
+        let prev = unsafe { signal(SIGWINCH, handler as usize) };
+        prev != usize::MAX
+    }
+
     /// Sends `SIGKILL` to the entire process group led by `pgid` (`pgid > 1`).
     pub(in crate::pty) fn kill_process_group(pgid: u32) {
         const SIGKILL: c_int = 9;
@@ -316,10 +419,43 @@ mod imp {
 
     pub(in crate::pty) fn configure_child_ctty(_cmd: &mut Command) {}
 
+    pub(in crate::pty) fn get_winsize(_tty: &File) -> io::Result<(u16, u16)> {
+        Err(unsupported())
+    }
+
+    pub(in crate::pty) fn raw_fd(file: &File) -> i32 {
+        use std::os::fd::AsRawFd;
+        file.as_raw_fd()
+    }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::pty) struct Termios {
+        _private: (),
+    }
+
+    pub(in crate::pty) fn get_termios(_tty: &File) -> io::Result<Termios> {
+        Err(unsupported())
+    }
+
+    pub(in crate::pty) fn set_termios(_tty: &File, _t: &Termios) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(in crate::pty) fn set_termios_fd(_fd: i32, _t: &Termios) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(in crate::pty) fn make_raw(_t: &mut Termios) {}
+
+    pub(in crate::pty) fn install_signal_handler(_handler: extern "C" fn(i32)) -> bool {
+        false
+    }
+
     pub(in crate::pty) fn kill_process_group(_pgid: u32) {}
 }
 
 pub(super) use imp::{
-    configure_child_ctty, kill_process_group, open_pty_pair, poll_single_fd, poll_timeout_only,
-    read_fd, set_winsize, write_fd,
+    Termios, configure_child_ctty, get_termios, get_winsize, install_signal_handler,
+    kill_process_group, make_raw, open_pty_pair, poll_single_fd, poll_timeout_only, raw_fd,
+    read_fd, set_termios, set_termios_fd, set_winsize, write_fd,
 };

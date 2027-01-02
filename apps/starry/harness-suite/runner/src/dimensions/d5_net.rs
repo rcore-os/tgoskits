@@ -14,8 +14,8 @@ use crate::{
     adapter::manifest::AgentManifest,
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, describe_payload,
+        failure_reply, json_input, padded_payload, stress_kib,
     },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
@@ -64,9 +64,8 @@ impl Dimension for D5Net {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let shell = tool_name(manifest, "shell");
         let server = match LoopbackHttp::start() {
             Ok(server) => server,
             Err(err) => {
@@ -78,10 +77,7 @@ impl Dimension for D5Net {
         };
         let base_url = server.base_url();
         let health_command = format!("curl -fsS --noproxy '*' {base_url}/health");
-        let echo_command = format!(
-            "curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data \
-             '{ECHO_BODY}' {base_url}/echo"
-        );
+        let echo_command = build_echo_command(&base_url, stress_kib());
         // Park the live server so `run` can read its counters after the
         // session; a previous state (if any) is dropped and stops its server.
         *lock(&self.state) = Some(D5State { server, base_url });
@@ -94,6 +90,10 @@ impl Dimension for D5Net {
                 return failure_reply(FAILURE_PREFIX, reason);
             }
 
+            // The result checked here is the only content any later step may
+            // verify: a second lookup could pick a different listing of the
+            // same id than the one this function accepted.
+            let mut checked = None;
             if step == 0 {
                 if !request.tool_results.is_empty() {
                     let reason = format!(
@@ -110,9 +110,12 @@ impl Dimension for D5Net {
             } else {
                 // Round `step` must answer the call emitted in the previous round.
                 let expected = format!("d5-{step}");
-                if let Err(reason) = check_tool_result(request, &expected) {
-                    failure = Some(reason.clone());
-                    return failure_reply(FAILURE_PREFIX, &reason);
+                match check_tool_result(request, &expected) {
+                    Ok(result) => checked = Some(result),
+                    Err(reason) => {
+                        failure = Some(reason.clone());
+                        return failure_reply(FAILURE_PREFIX, &reason);
+                    }
                 }
             }
 
@@ -121,24 +124,30 @@ impl Dimension for D5Net {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-1".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &health_command)]),
                     }])
                 }
                 1 => {
-                    if let Err(reason) = verify_health_output(&request.tool_results[0].content) {
+                    let content = checked
+                        .map(|result| result.content.as_str())
+                        .unwrap_or_default();
+                    if let Err(reason) = verify_health_output(content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-2".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &echo_command)]),
                     }])
                 }
                 2 => {
-                    if let Err(reason) = verify_echo_output(&request.tool_results[0].content) {
+                    let content = checked
+                        .map(|result| result.content.as_str())
+                        .unwrap_or_default();
+                    if let Err(reason) = verify_echo_output(content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
@@ -195,10 +204,13 @@ impl Dimension for D5Net {
                         "expected last X-Harness header `{HARNESS_HEADER}`, got {other:?}"
                     )),
                 }
+                let expected = expected_body();
                 match stats.last_body.as_deref() {
-                    Some(value) if value == ECHO_BODY => {}
+                    Some(value) if value == expected => {}
                     other => problems.push(format!(
-                        "expected last echoed body `{ECHO_BODY}`, got {other:?}"
+                        "expected last echoed body {}, got {}",
+                        describe_payload(&expected),
+                        other.map(describe_payload).unwrap_or_else(|| "None".to_string())
                     )),
                 }
             }
@@ -209,10 +221,10 @@ impl Dimension for D5Net {
                 self.id(),
                 format!(
                     "loopback server at {base_url} recorded {} hits; last X-Harness header `{}`; \
-                     echoed body `{}`; agent printed `{D5_DONE}`",
+                     echoed body {}; agent printed `{D5_DONE}`",
                     hits.unwrap_or_default(),
                     HARNESS_HEADER,
-                    ECHO_BODY
+                    describe_payload(&expected_body())
                 ),
             )
         } else {
@@ -245,6 +257,31 @@ fn verify_echo_output(content: &str) -> Result<(), String> {
             content.trim()
         ))
     }
+}
+
+/// The echo round's shell command. Unstressed, the body rides inline exactly
+/// as always; under the `HARNESS_STRESS_KIB` knob it is generated into a file
+/// first so the body can exceed command-line limits. The assertions are the
+/// same either way (header, echoed body, hit count).
+fn build_echo_command(base_url: &str, kib: usize) -> String {
+    if kib == 0 {
+        return format!(
+            "curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data \
+             '{ECHO_BODY}' {base_url}/echo"
+        );
+    }
+    format!(
+        "printf '{ECHO_BODY}' > d5body && \
+         dd if=/dev/zero bs=1024 count={kib} 2>/dev/null | tr '\\0' x >> d5body && \
+         curl -fsS --noproxy '*' -X POST -H 'X-Harness: {HARNESS_HEADER}' --data-binary \
+         @d5body {base_url}/echo"
+    )
+}
+
+/// The body the echo route must return unchanged: the same padded payload the
+/// command posts (`base` + `kib` KiB of `x`).
+fn expected_body() -> String {
+    padded_payload(ECHO_BODY, stress_kib())
 }
 
 #[cfg(test)]
@@ -286,7 +323,9 @@ mod tests {
             MockReply::Tools(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "d5-1");
-                assert_eq!(calls[0].name, "run_shell");
+                // Scripts emit abstract tool keys; the adapter layer renames
+                // them to the harness's concrete tools on the wire.
+                assert_eq!(calls[0].name, "shell");
                 assert!(
                     calls[0].input_json.contains("curl -fsS --noproxy '*'"),
                     "{}",
@@ -401,5 +440,17 @@ mod tests {
             }
             other => panic!("expected failure text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn echo_command_scales_the_body_through_a_file_under_load() {
+        let plain = build_echo_command("http://b", 0);
+        assert!(plain.contains("--data 'payload'"), "{plain}");
+        assert!(!plain.contains("d5body"), "{plain}");
+
+        let big = build_echo_command("http://b", 4);
+        assert!(big.contains("--data-binary @d5body"), "{big}");
+        assert!(big.contains("count=4"), "{big}");
+        assert!(big.contains("payload"), "{big}");
     }
 }
