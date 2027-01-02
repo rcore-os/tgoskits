@@ -26,7 +26,9 @@ pub fn read_only(args: &[String]) -> bool {
 
 pub fn axbuild_uses_qemu(args: &[String]) -> bool {
     match args {
-        [command, kind, ..] if matches!(command.as_str(), "test" | "ktest" | "app") => kind == "qemu",
+        [command, kind, ..] if matches!(command.as_str(), "test" | "ktest" | "app") => {
+            kind == "qemu"
+        }
         [os, command, rest @ ..] if is_system(os) => {
             command == "qemu"
                 || matches!(command.as_str(), "test" | "app")

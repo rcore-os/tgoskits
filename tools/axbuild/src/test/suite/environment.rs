@@ -1,5 +1,5 @@
 //! Read-only feasibility evidence. Environment values never enter a suite plan.
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;

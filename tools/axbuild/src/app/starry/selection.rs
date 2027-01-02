@@ -100,7 +100,7 @@ pub(super) fn select_qemu(workspace: &Path, args: &ArgsAppQemu) -> anyhow::Resul
             workspace,
             &entries[0],
             arch,
-            run,
+            run.clone(),
         )?]);
     }
     let matching = entries

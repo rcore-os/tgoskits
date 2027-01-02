@@ -53,7 +53,10 @@ struct Selection {
     /// Limit execution to a stable case ID or group prefix (repeatable)
     #[arg(long = "case", value_delimiter = ',')]
     cases: Vec<String>,
-    /// Select only portable main-tier QEMU cases\n    #[arg(long, conflicts_with = "resource")]\n    portable: bool,\n    /// Restrict the suite to one runner/resource class
+    /// Select only portable main-tier QEMU cases
+    #[arg(long, conflicts_with = "resource")]
+    portable: bool,
+    /// Restrict the suite to one runner/resource class
     #[arg(long)]
     resource: Option<String>,
     #[arg(long, default_value = "main", value_parser = ["main", "nightly", "manual"])]
