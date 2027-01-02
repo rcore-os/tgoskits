@@ -46,6 +46,7 @@ impl PreparedFileWrite {
             // this write can grow the file over the bytes it left.
             finish_pending_truncate(device, fs, number)?;
             inode = fs.get_inode_by_num(device, number)?;
+            zero_tail_before_gap(device, fs, number, &mut inode, bytes.start)?;
         }
         let unwritten =
             if extent_write_needs_preparation(device, fs, number, &mut inode, start, last)? {

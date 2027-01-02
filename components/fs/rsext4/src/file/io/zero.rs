@@ -79,7 +79,7 @@ fn zero_mapped_inode_block_slice<B: BlockIo>(
 /// credits for the next handle and so writes back no cached data first; the
 /// preflush of that commit then holds the zeros, as Linux orders the data of
 /// an ordered-mode inode before its commit.
-pub(super) fn zero_mapped_inode_tail<B: BlockIo>(
+pub(in crate::file) fn zero_mapped_inode_tail<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,

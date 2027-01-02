@@ -27,3 +27,4 @@ pub(crate) use resize::{
     finish_pending_truncate, recover_linked_truncate_inode, truncate_inode_for_reap,
 };
 pub use shift::{collapse_range_inode, insert_range_inode};
+pub(super) use zero::zero_mapped_inode_tail;

@@ -54,6 +54,7 @@ pub fn write_inode_data<B: BlockIo>(
         // write, so an unfinished shrink must zero or unmap them first.
         finish_pending_truncate(device, fs, inode_num)?;
         inode = fs.get_inode_by_num(device, inode_num)?;
+        zero_tail_before_gap(device, fs, inode_num, &mut inode, offset)?;
     }
 
     let old_size = inode.size();
@@ -137,5 +138,25 @@ pub fn write_inode_data<B: BlockIo>(
         Ext4InodeMetadataUpdate::write_access(),
     )?;
 
+    Ok(())
+}
+
+/// Zeroes the bytes past the end of the file in its last block, for a write
+/// that starts past the end and so exposes them in the gap before it.
+///
+/// They are not always zero: a write in place puts its bytes on the device
+/// before the commit of its larger size, and a power loss between the two
+/// drops only the size.
+fn zero_tail_before_gap<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    number: InodeNumber,
+    inode: &mut Ext4Inode,
+    offset: u64,
+) -> Ext4Result<()> {
+    let size = inode.size();
+    if offset > size {
+        io::zero_mapped_inode_tail(device, fs, number, inode, size)?;
+    }
     Ok(())
 }
