@@ -15,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub fn read_only(args: &[String]) -> bool {
-    matches!(args, [test, action, ..] if test == "test" && matches!(action.as_str(), "check" | "help"))
-        || matches!(args, [os, test, action, ..] if is_system(os) && test == "test" && action == "help")
+    matches!(args, [test, action, ..] if matches!(test.as_str(), "test" | "app" | "ci") && matches!(action.as_str(), "check" | "help"))
+        || matches!(args, [os, test, action, ..] if is_system(os) && matches!(test.as_str(), "test" | "app") && action == "help")
         || args.first().is_some_and(|arg| arg == "help")
         || args
             .iter()
@@ -26,7 +26,7 @@ pub fn read_only(args: &[String]) -> bool {
 
 pub fn axbuild_uses_qemu(args: &[String]) -> bool {
     match args {
-        [command, kind, ..] if matches!(command.as_str(), "test" | "ktest") => kind == "qemu",
+        [command, kind, ..] if matches!(command.as_str(), "test" | "ktest" | "app") => kind == "qemu",
         [os, command, rest @ ..] if is_system(os) => {
             command == "qemu"
                 || matches!(command.as_str(), "test" | "app")
@@ -57,7 +57,7 @@ pub fn selected(args: &[String]) -> bool {
             })
         }
         Some("benchmark") => crate::benchmark::should_record(args),
-        Some("test" | "clippy" | "ktest" | "cross-test" | "verify") => true,
+        Some("app" | "test" | "clippy" | "ktest" | "cross-test" | "verify") => true,
         _ => false,
     }
 }
@@ -223,6 +223,11 @@ mod tests {
             ("test", false, false),
             ("test --since qemu", false, false),
             ("test check", true, false),
+            ("app check", true, false),
+            ("ci check", true, false),
+            ("app qemu --os starry --arch x86_64 --app git", false, true),
+            ("app qemu --os axvisor --arch aarch64 --plan", true, true),
+            ("app board --os starry --board lab --app qemu", false, false),
             (
                 "test qemu --os starry --arch riscv64 --case qemu/a,qemu/b --case qemu/c",
                 false,

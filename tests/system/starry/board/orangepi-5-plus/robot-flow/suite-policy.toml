@@ -1,2 +1,7 @@
 [defaults]
 resource = "robot-virtual"
+
+[target.orangepi-5-plus]
+inputs = [
+    "../../../../../../apps/starry/aka-rk3588/tests",
+]

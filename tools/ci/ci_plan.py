@@ -367,13 +367,13 @@ def _select_starry_apps(
     templates = {}
     for row in rows:
         command = shlex.split(row["command"])
-        if command[:5] == ["cargo", "xtask", "starry", "app", "qemu"] and "--all" in command:
+        if command[:6] == ["cargo", "xtask", "app", "qemu", "--os", "starry"] and "--all" in command:
             templates[command[command.index("--arch") + 1]] = row
     unknown = set(arches) - templates.keys()
     if unknown:
         raise PlanError(f"Unknown Starry app architectures: {sorted(unknown)}")
     selected_arches = arches or tuple(templates)
-    nixos_rows = [row for row in rows if "starry app qemu -t nixos " in row["command"]]
+    nixos_rows = [row for row in rows if "app qemu --os starry --app nixos " in row["command"]]
     if not apps:
         return [
             row for row in rows
@@ -396,11 +396,9 @@ def _select_starry_apps(
         case = app_root / app
         if not case.is_dir() or not case.resolve().is_relative_to(app_root.resolve()):
             raise PlanError(f"Unknown Starry app: {app}")
-        configs = list(case.glob("qemu-*.toml"))
-        default_config = (case / "prebuild.sh").is_file() and not configs and not (
-            (case / "init.sh").is_file() and list(case.glob("board-*.toml"))
-        )
-        supported = [arch for arch in selected_arches if default_config or (case / f"qemu-{arch}.toml").is_file()]
+        # Manual matrix expansion only intersects declared targets. Eligibility,
+        # capabilities and preparation are resolved once by the app runner.
+        supported = [arch for arch in selected_arches if (case / f"qemu-{arch}.toml").is_file()]
         if not supported or (arches and len(supported) != len(selected_arches)):
             raise PlanError(f"Starry app {app!r} does not support the selected architectures: {list(selected_arches)}")
         for arch in supported:
@@ -408,7 +406,7 @@ def _select_starry_apps(
             row.update(
                 id=f"{row['id']}-app-{index}",
                 name=f"QEMU {arch} · {app}",
-                command=shlex.join(["cargo", "xtask", "starry", "app", "qemu", "-t", app, "--arch", arch]),
+                command=shlex.join(["cargo", "xtask", "app", "qemu", "--os", "starry", "--app", app, "--arch", arch]),
             )
             selected.append(row)
     # Full Clippy remains an explicit, independent manual option.

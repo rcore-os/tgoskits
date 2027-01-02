@@ -1,0 +1,9 @@
+[target.aarch64]
+inputs = [
+    "../../../../../../apps/arceos/warm_target",
+]
+
+[target.riscv64]
+inputs = [
+    "../../../../../../apps/arceos/warm_target",
+]

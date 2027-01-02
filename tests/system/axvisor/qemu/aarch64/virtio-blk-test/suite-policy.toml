@@ -1,0 +1,5 @@
+[target.aarch64]
+inputs = [
+    "../../../../../../apps/arceos/virtio-blk-test",
+    "../../../../../../apps/arceos/build-aarch64-virtio-blk-test.toml",
+]

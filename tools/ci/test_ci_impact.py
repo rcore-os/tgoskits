@@ -250,18 +250,24 @@ class CiImpactTests(unittest.TestCase):
                 self.assertEqual(impact.targets, ())
 
     def test_ci_owned_app_inputs_select_declared_target(self) -> None:
-        synthetic_inputs = ((Path("apps/arceos/synthetic-guest"), "axvisor:qemu:aarch64"),)
-        with mock.patch.object(ci_impact, "CI_OWNED_APP_INPUTS", synthetic_inputs):
-            impact = ci_impact.analyze_changed_paths(
-                self.workspace_root,
-                [Path("apps/arceos/synthetic-guest/src/main.rs")],
-                self.metadata_by_arch,
+        guest = "apps/arceos/synthetic-guest"
+        path = Path(guest) / "src/main.rs"
+        for os_name, arch in (("axvisor", "aarch64"), ("arceos", "riscv64")):
+            owner = self.workspace_root / f"tests/system/{os_name}/qemu/peer"
+            owner.mkdir(parents=True)
+            (owner / "suite-policy.toml").write_text(
+                f'[target.{arch}]\ninputs = ["../../../../../{guest}"]\n'
             )
 
-        self.assertFalse(impact.full)
+        impact = ci_impact.analyze_changed_paths(
+            self.workspace_root, [path], self.metadata_by_arch
+        )
+        self.assertFalse(impact.full, impact.reason)
         self.assertEqual(impact.ignored_apps, ())
-        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
-        self.assertEqual(impact.targets, ("axvisor:aarch64",))
+        self.assertEqual(
+            impact.input_selections, ("arceos:qemu:riscv64", "axvisor:qemu:aarch64")
+        )
+        self.assertEqual(impact.targets, ("arceos:riscv64", "axvisor:aarch64"))
 
     def test_extra_device_inputs_keep_package_and_add_declared_selection(
         self,

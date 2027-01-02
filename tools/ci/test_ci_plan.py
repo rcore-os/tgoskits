@@ -86,19 +86,19 @@ group = "Starry Apps"
 id = "smoke-x"
 name = "X smoke"
 cache_key = "fixture-x"
-command = "cargo xtask starry app qemu --all --arch x86_64"
+command = "cargo xtask app qemu --os starry --all --arch x86_64"
 
 [[check]]
 id = "smoke-a"
 name = "A smoke"
 cache_key = "fixture-a"
-command = "cargo xtask starry app qemu --all --arch aarch64"
+command = "cargo xtask app qemu --os starry --all --arch aarch64"
 
 [[check]]
 id = "nix-host"
 name = "Nix host"
 runner = "ubuntu-host"
-command = "cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix"
+command = "cargo xtask app qemu --os starry --app nixos --arch x86_64 --cap nix"
 
 [[check]]
 id = "full-lint"
@@ -112,6 +112,9 @@ command = "cargo xtask clippy --all"
                 case.mkdir(parents=True)
                 for arch in arches:
                     (case / f"qemu-{arch}.toml").write_text("args = []\n")
+            helper = root / "apps/starry/alpha/c"
+            helper.mkdir()
+            (helper / "prebuild.sh").touch()
             manual = ci_plan.PlanContext(
                 repository="example/project", repository_owner="example",
                 event_name="workflow_dispatch",
@@ -129,7 +132,7 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(len({row["id"] for row in selected}), 2)
                 for row, template in zip(selected, original[:2]):
                     arch = template["command"].split()[-1]
-                    self.assertEqual(row["command"], f"cargo xtask starry app qemu -t alpha --arch {arch}")
+                    self.assertEqual(row["command"], f"cargo xtask app qemu --os starry --app alpha --arch {arch}")
                     self.assertEqual(
                         {k: v for k, v in row.items() if k not in {"id", "name", "command"}},
                         {k: v for k, v in template.items() if k not in {"id", "name", "command"}},
@@ -143,7 +146,7 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(rows(lint, apps=("alpha",))[-1]["command"], "cargo xtask clippy --all")
                 for apps, arches in (
                     (("missing",), ()), (("../alpha",), ()), (("alpha;true",), ()),
-                    (("tools",), ()), (("tools/beta",), ("aarch64",)),
+                    (("tools",), ()), (("alpha/c",), ()), (("tools/beta",), ("aarch64",)),
                     (("alpha",), ("unknown",)), (("nixos",), ("aarch64",)),
                 ):
                     with self.subTest(apps=apps, arches=arches), self.assertRaises(ci_plan.PlanError):
@@ -197,7 +200,7 @@ command = "cargo xtask clippy --all"
                 self.assertFalse(any(row["performance_report"] for row in rows))
                 self.assertTrue(all(row["group"] == "AxVisor" for row in rows))
                 system = [row for row in rows if row["command"].startswith("cargo xtask test ")]
-                apps = [row for row in rows if row["command"].startswith("cargo xtask axvisor app ")]
+                apps = [row for row in rows if row["command"].startswith("cargo xtask app qemu --os axvisor ")]
                 self.assertTrue(system)
                 self.assertTrue(apps)
                 self.assertEqual(len(rows), len(system) + len(apps))
@@ -724,6 +727,12 @@ upload_xtask_bin_artifact = true
                 "--output-file", str(output), "--summary-file", str(root / "summary"),
             ]
 
+            owner = root / "tests/system/starry/qemu/consumer"
+            owner.mkdir(parents=True)
+            (owner / "suite-policy.toml").write_text(
+                '[target.aarch64]\ninputs = ["../../../../../apps/managed"]\n'
+            )
+
             def run(paths: list[Path]) -> tuple[int, str]:
                 output.unlink(missing_ok=True)
                 stderr = io.StringIO()
@@ -733,10 +742,6 @@ upload_xtask_bin_artifact = true
                     patch.object(sys, "argv", argv),
                     patch("ci_impact.changed_paths_since", return_value=paths),
                     patch("ci_impact.load_metadata_by_arch", return_value=graphs),
-                    patch(
-                        "ci_impact.CI_OWNED_APP_INPUTS",
-                        ((Path("apps/managed"), "starry:qemu:aarch64"),),
-                    ),
                     patch.object(subprocess, "run", side_effect=run_with_fixture_metadata),
                     contextlib.redirect_stderr(stderr),
                 ):
@@ -793,16 +798,16 @@ upload_xtask_bin_artifact = true
             reason="fixture",
             changed_paths=("components/shared/src/lib.rs",),
         )
-        whitelist = analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT, [Path("tools/ci/std_crates.csv")], {}
+        global_tool = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path("tools/axbuild/src/test/std.rs")], {}
         )
-        self.assertTrue(whitelist.full)
+        self.assertTrue(global_tool.full)
 
         reference = None
         for event, git_ref, impact, uses_since in (
             ("pull_request", "refs/pull/1/merge", incremental, True),
             ("push", "refs/heads/topic", incremental, True),
-            ("push", "refs/heads/topic", whitelist, False),
+            ("push", "refs/heads/topic", global_tool, False),
             ("push", "refs/heads/dev", incremental, False),
             ("push", "refs/heads/main", incremental, False),
             ("push", "refs/tags/v1", incremental, False),

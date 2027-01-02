@@ -13,7 +13,7 @@ impact_targets = ["axvisor:aarch64"]
 impact_paths = ["apps/axvisor/normal/qemu-timer-stress/aarch64-linux-timer-stress-v2.toml"]
 name = "QEMU aarch64 · GICv2 timer stress"
 timeout_minutes = 30
-command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress-v2/gicv2-timer-stress"
+command = "cargo xtask app qemu --os axvisor --arch aarch64 --app qemu-timer-stress-v2/gicv2-timer-stress"
 
 [[check.suite]]
 kind = "axvisor-app-qemu"
@@ -25,7 +25,7 @@ id = "test-axvisor-aarch64-qemu-gicv3-timer-stress"
 impact_targets = ["axvisor:aarch64"]
 name = "QEMU aarch64 · GICv3 timer stress"
 timeout_minutes = 30
-command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress/gicv3-timer-stress"
+command = "cargo xtask app qemu --os axvisor --arch aarch64 --app qemu-timer-stress/gicv3-timer-stress"
 
 [[check.suite]]
 kind = "axvisor-app-qemu"

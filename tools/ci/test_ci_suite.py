@@ -423,7 +423,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
             root = Path(directory)
             app = Path("apps/axvisor/normal/demo/timers")
             (root / app).mkdir(parents=True)
-            command = "cargo xtask axvisor app qemu --arch aarch64 -t demo/timers"
+            command = "cargo xtask app qemu --os axvisor --arch aarch64 --app demo/timers"
             check = {
                 "id": "nightly-demo",
                 "name": "QEMU demo · timer stress",

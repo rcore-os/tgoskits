@@ -3,11 +3,13 @@
 import json
 import re
 import subprocess
+import tomllib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ci_images import IMAGES
 from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
 
 ARCH_TARGETS = {
@@ -29,7 +31,7 @@ FULL_PATHS = {
     Path("rust-toolchain"),
     Path("rust-toolchain.toml"),
     Path("drivers/net/aic8800/firmware.sha256"),
-    Path("apps/starry/hdl-lang/setup-hdl-toolchain.sh"),
+    *(Path(path) for _, files in IMAGES.values() for path in files if path.startswith("apps/")),
 }
 SOFT_GLOBAL_PATHS = {Path("Cargo.lock")}
 FULL_PREFIXES = (
@@ -60,25 +62,7 @@ TEST_SUITE_PATHS = (
     (Path("tests/benchmarks/starry"), "starry"),
 )
 BOARD_ROOT = Path("platforms/axplat-dyn/boards")
-CI_OWNED_APP_INPUTS = (
-    (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/build-aarch64-virtio-blk-test.toml"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/virtio-net-peer"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/build-aarch64-virtio-net-peer.toml"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/pci-memory-test"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem_publisher"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivshmem_subscriber"), "axvisor:qemu:aarch64"),
-    # These heterogeneous peer sources feed the managed mix image bundle. A
-    # source change selects the QEMU check, but the runtime uses the release.
-    (Path("apps/common/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/warm_target"), "arceos:qemu:aarch64"),
-    (Path("apps/arceos/warm_target"), "arceos:qemu:riscv64"),
-    (Path("apps/starry/aka-rk3588/tests"), "starry:board:orangepi-5-plus"),
-)
+AppInputs = tuple[tuple[Path, str], ...]
 
 # These Starry device adapters and the shared transport crate feed the mixed
 # QEMU guests. Their other Cargo consumers also need normal package routing.
@@ -178,8 +162,9 @@ def analyze_pull_request(
         changed_paths = changed_paths_since(workspace_root, since_ref)
         if not changed_paths:
             return CiImpact.full_selection("the pull request diff is empty")
+        app_inputs = _suite_app_inputs(workspace_root, changed_paths)
         ignored_markdown, ignored_apps, relevant = _partition_ignored(
-            changed_paths, ci_package_roots
+            changed_paths, ci_package_roots, app_inputs
         )
         if not relevant:
             return CiImpact(
@@ -208,7 +193,7 @@ def analyze_pull_request(
         metadata_by_arch = (
             {}
             if all(
-                _is_known_input_path(path)
+                _is_known_input_path(path, app_inputs)
                 and not _is_declared_package_path(path, ci_package_roots)
                 for path in impact_paths
             )
@@ -365,8 +350,12 @@ def analyze_changed_paths(
     """Classify already-resolved changed paths using target-specific metadata."""
     workspace_root = workspace_root.resolve()
     paths = sorted({_normalize_relative_path(path) for path in changed_paths})
+    try:
+        app_inputs = _suite_app_inputs(workspace_root, paths)
+    except (OSError, ImpactError) as error:
+        return CiImpact.full_selection(f"cannot resolve suite inputs: {error}", paths)
     ignored_markdown, ignored_apps, relevant_paths = _partition_ignored(
-        paths, ci_package_roots
+        paths, ci_package_roots, app_inputs
     )
     soft_global_inputs, impact_paths = _partition_soft_global_inputs(relevant_paths)
 
@@ -404,7 +393,7 @@ def analyze_changed_paths(
                 test_suite_paths.add(path.as_posix())
                 known_input = True
             else:
-                known_inputs = _known_input_selections(path)
+                known_inputs = _known_input_selections(path, app_inputs)
                 input_selections.update(known_inputs)
                 known_input = bool(known_inputs)
             # Explicit package dependencies also apply to files already
@@ -520,12 +509,47 @@ def render_summary(
     return "\n".join(lines)
 
 
+def _suite_app_inputs(workspace_root: Path, paths: Iterable[Path]) -> AppInputs:
+    """Index external dependencies, not cases. xtask owns precise selection."""
+    if not any(_is_prefix(path, IGNORED_APP_PREFIX) for path in paths):
+        return ()
+    root = workspace_root.resolve()
+    edges = set()
+    for os_name, directory in SYSTEM_SUITE_ROOTS.items():
+        for env in ("qemu", "board"):
+            for policy in (root / directory / env).rglob("suite-policy.toml"):
+                for target, dependency in _policy_inputs(root, policy):
+                    if _is_prefix(dependency, IGNORED_APP_PREFIX):
+                        route = f"{os_name}:{env}:{target}" if target else f"{os_name}:all"
+                        edges.add((dependency, route))
+    return tuple(sorted(edges))
+
+
+def _policy_inputs(root: Path, policy: Path) -> Iterable[tuple[str, Path]]:
+    # No target on a shared rule: conservatively select the whole OS. Resolve
+    # relative to the declaring policy even when the changed file was deleted.
+    try:
+        with policy.open("rb") as source:
+            doc = tomllib.load(source)
+        rules = [("", doc.get("defaults", {})), *doc.get("target", {}).items()]
+        for target, rule in rules:
+            inputs = rule.get("inputs", [])
+            if not isinstance(inputs, list):
+                raise ValueError("expected an array of inputs")
+            for item in inputs:
+                if not isinstance(item, str) or Path(item).is_absolute():
+                    raise ValueError("expected a relative input")
+                yield target, (policy.parent / item).resolve().relative_to(root)
+    except (ValueError, AttributeError, RuntimeError) as error:
+        raise ImpactError(f"{policy}: invalid suite inputs: {error}") from error
+
+
 def _partition_ignored(
-    changed_paths: Iterable[Path], ci_package_roots: tuple[Path, ...]
+    changed_paths: Iterable[Path], ci_package_roots: tuple[Path, ...], app_inputs: AppInputs
 ) -> tuple[set[str], set[str], list[Path]]:
     owned_app_roots = (
         *(root for root in ci_package_roots if _is_prefix(root, IGNORED_APP_PREFIX)),
-        *(prefix for prefix, _ in CI_OWNED_APP_INPUTS),
+        *(prefix for prefix, _ in app_inputs),
         *(prefix for prefix, _ in TEST_SUITE_PATHS),
     )
     ignored_markdown = set()
@@ -772,10 +796,10 @@ def _package_axtest_arches(package: dict) -> set[str]:
     return supported_arches
 
 
-def _is_known_input_path(path: Path) -> bool:
+def _is_known_input_path(path: Path, app_inputs: AppInputs) -> bool:
     return (
         test_suite_os(path) is not None
-        or bool(_known_input_selections(path))
+        or bool(_known_input_selections(path, app_inputs))
     )
 
 
@@ -790,16 +814,14 @@ def test_suite_os(path: Path) -> str | None:
     return None
 
 
-def _known_input_selections(path: Path) -> set[str]:
+def _known_input_selections(path: Path, app_inputs: AppInputs) -> set[str]:
     if _is_prefix(path, Path("tools/containers/starry")):
         arches = {path.stem} if path.stem in ARCH_TARGETS else ARCH_TARGETS
         return {f"starry:qemu:{arch}" for arch in arches}
 
-    app_inputs = {
-        selection for prefix, selection in CI_OWNED_APP_INPUTS if _is_prefix(path, prefix)
-    }
-    if app_inputs:
-        return app_inputs
+    owners = {route for prefix, route in app_inputs if _is_prefix(path, prefix)}
+    if owners:
+        return owners
 
     if not path.is_relative_to(BOARD_ROOT):
         return set()
