@@ -970,7 +970,7 @@ fn update_times(
 ) -> StarryResult<()> {
     let path = path
         .nullable()
-        .map(|path| vm_load_string(current, path))
+        .map(|path| vm_load_path_string(current, path))
         .transpose()?;
     let cred = current.as_thread().cred();
     let loc = resolve_at(dirfd, path.as_deref(), flags, &cred)?
@@ -1019,40 +1019,83 @@ pub fn sys_utime(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn timeval_to_file_time(tv: linux_raw_sys::general::timeval) -> StarryResult<FileTime> {
+    if !(0..1_000_000).contains(&tv.tv_usec) {
+        return Err(StarryError::InvalidInput);
+    }
+    FileTime::new(tv.tv_sec, (tv.tv_usec as u32) * 1_000).ok_or(StarryError::InvalidInput)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn load_timeval_pair(
+    current: &UserTaskRef,
+    times: *const [linux_raw_sys::general::timeval; 2],
+) -> StarryResult<(TimeUpdate, TimeUpdate, bool)> {
+    let write_permission_suffices = times.is_null();
+    if let Some(times) = times.nullable() {
+        // SAFETY: `timeval` is #[repr(C)] with only integer fields;
+        // any bit pattern is a valid value.
+        let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
+        Ok((
+            TimeUpdate::Set(timeval_to_file_time(atime)?),
+            TimeUpdate::Set(timeval_to_file_time(mtime)?),
+            write_permission_suffices,
+        ))
+    } else {
+        Ok((TimeUpdate::Now, TimeUpdate::Now, write_permission_suffices))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn do_futimesat(
+    current: &UserTaskRef,
+    dirfd: i32,
+    path: *const c_char,
+    times: *const [linux_raw_sys::general::timeval; 2],
+) -> StarryResult<isize> {
+    let (atime, mtime, write_permission_suffices) = load_timeval_pair(current, times)?;
+    let flags = if path.is_null() {
+        if dirfd == AT_FDCWD {
+            return Err(StarryError::BadAddress);
+        }
+        AT_EMPTY_PATH
+    } else {
+        0
+    };
+    update_times(
+        current,
+        dirfd,
+        path,
+        atime,
+        mtime,
+        flags,
+        write_permission_suffices,
+    )?;
+    Ok(0)
+}
+
+/// Implements `utimes(2)` on x86_64.
+#[cfg(target_arch = "x86_64")]
 pub fn sys_utimes(
     current: &UserTaskRef,
     path: *const c_char,
     times: *const [linux_raw_sys::general::timeval; 2],
 ) -> StarryResult<isize> {
-    fn timeval_to_file_time(tv: linux_raw_sys::general::timeval) -> StarryResult<FileTime> {
-        if !(0..1_000_000).contains(&tv.tv_usec) {
-            return Err(StarryError::InvalidInput);
-        }
-        FileTime::new(tv.tv_sec, (tv.tv_usec as u32) * 1_000).ok_or(StarryError::InvalidInput)
-    }
+    do_futimesat(current, AT_FDCWD, path, times)
+}
 
-    let write_permission_suffices = times.is_null();
-    let (atime, mtime) = if let Some(times) = times.nullable() {
-        // SAFETY: `timeval` is #[repr(C)] with only integer fields;
-        // any bit pattern is a valid value.
-        let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
-        (
-            TimeUpdate::Set(timeval_to_file_time(atime)?),
-            TimeUpdate::Set(timeval_to_file_time(mtime)?),
-        )
-    } else {
-        (TimeUpdate::Now, TimeUpdate::Now)
-    };
-    update_times(
-        current,
-        AT_FDCWD,
-        path,
-        atime,
-        mtime,
-        0,
-        write_permission_suffices,
-    )?;
-    Ok(0)
+/// Implements `futimesat(2)` on x86_64: sets access and modification times
+/// for `path` relative to `dirfd`. A null `path` updates `dirfd` itself via
+/// `AT_EMPTY_PATH` only when `dirfd` is not `AT_FDCWD`; a null `path` with
+/// `AT_FDCWD` returns `EFAULT`.
+#[cfg(target_arch = "x86_64")]
+pub fn sys_futimesat(
+    current: &UserTaskRef,
+    dirfd: i32,
+    path: *const c_char,
+    times: *const [linux_raw_sys::general::timeval; 2],
+) -> StarryResult<isize> {
+    do_futimesat(current, dirfd, path, times)
 }
 
 pub fn sys_utimensat(
