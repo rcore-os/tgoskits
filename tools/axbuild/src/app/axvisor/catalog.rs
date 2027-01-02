@@ -262,8 +262,7 @@ fn plan_guest_inputs(
     } else {
         bundle::ResourceInputs::default()
     };
-    let config = load_config_input::<AxvisorConfig>(root, Some(build), None)?.config;
-    config.validate()?;
+    let mut config = load_config_input::<AxvisorConfig>(root, Some(build), None)?.config;
     if entry.env == "qemu" {
         let (_, target) = resolve_axvisor_arch_and_target(Some(entry.target.clone()), None)?;
         ensure!(
@@ -275,7 +274,11 @@ fn plan_guest_inputs(
             "{} does not build for `{target}`",
             build.display()
         );
+        config.common.target = Some(target);
     }
+    config
+        .validate()
+        .with_context(|| format!("invalid AxVisor build {}", build.display()))?;
     let guests_generated =
         if let Some(preparation) = guest_build::describe_app_preparation(root, &entry.run)? {
             entry.inputs.push(preparation.manifest.clone());

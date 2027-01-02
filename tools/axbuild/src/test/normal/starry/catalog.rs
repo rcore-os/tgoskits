@@ -358,7 +358,7 @@ option = 'default'
             .unwrap();
             fs::write(
                 dir.join("suite-policy.toml"),
-                format!("[member.{id}]\\n{requirements}"),
+                format!("[member.{id}]\n{requirements}"),
             )
             .unwrap();
         }

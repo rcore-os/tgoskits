@@ -467,16 +467,16 @@ mod tests {
         )?;
         fs::write(
             dir.join("suite-policy.toml"),
-            "[defaults]\\nresource = 'lab'\\n[member.first]\\noptional_env = \
-             ['WIRELESS']\\nshared_boot_selectors = ['fixture']",
+            "[defaults]\nresource = 'lab'\n[member.first]\noptional_env = \
+             ['WIRELESS']\nshared_boot_selectors = ['fixture']",
         )?;
         for id in ["first", "first/added"] {
             let case = dir.join(id);
             fs::create_dir(&case)?;
             fs::write(
                 case.join("board-fixture.toml"),
-                "board_type = 'fixture'\\n[[shell_check_steps]]\\nshell_cmd = \
-                 'check'\\nsuccess_regex = ['OK']",
+                "board_type = 'fixture'\n[[shell_check_steps]]\nshell_cmd = \
+                 'check'\nsuccess_regex = ['OK']",
             )?;
         }
 
@@ -584,20 +584,20 @@ mod tests {
         for (name, content, rule) in [
             (
                 "ordinary",
-                "args = ['-accel', 'tcg']\\nsuccess_regex = ['OK']",
+                "args = ['-accel', 'tcg']\nsuccess_regex = ['OK']",
                 "",
             ),
             (
                 "host",
-                "args = ['-machine=q35,accel=kvm']\\nsuccess_regex = ['OK']",
+                "args = ['-machine=q35,accel=kvm']\nsuccess_regex = ['OK']",
                 "",
             ),
             (
                 "protected",
                 "success_regex = ['OK']",
-                "[defaults]\\nrequired_env = ['CREDENTIAL']",
+                "[defaults]\nrequired_env = ['CREDENTIAL']",
             ),
-            ("manual", "standalone = true\\nsuccess_regex = ['OK']", ""),
+            ("manual", "standalone = true\nsuccess_regex = ['OK']", ""),
             ("unverified", "timeout = 1", ""),
         ] {
             let leaf = dir.join(name);
