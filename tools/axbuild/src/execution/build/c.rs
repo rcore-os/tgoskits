@@ -25,6 +25,29 @@ pub(crate) fn prepare_host_assets(
     target: &str,
     run_dir: &Path,
 ) -> anyhow::Result<Option<PathBuf>> {
+    let Some(script) = host_asset_hook(pipeline, case)? else {
+        return Ok(None);
+    };
+    let source = script
+        .parent()
+        .context("host asset script has no directory")?;
+    let assets = std::path::absolute(run_dir.join("host-assets"))?;
+    fs::create_dir(&assets).with_context(|| format!("failed to create {}", assets.display()))?;
+    Command::new("sh")
+        .arg("./prepare-host.sh")
+        .current_dir(source)
+        .env("AX_ARCH", arch)
+        .env("AX_TARGET", target)
+        .env("AXBUILD_HOST_ASSETS", &assets)
+        .exec()
+        .with_context(|| format!("failed to run {} for {target}", script.display()))?;
+    Ok(Some(assets))
+}
+
+pub(crate) fn host_asset_hook(
+    pipeline: case_assets::CasePipeline,
+    case: &TestQemuCase,
+) -> anyhow::Result<Option<PathBuf>> {
     use case_assets::CasePipeline;
 
     let source = match pipeline {
@@ -46,17 +69,7 @@ pub(crate) fn prepare_host_assets(
         ),
     }
 
-    let assets = std::path::absolute(run_dir.join("host-assets"))?;
-    fs::create_dir(&assets).with_context(|| format!("failed to create {}", assets.display()))?;
-    Command::new("sh")
-        .arg("./prepare-host.sh")
-        .current_dir(source)
-        .env("AX_ARCH", arch)
-        .env("AX_TARGET", target)
-        .env("AXBUILD_HOST_ASSETS", &assets)
-        .exec()
-        .with_context(|| format!("failed to run {} for {target}", script.display()))?;
-    Ok(Some(assets))
+    Ok(Some(script))
 }
 
 /// Returns the optional prebuild script path for a C-based QEMU case.
@@ -64,7 +77,7 @@ pub(crate) fn case_prebuild_script_path(case: &TestQemuCase) -> PathBuf {
     case_c_source_dir(case).join(CASE_PREBUILD_SCRIPT_NAME)
 }
 
-pub(super) fn grouped_c_subcase_prebuild_script_path(subcase: &TestQemuSubcase) -> PathBuf {
+pub(crate) fn grouped_c_subcase_prebuild_script_path(subcase: &TestQemuSubcase) -> PathBuf {
     grouped_c_subcase_source_dir(subcase).join(CASE_PREBUILD_SCRIPT_NAME)
 }
 

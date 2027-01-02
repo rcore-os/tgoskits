@@ -1,0 +1,3 @@
+automatic = false
+inputs = ["flake.nix", "flake.lock", "configuration.nix"]
+requires = ["nix"]
