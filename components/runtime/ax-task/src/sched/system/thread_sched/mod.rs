@@ -74,6 +74,36 @@ impl ThreadSchedCell {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(id: ThreadId) -> Result<Self, TaskError> {
+        use crate::sched::{FairMode, Nice};
+
+        let policy = SchedulePolicy::fair(Nice::ZERO, FairMode::Normal);
+        let deadline = DeadlineServer::unbound()?;
+        let entity =
+            SchedulingEntity::new_with_deadline_server(policy, 700_000, 0, deadline.clone());
+        let mut affinity = CpuSet::empty(1);
+        assert!(affinity.insert(CpuId::new(0)));
+        Self::new(
+            id,
+            ThreadSchedInit {
+                policy: ThreadPolicyInit { policy, entity },
+                placement: ThreadPlacementInit {
+                    initial_cpu: CpuId::new(0),
+                    affinity: Arc::new(affinity),
+                },
+                deadline: ThreadDeadlineInit {
+                    server: deadline,
+                    reservation_scaled: 0,
+                },
+                runtime: ThreadRuntimeInit {
+                    context: ExecutionContextHandle::NONE,
+                    address_space: AddressSpaceHandle::NONE,
+                },
+            },
+        )
+    }
+
     pub(crate) const fn id(&self) -> ThreadId {
         self.id
     }
