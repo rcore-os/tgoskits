@@ -30,7 +30,16 @@ pub(crate) async fn execute_entry(
     match entry.env.as_str() {
         "qemu" => {
             anyhow::ensure!(!linux_stage, "--linux-stage requires a board app");
-            starry.app_qemu(entry, &app::ArgsAppQemu::default()).await
+            let args = app::ArgsAppQemu {
+                test_case: Some(entry.id.clone()),
+                arch: Some(entry.target.clone()),
+                caps: caps.to_vec(),
+                ..Default::default()
+            };
+            if entry.id == "nixos" {
+                return starry.app_qemu_run(args).await;
+            }
+            starry.app_qemu(entry, &args).await
         }
         "board" => {
             let args = app::ArgsAppBoard {

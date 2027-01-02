@@ -60,8 +60,8 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
 }
 
 /// Validate all admitted std test packages without running tests.
-pub(crate) fn check_std_catalog() -> anyhow::Result<()> {
-    let manifest = crate::context::workspace_manifest_path()?;
+pub(crate) fn check_std_catalog(root: &Path) -> anyhow::Result<()> {
+    let manifest = root.join("Cargo.toml");
     let metadata = crate::context::workspace_metadata_root_manifest(&manifest)
         .context("failed to load cargo metadata")?;
     load_std_catalog(&metadata)?;

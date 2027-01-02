@@ -19,7 +19,8 @@ mod test;
 mod tools;
 
 pub(crate) use cli::{ClippyArgs, SyncLintArgs};
-pub use cli::{command, run, run_from};
+pub use cli::{command, run, run_from, run_with_systems};
+pub use test::suite::{SuiteRecord, check_test_catalog};
 
 /// Validate application configurations and declared inputs relative to an explicit workspace root.
 /// This check does not build, prepare assets, start QEMU, or contact a board service.
@@ -41,5 +42,3 @@ pub fn input_schema(kind: &str) -> anyhow::Result<serde_json::Value> {
 }
 
 mod progress;
-
-pub use test::suite::{SuiteRecord, check_test_catalog};

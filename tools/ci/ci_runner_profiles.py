@@ -157,6 +157,12 @@ def _possible_capabilities(profile: dict[str, Any]) -> set[str]:
     if labels == {"ubuntu-latest"}:
         # An isolated GitHub-hosted VM avoids shared-host audio timing stalls.
         possible.add("exclusive-audio")
+    # Linux QCS hosts and their Ubuntu fallback can pin the IPI rerun.
+    # The product preflight additionally checks the actual allowed CPU set.
+    if (labels == {"self-hosted", "linux", "qcs"} and environment == "host") or (
+        labels == {"ubuntu-latest"} and environment == "base"
+    ):
+        possible.add("host-cpu-affinity")
     if environment == "axvisor-lvz":
         possible.add("lvz")
     if (

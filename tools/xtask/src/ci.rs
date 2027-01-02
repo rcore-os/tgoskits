@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const PROTOCOL_VERSION: u32 = 1;
-const SYSTEMS: &[&str] = &["arceos", "starry", "axvisor"];
 
 #[derive(Subcommand)]
 enum Command {
@@ -79,7 +78,7 @@ fn run_test(root: &Path, args: TestArgs) -> anyhow::Result<()> {
 }
 
 fn run_check(root: &Path) -> anyhow::Result<()> {
-    let records = axbuild::check_test_catalog(root, SYSTEMS)?;
+    let records = axbuild::check_test_catalog(root, crate::SYSTEMS)?;
     axbuild::check_app_catalog(root)?;
     let records: Vec<_> = records
         .iter()

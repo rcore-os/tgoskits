@@ -21,6 +21,9 @@ mod studio;
 mod verify;
 
 #[cfg(any(windows, unix))]
+const SYSTEMS: &[&str] = &["arceos", "starry", "axvisor"];
+
+#[cfg(any(windows, unix))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("config-schema")) {
@@ -45,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
         if !record::read_only(&argv) {
             let qemu = record::axbuild_uses_qemu(&argv);
             if qemu && foreground::private_service() {
-                return foreground::run(axbuild::run()).await;
+                return foreground::run(axbuild::run_with_systems(SYSTEMS)).await;
             }
             let managed = std::env::var_os("TG_STUDIO_MANAGED").is_some()
                 && std::env::var_os("TG_EXECUTION_DIR").is_none();
@@ -88,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut args = raw_args.into_iter();
     let Some(command) = args.next() else {
-        return axbuild::run().await;
+        return axbuild::run_with_systems(SYSTEMS).await;
     };
     if command == "ci" {
         let matches = composed_command()
@@ -120,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
         return verify::run(&root, &args.collect::<Vec<_>>());
     }
     if command != "hardware" && command != "studio" && command != "experiment" {
-        return axbuild::run().await;
+        return axbuild::run_with_systems(SYSTEMS).await;
     }
 
     let cwd = std::env::current_dir()?;

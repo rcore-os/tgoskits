@@ -108,8 +108,13 @@ pub fn command() -> clap::Command {
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    run_root_cli(cli).await
+    run_with_systems(&[]).await
+}
+
+/// Run the CLI with the workspace's registered system test adapters.
+/// An empty slice leaves only host tests registered.
+pub async fn run_with_systems(systems: &[&str]) -> anyhow::Result<()> {
+    run_root_cli(Cli::parse(), systems).await
 }
 
 /// Like [`run`], but parses from an explicit argument list instead of
@@ -121,10 +126,10 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let cli = Cli::parse_from(args);
-    run_root_cli(cli).await
+    run_root_cli(cli, &[]).await
 }
 
-async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
+async fn run_root_cli(cli: Cli, systems: &[&str]) -> anyhow::Result<()> {
     match &cli.command {
         Commands::Arceos {
             command: arceos::Command::Test(_),
@@ -150,7 +155,9 @@ async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::AgentReviewBench { command } => agent_review_bench::execute(command).await,
         Commands::Axbt(args) => axbt::run(args),
-        Commands::Test(args) => test::suite::run(args).await,
+        Commands::Test(args) => {
+            test::suite::run(args, &crate::context::workspace_root_path()?, systems).await
+        }
         Commands::App { command } => {
             app::run(&crate::context::workspace_root_path()?, command).await
         }

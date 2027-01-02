@@ -19,6 +19,7 @@ capabilities = ["lvz"]
 [profile.qcs]
 runs_on = ["self-hosted", "linux", "qcs"]
 environment = "host"
+capabilities = ["host-cpu-affinity"]
 self_hosted_owner = "rcore-os"
 fallback_environment = "base"
 
