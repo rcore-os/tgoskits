@@ -600,10 +600,7 @@ impl SocketOps for TcpSocket {
         mut dst: impl Write + IoBufMut,
         options: &mut RecvOptions<'_>,
     ) -> NetResult<usize> {
-        if self.rx_closed.load(Ordering::Acquire) {
-            return Err(NetError::NotConnected);
-        }
-        if self.state.get() == State::Closed {
+        if self.state.get() == State::Closed && !self.rx_closed.load(Ordering::Acquire) {
             return Err(NetError::NotConnected);
         }
         request_poll();
@@ -637,7 +634,9 @@ impl SocketOps for TcpSocket {
                     }
                     Ok(total)
                 }
-            } else if !socket.may_recv() {
+            } else if self.rx_closed.load(Ordering::Acquire) || !socket.may_recv() {
+                // After shutdown(SHUT_RD) or shutdown(SHUT_RDWR), Linux drains what is
+                // queued and then reports end of file instead of failing the read.
                 Ok(0)
             } else {
                 Err(NetError::WouldBlock)
@@ -745,7 +744,7 @@ impl SocketOps for TcpSocket {
                 })?;
             }
             // Either half can complete a local shutdown without a peer FIN.
-            events |= self.poll_stream() & IoEvents::HUP;
+            events |= self.poll_stream(self.state.get()) & IoEvents::HUP;
         }
 
         // listener
@@ -774,7 +773,7 @@ impl Readiness for TcpSocket {
         request_poll();
         let mut events = match self.state.get() {
             State::Connecting => self.poll_connect(),
-            State::Connected | State::Idle | State::Closed => self.poll_stream(),
+            state @ (State::Connected | State::Idle | State::Closed) => self.poll_stream(state),
             State::Listening => self.poll_listener(),
             State::Busy => IoEvents::empty(),
         };
@@ -795,7 +794,10 @@ impl TcpSocket {
             smol::State::SynSent | smol::State::SynReceived => {
                 // wait for connection
             }
-            smol::State::Established => {
+            // A FIN that arrived after the handshake leaves the socket in
+            // CloseWait; the connection was made, and Linux fails connect()
+            // only from TCP_CLOSE.
+            smol::State::Established | smol::State::CloseWait => {
                 self.pending_error.store(0, Ordering::Release);
                 self.state.set(State::Connected); // connected
                 *self.peer_endpoint.lock() = socket.remote_endpoint();
@@ -804,8 +806,11 @@ impl TcpSocket {
                     self.handle,
                     socket.remote_endpoint().unwrap(),
                 );
-                events.set(IoEvents::IN, socket.can_recv());
+                events.set(IoEvents::IN, socket.can_recv() || !socket.may_recv());
                 events.set(IoEvents::OUT, true);
+                if !socket.may_recv() {
+                    events.set(IoEvents::RDHUP, true);
+                }
             }
             state => {
                 *self.peer_endpoint.lock() = None;
@@ -880,28 +885,23 @@ impl TcpSocket {
         result
     }
 
-    fn poll_stream(&self) -> IoEvents {
+    fn poll_stream(&self, state: State) -> IoEvents {
+        // An unconnected socket is TCP_CLOSE with nothing shut down, which
+        // Linux tcp_poll() reports as writable and hung up.
+        if state == State::Idle {
+            return IoEvents::OUT | IoEvents::HUP;
+        }
+        let rx_closed = self.rx_closed.load(Ordering::Acquire);
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
-            let rx_closed = self.rx_closed.load(Ordering::Acquire);
-            events.set(
-                IoEvents::IN,
-                rx_closed || !socket.may_recv() || socket.can_recv(),
-            );
-            events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
-            if self.state.get() != State::Idle {
-                events |= crate::readiness::tcp_terminal(socket.state());
-                // FIN-WAIT closes only TX. Buffered data and peer FIN are
-                // independent of whether the application also shut down RX.
-                if rx_closed
-                    && matches!(
-                        socket.state(),
-                        smol::State::FinWait1 | smol::State::FinWait2
-                    )
-                {
-                    events |= IoEvents::HUP;
-                }
-            }
+            // A receive shutdown, ours or the peer's FIN, reads as end of
+            // file: readable and RDHUP. HUP takes both directions shut.
+            let receive_shut = rx_closed || !socket.may_recv();
+            let send_shut = !socket.may_send();
+            events.set(IoEvents::IN, receive_shut || socket.can_recv());
+            events.set(IoEvents::RDHUP, receive_shut);
+            events.set(IoEvents::HUP, receive_shut && send_shut);
+            events.set(IoEvents::OUT, send_shut || socket.can_send());
         });
         events
     }
