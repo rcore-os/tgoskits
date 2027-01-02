@@ -82,10 +82,10 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
-    pub(crate) fn read_access(atime: Ext4TimeSpec) -> Self {
+    pub(crate) fn read_access() -> Self {
         Self {
             reason: Ext4MetadataReason::Read,
-            atime: Some(atime),
+            atime: Some(Ext4TimeSpec::Now),
             ..Default::default()
         }
     }

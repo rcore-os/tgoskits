@@ -130,15 +130,6 @@ impl NodeOps for OverlayFile {
         metadata.nlink = self.owner.logical_nlink(metadata.nlink, has_upper);
         Ok(metadata)
     }
-
-    fn record_read_access(&self, atime: core::time::Duration) -> VfsResult<()> {
-        // Reading never copies up: book the access on whichever backing node
-        // already exists (the upper when present, otherwise the lower) instead
-        // of routing through `update_metadata`, whose copy-up path would take
-        // the namespace write lock and turn a plain read into a mutation.
-        self.current().entry().as_file()?.record_read_access(atime)
-    }
-
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         apply_upper_metadata_raw(&self.ensure_upper()?, update)
     }

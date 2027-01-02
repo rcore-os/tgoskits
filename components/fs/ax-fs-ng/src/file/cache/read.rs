@@ -31,16 +31,16 @@ impl CacheIo {
         while reader.current < reader.end {
             total += reader.read_page(dst.reborrow())?;
         }
-        // No read-access record here (P1-A review convergence): the single
-        // user I/O timestamp commit is owned by #3630. Raw storage reads
-        // (including cache fills) stay timestamp-neutral.
+        // No read-access record here: cache reads are timestamp-neutral and
+        // user-read access accounting commits once at close (File::drop).
+        // Raw storage reads (including cache fills) never write timestamps.
         Ok(total)
     }
 
     /// Reads data from the file at `offset` into `dst`.
     ///
-    /// No read-access record happens here (P1-A review convergence): the
-    /// single user I/O timestamp commit is owned by #3630.
+    /// No read-access record happens here: user-read access accounting
+    /// commits once at close (see `File::drop`).
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         self.read_at_storage(dst, offset)
     }
@@ -48,8 +48,7 @@ impl CacheIo {
     /// Reads data without recording read access.
     ///
     /// `FileStorage` implementations delegate raw storage I/O through this
-    /// cache. Pure storage I/O must not touch timestamps (kept guarantee);
-    /// the single user I/O timestamp commit is owned by #3630.
+    /// cache. Pure storage I/O must not touch timestamps (kept guarantee).
     pub(crate) fn read_at_storage(
         &self,
         mut dst: impl Write + IoBufMut,

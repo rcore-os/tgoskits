@@ -225,12 +225,6 @@ impl NodeOps for CacheTestFile {
     fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
         Ok(())
     }
-
-    fn record_read_access(&self, _atime: core::time::Duration) -> VfsResult<()> {
-        self.state.lock().unwrap().read_access_calls += 1;
-        Ok(())
-    }
-
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.filesystem
     }

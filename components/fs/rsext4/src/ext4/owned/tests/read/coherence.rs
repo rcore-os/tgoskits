@@ -81,7 +81,7 @@ fn superseded_bytes_and_errors_both_request_a_fresh_read() {
             .unwrap();
         assert!(
             mount
-                .finish_inode_read(&completed, expected.len())
+                .finish_inode_read(&completed, expected.len(), true)
                 .unwrap()
                 .is_none()
         );
@@ -117,7 +117,12 @@ fn rolled_back_metadata_still_invalidates_a_completed_read() {
                 Err(Ext4Error::no_space())
             });
     assert_eq!(result, Err(Ext4Error::no_space()));
-    assert!(mount.finish_inode_read(&completed, 5).unwrap().is_none());
+    assert!(
+        mount
+            .finish_inode_read(&completed, 5, true)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(mount.inode(number).unwrap().uid, before.uid);
     let completed = prepare(&mut mount, number, 5).execute(&mut Visible(&mut mount));
     assert_completed(&mut mount, &completed, b"hello");
@@ -179,7 +184,7 @@ fn invalid_mapping_and_data_image_sizes_preserve_typed_errors() {
         let completed = prepare(&mut mount, number, expected.len()).execute(&mut ShortImage);
         assert_eq!(
             mount
-                .finish_inode_read(&completed, expected.len())
+                .finish_inode_read(&completed, expected.len(), true)
                 .unwrap_err()
                 .kind(),
             Ext4ErrorKind::Corrupted
@@ -194,7 +199,10 @@ fn an_incomplete_visibility_batch_is_rejected_before_data_reads() {
     let before = READS.get();
     let completed = prepared.execute(&mut MissingBatch);
     assert_eq!(
-        mount.finish_inode_read(&completed, 5).unwrap_err().kind(),
+        mount
+            .finish_inode_read(&completed, 5, true)
+            .unwrap_err()
+            .kind(),
         Ext4ErrorKind::Corrupted
     );
     assert_eq!(READS.get(), before);

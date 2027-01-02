@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use axfs_ng_vfs::{FileTime, MetadataUpdate, NodeOps, NodePermission};
+use axfs_ng_vfs::{MetadataUpdate, NodeOps, NodePermission};
 
 use super::*;
 
@@ -257,41 +257,6 @@ fn directory_exchange_preserves_both_cached_file_owners() {
     assert_eq!(new_second.inode(), first.inode());
     assert_eq!(*new_first.user_data().get::<u32>().unwrap(), 2);
     assert_eq!(*new_second.user_data().get::<u32>().unwrap(), 1);
-}
-
-#[test]
-fn record_read_access_applies_the_supplied_atime_without_touching_ctime() {
-    let (filesystem, _) = test_filesystem(false);
-    let filesystem = Arc::new(filesystem);
-    let input = super::read::create_inode(&filesystem, b"input", b"hello");
-    let before = input.metadata().unwrap();
-    let atime = core::time::Duration::from_secs(1_234_567);
-
-    input.record_read_access(atime).unwrap();
-
-    let after = input.metadata().unwrap();
-    assert_eq!(after.atime, FileTime::from_duration_saturating(atime));
-    assert_eq!(after.mtime, before.mtime);
-    assert_eq!(after.ctime, before.ctime);
-}
-
-#[test]
-fn record_read_access_skips_a_same_second_rewrite() {
-    let (filesystem, _) = test_filesystem(false);
-    let filesystem = Arc::new(filesystem);
-    let input = super::read::create_inode(&filesystem, b"input", b"hello");
-    let base = core::time::Duration::from_secs(1_234_567);
-    let same_second = core::time::Duration::new(1_234_567, 987_654_321);
-
-    input.record_read_access(base).unwrap();
-    let first = input.metadata().unwrap();
-    assert_eq!(first.atime, FileTime::from_duration_saturating(base));
-
-    input.record_read_access(same_second).unwrap();
-    let after = input.metadata().unwrap();
-    assert_eq!(after.atime, first.atime);
-    assert_eq!(after.mtime, first.mtime);
-    assert_eq!(after.ctime, first.ctime);
 }
 
 #[test]

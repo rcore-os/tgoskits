@@ -84,6 +84,7 @@ where
         &mut self,
         completed: &'a CompletedInodeRead,
         output_capacity: usize,
+        account: bool,
     ) -> Ext4Result<Option<ValidatedInodeRead<'a>>> {
         if !self.read_snapshot_is_current(&completed.snapshot)? {
             return Ok(None);
@@ -92,8 +93,10 @@ where
         if output_capacity < bytes.len() {
             return Err(Ext4Error::buffer_too_small(output_capacity, bytes.len()));
         }
-        // Read access is intentionally not recorded here; user-facing VFS
-        // read paths record exactly one read access (review-6 contract).
+        if account && bytes.len() != 0 && !self.options.readonly {
+            self.filesystem
+                .touch_inode_atime_if_needed(&mut self.device, bytes.inode())?;
+        }
         Ok(Some(ValidatedInodeRead { bytes }))
     }
 

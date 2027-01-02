@@ -32,6 +32,9 @@ pub struct File {
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
     access_flags: AtomicU8,
+    read_atime_seen: core::sync::atomic::AtomicBool,
+    read_atime_seen_sec: core::sync::atomic::AtomicI64,
+    read_atime_seen_nsec: core::sync::atomic::AtomicU32,
     // Field drop order keeps the lease through backend/owner destruction.
     mount_lease: Option<PinnedLocation>,
 }
@@ -110,6 +113,9 @@ impl File {
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
+            read_atime_seen: core::sync::atomic::AtomicBool::new(false),
+            read_atime_seen_sec: core::sync::atomic::AtomicI64::new(0),
+            read_atime_seen_nsec: core::sync::atomic::AtomicU32::new(0),
             access_flags: AtomicU8::new(0),
         }
     }
@@ -335,7 +341,22 @@ impl File {
     /// so a user read records no access at this layer. Storage reads stay
     /// metadata-neutral.
     pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.read_at(dst, offset)
+        let read = self.read_at(dst, offset)?;
+        if read > 0 {
+            // First non-empty user read samples the atime it observed; the
+            // close-time read backfill updates atime only while that value is
+            // still current (explicit utimensat changes are never overwritten).
+            if !self.read_atime_seen.swap(true, Ordering::AcqRel)
+                && let Ok(meta) = self.inner.location().metadata()
+            {
+                self.read_atime_seen_sec
+                    .store(meta.atime.sec(), Ordering::Release);
+                self.read_atime_seen_nsec
+                    .store(meta.atime.nsec(), Ordering::Release);
+            }
+            self.access_flags.fetch_or(1, Ordering::AcqRel);
+        }
+        Ok(read)
     }
 
     /// Reads data from the current position, advancing the cursor.
@@ -451,23 +472,39 @@ impl Drop for File {
     fn drop(&mut self) {
         let flags = self.access_flags.load(Ordering::Acquire);
         if needs_metadata_update_on_drop(self.inner.location(), flags) {
+            let written = flags & 2 != 0;
+            let read = flags & 1 != 0;
+            // Read-side atime backfill (close-time semantics): a non-empty
+            // read updates atime at close. Skipped when the inode's atime no
+            // longer matches the value observed at the first non-empty read --
+            // explicit utimensat changes are never overwritten at close.
+            let backfill = read
+                && self.read_atime_seen.load(Ordering::Acquire)
+                && self
+                    .inner
+                    .location()
+                    .metadata()
+                    .map(|meta| {
+                        meta.atime.sec() == self.read_atime_seen_sec.load(Ordering::Acquire)
+                            && meta.atime.nsec()
+                                == self.read_atime_seen_nsec.load(Ordering::Acquire)
+                    })
+                    .unwrap_or(false);
+            // Nothing to commit: a read whose explicit update was suppressed
+            // by the guard (or a handle that never really touched the inode)
+            // records no update and counts no drop-time attempt.
+            if !written && !backfill {
+                return;
+            }
             #[cfg(test)]
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            let written = flags & 2 != 0;
-            // Close-time timestamps belong to the write path only: the update
-            // carries the write's `atime`, `mtime` and `ctime` sample into the
-            // close-time window. The pure-read close-time atime backfill is
-            // removed (P1-A review convergence): the single user I/O
-            // timestamp commit is owned by #3630, and a close after a read
-            // must not overwrite times set explicitly (for example through
-            // utimensat) before close.
             let result = self.inner.location().with_metadata_transaction(|tx| {
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Writes update `atime`, `mtime` and `ctime`
                 // with the same sample.
                 let now = metadata_wall_time();
                 let update = axfs_ng_vfs::MetadataUpdate {
-                    atime: written.then_some(now),
+                    atime: (written || backfill).then_some(now),
                     mtime: written.then_some(now),
                     ctime: written.then_some(now),
                     ..Default::default()
@@ -532,6 +569,7 @@ mod tests {
         metadata_lock: axfs_ng_vfs::InodeLock,
         metadata_updates: Arc<AtomicUsize>,
         recorded_updates: Arc<std::sync::Mutex<alloc::vec::Vec<MetadataUpdate>>>,
+        current: Arc<std::sync::Mutex<Metadata>>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
     }
@@ -542,6 +580,25 @@ mod tests {
                 domain: axfs_ng_vfs::VfsDomain::new(),
                 readonly,
             })
+        }
+
+        fn initial_metadata() -> Metadata {
+            Metadata {
+                device: 1,
+                inode: 1,
+                nlink: 1,
+                mode: NodePermission::default(),
+                node_type: NodeType::RegularFile,
+                uid: 0,
+                gid: 0,
+                size: 1,
+                block_size: 1,
+                blocks: 1,
+                rdev: DeviceId::default(),
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
+            }
         }
 
         fn into_location(self) -> Location {
@@ -555,6 +612,7 @@ mod tests {
                 metadata_lock: axfs_ng_vfs::InodeLock::new(),
                 metadata_updates: Arc::new(AtomicUsize::new(0)),
                 recorded_updates: Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())),
+                current: Arc::new(std::sync::Mutex::new(Self::initial_metadata())),
                 read_record_size: None,
                 packet_record: None,
             }
@@ -567,26 +625,23 @@ mod tests {
         }
 
         fn metadata(&self) -> VfsResult<Metadata> {
-            Ok(Metadata {
-                device: 1,
-                inode: self.inode(),
-                nlink: 1,
-                mode: NodePermission::default(),
-                node_type: NodeType::RegularFile,
-                uid: 0,
-                gid: 0,
-                size: 1,
-                block_size: 1,
-                blocks: 1,
-                rdev: DeviceId::default(),
-                atime: FileTime::ZERO,
-                mtime: FileTime::ZERO,
-                ctime: FileTime::ZERO,
-            })
+            Ok(self.current.lock().unwrap().clone())
         }
 
         fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
             self.metadata_updates.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut current = self.current.lock().unwrap();
+                if let Some(atime) = update.atime {
+                    current.atime = atime;
+                }
+                if let Some(mtime) = update.mtime {
+                    current.mtime = mtime;
+                }
+                if let Some(ctime) = update.ctime {
+                    current.ctime = ctime;
+                }
+            }
             self.recorded_updates.lock().unwrap().push(update);
             Ok(())
         }
@@ -1237,29 +1292,34 @@ mod tests {
     }
 
     #[test]
-    fn writable_file_drop_records_no_metadata_after_read() {
+    fn writable_file_drop_commits_access_time_after_read() {
         let _guard = DROP_METADATA_UPDATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let node = MetadataTrackingTestFile::fixture(false);
         let metadata_updates = node.metadata_updates.clone();
+        let recorded = node.recorded_updates.clone();
         let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
         drop(file);
 
-        // Contract (P1-A convergence): this PR records no user I/O timestamps
-        // at all -- the single user I/O timestamp commit is owned by #3630 --
-        // so a non-empty read followed by a close writes zero metadata
-        // updates. The old 1 -> 2 "two updates" expectation is removed with
-        // the policy.
-        // Red-if: re-adding any read-side record bumps `metadata_updates`;
-        // re-adding the pure-read close-time atime backfill bumps the
-        // drop-attempt counter.
-        assert_eq!(metadata_updates.load(Ordering::Relaxed), 0);
-        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 0);
+        // Contract (round-10 convergence): a non-empty user read commits its
+        // access timestamp exactly once at close, so one metadata update
+        // carrying only `atime` lands and one drop-time update is attempted.
+        // Red-if: removing the close-time read backfill leaves zero updates;
+        // re-adding a read-time record bumps the count to two.
+        assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
+        {
+            let updates = recorded.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert!(updates[0].atime.is_some());
+            assert!(updates[0].mtime.is_none());
+            assert!(updates[0].ctime.is_none());
+        }
+        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
     }
 
     std::thread_local! {
@@ -1460,10 +1520,11 @@ mod tests {
         }
         let _reset = ResetWallTime;
 
-        // Pure read at t1 -> drop at t2 records nothing at all (P1-A
-        // convergence): the read-time record and the pure-read close-time
-        // atime backfill are both removed, so neither t1 nor t2 lands.
-        // Red-if: re-adding either read-side record turns this red.
+        // Pure read at t1 -> drop at t2 (round-10 convergence): a non-empty
+        // read commits its access timestamp once at close -- the t2 sample
+        // lands as `atime` alone, while the write arm stays deferred. Red-if:
+        // removing the close-time backfill leaves this empty; re-adding a
+        // read-time record (t1) bumps it to two updates.
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
         let reader = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
         let mut buf = [0u8; 2];
@@ -1471,7 +1532,14 @@ mod tests {
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t2)));
         drop(reader);
 
-        assert!(updates.lock().unwrap().is_empty());
+        {
+            let mut updates = updates.lock().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].atime, Some(t2));
+            assert!(updates[0].mtime.is_none());
+            assert!(updates[0].ctime.is_none());
+            updates.clear();
+        }
 
         // Write at t1 -> delayed drop at t2: the close-time update carries
         // the write's atime, mtime and ctime in one t2 sample (pre-existing
@@ -1587,8 +1655,9 @@ mod tests {
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(later)));
         drop(reader);
 
-        // Red-if: re-adding the pure-read close-time atime backfill appends a
-        // second update whose atime is the close wall time, overwriting `old`.
+        // Red-if: dropping the observed-value guard lets the close-time
+        // backfill append a second update whose atime is the close wall
+        // time, overwriting `old`.
         let recorded = updates.lock().unwrap();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].atime, Some(old));

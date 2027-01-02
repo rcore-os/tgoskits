@@ -10,10 +10,9 @@ fn non_empty_cached_reads_record_no_read_access_on_the_node() {
         let cached = reopen_cached_file(backing.clone());
         let mut warm = [0; 8];
 
-        // Regression R4: a cache read records nothing on the node -- the
-        // single user I/O timestamp commit is owned by #3630 (P1-A
-        // convergence removed this layer's independent policy). A cache miss
-        // still hands data to the caller.
+        // Regression R4: a cache read records nothing on the node --
+        // user-read access accounting commits once at close (File::drop).
+        // A cache miss still hands data to the caller.
         // Red-if: re-adding the cache-layer record arm (read_at or
         // read_buf_at) turns this red.
         assert_eq!(cached.read_at(&mut warm[..], 0), Ok(8));

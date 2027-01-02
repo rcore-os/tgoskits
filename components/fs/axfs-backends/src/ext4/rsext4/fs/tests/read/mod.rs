@@ -228,7 +228,7 @@ fn completed_read_rejects_a_different_mount_without_consuming_its_bytes() {
         other
             .lock()
             .ext4
-            .finish_inode_read(&completed, output.len())
+            .finish_inode_read(&completed, output.len(), true)
             .unwrap_err()
             .kind(),
         rsext4::Ext4ErrorKind::InvalidInput
@@ -237,7 +237,7 @@ fn completed_read_rejects_a_different_mount_without_consuming_its_bytes() {
     let bytes = origin
         .lock()
         .ext4
-        .finish_inode_read(&completed, output.len())
+        .finish_inode_read(&completed, output.len(), true)
         .unwrap()
         .unwrap();
     assert_eq!(bytes.copy_to(&mut output), Ok(5));

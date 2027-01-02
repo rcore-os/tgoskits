@@ -39,6 +39,11 @@ impl RegularFileOps for Inode {
         Ok(axfs_ng_vfs::FileNode::new(self))
     }
 
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let _inode = self.content_access().read()?;
+        self.fs().read_inode_no_account(self.number(), offset, buf)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().read()?;
         self.fs().read_inode(self.number(), offset, buf)

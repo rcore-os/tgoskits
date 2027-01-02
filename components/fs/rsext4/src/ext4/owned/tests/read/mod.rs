@@ -95,7 +95,7 @@ fn failed_mapping_io_stays_private_until_publication_and_is_retryable() {
     drop(failure);
     assert_eq!(
         mount
-            .finish_inode_read(&completed, expected.len())
+            .finish_inode_read(&completed, expected.len(), true)
             .unwrap_err()
             .kind(),
         Ext4ErrorKind::Io
@@ -110,7 +110,7 @@ fn short_capacity_does_not_consume_a_read_or_publish_access_time() {
     let completed = prepare(&mut mount, number, 5).execute(&mut Visible(&mut mount));
     let before = mount.inode(number).unwrap();
     assert_eq!(
-        mount.finish_inode_read(&completed, 4).unwrap_err(),
+        mount.finish_inode_read(&completed, 4, true).unwrap_err(),
         Ext4Error::buffer_too_small(4, 5)
     );
     let after = mount.inode(number).unwrap();
@@ -124,12 +124,18 @@ fn foreign_mount_rejects_file_visibility_and_publication_without_consuming_bytes
     let mut foreign = mounted_filesystem();
     let completed = prepare(&mut mount, number, 5).execute(&mut Visible(&mut foreign));
     assert_eq!(
-        mount.finish_inode_read(&completed, 5).unwrap_err().kind(),
+        mount
+            .finish_inode_read(&completed, 5, true)
+            .unwrap_err()
+            .kind(),
         Ext4ErrorKind::InvalidInput
     );
     let completed = prepare(&mut mount, number, 5).execute(&mut Visible(&mut mount));
     assert_eq!(
-        foreign.finish_inode_read(&completed, 5).unwrap_err().kind(),
+        foreign
+            .finish_inode_read(&completed, 5, true)
+            .unwrap_err()
+            .kind(),
         Ext4ErrorKind::InvalidInput
     );
     assert_completed(&mut mount, &completed, b"hello");
@@ -193,7 +199,7 @@ fn prepare(
 fn assert_completed(mount: &mut TestMount, completed: &CompletedInodeRead, expected: &[u8]) {
     let mut output = alloc::vec![0xa5; expected.len() + 3];
     let validated = mount
-        .finish_inode_read(completed, output.len())
+        .finish_inode_read(completed, output.len(), true)
         .unwrap()
         .unwrap();
     assert_eq!(validated.copy_to(&mut output), Ok(expected.len()));

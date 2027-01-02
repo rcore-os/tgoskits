@@ -37,6 +37,11 @@ pub trait OpenedFileIo: Send + Sync {
     ///
     /// Returns the number of bytes read, which may be less than requested.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+
+    /// Pure storage read: must not update the access timestamp.
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.read_at(buf, offset)
+    }
     /// Writes up to `buf.len()` bytes starting at byte `offset`.
     ///
     /// Returns the number of bytes written, which may be less than requested.
@@ -69,6 +74,10 @@ impl OpenedFileIo for Location {
         self.entry().as_file()?.read_at(buf, offset)
     }
 
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.entry().as_file()?.read_at_no_account(buf, offset)
+    }
+
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         self.entry().as_file()?.write_at(buf, offset)
     }
@@ -89,6 +98,10 @@ impl OpenedFileIo for FileNode {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.inner().read_at(buf, offset)
+    }
+
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.inner().read_at_no_account(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
@@ -173,13 +186,20 @@ impl FileBackend {
 
     /// Reads data from the file at `offset` into `dst`.
     ///
-    /// User-read timestamp accounting was removed here (P1-A review
-    /// convergence): the single user I/O timestamp commit is owned by #3630,
-    /// so a user read records no access at this layer. Both entries share the
-    /// same storage plumbing; the two names document the two consumer classes
-    /// (user-facing handle vs storage-class handle).
+    /// Cache-layer reads are timestamp-neutral: user-read access accounting
+    /// commits once at close (see `File::drop`), and raw storage reads never
+    /// write timestamps. Both entries share the same storage plumbing; the
+    /// two names document the two consumer classes (user-facing handle vs
+    /// storage-class handle).
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.read_at_storage(dst, offset)
+        match self {
+            Self::Cached(cached) => cached.read_at(dst, offset),
+            Self::Direct(location) => Self::read_direct(location, dst, offset, true),
+            Self::OpenedRegular { operations, .. } => {
+                Self::read_direct(operations, dst, offset, true)
+            }
+            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset, true),
+        }
     }
 
     /// Reads data at `offset` without recording read access.
@@ -187,13 +207,15 @@ impl FileBackend {
     /// Storage-class consumers ([`super::FileDataHandle`], loop/image
     /// block-device backing reads) perform pure storage I/O and must not
     /// touch atime -- raw storage reads never write atime/mtime/ctime (kept
-    /// guarantee). The single user I/O timestamp commit is owned by #3630.
+    /// guarantee).
     pub fn read_at_storage(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at_storage(dst, offset),
-            Self::Direct(location) => Self::read_direct(location, dst, offset),
-            Self::OpenedRegular { operations, .. } => Self::read_direct(operations, dst, offset),
-            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
+            Self::Direct(location) => Self::read_direct(location, dst, offset, false),
+            Self::OpenedRegular { operations, .. } => {
+                Self::read_direct(operations, dst, offset, false)
+            }
+            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset, false),
         }
     }
 
@@ -201,6 +223,7 @@ impl FileBackend {
         io: &dyn OpenedFileIo,
         mut dst: impl Write + IoBufMut,
         mut offset: u64,
+        account: bool,
     ) -> VfsResult<usize> {
         let read_once = io
             .flags()
@@ -209,11 +232,14 @@ impl FileBackend {
         while !dst.is_full() {
             let read = match dst
                 .read_from(&mut ax_io::read_fn(|buf| {
-                    io.read_at(buf, offset)
-                        .map_err(vfs_error_to_io_error)
-                        .inspect(|read| {
-                            offset += *read as u64;
-                        })
+                    let read = if account {
+                        io.read_at(buf, offset)
+                    } else {
+                        io.read_at_no_account(buf, offset)
+                    };
+                    read.map_err(vfs_error_to_io_error).inspect(|read| {
+                        offset += *read as u64;
+                    })
                 }))
                 .map_err(io_error_to_vfs_error)
             {

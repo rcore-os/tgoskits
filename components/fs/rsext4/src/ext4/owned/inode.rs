@@ -376,31 +376,38 @@ where
         super::metadata::InodeLayout::from_filesystem(&self.filesystem).decode(number, inode)
     }
 
-    /// Records a buffered read that may not have reached the on-disk reader.
-    /// Unlike explicit timestamp changes, read access does not change ctime.
-    pub fn record_inode_read_access(
-        &mut self,
-        number: InodeNumber,
-        atime: Ext4Timestamp,
-    ) -> Ext4Result<()> {
-        self.ensure_writable("inode:record_read_access")?;
-        self.filesystem
-            .touch_inode_atime_with(&mut self.device, number, Ext4TimeSpec::Set(atime))
-    }
-
     /// Reads up to `output.len()` bytes from inode `number` at byte `offset`.
     ///
     /// Returns the number of bytes copied, which may be zero at end of file.
-    /// A read never changes the access timestamp here: storage-class
-    /// consumers (image/loop backing, cache fills) stay timestamp-neutral,
-    /// and the single user I/O timestamp commit is owned by follow-up #3630
-    /// (this PR's interim user-read accounting was removed by the P1-A
-    /// review convergence).
+    /// A non-empty read on a writable mount may update the access
+    /// timestamp. Pure storage consumers use [`Self::read_inode_no_account`]
+    /// instead and stay timestamp-neutral.
     pub fn read_inode(
         &mut self,
         number: InodeNumber,
         offset: u64,
         output: &mut [u8],
+    ) -> Ext4Result<usize> {
+        self.read_inode_with_account(number, offset, output, true)
+    }
+
+    /// Pure storage read for image/loop backing and cache fills: never
+    /// touches the access timestamp.
+    pub fn read_inode_no_account(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Ext4Result<usize> {
+        self.read_inode_with_account(number, offset, output, false)
+    }
+
+    fn read_inode_with_account(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+        account: bool,
     ) -> Ext4Result<usize> {
         self.ensure_mounted("inode:read")?;
         self.writes.ensure_inode_idle(number)?;
@@ -411,7 +418,10 @@ where
             offset,
             output,
         )?;
-        // Read access is intentionally not recorded here; see the doc above.
+        if account && copied != 0 && !self.options.readonly {
+            self.filesystem
+                .touch_inode_atime_if_needed(&mut self.device, number)?;
+        }
         Ok(copied)
     }
 

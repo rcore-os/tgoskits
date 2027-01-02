@@ -51,8 +51,28 @@ impl Ext4Filesystem {
         offset: u64,
         output: &mut [u8],
     ) -> VfsResult<usize> {
+        self.read_inode_with_account(inode, offset, output, true)
+    }
+
+    /// Pure storage read: must not update the inode access timestamp.
+    pub(crate) fn read_inode_no_account(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+    ) -> VfsResult<usize> {
+        self.read_inode_with_account(inode, offset, output, false)
+    }
+
+    fn read_inode_with_account(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+        account: bool,
+    ) -> VfsResult<usize> {
         let _admission = self.admission.enter().map_err(into_vfs_err)?;
-        self.read_admitted_inode(inode, offset, output)
+        self.read_admitted_inode(inode, offset, output, account)
             .map_err(into_vfs_err)
     }
 
@@ -61,6 +81,7 @@ impl Ext4Filesystem {
         inode: InodeNumber,
         offset: u64,
         output: &mut [u8],
+        account: bool,
     ) -> rsext4::Ext4Result<usize> {
         let mut preparation = self
             .lock()
@@ -82,7 +103,9 @@ impl Ext4Filesystem {
                 InodeReadPreparation::Read(prepared) => {
                     let completed = prepared.execute(&mut MountedReadCache(self));
                     let validated = self.with_admitted_writeback_progress(|state| {
-                        state.ext4.finish_inode_read(&completed, output.len())
+                        state
+                            .ext4
+                            .finish_inode_read(&completed, output.len(), account)
                     })?;
                     if let Some(bytes) = validated {
                         return bytes.copy_to(output);
@@ -91,7 +114,11 @@ impl Ext4Filesystem {
                 InodeReadPreparation::Empty => return Ok(0),
                 InodeReadPreparation::Serialized => {
                     return self.with_admitted_writeback_progress(|state| {
-                        state.ext4.read_inode(inode, offset, output)
+                        if account {
+                            state.ext4.read_inode(inode, offset, output)
+                        } else {
+                            state.ext4.read_inode_no_account(inode, offset, output)
+                        }
                     });
                 }
             }

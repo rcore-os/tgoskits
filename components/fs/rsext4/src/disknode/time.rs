@@ -25,8 +25,8 @@ impl Ext4Timestamp {
 /// POSIX-like timestamp selector for utimens style APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ext4TimeSpec {
-    /// Set the timestamp to the supplied absolute value.
     Set(Ext4Timestamp),
+    /// Set the timestamp to the supplied absolute value.
     /// Set the timestamp to the current wall-clock time.
     Now,
     /// Leave the timestamp unchanged.
