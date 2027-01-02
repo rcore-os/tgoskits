@@ -6,7 +6,7 @@ default_runner = "qcs"
 [[check]]
 id = "check-system-test-catalog"
 name = "System test catalog and ownership"
-command = "cargo xtask test check"
+command = "cargo xtask ci check"
 
 [[check]]
 id = "run-clippy"

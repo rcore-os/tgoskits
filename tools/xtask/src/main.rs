@@ -1,6 +1,8 @@
 #![cfg_attr(not(any(windows, unix)), no_main)]
 #![cfg_attr(not(any(windows, unix)), no_std)]
 
+#[cfg(any(windows, unix))]
+mod ci;
 #[cfg(target_os = "linux")]
 mod foreground;
 #[cfg(any(windows, unix))]
@@ -88,6 +90,14 @@ async fn main() -> anyhow::Result<()> {
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };
+    if command == "ci" {
+        let matches = composed_command()
+            .try_get_matches_from(std::env::args_os())
+            .unwrap_or_else(|error| error.exit());
+        let root = workspace_root_from(&std::env::current_dir()?)
+            .ok_or_else(|| anyhow::anyhow!("run ci from the TGOSKits workspace"))?;
+        return ci::run(&root, &matches);
+    }
     if let Some(name @ ("test-fs-images" | "test-boot-artifacts")) = command.to_str() {
         anyhow::ensure!(args.next().is_none(), "usage: cargo xtask {name}");
         let root = workspace_root_from(&std::env::current_dir()?)
@@ -152,7 +162,9 @@ fn parse_benchmark() -> Result<benchmark::BenchCommand, clap::Error> {
 /// Build the user-facing CLI from axbuild's real tree plus xtask-only commands.
 #[cfg(any(windows, unix))]
 fn composed_command() -> clap::Command {
-    axbuild::command().subcommand(benchmark::command_tree())
+    axbuild::command()
+        .subcommand(benchmark::command_tree())
+        .subcommand(ci::command_tree())
 }
 
 #[cfg(all(test, any(windows, unix)))]
