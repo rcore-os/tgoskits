@@ -28,7 +28,11 @@ pub(crate) async fn run_nixos_app(
         }
         return Ok(());
     }
-    for entry in select_qemu(workspace, args)? {
+    let selection = ArgsAppQemu {
+        arch: Some(arch.to_owned()),
+        ..args.clone()
+    };
+    for entry in select_qemu(workspace, &selection)? {
         require_caps(&entry, &args.caps)?;
     }
     let selected = if args.all_nixos_cases {
