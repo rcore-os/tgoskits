@@ -55,6 +55,26 @@ struct QemuSelectionOptions<'a> {
     include_standalone: bool,
 }
 
+pub(super) fn discover_catalog_qemu_cases(
+    workspace_root: &Path,
+    arch: &str,
+    target: &str,
+) -> anyhow::Result<Vec<StarryQemuCase>> {
+    let test_suite_dir = require_test_suite_dir(workspace_root)?;
+    let cases = qemu_test::discover_qemu_cases_allow_empty(
+        &test_suite_dir,
+        arch,
+        target,
+        None,
+        "Starry",
+        "qemu",
+    )?
+    .into_iter()
+    .map(|case| load_qemu_case(workspace_root, case, arch, target, None, None))
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    expand_qemu_profiles(cases)
+}
+
 pub(crate) fn discover_qemu_cases_with_options(
     workspace_root: &Path,
     arch: &str,
@@ -180,7 +200,10 @@ fn load_qemu_cases_for_selection(
             selected_case.unwrap_or("")
         );
     }
-    let mut cases = cases;
+    expand_qemu_profiles(cases)
+}
+
+fn expand_qemu_profiles(mut cases: Vec<StarryQemuCase>) -> anyhow::Result<Vec<StarryQemuCase>> {
     cases.sort_by(|left, right| left.case.display_name.cmp(&right.case.display_name));
     let mut expanded = Vec::new();
     for case in cases {

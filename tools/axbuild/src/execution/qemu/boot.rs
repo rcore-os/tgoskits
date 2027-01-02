@@ -119,15 +119,8 @@ impl HostCpuAffinityGuard {
             use std::mem::size_of;
 
             let max_cpus = libc::CPU_SETSIZE as usize;
-            // SAFETY: `cpu_set_t` is a plain C bitmask initialized via `CPU_ZERO`.
-            let mut previous: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            // SAFETY: pid 0 targets the calling thread with a valid buffer of `size_of::<cpu_set_t>()`.
-            let get_rc =
-                unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut previous) };
-            if get_rc != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to read current host CPU affinity");
-            }
+            let previous = current_host_affinity()?;
+
             // SAFETY: `cpu_set_t` is initialized via `CPU_ZERO` before setting bits.
             let mut target: libc::cpu_set_t = unsafe { std::mem::zeroed() };
             // SAFETY: `target` is a valid aligned `cpu_set_t`.
@@ -160,6 +153,34 @@ impl HostCpuAffinityGuard {
             Ok(Self {})
         }
     }
+}
+
+/// Inspect the current allowed CPU set without changing the calling thread.
+pub(crate) fn allowed_host_cpus() -> anyhow::Result<std::collections::BTreeSet<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        let allowed = current_host_affinity()?;
+        Ok((0..libc::CPU_SETSIZE as usize)
+            // SAFETY: Each index is within the initialized affinity mask.
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+            .collect())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(Default::default())
+}
+
+#[cfg(target_os = "linux")]
+fn current_host_affinity() -> anyhow::Result<libc::cpu_set_t> {
+    // SAFETY: `cpu_set_t` is a plain C bitmask initialized via `CPU_ZERO`.
+    let mut current = unsafe { std::mem::zeroed() };
+    // SAFETY: pid 0 targets the calling thread with a valid buffer of `size_of::<cpu_set_t>()`.
+    if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut current) }
+        != 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to read current host CPU affinity");
+    }
+    Ok(current)
 }
 
 impl Drop for HostCpuAffinityGuard {

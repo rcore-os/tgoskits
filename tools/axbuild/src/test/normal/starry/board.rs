@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use ostool::board::RunBoardOptions;
 
 use super::{
@@ -18,12 +18,12 @@ use crate::{
     },
     execution::{board as board_test, qemu as qemu_test},
     starry::{Starry, build},
+    test::suite::{Case, Target, environment::EnvEvidence, policy::Policies},
 };
 
 pub(super) struct BoardSelection {
     pub(super) batch: String,
     pub(super) params: super::board_params::PreparedBoardConfigInput,
-    pub(super) missing_env: Vec<String>,
 }
 
 struct PreparedBoardBuild {
@@ -37,14 +37,15 @@ struct PreparedBoardBuildGroup {
 }
 
 pub(crate) fn collect_board_test_groups(
-    _workspace_root: &Path,
+    workspace_root: &Path,
     test_suite_dir: &Path,
 ) -> anyhow::Result<Vec<StarryBoardTestGroup>> {
     let mut groups = Vec::new();
+    let mut policies = Policies::default();
     for info in board_test::discover_board_case_build_infos(test_suite_dir, "Starry")? {
         info.validate_board_selector(test_suite_dir)?;
         let build_input = crate::build::load_config_input::<crate::starry::config::StarryConfig>(
-            _workspace_root,
+            workspace_root,
             Some(&info.build_config_path),
             None,
         )
@@ -67,21 +68,29 @@ pub(crate) fn collect_board_test_groups(
             })?
             .clone();
         let arch = arch_for_target_checked(&target)?.to_string();
+        let name = super::layout::board_case_id(&info.name);
+        let mut case = Case {
+            id: name.clone(),
+            run: Some(info.board_test_config_path.clone()),
+            ..Case::default()
+        };
+        let suite_target = Target {
+            os: "starry".into(),
+            env: "board".into(),
+            name: info.board_name.clone(),
+        };
+        let policy = policies.resolve(workspace_root, &suite_target, &mut case, false)?;
         groups.push(StarryBoardTestGroup {
-            shared_boot: board_test::board_test_shared_boot(
-                info.board_test_config_path
-                    .parent()
-                    .context("board config has no parent")?,
-                &info.board_name,
-            )?,
-            name: super::layout::board_case_id(&info.name),
+            shared_boot: policy.shared_boot,
+            name,
             board_name: info.board_name,
             arch,
             target,
             build_config_path: info.build_config_path,
             build_input,
             board_test_config_path: info.board_test_config_path,
-            required_env: info.required_env,
+            policy: Some(policy),
+            policy_inputs: case.inputs,
         });
     }
 
@@ -91,6 +100,7 @@ pub(crate) fn collect_board_test_groups(
 impl Starry {
     pub(crate) async fn test_board(&mut self, args: ArgsTestBoard) -> anyhow::Result<()> {
         let environment = RequestEnvironment::capture()?;
+        let evidence = EnvEvidence::capture();
         let groups = discover_board_test_groups(
             self.app.workspace_root(),
             &args.test_case,
@@ -106,15 +116,30 @@ impl Starry {
         }
 
         let selected = groups.into_iter().map(|group| (group, None)).collect();
-        self.run_board_groups(args, environment, selected).await
+        self.run_board_groups(args, environment, Some(&evidence), selected)
+            .await
     }
 
     pub(super) async fn run_board_groups(
         &mut self,
         args: ArgsTestBoard,
         environment: RequestEnvironment,
+        legacy_evidence: Option<&EnvEvidence>,
         selected: Vec<(StarryBoardTestGroup, Option<BoardSelection>)>,
     ) -> anyhow::Result<()> {
+        if let Some(evidence) = legacy_evidence {
+            for (group, _) in &selected {
+                if let Some(policy) = &group.policy {
+                    let missing = evidence.missing(&policy.required_env);
+                    ensure!(
+                        missing.is_empty(),
+                        "{} blocked: missing required environment: {}",
+                        group.name,
+                        missing.join(", ")
+                    );
+                }
+            }
+        }
         let cli_params = super::board_params::parse_cli_params(&args.case_param)?;
         let dtb_override = args
             .dtb_file
@@ -147,13 +172,12 @@ impl Starry {
                 );
                 continue;
             }
-            let missing_env = selection.as_ref().map_or_else(
-                || board_test::missing_required_env(&group.required_env),
-                |selection| selection.missing_env.clone(),
-            );
-            if !missing_env.is_empty() {
-                run_state.skip_group(group_label, &missing_env);
-                continue;
+            if let (Some(evidence), Some(policy)) = (legacy_evidence, &group.policy) {
+                let missing_env = evidence.missing(&policy.optional_env);
+                if !missing_env.is_empty() {
+                    run_state.skip_group(group_label, &missing_env);
+                    continue;
+                }
             }
 
             runnable.push((group_label, group, selection));

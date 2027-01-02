@@ -7,6 +7,27 @@
 
 四架构 QEMU 持续集成使用[预装测试镜像](../../container/README.md#13-starry-预装测试环境)。根文件系统、LTP、客户机软件包和固件由镜像提供，资源缺失时应修复镜像。项目 Rust 依赖由 Cargo 根据当前提交按需获取。
 
+## 系统套件策略
+
+`cargo xtask test check` 校验产品输入和宿主准入，不读 GitHub；CI 归属由
+`cargo xtask ci check` 核验。普通用例不需要策略文件。`suite-policy.toml`
+按目录从 `[defaults]`、`[target.<arch-or-board>]` 到 `[member."<公开 ID>"]`
+应用规则。能力 `requires`、输入 `inputs` 和环境变量名逐级累加。缺少或空的
+`required_env` 会阻塞，`optional_env` 只跳过对应记录。计划只显示变量名，不显示值。
+`shared_boot` 和 `shared_boot_selectors` 只能写在精确成员规则内，不向子 ID 传递。
+例如：
+
+```toml
+[member.wifi-network-smoke]
+optional_env = ["STARRY_WIFI_SSID"]
+shared_boot = true
+```
+
+`cargo xtask test qemu --os starry --arch x86_64 --portable --plan` 只看默认
+资源下不需要专用宿主能力或受保护输入的 `main` 记录。省略 `--portable`
+会选择完整层级；有专用限制时可按 `--resource` 分开执行。`--plan --json`
+版本 2 报告范围、跳过和环境阻塞，但不构建、不申请板卡。
+
 ## 一次性外部 QEMU 运行
 
 需要运行已经准备好的独立 rootfs、但仍复用 Starry 构建、成功判定和覆盖率导出链路时，

@@ -1,13 +1,9 @@
 use std::{
-    collections::BTreeSet,
-    env,
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
-use serde::Deserialize;
 
 use crate::execution::qemu;
 
@@ -31,7 +27,6 @@ impl BoardRuntimeConfig {
             board_name: self.board_name,
             build_config_path: wrapper.build_config_path,
             board_test_config_path: self.config_path,
-            required_env: load_board_test_required_env(&self.case_dir)?,
         })
     }
 }
@@ -47,7 +42,6 @@ pub(crate) struct BoardCaseBuildInfo {
     pub(crate) board_name: String,
     pub(crate) build_config_path: PathBuf,
     pub(crate) board_test_config_path: PathBuf,
-    pub(crate) required_env: Vec<String>,
 }
 
 impl BoardCaseBuildInfo {
@@ -73,21 +67,6 @@ impl BoardCaseBuildInfo {
         }
         Ok(())
     }
-}
-
-const BOARD_TEST_REQUIREMENTS_FILE: &str = "requirements.toml";
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BoardTestRequirements {
-    #[serde(default)]
-    required_env: Vec<String>,
-    /// Explicitly verified lifetime contract for sharing one Starry boot.
-    #[serde(default)]
-    shared_boot: bool,
-    /// Opt in selected runtime variants without enabling other board workflows.
-    #[serde(default)]
-    shared_boot_selectors: Vec<String>,
 }
 
 pub(crate) fn labeled_board_cases<T: BoardTestGroupInfo>(groups: Vec<T>) -> Vec<(String, String)> {
@@ -295,79 +274,6 @@ pub(crate) fn discover_board_case_build_infos(
         .collect()
 }
 
-pub(crate) fn load_board_test_required_env(case_dir: &Path) -> anyhow::Result<Vec<String>> {
-    Ok(load_board_test_requirements(case_dir)?.required_env)
-}
-
-pub(crate) fn board_test_shared_boot(case_dir: &Path, selector: &str) -> anyhow::Result<bool> {
-    let requirements = load_board_test_requirements(case_dir)?;
-    Ok(requirements.shared_boot
-        || requirements
-            .shared_boot_selectors
-            .iter()
-            .any(|selected| selected == selector))
-}
-
-fn load_board_test_requirements(case_dir: &Path) -> anyhow::Result<BoardTestRequirements> {
-    let path = case_dir.join(BOARD_TEST_REQUIREMENTS_FILE);
-    let source = match fs::read_to_string(&path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BoardTestRequirements::default());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
-        }
-    };
-    let requirements: BoardTestRequirements =
-        toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))?;
-    let mut names = BTreeSet::new();
-    for name in &requirements.required_env {
-        ensure!(
-            valid_environment_name(name),
-            "invalid required environment variable `{name}` in {}",
-            path.display()
-        );
-        ensure!(
-            names.insert(name.as_str()),
-            "duplicate required environment variable `{name}` in {}",
-            path.display()
-        );
-    }
-    let mut selectors = BTreeSet::new();
-    for selector in &requirements.shared_boot_selectors {
-        ensure!(
-            !selector.is_empty() && selector.trim() == selector && selectors.insert(selector),
-            "empty or duplicate shared boot selector in {}",
-            path.display()
-        );
-    }
-    Ok(requirements)
-}
-
-pub(crate) fn missing_required_env(required: &[String]) -> Vec<String> {
-    missing_required_env_with(required, |name| env::var_os(name))
-}
-
-fn missing_required_env_with(
-    required: &[String],
-    mut lookup: impl FnMut(&str) -> Option<OsString>,
-) -> Vec<String> {
-    required
-        .iter()
-        .filter(|name| lookup(name).is_none_or(|value| value.is_empty()))
-        .cloned()
-        .collect()
-}
-
-fn valid_environment_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|byte| byte == b'_' || byte.is_ascii_alphabetic())
-        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
-}
-
 fn available_values<'a>(values: impl Iterator<Item = &'a str>) -> String {
     let available = values
         .collect::<std::collections::BTreeSet<_>>()
@@ -491,46 +397,6 @@ mod tests {
             .expect("phytiumpi board config should be discovered");
         assert_eq!(orangepi.case_dir, case_dir);
         assert_eq!(phytiumpi.case_dir, nested_case_dir);
-    }
-
-    #[test]
-    fn required_environment_treats_absent_and_empty_values_as_missing() {
-        let required = vec![
-            "ABSENT".to_string(),
-            "EMPTY".to_string(),
-            "PRESENT".to_string(),
-        ];
-        let missing = missing_required_env_with(&required, |name| match name {
-            "EMPTY" => Some(std::ffi::OsString::new()),
-            "PRESENT" => Some(std::ffi::OsString::from("configured")),
-            _ => None,
-        });
-
-        assert_eq!(missing, ["ABSENT", "EMPTY"]);
-    }
-
-    #[test]
-    fn shared_boot_opt_in_does_not_enable_other_runtime_variants() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(BOARD_TEST_REQUIREMENTS_FILE);
-        assert!(!board_test_shared_boot(root.path(), "fixture-loopback").unwrap());
-        fs::write(
-            &path,
-            "required_env = [\"FIXTURE_ENV\"]\nshared_boot_selectors = [\"fixture-loopback\"]\n",
-        )
-        .unwrap();
-        assert!(board_test_shared_boot(root.path(), "fixture-loopback").unwrap());
-        assert!(!board_test_shared_boot(root.path(), "fixture-actuator").unwrap());
-        assert_eq!(
-            load_board_test_required_env(root.path()).unwrap(),
-            ["FIXTURE_ENV"]
-        );
-        fs::write(&path, "shared_boot = true\n").unwrap();
-        assert!(board_test_shared_boot(root.path(), "fixture-loopback").unwrap());
-        for invalid in ["[\"fixture\", \"fixture\"]", "[\"\"]", "[\" fixture\"]"] {
-            fs::write(&path, format!("shared_boot_selectors = {invalid}\n")).unwrap();
-            assert!(board_test_shared_boot(root.path(), "fixture").is_err());
-        }
     }
 
     #[test]

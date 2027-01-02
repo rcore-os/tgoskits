@@ -142,26 +142,26 @@ struct CrossRegistration {
 }
 
 pub(super) fn discover(
-    target: &Target,
     metadata: &Metadata,
-) -> anyhow::Result<Vec<Entry<CrossTestArgs>>> {
+    include: impl Fn(&Target) -> bool,
+) -> anyhow::Result<Vec<(Target, Entry<CrossTestArgs>)>> {
     let mut entries = Vec::new();
     for package in metadata.workspace_packages() {
         let Some(value) = package.metadata.get("cross-test") else {
             continue;
         };
-        discover_package(target, metadata, package, value, &mut entries)
+        discover_package(metadata, package, value, &include, &mut entries)
             .with_context(|| format!("invalid cross-test suite in {}", package.manifest_path))?;
     }
     Ok(entries)
 }
 
 fn discover_package(
-    target: &Target,
     metadata: &Metadata,
     package: &Package,
     value: &serde_json::Value,
-    entries: &mut Vec<Entry<CrossTestArgs>>,
+    include: &impl Fn(&Target) -> bool,
+    entries: &mut Vec<(Target, Entry<CrossTestArgs>)>,
 ) -> anyhow::Result<()> {
     let registrations: Vec<CrossRegistration> = serde_json::from_value(value.clone())?;
     ensure!(
@@ -179,27 +179,34 @@ fn discover_package(
                 registration.os,
                 arch
             );
+            let target = Target {
+                os: registration.os.clone(),
+                env: "qemu".into(),
+                name: arch.clone(),
+            };
+            if include(&target) {
+                entries.push((
+                    target,
+                    Entry {
+                        case: Case {
+                            batch: id.clone(),
+                            id: id.clone(),
+                            variant: "default".into(),
+                            build: Some(package.manifest_path.as_std_path().to_path_buf()),
+                            ..Case::default()
+                        },
+                        payload: CrossTestArgs {
+                            arch: arch.clone(),
+                            packages: vec![package.name.to_string()],
+                            features: registration.features.clone(),
+                            no_default_features: registration.no_default_features,
+                            lib: registration.lib,
+                            name_filter: registration.name_filter.clone(),
+                        },
+                    },
+                ));
+            }
         }
-        if registration.os != target.os || !registration.arches.contains(&target.name) {
-            continue;
-        }
-        entries.push(Entry {
-            case: Case {
-                batch: id.clone(),
-                id,
-                variant: "default".to_owned(),
-                build: Some(package.manifest_path.as_std_path().to_path_buf()),
-                ..Case::default()
-            },
-            payload: CrossTestArgs {
-                arch: target.name.clone(),
-                packages: vec![package.name.to_string()],
-                features: registration.features,
-                no_default_features: registration.no_default_features,
-                lib: registration.lib,
-                name_filter: registration.name_filter,
-            },
-        });
     }
     Ok(())
 }

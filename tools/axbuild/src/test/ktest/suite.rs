@@ -44,9 +44,9 @@ struct QemuVariant {
 
 pub(crate) fn discover(
     root: &Path,
-    target: &Target,
     metadata: &Metadata,
-) -> anyhow::Result<Vec<Entry<QemuUnit>>> {
+    include: impl Fn(&Target) -> bool,
+) -> anyhow::Result<Vec<(Target, Entry<QemuUnit>)>> {
     let mut entries = Vec::new();
     for package in metadata.workspace_packages() {
         // Other axtest targets remain available via the explicit ktest CLI.
@@ -58,7 +58,7 @@ pub(crate) fn discover(
         {
             continue;
         }
-        discover_package(root, target, metadata, package, &mut entries)
+        discover_package(root, metadata, package, &include, &mut entries)
             .with_context(|| format!("invalid axtest suite in {}", package.manifest_path))?;
     }
     Ok(entries)
@@ -66,10 +66,10 @@ pub(crate) fn discover(
 
 fn discover_package(
     root: &Path,
-    target: &Target,
     metadata: &Metadata,
     package: &Package,
-    entries: &mut Vec<Entry<QemuUnit>>,
+    include: &impl Fn(&Target) -> bool,
+    entries: &mut Vec<(Target, Entry<QemuUnit>)>,
 ) -> anyhow::Result<()> {
     let axtest = axtest_metadata(&package.name, &package.metadata)?;
     let suite = axtest.suite.as_ref().context("expected a suite table")?;
@@ -94,7 +94,12 @@ fn discover_package(
     )?;
     ensure!(!plan.is_empty(), "suite matches no QEMU axtest targets");
     for unit in plan {
-        if runtime_name(unit.runtime) != target.os || unit.arch != target.name {
+        let target = Target {
+            os: runtime_name(unit.runtime).into(),
+            env: "qemu".into(),
+            name: unit.arch.clone(),
+        };
+        if !include(&target) {
             continue;
         }
         let defaults = QemuOverrides::default();
@@ -120,11 +125,14 @@ fn discover_package(
                 }
             })
             .collect::<Vec<_>>();
-        entries.push(Entry {
-            case,
-            payload: qemu,
-        });
-        entries.extend(variants);
+        entries.push((
+            target.clone(),
+            Entry {
+                case,
+                payload: qemu,
+            },
+        ));
+        entries.extend(variants.into_iter().map(|entry| (target.clone(), entry)));
     }
     Ok(())
 }
@@ -173,6 +181,7 @@ fn qemu_case(qemu: &QemuUnit, package: &DiscoveredKtestPackage) -> Case {
                 .to_path_buf(),
         ),
         run: Some(qemu.qemu_config.clone()),
+        adapter_verdict: true,
         inputs,
         ..Case::default()
     }

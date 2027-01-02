@@ -1,12 +1,10 @@
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
 
 use super::{
     super::{
@@ -18,7 +16,10 @@ use super::{
     },
     Case, Entry, Launch, Selection, entry, member_entries,
 };
-use crate::{arceos::ArceOS, context::RequestEnvironment, execution::qemu::HostCpuAffinityGuard};
+use crate::{
+    arceos::ArceOS, context::RequestEnvironment, execution::qemu::HostCpuAffinityGuard,
+    test::suite::policy::Policies,
+};
 
 pub(super) fn discover(root: &Path, arch: &str) -> anyhow::Result<Vec<Entry<Selection>>> {
     let (arch, target) = resolve_target(arch)?;
@@ -114,20 +115,6 @@ pub(super) async fn run_batch(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RustReruns {
-    rerun: Vec<RustRerun>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RustRerun {
-    arch: String,
-    variant: String,
-    host_cpu_affinity: Vec<usize>,
-}
-
 fn discover_rust(
     root: &Path,
     dir: &Path,
@@ -137,6 +124,7 @@ fn discover_rust(
     reruns: &mut Vec<Entry<Selection>>,
 ) -> anyhow::Result<()> {
     let suite = rust_suite::load_catalog(dir)?;
+    let mut policies = Policies::default();
     let inputs = vec![
         dir.join("suite.toml"),
         assets::arceos_test_root(root).join("common/rust"),
@@ -147,14 +135,8 @@ fn discover_rust(
         let mut row = qemu_case(&case, id, inputs.clone());
         row.members = case.features.clone();
         for member in &row.members {
-            let path = dir.join("cases").join(member).join("suite-variants.toml");
-            if !path.is_file() {
-                continue;
-            }
-            let profiles: RustReruns = toml::from_str(&fs::read_to_string(&path)?)
-                .with_context(|| format!("invalid {}", path.display()))?;
-            for profile in profiles
-                .rerun
+            for profile in policies
+                .reruns(dir, &format!("rust/{member}"))?
                 .into_iter()
                 .filter(|profile| profile.arch == arch)
             {
@@ -170,24 +152,12 @@ fn discover_rust(
                 .context("missing variant's Rust test case")?;
                 let id = format!("rust/{member}");
                 let mut variant = qemu_case(&case, id.clone(), inputs.clone());
-                ensure!(
-                    !profile.variant.is_empty()
-                        && profile.variant != "default"
-                        && profile
-                            .variant
-                            .bytes()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
-                        && !profile.host_cpu_affinity.is_empty(),
-                    "invalid Rust test rerun variant in {}",
-                    path.display()
-                );
                 variant.batch = format!("{id}/{}", profile.variant);
                 variant.variant = profile.variant;
-                if !cfg!(target_os = "linux") {
-                    variant.skip = Some("host CPU affinity requires Linux".into());
-                }
+                variant
+                    .host_cpu_affinity
+                    .clone_from(&profile.host_cpu_affinity);
                 variant.members = vec![member.clone()];
-                variant.inputs.push(path.clone());
                 reruns.push(entry(
                     variant,
                     member.clone(),
@@ -231,6 +201,7 @@ fn discover_c(dir: &Path, arch: &str, target: &str) -> anyhow::Result<Vec<Entry<
                 run: Some(run.clone()),
                 inputs: vec![dir.join("suite.toml"), dir.join("src")],
                 members: selection.members().into_iter().map(str::to_owned).collect(),
+                adapter_verdict: true,
                 ..Case::default()
             };
             member_entries(case, &launch, |member| format!("c/{member}"))
@@ -270,6 +241,7 @@ fn discover_declared(
             run: Some(suite_dir.join(&batch.qemu_config)),
             inputs,
             members: batch.tests.iter().map(|test| test.id.clone()).collect(),
+            adapter_verdict: batch.mode == declared::catalog::Mode::Normal,
             ..Case::default()
         };
         let launch = Arc::new(Launch::Declared {

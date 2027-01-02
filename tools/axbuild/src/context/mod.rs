@@ -784,7 +784,7 @@ fn configure_loongarch_qemu_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn find_loongarch_qemu_dir() -> Option<PathBuf> {
+pub(crate) fn find_loongarch_qemu_dir() -> Option<PathBuf> {
     let env_executable = env::var_os("AXBUILD_QEMU_SYSTEM_LOONGARCH64")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
