@@ -1,4 +1,7 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+};
 use core::{
     fmt,
     num::NonZeroUsize,
@@ -6,8 +9,8 @@ use core::{
 };
 
 use crate::{
-    ContiguousArray, DeviceDma, DmaAccessError, DmaCoherency, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaSegment, check_dma_align, check_dma_range,
+    ContiguousArray, DeviceDma, DmaAccessError, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+    DmaDirection, DmaError, DmaSegment, check_dma_align, dma_alignment,
 };
 
 /// Reserves one owner's storage across independently mapped DMA views.
@@ -17,7 +20,10 @@ use crate::{
 /// mappings may have CPU aliases that do not participate in it. Device reads
 /// of the same real storage may hold the gate together; a write, a CPU access
 /// and an exclusive mapping need the gate alone. The gate never blocks or
-/// waits, and it is neither a hardware barrier nor cache maintenance.
+/// waits, and it is neither a hardware barrier nor cache maintenance. Once
+/// quarantined after an unconfirmed backend rollback or invalidation, every
+/// subsequent reservation attempt fails with [`DmaAccessError::Quarantined`],
+/// while already-held reservations are left undisturbed until retired.
 #[derive(Debug, Default)]
 pub struct DmaMemoryAccess {
     state: AtomicUsize,
@@ -26,13 +32,37 @@ pub struct DmaMemoryAccess {
 /// No reservation: the storage is free.
 const GATE_IDLE: usize = 0;
 
-/// One exclusive reservation. It is the only value above the reader range.
-const GATE_EXCLUSIVE: usize = usize::MAX;
-
 /// Highest representable shared reader count. Incrementing a count at this
-/// limit would produce a value indistinguishable from `GATE_EXCLUSIVE`, so a
-/// further reader is refused instead of wrapping into the exclusive slot.
+/// limit would collide with the sentinel values above it, so a further reader
+/// is refused instead of wrapping into the exclusive or quarantined slot.
 const GATE_MAX_READERS: usize = usize::MAX - 2;
+
+/// One exclusive reservation.
+const GATE_EXCLUSIVE: usize = usize::MAX - 1;
+
+/// Terminal quarantine state set when rollback or invalidation fails.
+const GATE_QUARANTINED: usize = usize::MAX;
+
+/// Weak, quarantine-only handle to a backing's [`DmaMemoryAccess`] gate.
+///
+/// Holding this handle never retains the underlying mapping, pages, or
+/// exporter, and grants no permission to reserve CPU or device access.
+#[derive(Clone, Debug)]
+pub struct BackingQuarantine(Weak<DmaMemoryAccess>);
+
+impl BackingQuarantine {
+    /// Terminally quarantines the gate if it is still reachable.
+    pub fn quarantine(&self) {
+        if let Some(gate) = self.0.upgrade() {
+            gate.quarantine();
+        }
+    }
+
+    /// Whether the gate is still reachable and terminally quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.0.upgrade().is_some_and(|gate| gate.is_quarantined())
+    }
+}
 
 impl DmaMemoryAccess {
     /// Reserves the storage for external CPU access. Hold the guard until that
@@ -45,6 +75,26 @@ impl DmaMemoryAccess {
         })
     }
 
+    /// Transitions the gate into terminal quarantine.
+    ///
+    /// Existing reservations are not disturbed, and releasing them must not
+    /// clear this state.
+    pub(crate) fn quarantine(&self) {
+        self.state.store(GATE_QUARANTINED, Ordering::Release);
+    }
+
+    /// Whether the backend has permanently quarantined this storage gate.
+    pub fn is_quarantined(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GATE_QUARANTINED
+    }
+
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {
+        if self.is_quarantined() {
+            return Err(DmaAccessError::Quarantined);
+        }
+        Ok(())
+    }
+
     /// Takes the exclusive reservation used by CPU access, exclusive mappings
     /// and shared writes.
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<MemoryReservation, DmaAccessError> {
@@ -53,9 +103,15 @@ impl DmaMemoryAccess {
                 GATE_IDLE,
                 GATE_EXCLUSIVE,
                 Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::Acquire,
             )
-            .map_err(|_| DmaAccessError::Busy)?;
+            .map_err(|current| {
+                if current == GATE_QUARANTINED {
+                    DmaAccessError::Quarantined
+                } else {
+                    DmaAccessError::Busy
+                }
+            })?;
         Ok(MemoryReservation {
             gate: Arc::clone(self),
             kind: ReservationKind::Exclusive,
@@ -65,8 +121,11 @@ impl DmaMemoryAccess {
     /// Joins the shared readers of the same real storage, which device reads
     /// of shared bytes may do concurrently.
     pub(crate) fn reserve_shared(self: &Arc<Self>) -> Result<MemoryReservation, DmaAccessError> {
-        let mut observed = self.state.load(Ordering::Relaxed);
+        let mut observed = self.state.load(Ordering::Acquire);
         loop {
+            if observed == GATE_QUARANTINED {
+                return Err(DmaAccessError::Quarantined);
+            }
             // An exclusive reservation and a saturated reader count are both
             // conflicts; the guard also rules the increment out of the
             // exclusive value without overflow checking.
@@ -77,7 +136,7 @@ impl DmaMemoryAccess {
                 observed,
                 observed + 1,
                 Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::Acquire,
             ) {
                 Ok(_) => {
                     return Ok(MemoryReservation {
@@ -99,6 +158,13 @@ pub struct DmaCpuAccess {
     _reservation: MemoryReservation,
 }
 
+impl DmaCpuAccess {
+    /// Whether this CPU reservation guards the exact provided storage gate.
+    pub fn belongs_to(&self, gate: &Arc<DmaMemoryAccess>) -> bool {
+        Arc::ptr_eq(&self._reservation.gate, gate)
+    }
+}
+
 /// Which gate slot one reservation holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReservationKind {
@@ -118,17 +184,43 @@ impl Drop for MemoryReservation {
     fn drop(&mut self) {
         // Release the software reservation after any required cache sync.
         // Only the holder of the exclusive slot clears it; readers decrement
-        // their own shared count.
+        // their own shared count. Terminal quarantine is never cleared.
         match self.kind {
-            ReservationKind::Exclusive => self.gate.state.store(GATE_IDLE, Ordering::Release),
+            ReservationKind::Exclusive => {
+                if let Err(current) = self.gate.state.compare_exchange(
+                    GATE_EXCLUSIVE,
+                    GATE_IDLE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    debug_assert_eq!(
+                        current, GATE_QUARANTINED,
+                        "unbalanced exclusive DMA storage gate release"
+                    );
+                }
+            }
             ReservationKind::Shared => {
-                // Release ordering publishes this reader's accesses to
-                // whichever acquirer takes the storage next.
-                let previous = self.gate.state.fetch_sub(1, Ordering::Release);
-                debug_assert!(
-                    previous != GATE_IDLE && previous != GATE_EXCLUSIVE,
-                    "unbalanced shared DMA storage gate release"
-                );
+                let mut observed = self.gate.state.load(Ordering::Relaxed);
+                loop {
+                    if observed == GATE_QUARANTINED {
+                        return;
+                    }
+                    debug_assert!(
+                        observed != GATE_IDLE && observed != GATE_EXCLUSIVE,
+                        "unbalanced shared DMA storage gate release"
+                    );
+                    // Release ordering publishes this reader's accesses to
+                    // whichever acquirer takes the storage next.
+                    match self.gate.state.compare_exchange_weak(
+                        observed,
+                        observed - 1,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return,
+                        Err(current) => observed = current,
+                    }
+                }
             }
         }
     }
@@ -287,10 +379,14 @@ impl DmaMapping {
         if !scope.same_scope(backing.device()) {
             return Err(DmaAccessError::WrongOwner);
         }
+        backing.access_gate().check_not_quarantined()?;
         let info = scope.info();
         let cache = CacheMaintenance::derive(backing.cpu_memory_type(), info.coherency());
-        let len =
-            Self::validate_import(info, backing.device().info().domain(), backing.segments())?;
+        let len = validate_segments(info.constraints(), backing.segments())?;
+        let backing_constraints = backing.device().info().constraints();
+        if backing_constraints != info.constraints() {
+            validate_segments(backing_constraints, backing.segments())?;
+        }
         let gate = Arc::clone(backing.access_gate());
         let direction = backing.direction();
         let access_model = backing.access_model();
@@ -305,40 +401,6 @@ impl DmaMapping {
             len,
             direction,
         })))
-    }
-
-    fn validate_import(
-        info: DmaDeviceInfo,
-        domain: DmaDomainId,
-        segments: &[DmaSegment],
-    ) -> Result<NonZeroUsize, DmaAccessError> {
-        if info.domain() != domain {
-            return Err(DmaError::DomainMismatch {
-                requested: info.domain(),
-                backend: domain,
-            }
-            .into());
-        }
-
-        let constraints = info.constraints();
-        if let Some(max) = constraints.max_segments
-            && segments.len() > max.get()
-        {
-            return Err(DmaAccessError::TooManySegments {
-                actual: segments.len(),
-                max: max.get(),
-            });
-        }
-
-        let mut len = 0usize;
-        for segment in segments {
-            check_dma_range(segment.addr, segment.len.get(), constraints)?;
-            check_dma_align(segment.addr, constraints.align)?;
-            len = len
-                .checked_add(segment.len.get())
-                .ok_or(DmaAccessError::LengthOverflow)?;
-        }
-        NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
     }
 
     /// Logical byte length of the mapping.
@@ -393,9 +455,43 @@ impl DmaMapping {
     }
 
     /// Whether these mappings coordinate access through the same storage
-    /// gate. This does not compare address ranges or grant access.
+    /// gate. This does not compare device addresses, extent, or permissions,
+    /// and does not grant access.
     pub fn shares_access_gate(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
+    }
+
+    /// A transient index key while the mapping is retained, never a lease ID.
+    pub(crate) fn access_gate_key(&self) -> usize {
+        Arc::as_ptr(&self.0.gate).addr()
+    }
+
+    /// Whether this handle holds the sole strong reference to the mapping.
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// Terminally quarantines the backing's shared access gate.
+    ///
+    /// Existing reservations are undisturbed, and releasing them never clears
+    /// the quarantine state. This method releases no pages or translations.
+    pub fn quarantine_backing(&self) {
+        self.0.gate.quarantine();
+    }
+
+    /// Returns a weak handle capable only of inspecting or quarantining this
+    /// mapping's access gate without retaining the mapping or its backing.
+    pub fn quarantine_handle(&self) -> BackingQuarantine {
+        BackingQuarantine(Arc::downgrade(&self.0.gate))
+    }
+
+    /// Whether the mapping's shared access gate has been quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.0.gate.is_quarantined()
+    }
+
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {
+        self.0.gate.check_not_quarantined()
     }
 
     /// Reserves the gate for one new access epoch in `direction`.
@@ -480,6 +576,56 @@ impl DmaMapping {
             }
         }
     }
+}
+
+impl DeviceDma {
+    /// Checks a device-visible layout in logical transfer order, without copying it.
+    ///
+    /// Both the queue and the device must accept the segment count. The layout
+    /// must cover exactly `bytes`; addresses need not increase across segments.
+    /// This checks geometry only. The caller must retain the mappings and verify
+    /// their device scope and access direction before publishing descriptors.
+    pub fn validate_segments(
+        &self,
+        segments: &[DmaSegment],
+        bytes: NonZeroUsize,
+        max_segments: NonZeroUsize,
+    ) -> Result<(), DmaAccessError> {
+        let mut constraints = self.info().constraints();
+        constraints.max_segments =
+            crate::narrower_limit(constraints.max_segments, Some(max_segments));
+        if validate_segments(constraints, segments)? != bytes {
+            return Err(DmaAccessError::InvalidArgument(
+                "DMA segments do not exactly cover the transfer",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_segments(
+    constraints: DmaConstraints,
+    segments: &[DmaSegment],
+) -> Result<NonZeroUsize, DmaAccessError> {
+    if let Some(max) = constraints.max_segments
+        && segments.len() > max.get()
+    {
+        return Err(DmaAccessError::TooManySegments {
+            actual: segments.len(),
+            max: max.get(),
+        });
+    }
+
+    let align = dma_alignment(constraints.align, 1)?;
+    let mut len = 0usize;
+    for segment in segments {
+        constraints.validate_range(segment.addr, segment.len.get())?;
+        check_dma_align(segment.addr, align)?;
+        len = len
+            .checked_add(segment.len.get())
+            .ok_or(DmaAccessError::LengthOverflow)?;
+    }
+    NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
 }
 
 impl fmt::Debug for DmaMapping {

@@ -40,7 +40,7 @@ impl SharedFramebuffer {
         // this exact capability and the sole storage gate. The display pool
         // therefore imports one registration scope, not a re-derived one.
         let mapping = storage
-            .attach(dma, DmaDirection::ToDevice)
+            .attach_with_owner(dma, DmaDirection::ToDevice, ())
             .map_err(|error| match error {
                 DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
                 _ => DisplayError::Unsupported,

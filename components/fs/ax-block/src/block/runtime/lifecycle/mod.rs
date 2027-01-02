@@ -1903,10 +1903,15 @@ impl DeviceRef {
             let mut completion = completions
                 .pop_front()
                 .expect("completion sender count matches request batch");
+            let multi_segment = request
+                .data
+                .as_ref()
+                .is_some_and(|data| data.segments().len() > 1);
             completion.account(super::io_stats::RequestAccounting::new(
                 Arc::clone(&self.inner.io_metrics),
                 request.op,
                 sectors_for_blocks(info.device.logical_block_size, request.block_count),
+                multi_segment,
             ));
             submissions.push_back(Submission {
                 request,

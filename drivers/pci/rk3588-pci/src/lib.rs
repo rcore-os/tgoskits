@@ -437,7 +437,7 @@ impl Rk3588PcieHost {
     fn read_config32(&self, address: PciAddress, offset: u16) -> Option<u32> {
         if Self::valid_root_access(address) {
             if usize::from(offset) == PCI_PRIMARY_BUS_OFFSET {
-                return Some((u32::from(self.logical_bus_end) << 16) | (1 << 8));
+                return Some(self.physical_bus_number_reg(0, 1, self.logical_bus_end));
             }
             return Some(read32(&self.dbi, usize::from(offset)));
         }
@@ -457,11 +457,8 @@ impl Rk3588PcieHost {
 
     fn write_config32(&self, address: PciAddress, offset: u16, value: u32) {
         if Self::valid_root_access(address) {
-            let value = if usize::from(offset) == PCI_PRIMARY_BUS_OFFSET {
-                self.translate_bus_number_reg(value)
-            } else {
-                value
-            };
+            // The enumerator already programs firmware bus numbers. Only
+            // configuration cycle targets use local bus numbers.
             write32(&self.dbi, usize::from(offset), value);
             return;
         }
@@ -515,13 +512,6 @@ impl Rk3588PcieHost {
         u32::from(self.root_bus(primary))
             | (u32::from(self.root_bus(secondary)) << 8)
             | (u32::from(self.root_bus(subordinate)) << 16)
-    }
-
-    fn translate_bus_number_reg(&self, value: u32) -> u32 {
-        let primary = (value & 0xff) as u8;
-        let secondary = ((value >> 8) & 0xff) as u8;
-        let subordinate = ((value >> 16) & 0xff) as u8;
-        (value & 0xff00_0000) | self.physical_bus_number_reg(primary, secondary, subordinate)
     }
 
     fn program_outbound_atu(
@@ -673,11 +663,25 @@ impl DriverGeneric for Rk3588PcieHost {
 
 impl Interface for Rk3588PcieHost {
     fn read(&mut self, address: PciAddress, offset: u16) -> u32 {
-        self.read_config32(address, offset).unwrap_or(u32::MAX)
+        self.local_address(address)
+            .and_then(|local| self.read_config32(local, offset))
+            .unwrap_or(u32::MAX)
     }
 
     fn write(&mut self, address: PciAddress, offset: u16, value: u32) {
-        self.write_config32(address, offset, value);
+        if let Some(local) = self.local_address(address) {
+            self.write_config32(local, offset, value);
+        }
+    }
+}
+
+impl Rk3588PcieHost {
+    // Keep the firmware BDF visible to DMA and MSI. Only the DesignWare
+    // config path numbers the root as zero and its direct child as one.
+    fn local_address(&self, address: PciAddress) -> Option<PciAddress> {
+        let bus = address.bus().checked_sub(self.bus_base)?;
+        (bus <= self.logical_bus_end)
+            .then(|| PciAddress::new(address.segment(), bus, address.device(), address.function()))
     }
 }
 

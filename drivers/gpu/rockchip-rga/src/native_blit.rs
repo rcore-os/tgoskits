@@ -8,8 +8,8 @@ use core::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaDomainId, DmaError,
-    DmaMapping, DmaMappingBacking,
+    DeviceDma, DmaAccessError, DmaAccessPool, DmaDirection, DmaDomainId, DmaError, DmaMapping,
+    DmaMappingBacking, PreparedBatch, PublishedBatch, RetireBatchError,
 };
 use rdif_blit::{
     BlitCompletion, BlitError, BlitOperation, BlitSubmission, Completion, OperationId, Submission,
@@ -28,6 +28,7 @@ use crate::{
 
 const COMMAND_BYTES: usize = registers::CMD_BUFFER_WORDS * size_of::<u32>();
 // Two images, each with at most two backing mappings, plus the command list.
+const MAX_IMAGE_PLANES: usize = 4;
 const LEASE_SLOTS: usize = 5;
 
 // IDs only distinguish independently-owned core lifetimes; no data is published here.
@@ -39,15 +40,16 @@ pub(super) struct NativeBlit {
     pool: DmaAccessPool,
     command: Option<DmaMapping>,
     pending: Option<Pending>,
+    retirement_error: Option<RetireBatchError>,
+    retirement_primary_error: Option<BlitError>,
 }
 
 struct Pending {
     id: OperationId,
-    leases: Leases,
+    batch: PublishedBatch,
 }
 
-struct Leases([Option<DmaAccessId>; LEASE_SLOTS]);
-
+#[derive(Debug)]
 enum AdmitError {
     Busy,
     Reject(BlitError),
@@ -71,6 +73,7 @@ impl From<DmaAccessError> for AdmitError {
 pub(super) fn mapping_error(error: DmaAccessError) -> BlitError {
     match error {
         DmaAccessError::Dma(DmaError::NoMemory) => BlitError::NoMemory,
+        DmaAccessError::Dma(DmaError::Unsupported(_)) => BlitError::Unsupported,
         DmaAccessError::IdExhausted => BlitError::IdExhausted,
         DmaAccessError::Closed | DmaAccessError::Quarantined => BlitError::Offline,
         _ => BlitError::Mapping,
@@ -88,7 +91,7 @@ impl NativeBlit {
             return Err(BlitError::Mapping);
         }
         let pool = DmaAccessPool::new(dma, NonZeroUsize::new(LEASE_SLOTS).unwrap())
-            .map_err(|_| BlitError::NoMemory)?;
+            .map_err(|error| mapping_error(DmaAccessError::Dma(error)))?;
         let device = LAST_DEVICE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 last.checked_add(1)
@@ -102,6 +105,8 @@ impl NativeBlit {
             pool,
             command: None,
             pending: None,
+            retirement_error: None,
+            retirement_primary_error: None,
         })
     }
 
@@ -153,11 +158,17 @@ impl NativeBlit {
         if self.pool.is_closed() {
             return Err(BlitError::Offline);
         }
-        // Addresses are deliberately unavailable without leases. Use relative
-        // byte offsets for the pure hardware layout/geometry check. Admission
-        // repeats it with actual addresses, including physical overlap checks.
-        self.lower(request, |_, plane, _, _| Ok(plane.start))
-            .map(|_| ())
+        // A pure layout check uses offsets. Only admission resolves actual
+        // device addresses and rejects overlaps before publishing the batch.
+        match lower(request, |image, range, plane, direction| {
+            let memory = &image.memories[image.layout.planes[plane].memory_index as usize];
+            self.pool.validate_mapping(memory, direction)?;
+            Ok(range.start)
+        }) {
+            Ok(_) => Ok(()),
+            Err(AdmitError::Reject(error)) => Err(error),
+            Err(AdmitError::Busy) => Err(mapping_error(DmaAccessError::Busy)),
+        }
     }
 
     pub(super) fn submit(
@@ -186,18 +197,27 @@ impl NativeBlit {
 
         // Resolve and retain each backing while constructing the actual hardware
         // command. Every fallible step is before the command doorbell.
-        let mut leases = Leases(core::array::from_fn(|_| None));
-        let result = self.prepare(request, &mut leases).and_then(|address| {
-            // SAFETY: the command and every encoded plane were prepared under
-            // leases retained by this pool, with ranges checked before publication.
-            unsafe { backend.start_command(address) }.map_err(hw_error)?;
-            Ok(())
-        });
-        if let Err(error) = result {
-            // SAFETY: start_command can fail only before the doorbell and the
-            // leases have not otherwise been published to hardware.
-            unsafe { leases.retire(&mut self.pool) };
-            return Err(error);
+        if self.command.is_none() {
+            self.command = Some(self.pool.allocate_mapping(
+                NonZeroUsize::new(COMMAND_BYTES).unwrap(),
+                COMMAND_BYTES,
+                DmaDirection::ToDevice,
+            )?);
+        }
+        let cmd = self.command.as_ref().ok_or(BlitError::Mapping)?;
+        let (prepared, address) = prepare_submission(&mut self.pool, cmd, request)?;
+        // Re-check cross-pool quarantine across every image plane and the
+        // command buffer immediately before launching hardware. Dropping an
+        // unpublished `PreparedBatch` cancels its leases without CPU sync.
+        let batch = prepared.publish()?;
+        // SAFETY: the command and every encoded plane are covered by `batch`,
+        // validated and published immediately before the doorbell.
+        if let Err(error) = unsafe { backend.start_command(address) } {
+            let start_error = start_command_error(error, backend);
+            // SAFETY: `RgaBackend::start_command` can fail only before the
+            // doorbell, so no hardware access was published for this batch.
+            unsafe { self.retire_batch(batch, Some(start_error)) };
+            return Err(start_error.into());
         }
 
         self.serial = sequence.get();
@@ -206,80 +226,33 @@ impl NativeBlit {
             generation: NonZeroU64::MIN,
             sequence,
         };
-        self.pending = Some(Pending { id, leases });
+        self.pending = Some(Pending { id, batch });
         Ok(id)
     }
 
-    fn prepare(&mut self, request: &BlitOperation, leases: &mut Leases) -> Result<u32, AdmitError> {
-        // Reuse a lease when the two planes of an image share one memory index.
-        let mut resolved: [[Option<(u32, u64)>; 2]; 2] = [[None; 2]; 2];
-        let mut ranges: [Option<Range<u64>>; 4] = core::array::from_fn(|_| None);
-        let op = lower(request, |image, range, plane_index, direction| {
-            let side = usize::from(direction == DmaDirection::FromDevice);
-            let memory_index = image.layout.planes[plane_index].memory_index;
-            let slot = &mut resolved[side];
-            let base = if let Some((_, base)) = slot
-                .iter()
-                .flatten()
-                .find(|(index, _)| *index == memory_index)
-            {
-                *base
+    /// # Safety
+    /// No further hardware access may use any lease in `batch`.
+    unsafe fn retire_batch(&mut self, batch: PublishedBatch, primary_error: Option<BlitError>) {
+        // SAFETY: the caller proved non-publication or completion for the whole batch.
+        if let Err(error) = unsafe { self.pool.retire_batch_after_stop(batch) } {
+            if let Some(primary) = primary_error {
+                log::error!(
+                    "RGA2 operation failed ({primary}) and could not retire DMA batch ({})",
+                    error.error()
+                );
             } else {
-                let slot_index = usize::from(slot[0].is_some());
-                let memory = &image.memories[memory_index as usize];
-                let base =
-                    leases.begin(&mut self.pool, memory, direction, side * 2 + slot_index)?;
-                slot[slot_index] = Some((memory_index, base));
-                base
-            };
-            let start = base.checked_add(range.start).ok_or(BlitError::Mapping)?;
-            let end = base.checked_add(range.end).ok_or(BlitError::Mapping)?;
-            if ranges
-                .iter()
-                .flatten()
-                .any(|r| r.start < end && start < r.end)
-            {
-                return Err(BlitError::Overlap.into());
+                log::error!("RGA2 could not retire DMA batch: {}", error.error());
             }
-            ranges[side * 2 + plane_index] = Some(start..end);
-            Ok(start)
-        })?;
-        let words = command::encode(&op).map_err(hw_error)?;
-        let cmd = match &self.command {
-            Some(cmd) => cmd,
-            None => self.command.insert(self.pool.allocate_mapping(
-                NonZeroUsize::new(COMMAND_BYTES).unwrap(),
-                COMMAND_BYTES,
-                DmaDirection::ToDevice,
-            )?),
-        };
-        cmd.with_cpu_bytes(|bytes| {
-            for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.words()) {
-                dst.copy_from_slice(&word.to_le_bytes());
+            if self.retirement_error.is_none() {
+                self.retirement_error = Some(error);
+                self.retirement_primary_error = primary_error;
+            } else {
+                log::error!(
+                    "RGA2 already retained an unretired DMA batch; additional failure: {}",
+                    error.error()
+                );
             }
-        })?;
-        let address = leases.begin(&mut self.pool, cmd, DmaDirection::ToDevice, LEASE_SLOTS - 1)?;
-        u32::try_from(address).map_err(|_| BlitError::Mapping.into())
-    }
-
-    fn lower(
-        &self,
-        request: &BlitOperation,
-        mut address: impl FnMut(
-            &ImageMapping,
-            Range<u64>,
-            usize,
-            DmaDirection,
-        ) -> Result<u64, BlitError>,
-    ) -> Result<RgaOperation, BlitError> {
-        match lower(request, |image, range, plane, direction| {
-            let memory = &image.memories[image.layout.planes[plane].memory_index as usize];
-            self.pool.validate_mapping(memory, direction)?;
-            Ok(address(image, range, plane, direction)?)
-        }) {
-            Ok(op) => Ok(op),
-            Err(AdmitError::Reject(error)) => Err(error),
-            Err(AdmitError::Busy) => unreachable!("pure layout check never acquires a reservation"),
+            self.pool.quarantine_backings();
         }
     }
 
@@ -294,7 +267,7 @@ impl NativeBlit {
                 // SAFETY: RGA2's all-command-finished flag is armed and
                 // cleared before each launch. This is the only command in
                 // flight and the flag is authoritative for its accesses.
-                unsafe { pending.leases.retire(&mut self.pool) };
+                unsafe { self.retire_batch(pending.batch, None) };
                 let result = if self.pool.is_closed() {
                     Err(BlitError::Mapping)
                 } else {
@@ -332,40 +305,69 @@ impl NativeBlit {
     }
 }
 
-impl Leases {
-    fn begin(
-        &mut self,
-        pool: &mut DmaAccessPool,
-        mapping: &DmaMapping,
-        direction: DmaDirection,
-        slot: usize,
-    ) -> Result<u64, AdmitError> {
-        // Record the lease immediately so a later validation failure unwinds
-        // it, even if segment lookup or the next plane's reservation fails.
-        let id = self.0[slot].insert(pool.begin_access(mapping, direction)?);
-        let [segment] = pool.segments(id)? else {
+fn prepare_submission<'a>(
+    pool: &'a mut DmaAccessPool,
+    cmd: &DmaMapping,
+    request: &BlitOperation,
+) -> Result<(PreparedBatch<'a>, u32), AdmitError> {
+    let mut requests = [(cmd, DmaDirection::ToDevice); LEASE_SLOTS];
+    let mut count = 0usize;
+    let mut ranges: [Option<Range<u64>>; MAX_IMAGE_PLANES] = core::array::from_fn(|_| None);
+    let op = lower(request, |image, range, plane_index, direction| {
+        let memory = &image.memories[image.layout.planes[plane_index].memory_index as usize];
+        // SAFETY: preview addresses only to encode the private command buffer
+        // before the doorbell. Every mapping stays borrowed for this call, and
+        // the complete batch covering all images and `cmd` is prepared and
+        // published before hardware can read or write any address.
+        let [segment] = unsafe { pool.registration_segments(memory, direction) }? else {
             return Err(BlitError::Mapping.into());
         };
-        Ok(segment.addr.as_u64())
-    }
-
-    /// # Safety
-    /// No further hardware access may use any lease in this list.
-    unsafe fn retire(self, pool: &mut DmaAccessPool) {
-        for id in self.0.into_iter().flatten() {
-            // SAFETY: the caller proved non-publication or completion for the list.
-            if let Err(error) = unsafe { pool.retire_after_stop(&id) } {
-                // The pool still retains any unretired lease.
-                log::error!("RGA2 could not retire DMA lease {id:?}: {error}");
-                pool.quarantine();
-            }
+        let base = segment.addr.as_u64();
+        let start = base.checked_add(range.start).ok_or(BlitError::Mapping)?;
+        let end = base.checked_add(range.end).ok_or(BlitError::Mapping)?;
+        if ranges
+            .iter()
+            .flatten()
+            .any(|r| r.start < end && start < r.end)
+        {
+            return Err(BlitError::Overlap.into());
         }
-    }
+        if count >= MAX_IMAGE_PLANES {
+            return Err(BlitError::Geometry.into());
+        }
+        requests[count] = (memory, direction);
+        ranges[count] = Some(start..end);
+        count += 1;
+        Ok(start)
+    })?;
+    let words = command::encode(&op).map_err(hw_error)?;
+    cmd.with_cpu_bytes(|bytes| {
+        for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.words()) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    })?;
+    // `requests[count]` retains the initial `(cmd, DmaDirection::ToDevice)` entry.
+    let prepared = pool.prepare_batch(&requests[..count + 1])?;
+    let [cmd_segment] = prepared.segments(count)? else {
+        return Err(BlitError::Mapping.into());
+    };
+    let cmd_addr = u32::try_from(cmd_segment.addr.as_u64()).map_err(|_| BlitError::Mapping)?;
+    Ok((prepared, cmd_addr))
 }
 
 fn hw_error(error: RgaError) -> BlitError {
     match error {
         RgaError::Unsupported => BlitError::Unsupported,
+        _ => BlitError::Geometry,
+    }
+}
+
+fn start_command_error(error: RgaError, backend: &dyn RgaBackend) -> BlitError {
+    match error {
+        RgaError::Unsupported => BlitError::Unsupported,
+        RgaError::Timeout => BlitError::Timeout,
+        RgaError::Hardware => BlitError::Hardware(backend.diag().int),
+        RgaError::Dma => BlitError::Mapping,
         _ => BlitError::Geometry,
     }
 }
@@ -397,11 +399,16 @@ fn rect(rect: Rect) -> Result<HwRect, BlitError> {
     })
 }
 
-fn lower(
-    request: &BlitOperation,
-    mut address: impl FnMut(&ImageMapping, Range<u64>, usize, DmaDirection) -> Result<u64, AdmitError>,
+fn lower<'a>(
+    request: &'a BlitOperation,
+    mut address: impl FnMut(
+        &'a ImageMapping,
+        Range<u64>,
+        usize,
+        DmaDirection,
+    ) -> Result<u64, AdmitError>,
 ) -> Result<RgaOperation, AdmitError> {
-    let mut image = |image: &ImageMapping, direction| {
+    let mut image = |image: &'a ImageMapping, direction| {
         image
             .validate_linear(RowPadding::FullStride)
             .map_err(BlitError::from)?;
@@ -503,4 +510,475 @@ fn check_rect(image: &ImageDesc, rect: HwRect) -> Result<(), BlitError> {
         return Err(BlitError::Geometry);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{sync::Arc, vec};
+    use core::{
+        alloc::Layout,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use dma_api::{
+        CacheOps, CpuAccessModel, CpuMemoryType, DmaAddr, DmaAllocHandle, DmaAllocation,
+        DmaBinding, DmaCache, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaMapHandle,
+        DmaMemoryAccess, DmaSegment, DmaStreaming,
+    };
+    use rdif_image::{ImageFormat, Modifier, PlaneLayout, Point, Size};
+
+    use super::*;
+    use crate::{RgaHardwareVersion, RgaVersion, backend::RgaBackend};
+
+    #[test]
+    fn overlap_rejects_before_prepare_without_sync_or_start() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&native.pool, &dma, &storage, DmaDirection::Bidirectional);
+        let request = copy_request(mapping.clone(), 0, mapping, 0);
+        let mut backend = MockBackend::default();
+
+        let result = native.submit(&mut backend, request);
+        assert!(matches!(
+            result,
+            Err(SubmitError::Rejected {
+                error: BlitError::Overlap,
+                ..
+            })
+        ));
+        assert!(!backend.started);
+        assert!(native.pending.is_none());
+        let stats = native.pool.stats();
+        assert_eq!(stats.published_batches, 0);
+        assert_eq!(stats.retired_batches, 0);
+        assert_eq!(stats.cancelled_batches, 0);
+        assert_eq!(stats.cancelled_leases, 0);
+        assert_eq!(stats.retired_leases, 0);
+        assert_eq!(stats.active_batches, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(storage.to_device_syncs(), 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+    }
+
+    #[test]
+    fn cross_pool_quarantine_between_prepare_and_publish_rolls_back() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let mut other_pool =
+            DmaAccessPool::new(dma.clone(), NonZeroUsize::new(2).unwrap()).unwrap();
+        let src_storage = TestStorage::new(128, 0x2000_0000);
+        let dst_storage = TestStorage::new(128, 0x2000_1000);
+        let src = import_mapping(&native.pool, &dma, &src_storage, DmaDirection::ToDevice);
+        let dst = import_mapping(&native.pool, &dma, &dst_storage, DmaDirection::FromDevice);
+        let other_src = import_mapping(&other_pool, &dma, &src_storage, DmaDirection::ToDevice);
+        let _other_lease = other_pool
+            .begin_access(&other_src, DmaDirection::ToDevice)
+            .unwrap();
+
+        let request = copy_request(src, 0, dst, 0);
+        let cmd: &DmaMapping = &*native.command.insert(
+            native
+                .pool
+                .allocate_mapping(
+                    NonZeroUsize::new(COMMAND_BYTES).unwrap(),
+                    COMMAND_BYTES,
+                    DmaDirection::ToDevice,
+                )
+                .unwrap(),
+        );
+        let (prepared, _cmd_addr) = prepare_submission(&mut native.pool, cmd, &request).unwrap();
+
+        other_pool.quarantine_backings();
+
+        assert!(matches!(
+            prepared.publish(),
+            Err(DmaAccessError::Quarantined)
+        ));
+        let stats = native.pool.stats();
+        assert_eq!(stats.published_batches, 0);
+        assert_eq!(stats.retired_batches, 0);
+        assert_eq!(stats.cancelled_batches, 1);
+        assert_eq!(stats.active_batches, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(src_storage.to_cpu_syncs(), 0);
+        assert_eq!(dst_storage.to_cpu_syncs(), 0);
+    }
+
+    #[test]
+    fn same_backing_disjoint_regions_merges_and_completes() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&native.pool, &dma, &storage, DmaDirection::Bidirectional);
+        let request = copy_request(mapping.clone(), 0, mapping, 64);
+        let mut backend = MockBackend {
+            status: RgaStatus::Done,
+            ..MockBackend::default()
+        };
+
+        let id = match native.submit(&mut backend, request) {
+            Ok(Submission::Pending(id)) => id,
+            _ => panic!("expected pending submission"),
+        };
+        assert!(backend.started);
+        assert_eq!(native.pool.stats().active_batches, 1);
+        assert_eq!(native.pool.stats().active_leases, 2);
+
+        let completion = native.service(&mut backend).unwrap();
+        assert_eq!(completion.operation, id);
+        assert_eq!(completion.result, Ok(()));
+        assert!(backend.acked);
+        let stats = native.pool.stats();
+        assert_eq!(stats.published_batches, 1);
+        assert_eq!(stats.retired_batches, 1);
+        assert_eq!(stats.cancelled_batches, 0);
+        assert_eq!(stats.active_batches, 0);
+        assert_eq!(stats.active_leases, 0);
+        assert_eq!(storage.to_device_syncs(), 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+    }
+
+    #[test]
+    fn rejected_retirement_retains_cause_and_recoverable_batch() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let mut owner = DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&owner, &dma, &storage, DmaDirection::Bidirectional);
+        let batch = owner
+            .prepare_batch(&[(&mapping, DmaDirection::Bidirectional)])
+            .unwrap()
+            .publish()
+            .unwrap();
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { native.retire_batch(batch, None) };
+        assert!(native.pool.is_closed());
+        assert_eq!(owner.stats().active_leases, 1);
+        assert_eq!(owner.stats().retired_batches, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+        assert!(matches!(
+            storage.gate.try_cpu_access(),
+            Err(DmaAccessError::Busy)
+        ));
+        let error = native.retirement_error.take().unwrap();
+        assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+        let (reason, batch) = error.into_parts();
+        assert!(matches!(reason, DmaAccessError::WrongOwner));
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { owner.retire_batch_after_stop(batch) }.unwrap();
+        assert_eq!(owner.stats().active_leases, 0);
+        assert_eq!(owner.stats().retired_batches, 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+        assert!(storage.gate.try_cpu_access().is_ok());
+    }
+
+    #[test]
+    fn dual_start_and_retirement_failure_retains_both_causes_and_quarantines() {
+        let dma = new_direct_dma();
+        let mut native = NativeBlit::new(dma.clone()).unwrap();
+        let mut owner = DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN).unwrap();
+        let storage = TestStorage::new(128, 0x2000_0000);
+        let mapping = import_mapping(&owner, &dma, &storage, DmaDirection::Bidirectional);
+        let batch = owner
+            .prepare_batch(&[(&mapping, DmaDirection::Bidirectional)])
+            .unwrap()
+            .publish()
+            .unwrap();
+        let mut backend = MockBackend {
+            start_error: Some(RgaError::Hardware),
+            diag_int: 0x0010,
+            ..MockBackend::default()
+        };
+        // SAFETY: mock backend fails before doorbell without starting hardware.
+        let hw_err = unsafe { backend.start_command(0) }.unwrap_err();
+        let start_err = start_command_error(hw_err, &backend);
+        assert_eq!(start_err, BlitError::Hardware(0x0010));
+
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { native.retire_batch(batch, Some(start_err)) };
+        assert!(native.pool.is_closed());
+        assert_eq!(
+            native.retirement_primary_error,
+            Some(BlitError::Hardware(0x0010))
+        );
+        assert_eq!(owner.stats().active_leases, 1);
+        assert_eq!(owner.stats().retired_batches, 0);
+        assert_eq!(storage.to_cpu_syncs(), 0);
+        assert!(matches!(
+            storage.gate.try_cpu_access(),
+            Err(DmaAccessError::Busy)
+        ));
+        let error = native.retirement_error.take().unwrap();
+        assert!(matches!(error.error(), DmaAccessError::WrongOwner));
+        let (reason, batch) = error.into_parts();
+        assert!(matches!(reason, DmaAccessError::WrongOwner));
+        // SAFETY: this model batch was never submitted to hardware.
+        unsafe { owner.retire_batch_after_stop(batch) }.unwrap();
+        assert_eq!(owner.stats().active_leases, 0);
+        assert_eq!(owner.stats().retired_batches, 1);
+        assert_eq!(storage.to_cpu_syncs(), 1);
+        assert!(storage.gate.try_cpu_access().is_ok());
+    }
+
+    fn new_direct_dma() -> DeviceDma {
+        let op: &'static TestOp = Box::leak(Box::new(TestOp));
+        DeviceDma::new(
+            DmaDeviceInfo::new(
+                DmaDomainId::Direct,
+                DmaCoherency::NonCoherent,
+                DmaConstraints::new(u32::MAX as u64),
+            ),
+            op,
+        )
+    }
+
+    fn import_mapping(
+        pool: &DmaAccessPool,
+        dma: &DeviceDma,
+        storage: &Arc<TestStorage>,
+        direction: DmaDirection,
+    ) -> DmaMapping {
+        let backing = Box::new(TestBacking {
+            device: dma.clone(),
+            storage: Arc::clone(storage),
+            direction,
+        });
+        // SAFETY: `TestBacking` retains stable backing storage scoped to `dma`.
+        unsafe { pool.import_mapping(backing) }.unwrap()
+    }
+
+    fn copy_request(
+        src: DmaMapping,
+        src_offset: u64,
+        dst: DmaMapping,
+        dst_offset: u64,
+    ) -> BlitOperation {
+        let size = Size {
+            width: 4,
+            height: 4,
+        };
+        let full = Rect {
+            origin: Point { x: 0, y: 0 },
+            size,
+        };
+        let format = ImageFormat {
+            fourcc: FourCc::ABGR8888,
+            modifier: Modifier::LINEAR,
+        };
+        let image = |mapping: DmaMapping, offset: u64| {
+            Arc::new(ImageMapping {
+                layout: rdif_image::ImageLayout {
+                    size,
+                    format,
+                    planes: vec![PlaneLayout {
+                        memory_index: 0,
+                        offset,
+                        stride: 16,
+                    }],
+                },
+                memories: vec![mapping],
+            })
+        };
+        BlitOperation::Copy(Transfer {
+            src: Surface {
+                image: image(src, src_offset),
+                rect: full,
+            },
+            dst: Surface {
+                image: image(dst, dst_offset),
+                rect: full,
+            },
+        })
+    }
+
+    struct TestOp;
+
+    unsafe impl DmaAllocation for TestOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            // SAFETY: `layout` is non-zero in tests; freed by `dealloc_contiguous`.
+            let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
+                .ok_or(DmaError::NoMemory)?;
+            // SAFETY: `ptr` owns `layout` for the handle lifetime; mock backend uses
+            // synthetic 32-bit direct address `0x1000_0000` without issuing DMA.
+            Ok(unsafe { DmaAllocHandle::new(ptr, ptr, DmaAddr::from(0x1000_0000), layout) })
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            // SAFETY: `handle` came from `alloc_contiguous` with matching `layout`.
+            unsafe { alloc::alloc::dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            Ok(())
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Result<DmaAllocHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl DmaStreaming for TestOp {
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            _addr: NonNull<u8>,
+            _size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::MappingFailed)
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+    }
+
+    impl DmaBinding for TestOp {}
+
+    impl DmaCache for TestOp {
+        fn cache_ops(&self) -> Option<&dyn CacheOps> {
+            Some(self)
+        }
+    }
+
+    // Synthetic command buffers never reach hardware. TestBacking separately
+    // counts the ownership transfers of the imported image planes.
+    impl CacheOps for TestOp {
+        unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+        unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+    }
+
+    struct TestStorage {
+        _bytes: alloc::vec::Vec<u8>,
+        segment: DmaSegment,
+        gate: Arc<DmaMemoryAccess>,
+        to_device: AtomicUsize,
+        to_cpu: AtomicUsize,
+    }
+
+    impl TestStorage {
+        fn new(len: usize, addr: u64) -> Arc<Self> {
+            Arc::new(Self {
+                _bytes: vec![0u8; len],
+                segment: DmaSegment::new(DmaAddr::from(addr), NonZeroUsize::new(len).unwrap()),
+                gate: Arc::new(DmaMemoryAccess::default()),
+                to_device: AtomicUsize::new(0),
+                to_cpu: AtomicUsize::new(0),
+            })
+        }
+
+        fn to_device_syncs(&self) -> usize {
+            self.to_device.load(Ordering::Relaxed)
+        }
+
+        fn to_cpu_syncs(&self) -> usize {
+            self.to_cpu.load(Ordering::Relaxed)
+        }
+    }
+
+    struct TestBacking {
+        device: DeviceDma,
+        storage: Arc<TestStorage>,
+        direction: DmaDirection,
+    }
+
+    // SAFETY: Retains backing bytes and shared gate for the mapping's lifetime
+    // without handing out mutable references to its bytes.
+    unsafe impl DmaMappingBacking for TestBacking {
+        fn device(&self) -> &DeviceDma {
+            &self.device
+        }
+        fn cpu_memory_type(&self) -> CpuMemoryType {
+            CpuMemoryType::WriteBack
+        }
+        fn access_model(&self) -> CpuAccessModel {
+            CpuAccessModel::SharedBytes
+        }
+        fn direction(&self) -> DmaDirection {
+            self.direction
+        }
+        fn segments(&self) -> &[DmaSegment] {
+            core::slice::from_ref(&self.storage.segment)
+        }
+        fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+            &self.storage.gate
+        }
+        unsafe fn sync_for_device(&self, _: DmaDirection) {
+            self.storage.to_device.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe fn sync_for_cpu(&self, _: DmaDirection) {
+            self.storage.to_cpu.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct MockBackend {
+        started: bool,
+        acked: bool,
+        status: RgaStatus,
+        start_error: Option<RgaError>,
+        diag_int: u32,
+    }
+
+    impl Default for MockBackend {
+        fn default() -> Self {
+            Self {
+                started: false,
+                acked: false,
+                status: RgaStatus::Busy,
+                start_error: None,
+                diag_int: 0,
+            }
+        }
+    }
+
+    impl RgaBackend for MockBackend {
+        fn generation(&self) -> RgaVersion {
+            RgaVersion::Rga2
+        }
+        fn read_version(&self) -> RgaHardwareVersion {
+            RgaHardwareVersion {
+                raw: 0,
+                major: 3,
+                minor: 2,
+            }
+        }
+        unsafe fn start_command(&mut self, _cmd_addr: u32) -> crate::error::Result<()> {
+            if let Some(error) = self.start_error {
+                return Err(error);
+            }
+            self.started = true;
+            Ok(())
+        }
+        fn poll(&self) -> RgaStatus {
+            self.status
+        }
+        fn ack(&mut self) {
+            self.acked = true;
+        }
+        fn reset(&mut self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        fn diag(&self) -> crate::backend::RgaDiag {
+            crate::backend::RgaDiag {
+                int: self.diag_int,
+                ..Default::default()
+            }
+        }
+    }
 }

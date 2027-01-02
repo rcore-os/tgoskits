@@ -1,3 +1,5 @@
+use alloc::boxed::Box;
+
 use crate::{AbsInfo, DriverGeneric, EventType, InputDeviceId, InputError, InputEvent};
 
 /// Indicates how the runtime should process an input interrupt.
@@ -5,7 +7,7 @@ use crate::{AbsInfo, DriverGeneric, EventType, InputDeviceId, InputError, InputE
 pub struct Event {
     /// Whether the driver acknowledged and handled the interrupt.
     pub handled: bool,
-    /// Whether the interrupt makes queued input events available.
+    /// Whether the interrupt signals possible progress on the input queue.
     pub input_ready: bool,
 }
 
@@ -18,6 +20,9 @@ impl Event {
         }
     }
 }
+
+/// Non-reentrant callback owned by the registered hard IRQ action.
+pub type HardIrqHandler = Box<dyn FnMut() -> Event + Send>;
 
 /// Task-context interface for an evdev-style input device.
 pub trait Interface: DriverGeneric {
@@ -66,14 +71,12 @@ pub trait Interface: DriverGeneric {
     /// Disables interrupt delivery for this device.
     fn disable_irq(&mut self) {}
 
-    /// Reports whether interrupt delivery is enabled.
-    fn is_irq_enabled(&self) -> bool {
-        false
-    }
-
-    /// Acknowledges an interrupt and reports whether it was handled or made
-    /// input available.
-    fn handle_irq(&mut self) -> Event {
-        Event::none()
+    /// Transfers the IRQ endpoint once, without sharing the task device.
+    ///
+    /// Install this handler before enabling delivery and quiesce the action
+    /// before destroying the device. A ready hint does not prove completion;
+    /// task context must recheck the queue after enabling delivery.
+    fn take_irq_handler(&mut self) -> Option<HardIrqHandler> {
+        None
     }
 }

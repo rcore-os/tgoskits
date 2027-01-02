@@ -207,14 +207,6 @@ pub(crate) fn runtime_addressing(
     }
 }
 
-#[cfg(test)]
-#[repr(C)]
-struct RuntimeProperties {
-    version: u16,
-    length: u16,
-    supported: u32,
-}
-
 /// Validate the final candidate after all ownership changes and no-map
 /// exclusions. A table can span multiple descriptors, including MAT splits.
 pub(crate) fn validate_runtime_memory(
@@ -304,7 +296,6 @@ pub(crate) fn validate_runtime_memory(
 mod addressing_tests {
     use uefi::{
         boot::{MemoryAttribute, MemoryType},
-        guid,
         table::cfg::ConfigTableEntry,
     };
 
@@ -312,15 +303,20 @@ mod addressing_tests {
 
     #[test]
     fn runtime_addressing_preserves_identity_or_rejects_missing_conversion() {
+        use uefi_raw::table::{
+            configuration::ConfigurationTable,
+            rt_properties::{RtPropertiesTable, RtSupported},
+        };
+
         use crate::mem::{MemoryDescriptor as Region, MemoryMap, MemoryType as Kind};
 
-        let mut properties = RuntimeProperties {
-            version: 1,
-            length: 8,
-            supported: 0,
+        let mut properties = RtPropertiesTable {
+            version: RtPropertiesTable::VERSION,
+            length: size_of::<RtPropertiesTable>() as u16,
+            runtime_services_supported: RtSupported::empty(),
         };
         let table = ConfigTableEntry {
-            guid: guid!("eb66918a-7eef-402a-842e-931d21c38ae9"),
+            guid: ConfigurationTable::RT_PROPERTIES_GUID,
             address: (&raw mut properties).cast(),
         };
         // SAFETY: the configuration table points into the live test fixture.

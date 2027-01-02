@@ -187,7 +187,7 @@ pub struct GpuIrqEvent {
 /// for [`RenderDevice::service_pending`] in task context.
 pub trait GpuIrqEndpoint: Send + Sync {
     /// Acknowledges the interrupt source and reports work for task context.
-    fn handle_irq(&self) -> GpuIrqEvent;
+    fn handle_irq(&mut self) -> GpuIrqEvent;
 }
 
 /// Device capabilities and DMA domain advertised by a GPU backend.
@@ -309,9 +309,9 @@ pub enum GpuError {
     /// device itself stays usable; the caller may retry the wait.
     #[error("the device did not complete the waited-for work in time")]
     TimedOut,
-    /// A transport or device I/O failure occurred.
+    /// A transport or device I/O failure occurred. Unlike `DeviceLost`,
+    /// this error provides no proof that the device stopped accessing backing.
     #[error("device I/O failed")]
-    /// The device operation failed.
     Io,
 }
 
@@ -323,9 +323,11 @@ pub trait RenderDevice: DriverGeneric {
     /// Returns the capabilities and DMA domain advertised by this GPU.
     fn capabilities(&self) -> GpuCapabilities;
 
-    /// On failure the device must not retain `backing` or publish a resource.
-    /// A successful resource retains its backing until the retirement worker has
-    /// confirmed it is no longer referenced by hardware, contexts or scanout.
+    /// A successful resource retains its backing until the retirement worker
+    /// confirms it is no longer referenced by hardware, contexts or scanout.
+    /// A failed creation returns no usable handle. If the device may have
+    /// observed the backing address and stop is unconfirmed, the driver must
+    /// retain that backing until stop is proven or isolate it.
     fn create_buffer(
         &mut self,
         desc: BufferDescriptor,

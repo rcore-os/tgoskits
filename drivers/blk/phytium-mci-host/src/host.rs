@@ -315,20 +315,12 @@ impl PhytiumMci {
         {
             return Err(Error::Busy);
         }
-        let hardware_mask = dma.info().constraints().addr_mask.min(u32::MAX as u64);
-        let inherited = dma.info().constraints();
-        let dma = dma.with_constraints(DmaConstraints {
-            addr_mask: hardware_mask,
-            align: inherited.align.max(crate::dma::IDMAC_BUFFER_ALIGN as usize),
-            boundary: inherited.boundary,
-            max_segment_size: Some(
-                inherited
-                    .max_segment_size
-                    .unwrap_or(IDMAC_MAX_TRANSFER_SIZE)
-                    .min(IDMAC_MAX_TRANSFER_SIZE),
-            ),
-            max_segments: inherited.max_segments,
-        });
+        let dma = dma.with_constraints(
+            DmaConstraints::new(u32::MAX as u64)
+                .with_align(crate::dma::IDMAC_BUFFER_ALIGN as usize)
+                .with_max_segment_size(IDMAC_MAX_TRANSFER_SIZE),
+        );
+        let hardware_mask = dma.info().constraints().max_dma_addr;
         let ring = IdmacRing::allocate(&dma)?;
         self.dma_mask = hardware_mask;
         self.idmac_ring = Some(ring);

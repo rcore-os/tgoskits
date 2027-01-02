@@ -19,7 +19,6 @@ use ostool::{
 };
 use ostool_service::shell_check::{ResolvedShellCheckStep, normalize_shell_check_steps};
 use regex::Regex;
-use sha2::{Digest, Sha256};
 
 use super::{
     ArgsAppBoard,
@@ -27,6 +26,7 @@ use super::{
 };
 use crate::{
     starry::test::PreparedBoardSessionAssets,
+    support::fingerprint::sha256_hex,
     tools::board::{SessionFileArg, connect_with_session_files},
 };
 
@@ -230,7 +230,7 @@ async fn run_allocated_linux_session(
     let uploaded_files = upload_session_assets(session, uploads).await?;
     let rendered_script = expand_session_placeholders(script_template, &context, &uploaded_files)?;
     let rendered_script = add_linux_affinity_check(&rendered_script)?;
-    let script_sha256 = format!("{:x}", Sha256::digest(rendered_script.as_bytes()));
+    let script_sha256 = sha256_hex(rendered_script.as_bytes());
     let script_relative_path = "tg-bench/linux-entry.sh";
     ensure!(
         !uploaded_files.contains_key(script_relative_path),

@@ -444,9 +444,13 @@ impl JpuDecoder {
     fn complete_dma(&mut self, stream: InFlightDma, frame: InFlightDma) {
         // SAFETY: callers invoke this only after the JPU reported DONE and
         // poll_decode_done acknowledged that status.
-        let stream = unsafe { stream.complete_after_quiesce() }.into_cpu_buffer();
+        let stream = unsafe { stream.complete_after_quiesce() }
+            .try_into_cpu_buffer()
+            .unwrap_or_else(|_| unreachable!("begin_dma prepares one buffer per JPU channel"));
         // SAFETY: the same DONE status covers the output frame DMA engine.
-        let frame = unsafe { frame.complete_after_quiesce() }.into_cpu_buffer();
+        let frame = unsafe { frame.complete_after_quiesce() }
+            .try_into_cpu_buffer()
+            .unwrap_or_else(|_| unreachable!("begin_dma prepares one buffer per JPU channel"));
         self.stream_buffer = Some(stream);
         self.frame_buffer = Some(frame);
     }

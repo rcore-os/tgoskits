@@ -19,5 +19,4 @@ cpu-local.workspace = true
 
 [dev-dependencies]
 ax-sync = { path = "../ax-sync", default-features = false, features = ["context", "spin"] }
-ctor = "0.6"
 ax-percpu = { path = "../percpu/percpu", features = ["host-test"] }

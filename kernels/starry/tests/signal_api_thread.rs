@@ -3,7 +3,8 @@
 use ax_cpu::user::UserContext;
 use linux_raw_sys::general::{SS_DISABLE, SS_ONSTACK};
 use starry::user_abi::{
-    SignalActionFlags, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, SignalStack, Signo,
+    SignalActionFlags, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, SignalStack,
+    Signo, UContext, VmMutPtr,
 };
 
 #[path = "signal/common/mod.rs"]
@@ -216,12 +217,39 @@ fn restore() {
         uctx.sstatus.set_sum(false);
         uctx.sstatus.bits()
     };
+    // The frame mask carries SIGKILL/SIGSTOP alongside a maskable bit:
+    // restore() must strip the unmaskable pair (matching Linux
+    // set_current_blocked) and commit the rest verbatim, so reverting to a
+    // direct blocked assignment fails these assertions.
+    let mut frame_mask = SignalSet::default();
+    frame_mask.add(Signo::SIGKILL);
+    frame_mask.add(Signo::SIGSTOP);
+    frame_mask.add(Signo::SIGUSR1);
+    let mask_at = uctx.sp() + core::mem::offset_of!(UContext, sigmask);
+    (mask_at as *mut SignalSet)
+        .vm_write(&mut vm(), frame_mask)
+        .unwrap();
+
     thr.restore(&mut vm(), &mut uctx).unwrap();
 
     assert_eq!(uctx.ip(), initial.ip());
     assert_eq!(uctx.sp(), initial.sp());
     #[cfg(target_arch = "riscv64")]
     assert_eq!(uctx.sstatus.bits(), return_status);
+
+    let blocked = thr.blocked();
+    assert!(
+        !blocked.has(Signo::SIGKILL),
+        "SIGKILL from the frame must stay deliverable"
+    );
+    assert!(
+        !blocked.has(Signo::SIGSTOP),
+        "SIGSTOP from the frame must stay deliverable"
+    );
+    assert!(
+        blocked.has(Signo::SIGUSR1),
+        "maskable frame bits must commit verbatim"
+    );
 }
 
 #[test]

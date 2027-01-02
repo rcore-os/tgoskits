@@ -62,7 +62,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let dma = crate::platform_dma::fdt_direct_dma(&info)?
         .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
-    let jpeg = RockchipJpeg::new(base, dma);
+    // SAFETY: `base` points into the exclusively mapped JPEG register window just
+    // obtained from `iomap(start, size)?.add(offset)` and owned by this device.
+    let jpeg = unsafe { RockchipJpeg::new(base, dma) };
 
     info!(
         "JPEG decoder probed: base={start_raw:#x} id={:#010x}",
@@ -193,11 +195,25 @@ pub fn dma() -> Result<dma_api::DeviceDma, Error> {
 
 /// Program a resolved MPP register array, run the decode, and copy the register
 /// file back into `readback`. `timeout_ns` bounds the polled wait.
-pub fn run_raw(
+///
+/// `before_start` runs after locking the device and verifying `dma`, immediately
+/// before touching hardware. It is not called when the device is missing, busy,
+/// or scoped differently. If `before_start` fails, hardware is not started and
+/// that error is returned directly.
+///
+/// # Safety
+///
+/// All required DMA address slots in `regs` must be resolved against `dma` to
+/// valid, mapped device ranges with matching permissions and full derived byte
+/// coverage. When `before_start` returns `Ok(())`, the caller must retain the
+/// corresponding access batch and backing storage until this call returns a
+/// terminal outcome or [`confirm_stop`] succeeds.
+pub unsafe fn run_raw(
     dma: &dma_api::DeviceDma,
     regs: &[u32; registers::REG_COUNT],
     readback: &mut [u32; registers::REG_COUNT],
     timeout_ns: u64,
+    before_start: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut dev = rdrive::get_one::<RockchipJpeg>()
         .ok_or(Error::NotFound)?
@@ -206,8 +222,12 @@ pub fn run_raw(
     if !dev.dma().same_scope(dma) {
         return Err(Error::NotFound);
     }
+    before_start()?;
     let mut clock = axklib::time::monotonic_nanos;
-    let outcome = dev.core().run_raw(regs, readback, &mut clock, timeout_ns);
+    // SAFETY: caller guarantees `regs` carries fully resolved, leased ranges
+    // scoped to `dma` and retained through completion or confirmed stop, and
+    // `before_start` published the batch immediately before launch.
+    let outcome = unsafe { dev.run_raw(regs, readback, &mut clock, timeout_ns) };
     match outcome {
         Ok(status) if status.is_success() => Ok(()),
         Err(JpuError::ResetTimeout) => Err(Error::StopUnconfirmed),
@@ -225,7 +245,6 @@ pub fn confirm_stop(dma: &dma_api::DeviceDma, timeout_ns: u64) -> Result<(), Err
     if !dev.dma().same_scope(dma) {
         return Err(Error::StopUnconfirmed);
     }
-    dev.core()
-        .soft_reset(&mut axklib::time::monotonic_nanos, timeout_ns)
+    dev.soft_reset(&mut axklib::time::monotonic_nanos, timeout_ns)
         .map_err(|_| Error::StopUnconfirmed)
 }

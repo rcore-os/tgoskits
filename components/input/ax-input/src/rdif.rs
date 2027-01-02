@@ -7,7 +7,7 @@ use irq_framework::IrqId;
 use rdif_input::{InputError as RdifInputError, Interface};
 
 use crate::{
-    AbsInfo, Event, EventType, InputDevice, InputDeviceId, InputError, InputIrqEvent, InputResult,
+    AbsInfo, Event, EventType, InputDevice, InputDeviceId, InputError, InputIrqHandler, InputResult,
 };
 
 /// Adapter exposing a portable RDIF input interface as an `InputDevice`.
@@ -88,16 +88,8 @@ impl InputDevice for RdifInputDevice {
         self.device.disable_irq();
     }
 
-    fn is_irq_enabled(&self) -> bool {
-        self.device.is_irq_enabled()
-    }
-
-    fn handle_irq(&mut self) -> InputIrqEvent {
-        let event = self.device.handle_irq();
-        InputIrqEvent {
-            handled: event.handled,
-            input_ready: event.input_ready,
-        }
+    fn take_irq_handler(&mut self) -> Option<InputIrqHandler> {
+        self.device.take_irq_handler()
     }
 }
 

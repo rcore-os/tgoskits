@@ -37,10 +37,15 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         cmd
     });
 
-    let dev = E1000::new(bar.start as u64, bar.count(), dma, axklib::mmio::op())
-        .map_err(|err| OnProbeError::other(alloc::format!("failed to create e1000: {err:?}")))?;
+    let dev = E1000::new(
+        bar.start as u64,
+        bar.count(),
+        dma.clone(),
+        axklib::mmio::op(),
+    )
+    .map_err(|err| OnProbeError::other(alloc::format!("failed to create e1000: {err:?}")))?;
 
-    probe.register_net(DRIVER_NAME, dev, PciIrqRequirement::Required)?;
+    probe.register_net(DRIVER_NAME, dev, dma, PciIrqRequirement::Required)?;
     debug!("intel e1000 PCI device registered successfully at {address}");
     Ok(())
 }

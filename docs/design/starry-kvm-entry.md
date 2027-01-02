@@ -58,7 +58,7 @@ flowchart TD
 | vCPU GET/SET_FPU | KvmFpu | 只接受首次进入前的复位状态，尚无运行后导入导出支持 |
 | vCPU RUN、mmap | KvmRun、KvmSyncRegs、KvmExitIo、KvmExitMmio | check_guest、check_mmio 检查分段、单次补全、非法掩码和退出顺序 |
 
-首版仅用于可信实验环境。每台 VM 支持一个 vCPU、32 个 slot、合计 256 MiB 的页对齐 RAM。只开放用户态中断控制器，支持直注和投给 CPU 0 的固定 MSI，同一时间只保留一个待投递向量。运行页只同步通用寄存器。Intel VMX 支持实模式、保护模式和四级分页长模式。MMIO 支持实模式的绝对偏移 MOV 和第 2.4 节列出的长模式指令。实时 FPU 状态迁移、传统 32 位 PAE 分页和内核中断控制器仍在范围之外。
+首版仅用于可信实验环境。每台 VM 支持一个 vCPU 和 32 个页对齐内存槽。可写槽合计最多 256 MiB，只读槽（`KVM_MEM_READONLY`）单独合计最多 4 MiB。只开放用户态中断控制器，支持直注和投给 CPU 0 的固定 MSI，同一时间只保留一个待投递向量。运行页只同步通用寄存器。Intel VMX 支持实模式、保护模式和四级分页长模式。MMIO 支持实模式的绝对偏移 MOV 和第 2.4 节列出的长模式指令。实时 FPU 状态迁移、传统 32 位 PAE 分页和内核中断控制器仍在范围之外。
 
 ## 2. 虚拟处理器的运行与退出
 

@@ -12,6 +12,8 @@ use axvmconfig::{BOOT_IMAGE_PATH_FIELDS, BUILTIN_GUEST_DIR, GuestConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::support::fingerprint::sha256_hex;
+
 /// Machine-readable handoff for callers building an OS in a child process.
 pub(crate) const BUNDLE_REPORT_PREFIX: &str = "AXBUILD_GUEST_BUNDLE: ";
 
@@ -169,7 +171,7 @@ pub(crate) fn attach_with_external_assets(
                 length += count;
             }
             ensure!(length != 0, "empty guest boot asset {}", source.display());
-            let name = format!("{:x}", digest.finalize());
+            let name = hex::encode(digest.finalize());
             let destination = builtin.join("images").join(&name);
             if !destination.exists() {
                 fs::copy(&source, &destination)?;
@@ -217,12 +219,12 @@ pub(crate) fn attach_with_external_assets(
     output_file.flush()?;
     // A board may wait for a lease after packaging. Another invocation must
     // never replace that pending boot's archive or guest catalog.
-    let digest = Sha256::digest(fs::read(output_file.path())?);
+    let digest = sha256_hex(&fs::read(output_file.path())?);
     let stem = output
         .file_stem()
         .context("archive output has no stem")?
         .to_string_lossy();
-    let output = output.with_file_name(format!("{stem}-{digest:x}.cpio"));
+    let output = output.with_file_name(format!("{stem}-{digest}.cpio"));
     output_file.persist(&output).map_err(|error| error.error)?;
     // Publish the matching catalog atomically, including when two invocations
     // package identical content. Readers only observe complete directories.
@@ -245,14 +247,14 @@ pub(crate) fn attach_with_external_assets(
         }
     }
     println!(
-        "Axvisor host initramfs {} sha256={digest:x}",
+        "Axvisor host initramfs {} sha256={digest}",
         output.display()
     );
     println!(
         "{BUNDLE_REPORT_PREFIX}{}",
         serde_json::to_string(&GuestBundleArtifact {
             path: output.clone(),
-            sha256: format!("{digest:x}"),
+            sha256: digest,
         })?
     );
     *initramfs = Some(output.to_string_lossy().into_owned());

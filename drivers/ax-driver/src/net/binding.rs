@@ -114,42 +114,44 @@ impl PlatformDeviceNet for rdrive::PlatformDevice {
 }
 
 pub trait ProbeFdtNet {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    /// Retain the same capability used to initialize the device's queues.
+    fn register_net<T>(
+        self,
+        name: &'static str,
+        dev: T,
+        dma: DeviceDma,
+    ) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
 impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            crate::binding_resolver::dma_coherency_from_fdt(self.info()),
-            dma_api::DmaConstraints::new(u64::MAX),
-        ));
         let info = binding_info_from_fdt(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }
 }
 
 pub trait ProbeAcpiNet {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    /// Retain the same capability used to initialize the device's queues.
+    fn register_net<T>(
+        self,
+        name: &'static str,
+        dev: T,
+        dma: DeviceDma,
+    ) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
 impl ProbeAcpiNet for rdrive::probe::acpi::ProbeAcpi<'_> {
-    fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
+    fn register_net<T>(self, name: &'static str, dev: T, dma: DeviceDma) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-            dma_api::DmaDomainId::Direct,
-            crate::binding_resolver::dma_coherency_from_acpi(self.info())?,
-            dma_api::DmaConstraints::new(u64::MAX),
-        ));
         let info = binding_info_from_acpi(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }
@@ -161,6 +163,7 @@ pub trait ProbePciNet {
         self,
         name: &'static str,
         dev: T,
+        dma: DeviceDma,
         requirement: PciIrqRequirement,
     ) -> Result<(), OnProbeError>
     where
@@ -173,12 +176,12 @@ impl ProbePciNet for rdrive::probe::pci::ProbePci<'_> {
         self,
         name: &'static str,
         dev: T,
+        dma: DeviceDma,
         requirement: PciIrqRequirement,
     ) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static,
     {
-        let dma = crate::pci::device_dma(&self, u64::MAX)?;
         let info = binding_info_from_pci(self.info(), requirement)?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }

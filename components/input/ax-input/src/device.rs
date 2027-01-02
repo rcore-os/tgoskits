@@ -2,7 +2,7 @@ use alloc::{boxed::Box, string::String};
 
 use irq_framework::IrqId;
 
-use crate::{AbsInfo, Event, EventType, InputDeviceId};
+use crate::{AbsInfo, Event, EventType, InputDeviceId, InputIrqHandler};
 
 /// Result type for input-device operations, defaulting to unit on success.
 pub type InputResult<T = ()> = Result<T, InputError>;
@@ -34,25 +34,6 @@ pub enum InputError {
     /// The device does not support the requested operation.
     #[error("input device operation is not supported")]
     Unsupported,
-}
-
-/// Outcome of servicing one input-device interrupt.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct InputIrqEvent {
-    /// Whether the interrupt belonged to this device and was serviced.
-    pub handled: bool,
-    /// Whether at least one input event is ready to be read.
-    pub input_ready: bool,
-}
-
-impl InputIrqEvent {
-    /// Returns an event indicating an unhandled interrupt and no input.
-    pub const fn none() -> Self {
-        Self {
-            handled: false,
-            input_ready: false,
-        }
-    }
 }
 
 /// Domain boundary consumed by evdev and upper input services.
@@ -105,14 +86,12 @@ pub trait InputDevice: Send {
     /// Disables device interrupt delivery.
     fn disable_irq(&mut self) {}
 
-    /// Returns whether device interrupt delivery is enabled.
-    fn is_irq_enabled(&self) -> bool {
-        false
-    }
-
-    /// Services the device interrupt and reports whether input became ready.
-    fn handle_irq(&mut self) -> InputIrqEvent {
-        InputIrqEvent::none()
+    /// Transfers the hard IRQ action to the runtime, once.
+    ///
+    /// Install the action before enabling delivery. Recheck the queue
+    /// afterwards for input that may already have been completed.
+    fn take_irq_handler(&mut self) -> Option<InputIrqHandler> {
+        None
     }
 }
 
@@ -186,11 +165,7 @@ impl InputDevice for ErasedInputDevice {
         self.inner.disable_irq();
     }
 
-    fn is_irq_enabled(&self) -> bool {
-        self.inner.is_irq_enabled()
-    }
-
-    fn handle_irq(&mut self) -> InputIrqEvent {
-        self.inner.handle_irq()
+    fn take_irq_handler(&mut self) -> Option<InputIrqHandler> {
+        self.inner.take_irq_handler()
     }
 }

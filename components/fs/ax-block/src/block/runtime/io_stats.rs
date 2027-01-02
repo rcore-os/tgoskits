@@ -23,12 +23,16 @@ use crate::os::{monotonic_time, sync::RawSpinLock};
 pub struct BlockIoStats {
     /// Terminal read operations, including failed reads.
     pub reads: u64,
+    /// Successful terminal read operations transferred with multiple DMA segments.
+    pub sg_reads: u64,
     /// Retired read bytes in 512-byte units, including failed reads.
     pub sectors_read: u64,
     /// Cumulative read latency in monotonic nanoseconds.
     pub read_ns: u64,
     /// Terminal write and write-zeroes operations, including failures.
     pub writes: u64,
+    /// Successful terminal write and write-zeroes operations transferred with multiple DMA segments.
+    pub sg_writes: u64,
     /// Retired write and write-zeroes bytes in 512-byte units.
     pub sectors_written: u64,
     /// Cumulative write and write-zeroes latency in monotonic nanoseconds.
@@ -96,6 +100,7 @@ impl IoState {
         op: RequestOp,
         sectors: u64,
         failed: bool,
+        multi_segment: bool,
     ) {
         self.advance(now);
         if op != RequestOp::Flush {
@@ -109,11 +114,17 @@ impl IoState {
         match op {
             RequestOp::Read => {
                 self.counters.reads += 1;
+                if !failed && multi_segment {
+                    self.counters.sg_reads += 1;
+                }
                 self.counters.sectors_read = self.counters.sectors_read.saturating_add(sectors);
                 self.counters.read_ns = self.counters.read_ns.saturating_add(elapsed);
             }
             RequestOp::Write | RequestOp::WriteZeroes => {
                 self.counters.writes += 1;
+                if !failed && multi_segment {
+                    self.counters.sg_writes += 1;
+                }
                 self.counters.sectors_written =
                     self.counters.sectors_written.saturating_add(sectors);
                 self.counters.write_ns = self.counters.write_ns.saturating_add(elapsed);
@@ -138,11 +149,17 @@ pub(super) struct RequestAccounting {
     metrics: Arc<DeviceIoMetrics>,
     op: RequestOp,
     sectors: u64,
+    multi_segment: bool,
     started: Option<Duration>,
 }
 
 impl RequestAccounting {
-    pub(super) fn new(metrics: Arc<DeviceIoMetrics>, op: RequestOp, sectors: u64) -> Self {
+    pub(super) fn new(
+        metrics: Arc<DeviceIoMetrics>,
+        op: RequestOp,
+        sectors: u64,
+        multi_segment: bool,
+    ) -> Self {
         let started = {
             let mut state = metrics.state.lock_irqsave();
             let now = monotonic_time();
@@ -153,6 +170,7 @@ impl RequestAccounting {
             metrics,
             op,
             sectors,
+            multi_segment,
             started: Some(started),
         }
     }
@@ -160,7 +178,14 @@ impl RequestAccounting {
     pub(super) fn complete(&mut self, failed: bool) {
         if let Some(started) = self.started.take() {
             let mut state = self.metrics.state.lock_irqsave();
-            state.complete(monotonic_time(), started, self.op, self.sectors, failed);
+            state.complete(
+                monotonic_time(),
+                started,
+                self.op,
+                self.sectors,
+                failed,
+                self.multi_segment,
+            );
         }
     }
 }
@@ -196,10 +221,10 @@ mod tests {
                 state.counters.weighted_ns, 0,
                 "unfinished latency must not enter weighted time"
             );
-            state.complete(ms(30), ms(10), RequestOp::Read, 8, false);
+            state.complete(ms(30), ms(10), RequestOp::Read, 8, false, true);
             assert_eq!(state.counters.weighted_ns, 20_000_000);
-            state.complete(ms(40), ms(20), write_op, 16, true);
-            state.complete(ms(50), ms(22), RequestOp::Flush, 0, false);
+            state.complete(ms(40), ms(20), write_op, 16, true, true);
+            state.complete(ms(50), ms(22), RequestOp::Flush, 0, false, false);
             state.advance(ms(100));
             assert_eq!(state.counters.busy_ns, 30_000_000);
             assert_eq!(state.counters.weighted_ns, 68_000_000);
@@ -213,6 +238,11 @@ mod tests {
                 "failed retirement still accounts request bytes"
             );
             assert_eq!(state.counters.failed_requests, 1);
+            assert_eq!(state.counters.sg_reads, 1);
+            assert_eq!(
+                state.counters.sg_writes, 0,
+                "failed multi-segment writes must not count as SG successes"
+            );
             let completed = state.counters;
             state.begin(ms(110), RequestOp::Read);
             state.begin(ms(120), write_op);

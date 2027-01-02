@@ -2,6 +2,8 @@
 args = [
     "-machine", "q35",
     "-nographic",
+    # Reserve Ctrl+A for Codex line editing. Use Ctrl+] for QEMU shortcuts.
+    "-echr", "0x1d",
     "-m", "2G",
     "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",

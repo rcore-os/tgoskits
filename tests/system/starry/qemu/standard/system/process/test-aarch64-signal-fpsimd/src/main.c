@@ -15,16 +15,24 @@
  * tgkill syscall inside the same asm block, so SIGURG is delivered on the return
  * to user mode with those registers (and FPSR/FPCR) still live.
  *
+ * Beyond the single-shot roundtrip this test covers SA_ONSTACK delivery,
+ * sequential and four-thread concurrent roundtrips through a stateless
+ * assembly handler, and the execve initial FP/SIMD state.
+ *
  * x86_64 passes fpstate in a separate XSAVE payload, so this regression is
  * aarch64-only; other architectures build the shared arch_skip program.
  */
 #define _GNU_SOURCE
 #include "test_framework.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -130,6 +138,9 @@ static uint64_t fpsr_observed;
 static uint64_t fpcr_observed;
 
 static volatile sig_atomic_t handler_depth;
+/* Stack address captured by signal_handler on entry; used to prove
+ * SA_ONSTACK deliveries actually run on the alternate stack. */
+volatile uintptr_t handler_stack_slot;
 static volatile sig_atomic_t outer_seen;
 static volatile sig_atomic_t inner_seen;
 static volatile sig_atomic_t unexpected_handler;
@@ -216,6 +227,8 @@ static int find_fpsimd_record(uint8_t *reserved, size_t *record_offset, int *ter
 
 static void signal_handler(int signo, siginfo_t *info, void *opaque)
 {
+    int stack_probe_local;
+    handler_stack_slot = (uintptr_t)&stack_probe_local;
     int level = handler_depth + 1;
     int slot;
     uint8_t *reserved;
@@ -528,8 +541,274 @@ static void run_signal_round(pid_t pid, pid_t tid)
     write_fp_control(fpsr_before, fpcr_before);
 }
 
-int main(void)
+/* ---- concurrency and execve initial-state coverage ---------------------- */
+
+#define FPBUF_BYTES (32 * 16 + 4 + 4) /* vregs + fpcr + fpsr */
+/* FPCR/FPSR slots must hold architecturally writable values: hardware masks
+ * reserved bits, so arbitrary pattern bytes would never read back equal. */
+#define FPCR_PATTERN 0x03000000u /* FZ | DN */
+#define FPSR_PATTERN 0x00000001u /* IOC */
+
+/* execve_seeded below hardcodes these two values in asm; pin the pairing. */
+_Static_assert(FPSR_PATTERN == 0x00000001u,
+               "execve_seeded asm must seed the FPSR_PATTERN value");
+_Static_assert(FPCR_PATTERN == 0x03000000u,
+               "execve_seeded asm must seed the FPCR_PATTERN value");
+
+/* void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post,
+ *                       int sig, int pid, int tid,
+ *                       uint32_t fpcr, uint32_t fpsr);
+ * Loads V0-V31 from `pre` and arms FPCR/FPSR directly from arguments, issues a
+ * raw tgkill syscall, then stores the post-signal registers into `post`.
+ * AAPCS64 callee-saved d8-d15 and the caller's FPCR/FPSR are saved on entry
+ * and restored after the post sample, so this helper keeps its C call
+ * contract. No libc call may sit between the load and the store. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global fp_sig_roundtrip\n"
+    "fp_sig_roundtrip:\n"
+    "sub  sp, sp, #96\n"
+    "str  x1, [sp, #80]\n"
+    "str  x2, [sp, #88]\n"
+    "stp  d8, d9, [sp, #0]\n"
+    "stp  d10, d11, [sp, #16]\n"
+    "stp  d12, d13, [sp, #32]\n"
+    "stp  d14, d15, [sp, #48]\n"
+    "mrs  x9, fpcr\n"
+    "str  w9, [sp, #64]\n"
+    "mrs  x10, fpsr\n"
+    "str  w10, [sp, #68]\n"
+    "mov  x9, x0\n"
+    LOAD_V0_V31
+    "mov  w9, w5\n"
+    "msr  fpcr, x9\n"
+    "isb\n"
+    "mov  w10, w6\n"
+    "msr  fpsr, x10\n"
+    "isb\n"
+    "mov  x8, #131\n"
+    "mov  x0, x3\n"
+    "mov  x1, x4\n"
+    "ldr  x2, [sp, #88]\n"
+    "svc  #0\n"
+    "ldr  x9, [sp, #80]\n"
+    STORE_V0_V31
+    "mrs  x10, fpcr\n"
+    "str  w10, [x9, #512]\n"
+    "mrs  x10, fpsr\n"
+    "str  w10, [x9, #516]\n"
+    "ldr  w10, [sp, #64]\n"
+    "msr  fpcr, x10\n"
+    "isb\n"
+    "ldr  w10, [sp, #68]\n"
+    "msr  fpsr, x10\n"
+    "isb\n"
+    "ldp  d8, d9, [sp, #0]\n"
+    "ldp  d10, d11, [sp, #16]\n"
+    "ldp  d12, d13, [sp, #32]\n"
+    "ldp  d14, d15, [sp, #48]\n"
+    "add  sp, sp, #96\n"
+    "ret\n");
+
+/* External linkage and GOT-indirect addressing: LLVM renames internal-linkage
+ * symbols that module-level asm references, and the test may link as a -fPIC
+ * shared object. `pattern_b` is loaded by the assembly handler; `handler_ran`
+ * is incremented by it as a delivery counter so every round can prove its
+ * signal actually ran. */
+unsigned char pattern_b[FPBUF_BYTES] __attribute__((aligned(16)));
+volatile sig_atomic_t handler_ran;
+
+/* execve seed image and the pre-CRT snapshot stay external-linkage globals:
+ * module-level asm cannot reliably name LLVM-internalized symbols (see the
+ * note on pattern_b above). */
+unsigned char exec_seed_pattern[FPBUF_BYTES] __attribute__((aligned(16)));
+/* First byte starts as 0xff: the all-zero check in --fp-init-check only
+ * passes when fp_exec_entry really sampled the entry state, so a link that
+ * fell back to _start cannot silently skip the snapshot. */
+unsigned char fp_entry_snapshot[FPBUF_BYTES] __attribute__((aligned(16))) = { 0xff };
+
+/* fp_exec_entry becomes the ELF entry point (linked with
+ * -Wl,-e,fp_exec_entry, static, no interpreter): the kernel transfers
+ * control here before CRT or libc runs, so the captured registers are
+ * exactly the state execve left behind - no user startup code can have
+ * rewritten them yet. Afterwards it jumps to the ordinary CRT _start. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global fp_exec_entry\n"
+    "fp_exec_entry:\n"
+    "    adrp x9, fp_entry_snapshot\n"
+    "    add  x9, x9, :lo12:fp_entry_snapshot\n"
+    STORE_V0_V31 "\n"
+    "    mrs  x10, fpcr\n"
+    "    str  w10, [x9, #512]\n"
+    "    mrs  x11, fpsr\n"
+    "    str  w11, [x9, #516]\n"
+    "    b    _start\n");
+
+/* long execve_seeded(path, argv, envp) - seed V0-V31 from exec_seed_pattern
+ * and FPCR/FPSR with the legal nonzero pattern values, then issue the raw
+ * execve syscall with no C instruction between the seed and the svc, so the
+ * new image can only ever observe the kernel's reset. Returns -errno when
+ * execve fails; it does not return on success. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global execve_seeded\n"
+    "execve_seeded:\n"
+    "    mov  x13, x0\n"
+    "    mov  x14, x1\n"
+    "    mov  x15, x2\n"
+    "    adrp x9, exec_seed_pattern\n"
+    "    add  x9, x9, :lo12:exec_seed_pattern\n"
+    LOAD_V0_V31 "\n"
+    "    mov  x10, #0x00000001\n"
+    "    msr  fpsr, x10\n"
+    "    mov  x11, #0x03000000\n"
+    "    msr  fpcr, x11\n"
+    "    isb\n"
+    "    mov  x0, x13\n"
+    "    mov  x1, x14\n"
+    "    mov  x2, x15\n"
+    "    mov  x8, #221\n"
+    "    svc  #0\n"
+    "    ret\n");
+
+/* void fp_clobber_handler(int sig) — dedicated assembly signal-handler
+ * boundary with no C call contract: the kernel restores every register from
+ * the signal frame at sigreturn, so this handler may overwrite all of
+ * V0-V31 plus FPCR/FPSR and clobber the GPRs freely. Stateless, so worker
+ * threads may share it. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global fp_clobber_handler\n"
+    "fp_clobber_handler:\n"
+    "adrp x9, :got:handler_ran\n"
+    "ldr  x9, [x9, #:got_lo12:handler_ran]\n"
+    "1:\n"
+    "ldaxr w10, [x9]\n"
+    "add  w10, w10, #1\n"
+    "stlxr w11, w10, [x9]\n"
+    "cbnz w11,1b\n"
+    "adrp x9, :got:pattern_b\n"
+    "ldr  x9, [x9, #:got_lo12:pattern_b]\n"
+    LOAD_V0_V31
+    "mov  x9, #0\n"
+    "msr  fpcr, x9\n"
+    "isb\n"
+    "msr  fpsr, x9\n"
+    "isb\n"
+    "ret\n");
+
+void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post, int sig,
+                      int pid, int tid, uint32_t fpcr, uint32_t fpsr);
+void fp_clobber_handler(int sig);
+long execve_seeded(const char *path, char *const argv[], char *const envp[]);
+
+/* The roundtrip buffers carry the vregs plus the live FPCR/FPSR tail, so this
+ * fill differs from `fill_pattern` above (record layout only). */
+static void fill_roundtrip_pattern(unsigned char *buf, unsigned char seed)
 {
+    for (size_t i = 0; i < FPBUF_BYTES; i++)
+        buf[i] = (unsigned char)(seed + (i * 7u));
+    uint32_t fpcr = FPCR_PATTERN;
+    uint32_t fpsr = FPSR_PATTERN;
+    memcpy(buf + 32 * 16, &fpcr, sizeof(fpcr));
+    memcpy(buf + 32 * 16 + 4, &fpsr, sizeof(fpsr));
+}
+
+static const char *self_exe(void)
+{
+    static char buf[256];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0)
+        buf[n] = '\0';
+    else
+        buf[0] = '\0';
+    return buf;
+}
+
+/* One roundtrip round: fill all 520 expected bytes (vregs + live FPCR/FPSR
+ * tail), deliver SIGUSR1 to this thread, compare the full buffer. Shared by
+ * the sequential and concurrent loops so both assert the identical
+ * post-signal contract; they keep their own iteration counts and labels. */
+static int roundtrip_once(const char *who, long id, int iter,
+                          unsigned char *pre, unsigned char *post,
+                          unsigned char seed)
+{
+    fill_roundtrip_pattern(pre, seed);
+    fp_sig_roundtrip(pre, post, SIGUSR1, getpid(),
+                     (int)syscall(SYS_gettid), FPCR_PATTERN, FPSR_PATTERN);
+    if (memcmp(pre, post, FPBUF_BYTES) == 0)
+        return 0;
+    int diff = -1;
+    for (size_t i = 0; i < FPBUF_BYTES; i++) {
+        if (pre[i] != post[i]) {
+            diff = (int)i;
+            break;
+        }
+    }
+    uint32_t pre_fpcr = 0, post_fpcr = 0, pre_fpsr = 0, post_fpsr = 0;
+    memcpy(&pre_fpcr, pre + 32 * 16, sizeof(pre_fpcr));
+    memcpy(&post_fpcr, post + 32 * 16, sizeof(post_fpcr));
+    memcpy(&pre_fpsr, pre + 32 * 16 + 4, sizeof(pre_fpsr));
+    memcpy(&post_fpsr, post + 32 * 16 + 4, sizeof(post_fpsr));
+    printf("  FAIL | %s tid %ld iter %d: mismatch at byte %d (reg %d) "
+           "pre=%02x post=%02x fpcr=%08x/%08x fpsr=%08x/%08x\n",
+           who, id, iter, diff, diff >= 0 ? diff / 16 : -1,
+           diff >= 0 ? pre[diff] : 0, diff >= 0 ? post[diff] : 0,
+           pre_fpcr, post_fpcr, pre_fpsr, post_fpsr);
+    return 1;
+}
+
+/* Sequential control: the loop without concurrency, to separate
+ * iteration-state pollution from a genuine cross-thread race. Success paths
+ * are silent; diagnostics print only on failure. */
+static int sequential_roundtrips(void)
+{
+    unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
+    unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
+    long tid = (long)syscall(SYS_gettid);
+    for (int iter = 0; iter < 30; iter++) {
+        if (roundtrip_once("sequential", tid, iter, pre, post,
+                           (unsigned char)(0xC0 + iter)))
+            return 1;
+    }
+    return 0;
+}
+
+static void *thread_roundtrip(void *arg)
+{
+    long id = (long)arg;
+    unsigned char pre[FPBUF_BYTES] __attribute__((aligned(16)));
+    unsigned char post[FPBUF_BYTES] __attribute__((aligned(16)));
+    for (int iter = 0; iter < 50; iter++) {
+        if (roundtrip_once("thread", id, iter, pre, post,
+                           (unsigned char)(0x20 + id * 16 + iter)))
+            return (void *)1;
+        /* sched_yield only requests preemption; this test asserts per-thread
+         * restore correctness under concurrency, not actual cross-CPU
+         * migration. */
+        sched_yield();
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    /* fp_exec_entry snapshotted V0-V31/FPCR/FPSR at the ELF entry, before
+     * CRT or libc ran, so this check sees only what execve left behind -
+     * user startup code cannot mask a missing kernel reset. */
+    if (argc > 1 && strcmp(argv[1], "--fp-init-check") == 0) {
+        for (size_t i = 0; i < FPBUF_BYTES; i++) {
+            if (fp_entry_snapshot[i] != 0)
+                return 1;
+        }
+        return 0;
+    }
+
     struct sigaction action;
     sigset_t unblock;
     pid_t pid;
@@ -596,6 +875,145 @@ int main(void)
     check_bad_frame_case("frame without a terminator record is reported as SIGSEGV",
                          BAD_FRAME_UNTERMINATED);
     check_rejected_frame_keeps_live_fp();
+
+    /* SA_ONSTACK: the same roundtrip while the handler runs on the alternate
+     * signal stack. */
+    {
+        stack_t ss;
+        stack_t old_ss;
+        struct sigaction old_action;
+        ss.ss_sp = malloc(SIGSTKSZ);
+        ss.ss_size = SIGSTKSZ;
+        ss.ss_flags = 0;
+        CHECK(ss.ss_sp != NULL, "allocate alternate signal stack");
+        if (ss.ss_sp != NULL) {
+            CHECK(sigaltstack(NULL, &old_ss) == 0,
+                  "query previous signal stack");
+            CHECK(sigaltstack(&ss, NULL) == 0,
+                  "alternate signal stack installed");
+            memset(&action, 0, sizeof(action));
+            action.sa_sigaction = signal_handler;
+            action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+            sigemptyset(&action.sa_mask);
+            CHECK(sigaction(SIGURG, NULL, &old_action) == 0,
+                  "query previous SIGURG action");
+            CHECK(sigaction(SIGURG, &action, NULL) == 0,
+                  "SA_ONSTACK SIGURG handler installed");
+            outer_seen = 0;
+            inner_seen = 0;
+            unexpected_handler = 0;
+            handler_depth = 0;
+            nested_vregs_ok = 0;
+            for (int slot = 0; slot < 2; slot++) {
+                frame_magic_ok[slot] = 0;
+                frame_size_ok[slot] = 0;
+                frame_layout_ok[slot] = 0;
+                frame_vregs_ok[slot] = 0;
+                frame_control_ok[slot] = 0;
+            }
+            run_signal_round(pid, tid);
+            CHECK(outer_seen == 1 && inner_seen == 1 &&
+                      unexpected_handler == 0 && handler_depth == 0,
+                  "SA_ONSTACK handler delivered");
+            CHECK(handler_stack_slot >= (uintptr_t)ss.ss_sp &&
+                      handler_stack_slot <
+                          (uintptr_t)ss.ss_sp + SIGSTKSZ,
+                  "SA_ONSTACK handler stack pointer lies inside the "
+                  "alternate stack");
+            CHECK(frame_magic_ok[0] && frame_vregs_ok[0] &&
+                      frame_control_ok[0],
+                  "alt-stack frame mirrors the interrupted FPSIMD state");
+            CHECK(memcmp(&observed[0][0], marker, VREG_HALF_BYTES) == 0 &&
+                      memcmp(&observed[VREG_COUNT / 2][0],
+                             &frame_edit[VREG_COUNT / 2][0],
+                             VREG_HALF_BYTES) == 0 &&
+                      (uint32_t)fpcr_observed == FPCR_HANDLER &&
+                      (uint32_t)fpsr_observed == FPSR_HANDLER,
+                  "FP state restored for a handler on the alternate stack");
+            /* Restore the previous stack and SIGURG action before freeing so
+             * later deliveries never target the freed alternate stack. */
+            CHECK(sigaltstack(&old_ss, NULL) == 0,
+                  "previous signal stack restored");
+            CHECK(sigaction(SIGURG, &old_action, NULL) == 0,
+                  "previous SIGURG action restored");
+            free(ss.ss_sp);
+        }
+    }
+
+    /* Sequential control, then the threaded hammer: the stateless assembly
+     * handler shares safely across threads, so per-thread restore correctness
+     * is asserted under real concurrency. */
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = fp_clobber_handler;
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGUSR1, &action, NULL) == 0,
+          "stateless assembly SIGUSR1 handler installed");
+    int seq_signal_base = handler_ran;
+    CHECK(sequential_roundtrips() == 0,
+          "30 sequential roundtrips restore FP state without concurrency");
+    CHECK(handler_ran - seq_signal_base == 30,
+          "each sequential round delivered its signal");
+    {
+        pthread_t threads[4];
+        long ids[4];
+        int created = 0;
+        int thread_signal_base = handler_ran;
+        for (int i = 0; i < 4; i++) {
+            ids[i] = i;
+            if (pthread_create(&threads[i], NULL, thread_roundtrip,
+                               (void *)ids[i]) == 0)
+                created++;
+            else
+                break;
+        }
+        CHECK(created == 4, "four worker threads created");
+        int bad = 0;
+        for (int i = 0; i < created; i++) {
+            void *ret = NULL;
+            pthread_join(threads[i], &ret);
+            if (ret != NULL)
+                bad++;
+        }
+        CHECK(bad == 0, "all threaded roundtrips restored FP state");
+        CHECK(handler_ran - thread_signal_base == created * 50,
+              "every threaded round delivered its signal");
+    }
+
+    /* execve resets FP/SIMD to the architecture initial state. The child
+     * seeds V0-V31 and FPCR/FPSR in assembly immediately before a raw
+     * execve syscall (execve_seeded runs no C between the seed and the
+     * svc), and the new image snapshots every register in its ELF entry
+     * (fp_exec_entry) before CRT or libc can rewrite them - so a pass can
+     * only come from the kernel's reset, never from user startup code. */
+    {
+        static char *const child_argv[] = { (char *)"t-fp-init",
+                                            (char *)"--fp-init-check",
+                                            NULL };
+        static char *const child_envp[] = { NULL };
+        memset(exec_seed_pattern, 0x77, sizeof(exec_seed_pattern));
+
+        pid_t child = fork();
+        if (child < 0) {
+            CHECK(0, "fork for execve initial-state check");
+        } else if (child == 0) {
+            /* Path/argv/envp are prepared before the asm seed; the execve
+             * itself is issued from inside execve_seeded. */
+            execve_seeded(self_exe(), child_argv, child_envp);
+            _exit(91);
+        } else {
+            int status = 0;
+            pid_t reaped;
+            do {
+                reaped = waitpid(child, &status, 0);
+            } while (reaped < 0 && errno == EINTR);
+            CHECK(reaped == child, "execve child reaped by waitpid");
+            CHECK(WIFEXITED(status), "execve child exited normally");
+            CHECK(!(WIFEXITED(status) && WEXITSTATUS(status) == 91),
+                  "execve child did not fail to exec");
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "execve child starts with zeroed FP/SIMD + FPCR/FPSR");
+        }
+    }
 
     TEST_DONE();
 }

@@ -260,6 +260,10 @@ impl Regs {
         self.regs().chip_cmd.is_set(CHIP_CMD::RESET)
     }
 
+    pub fn dma_stopped_after_reset(&self) -> bool {
+        chip_cmd_dma_stopped(self.regs().chip_cmd.get())
+    }
+
     pub fn disable_tx_rx(&self) {
         self.regs()
             .chip_cmd
@@ -419,10 +423,10 @@ impl Regs {
         );
     }
 
-    pub fn configure_cplus(&self, dma_mask: u64) {
+    pub fn configure_cplus(&self, max_dma_addr: u64) {
         let mut value = (self.regs().cplus_cmd.get() & CPLUS_CMD_KEEP_MASK)
             | CPLUS_CMD::PCI_MULTIPLE_RW::SET.value;
-        if dma_mask > u32::MAX as u64 {
+        if max_dma_addr > u32::MAX as u64 {
             value |= CPLUS_CMD::PCI_DAC::SET.value;
         }
         self.regs().cplus_cmd.set(value);
@@ -588,5 +592,26 @@ impl Regs {
                 .cast::<u32>()
                 .write_volatile(value);
         }
+    }
+}
+
+const fn chip_cmd_dma_stopped(cmd: u8) -> bool {
+    let busy = CHIP_CMD::RESET::SET.value
+        | CHIP_CMD::RX_ENABLE::SET.value
+        | CHIP_CMD::TX_ENABLE::SET.value;
+    cmd != u8::MAX && cmd & busy == 0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chip_cmd_stop_check_rejects_reset_enable_bits_and_bus_fault() {
+        use super::{CHIP_CMD, chip_cmd_dma_stopped};
+
+        assert!(chip_cmd_dma_stopped(0));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RESET::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::TX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(CHIP_CMD::RX_ENABLE::SET.value));
+        assert!(!chip_cmd_dma_stopped(u8::MAX));
     }
 }

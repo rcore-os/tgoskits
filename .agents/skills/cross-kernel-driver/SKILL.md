@@ -45,8 +45,8 @@ description: 按设备类型创建、重构、审查或优化本 TGOSKits 工作
 ## 直接内存访问
 
 - 把直接内存访问视为能力边界，不是方便分配内存的快捷方法。
-- 操作系统适配层实现 `dma_api::DmaOp`，再通过 `dma_api::DeviceDma::new(dma_mask, &impl)` 创建设备能力。
-- 驱动核心优先使用 `DArray`、`DBox`、`SArrayPtr`、`DmaDirection`、`DmaAddr`、`DmaHandle` 和 `DmaMapHandle`，不要自行维护松散总线地址。
+- 操作系统适配层在同一后端实现 `DmaAllocation`、`DmaStreaming`、`DmaBinding` 和 `DmaCache`，自动组合为 `dma_api::DmaOp`。用完整的 `DmaDeviceInfo` 和静态直连后端调用 `DeviceDma::new`；需保活后端或地址转换域时调用 `DeviceDma::new_shared`。
+- 驱动核心按所有权选择 `CoherentArray`、`ContiguousArray`、`StreamingMap` 或 `DmaMapping`，用 `DmaDirection` 描述方向，使用 `DmaAddr` 表示设备地址，不自行维护松散总线地址。
 - 每条路径都处理地址掩码或宽度、对齐、缓存同步方向、所有权与生命周期、零复制传输所有权，以及总线地址与中央处理器虚拟地址的区别。
 
 ## 接口形状

@@ -152,7 +152,7 @@ impl AhciHost {
             hba.max_ports(),
             hba.implemented_ports(),
             hba.command_slots(),
-            dma.info().constraints().addr_mask
+            dma.info().constraints().max_dma_addr
         );
         Ok(Self {
             name,
@@ -607,17 +607,11 @@ impl BlockController for AhciPortController {
 }
 
 fn narrow_dma_capability(dma: &DeviceDma, hba_mask: u64) -> DeviceDma {
-    let current = dma.info().constraints();
-    let max_segment_size = current
-        .max_segment_size
-        .map_or(MAX_TRANSFER_BYTES, |limit| limit.min(MAX_TRANSFER_BYTES));
-    dma.with_constraints(DmaConstraints {
-        addr_mask: current.addr_mask.min(hba_mask),
-        align: current.align.max(2),
-        boundary: current.boundary,
-        max_segment_size: Some(max_segment_size),
-        max_segments: current.max_segments,
-    })
+    dma.with_constraints(
+        DmaConstraints::new(hba_mask)
+            .with_align(2)
+            .with_max_segment_size(MAX_TRANSFER_BYTES),
+    )
 }
 
 #[cfg(test)]
@@ -645,7 +639,7 @@ mod tests {
         releases: AtomicUsize,
     }
 
-    impl dma_api::DmaOp for TestDmaOp {
+    unsafe impl dma_api::DmaAllocation for TestDmaOp {
         fn page_size(&self) -> usize {
             4096
         }
@@ -654,16 +648,17 @@ mod tests {
             &self,
             constraints: dma_api::DmaConstraints,
             layout: core::alloc::Layout,
-        ) -> Option<dma_api::DmaAllocHandle> {
-            assert_eq!(constraints.addr_mask, u64::MAX);
+        ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+            assert_eq!(constraints.max_dma_addr, u64::MAX);
             assert!(layout.align() >= constraints.align);
             // SAFETY: The nonzero DMA layout is allocated with its requested
             // alignment and retained until the paired deallocation below.
-            let ptr = core::ptr::NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            let ptr = core::ptr::NonNull::new(unsafe { alloc_zeroed(layout) })
+                .ok_or(dma_api::DmaError::NoMemory)?;
             self.allocations.fetch_add(1, Ordering::Relaxed);
             // SAFETY: The register fixture has no hardware DMA actor. Its
             // direct-domain address denotes this same live CPU allocation.
-            Some(unsafe {
+            Ok(unsafe {
                 dma_api::DmaAllocHandle::new(
                     ptr,
                     ptr,
@@ -673,18 +668,22 @@ mod tests {
             })
         }
 
-        unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+        unsafe fn dealloc_contiguous(
+            &self,
+            handle: dma_api::DmaAllocHandle,
+        ) -> Result<(), dma_api::DmaError> {
             // SAFETY: DMA ownership returns through the production queue's
             // stop/drop path; the handle retains the original pointer/layout.
             unsafe { dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
             self.releases.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: dma_api::DmaConstraints,
             _layout: core::alloc::Layout,
-        ) -> Option<dma_api::DmaAllocHandle> {
+        ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
             panic!("the coherent test device uses contiguous allocations")
         }
 
@@ -694,7 +693,9 @@ mod tests {
         ) -> Result<(), dma_api::DmaError> {
             panic!("the coherent test device uses contiguous deallocations")
         }
+    }
 
+    unsafe impl dma_api::DmaStreaming for TestDmaOp {
         unsafe fn map_streaming(
             &self,
             _constraints: dma_api::DmaConstraints,
@@ -705,10 +706,17 @@ mod tests {
             panic!("the initialization queue owns its DMA allocations")
         }
 
-        unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {
+        unsafe fn unmap_streaming(
+            &self,
+            _handle: dma_api::DmaMapHandle,
+        ) -> Result<(), dma_api::DmaError> {
             panic!("the initialization queue owns its DMA allocations")
         }
     }
+
+    impl dma_api::DmaBinding for TestDmaOp {}
+
+    impl dma_api::DmaCache for TestDmaOp {}
 
     fn test_dma(op: &Arc<TestDmaOp>) -> DeviceDma {
         DeviceDma::new_shared(

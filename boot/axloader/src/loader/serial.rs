@@ -189,7 +189,10 @@ impl Drop for SerialBeacon {
 fn timer() -> uefi::Result<Event> {
     // SAFETY: a timer without a callback retains no Rust context or pointer.
     let event = unsafe { boot::create_event(EventType::TIMER, Tpl::CALLBACK, None, None) }?;
-    if let Err(error) = boot::set_timer(&event, TimerTrigger::Periodic(2_500_000)) {
+    if let Err(error) = boot::set_timer(
+        &event,
+        TimerTrigger::Periodic(core::time::Duration::from_millis(250)),
+    ) {
         let _ = boot::close_event(event);
         return Err(error);
     }

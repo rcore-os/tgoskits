@@ -136,14 +136,15 @@ fn write_zeroes_dma(
     owner: Arc<AccessOwner>,
 ) -> BlockResult {
     let info = queue.info();
-    let planner = transfer_planner(info, MAX_ZERO_TRANSFER_BYTES).map_err(|error| {
-        block_io_error(
-            "create zero plan",
-            RequestOp::Write,
-            ranges[0].start_lba,
-            error,
-        )
-    })?;
+    let planner =
+        transfer_planner(queue.dma(), info, MAX_ZERO_TRANSFER_BYTES).map_err(|error| {
+            block_io_error(
+                "create zero plan",
+                RequestOp::Write,
+                ranges[0].start_lba,
+                error,
+            )
+        })?;
     let mut plans: Vec<TransferPlan> = Vec::new();
     plans
         .try_reserve_exact(ranges.len())
@@ -266,7 +267,8 @@ fn recycle_completion(
     let payload = completion
         .data
         .ok_or(BlockError::InvalidState)?
-        .into_cpu_buffer();
+        .try_into_cpu_buffer()
+        .map_err(|_| BlockError::InvalidState)?;
     if payload.len().get() != chunk.byte_len
         || payload.direction() != DmaDirection::ToDevice
         || payload.domain_id() != info.limits.dma.domain()

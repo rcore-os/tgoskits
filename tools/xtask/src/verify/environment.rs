@@ -160,7 +160,7 @@ fn capture_path(root: &Path, relative: &str) -> anyhow::Result<serde_json::Value
     let mut object = serde_json::Map::new();
     object.insert(
         "sha256".to_string(),
-        serde_json::Value::String(format!("{digest:x}")),
+        serde_json::Value::String(hex::encode(digest)),
     );
     #[cfg(unix)]
     {

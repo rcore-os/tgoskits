@@ -85,7 +85,7 @@ pub enum DmaDomainId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaConstraints {
     /// Inclusive maximum device-visible address accepted by the device.
-    pub addr_mask: u64,
+    pub max_dma_addr: u64,
     /// Minimum required alignment of the DMA address in bytes.
     pub align: usize,
     /// Optional byte boundary that a single DMA segment must not cross.
@@ -112,10 +112,10 @@ pub enum DmaCoherency {
 
 impl DmaConstraints {
     /// Creates constraints that accept addresses up to and including
-    /// `addr_mask` with byte alignment and no boundary or segment-size limit.
-    pub const fn new(addr_mask: u64) -> Self {
+    /// `max_dma_addr` with byte alignment and no boundary or segment-size limit.
+    pub const fn new(max_dma_addr: u64) -> Self {
         Self {
-            addr_mask,
+            max_dma_addr,
             align: 1,
             boundary: None,
             max_segment_size: None,
@@ -218,6 +218,9 @@ pub enum DmaDirection {
 /// Errors reported while allocating, validating, mapping, or releasing DMA
 /// resources.
 pub enum DmaError {
+    /// The device or backend does not provide a required DMA capability.
+    #[error("unsupported DMA capability: {0}")]
+    Unsupported(&'static str),
     /// The backend could not allocate physical memory for the request.
     #[error("DMA allocation failed")]
     NoMemory,
@@ -247,13 +250,13 @@ pub enum DmaError {
         #[from]
         core::alloc::LayoutError,
     ),
-    /// The allocated DMA address range exceeds the device's inclusive mask.
-    #[error("DMA address {addr} does not match device mask {mask:#X}")]
-    DmaMaskNotMatch {
-        /// Address returned by the backend.
+    /// The DMA address range exceeds the device's inclusive upper bound.
+    #[error("DMA address range starting at {addr} exceeds max_dma_addr {max_dma_addr:#X}")]
+    AddressOutOfRange {
+        /// Starting address of the rejected range.
         addr: DmaAddr,
-        /// Inclusive address limit imposed by the device.
-        mask: u64,
+        /// Inclusive maximum address accepted by the device.
+        max_dma_addr: u64,
     },
     /// The DMA address does not satisfy the required alignment.
     #[error("DMA align mismatch: required={required:#X}, but address={address}")]
@@ -347,14 +350,10 @@ pub enum DmaError {
 
 /// Marker for plain data that can be safely stored in typed DMA buffers.
 ///
-/// # Safety
-///
-/// Implementors must be `Copy`, have no invalid all-zero bit pattern, and must
-/// not own resources or references whose validity can be broken by raw device
-/// writes.
-pub unsafe trait DmaPod: Copy {}
-
-unsafe impl<T: Copy> DmaPod for T {}
+/// Re-exports [`bytemuck::Pod`] so implementors must have no implicit padding,
+/// allow all-zero initialization, and remain valid for any raw byte pattern
+/// written by a device. `Copy` alone does not prove these properties.
+pub use bytemuck::Pod as DmaPod;
 
 /// Storage that only the DMA backend which created it may release.
 ///

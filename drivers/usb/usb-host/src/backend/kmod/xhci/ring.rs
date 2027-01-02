@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use bytemuck::{Pod, Zeroable};
 use dma_api::{CoherentArray, DmaDirection};
 use mbarrier::mb;
 use xhci::ring::trb::{Link, command, transfer};
@@ -16,9 +17,14 @@ pub(crate) const TRB_SIZE: usize = size_of::<TrbData>();
 pub(crate) const TRBS_PER_SEGMENT: usize = 256;
 const DEFAULT_RING_PAGES: usize = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(transparent)]
 pub(crate) struct TrbData([u32; TRB_LEN]);
+
+const _: () = {
+    assert!(core::mem::size_of::<TrbData>() == 16);
+    assert!(core::mem::align_of::<TrbData>() == 4);
+};
 
 impl TrbData {
     pub fn to_raw(self) -> [u32; TRB_LEN] {
@@ -268,5 +274,39 @@ impl<R> SendRing<R> {
 
     pub fn enqueue_pointer(&self) -> (BusAddr, bool) {
         (self.ring.trb_bus_addr(self.ring.i), self.ring.cycle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xhci::ring::trb::{Link, command, transfer};
+
+    use super::TrbData;
+
+    #[test]
+    fn trb_data_pod_layout_and_roundtrip() {
+        let mut link = Link::new();
+        link.set_ring_segment_pointer(0x0010_0000)
+            .set_toggle_cycle()
+            .set_cycle_bit();
+        let cmd = command::Allowed::Link(link);
+        let cmd_raw = cmd.into_raw();
+        let trb = TrbData::from(cmd);
+        let bytes = bytemuck::bytes_of(&trb);
+        let decoded = bytemuck::pod_read_unaligned::<TrbData>(bytes);
+        assert_eq!(decoded, trb);
+        assert_eq!(decoded.to_raw(), cmd_raw);
+
+        let mut normal = transfer::Normal::new();
+        normal.set_data_buffer_pointer(0x0020_3000);
+        normal.set_trb_transfer_length(64);
+        normal.set_cycle_bit();
+        let xfer = transfer::Allowed::Normal(normal);
+        let xfer_raw = xfer.into_raw();
+        let xfer_trb = TrbData::from(xfer);
+        assert_eq!(
+            bytemuck::pod_read_unaligned::<TrbData>(bytemuck::bytes_of(&xfer_trb)).to_raw(),
+            xfer_raw
+        );
     }
 }

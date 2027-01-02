@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use aarch64_cpu_ext::registers::{CNTPCT_EL0, Readable};
+use aarch64_cpu::registers::{CNTPCT_EL0, Read};
 use arm_vgic::{
     EntryInputs, GicV3Native, GicVcpuId, InterruptState, LocalCpuContext, PpiId,
     VcpuInterruptBinding, VgicError, VgicResult,

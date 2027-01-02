@@ -495,11 +495,13 @@ pub(crate) fn infer_rootfs_path(vmconfigs: &[PathBuf]) -> anyhow::Result<Option<
 mod tests {
     use std::io::Write;
 
-    use sha2::{Digest, Sha256};
     use tempfile::tempdir;
 
     use super::*;
-    use crate::{image::registry::ImageEntry, support::download::test_support};
+    use crate::{
+        image::registry::ImageEntry,
+        support::{download::test_support, fingerprint::sha256_hex},
+    };
 
     fn make_tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut tar_data = Vec::new();
@@ -519,12 +521,6 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&tar_data).unwrap();
         encoder.finish().unwrap()
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
     }
 
     fn managed_rootfs_path_for_test(root: &Path, image_name: &str) -> PathBuf {

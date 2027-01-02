@@ -550,7 +550,8 @@ fn block_runtime_registration_and_read_consistency() {
     let synchronous_data = synchronous
         .data
         .expect("successful synchronous read must return DMA data")
-        .into_cpu_buffer();
+        .try_into_cpu_buffer()
+        .unwrap_or_else(|_| panic!("expected one backing per single-block request"));
 
     let asynchronous = crate::task::future::block_on(device.axtest_read(lba))
         .unwrap_or_else(|error| panic!("registered device asynchronous read failed: {error:?}"));
@@ -558,7 +559,8 @@ fn block_runtime_registration_and_read_consistency() {
     let asynchronous_data = asynchronous
         .data
         .expect("successful asynchronous read must return DMA data")
-        .into_cpu_buffer();
+        .try_into_cpu_buffer()
+        .unwrap_or_else(|_| panic!("expected one backing per single-block request"));
     assert_eq!(
         synchronous_data.as_slice_cpu(),
         asynchronous_data.as_slice_cpu(),
@@ -615,8 +617,16 @@ fn block_runtime_async_double_read() {
     let second = second_result.expect("second block request result");
     assert_successful_read(&first, block_size);
     assert_successful_read(&second, block_size);
-    let mut first_data = first.data.expect("first completed DMA").into_cpu_buffer();
-    let second_data = second.data.expect("second completed DMA").into_cpu_buffer();
+    let mut first_data = first
+        .data
+        .expect("first completed DMA")
+        .try_into_cpu_buffer()
+        .unwrap_or_else(|_| panic!("expected one backing per single-block request"));
+    let second_data = second
+        .data
+        .expect("second completed DMA")
+        .try_into_cpu_buffer()
+        .unwrap_or_else(|_| panic!("expected one backing per single-block request"));
     let second_bytes = second_data.as_slice_cpu().to_vec();
     let mut replacement = second_bytes.clone();
     replacement[0] ^= u8::MAX;

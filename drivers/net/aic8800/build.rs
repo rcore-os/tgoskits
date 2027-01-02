@@ -21,11 +21,6 @@ use std::path::{Path, PathBuf};
 /// The CI image and the standalone driver use the same source pin and checksums.
 const MANIFEST: &str = include_str!("firmware.sha256");
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 /// Read `path` and return its bytes if they match `expected_sha256`.
 fn read_if_matches(path: &Path, expected_sha256: &str) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
@@ -91,4 +86,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AIC8800_FIRMWARE_DIR");
     println!("cargo:rerun-if-changed=firmware.sha256");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }

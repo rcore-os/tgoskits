@@ -103,6 +103,11 @@ impl RxRecycler {
 
 impl RxBufferRecycler for RxRecycler {
     fn recycle(&self, buffer: DmaBuffer) {
+        if buffer.is_quarantined() {
+            // Never return a quarantined token to a live queue ring.
+            core::mem::forget(buffer);
+            return;
+        }
         let mut state = self.state.lock_irqsave();
         if let Err(buffer) = state.producer.push(buffer) {
             state.overflow.push(buffer);
@@ -1160,6 +1165,7 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
         }
     }
     if !dma_stopped {
+        mark_groups_quarantined(&groups);
         log::warn!(
             "quarantining {} network poll groups because DMA shutdown was not confirmed",
             groups.len()
@@ -1173,9 +1179,7 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
 }
 
 fn quarantine_executor_resources(groups: Vec<QueueGroupExecutor>, wifi: Vec<WifiExecutorSlot>) {
-    for group in &groups {
-        group.shared.disable();
-    }
+    mark_groups_quarantined(&groups);
     for slot in &wifi {
         slot.abandon_active();
     }
@@ -1186,6 +1190,32 @@ fn quarantine_executor_resources(groups: Vec<QueueGroupExecutor>, wifi: Vec<Wifi
     );
     core::mem::forget(groups);
     core::mem::forget(wifi);
+}
+
+fn mark_groups_quarantined(groups: &[QueueGroupExecutor]) {
+    for group in groups {
+        group.shared.disable();
+        group.group.rx.pool().quarantine();
+        group.group.tx_pool.quarantine();
+        for buffer in &group.rx_spares {
+            buffer.quarantine();
+        }
+        if let Some(completion) = &group.pending_rx {
+            completion.buffer.quarantine();
+        }
+        for pending in &group.pending_rx_refill {
+            pending.replacement.quarantine();
+            if let Some(completion) = &pending.completion {
+                completion.buffer.quarantine();
+            }
+        }
+        if let Some(request) = &group.pending_tx {
+            request.buffer.quarantine();
+        }
+        if let Some(buffer) = &group.pending_tx_free {
+            buffer.quarantine();
+        }
+    }
 }
 
 pub(super) fn release_or_quarantine<T>(resource: T, dma_stopped: bool) {

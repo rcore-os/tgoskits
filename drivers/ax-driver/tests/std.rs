@@ -132,3 +132,28 @@ fn ax_driver_error_conversions_preserve_driver_and_probe_categories() {
     let on_probe = Error::from(ProbeError::from(OnProbeError::NotMatch));
     assert!(matches!(on_probe, Error::Probe(_)));
 }
+
+#[test]
+fn bind_direct_rejects_non_power_of_two_boundary() {
+    use core::num::NonZeroU64;
+
+    use dma_api::{
+        DirectWindow, DirectWindows, DmaAddr, DmaCoherency, DmaConstraints, DmaError, DmaPhysAddr,
+    };
+
+    let window = DirectWindow::new(
+        DmaPhysAddr::new(0x1000),
+        DmaAddr::from(0x1000),
+        NonZeroU64::new(0x4000).unwrap(),
+    )
+    .unwrap();
+    let windows = DirectWindows::new(vec![window]).unwrap();
+    let constraints = DmaConstraints::new(0x4fff).with_boundary(3000);
+    // SAFETY: This synthetic coherent requester sees exactly the identity
+    // window above. No buffer is allocated or handed to real hardware.
+    let result = unsafe { axklib::dma::bind_direct(windows, DmaCoherency::Coherent, constraints) };
+    assert!(matches!(
+        result.err(),
+        Some(DmaError::BoundaryCross { boundary: 3000, .. })
+    ));
+}

@@ -202,6 +202,9 @@ impl<'a> DataPhase<'a> {
         if !self.buffer.matches_direction(self.direction) {
             return Err(Error::InvalidArgument);
         }
+        if matches!(&self.buffer, DataBuffer::Dma(buffer) if buffer.single_segment().is_none()) {
+            return Err(Error::InvalidArgument);
+        }
         Ok(())
     }
 }

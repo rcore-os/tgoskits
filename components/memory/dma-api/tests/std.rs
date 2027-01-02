@@ -17,8 +17,9 @@ use core::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    CacheOps, DeviceDma, DmaAddr, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache,
+    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+    DmaOp, DmaStreaming,
 };
 
 #[derive(Default)]
@@ -78,15 +79,27 @@ impl TrackingDmaOp {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         let ptr = unsafe { alloc_zeroed(layout) };
-        let cpu_addr = NonNull::new(ptr)?;
+        let cpu_addr = NonNull::new(ptr).ok_or(DmaError::NoMemory)?;
         let dma_addr = self.alloc_dma_addr(layout, constraints);
-        Some(unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, (dma_addr as u64).into(), layout) })
+        Ok(unsafe { DmaAllocHandle::new(cpu_addr, cpu_addr, (dma_addr as u64).into(), layout) })
     }
 }
 
-impl DmaOp for TrackingDmaOp {
+struct HostTestCacheOps;
+
+static HOST_TEST_CACHE_OPS: HostTestCacheOps = HostTestCacheOps;
+
+impl CacheOps for HostTestCacheOps {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
+}
+
+// SAFETY: Host test allocations remain unique and live until release consumes
+// the handle and its exact layout.
+unsafe impl DmaAllocation for TrackingDmaOp {
     fn page_size(&self) -> usize {
         0x1000
     }
@@ -95,21 +108,22 @@ impl DmaOp for TrackingDmaOp {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         self.alloc_contiguous.fetch_add(1, Ordering::SeqCst);
         unsafe { self.alloc_handle(constraints, layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         self.dealloc_contiguous.fetch_add(1, Ordering::SeqCst);
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         self.alloc_coherent.fetch_add(1, Ordering::SeqCst);
         unsafe { self.alloc_handle(constraints, layout) }
     }
@@ -119,7 +133,11 @@ impl DmaOp for TrackingDmaOp {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
         Ok(())
     }
+}
 
+// SAFETY: Host test bounce allocations are disjoint from the caller buffer and
+// remain live until unmap_streaming consumes the handle.
+unsafe impl DmaStreaming for TrackingDmaOp {
     unsafe fn map_streaming(
         &self,
         constraints: DmaConstraints,
@@ -140,14 +158,23 @@ impl DmaOp for TrackingDmaOp {
         Ok(unsafe { DmaMapHandle::new(addr, (dma_addr as u64).into(), layout, bounce_ptr) })
     }
 
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
         self.unmap_streaming.fetch_add(1, Ordering::SeqCst);
         if let Some(ptr) = handle.bounce_ptr() {
             unsafe { dealloc(ptr.as_ptr(), handle.layout()) };
         }
+        Ok(())
+    }
+}
+
+impl DmaBinding for TrackingDmaOp {}
+
+impl DmaCache for TrackingDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(&HOST_TEST_CACHE_OPS)
     }
 
-    fn sync_alloc_for_device(
+    unsafe fn sync_alloc_for_device(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,
@@ -157,7 +184,7 @@ impl DmaOp for TrackingDmaOp {
         self.sync_alloc_for_device.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn sync_alloc_for_cpu(
+    unsafe fn sync_alloc_for_cpu(
         &self,
         _handle: &DmaAllocHandle,
         _offset: usize,
@@ -167,7 +194,7 @@ impl DmaOp for TrackingDmaOp {
         self.sync_alloc_for_cpu.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn sync_map_for_device(
+    unsafe fn sync_map_for_device(
         &self,
         handle: &DmaMapHandle,
         offset: usize,
@@ -186,7 +213,7 @@ impl DmaOp for TrackingDmaOp {
         }
     }
 
-    fn sync_map_for_cpu(
+    unsafe fn sync_map_for_cpu(
         &self,
         handle: &DmaMapHandle,
         offset: usize,
@@ -225,7 +252,8 @@ impl DefaultSyncDmaOp {
     }
 }
 
-impl DmaOp for DefaultSyncDmaOp {
+// SAFETY: Delegates allocation ownership and lifetime guarantees to TrackingDmaOp.
+unsafe impl DmaAllocation for DefaultSyncDmaOp {
     fn page_size(&self) -> usize {
         self.inner.page_size()
     }
@@ -234,11 +262,11 @@ impl DmaOp for DefaultSyncDmaOp {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { self.inner.alloc_contiguous(constraints, layout) }
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         unsafe { self.inner.dealloc_contiguous(handle) }
     }
 
@@ -246,14 +274,17 @@ impl DmaOp for DefaultSyncDmaOp {
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { self.inner.alloc_coherent(constraints, layout) }
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         unsafe { self.inner.dealloc_coherent(handle) }
     }
+}
 
+// SAFETY: Delegates streaming mapping ownership and bounce lifetime to TrackingDmaOp.
+unsafe impl DmaStreaming for DefaultSyncDmaOp {
     unsafe fn map_streaming(
         &self,
         constraints: DmaConstraints,
@@ -264,20 +295,30 @@ impl DmaOp for DefaultSyncDmaOp {
         unsafe { self.inner.map_streaming(constraints, addr, size, direction) }
     }
 
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
+    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) -> Result<(), DmaError> {
         unsafe { self.inner.unmap_streaming(handle) }
     }
+}
 
-    fn flush(&self, _addr: NonNull<u8>, _size: usize) {
+impl DmaBinding for DefaultSyncDmaOp {}
+
+impl CacheOps for DefaultSyncDmaOp {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {
         self.cache_ops.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {
         self.cache_ops.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn flush_invalidate(&self, _addr: NonNull<u8>, _size: usize) {
+    unsafe fn flush_invalidate(&self, _addr: NonNull<u8>, _size: usize) {
         self.cache_ops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl DmaCache for DefaultSyncDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(self)
     }
 }
 
@@ -297,13 +338,22 @@ fn device(dma_mask: u64, coherency: DmaCoherency, op: &'static dyn DmaOp) -> Dev
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Descriptor {
     addr: u64,
     len: u32,
     flags: u32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Descriptor>() == 16);
+    assert!(align_of::<Descriptor>() == align_of::<u64>());
+    assert!(offset_of!(Descriptor, addr) == 0);
+    assert!(offset_of!(Descriptor, len) == 8);
+    assert!(offset_of!(Descriptor, flags) == 12);
+};
 
 #[test]
 fn dma_api_coherent_bounce_copies_without_cache_maintenance() {
@@ -409,11 +459,13 @@ fn dma_api_boxes_and_pool_cover_drop_reuse_and_sync_paths() {
     }
     assert_eq!(op.dealloc_contiguous.load(Ordering::SeqCst), 1);
 
-    let pool = dev.contiguous_buffer_pool(
+    let pool = dma_api::ContiguousBufferPool::new_fixed(
+        dev.clone(),
         Layout::from_size_align(32, 32).unwrap(),
         DmaDirection::ToDevice,
         1,
-    );
+    )
+    .unwrap();
     {
         let mut buffer = pool.alloc().unwrap();
         unsafe { buffer.as_mut_slice_cpu()[0] = 0x5a };
@@ -463,7 +515,7 @@ fn dma_api_rejects_mask_alignment_segment_boundary_and_zero_sized_errors() {
         .with_constraints(DmaConstraints::new(u32::MAX as u64))
         .coherent_array_zero_with_align::<u8>(4096, 4096);
     assert!(
-        matches!(mask_result, Err(DmaError::DmaMaskNotMatch { .. })),
+        matches!(mask_result, Err(DmaError::AddressOutOfRange { .. })),
         "mask constraint should reject the forced DMA address"
     );
 

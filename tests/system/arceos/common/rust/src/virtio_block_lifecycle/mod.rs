@@ -159,7 +159,12 @@ fn exercise_io(
         assert_eq!(completion.result, Ok(()));
         if op == RequestOp::Read {
             assert_eq!(
-                completion.data.unwrap().into_cpu_buffer().as_slice_cpu(),
+                completion
+                    .data
+                    .unwrap()
+                    .try_into_cpu_buffer()
+                    .unwrap_or_else(|_| panic!("expected one backing per single-block request"))
+                    .as_slice_cpu(),
                 payload()
             );
         }
@@ -175,7 +180,12 @@ fn exercise_stop(
     event: ControllerEvent,
 ) -> bool {
     let request = request(queue, RequestOp::Read);
-    let original_cpu_ptr = request.data.as_ref().unwrap().cpu_ptr();
+    let original_cpu_ptr = request
+        .data
+        .as_ref()
+        .unwrap()
+        .single_cpu_ptr()
+        .expect("single VirtIO data buffer");
     let mut sink = submit(queue, request);
     let stalled = controller.device_info().num_blocks == fault::STALLED_BLOCKS;
     let started = std::time::Instant::now();
@@ -214,7 +224,11 @@ fn exercise_stop(
         .expect("return pending DMA after reset");
     assert_eq!(Some(completion.id), sink.accepted);
     assert_eq!(completion.result, Err(BlkError::Io));
-    let buffer = completion.data.unwrap().into_cpu_buffer();
+    let buffer = completion
+        .data
+        .unwrap()
+        .try_into_cpu_buffer()
+        .unwrap_or_else(|_| panic!("expected one backing per single-block request"));
     assert_eq!(buffer.cpu_ptr(), original_cpu_ptr);
 
     // Reuse the returned backing to prove a stopped queue preserves caller ownership.

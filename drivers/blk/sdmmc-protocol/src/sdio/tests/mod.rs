@@ -220,9 +220,11 @@ impl sdmmc_host::SdMmcHost for MockHost {
                         else {
                             return Err(sdmmc_host::Error::Unsupported);
                         };
+                        let cpu_ptr = buffer
+                            .single_cpu_ptr()
+                            .ok_or(sdmmc_host::Error::Unsupported)?;
                         unsafe {
-                            buffer
-                                .cpu_ptr()
+                            cpu_ptr
                                 .as_ptr()
                                 .copy_from_nonoverlapping(payload.as_ptr(), payload.len());
                         }
@@ -471,7 +473,7 @@ impl SdMmcIrqHost for MockHost {
 
 struct TestDmaOp;
 
-impl dma_api::DmaOp for TestDmaOp {
+unsafe impl dma_api::DmaAllocation for TestDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -480,22 +482,27 @@ impl dma_api::DmaOp for TestDmaOp {
         &self,
         _constraints: dma_api::DmaConstraints,
         layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(unsafe {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+        let ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(dma_api::DmaError::NoMemory)?;
+        Ok(unsafe {
             dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
         })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(
+        &self,
+        handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: dma_api::DmaConstraints,
         layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         unsafe { self.alloc_contiguous(constraints, layout) }
     }
 
@@ -503,10 +510,11 @@ impl dma_api::DmaOp for TestDmaOp {
         &self,
         handle: dma_api::DmaAllocHandle,
     ) -> Result<(), dma_api::DmaError> {
-        unsafe { self.dealloc_contiguous(handle) };
-        Ok(())
+        unsafe { self.dealloc_contiguous(handle) }
     }
+}
 
+unsafe impl dma_api::DmaStreaming for TestDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: dma_api::DmaConstraints,
@@ -521,7 +529,26 @@ impl dma_api::DmaOp for TestDmaOp {
         })
     }
 
-    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+    unsafe fn unmap_streaming(
+        &self,
+        _handle: dma_api::DmaMapHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
+}
+
+impl dma_api::DmaBinding for TestDmaOp {}
+
+impl dma_api::DmaCache for TestDmaOp {
+    fn cache_ops(&self) -> Option<&dyn dma_api::CacheOps> {
+        Some(self)
+    }
+}
+
+impl dma_api::CacheOps for TestDmaOp {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
 }
 
 fn test_device_dma() -> &'static dma_api::DeviceDma {

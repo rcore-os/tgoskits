@@ -4,6 +4,9 @@ board_type = "OrangePi-5-Plus"
 timeout = 300
 fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^STARRY_RKNPU_RESOURCES_FAILED\b', '(?i)segmentation fault']
 
+[params]
+dma_mode = "translated"
+
 [[shell_check_steps]]
 shell_prefix = "root@starry:~#"
 shell_cmd = '''
@@ -11,15 +14,17 @@ marker=STARRY_RKNPU_RESOURCES
 ready=0
 attempt=1
 while [ "$attempt" -le 30 ]; do
-  if curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:usr/bin/starry-test-suit/syscall-test-rknpu-resources}' -o /tmp/starry-rknpu-resources; then
+  if curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:usr/bin/starry-test-suit/syscall-test-rknpu-resources}' -o /tmp/starry-rknpu-resources &&
+     curl --connect-timeout 2 --max-time 5 -fsSL '${sessionFile:usr/bin/starry-test-suit/rknpu-submit-access}' -o /tmp/rknpu-submit-access; then
     ready=1
     break
   fi
   sleep 1
   attempt=$((attempt + 1))
 done
-if [ "$ready" = 1 ] && chmod +x /tmp/starry-rknpu-resources; then
-  /tmp/starry-rknpu-resources || echo "${marker}_FAILED"
+if [ "$ready" = 1 ] && chmod +x /tmp/starry-rknpu-resources /tmp/rknpu-submit-access &&
+   /tmp/rknpu-submit-access; then
+  /tmp/starry-rknpu-resources ${caseParam:dma_mode} || echo "${marker}_FAILED"
 else
   echo "${marker}_FAILED"
 fi

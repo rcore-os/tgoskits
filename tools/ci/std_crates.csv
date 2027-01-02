@@ -42,6 +42,12 @@ ax-sched
 ax-linked-list-r4l
 axpanic
 axklib
+ax-virtio-blk
+ax-virtio-input
+ax-virtio-net
+ax-virtio-queue
+ax-virtio-transport
+ax-virtio-vsock
 virtio-gpu
 ax-log
 axfs-backends
@@ -63,6 +69,7 @@ nvme-driver
 dwmac
 pcie
 realtek-rtl8125
+rockchip-iommu
 rockchip-jpeg
 rockchip-npu
 rockchip-pwm

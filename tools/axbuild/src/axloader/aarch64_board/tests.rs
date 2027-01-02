@@ -8,6 +8,7 @@ use ostool_service::shell_check::{
 };
 
 use super::*;
+use crate::support::fingerprint::sha256_hex;
 
 const SAMPLE_SEED: &str = "0123456789abcdef0123456789abcdef";
 const SAMPLE_FILE_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
