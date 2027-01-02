@@ -2,12 +2,9 @@
 //! child. No page table, privileged instruction or firmware is involved.
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
-use std::{
-    process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{process::Command, sync::OnceLock};
 
-static EXPECTED_TOP: AtomicUsize = AtomicUsize::new(0);
+static EXPECTED_TOP: OnceLock<usize> = OnceLock::new();
 const SECOND: usize = 0x99aa_bbcc_ddee_ff00;
 
 #[unsafe(naked)]
@@ -33,7 +30,7 @@ extern "sysv64" fn observe(
 ) -> ! {
     let ok = first == 0x1122_3344_5566_7788
         && second == SECOND
-        && sp + 8 == EXPECTED_TOP.load(Ordering::Relaxed)
+        && EXPECTED_TOP.get().copied() == Some(sp + 8)
         && sp % 16 == 8
         && slot == 0
         && bp == 0
@@ -48,7 +45,7 @@ fn x86_transfer_enters_once_on_the_supplied_stack() {
         let stack = vec![u128::MAX; 65536].leak();
         let top = stack.as_mut_ptr_range().end as usize;
         assert_ne!(stack[stack.len() - 1] >> 64, 0);
-        EXPECTED_TOP.store(top, Ordering::Relaxed);
+        EXPECTED_TOP.set(top).unwrap();
         // SAFETY: this process exits in the receiver. The exclusive 1 MiB
         // stack is 16-byte aligned, and both arguments are opaque integers.
         unsafe {

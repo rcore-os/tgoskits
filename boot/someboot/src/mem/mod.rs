@@ -448,23 +448,46 @@ pub(crate) fn reserve_platform_region(
     } else {
         // Low-memory policy covers only the free fragments. Firmware holes
         // have no implicit RAM backing and must stay absent.
-        let mut index = 0;
-        while index < map.len() {
-            let entry = &map[index];
-            if entry.memory_type == MemoryType::Free && overlaps(&entry.range(), &range) {
-                let original = entry.range();
-                let start = original.start.max(range.start);
-                let end = original.end.min(range.end);
-                let trailing =
-                    (end < original.end).then(|| entry.clone_with_range(end..original.end));
-                let leading =
-                    (original.start < start).then(|| entry.clone_with_range(original.start..start));
-                map[index] = region.clone_with_range(start..end);
-                for fragment in [leading, trailing].into_iter().flatten() {
-                    map.push(fragment).map_err(|_| NoMapError::Capacity)?;
-                }
+        clip_memory_type(map, MemoryType::Free, region)?;
+    }
+    Ok(())
+}
+
+/// Clips intervals matching `source` to `region`, preserving remaining
+/// fragments with their original attributes.
+#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+pub(crate) fn clip_memory_type(
+    map: &mut MemoryMap,
+    source: MemoryType,
+    region: MemoryDescriptor,
+) -> Result<(), NoMapError> {
+    let range = region.range();
+    let mut needed = 0usize;
+    for entry in map.iter() {
+        if entry.memory_type == source && overlaps(&entry.range(), &range) {
+            let original = entry.range();
+            let start = original.start.max(range.start);
+            let end = original.end.min(range.end);
+            needed += usize::from(original.start < start) + usize::from(end < original.end);
+        }
+    }
+    if map.len().saturating_add(needed) > map.capacity() {
+        return Err(NoMapError::Capacity);
+    }
+    let original_len = map.len();
+    for index in 0..original_len {
+        let entry = &map[index];
+        if entry.memory_type == source && overlaps(&entry.range(), &range) {
+            let original = entry.range();
+            let start = original.start.max(range.start);
+            let end = original.end.min(range.end);
+            let trailing = (end < original.end).then(|| entry.clone_with_range(end..original.end));
+            let leading =
+                (original.start < start).then(|| entry.clone_with_range(original.start..start));
+            map[index] = region.clone_with_range(start..end);
+            for fragment in [leading, trailing].into_iter().flatten() {
+                map.push(fragment).map_err(|_| NoMapError::Capacity)?;
             }
-            index += 1;
         }
     }
     Ok(())
@@ -1330,5 +1353,36 @@ mod tests {
         assert!(map.iter().any(|entry| entry == &reserved));
         assert!(map.iter().any(|entry| entry == &archive));
         reserve_kimage(&mut map, &mapping).unwrap();
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+    #[test]
+    fn clip_memory_type_is_atomic_on_capacity_overflow() {
+        let mut map = MemoryMap::new();
+        map.push(MemoryDescriptor::new_with_range(
+            0x1000..0x4000,
+            MemoryType::Free,
+        ))
+        .unwrap();
+        let mut start = 0x10000;
+        while map.len() + 1 < map.capacity() {
+            map.push(MemoryDescriptor::new_with_range(
+                start..start + 0x1000,
+                MemoryType::Reserved,
+            ))
+            .unwrap();
+            start += 0x2000;
+        }
+        let snapshot = map.clone();
+        // Clipping the middle of 0x1000..0x4000 needs 2 new slots, while only 1 remains.
+        assert_eq!(
+            clip_memory_type(
+                &mut map,
+                MemoryType::Free,
+                MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::Reserved),
+            ),
+            Err(NoMapError::Capacity)
+        );
+        assert_eq!(&map[..], &snapshot[..]);
     }
 }

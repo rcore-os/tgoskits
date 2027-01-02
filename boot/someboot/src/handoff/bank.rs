@@ -111,6 +111,15 @@ fn has_early_boot_free_space(map: &BootMap) -> bool {
     .is_ok()
 }
 
+fn q35_retained(map: &BootMap, bank: PhysicalRange, addr: usize, bytes: usize) -> bool {
+    let range = PhysicalRange::new(addr as u64, bytes as u64);
+    addr != 0
+        && range.valid()
+        && range.end().is_some_and(|limit| limit <= 1 << 31)
+        && !range.overlaps(bank)
+        && map.contains_kind(range.start, range.len, memory_kind::RESERVED)
+}
+
 impl X86WarmHandoff {
     fn prepare_q35_map(
         record: &mut HandoffRecord,
@@ -201,10 +210,43 @@ impl X86WarmHandoff {
         cmdline: &str,
         entry: u64,
     ) -> Result<Self, HandoffError> {
-        use memory_kind::RESERVED;
         let rsdp = crate::rsdp_addr_phys().ok_or(INVALID)?;
         let caller = crate::mem::kimage_range();
         let caller = PhysicalRange::new(caller.start as u64, caller.len() as u64);
+        // SAFETY: immutable firmware tables are checked before each phys_to_virt read.
+        unsafe {
+            Self::prepare_q35_with(
+                record,
+                bank,
+                (image, archive),
+                cmdline,
+                entry,
+                (
+                    caller,
+                    rsdp,
+                    crate::smp::cpu_count(),
+                    crate::mem::memory_map(),
+                ),
+                crate::mem::phys_to_virt,
+            )
+        }
+    }
+
+    /// # Safety
+    /// `to_virt` must map every retained firmware range accepted by `q35_retained`
+    /// to readable, immutable bytes for its full length.
+    unsafe fn prepare_q35_with(
+        record: &mut HandoffRecord,
+        bank: PhysicalRange,
+        (image, archive): (PhysicalRange, PhysicalRange),
+        cmdline: &str,
+        entry: u64,
+        (caller, rsdp, cpu_count, descriptors): (PhysicalRange, usize, usize, &[MemoryDescriptor]),
+        to_virt: impl Fn(usize) -> *mut u8,
+    ) -> Result<Self, HandoffError> {
+        if cpu_count != 1 {
+            return Err(INVALID);
+        }
         let (plan, map) = Self::prepare_q35_map(
             record,
             bank,
@@ -212,17 +254,11 @@ impl X86WarmHandoff {
             archive,
             cmdline,
             entry,
-            (caller, rsdp as u64, crate::mem::memory_map()),
+            (caller, rsdp as u64, descriptors),
         )?;
-        let retained = |addr: usize, bytes: usize| {
-            let range = PhysicalRange::new(addr as u64, bytes as u64);
-            range.valid()
-                && range.end().is_some_and(|limit| limit <= 1 << 31)
-                && !range.overlaps(bank)
-                && map.contains_kind(range.start, range.len, RESERVED)
-        };
-        // SAFETY: immutable firmware tables are checked before each identity read.
-        unsafe { crate::acpi::validate_warm_acpi(rsdp, retained) }.ok_or(INVALID)?;
+        let retained = |addr: usize, bytes: usize| q35_retained(&map, bank, addr, bytes);
+        // SAFETY: caller guarantees `to_virt` maps every retained firmware range.
+        unsafe { crate::acpi::validate_warm_acpi_with(rsdp, retained, to_virt) }.ok_or(INVALID)?;
         Ok(plan)
     }
 }
@@ -448,5 +484,87 @@ mod tests {
             assert!(map.contains_kind(0x80_0000, 0x20_0000, RECLAIMABLE));
             assert!(map.contains_kind(0xa1_0000, 0x15f_0000, RECLAIMABLE));
         }
+    }
+
+    #[test]
+    fn q35_retained_rejects_fadt_indirect_tables_in_bank_or_reclaimable() {
+        let mut dsdt = [0u8; 64];
+        dsdt[..4].copy_from_slice(b"DSDT");
+        dsdt[4..8].copy_from_slice(&64u32.to_le_bytes());
+        let mut facs = [0u8; 64];
+        facs[..4].copy_from_slice(b"FACS");
+        facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+
+        const RSDP_PA: usize = 0x10_0000;
+        const XSDT_PA: usize = 0x10_1000;
+        const FADT_PA: usize = 0x10_2000;
+        const DSDT_OK: usize = 0x10_3000;
+        const DSDT_SPILL: usize = 0x10_3fd0;
+        const DSDT_HIGH: usize = 0x8000_0000;
+        const BANK_START: u64 = 0x80_0000;
+        const DSDT_BANK: usize = BANK_START as usize + 0x20_0000;
+        const FACS_OK: usize = 0x10_3100;
+        const FACS_BANK: usize = BANK_START as usize + 0x20_1000;
+
+        let region = MemoryDescriptor::new_with_range;
+        let descriptors = [
+            region(0x10_0000..0x10_4000, MemoryType::Reserved),
+            region(0x10_4000..0x20_0000, MemoryType::Free),
+            region(0x40_0000..0x200_0000, MemoryType::Free),
+            region(DSDT_HIGH..DSDT_HIGH + 0x1000, MemoryType::Reserved),
+        ];
+        let bank = PhysicalRange::new(BANK_START, 0x20_8000);
+        let image = PhysicalRange::new(BANK_START + 0x20_0000, 0x1000);
+        let caller = PhysicalRange::new(0x40_0000, 0x40_0000);
+
+        let check_with_cpus = |cpu_count: usize, dsdt_pa: usize, facs_pa: usize| {
+            let mut fadt = [0u8; core::mem::size_of::<::acpi::sdt::fadt::Fadt>()];
+            crate::acpi::init_test_fadt(&mut fadt, 2, 0, dsdt_pa as u64, 0, facs_pa as u64);
+            let (mut rsdp, mut xsdt) = ([0u8; 36], [0u8; 44]);
+            crate::acpi::init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, XSDT_PA as u64, FADT_PA as u64);
+            let touched_denied = core::cell::Cell::new(false);
+            let mut record = HandoffRecord::empty();
+            // SAFETY: synthetic physical addresses resolve to live stack fixtures;
+            // bank and >= 2 GiB addresses are rejected before `to_virt` is called.
+            let ok = unsafe {
+                X86WarmHandoff::prepare_q35_with(
+                    &mut record,
+                    bank,
+                    (image, PhysicalRange::default()),
+                    "kexec",
+                    image.start + 0x100,
+                    (caller, RSDP_PA, cpu_count, &descriptors),
+                    |addr| match addr {
+                        RSDP_PA => rsdp.as_ptr().cast_mut(),
+                        XSDT_PA => xsdt.as_ptr().cast_mut(),
+                        FADT_PA => fadt.as_ptr().cast_mut(),
+                        a if a == dsdt_pa => {
+                            if matches!(a, DSDT_BANK | DSDT_HIGH) {
+                                touched_denied.set(true);
+                            }
+                            dsdt.as_ptr().cast_mut()
+                        }
+                        a if a == facs_pa => {
+                            if a == FACS_BANK {
+                                touched_denied.set(true);
+                            }
+                            facs.as_ptr().cast_mut()
+                        }
+                        _ => core::ptr::null_mut(),
+                    },
+                )
+            };
+            (ok.is_ok(), touched_denied.get())
+        };
+
+        let check = |dsdt_pa: usize, facs_pa: usize| check_with_cpus(1, dsdt_pa, facs_pa);
+        assert_eq!(check(DSDT_OK, FACS_OK), (true, false));
+        assert_eq!(check(DSDT_OK, 0), (true, false));
+        assert_eq!(check_with_cpus(0, DSDT_OK, FACS_OK), (false, false));
+        assert_eq!(check_with_cpus(2, DSDT_OK, FACS_OK), (false, false));
+        assert_eq!(check(DSDT_SPILL, FACS_OK), (false, false));
+        assert_eq!(check(DSDT_BANK, FACS_OK), (false, false));
+        assert_eq!(check(DSDT_HIGH, FACS_OK), (false, false));
+        assert_eq!(check(DSDT_OK, FACS_BANK), (false, false));
     }
 }

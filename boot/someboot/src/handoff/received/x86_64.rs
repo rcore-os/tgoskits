@@ -64,7 +64,9 @@ unsafe fn validate<'a>(
     }
     let reserved = |addr: usize, len: usize| {
         let range = PhysicalRange::new(addr as u64, len as u64);
-        range.valid() && map.contains_kind(range.start, range.len, memory_kind::RESERVED)
+        addr != 0
+            && range.valid()
+            && map.contains_kind(range.start, range.len, memory_kind::RESERVED)
     };
     // SAFETY: the loader retains the reserved firmware pages.
     unsafe { acpi::validate_warm_acpi(rsdp, reserved) }.ok_or("invalid ACPI 2.0 RSDP or XSDT")?;
@@ -96,24 +98,13 @@ unsafe fn publish(validated: &Validated<'_>) {
 pub(super) fn protect_low_ram(map: &mut crate::mem::MemoryMap) {
     use crate::mem::{MemoryDescriptor, MemoryType};
 
-    let boundary = crate::arch::LOW_RAM.end;
     let original = map.len();
-    for i in 0..original {
-        let region = &mut map[i];
-        let start = region.physical_start;
-        if region.memory_type != MemoryType::BootReclaimable || start >= boundary {
-            continue;
-        }
-        let end = start + region.size_in_bytes;
-        *region = MemoryDescriptor::new_with_range(start..end.min(boundary), MemoryType::Reserved);
-        if end > boundary {
-            map.push(MemoryDescriptor::new_with_range(
-                boundary..end,
-                MemoryType::BootReclaimable,
-            ))
-            .expect("no room to split low RAM");
-        }
-    }
+    crate::mem::clip_memory_type(
+        map,
+        MemoryType::BootReclaimable,
+        MemoryDescriptor::new_with_range(0..crate::arch::LOW_RAM.end, MemoryType::Reserved),
+    )
+    .expect("no room to split low RAM");
     if map.len() != original {
         map.sort_unstable_by_key(|r| r.physical_start);
     }
@@ -245,20 +236,76 @@ mod tests {
         record.memory_map[2].kind = memory_kind::RECLAIMABLE;
         tables.2[4..8].copy_from_slice(&4096u32.to_le_bytes());
         reject(&tables, &record, IMAGE, "invalid ACPI 2.0 RSDP or XSDT");
+
+        // FADT in RESERVED pointing to a DSDT whose tail spills into RECLAIMABLE must fail
+        // before publishing any global boot state.
+        #[repr(C, align(4096))]
+        struct Indirect {
+            rsdp: [u8; 36],
+            xsdt: [u8; 44],
+            fadt: [u8; core::mem::size_of::<::acpi::sdt::fadt::Fadt>()],
+            _pad: [u8; 4096 - 36 - 44 - core::mem::size_of::<::acpi::sdt::fadt::Fadt>() - 40],
+            dsdt: [u8; 64],
+        }
+        let mut t = Indirect {
+            rsdp: [0; 36],
+            xsdt: [0; 44],
+            fadt: [0; core::mem::size_of::<::acpi::sdt::fadt::Fadt>()],
+            _pad: [0; 4096 - 36 - 44 - core::mem::size_of::<::acpi::sdt::fadt::Fadt>() - 40],
+            dsdt: [0; 64],
+        };
+        t.dsdt[..4].copy_from_slice(b"DSDT");
+        t.dsdt[4..8].copy_from_slice(&64u32.to_le_bytes());
+        let (dsdt_addr, fadt_addr, xsdt_addr) = (
+            t.dsdt.as_ptr() as u64,
+            t.fadt.as_ptr() as u64,
+            t.xsdt.as_ptr() as u64,
+        );
+        acpi::init_test_fadt(&mut t.fadt, 2, 0, dsdt_addr, 0, 0);
+        acpi::init_test_rsdp_xsdt(&mut t.rsdp, &mut t.xsdt, xsdt_addr, fadt_addr);
+        let page0 = t.rsdp.as_ptr() as u64;
+        record.memory_map[3] = region(page0, 4096, RESERVED);
+        record.memory_map[4] = region(page0 + 4096, 4096, memory_kind::RECLAIMABLE);
+        record.memory_map_len = 5;
+        // SAFETY: both pages back `t`, while only page0 is RESERVED.
+        assert_eq!(
+            unsafe { validate(&record, t.rsdp.as_ptr() as usize, IMAGE) }.err(),
+            Some("invalid ACPI 2.0 RSDP or XSDT")
+        );
+        assert_unpublished();
+        record.memory_map[4].kind = RESERVED;
+        // SAFETY: both pages are now RESERVED and back `t`.
+        assert!(unsafe { validate(&record, t.rsdp.as_ptr() as usize, IMAGE) }.is_ok());
+        assert_unpublished();
     }
 
     #[test]
     fn takeover_preserves_low_ram() {
         use crate::mem::{
-            MemoryDescriptor, MemoryMap,
+            MemoryCache, MemoryDescriptor, MemoryMap, MemoryMapping,
             MemoryType::{BootReclaimable, Free, Reserved},
         };
 
+        let custom = MemoryMapping::Mapped {
+            cache: MemoryCache::Normal,
+            writable: false,
+            executable: false,
+        };
         let mut map = MemoryMap::new();
         let region = MemoryDescriptor::new_with_range;
-        for input in [0..0x1000, 0x1ff000..0x201000, 0x300000..0x302000] {
-            map.push(region(input, BootReclaimable)).unwrap();
-        }
+        map.push(region(0..0x1000, BootReclaimable)).unwrap();
+        let mut straddling = region(0x1ff000..0x201000, BootReclaimable);
+        straddling.mapping = custom;
+        map.push(straddling).unwrap();
+        map.push(region(0x300000..0x302000, BootReclaimable))
+            .unwrap();
+
+        let mut expected_clipped = region(0x200000..0x201000, BootReclaimable);
+        expected_clipped.mapping = custom;
+        let mut clipped = map.clone();
+        protect_low_ram(&mut clipped);
+        assert_eq!(clipped[2], expected_clipped);
+
         assert_eq!(received::release_boot_memory(&mut map, &[]).count, 2);
         assert_eq!(
             &map[..],

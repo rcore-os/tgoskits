@@ -10,9 +10,9 @@ someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已
 `arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
 x86_64 和 LoongArch 恢复继承内存图时，先校验镜像边界，再将当前内核实际占用的页登记为 `KImage`，保留分配区两端的填充页。启动布局检查要求镜像范围完整覆盖。
 RDI 为有效 post-EBS v5、`resource_count=0` 且未携带继承显示帧缓冲的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
-全部 ACPI 表（含 XSDT 直接子表）必须位于 RESERVED 区域；记录和过渡栈还可使用原始记录中显式标记为 RECLAIMABLE 的区间，接管前不可分配。空或无效记录直接拒绝，不退回冷启动。
+全部 ACPI 表（含 XSDT 直接子表及 FADT 指向的 DSDT/FACS）必须位于 RESERVED 区域；记录和过渡栈还可使用原始记录中显式标记为 RECLAIMABLE 的区间，接管前不可分配。空或无效记录直接拒绝，不退回冷启动。
 RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
-校验 RSDP 双校验和、XSDT 签名与校验和，并确认 RSDP、XSDT 及直接子表的完整声明范围均位于 RESERVED。
+校验 RSDP 双校验和、XSDT 签名与校验和，并确认 RSDP、XSDT、直接子表及 FADT 指向的 DSDT/FACS 完整声明范围均位于 RESERVED。
 接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
 `BootReclaimable` 转给分配器（x86_64 低 2 MiB 固定保留区内的待回收部分转为 Reserved，不放给分配器）。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
 `boot_memory_takeover` 只统计移交的物理区间，分配器可用量还需在用户态核实。
