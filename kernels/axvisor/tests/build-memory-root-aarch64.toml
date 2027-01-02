@@ -1,4 +1,4 @@
-features = []
+features = ["memory-trace"]
 log = "Info"
 max_cpu_num = 1
 target = "aarch64-unknown-none-softfloat"

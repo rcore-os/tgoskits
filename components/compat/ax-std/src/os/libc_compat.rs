@@ -1957,20 +1957,37 @@ unsafe fn futex_wait(
     let key = addr as usize;
     let wq = {
         let mut map = FUTEX_QUEUES.lock();
-        map.entry(key)
-            .or_insert_with(|| Arc::new(ax_api::task::AxWaitQueueHandle::new()))
-            .clone()
+        let queue = map.entry(key).or_insert_with(|| FutexQueue {
+            wq: Arc::new(ax_api::task::AxWaitQueueHandle::new()),
+            waiters: 0,
+        });
+        queue.waiters += 1;
+        queue.wq.clone()
     };
     let timed_out = ax_api::task::ax_wait_queue_wait_until(
         &wq,
         || unsafe { addr.read_volatile() } != expected,
         timeout,
     );
+    {
+        // The map lock protects registration and retirement. A concurrent
+        // wake holds its own handle, independent of the number of waiters.
+        let mut map = FUTEX_QUEUES.lock();
+        let queue = map.get_mut(&key).expect("registered futex waiter");
+        queue.waiters -= 1;
+        if queue.waiters == 0 {
+            map.remove(&key);
+        }
+    }
     if timed_out { fail(Errno::ETIMEDOUT) } else { 0 }
 }
 
 fn futex_wake(addr: *mut u32, count: u32) -> c_int {
-    let Some(wq) = FUTEX_QUEUES.lock().get(&(addr as usize)).cloned() else {
+    let Some(wq) = FUTEX_QUEUES
+        .lock()
+        .get(&(addr as usize))
+        .map(|queue| queue.wq.clone())
+    else {
         return 0;
     };
     let count = if count == FUTEX_BITSET_MATCH_ANY {
@@ -1980,6 +1997,17 @@ fn futex_wake(addr: *mut u32, count: u32) -> c_int {
     };
     ax_api::task::ax_wait_queue_wake(&wq, count);
     count.min(i32::MAX as u32) as c_int
+}
+
+/// Distinguish a retired futex from a stale entry with zero waiters.
+#[cfg(axtest)]
+pub fn futex_waiters_for_test(addr: *const u32) -> Option<usize> {
+    FUTEX_QUEUES.lock().get(&addr.addr()).map(|q| q.waiters)
+}
+
+struct FutexQueue {
+    wq: Arc<ax_api::task::AxWaitQueueHandle>,
+    waiters: usize,
 }
 
 unsafe fn futex_timeout(
@@ -1994,8 +2022,7 @@ unsafe fn futex_timeout(
     super::futex::timeout_from_timespec(ts, mode, clocks).map(Some)
 }
 
-static FUTEX_QUEUES: RawSpinLock<BTreeMap<usize, Arc<ax_api::task::AxWaitQueueHandle>>> =
-    RawSpinLock::new(BTreeMap::new());
+static FUTEX_QUEUES: RawSpinLock<BTreeMap<usize, FutexQueue>> = RawSpinLock::new(BTreeMap::new());
 static MMAP_ALLOCS: RawSpinLock<BTreeMap<usize, SizeT>> = RawSpinLock::new(BTreeMap::new());
 
 mod pthread {

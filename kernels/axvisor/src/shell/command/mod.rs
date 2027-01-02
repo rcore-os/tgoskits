@@ -14,6 +14,8 @@
 
 mod base;
 mod history;
+#[cfg(feature = "memory-trace")]
+mod memory_trace;
 mod vm;
 
 use std::{
@@ -540,6 +542,11 @@ pub fn handle_builtin_commands(input: &str, history: Option<&mut CommandHistory>
             trace_capture(args);
             true
         }
+        #[cfg(feature = "memory-trace")]
+        [command, ..] if command == "memory-trace" => {
+            memory_trace::handle(tokens, history.as_deref());
+            true
+        }
         [command, ..] if command == "history" => {
             match history {
                 Some(history) => history::handle_history_command(&tokens, history),
@@ -627,6 +634,8 @@ pub fn show_available_commands() {
 
     println!();
     println!("Built-in Commands:");
+    #[cfg(feature = "memory-trace")]
+    println!("  memory-trace start|stop  Start recording or save allocator events");
     println!("  help            Show help information");
     println!("  help <command>  Show help for a specific command");
     println!("  clear           Clear the screen");

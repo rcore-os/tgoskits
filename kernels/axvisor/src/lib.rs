@@ -73,6 +73,9 @@ pub mod console_mux;
 /// Filesystem operations backing the Axvisor shell commands.
 pub mod shell_fs;
 
+#[cfg(all(target_env = "musl", feature = "memory-trace"))]
+mod trace_file;
+
 cfg_select! {
     all(target_env = "musl", feature = "axvm", not(axtest)) => {
         // The kernel and its standalone axtest harness share the module sources.

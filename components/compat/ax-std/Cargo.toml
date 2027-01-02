@@ -18,6 +18,9 @@ license.workspace = true
 name = "ax_std"
 crate-type = ["rlib", "staticlib"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
 [features]
 default = ["alloc", "tls", "fd"]
 

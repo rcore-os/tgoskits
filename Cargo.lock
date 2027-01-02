@@ -2116,6 +2116,7 @@ dependencies = [
  "cpu-local",
  "futures-util",
  "heapless",
+ "libc",
  "log",
  "serde_json",
  "sha1 0.10.7",

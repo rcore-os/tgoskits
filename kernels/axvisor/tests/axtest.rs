@@ -92,6 +92,64 @@ mod tests {
     use axvisor::builtin::{install_builtin, load_catalog};
 
     #[test]
+    fn futex_retires_the_queue_after_the_last_waiter() {
+        use std::{
+            sync::atomic::{AtomicU32, Ordering},
+            thread,
+            time::Duration,
+        };
+
+        use ax_std::os::libc_compat::futex_waiters_for_test;
+
+        let word = AtomicU32::new(0);
+        let waiters = || futex_waiters_for_test(word.as_ptr());
+        let wait = |duration: Duration| {
+            let timeout = libc::timespec {
+                tv_sec: duration.as_secs() as _,
+                tv_nsec: duration.subsec_nanos().into(),
+            };
+            // SAFETY: the aligned word and relative timeout live through the syscall.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    word.as_ptr(),
+                    libc::FUTEX_WAIT,
+                    0u32,
+                    &timeout,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap())
+            }
+        };
+        let expire = || wait(Duration::from_millis(1));
+        ax_assert_eq!(expire(), Err(libc::ETIMEDOUT));
+        ax_assert_eq!(waiters(), None);
+
+        let (timeout, remaining, woke, result) = thread::scope(|scope| {
+            let worker = scope.spawn(|| wait(Duration::from_secs(5)));
+            while waiters().is_none() && !worker.is_finished() {
+                thread::yield_now();
+            }
+            // A second wait times out on the same key while the first is blocked.
+            let timeout = expire();
+            let remaining = waiters();
+            word.store(1, Ordering::Release);
+            // SAFETY: both tasks share this live word until the worker has joined.
+            let woke =
+                unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE, 1u32) };
+            (timeout, remaining, woke, worker.join().unwrap())
+        });
+        ax_assert_eq!(timeout, Err(libc::ETIMEDOUT));
+        ax_assert_eq!(remaining, Some(1));
+        ax_assert_eq!(woke, 1);
+        ax_assert_eq!(result, Ok(()));
+        ax_assert_eq!(waiters(), None);
+    }
+
+    #[test]
     fn console_event_wait_observes_published_records() {
         use std::{sync::Arc, thread};
 
