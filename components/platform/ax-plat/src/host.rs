@@ -162,6 +162,18 @@ impl PowerIf for DummyPower {
     #[cfg(feature = "smp")]
     fn cpu_boot(_cpu_id: usize) {}
 
+    #[cfg(feature = "smp")]
+    unsafe fn cpu_off_current() -> ax_plat::power::CpuOffError {
+        ax_plat::power::CpuOffError::NotSupported
+    }
+
+    #[cfg(feature = "smp")]
+    fn cpu_power_state(
+        _cpu_id: usize,
+    ) -> Result<ax_plat::power::CpuPowerState, ax_plat::power::CpuOffError> {
+        Err(ax_plat::power::CpuOffError::NotSupported)
+    }
+
     fn system_off() -> ! {
         unimplemented!()
     }

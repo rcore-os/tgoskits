@@ -11,8 +11,19 @@ impl<'a> QemuArgs<'a> {
         Self { args }
     }
 
+    fn option_position(&self, option: &str) -> Option<usize> {
+        self.args.iter().position(|arg| arg == option)
+    }
+
+    fn option_count(&self, option: &str) -> usize {
+        self.args
+            .iter()
+            .filter(|arg| arg.as_str() == option)
+            .count()
+    }
+
     fn option_value(&self, option: &str) -> Option<&str> {
-        let index = self.args.iter().position(|arg| arg == option)?;
+        let index = self.option_position(option)?;
         self.args.get(index + 1).map(String::as_str)
     }
 }
@@ -27,10 +38,12 @@ impl<'a> QemuArgsMut<'a> {
     }
 
     fn set_option_value(&mut self, option: &str, value: String) {
-        if let Some(index) = self.args.iter().position(|arg| arg == option)
-            && let Some(existing) = self.args.get_mut(index + 1)
-        {
-            *existing = value;
+        if let Some(index) = self.args.iter().position(|arg| arg == option) {
+            if let Some(existing) = self.args.get_mut(index + 1) {
+                *existing = value;
+            } else {
+                self.args.push(value);
+            }
             return;
         }
 
@@ -53,15 +66,76 @@ pub(crate) fn smp_from_qemu_arg(qemu: &QemuConfig) -> Option<usize> {
     parse_smp_qemu_value(value)
 }
 
+/// Resolves and normalizes QEMU `-smp` arguments shared by planning and execution.
+///
+/// Structural validation runs before any mutation: duplicate `-smp` options or a
+/// `-smp` option without a value (at the end of `qemu.args` or immediately
+/// followed by another option starting with `-`) fail explicitly without
+/// modifying `qemu.args`, even when `explicit_smp` is set.
+///
+/// Priority:
+/// 1. Explicit CLI override (`explicit_smp`), replacing or appending `-smp`.
+/// 2. Explicit `-smp` already present in `qemu.args`, preserved verbatim while
+///    parsing its guest CPU count; malformed values fail explicitly instead of
+///    being silently overwritten.
+/// 3. Build `max_cpu_num`, or `1` when neither is configured.
+pub(crate) fn resolve_smp_qemu_arg(
+    qemu: &mut QemuConfig,
+    explicit_smp: Option<usize>,
+    max_cpu_num: Option<usize>,
+) -> anyhow::Result<usize> {
+    {
+        let args = QemuArgs::new(&qemu.args);
+        let smp_count = args.option_count("-smp");
+        if smp_count > 1 {
+            bail!("QEMU config contains duplicate `-smp` options");
+        }
+        if smp_count == 1 {
+            match args.option_value("-smp") {
+                None => bail!("QEMU config `-smp` option is missing a value"),
+                Some(raw) if raw.starts_with('-') => {
+                    bail!("QEMU config `-smp` option is missing a value before `{raw}`");
+                }
+                Some(raw) if explicit_smp.is_none() => {
+                    let Some(cpu_num) = parse_smp_qemu_value(raw) else {
+                        bail!(
+                            "invalid QEMU `-smp` argument `{raw}`: unable to parse guest CPU count"
+                        );
+                    };
+                    return Ok(cpu_num);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if let Some(cpu_num) = explicit_smp {
+        anyhow::ensure!(
+            cpu_num > 0,
+            "explicit QEMU `-smp` CPU count must be greater than zero"
+        );
+        apply_smp_qemu_arg(qemu, Some(cpu_num));
+        return Ok(cpu_num);
+    }
+
+    let guest_cpus = max_cpu_num.unwrap_or(1);
+    anyhow::ensure!(
+        guest_cpus > 0,
+        "fallback QEMU `-smp` CPU count must be greater than zero"
+    );
+    apply_smp_qemu_arg(qemu, Some(guest_cpus));
+    Ok(guest_cpus)
+}
+
 pub(super) fn parse_smp_qemu_value(value: &str) -> Option<usize> {
     let first = value.split(',').next()?;
-    if let Ok(cpu_num) = first.parse() {
-        return Some(cpu_num);
+    if let Ok(cpu_num) = first.parse::<usize>() {
+        return (cpu_num > 0).then_some(cpu_num);
     }
 
     value.split(',').find_map(|part| {
         let cpu_num = part.strip_prefix("cpus=")?;
-        cpu_num.parse().ok()
+        cpu_num.parse::<usize>().ok().filter(|&count| count > 0)
     })
 }
 

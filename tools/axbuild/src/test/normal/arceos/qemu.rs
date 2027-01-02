@@ -98,13 +98,7 @@ pub(crate) async fn prepare_resolved_qemu_cases(
                     case.case.display_name
                 )
             })?;
-        qemu_test::apply_smp_qemu_arg(
-            &mut qemu,
-            request
-                .smp
-                .or(request.config.common.max_cpu_num)
-                .or(Some(1)),
-        );
+        qemu_test::resolve_smp_qemu_arg(&mut qemu, request.smp, request.config.common.max_cpu_num)?;
         if let Some(configure) = configure {
             configure(&mut qemu, case.feature.as_deref());
         }
@@ -260,6 +254,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn arceos_rust_case_preparation_matches_plan_smp_handling_and_preserves_topology() {
+        let root = tempfile::tempdir().unwrap();
+        let mut arceos = ArceOS::new().unwrap();
+        let graph: toml::Value = toml::from_str("task-ipi = []\n").unwrap();
+        let catalog = super::super::rust_suite::parse_catalog(
+            r#"schema_version=3
+run_order=['task-ipi']
+[batches.task-ipi]
+[[batches.task-ipi.tests]]
+id='task-ipi'
+name='ipi'
+entry='crate::task::ipi::run'
+category='task'
+"#,
+        )
+        .unwrap();
+
+        for (smp_args, expected_smp, expected_guest_cpus) in [
+            ("", "4", 4usize),
+            ("\"-smp\",\n    \"5\",\n    ", "5", 5usize),
+            (
+                "\"-smp\",\n    \"cpus=4,sockets=2,cores=2,threads=1\",\n    ",
+                "cpus=4,sockets=2,cores=2,threads=1",
+                4usize,
+            ),
+        ] {
+            let case_dir = root.path().join(format!("case-{expected_smp}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let qemu_config_path = write_test_qemu_config_with_smp(&case_dir, smp_args, None);
+            let case = rust_qemu_case(qemu_config_path);
+
+            let planned = super::super::rust_suite::plan_run(
+                &case,
+                "riscv64",
+                "riscv64gc-unknown-none-elf",
+                &graph,
+                &catalog,
+                &["smp".into()],
+            )
+            .unwrap();
+            let prepared =
+                prepare_qemu_cases(&mut arceos, "riscv64gc-unknown-none-elf", vec![case], None)
+                    .await
+                    .unwrap();
+
+            let planned_args: Vec<String> =
+                serde_json::from_value(planned.runtime_checks["args"].clone()).unwrap();
+            let planned_smp = planned_args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "-smp").then(|| pair[1].as_str()));
+            let prepared_smp = prepared[0]
+                .qemu
+                .args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "-smp").then(|| pair[1].as_str()));
+
+            assert_eq!(planned.guest_cpus, expected_guest_cpus);
+            assert_eq!(
+                qemu_test::smp_from_qemu_arg(&prepared[0].qemu),
+                Some(expected_guest_cpus)
+            );
+            assert_eq!(planned_smp, Some(expected_smp));
+            assert_eq!(prepared_smp, Some(expected_smp));
+        }
+
+        // Explicit CLI override replaces even a full topology argument during execution.
+        let cli_dir = root.path().join("case-cli-override");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli_qemu_path = write_test_qemu_config_with_smp(
+            &cli_dir,
+            "\"-smp\",\n    \"cpus=4,sockets=2,cores=2,threads=1\",\n    ",
+            None,
+        );
+        let mut resolved = resolve_qemu_case(
+            &arceos,
+            "riscv64gc-unknown-none-elf",
+            rust_qemu_case(cli_qemu_path),
+            [],
+        )
+        .unwrap();
+        resolved.request.smp = Some(3);
+        let prepared_override = prepare_resolved_qemu_cases(&mut arceos, vec![resolved], None)
+            .await
+            .unwrap();
+        let override_smp = prepared_override[0]
+            .qemu
+            .args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-smp").then(|| pair[1].as_str()));
+        assert_eq!(override_smp, Some("3"));
+
+        // Malformed `-smp` fails explicitly in both planning and execution.
+        let bad_dir = root.path().join("case-invalid-smp");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad_qemu_path =
+            write_test_qemu_config_with_smp(&bad_dir, "\"-smp\",\n    \"sockets=2\",\n    ", None);
+        let bad_case = rust_qemu_case(bad_qemu_path);
+        assert!(
+            super::super::rust_suite::plan_run(
+                &bad_case,
+                "riscv64",
+                "riscv64gc-unknown-none-elf",
+                &graph,
+                &catalog,
+                &["smp".into()],
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_qemu_cases(
+                &mut arceos,
+                "riscv64gc-unknown-none-elf",
+                vec![bad_case],
+                None,
+            )
+            .await
+            .is_err()
+        );
+    }
+
     fn rust_qemu_case(qemu_config_path: PathBuf) -> ArceosQemuCase {
         ArceosQemuCase {
             case: TestQemuCase {
@@ -283,6 +398,14 @@ mod tests {
     }
 
     fn write_test_qemu_config(root: &Path, rootfs_write_policy: Option<&str>) -> PathBuf {
+        write_test_qemu_config_with_smp(root, "\"-smp\",\n    \"4\",\n    ", rootfs_write_policy)
+    }
+
+    fn write_test_qemu_config_with_smp(
+        root: &Path,
+        smp_args: &str,
+        rootfs_write_policy: Option<&str>,
+    ) -> PathBuf {
         let disk_path = root.join("disk.img");
         std::fs::write(&disk_path, []).unwrap();
         let policy = rootfs_write_policy
@@ -295,9 +418,7 @@ mod tests {
                 r#"args = [
     "-m",
     "64M",
-    "-smp",
-    "4",
-    "-drive",
+    {smp_args}"-drive",
     "id=disk0,if=none,format=raw,file={}",
 ]
 

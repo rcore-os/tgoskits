@@ -47,6 +47,12 @@ pub fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
     // that same limit for secondary admission and the BSP completion count.
     // This must precede per-CPU initialization, which indexes the final area.
     if !secondary_cpu_is_usable(cpu_id, ax_percpu::cpu_num()) {
+        // This secondary CPU never joined the OS runtime and entered with
+        // local IRQs masked; return it to platform firmware when supported
+        // instead of parking it indefinitely in WFI.
+        // SAFETY: `cpu_id` is a secondary CPU with local IRQs masked that has
+        // not registered with the scheduler, IRQ, timer, or TLB subsystems.
+        let _ = unsafe { ax_plat::power::cpu_off_current() };
         loop {
             ax_plat::arch::interrupt::wait_for_irqs();
         }

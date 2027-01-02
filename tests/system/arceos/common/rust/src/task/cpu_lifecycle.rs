@@ -22,6 +22,7 @@ pub fn run() -> crate::TestResult {
     let _reaper_affinity = isolate_reaper_from_offline_targets();
     idle_polling_ends_before_task_execution();
     idle_cpu_reservation_round_trip();
+    platform_cpu_off_round_trip();
     Ok(())
 }
 
@@ -566,4 +567,68 @@ fn exclusive_donor_keeps_its_lease() {
         Err(TaskError::ThreadBusy) => false,
         Err(error) => panic!("cannot release exclusive CPU: {error:?}"),
     });
+}
+
+fn platform_cpu_off_round_trip() {
+    use ax_plat::power::CpuOffError;
+
+    assert_eq!(
+        ax_plat::power::cpu_power_state(usize::MAX),
+        Err(CpuOffError::InvalidCpu),
+        "out-of-range logical CPU must be rejected"
+    );
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        assert_eq!(
+            ax_plat::power::cpu_power_state(0),
+            Err(CpuOffError::NotSupported)
+        );
+        assert_eq!(
+            ax_plat::power::cpu_power_state(1),
+            Err(CpuOffError::NotSupported)
+        );
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    {
+        use ax_plat::power::CpuPowerState;
+
+        assert_eq!(ax_plat::power::cpu_power_state(0), Ok(CpuPowerState::On));
+        assert_eq!(ax_plat::power::cpu_power_state(1), Ok(CpuPowerState::On));
+
+        // QEMU provides one extra hardware CPU beyond `ax_percpu::cpu_num()`.
+        // That spare CPU never joins the OS runtime and powers itself off via
+        // `ax_plat::power::cpu_off_current()` upon entering `start_secondary`.
+        let spare_cpu = ax_percpu::cpu_num();
+        assert_eq!(
+            ax_plat::power::cpu_power_state(spare_cpu),
+            Ok(CpuPowerState::Stopped),
+            "unbooted spare CPU {spare_cpu} must start in firmware STOPPED state"
+        );
+        for cycle in 0..2 {
+            ax_plat::power::cpu_boot(spare_cpu);
+            let started = std::time::Instant::now();
+            loop {
+                match ax_plat::power::cpu_power_state(spare_cpu) {
+                    Ok(CpuPowerState::Stopped) => break,
+                    Ok(CpuPowerState::On | CpuPowerState::Transitioning) => {}
+                    Err(error) => {
+                        panic!("CPU {spare_cpu} power-state query failed in cycle {cycle}: {error}")
+                    }
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "CPU {spare_cpu} did not reach firmware STOPPED state in cycle {cycle}"
+                );
+                thread::yield_now();
+            }
+            assert_eq!(
+                ax_plat::power::cpu_power_state(spare_cpu),
+                Ok(CpuPowerState::Stopped),
+                "CPU {spare_cpu} must remain STOPPED on repeated query after cycle {cycle}"
+            );
+        }
+        println!("task_cpu_lifecycle: platform cpu_off/cpu_boot round-trip OK on CPU {spare_cpu}");
+    }
 }

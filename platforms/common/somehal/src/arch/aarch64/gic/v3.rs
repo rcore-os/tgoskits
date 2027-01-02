@@ -32,6 +32,12 @@ struct CpuInterfaceSlot {
 // private interrupt configuration only reads the initialized current CPU slot.
 unsafe impl Sync for CpuInterfaceSlot {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CpuInterfaceInitKind {
+    Initialized,
+    Reinitialized,
+}
+
 impl CpuInterfaceSlot {
     const fn empty() -> Self {
         Self {
@@ -39,13 +45,29 @@ impl CpuInterfaceSlot {
         }
     }
 
-    unsafe fn set(&self, cpu_idx: usize, cpu_if: CpuInterface) {
+    /// Initializes or reinitializes this CPU's GICv3 interface slot.
+    ///
+    /// # Safety
+    /// Only the logical CPU owning this slot may call this while offline with
+    /// local interrupts masked, ensuring no concurrent reader or writer
+    /// accesses this `UnsafeCell`.
+    unsafe fn init_or_reinit(
+        &self,
+        make_new: impl FnOnce() -> CpuInterface,
+        init_fn: impl FnOnce(&mut CpuInterface) -> Result<(), &'static str>,
+    ) -> Result<CpuInterfaceInitKind, &'static str> {
+        // SAFETY: caller guarantees exclusive access to this CPU's slot while
+        // local IRQs are masked and no shared reference exists.
         let slot = unsafe { &mut *self.inner.get() };
-        assert!(
-            slot.is_none(),
-            "GICv3 CPU interface for CPU index {cpu_idx} is already initialized"
-        );
-        *slot = Some(cpu_if);
+        if let Some(cpu_if) = slot.as_mut() {
+            init_fn(cpu_if)?;
+            Ok(CpuInterfaceInitKind::Reinitialized)
+        } else {
+            let mut cpu_if = make_new();
+            init_fn(&mut cpu_if)?;
+            *slot = Some(cpu_if);
+            Ok(CpuInterfaceInitKind::Initialized)
+        }
     }
 
     unsafe fn get(&self, cpu_idx: usize) -> &CpuInterface {
@@ -91,6 +113,10 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut gic = unsafe { Gic::new(gicd.as_ptr().into(), gicr.as_ptr().into()) };
     gic.init();
     super::set_backend(super::GicBackend::V3);
+    info!(
+        "GICv3 initialized (GICD={:#x}, GICR={:#x})",
+        gicd_reg.address, gicr_reg.address
+    );
 
     CPU_IF_INIT.call_once(|| gic.cpu_interface_init());
     init_cpu_interface_map()?;
@@ -303,10 +329,20 @@ pub fn init_cpu(cpu_idx: usize) -> Result<(), crate::irq::IrqError> {
     if CPU_IF.get().and_then(|slots| slots.get(cpu_idx)).is_none() {
         return Err(crate::irq::IrqError::InvalidCpu);
     }
-    init_cpu_interface(init, cpu_idx).map_err(|error| {
-        warn!("failed to initialize GICv3 CPU interface for CPU {cpu_idx}: {error}");
-        crate::irq::IrqError::Controller
-    })
+    match init_cpu_interface(init, cpu_idx) {
+        Ok(CpuInterfaceInitKind::Initialized) => {
+            debug!("GICv3 CPU {cpu_idx} interface initialized");
+            Ok(())
+        }
+        Ok(CpuInterfaceInitKind::Reinitialized) => {
+            info!("GICv3 CPU {cpu_idx} interface reinitialized");
+            Ok(())
+        }
+        Err(error) => {
+            warn!("failed to initialize GICv3 CPU interface for CPU {cpu_idx}: {error}");
+            Err(crate::irq::IrqError::Controller)
+        }
+    }
 }
 
 fn init_cpu_interface_map() -> Result<(), OnProbeError> {
@@ -334,22 +370,27 @@ fn init_cpu_interface_map() -> Result<(), OnProbeError> {
 fn init_cpu_interface(
     cpu_interface_init: &CpuInterfaceInit,
     cpu_idx: usize,
-) -> Result<(), &'static str> {
-    let mut cpu = cpu_interface_init.cpu_interface();
-    cpu.init_current_cpu()?;
-    #[cfg(feature = "hv")]
-    {
-        // Hypervisor-owned physical interrupts must remain active after EOIR
-        // until the guest completes the corresponding virtual interrupt. The
-        // normal host path still performs both operations in `ActiveIrq::drop`.
-        cpu.set_eoi_mode(true);
-        info!("GICv3 CPU {cpu_idx} EOI mode: two_step={}", cpu.eoi_mode());
-    }
-
+) -> Result<CpuInterfaceInitKind, &'static str> {
     // SAFETY: CPU_IF was preallocated during BSP probe. Each CPU initializes
-    // only its own logical CPU slot before it can send SGIs through that slot.
-    unsafe { cpu_interface_slot(cpu_idx).set(cpu_idx, cpu) };
-    Ok(())
+    // or reinitializes only its own logical CPU slot while offline with IRQs
+    // masked, before sending or receiving SGIs through that slot.
+    unsafe {
+        cpu_interface_slot(cpu_idx).init_or_reinit(
+            || cpu_interface_init.cpu_interface(),
+            |cpu| {
+                cpu.init_current_cpu()?;
+                #[cfg(feature = "hv")]
+                {
+                    // Hypervisor-owned physical interrupts must remain active after EOIR
+                    // until the guest completes the corresponding virtual interrupt. The
+                    // normal host path still performs both operations in `ActiveIrq::drop`.
+                    cpu.set_eoi_mode(true);
+                    info!("GICv3 CPU {cpu_idx} EOI mode: two_step={}", cpu.eoi_mode());
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 fn current_cpu_interface() -> &'static CpuInterface {

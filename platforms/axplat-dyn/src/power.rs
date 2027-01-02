@@ -3,6 +3,8 @@ use core::hint::spin_loop;
 
 use ax_plat::power::PowerIf;
 #[cfg(feature = "smp")]
+use ax_plat::power::{CpuOffError, CpuPowerState};
+#[cfg(feature = "smp")]
 use somehal::power::{CpuOnError, SecondaryCpuStartupStatus};
 
 #[cfg(feature = "smp")]
@@ -22,6 +24,21 @@ impl PowerIf for Power {
             .unwrap_or_else(|error| panic!("failed to start logical CPU {cpu_id}: {error}"));
     }
 
+    #[cfg(feature = "smp")]
+    unsafe fn cpu_off_current() -> CpuOffError {
+        // SAFETY: the caller upholds the `PowerIf::cpu_off_current` safety
+        // contract (secondary CPU, local IRQs masked, runtime participation
+        // already ended), matching `somehal::power::stop_current_cpu`.
+        map_cpu_off_error(unsafe { somehal::power::stop_current_cpu() })
+    }
+
+    #[cfg(feature = "smp")]
+    fn cpu_power_state(cpu_id: usize) -> Result<CpuPowerState, CpuOffError> {
+        somehal::power::secondary_cpu_power_state(cpu_id)
+            .map(map_cpu_power_state)
+            .map_err(map_cpu_off_error)
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         somehal::power::shutdown()
@@ -35,6 +52,28 @@ impl PowerIf for Power {
     /// Get the number of CPU cores available on this platform.
     fn cpu_num() -> usize {
         somehal::smp::cpu_count()
+    }
+}
+
+#[cfg(feature = "smp")]
+const fn map_cpu_power_state(state: somehal::power::CpuPowerState) -> CpuPowerState {
+    match state {
+        somehal::power::CpuPowerState::On => CpuPowerState::On,
+        somehal::power::CpuPowerState::Stopped => CpuPowerState::Stopped,
+        somehal::power::CpuPowerState::Transitioning => CpuPowerState::Transitioning,
+    }
+}
+
+#[cfg(feature = "smp")]
+const fn map_cpu_off_error(error: somehal::power::CpuOffError) -> CpuOffError {
+    match error {
+        somehal::power::CpuOffError::NotSupported => CpuOffError::NotSupported,
+        somehal::power::CpuOffError::IrqsEnabled => CpuOffError::IrqsEnabled,
+        somehal::power::CpuOffError::PrimaryCpuNotAllowed => CpuOffError::PrimaryCpuNotAllowed,
+        somehal::power::CpuOffError::InvalidParameters => CpuOffError::InvalidCpu,
+        somehal::power::CpuOffError::Denied => CpuOffError::Denied,
+        somehal::power::CpuOffError::InvalidState => CpuOffError::InvalidState,
+        somehal::power::CpuOffError::FirmwareError(code) => CpuOffError::FirmwareError(code),
     }
 }
 

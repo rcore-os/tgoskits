@@ -35,6 +35,7 @@ use crate::{
     ArchTrait, SystimerArch,
     arch::{addrspace::PAGE_OFFSET, trap::trap_addr},
     mem::PageTableInfo,
+    power::{CpuOffArch, CpuOffError, CpuPowerState},
     timer::{self, ArchTimerMode},
 };
 
@@ -258,6 +259,32 @@ impl SystimerArch for Arch {
             || systimer::set_deadline(deadline_ticks),
             systimer::unmask,
         );
+    }
+}
+
+impl CpuOffArch for Arch {
+    unsafe fn cpu_off_current() -> CpuOffError {
+        // SAFETY: caller upholds the CpuOffArch precondition that local
+        // interrupts are masked and runtime participation has ended.
+        map_psci_cpu_off_error(unsafe { power::cpu_off() })
+    }
+
+    fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
+        match power::affinity_info(hartid as u64) {
+            Ok(smccc::psci::AffinityState::Off) => Ok(CpuPowerState::Stopped),
+            Ok(smccc::psci::AffinityState::On) => Ok(CpuPowerState::On),
+            Ok(smccc::psci::AffinityState::OnPending) => Ok(CpuPowerState::Transitioning),
+            Err(error) => Err(map_psci_cpu_off_error(error)),
+        }
+    }
+}
+
+fn map_psci_cpu_off_error(error: smccc::psci::error::Error) -> CpuOffError {
+    match error {
+        smccc::psci::error::Error::NotSupported => CpuOffError::NotSupported,
+        smccc::psci::error::Error::InvalidParameters => CpuOffError::InvalidParameters,
+        smccc::psci::error::Error::Denied => CpuOffError::Denied,
+        other => CpuOffError::FirmwareError(i64::from(other) as isize),
     }
 }
 

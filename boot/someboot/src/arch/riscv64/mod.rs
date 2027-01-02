@@ -25,7 +25,7 @@ use crate::{
     ArchTrait, DCacheOp, SystimerArch,
     boot_cell::BootCell,
     mem::{PageTableInfo, mmu},
-    power::CpuOnError,
+    power::{CpuOffArch, CpuOffError, CpuOnError, CpuPowerState},
 };
 
 const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
@@ -214,6 +214,18 @@ impl SystimerArch for Arch {
     fn systimer_cancel_oneshot() {
         Self::systimer_irq_disable();
         let _ = sbi::set_timer(crate::timer::riscv64_interval::stopped_deadline());
+    }
+}
+
+impl CpuOffArch for Arch {
+    unsafe fn cpu_off_current() -> CpuOffError {
+        // SAFETY: caller upholds the CpuOffArch precondition that local
+        // supervisor interrupts are masked and runtime participation ended.
+        unsafe { sbi::hart_stop() }
+    }
+
+    fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
+        sbi::hart_get_status(hartid)
     }
 }
 

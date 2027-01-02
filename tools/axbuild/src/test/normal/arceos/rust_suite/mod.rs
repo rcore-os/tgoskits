@@ -1,10 +1,14 @@
 //! Rust suite selection and target-specific execution policy.
 mod catalog;
+#[cfg(test)]
+pub(super) use catalog::parse_catalog;
 pub(crate) use catalog::{SuiteCatalog, load_catalog};
 mod plan;
 mod profile;
 mod selection;
 
+#[cfg(test)]
+pub(super) use plan::plan_run;
 pub(crate) use plan::print_plan;
 pub(crate) use selection::{
     render_listing, rust_qemu_features_for_list, rust_qemu_features_for_run,
