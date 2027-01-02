@@ -7,6 +7,18 @@ authors = ["Mivik <mivikq@gmail.com>"]
 description = "ArceOS filesystem module"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+vfs+native-block"
+features = ["host-test", "vfs", "native-block"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+native-block"
+features = ["host-test", "native-block"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 host-test = ["native-resident", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
 native-resident = ["dep:axfs-ramfs"]

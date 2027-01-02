@@ -6,6 +6,7 @@ mod profile;
 mod selection;
 
 pub(crate) use plan::print_plan;
+pub(super) use profile::apply_rust_qemu_feature_overrides;
 pub(crate) use selection::{
     render_listing, rust_qemu_features_for_list, rust_qemu_features_for_run,
 };
@@ -14,7 +15,7 @@ use super::{
     assets::arceos_rust_test_dir, discovery::discover_rust_qemu_cases, qemu::prepare_qemu_cases,
     runner::run_prepared_qemu_groups,
 };
-use crate::arceos::ArceOS;
+use crate::{arceos::ArceOS, context::RequestEnvironment};
 
 pub(crate) async fn test_rust_qemu(
     arceos: &mut ArceOS,
@@ -22,10 +23,12 @@ pub(crate) async fn test_rust_qemu(
     target: &str,
     selected_case: Option<&str>,
     allow_missing_selected_case: bool,
+    environment: &RequestEnvironment,
 ) -> anyhow::Result<()> {
-    let catalog = load_catalog(&arceos_rust_test_dir(arceos))?;
+    let root = arceos_rust_test_dir(arceos);
+    let catalog = load_catalog(&root)?;
     let cases = discover_rust_qemu_cases(
-        arceos,
+        &root,
         arch,
         target,
         selected_case,
@@ -51,6 +54,7 @@ pub(crate) async fn test_rust_qemu(
         target,
         cases,
         Some(profile::apply_rust_qemu_feature_overrides),
+        environment,
     )
     .await?;
     run_prepared_qemu_groups(arceos, "rust", "arceos rust", &prepared).await

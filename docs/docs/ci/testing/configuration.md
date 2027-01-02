@@ -25,7 +25,7 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 
 | 字段 | 作用与约束 |
 | --- | --- |
-| `id`、`name`、`command` | 必填且非空；`id` 在整个目录载入结果中唯一，`name` 用于显示 |
+| `id`、`name` | 必填且非空；`id` 在整个目录载入结果中唯一，`name` 用于显示 |
 | `default_runner`、`runner` | 文件默认 profile 和单项覆盖；省略时使用 `ubuntu-base` |
 | `[defaults]` | 可选的清单级默认字段表，自动合入每条 `[[check]]` 并允许单项覆盖 |
 | `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `ArceOS`、`AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
@@ -45,21 +45,16 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 
 ### 1.2 suite 注册
 
-能运行某类套件的检查通过 `[[check.suite]]` 声明能力。下面是现有 ArceOS x86_64 注册的简化摘录，用于说明字段关系，不应再添加一个同名检查。
+普通系统检查由 `[[check.suite]]` 生成命令，禁止再写 `command`、`cases` 或用例组 `group`。QEMU 填 `arch`，板测填 `board`，`tier` 默认为 `main`，`resource` 默认为 `default`。例如已有检查内的声明：
 
 ```toml
-[[check]]
-id = "test-arceos-x86-64-qemu"
-impact_targets = ["arceos:x86_64"]
-name = "QEMU x86_64 · Suites"
-command = "cargo xtask arceos test qemu --arch x86_64"
-
 [[check.suite]]
 kind = "arceos-qemu"
 arch = "x86_64"
+resource = "cpu"
 ```
 
-`kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
+新增普通用例不需要修改这份清单。新架构、板型或资源能力才需要在对应 runner 上注册；`cargo xtask test check` 校验每个非手工变体恰好有一处归属。目录策略和选择器见[测试基础设施](../../build/test_infra.md)。以下应用与性能声明仍使用独立协议。
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
@@ -77,11 +72,11 @@ ArceOS 的板卡基准是 `tests/benchmarks/arceos` 下的实际应用，使用�
 
 1. 在对应 OS 或组件测试入口证明目标行为，确认命令能通过 `cargo xtask` 被发现和执行。
 2. 选择已有 profile；只有机器能力确实不同才新增 profile。
-3. 在所属 manifest 添加唯一 `id`、显示名称、命令及影响范围；需要精确 suite 路由时同步注册 `check.suite`。
+3. 在所属 manifest 添加唯一 `id`、显示名称、系统能力或命令及影响范围；需要精确 suite 路由时同步注册 `check.suite`。
 4. 核对 artifact、缓存、超时和凭据。主 CI 必须恰好有一个静态阶段的任务工具 producer，不能让新消费者引用不存在的 artifact。
 5. 修改路由逻辑时补充必要的能力回归，并使用 uv 自动发现运行 `tools/ci` 下的 CI 配置测试；不要为新增 case 添加固定名称或数量断言。
 
-检查数量不是覆盖完整性的证明。一个新 case 即使能在本地运行，没有对应 CI suite 注册时仍可能在精确规划阶段失败；反过来，注册一个名称也不能代替真实测试入口。
+检查数量不是覆盖完整性的证明。一个新 case 即使能在本地运行，没有对应目标及资源时仍会在目录校验阶段失败；反过来，注册一个名称也不能代替真实测试入口。
 
 工作流只负责调用统一的 planner、矩阵执行器和结果汇总 action。新增检查优先进入 manifest，只有新增了不同的依赖、凭据、资源队列或失败门禁语义时才扩展 workflow job。复用逻辑不能绕过自托管 runner 的 owner、KVM、board resource group 和空 `cache_key` 约束。
 

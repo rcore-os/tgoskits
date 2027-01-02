@@ -77,7 +77,7 @@ pub(crate) fn print_plan(
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    let cases = discover_rust_qemu_cases(arceos, arch, target, selected, false, &catalog)?;
+    let cases = discover_rust_qemu_cases(&root, arch, target, selected, false, &catalog)?;
     let runs = cases
         .iter()
         .map(|case| plan_run(case, arch, target, features, &catalog, &axstd_features))

@@ -15,6 +15,10 @@ description = "POSIX-compatible APIs for ArceOS modules"
 include = ["src/**/*.rs", "Cargo.toml", "build.rs", "ctypes.h", "include/**/*.h"]
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 

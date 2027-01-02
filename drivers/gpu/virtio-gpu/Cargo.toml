@@ -9,6 +9,11 @@ repository.workspace = true
 keywords = ["virtio", "gpu", "virgl", "no-std"]
 categories = ["hardware-support", "no-std"]
 
+# Exercise the managed VirtIO GPU implementation.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "render"
+features = ["render"]
+
 [dependencies]
 bitflags.workspace = true
 dma-api.workspace = true

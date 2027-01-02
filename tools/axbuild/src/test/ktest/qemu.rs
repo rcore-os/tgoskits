@@ -35,7 +35,7 @@ pub(super) async fn run_qemu(args: ArgsKtestQemu) -> anyhow::Result<()> {
             "[axtest] running package={} test={} target={}",
             unit.package, unit.test, unit.target
         );
-        if let Err(error) = run_qemu_unit(&mut app, &args, package, &unit).await {
+        if let Err(error) = run_cli_qemu_unit(&mut app, &args, package, &unit).await {
             eprintln!(
                 "[axtest] failed package={} test={} target={}: {error:#}",
                 unit.package, unit.test, unit.target
@@ -49,142 +49,187 @@ pub(super) async fn run_qemu(args: ArgsKtestQemu) -> anyhow::Result<()> {
     finish_qemu_plan(failures)
 }
 
-pub(super) async fn run_qemu_unit(
+async fn run_cli_qemu_unit(
     app: &mut AppContext,
     args: &ArgsKtestQemu,
     package: &DiscoveredKtestPackage,
     unit: &KtestExecutionUnit,
 ) -> anyhow::Result<()> {
-    let target = package
-        .targets
-        .iter()
-        .find(|target| target.name == unit.test)
-        .ok_or_else(|| {
-            anyhow!(
-                "test target `{}` disappeared from package `{}`",
-                unit.test,
-                unit.package
-            )
-        })?;
-    let package_dir = package
-        .manifest_path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid manifest path {}", package.manifest_path.display()))?;
-    let selected_config = args.config.clone().or_else(|| {
-        args.preset
-            .is_none()
-            .then(|| default_qemu_build_config(package_dir, &unit.target))
-            .flatten()
-    });
-    let qemu_config = args.qemu_config.clone().unwrap_or_else(|| {
-        default_qemu_run_config(app.workspace_root(), package_dir, unit.runtime, &unit.arch)
-    });
-    let qemu_config = app.workspace_root().join(qemu_config).canonicalize()?;
-    let parsed_config = KtestBuildConfig::load(
-        app.workspace_root(),
-        KtestBuildSelection {
-            runtime: unit.runtime,
-            config: selected_config.as_deref(),
-            preset: args.preset.as_deref(),
-            default_qemu_target: Some(&unit.target),
-        },
-    )?;
-    let build_config = parsed_config.config_path().map(Path::to_path_buf);
-    let mut cargo = parsed_config.cargo(
-        app.workspace_context(),
-        &KtestUnitConfig {
-            package: &unit.package,
-            arch: &unit.arch,
-            target: &unit.target,
-            run_config: &qemu_config,
-            config: &parsed_config,
-        },
-        args.no_default_features,
-    )?;
-    prepare_ktest_cargo(&mut cargo, target, unit.runtime, args.coverage);
-    apply_qemu_cargo_options(&mut cargo, args);
-    app.set_debug_mode(false)?;
-
-    // Opt-in resource sidecars next to the run configuration prepare guest
-    // sources and shared resources; their outputs must be complete before the
-    // kernel build and before anything reads the packed payload.
-    crate::axvisor::guest_build::prepare(app, &qemu_config).await?;
-
-    let report_session =
-        maybe_start_starry_future_incompat_report(unit.runtime, app.target_dir(), &unit.arch)?;
-    let build_result = app.build(cargo.clone(), build_config.clone()).await;
-    let output = crate::build::finish_future_incompat_report_session(report_session, build_result)?;
-    maybe_postprocess_starry_artifact(
-        KtestBuildContext {
-            runtime: unit.runtime,
-            workspace_root: app.workspace_root(),
-            package: &unit.package,
-            arch: &unit.arch,
-            target: &unit.target,
-            config: &parsed_config,
-        },
-        &cargo,
-        &output,
-    )?;
-    let mut qemu = app
-        .read_qemu_config_from_path_for_cargo(&cargo, &qemu_config)
+    QemuUnit::resolve(app.workspace_root(), args.clone(), package, unit.clone())?
+        .run(app)
         .await
-        .with_context(|| format!("failed to read QEMU config {}", qemu_config.display()))?;
-    if unit.runtime == KtestRuntime::Axvisor {
-        prepare_axvisor_ktest_payload(
-            app,
-            &cargo,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QemuUnit {
+    pub(super) unit: KtestExecutionUnit,
+    pub(super) target: KtestTarget,
+    pub(super) qemu_config: PathBuf,
+    pub(super) build: KtestBuildConfig,
+    pub(super) args: ArgsKtestQemu,
+}
+
+impl QemuUnit {
+    pub(crate) async fn run(&self, app: &mut AppContext) -> anyhow::Result<()> {
+        let QemuUnit {
+            unit,
+            target,
+            qemu_config,
+            build: parsed_config,
+            args,
+        } = self;
+        let build_config = parsed_config.config_path().map(Path::to_path_buf);
+        let mut cargo = parsed_config.cargo(
+            app.workspace_context(),
             &KtestUnitConfig {
                 package: &unit.package,
                 arch: &unit.arch,
                 target: &unit.target,
-                run_config: &qemu_config,
-                config: &parsed_config,
+                run_config: qemu_config,
+                config: parsed_config,
             },
-            &mut qemu.boot,
-            false,
-        )
-        .await?;
-    }
-    // A packaged memory root with no host drive is an explicit diskless
-    // configuration. It must not acquire an unrelated managed disk/network.
-    let rootfs = if unit.runtime == KtestRuntime::Axvisor
-        && crate::rootfs::qemu::host_initramfs_without_rootfs_drive(&qemu)
-    {
-        None
-    } else {
-        ensure_runtime_qemu_assets(
-            unit.runtime,
-            app.workspace_root(),
-            app.target_dir(),
-            &unit.arch,
-            &unit.target,
-        )
-        .await?
-    };
+            args.no_default_features,
+        )?;
+        prepare_ktest_cargo(&mut cargo, target, unit.runtime, args.coverage);
+        apply_qemu_cargo_options(&mut cargo, args);
+        app.set_debug_mode(false)?;
 
-    if let Some(rootfs) = rootfs {
-        crate::rootfs::qemu::patch_rootfs(
-            &mut qemu,
-            &rootfs,
-            crate::rootfs::qemu::RootfsPatchOptions {
-                mode: crate::rootfs::qemu::RootfsPatchMode::EnsureDiskBootNet,
-                write_policy: crate::rootfs::qemu::RootfsWritePolicy::Discard,
+        // Opt-in resource sidecars next to the run configuration prepare guest
+        // sources and shared resources; their outputs must be complete before the
+        // kernel build and before anything reads the packed payload.
+        crate::axvisor::guest_build::prepare(app, qemu_config).await?;
+
+        let report_session =
+            maybe_start_starry_future_incompat_report(unit.runtime, app.target_dir(), &unit.arch)?;
+        let build_result = app.build(cargo.clone(), build_config.clone()).await;
+        let output =
+            crate::build::finish_future_incompat_report_session(report_session, build_result)?;
+        maybe_postprocess_starry_artifact(
+            KtestBuildContext {
+                runtime: unit.runtime,
+                workspace_root: app.workspace_root(),
+                package: &unit.package,
+                arch: &unit.arch,
+                target: &unit.target,
+                config: parsed_config,
+            },
+            &cargo,
+            &output,
+        )?;
+        let mut qemu = app
+            .read_qemu_config_from_path_for_cargo(&cargo, qemu_config)
+            .await
+            .with_context(|| format!("failed to read QEMU config {}", qemu_config.display()))?;
+        if unit.runtime == KtestRuntime::Axvisor {
+            prepare_axvisor_ktest_payload(
+                app,
+                &cargo,
+                &KtestUnitConfig {
+                    package: &unit.package,
+                    arch: &unit.arch,
+                    target: &unit.target,
+                    run_config: qemu_config,
+                    config: parsed_config,
+                },
+                &mut qemu.boot,
+                false,
+            )
+            .await?;
+        }
+        // A packaged memory root with no host drive is an explicit diskless
+        // configuration. It must not acquire an unrelated managed disk/network.
+        let rootfs = if unit.runtime == KtestRuntime::Axvisor
+            && crate::rootfs::qemu::host_initramfs_without_rootfs_drive(&qemu)
+        {
+            None
+        } else {
+            ensure_runtime_qemu_assets(
+                unit.runtime,
+                app.workspace_root(),
+                app.target_dir(),
+                &unit.arch,
+                &unit.target,
+            )
+            .await?
+        };
+
+        if let Some(rootfs) = rootfs {
+            crate::rootfs::qemu::patch_rootfs(
+                &mut qemu,
+                &rootfs,
+                crate::rootfs::qemu::RootfsPatchOptions {
+                    mode: crate::rootfs::qemu::RootfsPatchMode::EnsureDiskBootNet,
+                    write_policy: crate::rootfs::qemu::RootfsWritePolicy::Discard,
+                },
+            )?;
+        }
+        if unit.runtime == KtestRuntime::Arceos {
+            arceos::rootfs::prepare_default_qemu_fat32_rootfs(app.workspace_root(), &qemu)?;
+        }
+        patch_x86_64_uefi_kernel_loader(&mut qemu, &unit.arch, output.elf_path()).await?;
+        apply_ktest_timeout(&mut qemu, unit.runtime, args.coverage);
+        apply_axtest_qemu_markers(&mut qemu);
+        app.run_qemu_with_axtest_coverage(&cargo, qemu, None)
+            .await?;
+        if let Some(out_fmt) = args.out_fmt {
+            generate_ktest_coverage_report(
+                out_fmt,
+                app.workspace_root(),
+                &cargo,
+                output.elf_path(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve(
+        root: &Path,
+        args: ArgsKtestQemu,
+        package: &DiscoveredKtestPackage,
+        unit: KtestExecutionUnit,
+    ) -> anyhow::Result<Self> {
+        let target = package
+            .targets
+            .iter()
+            .find(|target| target.name == unit.test)
+            .ok_or_else(|| {
+                anyhow!(
+                    "test target `{}` disappeared from package `{}`",
+                    unit.test,
+                    unit.package
+                )
+            })?;
+        let package_dir = package
+            .manifest_path
+            .parent()
+            .ok_or_else(|| anyhow!("invalid manifest path {}", package.manifest_path.display()))?;
+        let selected_config = args.config.clone().or_else(|| {
+            args.preset
+                .is_none()
+                .then(|| default_qemu_build_config(package_dir, &unit.target))
+                .flatten()
+        });
+        let qemu_config = args.qemu_config.clone().unwrap_or_else(|| {
+            default_qemu_run_config(root, package_dir, unit.runtime, &unit.arch)
+        });
+        let qemu_config = root.join(qemu_config).canonicalize()?;
+        let parsed_config = KtestBuildConfig::load(
+            root,
+            KtestBuildSelection {
+                runtime: unit.runtime,
+                config: selected_config.as_deref(),
+                preset: args.preset.as_deref(),
+                default_qemu_target: Some(&unit.target),
             },
         )?;
+        Ok(Self {
+            unit,
+            target: target.clone(),
+            qemu_config,
+            build: parsed_config,
+            args,
+        })
     }
-    if unit.runtime == KtestRuntime::Arceos {
-        arceos::rootfs::prepare_default_qemu_fat32_rootfs(app.workspace_root(), &qemu)?;
-    }
-    patch_x86_64_uefi_kernel_loader(&mut qemu, &unit.arch, output.elf_path()).await?;
-    apply_ktest_timeout(&mut qemu, unit.runtime, args.coverage);
-    apply_axtest_qemu_markers(&mut qemu);
-    app.run_qemu_with_axtest_coverage(&cargo, qemu, None)
-        .await?;
-    if let Some(out_fmt) = args.out_fmt {
-        generate_ktest_coverage_report(out_fmt, app.workspace_root(), &cargo, output.elf_path())?;
-    }
-    Ok(())
 }
 
 pub(super) fn validate_unique_config_overrides(

@@ -21,6 +21,18 @@ targets = [
     "loongarch64-unknown-none-softfloat",
 ]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
+# Exercise the file handles, quotas and task snapshots of optional device consumers.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "rknpu+jpeg+rga"
+features = ["rknpu", "jpeg", "rga"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "kvm"
+features = ["kvm"]
+
 [features]
 boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
@@ -303,11 +315,25 @@ path = "src/axtest_kernel.rs"
 harness = false
 required-features = ["axtest"]
 
-[package.metadata.axbuild]
-std_test_features = ["kvm"]
-
 [package.metadata.axtest]
 runtime = "starry"
+target_triples = [
+    "x86_64-unknown-none",
+    "aarch64-unknown-none-softfloat",
+    "riscv64gc-unknown-none-elf",
+    "loongarch64-unknown-none-softfloat",
+]
+
+[package.metadata.axtest.suite.aarch64]
+build = "tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml"
+
+[[package.metadata.axtest.suite.x86_64.variants]]
+name = "virt"
+features = ["virt"]
+
+[[package.metadata.axtest.suite.x86_64.variants]]
+name = "kvm"
+features = ["kvm"]
 
 # LLVM cannot lower the unoptimized SIMD backend on soft-float x86_64.
 [target.'cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))'.dependencies]

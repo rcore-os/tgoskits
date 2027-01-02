@@ -15,11 +15,6 @@ id = "test-starry-riscv64-qemu"
 impact_targets = ["starry:riscv64"]
 name = "QEMU riscv64 · Suites + UART IRQ (AIA and PLIC)"
 cache_key = "test-starry-riscv64"
-command = '''
-# Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
-cargo xtask starry test qemu --arch riscv64
-cargo xtask ktest qemu -p starry --arch riscv64
-'''
 
 [[check.suite]]
 kind = "starry-qemu"
@@ -30,13 +25,7 @@ id = "test-starry-aarch64-qemu"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Suites"
 cache_key = "test-starry-aarch64-thin"
-command = '''
-# Share one optimization profile across the functional and kernel tests.
-export CARGO_PROFILE_RELEASE_LTO=thin
-cargo xtask starry test qemu --arch aarch64
-cargo xtask ktest qemu -p starry --arch aarch64 \
-  --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml
-'''
+env = { CARGO_PROFILE_RELEASE_LTO = "thin" }
 
 [[check.suite]]
 kind = "starry-qemu"
@@ -47,10 +36,6 @@ id = "test-starry-loongarch64-qemu"
 impact_targets = ["starry:loongarch64"]
 name = "QEMU loongarch64 · Suites"
 cache_key = "test-starry-loongarch64"
-command = '''
-cargo xtask starry test qemu --arch loongarch64
-cargo xtask ktest qemu -p starry --arch loongarch64
-'''
 
 [[check.suite]]
 kind = "starry-qemu"
@@ -61,14 +46,6 @@ id = "test-starry-x86-64-qemu"
 impact_targets = ["starry:x86_64"]
 name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
-command = '''
-cargo xtask starry test qemu --arch x86_64
-# The default MM and virt MM use different pin and locking paths.
-cargo xtask ktest qemu -p starry --arch x86_64
-cargo xtask ktest qemu -p starry --arch x86_64 --features virt
-# The device and VMX adapter add coverage even on a host without nested VMX.
-cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
-'''
 
 [[check.suite]]
 kind = "starry-qemu"
@@ -83,7 +60,6 @@ download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
 wifi_secrets = true
-command = "cargo xtask starry test board --board aka-00-sg2002"
 
 [[check.suite]]
 kind = "starry-board"
@@ -97,7 +73,6 @@ runner = "board"
 download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
-command = "cargo xtask starry test board --board visionfive2"
 
 [[check.suite]]
 kind = "starry-board"
@@ -111,11 +86,11 @@ runner = "board"
 download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
-command = "cargo xtask starry test board --board jl-lsgd2k10"
 
 [[check.suite]]
 kind = "starry-board"
 board = "jl-lsgd2k10"
+
 [[check]]
 id = "test-starry-self-hosted-board-orangepi-5-plus"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
@@ -125,9 +100,7 @@ download_xtask_bin_artifact = false
 apk_region = ""
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = "cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources"
 
 [[check.suite]]
 kind = "starry-board"
 board = "orangepi-5-plus"
-cases = ["exec-cache", "native-hardware-smoke", "native-network-smoke", "pwm-sysfs", "rknpu-resources"]

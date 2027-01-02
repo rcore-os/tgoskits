@@ -5,7 +5,7 @@ use ostool::{build::config::Cargo, run::qemu::QemuConfig};
 use crate::{
     arceos::config::ArceosConfig,
     build::ConfigInput,
-    context::ResolvedBuildRequest,
+    context::{RequestEnvironment, ResolvedBuildRequest},
     execution::{board as board_test, case::TestQemuCase, qemu as qemu_test},
 };
 
@@ -91,6 +91,7 @@ pub(crate) struct ArceosQemuBuildGroup<'a> {
 }
 
 pub(crate) struct GenericQemuRunOptions<'a> {
+    pub(crate) environment: &'a RequestEnvironment,
     pub(crate) selected_case: Option<&'a str>,
     pub(crate) allow_empty: bool,
 }

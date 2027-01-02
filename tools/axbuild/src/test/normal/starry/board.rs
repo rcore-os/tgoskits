@@ -20,6 +20,12 @@ use crate::{
     starry::{Starry, build},
 };
 
+pub(super) struct BoardSelection {
+    pub(super) batch: String,
+    pub(super) params: super::board_params::PreparedBoardConfigInput,
+    pub(super) missing_env: Vec<String>,
+}
+
 struct PreparedBoardBuild {
     cargo: ostool::build::config::Cargo,
     elf_path: PathBuf,
@@ -99,11 +105,25 @@ impl Starry {
             return Ok(());
         }
 
+        let selected = groups.into_iter().map(|group| (group, None)).collect();
+        self.run_board_groups(args, environment, selected).await
+    }
+
+    pub(super) async fn run_board_groups(
+        &mut self,
+        args: ArgsTestBoard,
+        environment: RequestEnvironment,
+        selected: Vec<(StarryBoardTestGroup, Option<BoardSelection>)>,
+    ) -> anyhow::Result<()> {
         let cli_params = super::board_params::parse_cli_params(&args.case_param)?;
         let dtb_override = args
             .dtb_file
             .as_deref()
-            .map(super::board_params::resolve_dtb_override)
+            .map(|path| {
+                let invocation_dir =
+                    std::env::current_dir().context("failed to determine invocation directory")?;
+                super::board_params::resolve_dtb_override(path, &invocation_dir)
+            })
             .transpose()?;
         if let Some(dtb) = &dtb_override {
             println!(
@@ -114,9 +134,9 @@ impl Starry {
             );
         }
 
-        let mut run_state = board_test::BoardTestRunState::new("starry", groups.len());
+        let mut run_state = board_test::BoardTestRunState::new("starry", selected.len());
         let mut runnable = Vec::new();
-        for (index, group) in groups.into_iter().enumerate() {
+        for (index, (group, selection)) in selected.into_iter().enumerate() {
             let group_label = run_state.start_group(index, &group);
             let board_test_config = group.board_test_config_path.clone();
             let board_test_config_summary = board_test_config.display().to_string();
@@ -127,35 +147,34 @@ impl Starry {
                 );
                 continue;
             }
-            let missing_env = board_test::missing_required_env(&group.required_env);
+            let missing_env = selection.as_ref().map_or_else(
+                || board_test::missing_required_env(&group.required_env),
+                |selection| selection.missing_env.clone(),
+            );
             if !missing_env.is_empty() {
                 run_state.skip_group(group_label, &missing_env);
                 continue;
             }
 
-            runnable.push((index, group_label, group));
+            runnable.push((group_label, group, selection));
         }
 
-        if !cli_params.is_empty() && runnable.is_empty() {
-            anyhow::bail!("--case-param provided but no runnable board test cases were selected");
+        if runnable.is_empty() {
+            anyhow::ensure!(
+                cli_params.is_empty(),
+                "--case-param provided but no runnable board test cases were selected"
+            );
+            return run_state.finish();
         }
         let mut param_inputs = Vec::with_capacity(runnable.len());
-        for (_, _, group) in &runnable {
-            let raw_toml =
-                std::fs::read_to_string(&group.board_test_config_path).with_context(|| {
-                    format!(
-                        "failed to read board test config `{}`",
-                        group.board_test_config_path.display()
-                    )
-                })?;
-            let param_input =
-                super::board_params::extract_params_table(&raw_toml).with_context(|| {
-                    format!(
-                        "failed to parse board test parameters in `{}`",
-                        group.board_test_config_path.display()
-                    )
-                })?;
-            param_inputs.push(param_input);
+        let mut groups = Vec::with_capacity(runnable.len());
+        for (group_label, group, selection) in runnable {
+            let (params, batch) = match selection {
+                Some(selection) => (selection.params, Some(selection.batch)),
+                None => (read_board_params(&group.board_test_config_path)?.1, None),
+            };
+            param_inputs.push(params);
+            groups.push((group_label, group, batch));
         }
         let declared_across_batch: Vec<_> = param_inputs
             .iter()
@@ -165,7 +184,7 @@ impl Starry {
         let mut build_groups = BTreeMap::<PathBuf, Vec<usize>>::new();
         let mut resolved_build_configs = HashMap::<usize, PathBuf>::new();
         let mut build_config_errors = HashMap::<usize, String>::new();
-        for (position, (_, _, group)) in runnable.iter().enumerate() {
+        for (position, (_, group, _)) in groups.iter().enumerate() {
             match group.build_config_path.canonicalize() {
                 Ok(build_config) => {
                     resolved_build_configs.insert(position, build_config.clone());
@@ -200,7 +219,7 @@ impl Starry {
         let mut prepared_builds = Vec::<PreparedBoardBuildGroup>::new();
         let mut config_to_build = HashMap::<PathBuf, usize>::new();
         for (build_config, positions) in build_groups {
-            let group = &runnable[positions[0]].2;
+            let group = &groups[positions[0]].1;
             let prepared = async {
                 let request = self.prepare_request_from_input(
                     Self::test_board_build_args(group),
@@ -256,9 +275,9 @@ impl Starry {
             config_to_build.insert(build_config, index);
         }
 
-        let mut batches = Vec::new();
-        for (position, ((_, group_label, group), param_input)) in
-            runnable.into_iter().zip(param_inputs).enumerate()
+        let mut planned_batches = Vec::<(Option<String>, Vec<_>)>::new();
+        for (position, ((group_label, group, batch), param_input)) in
+            groups.into_iter().zip(param_inputs).enumerate()
         {
             let board_test_config = group.board_test_config_path.clone();
             let board_test_config_summary = board_test_config.display().to_string();
@@ -321,17 +340,12 @@ impl Starry {
                 super::board_params::apply_case_params(&mut config, &resolved_params)?;
                 if let Some(dtb) = &dtb_override {
                     super::board_params::apply_dtb_override(&mut config, dtb);
-                } else if let Some(raw_dtb) = config.dtb_file.clone()
-                    && !raw_dtb.starts_with("${")
-                    && !Path::new(&raw_dtb).is_absolute()
-                {
-                    // Shared board DTBs live under the workspace's platforms tree.
-                    let base = if Path::new(&raw_dtb).starts_with("platforms") {
-                        self.app.workspace_root()
-                    } else {
-                        case_dir
-                    };
-                    config.dtb_file = Some(base.join(raw_dtb).to_string_lossy().into_owned());
+                } else {
+                    config.dtb_file = super::board_params::resolve_board_test_dtb_path(
+                        config.dtb_file.as_deref(),
+                        &config_path,
+                    )?
+                    .map(|path| path.to_string_lossy().into_owned());
                 }
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),
@@ -354,7 +368,20 @@ impl Starry {
             }
             .await;
             match result {
-                Ok(case) => super::board_batch::append_case(&mut batches, *build_index, case),
+                Ok(case) => {
+                    let index = match planned_batches.iter().position(|(id, _)| *id == batch) {
+                        Some(index) => index,
+                        None => {
+                            planned_batches.push((batch, Vec::new()));
+                            planned_batches.len() - 1
+                        }
+                    };
+                    super::board_batch::append_case(
+                        &mut planned_batches[index].1,
+                        *build_index,
+                        case,
+                    );
+                }
                 Err(error) => run_state.fail_group(
                     group_label,
                     error.context(format!(
@@ -364,7 +391,11 @@ impl Starry {
             }
         }
 
-        let batch_count = batches.len();
+        let batch_count: usize = planned_batches
+            .iter()
+            .map(|(_, batches)| batches.len())
+            .sum();
+        let batches = planned_batches.into_iter().flat_map(|(_, batches)| batches);
         for (index, batch) in batches.into_iter().enumerate() {
             let labels = batch
                 .members
@@ -455,4 +486,18 @@ impl Starry {
             debug: false,
         }
     }
+}
+
+pub(super) fn read_board_params(
+    path: &Path,
+) -> anyhow::Result<(String, super::board_params::PreparedBoardConfigInput)> {
+    let raw_toml = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read board test config `{}`", path.display()))?;
+    let parsed = super::board_params::extract_params_table(&raw_toml).with_context(|| {
+        format!(
+            "failed to parse board test parameters in `{}`",
+            path.display()
+        )
+    })?;
+    Ok((raw_toml, parsed))
 }

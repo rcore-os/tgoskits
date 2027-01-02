@@ -67,9 +67,25 @@ python3 .agents/skills/update-std-tests/scripts/std_test_candidates.py apply --r
 - 纳入：库软件包、只有二进制目标的示例软件包。
 - 按名称排除：`axlibc`、`arm_vcpu`、`riscv_vcpu`、`axvisor`。
 - 按失败特征排除：`invalid register`、`undefined symbol: main`，这两类表明软件包不兼容宿主机。
-- 测试方式：普通包可完整执行 `cargo test -p <package>`，不使用 `--no-run`；带有 `host-test`、固定 feature profile 或测试发现断言的软件包必须通过 `cargo xtask test` 的正式 profile 验证。
+- 测试方式：普通包可完整执行 `cargo test -p <package>`，不使用 `--no-run`。有 `host-test` 或声明了 std profile 的候选包不由脚本以默认功能判定为通过，需在受控的准入验证中通过 `cargo xtask test` 执行所有声明组合。
 
 详细筛选逻辑见 `references/filtering.md`。
+
+## 声明标准库测试组合
+
+CSV 只决定哪些包进入套件。要为准入包选择功能组合，在该包的 `Cargo.toml` 中按执行顺序声明 `[[package.metadata.axbuild.std_test_profiles]]`，不要使用旧的 `std_test_features`。例如：
+
+```toml
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "render-only"
+no_default_features = true
+features = ["render"]
+```
+
+同一个包内组合名称必须唯一，`features` 中只能使用本包已声明且不重复的功能。省略 `features` 不额外启用功能，省略 `no_default_features` 则保留默认功能。没有声明组合的准入包仍执行一次默认测试；有声明时，只执行列出的组合，需要保留默认测试就显式列出。增量筛选前也会校验所有准入包的配置；每个被选中的组合都必须实际发现测试且执行成功。
 
 ## 输出格式
 

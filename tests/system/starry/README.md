@@ -1,5 +1,7 @@
 # Starry系统测试
 
+常规整套使用 `cargo xtask test qemu --os starry --arch riscv64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os starry --board <板型>`。接入和迁移见[测试基础设施](../../../docs/docs/build/test_infra.md)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 本目录采用normal测试入口：构建Starry内核，将用户态程序或脚本放入测试镜像，启动QEMU或板卡，再检查实际结果。CMake负责用户态程序的构建和安装；客户机runner负责逐项执行。目录按环境和功能组织，不另外维护suite清单。
 
 ## 目录与实现

@@ -1,0 +1,3 @@
+[defaults]
+resource = "dualguest"
+requires = ["robot-uart6"]

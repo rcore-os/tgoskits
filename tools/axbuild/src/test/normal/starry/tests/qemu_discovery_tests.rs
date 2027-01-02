@@ -110,6 +110,41 @@ config = "counters.toml"
     );
     assert_eq!(cases[1].case.qemu_config_path, dir.join("counters.toml"));
     assert_ne!(cases[0].case.name, cases[1].case.name);
+    let standalone = root.path().join("tests/system/starry/manual");
+    write_flat_qemu_build_config(root.path(), "manual", "x86_64-unknown-none");
+    fs::write(
+        standalone.join("qemu-x86_64.toml"),
+        "[axbuild]\nstandalone = true\n",
+    )
+    .unwrap();
+    let catalog = crate::test::normal::starry::catalog::discover(
+        root.path(),
+        &crate::test::suite::Target {
+            os: "starry".into(),
+            env: "qemu".into(),
+            name: "x86_64".into(),
+        },
+    )
+    .unwrap();
+    let [manual, default, counters] = catalog.as_slice() else {
+        panic!("expected manual case and both grouped profiles");
+    };
+    assert_eq!(manual.case.id, "manual");
+    assert!(manual.case.explicit_only);
+    assert!(!default.case.explicit_only);
+    assert_eq!(default.case.id, "qemu/system");
+    assert_eq!(counters.case.id, default.case.id);
+    assert_ne!(counters.case.batch, default.case.batch);
+    assert_eq!(default.case.variant, "default");
+    assert_eq!(counters.case.variant, "counters");
+    assert_eq!(default.case.members, ["timing"]);
+    assert_eq!(counters.case.members, ["counter-read", "counter-ring"]);
+    assert_eq!(
+        counters.case.run.as_deref(),
+        Some(dir.join("counters.toml").as_path())
+    );
+    assert!(counters.case.inputs.contains(&dir.join("qemu-x86_64.toml")));
+
     let direct = discover_qemu_cases(
         root.path(),
         "x86_64",

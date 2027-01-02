@@ -726,6 +726,27 @@ fn discovers_uboot_test_group_from_board_cases() {
     assert_eq!(group.board_name, "rdk-s100");
     assert_eq!(group.build_config, build_config);
     assert_eq!(group.board_test_config_path, board_test_config);
+
+    let target = crate::test::suite::Target {
+        os: "axvisor".into(),
+        env: "board".into(),
+        name: "rdk-s100".into(),
+    };
+    let entries = super::catalog::discover(root.path(), &target).unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected exactly one board case");
+    };
+    assert_eq!(entry.case.id, "board/rdk-s100/linux");
+    assert_eq!(entry.case.build, Some(build_config));
+    assert_eq!(entry.case.run.as_deref(), Some(board_test_config.as_path()));
+    assert_eq!(entry.case.skip, None);
+
+    fs::write(&board_test_config, "board_type = 'RDK-S100'\n").unwrap();
+    let entries = super::catalog::discover(root.path(), &target).unwrap();
+    assert_eq!(
+        entries[0].case.skip.as_deref(),
+        Some("runtime has no automated success check")
+    );
 }
 
 #[test]
@@ -774,13 +795,13 @@ fn qemu_cases_activate_their_build_group_artifact_and_conversion_mode() {
 
     assert_eq!(plan.len(), 3);
     assert_eq!(plan[0].build_group_index, 0);
-    assert_eq!(plan[0].build_artifact, artifacts[0]);
+    assert_eq!(plan[0].build_artifact, &artifacts[0]);
     assert!(!plan[0].to_bin);
     assert_eq!(plan[1].build_group_index, 0);
-    assert_eq!(plan[1].build_artifact, artifacts[0]);
+    assert_eq!(plan[1].build_artifact, &artifacts[0]);
     assert!(plan[1].to_bin);
     assert_eq!(plan[2].build_group_index, 1);
-    assert_eq!(plan[2].build_artifact, artifacts[1]);
+    assert_eq!(plan[2].build_artifact, &artifacts[1]);
     assert!(!plan[2].to_bin);
 
     let err = super::qemu::plan_qemu_case_artifacts(&groups, &artifacts[..1], |to_bin| *to_bin)

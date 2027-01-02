@@ -5,6 +5,8 @@ sidebar_label: "测试"
 
 # Axvisor 测试
 
+常规整套使用 `cargo xtask test qemu --os axvisor --arch aarch64`，加 `--plan` 先看启动批次；板测改用 `cargo xtask test board --os axvisor --board <板型>`。接入和迁移见[测试基础设施](../test_infra)。以下 OS 专用命令用于兼容原有筛选及专项参数。
+
 Axvisor 复用了与 [Starry 测试](../starry/test) 相同的用例发现、资产准备和结果判定基础设施，但不支持 `test_commands` 分组命令。需要执行命令的 Axvisor 用例使用 `shell_check_steps`，明确指定提示符、命令和完成条件。
 
 测试编排（用例发现、分组构建、资产准备、结果判定）由 `tools/axbuild/src/test/` 提供统一框架，核心原则是 **按 Cargo 身份复用构建，按启动组运行，组内按声明顺序检查**。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 Axvisor 特有的测试目录结构、三种测试模式（QEMU / U-Boot / Board）的差异，以及 Axvisor 独有的 `test uboot` 模式。

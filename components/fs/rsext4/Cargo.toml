@@ -10,6 +10,16 @@ keywords = ["ext4", "filesystem", "rust"]
 categories = ["filesystem"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
+# Exercise the write-through cache with the default multi-level cache disabled.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+no-default-features"
+no_default_features = true
+features = ["host-test"]
+
 [dependencies]
 bitflags.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["mutex"] }

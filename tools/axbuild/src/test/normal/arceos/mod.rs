@@ -2,6 +2,7 @@ mod args;
 mod assets;
 pub(crate) mod board;
 mod c_suite;
+pub(crate) mod catalog;
 pub(crate) mod declared;
 mod directory;
 mod discovery;

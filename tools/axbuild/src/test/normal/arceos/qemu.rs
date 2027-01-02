@@ -3,15 +3,29 @@ use anyhow::Context;
 use ostool::{build::config::Cargo, run::qemu::QemuConfig};
 
 use super::{
-    assets::test_build_args,
+    assets::{prepare_test_request, test_build_args},
     types::{ArceosQemuCase, PreparedArceosQemuCase, ResolvedArceosQemuCase},
 };
 use crate::{
     arceos::{ArceOS, build, rootfs},
     axvisor::guest_build,
-    context::SnapshotPersistence,
+    context::RequestEnvironment,
     execution::{host_http::HostHttpServerGuard, host_udp::HostUdpEchoGuard, qemu as qemu_test},
 };
+
+pub(crate) async fn prepare_qemu_cases(
+    arceos: &mut ArceOS,
+    target: &str,
+    cases: Vec<ArceosQemuCase>,
+    configure: Option<fn(&mut QemuConfig, Option<&str>)>,
+    environment: &RequestEnvironment,
+) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
+    let resolved = cases
+        .into_iter()
+        .map(|case| resolve_qemu_case(arceos, target, case, [], environment))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    prepare_resolved_qemu_cases(arceos, resolved, configure).await
+}
 
 /// Resolve build inputs without preparing assets, writing snapshots or starting a target.
 pub(crate) fn resolve_qemu_case(
@@ -19,13 +33,14 @@ pub(crate) fn resolve_qemu_case(
     target: &str,
     case: ArceosQemuCase,
     selection_env: impl IntoIterator<Item = (String, String)>,
+    environment: &RequestEnvironment,
 ) -> anyhow::Result<ResolvedArceosQemuCase> {
     qemu_test::validate_test_qemu_rootfs_write_policy(&case.case.qemu_config_path, "ArceOS")?;
-    let request = arceos.prepare_request(
+    let request = prepare_test_request(
+        arceos,
         test_build_args(&case.package, target, &case.build_config_path),
         Some(case.case.qemu_config_path.clone()),
-        None,
-        SnapshotPersistence::Discard,
+        environment,
     )?;
     let (mut cargo, files) = build::resolve_cargo_config(&request, arceos.app.workspace_context())?;
     if case.feature.is_some() {
@@ -59,19 +74,6 @@ pub(crate) fn resolve_qemu_case(
         request,
         cargo,
     })
-}
-
-pub(crate) async fn prepare_qemu_cases(
-    arceos: &mut ArceOS,
-    target: &str,
-    cases: Vec<ArceosQemuCase>,
-    configure: Option<fn(&mut QemuConfig, Option<&str>)>,
-) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
-    let resolved = cases
-        .into_iter()
-        .map(|case| resolve_qemu_case(arceos, target, case, []))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    prepare_resolved_qemu_cases(arceos, resolved, configure).await
 }
 
 pub(crate) async fn prepare_resolved_qemu_cases(
@@ -230,6 +232,7 @@ mod tests {
             "riscv64gc-unknown-none-elf",
             vec![rust_qemu_case(qemu_config_path)],
             None,
+            &RequestEnvironment::capture().unwrap(),
         )
         .await
         .unwrap_err()
@@ -249,6 +252,7 @@ mod tests {
             "riscv64gc-unknown-none-elf",
             vec![rust_qemu_case(qemu_config_path)],
             None,
+            &RequestEnvironment::capture().unwrap(),
         )
         .await
         .unwrap();

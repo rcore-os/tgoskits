@@ -326,6 +326,10 @@ fn load_qemu_case(
         test_case.ltp_case_id = Some(ltp_case_id.to_string());
     }
     Ok(StarryQemuCase {
+        public_id: test_case.display_name.clone(),
+        base_qemu_config_path: test_case.qemu_config_path.clone(),
+        profile: None,
+        boot: super::types::QemuBoot::Legacy,
         case: test_case,
         build_group,
         build_config_path,

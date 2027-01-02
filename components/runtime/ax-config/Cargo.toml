@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Shared host-side build configuration and runtime parameter validation"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "toml-schema"
+features = ["toml", "schema"]
+
 [features]
 default = []
 toml = ["dep:toml", "dep:figment"]

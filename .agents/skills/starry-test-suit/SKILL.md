@@ -31,6 +31,8 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 ## 工作流程
 
+整套使用 `cargo xtask test qemu --os starry --arch riscv64` 或 `cargo xtask test board --os starry --board aka-00-sg2002`；先执行 `cargo xtask test check` 和 `--plan` 核对配置、变体、归属与批次。单项用 `--case <ID>`。普通用例继承 `suite-policy.toml`，不在 CI 点名。下文旧入口仅用于原有筛选和专项参数。共享 DTB 用 `${workspace}/…`，普通相对路径以原配置为准，CLI 覆盖相对调用目录，不能按目录名前缀猜测。
+
 1. 检查 `tests/system/starry` 下的目标目录，以及 `tools/axbuild/src/test/normal/starry/mod.rs` 中当前测试流程。
 2. 判断用例运行于 QEMU 还是板卡，再选择根级用例或 `tests/system/starry` 下的构建包装目录。
 3. QEMU 用例可以直接位于 `tests/system/starry/<case>` 并带匹配的 `build-*.toml`，也可以位于含相应构建配置的包装目录下。只为实际通过的体系结构添加 `qemu-<arch>.toml`。`qemu/standard` 包装目录根部保存构建配置，`system/` 是分组 QEMU 用例。

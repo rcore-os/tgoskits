@@ -6,6 +6,10 @@ edition.workspace = true
 description = "Monotonic, wall, and scheduler clocks for TGOSKits"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 host-test = ["ax-percpu/host-test"]

@@ -148,7 +148,7 @@ class ContainerTests(unittest.TestCase):
         plan = build_main_plan(PlanContext(repository="rcore-os/tgoskits",
                                            repository_owner="rcore-os", event_name="push"))
         images = {row["container_image"] for row in plan["starry_matrix"]["include"]
-                  if "starry test qemu" in row["command"]}
+                  if "test qemu --os starry" in row["command"]}
         self.assertEqual(images, set(STARRY))
 
 

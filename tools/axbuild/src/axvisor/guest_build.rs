@@ -338,6 +338,20 @@ fn expand_prepare_path(raw: &str, workspace_root: &Path, target_dir: &Path) -> P
 ///
 /// A case without either file declares no preparation, so the caller continues
 /// with the build configuration alone.
+/// A preparation command can materialize VM configurations in the output tree.
+/// Catalog queries must not run that command or require its outputs.
+pub(crate) fn has_host_prepare(run_config: &Path) -> anyhow::Result<bool> {
+    let Some(argv) = load_guest_builds(run_config)?.and_then(|builds| builds.host_prepare) else {
+        return Ok(false);
+    };
+    ensure!(
+        argv.first().is_some_and(|program| !program.is_empty()),
+        "{}: empty host_prepare",
+        run_config.display()
+    );
+    Ok(true)
+}
+
 fn load_guest_builds(run_config: &Path) -> anyhow::Result<Option<GuestBuilds>> {
     let directory = run_config
         .parent()

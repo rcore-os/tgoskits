@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 description = "ArceOS graphics device and resource runtime"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 local-terminal = []
 host-test = ["ax-plat/host-test", "ax-time/host-test", "ax-task/host-test"]

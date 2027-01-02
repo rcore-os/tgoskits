@@ -165,7 +165,25 @@ impl Axvisor {
             return Ok(());
         }
 
-        let mut run_state = board_test::BoardTestRunState::new(source.label(), groups.len());
+        self.execute_board_groups(
+            source.label(),
+            groups,
+            RunBoardOptions {
+                board_type: args.board_type,
+                server: args.server,
+                port: args.port,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn execute_board_groups(
+        &mut self,
+        label: &str,
+        groups: Vec<BoardTestGroup>,
+        options: RunBoardOptions,
+    ) -> anyhow::Result<()> {
+        let mut run_state = board_test::BoardTestRunState::new(label, groups.len());
         let mut runnable = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
             let group_label = run_state.start_group(index, &group);
@@ -350,9 +368,9 @@ impl Axvisor {
                             request.config_path().map(Path::to_path_buf),
                             board_config,
                             RunBoardOptions {
-                                board_type: args.board_type.clone(),
-                                server: args.server.clone(),
-                                port: args.port,
+                                board_type: options.board_type.clone(),
+                                server: options.server.clone(),
+                                port: options.port,
                             },
                         )
                         .await
