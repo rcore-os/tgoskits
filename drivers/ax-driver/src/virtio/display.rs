@@ -5,25 +5,19 @@ extern crate alloc;
 use alloc::{boxed::Box, format, string::ToString};
 use core::num::NonZeroUsize;
 
-use ax_virtio_transport::Device;
-#[cfg(feature = "pci")]
-use ax_virtio_transport::DeviceType;
+use ax_virtio_transport::{Device, DeviceType};
 use dma_api::{DeviceDma, DmaMapping};
 use rdif_display::transaction;
 use rdrive::{PlatformDevice, probe::OnProbeError};
-#[cfg(feature = "pci")]
-use virtio_gpu::render::PciIdentity;
 use virtio_gpu::{
     VirtIoGpu,
-    render::{BusIdentity, GpuIrqEndpoint, RenderDevice, VirtIoGpuDevice},
+    render::{BusIdentity, GpuIrqEndpoint, PciIdentity, RenderDevice, VirtIoGpuDevice},
 };
 
 use crate::{
-    BindingInfo,
+    BindingInfo, PciIrqRequirement, binding_info_from_pci,
     display::{GraphicsOwner, PlatformDeviceGraphics},
 };
-#[cfg(feature = "pci")]
-use crate::{PciIrqRequirement, binding_info_from_pci};
 
 struct VirtioGraphics {
     // Drop the interrupt mask owner before tearing down the transport.
@@ -112,7 +106,6 @@ impl GraphicsOwner for VirtioGraphics {
     }
 }
 
-#[cfg(feature = "pci")]
 crate::model_register!(
     name: "VirtIO GPU",
     level: ProbeLevel::PostKernel,
@@ -120,10 +113,9 @@ crate::model_register!(
     probe_kinds: &[ProbeKind::Pci { on_probe: probe_pci }],
 );
 
-#[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
     let endpoint = probe.endpoint();
-    if crate::pci::virtio_endpoint_type(endpoint) != Some(DeviceType::GPU) {
+    if crate::pci::virtio::virtio_endpoint_type(endpoint) != Some(DeviceType::GPU) {
         return Err(OnProbeError::NotMatch);
     }
     let class = endpoint.revision_and_class();
@@ -150,7 +142,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             "firmware display owns the boot aperture",
         ));
     }
-    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
+    let taken = crate::pci::virtio::take_virtio_gpu_transport(probe.endpoint_mut())?;
     register_transport_prepared(
         probe.into_platform_device(),
         taken.transport,
@@ -160,6 +152,16 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         bus,
         Some(taken.intx),
     )
+}
+
+pub(super) fn register_fdt_transport(
+    info: &rdrive::register::FdtInfo<'_>,
+    platform: PlatformDevice,
+    device: Device,
+) -> Result<(), OnProbeError> {
+    let dma = super::require_direct_coherent_fdt_dma(info, "virtio-gpu")?;
+    let binding = crate::binding_info_from_fdt(info)?;
+    register_transport_with_info(platform, device, binding, dma)
 }
 
 /// Registers a VirtIO GPU transport without firmware IRQ metadata.

@@ -8,20 +8,15 @@ use core::{
 };
 
 use ax_virtio_input::Input;
-#[cfg(feature = "pci")]
-use ax_virtio_transport::DeviceType;
-use ax_virtio_transport::{Device, Error as VirtIoError, Interrupt, InterruptStatus};
+use ax_virtio_transport::{Device, DeviceType, Error as VirtIoError, Interrupt, InterruptStatus};
 use dma_api::DeviceDma;
 use rdif_input::{
     AbsInfo, Event, EventType, HardIrqHandler, InputDeviceId, InputError, InputEvent,
 };
 use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
 
-use crate::{BindingInfo, input::PlatformDeviceInput};
-#[cfg(feature = "pci")]
-use crate::{PciIrqRequirement, binding_info_from_pci};
+use crate::{BindingInfo, PciIrqRequirement, binding_info_from_pci, input::PlatformDeviceInput};
 
-#[cfg(feature = "pci")]
 crate::model_register!(
     name: "VirtIO Input",
     level: ProbeLevel::PostKernel,
@@ -34,19 +29,28 @@ crate::model_register!(
 const IRQ_ENABLED: u8 = 1;
 const IRQ_ACTIVE: u8 = 2;
 
-#[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
-    if crate::pci::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Input) {
+    if crate::pci::virtio::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Input) {
         return Err(OnProbeError::NotMatch);
     }
     let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
     let dma = super::require_direct_coherent_pci_dma(&probe, "virtio-input")?;
     // INTx remains masked until the runtime has installed and enabled its action.
-    let (device, intx) = crate::pci::take_virtio_input_transport(probe.endpoint_mut())?;
+    let (device, intx) = crate::pci::virtio::take_virtio_input_transport(probe.endpoint_mut())?;
     let mut dev = VirtIoInputDevice::new(device, &dma).map_err(probe_error)?;
     dev.intx = Some(intx);
     register(probe.into_platform_device(), dev, info);
     Ok(())
+}
+
+pub(super) fn register_fdt_transport(
+    info: &rdrive::register::FdtInfo<'_>,
+    platform: PlatformDevice,
+    device: Device,
+) -> Result<(), OnProbeError> {
+    let dma = super::require_direct_coherent_fdt_dma(info, "virtio-input")?;
+    let binding = crate::binding_info_from_fdt(info)?;
+    register_transport_with_info(platform, device, binding, dma)
 }
 
 /// Registers a VirtIO input device with no pre-resolved interrupt binding.
@@ -78,17 +82,7 @@ pub fn register_transport_with_info(
     Ok(())
 }
 
-fn register(plat_dev: PlatformDevice, dev: VirtIoInputDevice, info: BindingInfo) {
-    let irq = plat_dev.register_input_with_info(dev, info);
-    log::info!("registered virtio input device irq={irq:?}");
-}
-
-fn probe_error(err: VirtIoError) -> OnProbeError {
-    OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
-}
-
 struct VirtIoInputDevice {
-    #[cfg(feature = "pci")]
     intx: Option<crate::pci::VirtioPciIntxControl>,
     raw: Option<Input>,
     interrupt: Option<Interrupt>,
@@ -97,36 +91,6 @@ struct VirtIoInputDevice {
     name: String,
     physical_location: String,
     unique_id: String,
-}
-
-impl VirtIoInputDevice {
-    fn new(device: Device, dma: &DeviceDma) -> Result<Self, VirtIoError> {
-        // SAFETY: probe provides the exclusive device and binds coherent,
-        // untranslated DMA for the same requester before registration.
-        let mut raw = unsafe { Input::new(device, dma) }?;
-        let name = raw.name().unwrap_or_else(|_| "<unknown>".to_owned());
-        let device_id = raw.ids()?;
-        let physical_location = format!(
-            "virtio-input/{:04x}:{:04x}:{:04x}:{:04x}",
-            device_id.bus_type, device_id.vendor, device_id.product, device_id.version
-        );
-        let unique_id = format!(
-            "virtio-{:04x}-{:04x}-{:04x}-{:04x}-{}",
-            device_id.bus_type, device_id.vendor, device_id.product, device_id.version, name
-        );
-        let interrupt = raw.take_interrupt()?;
-        Ok(Self {
-            #[cfg(feature = "pci")]
-            intx: None,
-            raw: Some(raw),
-            interrupt: Some(interrupt),
-            irq_state: Arc::new(AtomicU8::new(0)),
-            device_id,
-            name,
-            physical_location,
-            unique_id,
-        })
-    }
 }
 
 impl DriverGeneric for VirtIoInputDevice {
@@ -195,7 +159,6 @@ impl rdif_input::Interface for VirtIoInputDevice {
         raw.set_event_notifications(true);
         // The runtime must already have enabled the action and will recheck
         // the event ring for completions that preceded re-enabling delivery.
-        #[cfg(feature = "pci")]
         if let Some(intx) = &mut self.intx {
             intx.enable();
         }
@@ -216,6 +179,44 @@ impl Drop for VirtIoInputDevice {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+impl VirtIoInputDevice {
+    fn new(device: Device, dma: &DeviceDma) -> Result<Self, VirtIoError> {
+        // SAFETY: probe provides the exclusive device and binds coherent,
+        // untranslated DMA for the same requester before registration.
+        let mut raw = unsafe { Input::new(device, dma) }?;
+        let name = raw.name().unwrap_or_else(|_| "<unknown>".to_owned());
+        let device_id = raw.ids()?;
+        let physical_location = format!(
+            "virtio-input/{:04x}:{:04x}:{:04x}:{:04x}",
+            device_id.bus_type, device_id.vendor, device_id.product, device_id.version
+        );
+        let unique_id = format!(
+            "virtio-{:04x}-{:04x}-{:04x}-{:04x}-{}",
+            device_id.bus_type, device_id.vendor, device_id.product, device_id.version, name
+        );
+        let interrupt = raw.take_interrupt()?;
+        Ok(Self {
+            intx: None,
+            raw: Some(raw),
+            interrupt: Some(interrupt),
+            irq_state: Arc::new(AtomicU8::new(0)),
+            device_id,
+            name,
+            physical_location,
+            unique_id,
+        })
+    }
+}
+
+fn probe_error(err: VirtIoError) -> OnProbeError {
+    OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))
+}
+
+fn register(plat_dev: PlatformDevice, dev: VirtIoInputDevice, info: BindingInfo) {
+    let irq = plat_dev.register_input_with_info(dev, info);
+    log::info!("registered virtio input device irq={irq:?}");
 }
 
 impl VirtIoInputDevice {
@@ -241,7 +242,6 @@ impl VirtIoInputDevice {
 
     fn mask_irq(&mut self) {
         self.irq_state.fetch_and(!IRQ_ENABLED, Ordering::AcqRel);
-        #[cfg(feature = "pci")]
         if let Some(intx) = &mut self.intx {
             intx.disable();
         }

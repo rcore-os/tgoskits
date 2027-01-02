@@ -9,6 +9,9 @@ use virtio_snd::{Error, VirtioSound};
 use super::{PlatformDeviceAudio, locking::PlatformAudioLocks};
 use crate::{PciIrqRequirement, binding_info_from_pci};
 
+// A sound-only build still needs the root bridge to enumerate its PCI endpoint.
+const _: () = assert!(crate::pci::has_pci_endpoint_drivers());
+
 crate::model_register!(
     name: "VirtIO Sound",
     level: ProbeLevel::PostKernel,
@@ -20,7 +23,7 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     let endpoint = probe.endpoint();
     // VirtIO-Sound has no transitional PCI device ID.
     if endpoint.device_id() != 0x1059
-        || crate::pci::virtio_endpoint_type(endpoint) != Some(DeviceType::Sound)
+        || crate::pci::virtio::virtio_endpoint_type(endpoint) != Some(DeviceType::Sound)
     {
         return Err(OnProbeError::NotMatch);
     }

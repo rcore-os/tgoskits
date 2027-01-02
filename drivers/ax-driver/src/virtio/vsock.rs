@@ -1,25 +1,19 @@
 //! Probe and binding adapter for the portable VirtIO socket frontend.
 
-use alloc::format;
-#[cfg(feature = "pci")]
-use alloc::sync::Arc;
+use alloc::{format, sync::Arc};
 
-#[cfg(feature = "pci")]
 use ax_sync::RawSpinLock;
-use ax_virtio_transport::Device;
-#[cfg(feature = "pci")]
-use ax_virtio_transport::DeviceType;
+use ax_virtio_transport::{Device, DeviceType};
 use ax_virtio_vsock::TaskIrqMask;
 use dma_api::DeviceDma;
-#[cfg(feature = "pci")]
 use rdif_vsock::VsockError;
 use rdrive::{PlatformDevice, probe::OnProbeError};
 
-use crate::{BindingInfo, binding_info_from_fdt, vsock::PlatformDeviceVsock};
-#[cfg(feature = "pci")]
-use crate::{PciIrqRequirement, binding_info_from_pci};
+use crate::{
+    BindingInfo, PciIrqRequirement, binding_info_from_fdt, binding_info_from_pci,
+    vsock::PlatformDeviceVsock,
+};
 
-#[cfg(feature = "pci")]
 crate::model_register!(
     name: "VirtIO Socket",
     level: ProbeLevel::PostKernel,
@@ -29,9 +23,8 @@ crate::model_register!(
     }],
 );
 
-#[cfg(feature = "pci")]
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
-    if crate::pci::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Socket) {
+    if crate::pci::virtio::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Socket) {
         return Err(OnProbeError::NotMatch);
     }
     let info = probe.info();
@@ -88,7 +81,6 @@ fn register_transport_with_info(
     Ok(())
 }
 
-#[cfg(feature = "pci")]
 fn intx_mask(control: crate::pci::VirtioPciIntxControl) -> TaskIrqMask {
     // The sole PCI handle is shared only by task-side activation and device
     // fault/teardown. The hard IRQ endpoint can never reach this lock.
@@ -121,7 +113,6 @@ fn intx_mask(control: crate::pci::VirtioPciIntxControl) -> TaskIrqMask {
     })
 }
 
-#[cfg(feature = "pci")]
 #[derive(Clone, Copy)]
 enum IntxState {
     Masked,

@@ -17,12 +17,12 @@ crate::model_register!(
 );
 
 fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeError> {
-    if crate::pci::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Network) {
+    if crate::pci::virtio::virtio_endpoint_type(probe.endpoint()) != Some(DeviceType::Network) {
         return Err(OnProbeError::NotMatch);
     }
     let info = probe.info();
     let binding = crate::binding_info_from_pci(info, crate::PciIrqRequirement::Required)?;
-    let device = crate::pci::take_virtio_net_transport(probe.endpoint_mut())?;
+    let device = crate::pci::virtio::take_virtio_net_transport(probe.endpoint_mut())?;
     let address = info.address;
     let mut intx = crate::pci::virtio_intx_control(address)?;
     let irq_mask = Box::new(move |masked| {

@@ -26,23 +26,33 @@ pub fn take_virtio_transport_masked(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
 ) -> Result<Device, OnProbeError> {
-    let (_, opened) = open_virtio_endpoint(endpoint, expected, false)?;
-    Ok(opened.device)
+    let (_, device, ()) =
+        open_virtio_endpoint(endpoint, expected, DmaPolicy::RequireDirect, |_, _| ())?;
+    Ok(device)
 }
 
 #[cfg(feature = "virtio-input")]
 pub(crate) fn take_virtio_input_transport(
     endpoint: &mut EndpointRc,
 ) -> Result<(Device, VirtioPciIntxControl), OnProbeError> {
-    let (address, opened) = open_virtio_endpoint(endpoint, DeviceType::Input, false)?;
-    Ok((opened.device, virtio_intx_control(address)?))
+    let (address, device, ()) = open_virtio_endpoint(
+        endpoint,
+        DeviceType::Input,
+        DmaPolicy::RequireDirect,
+        |_, _| (),
+    )?;
+    Ok((device, virtio_intx_control(address)?))
 }
 
 #[cfg(feature = "virtio-net")]
 pub(crate) fn take_virtio_net_transport(endpoint: &mut EndpointRc) -> Result<Device, OnProbeError> {
-    // Network chooses the DMA domain after feature negotiation.
-    let (_, opened) = open_virtio_endpoint(endpoint, DeviceType::Network, true)?;
-    Ok(opened.device)
+    let (_, device, ()) = open_virtio_endpoint(
+        endpoint,
+        DeviceType::Network,
+        DmaPolicy::NegotiateAccessPlatform,
+        |_, _| (),
+    )?;
+    Ok(device)
 }
 
 /// A virtio device shared-memory region (e.g. a GPU hostmem aperture).
@@ -66,30 +76,44 @@ pub(crate) struct TakenVirtioGpu {
 pub(crate) fn take_virtio_gpu_transport(
     endpoint: &mut EndpointRc,
 ) -> Result<TakenVirtioGpu, OnProbeError> {
-    let (address, opened) = open_virtio_endpoint(endpoint, DeviceType::GPU, false)?;
+    const HOST_VISIBLE: u8 = 1;
+    let (address, transport, shm) = open_virtio_endpoint(
+        endpoint,
+        DeviceType::GPU,
+        DmaPolicy::RequireDirect,
+        |caps, bars| {
+            caps.shared_memory(bars, HOST_VISIBLE)
+                .map(|(phys, length)| VirtioShmRegion { phys, length })
+        },
+    )?;
     Ok(TakenVirtioGpu {
-        transport: opened.device,
-        shm: opened.shm,
+        transport,
+        shm,
         intx: virtio_intx_control(address)?,
     })
 }
 
-struct OpenedEndpoint {
-    device: Device,
-    #[cfg(feature = "virtio-gpu-base")]
-    shm: Option<VirtioShmRegion>,
+#[derive(PartialEq, Eq)]
+enum DmaPolicy {
+    RequireDirect,
+    // This frontend selects the DMA domain after feature negotiation.
+    #[cfg(feature = "virtio-net")]
+    NegotiateAccessPlatform,
 }
 
-fn open_virtio_endpoint(
+fn open_virtio_endpoint<T>(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
-    allow_translated_dma: bool,
-) -> Result<(PciAddress, OpenedEndpoint), OnProbeError> {
+    dma_policy: DmaPolicy,
+    inspect: impl FnOnce(&pci::Capabilities, &pci::MemoryBars) -> T,
+) -> Result<(PciAddress, Device, T), OnProbeError> {
     if virtio_endpoint_type(endpoint) != Some(expected) {
         return Err(OnProbeError::NotMatch);
     }
     let address = endpoint.address();
-    if !allow_translated_dma && rdrive::probe::pci::bound_iommu_domain(address).is_some() {
+    if dma_policy == DmaPolicy::RequireDirect
+        && rdrive::probe::pci::bound_iommu_domain(address).is_some()
+    {
         return Err(OnProbeError::Unsupported(
             "this VirtIO PCI device requires direct DMA",
         ));
@@ -121,20 +145,28 @@ fn open_virtio_endpoint(
     device
         .reset()
         .map_err(|error| pci_error(address, "reset", error))?;
-    #[cfg(feature = "virtio-gpu-base")]
-    let shm = (expected == DeviceType::GPU)
-        .then(|| caps.shared_memory(&bars, 1))
-        .flatten()
-        .map(|(phys, length)| VirtioShmRegion { phys, length });
+    // Inspect the same capability and BAR snapshots before command handoff.
+    let extra = inspect(&caps, &bars);
     capture_endpoint(endpoint, address)?;
-    Ok((
-        address,
-        OpenedEndpoint {
-            device,
-            #[cfg(feature = "virtio-gpu-base")]
-            shm,
-        },
-    ))
+    Ok((address, device, extra))
+}
+
+/// The retained PCI function control for delivery on a shared INTx line.
+///
+/// This is independent of device registers and must stay in the task/adapter
+/// path, not in a hard IRQ callback. Dropping it masks only this function.
+pub struct VirtioPciIntxControl(Arc<RawSpinLock<Endpoint>>);
+
+/// Takes a captured function's native INTx control once.
+/// Call after taking the VirtIO transport, before installing its action.
+pub fn virtio_intx_control(address: PciAddress) -> Result<VirtioPciIntxControl, OnProbeError> {
+    let mut captured = raw_lock(&CAPTURED);
+    let entry = captured
+        .iter_mut()
+        .find(|entry| entry.address == address && !entry.control_taken)
+        .ok_or(OnProbeError::NotMatch)?;
+    entry.control_taken = true;
+    Ok(VirtioPciIntxControl(entry.endpoint.clone()))
 }
 
 pub(crate) fn virtio_endpoint_type(endpoint: &Endpoint) -> Option<DeviceType> {
@@ -143,36 +175,6 @@ pub(crate) fn virtio_endpoint_type(endpoint: &Endpoint) -> Option<DeviceType> {
         endpoint.device_id(),
         endpoint.subsystem_id(),
     )
-}
-
-fn set_command(
-    endpoint: &Endpoint,
-    set: CommandRegister,
-    clear: CommandRegister,
-) -> Result<(), OnProbeError> {
-    let before = endpoint.read(COMMAND);
-    if before == u32::MAX {
-        return Err(OnProbeError::other(format!(
-            "PCI {} is unavailable",
-            endpoint.address()
-        )));
-    }
-    let after = command_word(before, set, clear);
-    endpoint.write(COMMAND, after);
-    let observed = endpoint.read(COMMAND);
-    let readback = CommandRegister::from_bits_retain(observed as u16);
-    if observed == u32::MAX || !readback.contains(set) || readback.intersects(clear) {
-        return Err(OnProbeError::other(format!(
-            "PCI {} command update did not take effect: {readback:?}",
-            endpoint.address(),
-        )));
-    }
-    Ok(())
-}
-
-fn command_word(before: u32, set: CommandRegister, clear: CommandRegister) -> u32 {
-    // The upper half is PCI Status and includes write-one-to-clear bits.
-    u32::from((before as u16 | set.bits()) & !clear.bits())
 }
 
 fn pci_error(
@@ -226,57 +228,6 @@ fn capture_endpoint(endpoint: &mut EndpointRc, address: PciAddress) -> Result<()
     Ok(())
 }
 
-/// The retained PCI function control for delivery on a shared INTx line.
-///
-/// This is independent of device registers and must stay in the task/adapter
-/// path, not in a hard IRQ callback. Dropping it masks only this function.
-pub struct VirtioPciIntxControl(Arc<RawSpinLock<Endpoint>>);
-
-/// Takes a captured function's native INTx control once.
-/// Call after taking the VirtIO transport, before installing its action.
-pub fn virtio_intx_control(address: PciAddress) -> Result<VirtioPciIntxControl, OnProbeError> {
-    let mut captured = raw_lock(&CAPTURED);
-    let entry = captured
-        .iter_mut()
-        .find(|entry| entry.address == address && !entry.control_taken)
-        .ok_or(OnProbeError::NotMatch)?;
-    entry.control_taken = true;
-    Ok(VirtioPciIntxControl(entry.endpoint.clone()))
-}
-
-impl VirtioPciIntxControl {
-    /// Changes INTx delivery and confirms the command bit, preserving other
-    /// command bits. Only unmask after the OS has enabled its IRQ action.
-    pub fn set_masked(&mut self, masked: bool) -> Result<(), OnProbeError> {
-        let bit = CommandRegister::INTERRUPT_DISABLE;
-        let (set, clear) = if masked {
-            (bit, CommandRegister::empty())
-        } else {
-            (CommandRegister::empty(), bit)
-        };
-        set_command(&raw_lock(&self.0), set, clear)
-    }
-
-    #[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
-    pub(crate) fn enable(&mut self) {
-        if let Err(error) = self.set_masked(false) {
-            log::error!("VirtIO PCI INTx unmask failed: {error}");
-        }
-    }
-
-    pub(crate) fn disable(&mut self) {
-        if let Err(error) = self.set_masked(true) {
-            log::error!("VirtIO PCI INTx mask failed: {error}");
-        }
-    }
-}
-
-impl Drop for VirtioPciIntxControl {
-    fn drop(&mut self) {
-        self.disable();
-    }
-}
-
 pub(super) fn update_captured_command(
     address: PciAddress,
     update: impl FnOnce(CommandRegister) -> CommandRegister,
@@ -294,6 +245,69 @@ pub(super) fn update_captured_command(
     let old = CommandRegister::from_bits_retain(endpoint.read(COMMAND) as u16);
     let new = update(old);
     set_command(&endpoint, new - old, old - new)
+}
+
+impl Drop for VirtioPciIntxControl {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+impl VirtioPciIntxControl {
+    #[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
+    pub(crate) fn enable(&mut self) {
+        if let Err(error) = self.set_masked(false) {
+            log::error!("VirtIO PCI INTx unmask failed: {error}");
+        }
+    }
+
+    pub(crate) fn disable(&mut self) {
+        if let Err(error) = self.set_masked(true) {
+            log::error!("VirtIO PCI INTx mask failed: {error}");
+        }
+    }
+
+    /// Changes INTx delivery and confirms the command bit, preserving other
+    /// command bits. Only unmask after the OS has enabled its IRQ action.
+    pub fn set_masked(&mut self, masked: bool) -> Result<(), OnProbeError> {
+        let bit = CommandRegister::INTERRUPT_DISABLE;
+        let (set, clear) = if masked {
+            (bit, CommandRegister::empty())
+        } else {
+            (CommandRegister::empty(), bit)
+        };
+        set_command(&raw_lock(&self.0), set, clear)
+    }
+}
+
+fn set_command(
+    endpoint: &Endpoint,
+    set: CommandRegister,
+    clear: CommandRegister,
+) -> Result<(), OnProbeError> {
+    let before = endpoint.read(COMMAND);
+    if before == u32::MAX {
+        return Err(OnProbeError::other(format!(
+            "PCI {} is unavailable",
+            endpoint.address()
+        )));
+    }
+    let after = command_word(before, set, clear);
+    endpoint.write(COMMAND, after);
+    let observed = endpoint.read(COMMAND);
+    let readback = CommandRegister::from_bits_retain(observed as u16);
+    if observed == u32::MAX || !readback.contains(set) || readback.intersects(clear) {
+        return Err(OnProbeError::other(format!(
+            "PCI {} command update did not take effect: {readback:?}",
+            endpoint.address(),
+        )));
+    }
+    Ok(())
+}
+
+fn command_word(before: u32, set: CommandRegister, clear: CommandRegister) -> u32 {
+    // The upper half is PCI Status and includes write-one-to-clear bits.
+    u32::from((before as u16 | set.bits()) & !clear.bits())
 }
 
 struct CapturedEndpoint {

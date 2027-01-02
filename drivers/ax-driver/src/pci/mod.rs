@@ -13,7 +13,6 @@ use dma_api::DmaBinding;
 use dma_api::DmaCoherency;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
-#[cfg(any(test, feature = "virtio"))]
 use pcie::CommandRegister;
 #[cfg(pci_dma)]
 use rdrive::probe::pci::ProbePci;
@@ -32,23 +31,9 @@ mod acpi;
 mod endpoint_dma;
 mod fdt;
 #[cfg(feature = "virtio")]
-mod virtio;
+pub(crate) mod virtio;
 #[cfg(feature = "virtio-gpu-base")]
 pub use virtio::VirtioShmRegion;
-#[cfg(feature = "virtio-gpu-base")]
-pub(crate) use virtio::take_virtio_gpu_transport;
-#[cfg(feature = "virtio-input")]
-pub(crate) use virtio::take_virtio_input_transport;
-#[cfg(feature = "virtio-net")]
-pub(crate) use virtio::take_virtio_net_transport;
-#[cfg(any(
-    feature = "virtio-gpu-base",
-    feature = "virtio-input",
-    feature = "virtio-net",
-    feature = "virtio-snd",
-    feature = "virtio-socket",
-))]
-pub(crate) use virtio::virtio_endpoint_type;
 #[cfg(feature = "virtio")]
 pub use virtio::{VirtioPciIntxControl, take_virtio_transport_masked, virtio_intx_control};
 #[cfg(feature = "ivshmem-pci")]
@@ -509,6 +494,7 @@ pub const fn has_pci_endpoint_drivers() -> bool {
         feature = "virtio-net",
         feature = "virtio-gpu-base",
         feature = "virtio-input",
+        feature = "virtio-snd",
         feature = "virtio-socket",
         feature = "list-pci-devices",
     ))
@@ -704,27 +690,12 @@ pub fn resolve_intx_irq(info: PciInfo) -> Result<Option<usize>, OnProbeError> {
 /// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
 /// endpoint handoff is not compiled into this build.
 pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
-    #[cfg(feature = "virtio")]
-    {
-        if info.interrupt_pin == 0 {
-            return Err(OnProbeError::NotMatch);
-        }
-
-        virtio::update_captured_command(info.address, prepare_intx_passthrough_command)?;
-        log::info!(
-            "prepared PCI INTx passthrough endpoint {} with native config handoff",
-            info.address
-        );
-        Ok(())
-    }
-
-    #[cfg(not(feature = "virtio"))]
-    {
-        let _ = info;
-        Err(OnProbeError::Unsupported(
-            "PCI INTx passthrough handoff requires captured endpoint config access",
-        ))
-    }
+    update_intx_passthrough(info, prepare_intx_passthrough_command)?;
+    log::info!(
+        "prepared PCI INTx passthrough endpoint {} with native config handoff",
+        info.address
+    );
+    Ok(())
 }
 
 /// Unmasks PCI INTx for a captured VirtIO endpoint.
@@ -738,30 +709,34 @@ pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
 /// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
 /// endpoint handoff is not compiled into this build.
 pub fn unmask_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
-    #[cfg(feature = "virtio")]
-    {
-        if info.interrupt_pin == 0 {
-            return Err(OnProbeError::NotMatch);
+    update_intx_passthrough(info, unmask_intx_passthrough_command)?;
+    log::info!(
+        "unmasked PCI INTx passthrough endpoint {} after guest route became ready",
+        info.address
+    );
+    Ok(())
+}
+
+fn update_intx_passthrough(
+    info: PciInfo,
+    update: fn(CommandRegister) -> CommandRegister,
+) -> Result<(), OnProbeError> {
+    core::cfg_select! {
+        feature = "virtio" => {
+            if info.interrupt_pin == 0 {
+                return Err(OnProbeError::NotMatch);
+            }
+            virtio::update_captured_command(info.address, update)
         }
-
-        virtio::update_captured_command(info.address, unmask_intx_passthrough_command)?;
-        log::info!(
-            "unmasked PCI INTx passthrough endpoint {} after guest route became ready",
-            info.address
-        );
-        Ok(())
-    }
-
-    #[cfg(not(feature = "virtio"))]
-    {
-        let _ = info;
-        Err(OnProbeError::Unsupported(
-            "PCI INTx passthrough handoff requires captured endpoint config access",
-        ))
+        _ => {
+            let _ = (info, update);
+            Err(OnProbeError::Unsupported(
+                "PCI INTx passthrough handoff requires captured endpoint config access",
+            ))
+        }
     }
 }
 
-#[cfg(any(test, feature = "virtio"))]
 fn prepare_intx_passthrough_command(mut command: CommandRegister) -> CommandRegister {
     command.insert(
         CommandRegister::IO_ENABLE
@@ -772,7 +747,6 @@ fn prepare_intx_passthrough_command(mut command: CommandRegister) -> CommandRegi
     command
 }
 
-#[cfg(any(test, feature = "virtio"))]
 fn unmask_intx_passthrough_command(mut command: CommandRegister) -> CommandRegister {
     command.remove(CommandRegister::INTERRUPT_DISABLE);
     command

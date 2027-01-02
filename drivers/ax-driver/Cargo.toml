@@ -25,7 +25,7 @@ net = ["dep:ax-sync", "dep:rd-net"]
 audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
 sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/mutex"]
-virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/mutex"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
 display = ["dep:ax-sync", "dep:simple-display", "dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
@@ -37,10 +37,10 @@ pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 
 virtio = ["dep:ax-virtio-transport"]
 virtio-blk = ["block", "virtio", "dep:ax-virtio-blk"]
-virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:ax-virtio-net"]
+virtio-net = ["net", "virtio", "pci", "dep:ax-virtio-net"]
 virtio-gpu = ["virtio-gpu-cursor"]
 virtio-gpu-cursor = ["virtio-gpu-base"]
-virtio-gpu-base = ["gpu", "virtio", "pci", "dep:ax-sync"]
+virtio-gpu-base = ["gpu", "virtio", "pci"]
 virtio-input = ["input", "virtio", "pci", "dep:ax-virtio-input"]
 virtio-socket = ["vsock", "virtio", "pci", "dep:ax-virtio-vsock"]
 

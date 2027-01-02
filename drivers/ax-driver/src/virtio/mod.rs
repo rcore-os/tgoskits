@@ -19,67 +19,17 @@ pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
+#[cfg(any(
+    feature = "virtio-blk",
+    feature = "virtio-net",
+    feature = "virtio-gpu-base",
+    feature = "virtio-input",
+    feature = "virtio-socket",
+))]
+mod fdt;
+
 /// Stable name used for VirtIO MMIO registrations and diagnostics.
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
-
-#[cfg(any(
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "virtio-gpu-base",
-    feature = "virtio-input",
-    feature = "virtio-socket",
-))]
-crate::model_register!(
-    name: "VirtIO MMIO",
-    level: ProbeLevel::PostKernel,
-    priority: ProbePriority::DEFAULT,
-    probe_kinds: &[ProbeKind::Fdt {
-        compatibles: &["virtio,mmio"],
-        on_probe: probe_fdt
-    }],
-);
-
-#[cfg(any(
-    feature = "virtio-blk",
-    feature = "virtio-net",
-    feature = "virtio-gpu-base",
-    feature = "virtio-input",
-    feature = "virtio-socket",
-))]
-fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), OnProbeError> {
-    let (info, platform_device) = probe.into_parts();
-    // SAFETY: The probe exclusively owns this node. Only the matched
-    // frontend below can take the mapping and publish device queues.
-    let (device_type, transport) = unsafe { probe_fdt_mmio_device(&info)? };
-    #[cfg(feature = "virtio-blk")]
-    if device_type == DeviceType::Block {
-        // SAFETY: This registration owns the current FDT probe. The live block
-        // transport above came from this exact node and is moved to the sole
-        // driver that can publish queues for the successful registration.
-        return unsafe { block::register_fdt_transport(&info, platform_device, transport) };
-    }
-    #[cfg(feature = "virtio-net")]
-    if device_type == DeviceType::Network {
-        return net::register_fdt_transport(&info, platform_device, transport);
-    }
-    #[cfg(feature = "virtio-socket")]
-    if device_type == DeviceType::Socket {
-        return vsock::register_fdt_transport(&info, platform_device, transport);
-    }
-    #[cfg(feature = "virtio-gpu-base")]
-    if device_type == DeviceType::GPU {
-        let dma = require_direct_coherent_fdt_dma(&info, "virtio-gpu")?;
-        let binding = crate::binding_info_from_fdt(&info)?;
-        return display::register_transport_with_info(platform_device, transport, binding, dma);
-    }
-    #[cfg(feature = "virtio-input")]
-    if device_type == DeviceType::Input {
-        let dma = require_direct_coherent_fdt_dma(&info, "virtio-input")?;
-        let binding = crate::binding_info_from_fdt(&info)?;
-        return input::register_transport_with_info(platform_device, transport, binding, dma);
-    }
-    Err(OnProbeError::NotMatch)
-}
 
 /// Maps the first VirtIO MMIO window of an exclusively claimed FDT node.
 ///
@@ -132,31 +82,13 @@ pub unsafe fn register_static_mmio(
     }
 }
 
-unsafe fn map_device(base: usize, size: usize) -> Result<Device, OnProbeError> {
-    if size == 0 || base.checked_add(size - 1).is_none() {
-        return Err(OnProbeError::other("invalid VirtIO MMIO range"));
-    }
-    let mapping = mmio_api::ioremap(base.into(), size).map_err(|err| {
-        OnProbeError::other(format!("cannot map VirtIO MMIO {base:#x}+{size:#x}: {err}"))
-    })?;
-    // SAFETY: The caller reserves the physical range. The mapping is owned
-    // by the returned endpoints, and probe checks the layout before use.
-    unsafe { mmio::probe(mapping) }.map_err(|err| match err {
-        Error::InvalidDevice => OnProbeError::NotMatch,
-        _ => OnProbeError::other(format!("VirtIO MMIO probe at {base:#x}: {err}")),
-    })
-}
-
 /// Verifies that a PCI endpoint can use direct, coherent, untranslated
 /// guest-physical DMA through `crate::pci::device_dma`.
-#[cfg(all(
-    feature = "pci",
-    any(
-        feature = "virtio-input",
-        feature = "virtio-socket",
-        feature = "virtio-gpu-base",
-        feature = "virtio-snd",
-    )
+#[cfg(any(
+    feature = "virtio-input",
+    feature = "virtio-socket",
+    feature = "virtio-gpu-base",
+    feature = "virtio-snd",
 ))]
 pub(crate) fn require_direct_coherent_pci_dma(
     probe: &rdrive::probe::pci::ProbePci<'_>,
@@ -238,4 +170,19 @@ fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, OnProbeError> {
     // untranslated access to guest physical RAM. Only bind that RAM.
     unsafe { axklib::dma::bind_direct(windows, dma_api::DmaCoherency::Coherent, constraints) }
         .map_err(|error| OnProbeError::other(format!("{name} DMA: {error}")))
+}
+
+unsafe fn map_device(base: usize, size: usize) -> Result<Device, OnProbeError> {
+    if size == 0 || base.checked_add(size - 1).is_none() {
+        return Err(OnProbeError::other("invalid VirtIO MMIO range"));
+    }
+    let mapping = mmio_api::ioremap(base.into(), size).map_err(|err| {
+        OnProbeError::other(format!("cannot map VirtIO MMIO {base:#x}+{size:#x}: {err}"))
+    })?;
+    // SAFETY: The caller reserves the physical range. The mapping is owned
+    // by the returned endpoints, and probe checks the layout before use.
+    unsafe { mmio::probe(mapping) }.map_err(|err| match err {
+        Error::InvalidDevice => OnProbeError::NotMatch,
+        _ => OnProbeError::other(format!("VirtIO MMIO probe at {base:#x}: {err}")),
+    })
 }
