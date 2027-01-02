@@ -9,5 +9,8 @@ keywords = ["hypervisor", "ivshmem", "shared-memory", "no-std"]
 categories = ["virtualization", "no-std"]
 description = "Message V1 channels and shared payloads over ivshmem"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 thiserror.workspace = true

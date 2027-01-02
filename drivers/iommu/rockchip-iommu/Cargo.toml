@@ -9,5 +9,8 @@ categories = ["embedded", "no-std"]
 keywords = ["rockchip", "rk3588", "iommu", "dma"]
 description = "Rockchip IOMMU v2 4 KiB two-level translation driver."
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 rdif-iommu.workspace = true

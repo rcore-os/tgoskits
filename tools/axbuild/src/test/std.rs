@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, bail};
 use cargo_metadata::{Metadata, Package};
@@ -12,13 +8,12 @@ use serde_json::Value;
 
 use crate::support::{git::IncrementalPackageSelection, process::run_cargo_output};
 
-const STD_CRATES_CSV: &str = "tools/ci/std_crates.csv";
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
-    /// Fall back to the full std test whitelist when `--since` is empty or unavailable
+    /// Fall back to all admitted std tests when `--since` is empty or unavailable
     #[arg(long)]
     pub(crate) fallback_full: bool,
 }
@@ -33,10 +28,9 @@ struct PackageFeatureProfile {
     features: Vec<String>,
 }
 
-struct StdCatalog {
-    csv_path: PathBuf,
-    packages: Vec<String>,
-    profiles: HashMap<String, Vec<PackageFeatureProfile>>,
+struct StdTestPackage {
+    name: String,
+    profiles: Vec<PackageFeatureProfile>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -44,36 +38,6 @@ struct CargoTestInvocation {
     package: String,
     no_default_features: bool,
     features: Vec<String>,
-}
-
-impl CargoTestInvocation {
-    fn default_for(package: &str) -> Self {
-        Self {
-            package: package.to_owned(),
-            no_default_features: false,
-            features: Vec::new(),
-        }
-    }
-
-    fn for_profile(package: &str, profile: &PackageFeatureProfile) -> Self {
-        Self {
-            package: package.to_owned(),
-            no_default_features: profile.no_default_features,
-            features: profile.features.clone(),
-        }
-    }
-
-    fn args(&self) -> Vec<String> {
-        let mut args = vec!["test".into(), "-p".into(), self.package.clone()];
-        if self.no_default_features {
-            args.push("--no-default-features".into());
-        }
-        if !self.features.is_empty() {
-            args.push("--features".into());
-            args.push(self.features.join(","));
-        }
-        args
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -107,23 +71,21 @@ pub(crate) fn check_std_catalog() -> anyhow::Result<()> {
 fn run_std_tests_with_selection<R: CargoRunner>(
     metadata: &Metadata,
     runner: &mut R,
-    select: impl FnOnce(Vec<String>) -> Vec<String>,
+    select: impl FnOnce(Vec<StdTestPackage>) -> Vec<StdTestPackage>,
 ) -> anyhow::Result<()> {
     let workspace_root = metadata.workspace_root.as_std_path();
-    let catalog = load_std_catalog(metadata)?;
-    let packages = select(catalog.packages);
+    let packages = select(load_std_catalog(metadata)?);
 
     println!(
-        "running std tests for {} package(s) from {}",
-        packages.len(),
-        catalog.csv_path.display()
+        "running std tests for {} package(s) from Cargo metadata",
+        packages.len()
     );
     if packages.is_empty() {
         println!("no affected std test packages selected");
         return Ok(());
     }
 
-    let failed = run_std_tests(runner, workspace_root, &packages, &catalog.profiles)?;
+    let failed = run_std_tests(runner, workspace_root, &packages)?;
 
     if failed.is_empty() {
         println!("all std tests passed");
@@ -138,82 +100,33 @@ fn run_std_tests_with_selection<R: CargoRunner>(
     bail!("std test run failed")
 }
 
-fn load_std_catalog(metadata: &Metadata) -> anyhow::Result<StdCatalog> {
-    let csv_path = metadata.workspace_root.as_std_path().join(STD_CRATES_CSV);
-    let workspace: HashMap<_, _> = metadata
-        .workspace_packages()
-        .into_iter()
-        .map(|package| (package.name.as_str(), package))
-        .collect();
-    let known_packages = workspace.keys().map(|name| (*name).to_owned()).collect();
-    let packages = load_std_crates(&csv_path, &known_packages)?;
-    let mut profiles = HashMap::new();
-    for name in &packages {
-        let package = workspace[name.as_str()];
-        if let Some(declared) = declared_profiles(package)? {
-            profiles.insert(name.clone(), declared);
-        }
-    }
-    Ok(StdCatalog {
-        csv_path,
-        packages,
-        profiles,
-    })
-}
-
-fn load_std_crates(
-    csv_path: &Path,
-    known_packages: &HashSet<String>,
-) -> anyhow::Result<Vec<String>> {
-    let contents = fs::read_to_string(csv_path)
-        .with_context(|| format!("failed to read {}", csv_path.display()))?;
-    parse_std_crates_csv(&contents, known_packages)
-        .with_context(|| format!("invalid std crate list {}", csv_path.display()))
-}
-
-fn parse_std_crates_csv(
-    contents: &str,
-    known_packages: &HashSet<String>,
-) -> anyhow::Result<Vec<String>> {
-    let mut lines = contents.lines().enumerate().filter_map(|(idx, raw)| {
-        let line = raw.trim();
-        (!line.is_empty()).then_some((idx + 1, line))
-    });
-
-    let Some((header_line, header)) = lines.next() else {
-        bail!("std crate csv is empty")
-    };
-    let header = header.trim_start_matches('\u{feff}');
-    if header != "package" {
-        bail!(
-            "invalid header at line {}: expected `package`, found `{}`",
-            header_line,
-            header
-        );
-    }
+fn load_std_catalog(metadata: &Metadata) -> anyhow::Result<Vec<StdTestPackage>> {
+    let mut workspace = metadata.workspace_packages();
+    // Cargo's package traversal order is not the host test execution order.
+    workspace.sort_unstable_by(|left, right| left.name.cmp(&right.name));
 
     let mut packages = Vec::new();
-    let mut seen = HashSet::new();
-    for (line_no, package) in lines {
-        if !known_packages.contains(package) {
-            bail!(
-                "unknown workspace package `{}` at line {}",
-                package,
-                line_no
-            );
+    for package in workspace {
+        if let Some(profiles) = declared_profiles(package)? {
+            packages.push(StdTestPackage {
+                name: package.name.to_string(),
+                profiles,
+            });
         }
-        if !seen.insert(package.to_owned()) {
-            bail!("duplicate package `{}` at line {}", package, line_no);
-        }
-        packages.push(package.to_owned());
     }
-
     Ok(packages)
 }
 
 fn declared_profiles(package: &Package) -> anyhow::Result<Option<Vec<PackageFeatureProfile>>> {
     let Some(axbuild) = package.metadata.get("axbuild") else {
         return Ok(None);
+    };
+    let Some(axbuild) = axbuild.as_object() else {
+        bail!(
+            "{}: package `{}` must use a table for [package.metadata.axbuild]",
+            package.manifest_path,
+            package.name
+        );
     };
     if axbuild.get("std_test_features").is_some() {
         bail!(
@@ -254,6 +167,7 @@ fn parse_std_profiles(
         .collect::<anyhow::Result<_>>()?;
 
     let mut names = HashSet::new();
+    let mut combinations = HashSet::new();
     for (index, profile) in profiles.iter().enumerate() {
         let name = profile.name.as_str();
         if name.is_empty() || name.trim() != name {
@@ -265,115 +179,45 @@ fn parse_std_profiles(
         if !names.insert(name) {
             bail!("duplicate profile name `{name}`");
         }
-        let mut features = HashSet::new();
+        let mut features = Vec::with_capacity(profile.features.len());
         for feature in &profile.features {
             if !is_feature(feature) {
                 bail!("profile `{name}` selects unknown feature `{feature}`");
             }
-            if !features.insert(feature) {
-                bail!("profile `{name}` selects duplicate feature `{feature}`");
-            }
+            features.push(feature.as_str());
+        }
+        features.sort_unstable();
+        if let Some(pair) = features.windows(2).find(|pair| pair[0] == pair[1]) {
+            bail!("profile `{name}` selects duplicate feature `{}`", pair[0]);
+        }
+        if !combinations.insert((profile.no_default_features, features)) {
+            bail!("profile `{name}` duplicates an earlier Cargo feature combination");
         }
     }
     Ok(profiles)
 }
 
-fn select_std_test_packages(
-    args: &StdTestArgs,
-    metadata: &Metadata,
-    all_packages: Vec<String>,
-) -> Vec<String> {
-    match args.since.as_deref() {
-        None => all_packages,
-        Some(since) => {
-            let since = since.trim();
-            let selection = if since.is_empty() && args.fallback_full {
-                IncrementalPackageSelection::Full {
-                    reason: "incremental base ref is empty".to_string(),
-                }
-            } else {
-                let workspace_packages = workspace_packages(metadata);
-                crate::support::git::select_incremental_packages(
-                    metadata.workspace_root.as_std_path(),
-                    metadata,
-                    &workspace_packages,
-                    since,
-                )
-                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
-                    reason: format!("incremental std test selection failed: {error:#}"),
-                })
-            };
-            match &selection {
-                IncrementalPackageSelection::Packages { changed, affected } => println!(
-                    "incremental std tests since {since}: changed [{}], affected [{}]",
-                    changed.join(", "),
-                    affected.join(", ")
-                ),
-                IncrementalPackageSelection::Full { reason } => println!(
-                    "incremental std test selection fell back to the full whitelist: {reason}"
-                ),
-            }
-            select_std_packages(all_packages, &selection)
-        }
-    }
-}
-
-fn workspace_packages(metadata: &Metadata) -> Vec<Package> {
-    metadata
-        .packages
-        .iter()
-        .filter(|package| metadata.workspace_members.contains(&package.id))
-        .cloned()
-        .collect()
-}
-
-fn select_std_packages(
-    mut packages: Vec<String>,
-    selection: &IncrementalPackageSelection,
-) -> Vec<String> {
-    let IncrementalPackageSelection::Packages { affected, .. } = selection else {
-        return packages;
-    };
-    let affected = affected.iter().map(String::as_str).collect::<HashSet<_>>();
-    packages.retain(|package| affected.contains(package.as_str()));
-    packages
-}
-
 fn run_std_tests<R: CargoRunner>(
     runner: &mut R,
     workspace_root: &Path,
-    packages: &[String],
-    configured: &HashMap<String, Vec<PackageFeatureProfile>>,
+    packages: &[StdTestPackage],
 ) -> anyhow::Result<Vec<String>> {
     let mut failed = Vec::new();
 
     for (index, package) in packages.iter().enumerate() {
-        let passed = if let Some(profiles) = configured.get(package) {
-            println!(
-                "[{}/{}] running {} std test profile(s) for {}",
-                index + 1,
-                packages.len(),
-                profiles.len(),
-                package
-            );
-            run_feature_profiles(runner, workspace_root, package, profiles)?
-        } else {
-            let invocation = CargoTestInvocation::default_for(package);
-            println!(
-                "[{}/{}] cargo {}",
-                index + 1,
-                packages.len(),
-                invocation.args().join(" ")
-            );
-            let output = runner.run(workspace_root, &invocation)?;
-            output.success && output.tests_run > 0
-        };
+        println!(
+            "[{}/{}] running {} std test profile(s) for {}",
+            index + 1,
+            packages.len(),
+            package.profiles.len(),
+            package.name
+        );
 
-        if passed {
-            println!("ok: {}", package);
+        if run_feature_profiles(runner, workspace_root, &package.name, &package.profiles)? {
+            println!("ok: {}", package.name);
         } else {
-            eprintln!("failed: {}", package);
-            failed.push(package.clone());
+            eprintln!("failed: {}", package.name);
+            failed.push(package.name.clone());
         }
     }
 
@@ -410,6 +254,89 @@ fn run_feature_profile<R: CargoRunner>(
         eprintln!("profile `{}` tests failed", profile.name);
     }
     Ok(executed.success && executed.tests_run > 0)
+}
+
+impl CargoTestInvocation {
+    fn for_profile(package: &str, profile: &PackageFeatureProfile) -> Self {
+        Self {
+            package: package.to_owned(),
+            no_default_features: profile.no_default_features,
+            features: profile.features.clone(),
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["test".into(), "-p".into(), self.package.clone()];
+        if self.no_default_features {
+            args.push("--no-default-features".into());
+        }
+        if !self.features.is_empty() {
+            args.push("--features".into());
+            args.push(self.features.join(","));
+        }
+        args
+    }
+}
+
+fn select_std_test_packages(
+    args: &StdTestArgs,
+    metadata: &Metadata,
+    all_packages: Vec<StdTestPackage>,
+) -> Vec<StdTestPackage> {
+    match args.since.as_deref() {
+        None => all_packages,
+        Some(since) => {
+            let since = since.trim();
+            let selection = if since.is_empty() && args.fallback_full {
+                IncrementalPackageSelection::Full {
+                    reason: "incremental base ref is empty".to_string(),
+                }
+            } else {
+                let workspace_packages = workspace_packages(metadata);
+                crate::support::git::select_incremental_packages(
+                    metadata.workspace_root.as_std_path(),
+                    metadata,
+                    &workspace_packages,
+                    since,
+                )
+                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
+                    reason: format!("incremental std test selection failed: {error:#}"),
+                })
+            };
+            match &selection {
+                IncrementalPackageSelection::Packages { changed, affected } => println!(
+                    "incremental std tests since {since}: changed [{}], affected [{}]",
+                    changed.join(", "),
+                    affected.join(", ")
+                ),
+                IncrementalPackageSelection::Full { reason } => println!(
+                    "incremental std test selection fell back to all admitted packages: {reason}"
+                ),
+            }
+            select_std_packages(all_packages, &selection)
+        }
+    }
+}
+
+fn workspace_packages(metadata: &Metadata) -> Vec<Package> {
+    metadata
+        .packages
+        .iter()
+        .filter(|package| metadata.workspace_members.contains(&package.id))
+        .cloned()
+        .collect()
+}
+
+fn select_std_packages(
+    mut packages: Vec<StdTestPackage>,
+    selection: &IncrementalPackageSelection,
+) -> Vec<StdTestPackage> {
+    let IncrementalPackageSelection::Packages { affected, .. } = selection else {
+        return packages;
+    };
+    let affected = affected.iter().map(String::as_str).collect::<HashSet<_>>();
+    packages.retain(|package| affected.contains(package.name.as_str()));
+    packages
 }
 
 trait CargoRunner {
@@ -457,41 +384,72 @@ pub(crate) fn count_test_cases(output: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, fs, path::PathBuf};
+
     use super::*;
 
     #[test]
-    fn parses_valid_std_csv() {
-        let packages =
-            parse_std_crates_csv("package\nax-api\nax-plat\n", &known_packages()).unwrap();
+    fn incremental_run_preserves_name_and_profile_order_for_admitted_packages() {
+        let (_root, metadata) = workspace_with_std_metadata(&[
+            (
+                "zeta",
+                r#"
+[[package.metadata.axbuild.std_test_profiles]]
+name = "render-only"
+no_default_features = true
+features = ["render"]
 
-        assert_eq!(packages, vec!["ax-api".to_string(), "ax-plat".to_string()]);
-    }
-
-    #[test]
-    fn incremental_selection_keeps_affected_whitelist_order() {
-        let packages = ["ax-api", "ax-plat", "ax-task"]
-            .map(str::to_string)
-            .to_vec();
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+"#,
+            ),
+            ("untested", ""),
+            ("unaffected", DEFAULT_PROFILE),
+            ("alpha", DEFAULT_PROFILE),
+        ]);
+        let mut runner = FakeCargoRunner::succeeding();
         let selection = IncrementalPackageSelection::Packages {
-            changed: vec!["ax-task".to_string()],
-            affected: vec!["ax-task".to_string(), "ax-api".to_string()],
+            changed: vec!["zeta".to_owned()],
+            affected: ["zeta", "untested", "alpha"].map(str::to_owned).to_vec(),
         };
 
-        let selected = select_std_packages(packages, &selection);
+        run_std_tests_with_selection(&metadata, &mut runner, |packages| {
+            select_std_packages(packages, &selection)
+        })
+        .unwrap();
 
-        assert_eq!(selected, vec!["ax-api".to_string(), "ax-task".to_string()]);
+        let commands: Vec<_> = runner
+            .invocations
+            .iter()
+            .map(|(_, invocation)| invocation.args())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                vec!["test", "-p", "alpha"],
+                vec![
+                    "test",
+                    "-p",
+                    "zeta",
+                    "--no-default-features",
+                    "--features",
+                    "render"
+                ],
+                vec!["test", "-p", "zeta"],
+            ]
+        );
     }
 
     #[test]
     fn full_run_rejects_invalid_std_profile_before_execution() {
-        let (_root, metadata) = workspace_with_std_metadata(
+        let (_root, metadata) = workspace_with_std_metadata(&[(
             "alpha",
             r#"
 [[package.metadata.axbuild.std_test_profiles]]
 name = "invalid"
 features = ["unknown-feature"]
 "#,
-        );
+        )]);
         let mut runner = FakeCargoRunner::succeeding();
 
         let error = run_std_tests_with_selection(&metadata, &mut runner, std::convert::identity)
@@ -504,7 +462,7 @@ features = ["unknown-feature"]
 
     #[test]
     fn incremental_run_rejects_legacy_conflict_even_with_no_affected_packages() {
-        let (_root, metadata) = workspace_with_std_metadata(
+        let (_root, metadata) = workspace_with_std_metadata(&[(
             "starry",
             r#"
 [package.metadata.axbuild]
@@ -514,7 +472,7 @@ std_test_features = ["render"]
 name = "current"
 features = ["render"]
 "#,
-        );
+        )]);
         let mut runner = FakeCargoRunner::succeeding();
         let selection = IncrementalPackageSelection::Packages {
             changed: Vec::new(),
@@ -532,19 +490,8 @@ features = ["render"]
     }
 
     #[test]
-    fn rejects_unknown_package() {
-        let err = parse_std_crates_csv("package\nunknown\n", &known_packages()).unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("unknown workspace package `unknown`")
-        );
-    }
-
-    #[test]
     fn std_test_runner_collects_all_failures() {
         let root = PathBuf::from("/tmp/workspace");
-        let packages = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
         let profiles = parse_std_profiles(
             &serde_json::json!([
                 {"name": "render", "features": ["render"]},
@@ -554,17 +501,30 @@ features = ["render"]
         )
         .unwrap();
         let configured = CargoTestInvocation::for_profile("gamma", &profiles[0]);
-        let default = CargoTestInvocation::default_for("gamma");
+        let default = default_invocation("gamma");
         assert_eq!(
             configured.args(),
             ["test", "-p", "gamma", "--features", "render"]
         );
         let mut runner = FakeCargoRunner::succeeding()
-            .with_status(CargoTestInvocation::default_for("alpha"), false)
+            .with_status(default_invocation("alpha"), false)
             .with_status(configured.clone(), false);
 
-        let overrides = HashMap::from([("gamma".to_owned(), profiles)]);
-        let failed = run_std_tests(&mut runner, &root, &packages, &overrides).unwrap();
+        let packages = [
+            StdTestPackage {
+                name: "alpha".into(),
+                profiles: vec![default_profile()],
+            },
+            StdTestPackage {
+                name: "beta".into(),
+                profiles: vec![default_profile()],
+            },
+            StdTestPackage {
+                name: "gamma".into(),
+                profiles,
+            },
+        ];
+        let failed = run_std_tests(&mut runner, &root, &packages).unwrap();
 
         assert_eq!(failed, vec!["alpha", "gamma"]);
         assert_eq!(
@@ -574,8 +534,8 @@ features = ["render"]
                 .map(|(_, invocation)| invocation)
                 .collect::<Vec<_>>(),
             [
-                CargoTestInvocation::default_for("alpha"),
-                CargoTestInvocation::default_for("beta"),
+                default_invocation("alpha"),
+                default_invocation("beta"),
                 configured,
                 default,
             ]
@@ -625,8 +585,16 @@ features = ["render"]
                 json!([{"name": "only", "features": ["render", "render"]}]),
                 "duplicate feature `render`",
             ),
+            (
+                json!([
+                    {"name": "first", "features": ["render", "vfs"]},
+                    {"name": "second", "features": ["vfs", "render"]},
+                ]),
+                "profile `second` duplicates an earlier Cargo feature combination",
+            ),
         ] {
-            let error = parse_std_profiles(&value, |feature| feature == "render").unwrap_err();
+            let error = parse_std_profiles(&value, |feature| matches!(feature, "render" | "vfs"))
+                .unwrap_err();
             let message = format!("{error:#}");
             assert!(message.contains(expected_error), "{message}");
         }
@@ -642,12 +610,7 @@ features = ["render"]
     #[test]
     fn zero_test_profile_is_rejected() {
         let root = PathBuf::from("/tmp/workspace");
-        let profiles = vec![PackageFeatureProfile {
-            name: "explicit-default".into(),
-            no_default_features: false,
-            features: Vec::new(),
-        }];
-        let invocation = CargoTestInvocation::for_profile("alpha", &profiles[0]);
+        let invocation = default_invocation("alpha");
         let mut runner = FakeCargoRunner {
             results: HashMap::from([(
                 invocation.clone(),
@@ -662,8 +625,10 @@ features = ["render"]
         let failed = run_std_tests(
             &mut runner,
             &root,
-            &["alpha".to_owned()],
-            &HashMap::from([("alpha".to_owned(), profiles)]),
+            &[StdTestPackage {
+                name: "alpha".into(),
+                profiles: vec![default_profile()],
+            }],
         )
         .unwrap();
 
@@ -694,8 +659,48 @@ features = ["render"]
         assert_eq!(runner.invocations.last().unwrap().1, later_invocation);
     }
 
-    fn known_packages() -> HashSet<String> {
-        HashSet::from(["ax-api".to_string(), "ax-plat".to_string()])
+    const DEFAULT_PROFILE: &str = r#"
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+"#;
+
+    fn workspace_with_std_metadata(members: &[(&str, &str)]) -> (tempfile::TempDir, Metadata) {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("Cargo.toml");
+        let names: Vec<_> = members.iter().map(|(name, _)| name).collect();
+        fs::write(
+            &manifest,
+            format!("[workspace]\nmembers = {names:?}\nresolver = \"3\"\n"),
+        )
+        .unwrap();
+        for (name, metadata) in members {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \
+                     \"2024\"\n[lib]\npath = \"lib.rs\"\n[features]\nrender = []\nhost-test = \
+                     []\n{metadata}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join("lib.rs"), "").unwrap();
+        }
+        let metadata = crate::context::workspace_metadata_root_manifest(&manifest).unwrap();
+        (root, metadata)
+    }
+
+    fn default_invocation(package: &str) -> CargoTestInvocation {
+        CargoTestInvocation::for_profile(package, &default_profile())
+    }
+
+    fn default_profile() -> PackageFeatureProfile {
+        PackageFeatureProfile {
+            name: "default".into(),
+            no_default_features: false,
+            features: Vec::new(),
+        }
     }
 
     struct FakeCargoRunner {
@@ -740,28 +745,5 @@ features = ["render"]
                     tests_run: 1,
                 }))
         }
-    }
-
-    fn workspace_with_std_metadata(
-        package: &str,
-        package_metadata: &str,
-    ) -> (tempfile::TempDir, Metadata) {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = root.path().join("Cargo.toml");
-        fs::write(
-            &manifest,
-            format!(
-                "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \
-                 \"2024\"\n[lib]\npath = \"lib.rs\"\n[features]\nrender = \
-                 []\n{package_metadata}\n[workspace]\n"
-            ),
-        )
-        .unwrap();
-        fs::write(root.path().join("lib.rs"), "").unwrap();
-        let csv = root.path().join(STD_CRATES_CSV);
-        fs::create_dir_all(csv.parent().unwrap()).unwrap();
-        fs::write(csv, format!("package\n{package}\n")).unwrap();
-        let metadata = crate::context::workspace_metadata_root_manifest(&manifest).unwrap();
-        (root, metadata)
     }
 }

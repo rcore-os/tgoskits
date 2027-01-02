@@ -11,6 +11,9 @@ name = "rockchip-soc"
 repository = "https://github.com/drivercraft/rockchip-soc"
 version = "0.4.8"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bitflags.workspace = true
 dma-api = { workspace = true }

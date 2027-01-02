@@ -6,6 +6,9 @@ repository.workspace = true
 license.workspace = true
 description = "Portable VirtIO input frontend"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-virtio-queue.workspace = true
 ax-virtio-transport.workspace = true

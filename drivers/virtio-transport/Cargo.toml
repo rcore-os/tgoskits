@@ -6,6 +6,9 @@ repository.workspace = true
 license.workspace = true
 description = "VirtIO device initialization, independent interrupts and split queue doorbells"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bitflags.workspace = true
 dma-api.workspace = true

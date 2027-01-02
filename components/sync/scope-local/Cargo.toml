@@ -8,10 +8,6 @@ keywords = ["arceos"]
 repository = "https://github.com/Starry-OS/scope-local"
 license = "Apache-2.0"
 
-[[package.metadata.axbuild.std_test_profiles]]
-name = "host-test"
-features = ["host-test"]
-
 [features]
 host-test = ["ax-sync/host-test", "cpu-local/host-test"]
 

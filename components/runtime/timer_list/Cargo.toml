@@ -9,4 +9,7 @@ keywords = ["arceos", "timer", "events"]
 categories = ["no-std", "data-structures", "date-and-time"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [lib]
 crate-type = ["staticlib"]
 

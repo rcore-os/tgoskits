@@ -9,6 +9,9 @@ keywords = ["arceos", "riscv", "riscv64", "plic", "interrupt-controller"]
 categories = ["embedded", "no-std", "hardware-support", "os"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 # Preallocate per-instance gates for the shared runtime port.
 alloc = []

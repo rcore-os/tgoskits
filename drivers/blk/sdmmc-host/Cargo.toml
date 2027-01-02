@@ -9,6 +9,9 @@ description = "no_std SD/SDIO/MMC host bus transaction traits and types"
 keywords.workspace = true
 categories.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api.workspace = true
 rdif-block = { workspace = true, optional = true }

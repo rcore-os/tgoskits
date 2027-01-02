@@ -9,6 +9,9 @@ description = "FAT12, FAT16 and FAT32 filesystem library for embedded and host s
 keywords = ["fat", "filesystem", "no_std", "embedded"]
 categories = ["filesystem", "no-std"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [lib]
 name = "fatfs"
 

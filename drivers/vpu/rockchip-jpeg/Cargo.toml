@@ -9,6 +9,9 @@ name = "rockchip-jpeg"
 repository.workspace = true
 version = "0.2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 dma-api.workspace = true
 rdif-base.workspace = true

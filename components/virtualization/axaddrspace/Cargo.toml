@@ -13,6 +13,9 @@ repository = "https://github.com/arceos-hypervisor/axaddrspace"
 version = "0.6.0"
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-lazyinit = { workspace = true }
 log.workspace = true

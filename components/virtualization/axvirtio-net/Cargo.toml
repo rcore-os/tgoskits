@@ -9,6 +9,9 @@ description = "VirtIO network device implementation with MMIO transport for hype
 keywords = ["virtio", "net", "hypervisor", "no_std", "arceos"]
 categories = ["no-std", "embedded", "hardware-support", "network-programming"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 default = []
 

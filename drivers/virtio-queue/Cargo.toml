@@ -6,6 +6,9 @@ repository.workspace = true
 license.workspace = true
 description = "Device-scoped DMA split queues for VirtIO drivers"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [features]
 test-support = []
 

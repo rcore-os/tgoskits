@@ -9,6 +9,9 @@ license.workspace = true
 keywords = ["irq", "interrupt", "no-std", "kernel"]
 categories = ["no-std", "os"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 log.workspace = true
 thiserror.workspace = true

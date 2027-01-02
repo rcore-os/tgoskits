@@ -10,6 +10,9 @@ authors = ["Yuekai Jia <equation618@gmail.com>", "aarkegz <aarkegz@gmail.com>"]
 categories = ["os", "memory-management", "no-std"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 ax-memory-addr = { workspace = true }
 thiserror.workspace = true

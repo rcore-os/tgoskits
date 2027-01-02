@@ -9,10 +9,6 @@ keywords.workspace = true
 categories.workspace = true
 license.workspace = true
 
-[[package.metadata.axbuild.std_test_profiles]]
-name = "host-test"
-features = ["host-test"]
-
 [features]
 host-test = ["ax-task/host-test"]
 
