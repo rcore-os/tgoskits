@@ -61,15 +61,21 @@ fn execute() -> Result<(), String> {
 #[cfg(feature = "arceos")]
 fn configured_virtio_mmio_region() -> Result<(usize, usize), String> {
     let fdt = ax_plat::boot::get_fdt().ok_or("boot FDT is unavailable")?;
-    let mut regions = fdt
-        .find_compatible(&["virtio,mmio"])
-        .filter_map(|node| node.reg().and_then(|mut registers| registers.next()));
-    let region = regions
-        .next()
-        .ok_or("boot FDT has no virtio-mmio register region")?;
-    if regions.next().is_some() {
-        return Err("boot FDT describes multiple virtio-mmio devices".into());
+    let mut selected = None;
+    for node in fdt.find_compatible(&["virtio,mmio"]) {
+        let node = node.map_err(|error| format!("invalid boot FDT node: {error:?}"))?;
+        let mut registers = match node.reg() {
+            Ok(registers) => registers,
+            Err(ax_plat::boot::FdtError::NotFound) => continue,
+            Err(error) => return Err(format!("invalid virtio-mmio reg: {error:?}")),
+        };
+        if let Some(region) = registers.next()
+            && selected.replace(region).is_some()
+        {
+            return Err("boot FDT describes multiple virtio-mmio devices".into());
+        }
     }
+    let region = selected.ok_or("boot FDT has no virtio-mmio register region")?;
     let base =
         usize::try_from(region.address).map_err(|_| "virtio-mmio address does not fit usize")?;
     let size = region

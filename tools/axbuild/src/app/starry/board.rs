@@ -6,7 +6,6 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use ostool::{board::config::BoardRunConfig, run::ShellCheckStep, utils::replace_placeholders};
-use sha2::{Digest, Sha256};
 
 use super::{
     StarryAppBoardCase,
@@ -17,6 +16,7 @@ use super::{
     },
     discovery::{resolve_case_dir, resolve_case_relative_path, validate_case_name},
 };
+use crate::support::fingerprint::sha256_hex;
 
 const STARRY_BENCHMARK_RUNNER_PATH: &str = "tg-bench/starry-runner.sh";
 const STARRY_BENCHMARK_TEMPLATE_PATH: &str = "tg-bench/starry-template.sh";
@@ -360,10 +360,6 @@ fn build_starry_bootstrap_command(
          FAILED;fi)",
     );
     command
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn benchmark_prelude(board: &BoardRunConfig, os: &str) -> anyhow::Result<String> {

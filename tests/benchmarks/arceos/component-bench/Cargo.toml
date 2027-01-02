@@ -17,7 +17,7 @@ ax-crate-interface = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-mm = { workspace = true, optional = true }
 # Only the no_std, unaligned ELF reader, not object’s default compression stack.
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "unaligned"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "unaligned"] }
 
 [package.metadata.docs.rs]
 targets = ["aarch64-unknown-linux-musl"]

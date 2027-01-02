@@ -165,14 +165,14 @@ async fn build_arceos_package(
 pub(crate) fn fresh_seed_hex() -> anyhow::Result<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).context("host random source is unavailable")?;
-    Ok(encode_hex(&bytes))
+    Ok(hex::encode(bytes))
 }
 
 /// Build a unique per-run marker embedded into the second kernel command line.
 pub(crate) fn fresh_run_id() -> anyhow::Result<String> {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).context("host random source is unavailable")?;
-    Ok(format!("axloader-run-{}", encode_hex(&bytes)))
+    Ok(format!("axloader-run-{}", hex::encode(bytes)))
 }
 
 /// Return the required non-empty `cmdline` value from a runtime TOML config.
@@ -485,16 +485,6 @@ fn extract_ipv4(line: &str, keyed: &Regex, plain: Option<&Regex>) -> Option<Ipv4
         return None;
     }
     Some(ip)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
 }
 
 #[cfg(test)]

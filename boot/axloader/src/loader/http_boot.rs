@@ -117,7 +117,7 @@ pub(super) fn run() -> Status {
                     drop(announcer);
                     drop(beacon);
                     drop(controller);
-                    uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+                    super::reset_firmware(Status::SUCCESS);
                 }
                 direct::Action::Boot(execution) => {
                     logln!(
@@ -159,21 +159,7 @@ fn new_boot_identity(nic: network::NetworkInterface, domain: &[u8]) -> uefi::Res
     // These identities only distinguish boots and are not authentication secrets.
     // Domain separation keeps the fallback epoch and serial ID independent even
     // when both are derived from the same monotonic counter and clock sample.
-    let mut count = 0_u64;
-    let table = uefi::table::system_table_raw().ok_or(Status::NOT_READY)?;
-    // SAFETY: this runs at APPLICATION before ExitBootServices, with the initialized
-    // firmware SystemTable. The call initializes the aligned local u64 and does not
-    // retain its address. No mutable Rust reference to the service table is created.
-    let status = unsafe {
-        let services = (*table.as_ptr()).boot_services;
-        if services.is_null() {
-            return Err(Status::NOT_READY.into());
-        }
-        ((*services).get_next_monotonic_count)(&mut count)
-    };
-    if status != Status::SUCCESS {
-        return Err(status.into());
-    }
+    let count = boot::get_next_monotonic_count()?;
     let clock = uefi::runtime::get_time().ok();
     let mut hash = Sha256::new();
     hash.update(domain);

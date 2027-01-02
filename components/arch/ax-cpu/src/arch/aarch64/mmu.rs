@@ -48,7 +48,7 @@ impl El2 {
 impl El1 {
     /// Returns the EL1 kernel's TTBR1 base, excluding its ASID field.
     pub fn read_kernel_page_table() -> crate::PhysAddr {
-        use aarch64_cpu::registers::{Readable, TTBR1_EL1};
+        use aarch64_cpu::registers::{Read, TTBR1_EL1};
         crate::PhysAddr::from_usize((TTBR1_EL1.get() & 0x0000_ffff_ffff_f000) as usize)
     }
     /// Replaces the EL1 kernel root without invalidating cached translations.
@@ -57,7 +57,7 @@ impl El1 {
     /// The caller must retain the new tables and all current code, stack and
     /// data mappings at EL1, and perform required translation synchronization.
     pub unsafe fn write_kernel_page_table(root: crate::PhysAddr) {
-        use aarch64_cpu::registers::{TTBR1_EL1, Writeable};
+        use aarch64_cpu::registers::{TTBR1_EL1, Write};
         TTBR1_EL1.set(root.as_usize() as u64);
     }
     /// Returns the configured EL1 ASID capacity.
@@ -73,7 +73,7 @@ impl El1 {
 impl El2 {
     /// Returns the non-VHE EL2 kernel's TTBR0 base.
     pub fn read_kernel_page_table() -> crate::PhysAddr {
-        use aarch64_cpu::registers::{Readable, TTBR0_EL2};
+        use aarch64_cpu::registers::{Read, TTBR0_EL2};
         crate::PhysAddr::from_usize((TTBR0_EL2.get() & 0x0000_ffff_ffff_f000) as usize)
     }
     /// Replaces the non-VHE EL2 stage-one root without invalidation.
@@ -82,7 +82,7 @@ impl El2 {
     /// The caller must retain the tables and all active EL2 code, stack and
     /// data mappings and perform required translation synchronization.
     pub unsafe fn write_kernel_page_table(root: crate::PhysAddr) {
-        use aarch64_cpu::registers::{TTBR0_EL2, Writeable};
+        use aarch64_cpu::registers::{TTBR0_EL2, Write};
         TTBR0_EL2.set(root.as_usize() as u64);
     }
     /// Non-VHE EL2 native translations have no userspace ASID allocation.

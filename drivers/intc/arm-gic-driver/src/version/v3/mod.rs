@@ -181,7 +181,7 @@ impl Affinity {
     /// # Examples
     ///
     /// ```no_run
-    /// use aarch64_cpu::registers::MPIDR_EL1;
+    /// use aarch64_cpu::registers::{MPIDR_EL1, Read};
     /// use arm_gic_driver::v3::Affinity;
     ///
     /// let mpidr_value = MPIDR_EL1.get();

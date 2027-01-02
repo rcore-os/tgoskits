@@ -39,7 +39,16 @@ fn efi_main() -> Status {
 }
 
 fn reset_failed_handoff(status: usize) -> ! {
-    uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status(status), None);
+    reset_firmware(Status(status));
+}
+
+fn reset_firmware(status: Status) -> ! {
+    uefi::runtime::reset(uefi::runtime::ResetType::COLD, status, None);
+    // A failed reset must not resume a handoff or free pending firmware tokens.
+    // Boot Services may already be unavailable, so do not stall through them.
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 #[panic_handler]

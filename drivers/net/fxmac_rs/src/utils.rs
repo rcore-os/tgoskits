@@ -56,7 +56,7 @@ mod arch {
         }
     }
 
-    use aarch64_cpu::registers::{CNTFRQ_EL0, CNTVCT_EL0, Readable};
+    use aarch64_cpu::registers::{CNTFRQ_EL0, CNTVCT_EL0, Read};
 
     #[inline]
     pub fn now_tsc() -> u64 {
