@@ -7,7 +7,7 @@ use super::{
     MAX_STARRY_BENCHMARK_COMMAND_BYTES, STARRY_BENCHMARK_COMPLETION_REGEX,
     STARRY_BENCHMARK_FAILURE_REGEX, STARRY_BENCHMARK_RUNNER_PATH, STARRY_BENCHMARK_TEMPLATE_PATH,
     benchmark_board_script, configure_board_init_step, merge_board_init_command,
-    prepare_starry_benchmark_board, resolve_board_case,
+    prepare_starry_benchmark_board, resolve_board_entry,
 };
 use crate::{
     starry::app::test_support::{write_benchmark_case_file, write_minimal_board_case},
@@ -19,7 +19,7 @@ fn resolves_board_case_from_apps_dir() {
     let root = tempdir().unwrap();
     write_minimal_board_case(root.path(), "demo");
 
-    let case = resolve_board_case(root.path(), "demo", None).unwrap();
+    let case = resolve_board_case(root.path(), "demo").unwrap();
 
     assert_eq!(case.name, "demo");
     assert_eq!(case.target, "aarch64-unknown-none-softfloat");
@@ -54,7 +54,7 @@ fn resolves_benchmark_board_case_from_benchmark_dir() {
         "target = \"aarch64-unknown-none-softfloat\"\nenv = {}\nfeatures = []\nlog = \"Info\"\n",
     );
 
-    let case = resolve_board_case(root.path(), "benchmark/block-rw-bench", None).unwrap();
+    let case = resolve_board_case(root.path(), "benchmark/block-rw-bench").unwrap();
 
     assert_eq!(case.name, "benchmark/block-rw-bench");
     assert_eq!(case.target, "aarch64-unknown-none-softfloat");
@@ -72,7 +72,7 @@ fn resolves_benchmark_board_case_from_benchmark_dir() {
 fn reports_missing_apps_dir() {
     let root = tempdir().unwrap();
 
-    let err = resolve_board_case(root.path(), "demo", None)
+    let err = resolve_board_case(root.path(), "demo")
         .unwrap_err()
         .to_string();
 
@@ -85,7 +85,7 @@ fn reports_unknown_case_with_available_cases() {
     let root = tempdir().unwrap();
     write_minimal_board_case(root.path(), "demo");
 
-    let err = resolve_board_case(root.path(), "missing", None)
+    let err = resolve_board_case(root.path(), "missing")
         .unwrap_err()
         .to_string();
 
@@ -419,4 +419,22 @@ fn assert_valid_shell(script: &str) {
         "shell syntax check failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn resolve_board_case(
+    root: &std::path::Path,
+    id: &str,
+) -> anyhow::Result<super::StarryAppBoardCase> {
+    use crate::starry::app::{ArgsAppBoard, selection::select_board};
+    let args = ArgsAppBoard {
+        test_case: id.to_owned(),
+        board_config: None,
+        board_type: None,
+        server: None,
+        port: None,
+        debug: false,
+        linux_stage: false,
+    };
+    let entry = select_board(root, &args)?;
+    resolve_board_entry(root, &entry)
 }

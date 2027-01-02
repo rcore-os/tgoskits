@@ -23,13 +23,15 @@ pub(crate) fn discover_optional_build_config(
     case_dir: &Path,
     target: &str,
 ) -> anyhow::Result<Option<ConfigInput<StarryConfig>>> {
-    let mut dir = Some(case_dir);
-    while let Some(current_dir) = dir {
-        if let Some(path) = resolve_qemu_build_config_path(current_dir, target)? {
+    for dir in case_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(workspace_root))
+    {
+        if let Some(path) = resolve_qemu_build_config_path(dir, target)? {
+            super::discovery::check_source(workspace_root, &path)?;
             let candidate = build_config_candidate(workspace_root, &path)?;
             return Ok(Some(candidate.input));
         }
-        dir = current_dir.parent();
     }
     Ok(None)
 }
@@ -78,6 +80,44 @@ fn legacy_build_config_candidates(dir: &Path, target: &str) -> Vec<PathBuf> {
 
 fn arch_from_target_name(target: &str) -> Option<&str> {
     target.split_once('-').map(|(arch, _)| arch)
+}
+
+pub(super) fn resolve_board_build_config(
+    workspace_root: &Path,
+    case_dir: &Path,
+    run: &Path,
+) -> anyhow::Result<(ConfigInput<StarryConfig>, String)> {
+    match default_build_config_for_board_config(workspace_root, case_dir, run)? {
+        Some(selected) => Ok(selected),
+        None => discover_case_build_config(workspace_root, case_dir, None),
+    }
+}
+
+pub(super) fn load_selected_board_preset(
+    workspace_root: &Path,
+    path: &Path,
+) -> anyhow::Result<(ConfigInput<StarryConfig>, String)> {
+    let preset = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_prefix("board-"))
+        .and_then(presets::find_preset)
+        .with_context(|| {
+            format!(
+                "missing preset for selected Starry board {}",
+                path.display()
+            )
+        })?;
+    let input = load_config_input(workspace_root, None, Some(preset.name))?;
+    Ok((input, preset.common.board.target.to_owned()))
+}
+
+pub(super) fn load_selected_build_config(
+    workspace_root: &Path,
+    path: &Path,
+) -> anyhow::Result<(ConfigInput<StarryConfig>, String)> {
+    let candidate = build_config_candidate(workspace_root, path)?;
+    Ok((candidate.input, candidate.target))
 }
 
 pub(crate) fn discover_case_build_config(

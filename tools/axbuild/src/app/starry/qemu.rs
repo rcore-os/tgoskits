@@ -3,22 +3,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use serde::Deserialize;
 
 use super::{
     StarryAppQemuCase,
-    build_config::{collect_prefixed_toml_files, discover_optional_build_config},
-    discovery::resolve_case_relative_path,
+    build_config::load_selected_build_config,
+    discovery::owner_prepare_source,
+    preparation::APP_ROOTFS,
     rootfs::prepare_qemu_app_rootfs,
     types::{
         AppOwnedRootfsPreparation, DEFAULT_ROOTFS_MIN_FREE_MIB, DefaultRootfsPreparation,
         RootfsPreparation, RootfsPreparationConfig, RootfsPreparationMode, StarryAppCase,
-        StarryAppKind,
     },
 };
 use crate::{
-    context::{DEFAULT_STARRY_ARCH, starry_target_for_arch_checked},
+    app::catalog::AppEntry,
+    context::starry_target_for_arch_checked,
     execution::{
         case::TestQemuCase,
         qemu::{self as qemu_test},
@@ -41,97 +42,59 @@ struct QemuAppConfig {
     rootfs_preparation: RootfsPreparationConfig,
 }
 
-pub(crate) async fn prepare_qemu_app_case(
+pub(super) async fn prepare_selected_qemu_case(
     workspace_root: &Path,
     target_dir: &Path,
     app: &StarryAppCase,
-    arch: Option<&str>,
-    explicit_qemu_config: Option<&Path>,
+    entry: &AppEntry,
 ) -> anyhow::Result<StarryAppQemuCase> {
-    ensure!(
-        matches!(app.kind, StarryAppKind::Qemu | StarryAppKind::Both),
-        "Starry app `{}` is not a QEMU app",
-        app.name
-    );
-    let qemu_config_path = resolve_qemu_config(app, arch, explicit_qemu_config)?;
-    let arch = arch
-        .map(str::to_string)
-        .or_else(|| {
-            qemu_config_path
-                .as_deref()
-                .and_then(arch_from_qemu_config_path)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| DEFAULT_STARRY_ARCH.to_string());
-    let target = starry_target_for_arch_checked(&arch)?.to_string();
-    let build_input = discover_optional_build_config(workspace_root, &app.case_dir, &target)?;
-    let fields = qemu_config_path
+    let target = starry_target_for_arch_checked(&entry.target)?;
+    let build_input = entry
+        .build
         .as_deref()
-        .map(|path| load_qemu_app_case_fields(workspace_root, target_dir, app, path))
+        .map(|path| load_selected_build_config(workspace_root, path).map(|(input, _)| input))
         .transpose()?;
-    let default_preparation = RootfsPreparation::default();
-    let preparation = fields
-        .as_ref()
-        .map(|fields| &fields.rootfs_preparation)
-        .unwrap_or(&default_preparation);
+    let LoadedQemuAppCaseFields {
+        test_case,
+        rootfs_path,
+        rootfs_preparation,
+        write_policy,
+    } = load_qemu_app_case_fields(workspace_root, target_dir, app, &entry.run)?;
+    let planned_builder = owner_prepare_source(entry, APP_ROOTFS);
+    match &rootfs_preparation {
+        RootfsPreparation::AppOwned(config) => {
+            ensure!(
+                planned_builder == Some(config.builder_path.as_path()),
+                "app-owned image builder changed after planning {}",
+                entry.run.display()
+            );
+        }
+        RootfsPreparation::Default(_) => {
+            ensure!(
+                planned_builder.is_none(),
+                "rootfs preparation changed since planning"
+            );
+        }
+    }
     let rootfs = prepare_qemu_app_rootfs(
         workspace_root,
         target_dir,
         app,
-        &arch,
-        &target,
-        fields
-            .as_ref()
-            .and_then(|fields| fields.rootfs_path.as_deref()),
-        preparation,
+        &entry.target,
+        target,
+        rootfs_path.as_deref(),
+        &rootfs_preparation,
     )
     .await?;
 
     Ok(StarryAppQemuCase {
-        name: app.name.clone(),
-        arch,
-        target,
+        arch: entry.target.clone(),
+        target: target.to_owned(),
         build_input,
-        qemu_config_path,
+        test_case,
         rootfs_path: rootfs.path,
         rootfs_cleanup_dir: rootfs.cleanup_dir,
-        rootfs_write_policy: fields
-            .as_ref()
-            .map(|fields| fields.write_policy)
-            .unwrap_or_default(),
-        test_commands: fields
-            .as_ref()
-            .map(|fields| fields.test_case.test_commands.clone())
-            .unwrap_or_default(),
-        grouped_command_selection: fields
-            .as_ref()
-            .map(|fields| fields.test_case.grouped_command_selection)
-            .unwrap_or_default(),
-        host_http_server: fields
-            .as_ref()
-            .and_then(|fields| fields.test_case.host_http_server.clone()),
-        subcases: fields
-            .map(|fields| fields.test_case.subcases)
-            .unwrap_or_default(),
-    })
-}
-
-pub(crate) fn app_qemu_test_case(
-    case: &StarryAppQemuCase,
-    case_dir: PathBuf,
-) -> Option<TestQemuCase> {
-    let qemu_config_path = case.qemu_config_path.clone()?;
-    Some(TestQemuCase {
-        name: case.name.clone(),
-        display_name: case.name.clone(),
-        case_dir,
-        qemu_config_path,
-        test_commands: case.test_commands.clone(),
-        grouped_command_selection: case.grouped_command_selection,
-        host_http_server: case.host_http_server.clone(),
-        subcases: case.subcases.clone(),
-        grouped_subcase_filter: None,
-        ltp_case_id: None,
+        rootfs_write_policy: write_policy,
     })
 }
 
@@ -150,7 +113,7 @@ fn load_qemu_app_case_fields(
         true,
     )?;
     let rootfs_path = qemu_app_config_rootfs_path(workspace_root, target_dir, qemu_config_path)?;
-    let rootfs_preparation = qemu_app_rootfs_preparation(app, qemu_config_path)?;
+    let rootfs_preparation = qemu_app_rootfs_preparation(&app.case_dir, qemu_config_path)?;
 
     Ok(LoadedQemuAppCaseFields {
         test_case,
@@ -160,8 +123,8 @@ fn load_qemu_app_case_fields(
     })
 }
 
-fn qemu_app_rootfs_preparation(
-    app: &StarryAppCase,
+pub(super) fn qemu_app_rootfs_preparation(
+    case_dir: &Path,
     qemu_config_path: &Path,
 ) -> anyhow::Result<RootfsPreparation> {
     let content = fs::read_to_string(qemu_config_path)
@@ -202,7 +165,7 @@ fn qemu_app_rootfs_preparation(
                 "app-owned rootfs builder `{}` must be relative to the app directory",
                 builder.display()
             );
-            let builder_path = app.case_dir.join(&builder);
+            let builder_path = case_dir.join(&builder);
             ensure!(
                 builder_path.is_file(),
                 "app-owned rootfs builder `{}` does not exist",
@@ -258,73 +221,6 @@ fn qemu_app_managed_rootfs_paths(
                 .transpose()
         })
         .collect()
-}
-
-pub(crate) fn resolve_qemu_config(
-    app: &StarryAppCase,
-    arch: Option<&str>,
-    explicit_qemu_config: Option<&Path>,
-) -> anyhow::Result<Option<PathBuf>> {
-    if let Some(path) = explicit_qemu_config {
-        return Ok(Some(resolve_case_relative_path(&app.case_dir, path)));
-    }
-
-    let arch = arch.unwrap_or(DEFAULT_STARRY_ARCH);
-    let path = app.case_dir.join(qemu_config_name(arch));
-    if path.is_file() {
-        return Ok(Some(path));
-    }
-
-    let variants = qemu_config_variants_for_arch(&app.case_dir, arch)?;
-    if !variants.is_empty() {
-        bail!(
-            "Starry app `{}` does not provide `{}`; pass --qemu-config to select one of: {}",
-            app.name,
-            qemu_config_name(arch),
-            format_paths(&variants)
-        );
-    }
-
-    let configs = collect_prefixed_toml_files(&app.case_dir, "qemu-")?;
-    if !configs.is_empty() {
-        bail!(
-            "Starry app `{}` does not provide `{}`; available QEMU configs: {}",
-            app.name,
-            qemu_config_name(arch),
-            format_paths(&configs)
-        );
-    }
-    Ok(None)
-}
-
-fn format_paths(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-pub(crate) fn qemu_app_supports_arch(app: &StarryAppCase, arch: &str) -> bool {
-    app.case_dir.join(qemu_config_name(arch)).is_file()
-        || !qemu_config_variants_for_arch(&app.case_dir, arch)
-            .unwrap_or_default()
-            .is_empty()
-}
-
-fn qemu_config_name(arch: &str) -> String {
-    format!("qemu-{arch}.toml")
-}
-
-fn qemu_config_variants_for_arch(case_dir: &Path, arch: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let prefix = format!("qemu-{arch}-");
-    collect_prefixed_toml_files(case_dir, &prefix)
-}
-
-fn arch_from_qemu_config_path(path: &Path) -> Option<&str> {
-    let stem = path.file_stem()?.to_str()?;
-    let rest = stem.strip_prefix("qemu-")?;
-    rest.split('-').next().filter(|arch| !arch.is_empty())
 }
 
 #[cfg(test)]

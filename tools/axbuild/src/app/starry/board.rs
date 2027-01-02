@@ -10,13 +10,11 @@ use ostool::{board::config::BoardRunConfig, run::ShellCheckStep, utils::replace_
 use super::{
     StarryAppBoardCase,
     board_assets::{GeneratedBoardUpload, normalize_session_relative_path},
-    build_config::{
-        collect_prefixed_toml_files, default_build_config_for_board_config,
-        discover_case_build_config,
-    },
-    discovery::{resolve_case_dir, resolve_case_relative_path, validate_case_name},
+    build_config::{load_selected_board_preset, load_selected_build_config},
+    discovery::{case_directory, owner_prepare_source},
+    preparation::BOARD_INIT,
 };
-use crate::support::fingerprint::sha256_hex;
+use crate::{app::catalog::AppEntry, support::fingerprint::sha256_hex};
 
 const STARRY_BENCHMARK_RUNNER_PATH: &str = "tg-bench/starry-runner.sh";
 const STARRY_BENCHMARK_TEMPLATE_PATH: &str = "tg-bench/starry-template.sh";
@@ -91,20 +89,15 @@ pub(crate) struct StarryBenchmarkPlan {
     pub(crate) generated_uploads: Vec<GeneratedBoardUpload>,
 }
 
-pub(crate) fn resolve_board_case(
+pub(super) fn resolve_board_entry(
     workspace_root: &Path,
-    case_name: &str,
-    explicit_board_config: Option<&Path>,
+    entry: &AppEntry,
 ) -> anyhow::Result<StarryAppBoardCase> {
-    let case_name = validate_case_name(case_name)?;
-    let case_dir = resolve_case_dir(workspace_root, case_name)?;
-
-    let init_path = case_dir.join("init.sh");
-    ensure!(
-        init_path.is_file(),
-        "Starry app case `{case_name}` is missing `{}`",
-        init_path.display()
-    );
+    let case_name = &entry.id;
+    let case_dir = case_directory(workspace_root, case_name);
+    let init_path = owner_prepare_source(entry, BOARD_INIT)
+        .context("Starry board plan has no init step")?
+        .to_path_buf();
     let init_cmd = fs::read_to_string(&init_path)
         .with_context(|| format!("failed to read {}", init_path.display()))?;
     let init_cmd = init_cmd.trim().to_string();
@@ -114,16 +107,11 @@ pub(crate) fn resolve_board_case(
         init_path.display()
     );
 
-    let board_config_path = match explicit_board_config {
-        Some(path) => resolve_explicit_board_config(&case_dir, path),
-        None => discover_case_board_config(&case_dir)?,
+    let board_config_path = entry.run.clone();
+    let (build_input, target) = match entry.build.as_deref() {
+        Some(path) => load_selected_build_config(workspace_root, path)?,
+        None => load_selected_board_preset(workspace_root, &board_config_path)?,
     };
-    let (build_input, target) =
-        match default_build_config_for_board_config(workspace_root, &case_dir, &board_config_path)?
-        {
-            Some((board_build_config, target)) => (board_build_config, target),
-            None => discover_case_build_config(workspace_root, &case_dir, None)?,
-        };
 
     Ok(StarryAppBoardCase {
         name: case_name.to_string(),
@@ -421,25 +409,6 @@ fn encode_printf_script(value: &str) -> String {
         }
     }
     encoded
-}
-
-fn discover_case_board_config(case_dir: &Path) -> anyhow::Result<PathBuf> {
-    let mut configs = collect_prefixed_toml_files(case_dir, "board-")?;
-    match configs.len() {
-        0 => bail!(
-            "Starry app case `{}` does not provide a board-<board>.toml config",
-            case_dir.display()
-        ),
-        1 => Ok(configs.remove(0)),
-        _ => bail!(
-            "Starry app case `{}` provides multiple board configs; pass --board-config",
-            case_dir.display()
-        ),
-    }
-}
-
-fn resolve_explicit_board_config(case_dir: &Path, path: &Path) -> PathBuf {
-    resolve_case_relative_path(case_dir, path)
 }
 
 #[cfg(test)]

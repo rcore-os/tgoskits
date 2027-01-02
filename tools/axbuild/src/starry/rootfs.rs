@@ -325,6 +325,22 @@ pub(crate) async fn ensure_qemu_rootfs_ready(
     .await
 }
 
+pub(crate) fn app_rootfs_network_needs_update(rootfs_img: &Path) -> anyhow::Result<bool> {
+    if !looks_like_ext_image(rootfs_img)? {
+        return Ok(false);
+    }
+    if let Some(original) = inject::read_text_file(rootfs_img, APK_REPOSITORIES_PATH)? {
+        let mirror = apk::apk_mirror_from_env()?;
+        if apk::rewrite_apk_repositories_content_with_mirror(&original, &mirror) != original {
+            return Ok(true);
+        }
+    }
+    Ok(
+        inject::read_text_file(rootfs_img, "/etc/resolv.conf")?.as_deref()
+            != Some(QEMU_SLIRP_RESOLV_CONF),
+    )
+}
+
 pub(crate) fn ensure_apk_region_in_rootfs(rootfs_img: &Path) -> anyhow::Result<()> {
     if !looks_like_ext_image(rootfs_img)? {
         return Ok(());
@@ -637,7 +653,7 @@ mod tests {
 
         use super::*;
         use crate::{
-            app::starry::{StarryAppCase, StarryAppKind, prepare_qemu_app_case},
+            app::starry::{StarryAppCase, prepare_qemu_app_case},
             support::{download::test_support, fingerprint::sha256_hex},
         };
 
@@ -762,13 +778,22 @@ url = "https://example.invalid/fixture.tar.gz"
             name: &str,
             prebuild_path: Option<PathBuf>,
         ) -> StarryAppCase {
+            let case_dir = root.join("apps/starry").join(name);
+            fs::create_dir_all(&case_dir).unwrap();
+            fs::write(
+                case_dir.join("qemu-x86_64.toml"),
+                "args = []\nuefi = true\nto_bin = true\nfail_regex = []\n",
+            )
+            .unwrap();
+            let prebuild_path = prebuild_path.map(|source| {
+                let local = case_dir.join("prebuild.sh");
+                fs::copy(source, &local).unwrap();
+                local
+            });
             StarryAppCase {
                 name: name.to_string(),
-                kind: StarryAppKind::Qemu,
-                case_dir: root.to_owned(),
+                case_dir,
                 prebuild_path,
-                requires: Vec::new(),
-                benchmark: false,
             }
         }
 
@@ -1041,10 +1066,9 @@ exec debugfs "$@"
             };
             for prebuild_path in [None, Some(prebuild)] {
                 let app = default_qemu_app_case(root, "fixture", prebuild_path);
-                let case =
-                    prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
-                        .await
-                        .unwrap();
+                let case = prepare_qemu_app_case(root, &root.join("target"), &app, "x86_64")
+                    .await
+                    .unwrap();
                 assert_ne!(case.rootfs_path, root.join(IMAGE));
                 assert_eq!(
                     inject::read_text_file(&case.rootfs_path, APK_REPOSITORIES_PATH)
@@ -1121,10 +1145,9 @@ exec debugfs "$@"
             let assets_var = env::var_os(CHILD_PREBUILT_DIR).unwrap();
             let assets = Path::new(&assets_var);
             let app = default_qemu_app_case(root, "clean-prebuilt", None);
-            let case =
-                prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
-                    .await
-                    .unwrap();
+            let case = prepare_qemu_app_case(root, &root.join("target"), &app, "x86_64")
+                .await
+                .unwrap();
             let published = root.join("cache").join(IMAGE);
             assert!(published.is_file());
             assert_ne!(
@@ -1199,10 +1222,9 @@ exec debugfs "$@"
             // No OpenRC asset fixtures on purpose: the rejection must happen
             // before the first offline write, so reaching one would surface a
             // different error and fail the assertion below.
-            let error =
-                prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
-                    .await
-                    .unwrap_err();
+            let error = prepare_qemu_app_case(root, &root.join("target"), &app, "x86_64")
+                .await
+                .unwrap_err();
             let message = format!("{error:#}");
             assert_recovery_rejection(&message, &root.join(IMAGE), root, &app.name);
         }
@@ -1272,10 +1294,9 @@ exec debugfs "$@"
             let archive_sha256 = env::var(CHILD_ARCHIVE_SHA256).unwrap();
             write_extracted_registry_config(root, IMAGE, &archive_sha256);
             let app = default_qemu_app_case(root, "extracted-recovery", None);
-            let error =
-                prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
-                    .await
-                    .unwrap_err();
+            let error = prepare_qemu_app_case(root, &root.join("target"), &app, "x86_64")
+                .await
+                .unwrap_err();
             let message = format!("{error:#}");
             assert_recovery_rejection(&message, &root.join("fixture.tar.gz"), root, &app.name);
         }
@@ -1353,10 +1374,9 @@ exec debugfs "$@"
             let app = default_qemu_app_case(root, "prebuilt-recovery", None);
             // No OpenRC asset files on purpose: rejection must precede any
             // offline write rather than failing later on missing OpenRC assets.
-            let error =
-                prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
-                    .await
-                    .unwrap_err();
+            let error = prepare_qemu_app_case(root, &root.join("target"), &app, "x86_64")
+                .await
+                .unwrap_err();
             let message = format!("{error:#}");
             assert_recovery_rejection(&message, &assets.join(IMAGE), root, &app.name);
         }
