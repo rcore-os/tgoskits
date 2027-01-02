@@ -39,7 +39,16 @@ use core::mem::size_of;
 /// Completes the handoff by retiring validated ranges into the allocator.
 pub use memory::complete_boot_takeover;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub use trampoline::Trampoline;
+pub use trampoline::{RelocateTrampoline, Trampoline};
+
+/// Indirection list flag: entry holds the next destination physical page address.
+pub const IND_DESTINATION: u64 = 1 << 0;
+/// Indirection list flag: entry holds the physical address of the next descriptor page.
+pub const IND_INDIRECTION: u64 = 1 << 1;
+/// Indirection list flag: terminates the relocation descriptor stream.
+pub const IND_DONE: u64 = 1 << 2;
+/// Indirection list flag: entry holds a source physical page address to copy to the current destination.
+pub const IND_SOURCE: u64 = 1 << 3;
 
 pub use crate::handoff::{MAX_CMDLINE, memory::memory_kind as map_kind};
 use crate::{

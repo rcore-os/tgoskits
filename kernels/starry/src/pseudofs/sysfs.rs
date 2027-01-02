@@ -47,7 +47,7 @@ mod network;
 mod uevent;
 
 use super::static_dir::{StaticDir, StaticEntry, make_entry, mode};
-#[cfg(any(feature = "graphics", feature = "input"))]
+#[cfg(any(feature = "graphics", feature = "input", starry_kexec))]
 use crate::pseudofs::SimpleSymlink;
 use crate::pseudofs::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile,
@@ -76,7 +76,7 @@ fn sysfs_file(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<SimpleFile> {
     file
 }
 
-#[cfg(any(feature = "graphics", feature = "input"))]
+#[cfg(any(feature = "graphics", feature = "input", starry_kexec))]
 fn sysfs_link(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<SimpleSymlink> {
     let link = SimpleSymlink::new(fs, target);
     link.update_metadata(MetadataUpdate {
@@ -204,6 +204,19 @@ fn builder(fs: Arc<SimpleFs>, view: NetNamespaceView) -> DirMaker {
             "debug",
             SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
         );
+        #[cfg(starry_kexec)]
+        {
+            let mut kexec_dir = DirSchema::new();
+            kexec_dir.add("loaded", sysfs_kexec_loaded_file(fs.clone()));
+            kernel.add(
+                "kexec",
+                SimpleDir::new_maker(fs.clone(), Arc::new(kexec_dir)),
+            );
+            kernel.add(
+                "kexec_loaded",
+                sysfs_link(fs.clone(), || Ok("kexec/loaded")),
+            );
+        }
         SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
     });
     // `/sys/fs/cgroup` is the mount point systemd lays its cgroup hierarchy on
@@ -269,6 +282,46 @@ fn sysfs_fdt_file(fs: Arc<SimpleFs>, bytes: &'static [u8]) -> Arc<SpecialFsFile<
     let file = SpecialFsFile::new_regular_with_perm(fs, SysfsFdtFile { bytes }, mode(0o400));
     file.set_fixed_size(bytes.len() as u64);
     file
+}
+
+#[cfg(starry_kexec)]
+struct SysfsKexecLoadedFile;
+
+#[cfg(starry_kexec)]
+impl DirectRwFsFileOps for SysfsKexecLoadedFile {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        // Match Linux kernfs_fop_open(): opening a read-only sysfs attribute
+        // for writing fails with EACCES even for CAP_DAC_OVERRIDE.
+        if access.contains(OpenAccess::WRITE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(None)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let content: &[u8] = if crate::kexec::is_loaded() {
+            b"1\n"
+        } else {
+            b"0\n"
+        };
+        if offset >= content.len() as u64 {
+            return Ok(0);
+        }
+        let remaining = &content[offset as usize..];
+        let read = remaining.len().min(buf.len());
+        buf[..read].copy_from_slice(&remaining[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::PermissionDenied)
+    }
+}
+
+#[cfg(starry_kexec)]
+fn sysfs_kexec_loaded_file(fs: Arc<SimpleFs>) -> Arc<SpecialFsFile<SysfsKexecLoadedFile>> {
+    // Match Linux kernel/kexec_core.c __ATTR_RO(loaded): mode 0444, root:root.
+    SpecialFsFile::new_regular_with_perm(fs, SysfsKexecLoadedFile, mode(0o444))
 }
 
 fn dev_directory(fs: Arc<SimpleFs>, block: DirMaker) -> DirMaker {

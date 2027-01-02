@@ -1,0 +1,40 @@
+qemu_preflight = ["python3", "-I", "tests/system/starry/qemu/verify_host.py"]
+args = [
+    "-no-user-config", "-nodefaults",
+    "-machine", "virt,aia=none,acpi=off",
+    "-accel", "tcg",
+    "-cpu", "rv64",
+    "-smp", "cpus=1,maxcpus=1",
+    "-m", "512M",
+    "-display", "none",
+    "-monitor", "none",
+    "-serial", "stdio",
+    "-nic", "none",
+    "-no-reboot",
+    "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-bios", "@firmware@",
+]
+uefi = false
+to_bin = true
+cmdline = "root=/dev/nvme0n1 rw kexec console=ttyS0 starry.test.kexec_load=cold init=/usr/bin/kexec-load-boot"
+fail_regex = ['KEXEC_LOAD_BOOT_FAILED:', 'runtime_handoff_failed:', 'rsext4 event: Recovery\(Required\)', '(?i)panic', '(?m)^lockdep fatal violation\s*$']
+timeout = 300
+
+[[shell_check_steps]]
+success_regex = ['(?m)^KEXEC_LOAD_SWITCH_1\r*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^runtime_handoff_devices_stopped\r*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^RISC-V64 SBI kernel entry\.\r*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^log_level = debug\r*$']
+
+[[shell_check_steps]]
+success_regex = ['rsext4 event: Mount\(Succeeded\)']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^KEXEC_LOAD_BOOT_OK\r*$']

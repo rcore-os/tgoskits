@@ -1,19 +1,31 @@
-//! Linux file-based kexec over the Someboot hot-entry protocol.
+//! Linux `kexec_file_load(2)` and `kexec_load(2)` support.
 //!
 //! Only the calling init can commit. An unsuccessful load or handoff preparation
 //! leaves the published image intact. A committed handoff never returns.
 
+#[cfg(starry_kexec)]
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+#[cfg(starry_kexec)]
+use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(starry_kexec)]
 use ax_fs_ng::vfs::ExecutableFile;
+#[cfg(starry_kexec)]
 use ax_io::Read;
+#[cfg(starry_kexec)]
 use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_WRONLY};
+#[cfg(starry_kexec)]
 use someboot::{
     kernel_image::{Architecture, ImageError, ImageReader, probe_layout},
     kexec::{self, KexecBootInfo},
 };
 
-use self::handoff::{KexecImage, KexecPages};
+#[cfg(starry_kexec)]
+use self::{
+    handoff::{KexecImage, KexecPages},
+    load::{RawKexecImage, check_load_args, copy_segments_from_user},
+};
+#[cfg(starry_kexec)]
 use crate::{
     Errno, StarryError, StarryResult,
     file::{File, get_file_like},
@@ -22,36 +34,113 @@ use crate::{
     task::UserTaskRef,
 };
 
+#[cfg(starry_kexec)]
 mod handoff;
+#[cfg(starry_kexec)]
+mod load;
+mod plan;
 
+#[cfg(starry_kexec)]
+pub(crate) use self::plan::parse_load_disabled_write;
+
+#[cfg(starry_kexec)]
 const KEXEC_FILE_UNLOAD: u64 = 0x1;
+#[cfg(starry_kexec)]
 const KEXEC_FILE_ON_CRASH: u64 = 0x2;
+#[cfg(starry_kexec)]
 const KEXEC_FILE_NO_INITRAMFS: u64 = 0x4;
+#[cfg(starry_kexec)]
 const KEXEC_FILE_DEBUG: u64 = 0x8;
+#[cfg(starry_kexec)]
 const KEXEC_FILE_NO_CMA: u64 = 0x10;
+#[cfg(starry_kexec)]
 const KEXEC_FILE_FORCE_DTB: u64 = 0x20;
+#[cfg(starry_kexec)]
 const UNSUPPORTED_FLAGS: u64 =
     KEXEC_FILE_ON_CRASH | KEXEC_FILE_DEBUG | KEXEC_FILE_NO_CMA | KEXEC_FILE_FORCE_DTB;
+#[cfg(starry_kexec)]
 const KNOWN_FLAGS: u64 = KEXEC_FILE_UNLOAD | KEXEC_FILE_NO_INITRAMFS | UNSUPPORTED_FLAGS;
+#[cfg(starry_kexec)]
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(starry_kexec, target_arch = "aarch64"))]
 const ARCH: Architecture = Architecture::Aarch64;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(starry_kexec, target_arch = "riscv64"))]
 const ARCH: Architecture = Architecture::Riscv64;
+
+#[cfg(starry_kexec)]
+static LOADED: AtomicBool = AtomicBool::new(false);
+#[cfg(starry_kexec)]
+static LOAD_DISABLED: AtomicBool = AtomicBool::new(false);
 
 // All users are in task context and use try_lock, never a waiting acquisition.
 // An image transaction can sleep on VFS or user faults, but never with IRQs off.
+#[cfg(starry_kexec)]
 static SLOT: Mutex<ImageSlot> = Mutex::new(ImageSlot {
     ready: None,
     external_code: false,
 });
 
+#[cfg(starry_kexec)]
+enum LoadedImage {
+    HotEntry(Box<KexecImage>),
+    RawSegments(Box<RawKexecImage>),
+}
+
+#[cfg(starry_kexec)]
+impl LoadedImage {
+    fn commit(&mut self) -> StarryResult<isize> {
+        match self {
+            Self::HotEntry(image) => image.commit(),
+            Self::RawSegments(image) => image.commit(),
+        }
+    }
+}
+
+#[cfg(starry_kexec)]
 struct ImageSlot {
-    ready: Option<Box<KexecImage>>,
+    ready: Option<LoadedImage>,
     external_code: bool,
 }
 
+#[cfg(starry_kexec)]
+impl ImageSlot {
+    fn publish(&mut self, image: LoadedImage) {
+        self.ready = Some(image);
+        LOADED.store(true, Ordering::Release);
+    }
+
+    fn clear(&mut self) {
+        self.ready = None;
+        LOADED.store(false, Ordering::Release);
+    }
+}
+
+/// Returns whether a kexec image is currently loaded in the default slot.
+#[cfg(starry_kexec)]
+pub(crate) fn is_loaded() -> bool {
+    LOADED.load(Ordering::Acquire)
+}
+
+/// Returns whether `/proc/sys/kernel/kexec_load_disabled` has been latched.
+#[cfg(starry_kexec)]
+pub(crate) fn is_load_disabled() -> bool {
+    LOAD_DISABLED.load(Ordering::Acquire)
+}
+
+/// Permanently disables subsequent `kexec_load(2)` and `kexec_file_load(2)` calls.
+#[cfg(starry_kexec)]
+pub(crate) fn disable_load() {
+    LOAD_DISABLED.store(true, Ordering::Release);
+}
+
+#[cfg(starry_kexec)]
+fn load_permitted(current: &UserTaskRef) -> bool {
+    // Credential::has_cap requires membership in the initial user namespace.
+    current.as_thread().cred().has_cap_sys_boot() && !is_load_disabled()
+}
+
+#[cfg(starry_kexec)]
 fn check_admission(external_code: bool) -> StarryResult<()> {
     // A hot boot already carries proof of opt-in, even with an empty cmdline.
     let enabled = kexec::active()
@@ -65,6 +154,7 @@ fn check_admission(external_code: bool) -> StarryResult<()> {
 
 /// Module init can install untracked producers even when it returns an error.
 /// Serialize its first activation with image transactions, before running code.
+#[cfg(starry_kexec)]
 pub(crate) fn admit_module_activation() -> StarryResult<()> {
     SLOT.try_lock()
         .ok_or(StarryError::ResourceBusy)?
@@ -72,6 +162,32 @@ pub(crate) fn admit_module_activation() -> StarryResult<()> {
     Ok(())
 }
 
+#[cfg(starry_kexec)]
+pub(crate) fn sys_kexec_load(
+    current: &UserTaskRef,
+    entry: u64,
+    nr_segments: usize,
+    segments_ptr: *const u8,
+    flags: u64,
+) -> StarryResult<isize> {
+    if !load_permitted(current) {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    check_load_args(nr_segments, flags)?;
+    let segments = copy_segments_from_user(current, nr_segments, segments_ptr)?;
+    let mut slot = SLOT.try_lock().ok_or(StarryError::ResourceBusy)?;
+    if segments.is_empty() {
+        slot.clear();
+        return Ok(0);
+    }
+    check_admission(slot.external_code)?;
+    let candidate = RawKexecImage::prepare(current, entry, &segments)?;
+    let boxed = Box::try_new(candidate).map_err(|_| StarryError::NoMemory)?;
+    slot.publish(LoadedImage::RawSegments(boxed));
+    Ok(0)
+}
+
+#[cfg(starry_kexec)]
 pub(crate) fn sys_kexec_file_load(
     current: &UserTaskRef,
     kernel_fd: i32,
@@ -80,8 +196,7 @@ pub(crate) fn sys_kexec_file_load(
     cmdline_ptr: *const u8,
     flags: u64,
 ) -> StarryResult<isize> {
-    // Credential::has_cap requires membership in the initial user namespace.
-    if !current.as_thread().cred().has_cap_sys_boot() {
+    if !load_permitted(current) {
         return Err(StarryError::OperationNotPermitted);
     }
     if flags & !KNOWN_FLAGS != 0 {
@@ -92,7 +207,7 @@ pub(crate) fn sys_kexec_file_load(
     }
     let mut slot = SLOT.try_lock().ok_or(StarryError::ResourceBusy)?;
     if flags & KEXEC_FILE_UNLOAD != 0 {
-        slot.ready = None;
+        slot.clear();
         return Ok(0);
     }
     check_admission(slot.external_code)?;
@@ -126,11 +241,13 @@ pub(crate) fn sys_kexec_file_load(
     record.rela =
         someboot::boot_resources::PhysicalRange::new(placement.rela_start, placement.rela_len);
     let candidate = KexecImage::prepare(record, pages, initrd)?;
-    slot.ready = Some(Box::try_new(candidate).map_err(|_| StarryError::NoMemory)?);
+    let boxed = Box::try_new(candidate).map_err(|_| StarryError::NoMemory)?;
+    slot.publish(LoadedImage::HotEntry(boxed));
     Ok(0)
 }
 
 /// Called after `reboot` has checked namespace authority and both magic values.
+#[cfg(starry_kexec)]
 pub(crate) fn sys_reboot_kexec(current: &UserTaskRef) -> StarryResult<isize> {
     let namespace = current.as_thread().active_pid_namespace();
     if !namespace.is_initial() {
@@ -152,12 +269,14 @@ pub(crate) fn sys_reboot_kexec(current: &UserTaskRef) -> StarryResult<isize> {
 }
 
 /// The executable lease stabilizes the source through the last segment read.
+#[cfg(starry_kexec)]
 struct VfsReader {
     file: Arc<File>,
     size: u64,
     _lease: ExecutableFile,
 }
 
+#[cfg(starry_kexec)]
 impl VfsReader {
     fn open(fd: i32) -> StarryResult<Self> {
         let handle = get_file_like(fd)?;
@@ -186,6 +305,7 @@ impl VfsReader {
     }
 }
 
+#[cfg(starry_kexec)]
 impl ImageReader for VfsReader {
     type Error = StarryError;
 
@@ -206,6 +326,7 @@ impl ImageReader for VfsReader {
     }
 }
 
+#[cfg(starry_kexec)]
 fn image_error(error: ImageError<StarryError>) -> StarryError {
     match error {
         ImageError::Read(error) => error,
@@ -214,6 +335,7 @@ fn image_error(error: ImageError<StarryError>) -> StarryError {
     }
 }
 
+#[cfg(starry_kexec)]
 fn read_initrd<R: ImageReader>(reader: &R, pages: &mut [u8]) -> Result<(), ImageError<R::Error>> {
     let (payload, tail) = pages
         .split_at_mut_checked(reader.file_size() as usize)
@@ -223,6 +345,7 @@ fn read_initrd<R: ImageReader>(reader: &R, pages: &mut [u8]) -> Result<(), Image
     Ok(())
 }
 
+#[cfg(starry_kexec)]
 fn read_cmdline(
     current: &UserTaskRef,
     len: usize,
@@ -249,7 +372,7 @@ fn read_cmdline(
         .map_err(|_| StarryError::InvalidInput)
 }
 
-#[cfg(all(test, axtest))]
+#[cfg(all(starry_kexec, test, axtest))]
 mod tests {
     use super::*;
 

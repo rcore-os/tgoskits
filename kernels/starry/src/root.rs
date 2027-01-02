@@ -36,7 +36,7 @@ mod ebpf;
 mod error;
 mod file;
 mod ipc;
-#[cfg(starry_kexec)]
+#[cfg(any(starry_kexec, test))]
 mod kexec;
 mod kmod;
 pub mod kprobe;

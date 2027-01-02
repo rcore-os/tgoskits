@@ -88,13 +88,13 @@ cargo xtask starry test qemu --arch x86_64
 
 ### 2.4 内核热切换（实验）
 
-`axplat-dyn-starry` 的 `kexec` 功能在 AArch64 和 RISC-V64 上启用 `kexec_file_load(2)` 和 `reboot(LINUX_REBOOT_CMD_KEXEC)`。冷启动命令行还需包含 `kexec`。仅支持设备树直启、单处理器、单 NVMe 根盘且无额外端点或热插拔的 QEMU `virt`，AArch64 须关闭 ITS。目标是带版本化 `Someboot` 热入口声明的 ELF64 `ET_DYN`，不支持旧原型的私有声明、Linux `Image`、签名验证、kdump 或传统 `kexec_load(2)`。
+`axplat-dyn-starry` 的 `kexec` 功能在 AArch64 和 RISC-V64 上启用 `kexec_file_load(2)`、`kexec_load(2)`、`reboot(LINUX_REBOOT_CMD_KEXEC)`，以及 `/sys/kernel/kexec/loaded`（与兼容符号链接 `/sys/kernel/kexec_loaded`）和 `/proc/sys/kernel/kexec_load_disabled`。冷启动命令行还需包含 `kexec`。仅支持设备树直启、单处理器、单 NVMe 根盘且无额外端点或热插拔的 QEMU `virt`，AArch64 须关闭 ITS。`kexec_file_load(2)` 接受带版本化 `Someboot` 热入口声明的 ELF64 `ET_DYN`；`kexec_load(2)` 按 Linux 物理段协议接受用户态准备的段数组并在关 MMU 跳板中完成无冲突搬运与冷入口交接（支持与 `/proc/iomem`、`/sys/firmware/fdt` 配合装载标准 `Image` 与修补后的 DTB）。不支持签名验证、kdump 或 `KEXEC_PRESERVE_CONTEXT`。
 
-装载和卸载要求初始用户命名空间中的 `CAP_SYS_BOOT`。`kexec::sys_kexec_file_load` 先识别目标，再检查归档和命令行，最后校验重定位并替换镜像。失败时原镜像仍可用。内核模块一旦开始执行初始化代码，本次启动不再允许装载或切换，但仍可卸载镜像。
+装载和卸载要求初始用户命名空间中的 `CAP_SYS_BOOT`，且未通过向 `/proc/sys/kernel/kexec_load_disabled` 写入 `1` 永久锁死。`kexec::sys_kexec_file_load` 先识别目标，再检查归档和命令行，最后校验重定位并替换镜像；`kexec::sys_kexec_load` 按 Linux 检查顺序校验标志、体系结构掩码、物理内存边界、段重叠、总容量上限（半数内存）以及 RISC-V64 FDT 段。两种路径失败时原镜像均保持不变，`/sys/kernel/kexec_loaded` 实时反映默认镜像槽是否已装载。内核模块一旦开始执行初始化代码，本次启动不再允许装载或切换，但仍可卸载镜像。
 
-切换前调用方应执行 `sync()`。只有初始 PID 命名空间的 init 独占任务槽时才能发起切换；仍有其他任务时返回 `EBUSY`。`KexecImage::commit` 在可回退阶段预留挂载并封存交接记录；提交后先关闭文件系统，再排空设备。停运失败时记录 `runtime_handoff_failed` 并复位，不能返回旧用户态。普通关机和重启的同步约定不变。
+切换前调用方应执行 `sync()`。只有初始 PID 命名空间的 init 独占任务槽时才能发起切换；仍有其他任务时返回 `EBUSY`。`kexec_file_load(2)` 经 `KexecImage::commit` 封存交接记录并进入热入口；`kexec_load(2)` 经 `RawKexecImage::commit` 在设备停运后通过 `RelocateTrampoline` 关 MMU 搬运所有页并跳转到目标入口。停运失败时记录 `runtime_handoff_failed` 并复位，不能返回旧用户态。普通关机和重启的同步约定不变。
 
-按[测试指南](../../tests/system/starry/GUIDE.md)运行 `kexec-abi`、`kexec-unsupported`、`kexec-its` 和 `kexec-two-hop`。只有最后一项会在同一 QEMU 进程内连续启动两个目标内核。
+按[测试指南](../../tests/system/starry/GUIDE.md)运行 `kexec-abi`、`kexec-unsupported`、`kexec-its`、`kexec-two-hop` 和 `kexec-load-boot`。`kexec-two-hop` 在同一 QEMU 进程内连续执行两次 `kexec_file_load` 热切换，`kexec-load-boot` 通过 `/proc/iomem`、`/sys/firmware/fdt` 和 `kexec_load(2)` 完成原始 `Image` 搬运与启动。
 
 ## 3. 文档
 
