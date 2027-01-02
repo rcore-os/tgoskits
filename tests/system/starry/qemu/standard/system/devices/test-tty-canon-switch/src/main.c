@@ -677,6 +677,280 @@ static void test_tcsaflush_discards_line_buf_and_vmin_zero(void)
     close_pty(&pty);
 }
 
+/*
+ * Subtest 7: INLCR translates NL -> CR in both non-canonical and canonical
+ * modes, mutually exclusive with ICRNL/IGNCR (matching Linux n_tty).
+ */
+static void test_inlcr_input_translation(void)
+{
+    struct pty_pair pty = {.master = -1, .slave = -1};
+    struct termios term;
+    char actual[32] = {0};
+
+    if (open_pty(&pty) != 0 || tcgetattr(pty.slave, &term) != 0) {
+        fail("subtest7: setup pty");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 7a. Non-canonical INLCR alone: "a\nb\rc" -> "a\rb\rc" */
+    term.c_iflag = INLCR;
+    term.c_oflag = 0;
+    term.c_lflag = 0;
+    term.c_cc[VMIN] = 1;
+    term.c_cc[VTIME] = 0;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "a\nb\rc", 5) != 0
+        || read_exact(pty.slave, actual, 5, 1000) != 0
+        || memcmp(actual, "a\rb\rc", 5) != 0) {
+        fail("subtest7: non-canonical INLCR translation");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 7b. Non-canonical INLCR | ICRNL swaps CR <-> NL without double-mapping */
+    term.c_iflag = INLCR | ICRNL;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "\r\n", 2) != 0
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "\n\r", 2) != 0) {
+        fail("subtest7: non-canonical INLCR|ICRNL swap");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 7c. Non-canonical INLCR | IGNCR drops CR and translates NL -> CR */
+    term.c_iflag = INLCR | IGNCR;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "\r\n", 2) != 0
+        || read_exact(pty.slave, actual, 1, 1000) != 0
+        || actual[0] != '\r') {
+        fail("subtest7: non-canonical INLCR|IGNCR");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 7d. Canonical INLCR | ICRNL: NL -> CR stays buffered; CR -> NL commits line */
+    term.c_iflag = INLCR | ICRNL;
+    term.c_lflag = ICANON;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "a\nb", 3) != 0) {
+        fail("subtest7: canonical INLCR|ICRNL write prefix");
+        close_pty(&pty);
+        return;
+    }
+    sleep_us(20000);
+    if (wait_readable(pty.slave, 0)) {
+        fail("subtest7: translated CR should not terminate canonical line");
+        close_pty(&pty);
+        return;
+    }
+    if (write_all(pty.master, "\r", 1) != 0
+        || read_exact(pty.slave, actual, 4, 1000) != 0
+        || memcmp(actual, "a\rb\n", 4) != 0) {
+        fail("subtest7: canonical INLCR|ICRNL did not preserve CR and commit on translated NL");
+    }
+
+    close_pty(&pty);
+}
+
+/*
+ * Subtest 8: Canonical VKILL clears the line buffer regardless of ECHOK;
+ * ECHOK only appends a newline to the echoed VKILL character when ECHO is set.
+ */
+static void test_vkill_independent_of_echok(void)
+{
+    struct pty_pair pty = {.master = -1, .slave = -1};
+    struct termios term;
+    char actual[32] = {0};
+    char echoed[32] = {0};
+
+    if (open_pty(&pty) != 0 || tcgetattr(pty.slave, &term) != 0) {
+        fail("subtest8: setup pty");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 8a. VKILL clears line even when both ECHO and ECHOK are cleared */
+    term.c_iflag = 0;
+    term.c_oflag = 0;
+    term.c_lflag = ICANON;
+    term.c_cc[VKILL] = 0x15;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "abc\x15xyz\n", 8) != 0
+        || read_exact(pty.slave, actual, 4, 1000) != 0
+        || memcmp(actual, "xyz\n", 4) != 0) {
+        fail("subtest8: VKILL did not clear canonical line without ECHOK");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 8b. ECHO | ECHOCTL without ECHOK echoes ^U without trailing newline */
+    term.c_oflag = 0;
+    term.c_lflag = ICANON | ECHO | ECHOCTL;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0) {
+        fail("subtest8: tcsetattr ECHO !ECHOK");
+        close_pty(&pty);
+        return;
+    }
+    drain_nonblocking(pty.master);
+    if (write(pty.master, "ab\x15z\n", 5) != 5
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "z\n", 2) != 0
+        || read_exact(pty.master, echoed, 6, 1000) != 0
+        || memcmp(echoed, "ab^Uz\n", 6) != 0) {
+        fail("subtest8: ECHO !ECHOK slave output or echo mismatch");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 8c. ECHO | ECHOK | ECHOCTL with OPOST|ONLCR appends CRLF after ^U */
+    term.c_oflag = OPOST | ONLCR;
+    term.c_lflag = ICANON | ECHO | ECHOK | ECHOCTL;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0) {
+        fail("subtest8: tcsetattr ECHO|ECHOK");
+        close_pty(&pty);
+        return;
+    }
+    drain_nonblocking(pty.master);
+    if (write(pty.master, "ab\x15z\n", 5) != 5
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "z\n", 2) != 0
+        || read_exact(pty.master, echoed, 9, 1000) != 0
+        || memcmp(echoed, "ab^U\r\nz\r\n", 9) != 0) {
+        fail("subtest8: ECHO|ECHOK slave output or echo mismatch");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 8d. Empty canonical line produces no echo for VKILL or VERASE */
+    term.c_cc[VERASE] = 0x7f;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0) {
+        fail("subtest8: tcsetattr empty-line echo check");
+        close_pty(&pty);
+        return;
+    }
+    drain_nonblocking(pty.master);
+    if (write(pty.master, "\x15\x7fz\n", 4) != 4
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "z\n", 2) != 0
+        || read_exact(pty.master, echoed, 3, 1000) != 0
+        || memcmp(echoed, "z\r\n", 3) != 0) {
+        fail("subtest8: empty-line VKILL/VERASE echoed unexpected bytes");
+        close_pty(&pty);
+        return;
+    }
+    drain_nonblocking(pty.master);
+    if (write(pty.master, "ab\x15\x15z\n", 6) != 6
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "z\n", 2) != 0
+        || read_exact(pty.master, echoed, 9, 1000) != 0
+        || memcmp(echoed, "ab^U\r\nz\r\n", 9) != 0) {
+        fail("subtest8: repeated VKILL on emptied line echoed unexpected bytes");
+        close_pty(&pty);
+        return;
+    }
+
+    /* 8e. Default ECHO|ECHOE|ECHOK|ECHOKE|ECHOCTL visually erases line without CRLF */
+    term.c_oflag = OPOST | ONLCR;
+    term.c_lflag = ICANON | ECHO | ECHOE | ECHOK | ECHOKE | ECHOCTL;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0) {
+        fail("subtest8: tcsetattr default ECHOE|ECHOK|ECHOKE");
+        close_pty(&pty);
+        return;
+    }
+    drain_nonblocking(pty.master);
+    if (write(pty.master, "ab\x15z\n", 5) != 5
+        || read_exact(pty.slave, actual, 2, 1000) != 0
+        || memcmp(actual, "z\n", 2) != 0
+        || read_exact(pty.master, echoed, 11, 1000) != 0
+        || memcmp(echoed, "ab\x08 \x08\x08 \x08z\r\n", 11) != 0) {
+        fail("subtest8: ECHOE|ECHOK|ECHOKE visual erase mismatch");
+    }
+
+    close_pty(&pty);
+}
+
+/*
+ * Subtest 9: Control characters set to _POSIX_VDISABLE (0) must not match
+ * NUL bytes in canonical mode; NUL bytes stay buffered until real EOL.
+ */
+static void test_posix_vdisable_nul_bytes(void)
+{
+    struct pty_pair pty = {.master = -1, .slave = -1};
+    struct termios term;
+    char actual[16] = {0};
+
+    if (open_pty(&pty) != 0 || tcgetattr(pty.slave, &term) != 0) {
+        fail("subtest9: setup pty");
+        close_pty(&pty);
+        return;
+    }
+
+    term.c_iflag = 0;
+    term.c_oflag = 0;
+    term.c_lflag = ICANON | ISIG;
+    term.c_cc[VEOL] = 0;
+    term.c_cc[VEOL2] = 0;
+    term.c_cc[VKILL] = 0;
+    term.c_cc[VERASE] = 0;
+    term.c_cc[VEOF] = 0;
+    term.c_cc[VINTR] = 0;
+    term.c_cc[VQUIT] = 0;
+    term.c_cc[VSUSP] = 0;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "a\0b", 3) != 0) {
+        fail("subtest9: setup and write NUL prefix");
+        close_pty(&pty);
+        return;
+    }
+
+    sleep_us(20000);
+    if (wait_readable(pty.slave, 0)) {
+        fail("subtest9: NUL byte triggered disabled VEOL/VEOF prematurely");
+        close_pty(&pty);
+        return;
+    }
+    if (write_all(pty.master, "\n", 1) != 0
+        || read_exact(pty.slave, actual, 4, 1000) != 0
+        || memcmp(actual, "a\0b\n", 4) != 0) {
+        fail("subtest9: canonical line did not preserve NUL byte");
+        close_pty(&pty);
+        return;
+    }
+
+    /*
+     * 9b. Default IXON|IEXTEN special characters (VSTOP/VSTART/VWERASE) must be
+     * consumed rather than leaked into canonical read(), while clearing IXON
+     * and IEXTEN delivers those same bytes verbatim.
+     */
+    term.c_iflag = ICRNL | IXON;
+    term.c_oflag = 0;
+    term.c_lflag = ICANON | IEXTEN;
+    term.c_cc[VSTART] = 0x11;
+    term.c_cc[VSTOP] = 0x13;
+    term.c_cc[VWERASE] = 0x17;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "\x13\x11\x17""a\x13\x11""b\n", 8) != 0
+        || read_exact(pty.slave, actual, 3, 1000) != 0
+        || memcmp(actual, "ab\n", 3) != 0) {
+        fail("subtest9: IXON/IEXTEN special chars leaked into canonical read");
+        close_pty(&pty);
+        return;
+    }
+
+    term.c_iflag = ICRNL;
+    term.c_lflag = ICANON;
+    if (tcsetattr(pty.slave, TCSANOW, &term) != 0
+        || write_all(pty.master, "a\x13\x11\x17""b\n", 6) != 0
+        || read_exact(pty.slave, actual, 6, 1000) != 0
+        || memcmp(actual, "a\x13\x11\x17""b\n", 6) != 0) {
+        fail("subtest9: disabling IXON/IEXTEN did not preserve control bytes");
+    }
+
+    close_pty(&pty);
+}
+
 int main(void)
 {
     test_canon_to_noncanon_immediate_flush();
@@ -685,6 +959,9 @@ int main(void)
     test_vmin_lowering_wakes_blocked_poll();
     test_canon_switch_tcsadrain_wakes_blocked_reader();
     test_tcsaflush_discards_line_buf_and_vmin_zero();
+    test_inlcr_input_translation();
+    test_vkill_independent_of_echok();
+    test_posix_vdisable_nul_bytes();
 
     if (failures != 0) {
         fprintf(stderr, "test-tty-canon-switch: %d failure(s)\n", failures);
