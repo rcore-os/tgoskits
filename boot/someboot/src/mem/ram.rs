@@ -58,8 +58,8 @@ pub(crate) fn is_boot_ram(entry: &MemoryDescriptor) -> bool {
         )
 }
 
-pub(crate) fn select_boot_allocations<'a>(
-    map: impl IntoIterator<Item = &'a MemoryDescriptor>,
+pub(crate) fn select_boot_allocations<D: core::borrow::Borrow<MemoryDescriptor>>(
+    map: impl IntoIterator<Item = D>,
     excluded: &super::NoMapRegions,
     fdt: Option<Layout>,
     cpus: BootCpuLayout,
@@ -69,8 +69,9 @@ pub(crate) fn select_boot_allocations<'a>(
     let mut failure = super::NoMapError::Capacity;
     for candidate in map
         .into_iter()
-        .filter(|entry| is_boot_ram(entry))
+        .filter(|entry| is_boot_ram(entry.borrow()))
         .filter_map(|entry| {
+            let entry = entry.borrow();
             let limit = entry
                 .physical_start
                 .checked_add(entry.size_in_bytes)?

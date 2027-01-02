@@ -14,6 +14,11 @@ name = "x86_64-bare"
 target = "x86_64-unknown-none"
 
 [[package.metadata.clippy.configurations]]
+name = "x86_64-warm"
+target = "x86_64-unknown-none"
+features = ["efi", "x86_64-elf"]
+
+[[package.metadata.clippy.configurations]]
 name = "aarch64-efi"
 target = "aarch64-unknown-none-softfloat"
 features = ["efi"]

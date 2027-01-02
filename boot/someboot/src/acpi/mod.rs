@@ -3,7 +3,7 @@ use core::{ffi::c_void, mem::offset_of, ops::Range, ptr::NonNull};
 use acpi::{
     AcpiError, AcpiTables,
     rsdp::Rsdp,
-    sdt::{SdtHeader, Signature, fadt::Fadt},
+    sdt::{SdtHeader, Signature, facs::Facs, fadt::Fadt},
 };
 
 pub mod cpu;
@@ -59,7 +59,7 @@ fn check_console_tables(address: usize, pages: &Range<usize>) -> Option<()> {
         if len < size_of::<Rsdp>() {
             return None;
         }
-        console_table_ptr::<Rsdp>(pages, address, len)?;
+        table_ptr_with::<Rsdp>(pages, address, len, phys_to_virt)?;
     }
     let (root, entry_size) = rsdp_root(&rsdp).ok()?;
     let header = read_sdt(pages, root)?;
@@ -115,8 +115,8 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
 
 cfg_select! {
     any(test, target_arch = "x86_64") => {
-        /// Validates the firmware ACPI 2.0 RSDP and XSDT before warm boot
-        /// publishes the RSDP. Sub-tables and firmware device data are trusted.
+        /// Validates the ACPI 2.0 RSDP, XSDT, direct XSDT children, and
+        /// FADT-referenced DSDT/FACS extents before warm boot publishes RSDP.
         ///
         /// # Safety
         /// `reserved` must accept only nonempty, non-wrapping RESERVED ranges
@@ -133,7 +133,7 @@ cfg_select! {
         /// # Safety
         /// `to_virt` must map every range accepted by `reserved` to readable,
         /// immutable bytes for its full length.
-        unsafe fn validate_warm_acpi_with(
+        pub(crate) unsafe fn validate_warm_acpi_with(
             rsdp: usize,
             reserved: impl Fn(usize, usize) -> bool,
             to_virt: impl Fn(usize) -> *mut u8,
@@ -161,7 +161,7 @@ cfg_select! {
                 Err(AcpiError::RsdpInvalidOemId) => valid_checksum(bytes)?,
                 Err(_) => return None,
             }
-            let xsdt = rsdp.xsdt_address() as usize;
+            let xsdt = usize::try_from(rsdp.xsdt_address()).ok()?;
             if xsdt == 0 || !reserved(xsdt, size_of::<SdtHeader>()) {
                 return None;
             }
@@ -178,7 +178,25 @@ cfg_select! {
             // SAFETY: the reserved check and `read_sdt_with` cover the whole root
             // table, which the caller maps as readable and immutable.
             let bytes = unsafe { core::slice::from_raw_parts(to_virt(xsdt).cast_const(), len) };
-            valid_checksum(bytes)
+            valid_checksum(bytes)?;
+            let header_len = size_of::<SdtHeader>();
+            for &address in bytes[header_len..].as_chunks::<8>().0 {
+                let entry = usize::try_from(u64::from_le_bytes(address)).ok()?;
+                if entry == 0 || !reserved(entry, header_len) {
+                    return None;
+                }
+                let child = read_sdt_with(&(0..0), entry, &to_virt)?;
+                let child_len = child.length() as usize;
+                if !reserved(entry, child_len) {
+                    return None;
+                }
+                if child.signature == Signature::FADT {
+                    // SAFETY: `reserved` and `read_sdt_with` validated the FADT's
+                    // whole extent before inspecting its DSDT/FACS pointers.
+                    unsafe { check_fadt_with(entry, child_len, &reserved, &to_virt) }?;
+                }
+            }
+            Some(())
         }
 
         fn valid_checksum(bytes: &[u8]) -> Option<()> {
@@ -188,8 +206,11 @@ cfg_select! {
     _ => {}
 }
 
-fn console_table_ptr<T>(pages: &Range<usize>, address: usize, len: usize) -> Option<NonNull<T>> {
-    table_ptr_with(pages, address, len, phys_to_virt)
+fn console_allowed(pages: &Range<usize>, address: usize, len: usize) -> bool {
+    address != 0
+        && address
+            .checked_add(len)
+            .is_some_and(|end| !crate::mem::overlaps(pages, &(address..end)))
 }
 
 fn table_ptr_with<T>(
@@ -198,8 +219,7 @@ fn table_ptr_with<T>(
     len: usize,
     to_virt: impl Fn(usize) -> *mut u8,
 ) -> Option<NonNull<T>> {
-    let end = address.checked_add(len)?;
-    if address == 0 || crate::mem::overlaps(pages, &(address..end)) {
+    if !console_allowed(pages, address, len) {
         return None;
     }
     NonNull::new(to_virt(address).cast())
@@ -227,8 +247,30 @@ fn read_sdt_with(
 }
 
 fn check_console_fadt(pages: &Range<usize>, address: usize, len: usize) -> Option<()> {
-    // SAFETY: read_sdt checked this firmware-owned FADT's whole extent.
-    let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(address).cast_const(), len) };
+    // SAFETY: read_sdt checked this firmware-owned FADT's whole extent,
+    // and `console_allowed` excludes the unchecked UART pages before each access.
+    unsafe {
+        check_fadt_with(
+            address,
+            len,
+            |addr, size| console_allowed(pages, addr, size),
+            phys_to_virt,
+        )
+    }
+}
+
+/// # Safety
+/// `to_virt` must map `[address, address + len)` and every range accepted by
+/// `allowed` to readable, immutable firmware table bytes for its full length.
+unsafe fn check_fadt_with(
+    address: usize,
+    len: usize,
+    allowed: impl Fn(usize, usize) -> bool,
+    to_virt: impl Fn(usize) -> *mut u8,
+) -> Option<()> {
+    // SAFETY: the caller validated `[address, address + len)` before reading FADT.
+    let bytes = unsafe { core::slice::from_raw_parts(to_virt(address).cast_const(), len) };
+    let revision = *bytes.get(offset_of!(SdtHeader, revision))?;
     for (legacy, extended, signature) in [
         (
             offset_of!(Fadt, dsdt_address),
@@ -242,27 +284,40 @@ fn check_console_fadt(pages: &Range<usize>, address: usize, len: usize) -> Optio
         ),
     ] {
         let legacy = u32::from_le_bytes(bytes.get(legacy..legacy + 4)?.try_into().ok()?) as usize;
-        let extended = bytes
-            .get(extended..extended + 8)
-            .and_then(|field| field.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0) as usize;
-        let address = if extended == 0 { legacy } else { extended };
+        // Match `acpi::sdt::fadt::Fadt::{dsdt_address,facs_address}`: 64-bit
+        // extended pointers are defined from FADT revision 2 onward and must
+        // fall inside the declared table length when revision >= 2.
+        let extended = if revision >= 2 {
+            u64::from_le_bytes(bytes.get(extended..extended + 8)?.try_into().ok()?)
+        } else {
+            0
+        };
+        let target = if extended == 0 {
+            legacy
+        } else {
+            usize::try_from(extended).ok()?
+        };
         if signature == Signature::DSDT {
-            if read_sdt(pages, address)?.signature != Signature::DSDT {
+            if target == 0 || !allowed(target, size_of::<SdtHeader>()) {
                 return None;
             }
-        } else if address != 0 {
+            let header = read_sdt_with(&(0..0), target, &to_virt)?;
+            if header.signature != Signature::DSDT || !allowed(target, header.length() as usize) {
+                return None;
+            }
+        } else if target != 0 {
             // FACS has a signature and length but is not an SDT.
-            let prefix = console_table_ptr::<[u8; 8]>(pages, address, 8)?;
-            // SAFETY: the FADT names the retained FACS, and its prefix does
-            // not overlap the unchecked UART window.
+            if !allowed(target, 8) {
+                return None;
+            }
+            let prefix = table_ptr_with::<[u8; 8]>(&(0..0), target, 8, &to_virt)?;
+            // SAFETY: `allowed` checked the 8-byte FACS prefix before reading.
             let bytes = unsafe { prefix.as_ref() };
             let len = u32::from_le_bytes(bytes[4..].try_into().ok()?) as usize;
-            if bytes[..4] != *b"FACS" || len < bytes.len() {
+            if bytes[..4] != *b"FACS" || len < size_of::<Facs>() || !allowed(target, len) {
                 return None;
             }
-            console_table_ptr::<u8>(pages, address, len)?;
+            table_ptr_with::<u8>(&(0..0), target, len, &to_virt)?;
         }
     }
     Some(())
@@ -304,18 +359,68 @@ fn checksum(bytes: &[u8]) -> u8 {
 }
 
 #[cfg(test)]
-pub(crate) fn init_test_tables(rsdp: &mut [u8; 36], xsdt: &mut [u8; 44]) {
+pub(crate) fn init_test_rsdp_xsdt(
+    rsdp: &mut [u8; 36],
+    xsdt: &mut [u8; 44],
+    xsdt_addr: u64,
+    child_addr: u64,
+) {
+    xsdt.fill(0);
     xsdt[..4].copy_from_slice(b"XSDT");
     xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+    xsdt[36..].copy_from_slice(&child_addr.to_le_bytes());
     xsdt[9] = checksum(xsdt);
 
+    rsdp.fill(0);
     rsdp[..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"BOCHS ");
     rsdp[15] = 2;
     rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
-    rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+    rsdp[24..32].copy_from_slice(&xsdt_addr.to_le_bytes());
     rsdp[8] = checksum(&rsdp[..20]);
     rsdp[32] = checksum(rsdp);
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_fadt(
+    buf: &mut [u8],
+    revision: u8,
+    legacy_dsdt: u32,
+    ext_dsdt: u64,
+    legacy_facs: u32,
+    ext_facs: u64,
+) {
+    let len = buf.len() as u32;
+    buf.fill(0);
+    buf[..4].copy_from_slice(b"FACP");
+    buf[4..8].copy_from_slice(&len.to_le_bytes());
+    buf[offset_of!(SdtHeader, revision)] = revision;
+    let (ld, lf) = (
+        offset_of!(Fadt, dsdt_address),
+        offset_of!(Fadt, firmware_ctrl),
+    );
+    buf[ld..ld + 4].copy_from_slice(&legacy_dsdt.to_le_bytes());
+    buf[lf..lf + 4].copy_from_slice(&legacy_facs.to_le_bytes());
+    let (xd, xf) = (
+        offset_of!(Fadt, x_dsdt_address),
+        offset_of!(Fadt, x_firmware_ctrl),
+    );
+    if buf.len() >= xd + 8 {
+        buf[xd..xd + 8].copy_from_slice(&ext_dsdt.to_le_bytes());
+    }
+    if buf.len() >= xf + 8 {
+        buf[xf..xf + 8].copy_from_slice(&ext_facs.to_le_bytes());
+    }
+    buf[9] = checksum(buf);
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_tables(rsdp: &mut [u8; 36], xsdt: &mut [u8; 44], apic: &mut [u8; 44]) {
+    apic[..4].copy_from_slice(b"APIC");
+    apic[4..8].copy_from_slice(&44u32.to_le_bytes());
+    apic[9] = checksum(apic);
+    let xsdt_addr = xsdt.as_ptr() as u64;
+    init_test_rsdp_xsdt(rsdp, xsdt, xsdt_addr, apic.as_ptr() as u64);
 }
 
 #[cfg(test)]
@@ -369,52 +474,214 @@ mod tests {
     fn warm_acpi_validates_reserved_rsdp_and_xsdt() {
         let mut xsdt = [0u8; 44];
         let mut rsdp = [0u8; 36];
-        init_test_tables(&mut rsdp, &mut xsdt);
+        let mut apic = [0u8; 44];
+        init_test_tables(&mut rsdp, &mut xsdt, &mut apic);
 
-        let rsdp_len = rsdp.len();
-        let check_warm_acpi = |rsdp: &[u8; 36], xsdt: &[u8; 44], xsdt_len: usize| {
-            let rsdp_address = rsdp.as_ptr() as usize;
-            let xsdt_address = xsdt.as_ptr() as usize;
-            let reserved = move |start: usize, len: usize| {
-                (start == rsdp_address && len <= rsdp_len)
-                    || (start == xsdt_address && len <= xsdt_len)
+        let check_warm_acpi = |rsdp: &[u8], xsdt: &[u8], apic: &[u8]| {
+            let reserved = |start: usize, len: usize| {
+                [rsdp, xsdt, apic]
+                    .iter()
+                    .any(|table| start == table.as_ptr() as usize && len <= table.len())
             };
             // SAFETY: the stack fixtures back the complete tables and `reserved`
             // bounds direct reads to their extents on any host architecture.
-            unsafe { validate_warm_acpi_with(rsdp_address, reserved, |addr| addr as *mut u8) }
+            unsafe {
+                validate_warm_acpi_with(rsdp.as_ptr() as usize, reserved, |addr| addr as *mut u8)
+            }
         };
-        let assert_rejects_broken_prefix_checksum = |rsdp: &mut [u8; 36], xsdt: &[u8; 44]| {
-            let saved = (rsdp[8], rsdp[32]);
-            rsdp[8] = rsdp[8].wrapping_add(1);
-            rsdp[32] = 0;
-            rsdp[32] = checksum(rsdp);
-            assert!(valid_checksum(rsdp).is_some());
-            assert!(valid_checksum(&rsdp[..LEGACY_RSDP_LEN]).is_none());
-            assert!(check_warm_acpi(rsdp, xsdt, xsdt.len()).is_none());
-            (rsdp[8], rsdp[32]) = saved;
-        };
-
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
-        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
-        rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
-        rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len() - 1).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_some());
+        // Break only the legacy checksum while preserving the full byte sum,
+        // and break only the extended checksum while keeping legacy valid.
+        let mut broken = rsdp;
+        broken[8] = broken[8].wrapping_add(1);
+        broken[32] = broken[32].wrapping_sub(1);
+        assert!(check_warm_acpi(&broken, &xsdt, &apic).is_none());
+        let mut bad_ext = rsdp;
+        bad_ext[32] ^= 1;
+        assert!(check_warm_acpi(&bad_ext, &xsdt, &apic).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt[..43], &apic).is_none());
         // The OEM field need not be UTF-8. Repair the legacy checksum so
         // the full descriptor still has the same byte sum.
         rsdp[9] = 0xff;
         rsdp[8] = 0;
         rsdp[8] = checksum(&rsdp[..LEGACY_RSDP_LEN]);
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
-        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_some());
+        let mut broken_oem = rsdp;
+        broken_oem[8] = broken_oem[8].wrapping_add(1);
+        broken_oem[32] = broken_oem[32].wrapping_sub(1);
+        assert!(check_warm_acpi(&broken_oem, &xsdt, &apic).is_none());
         rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
         rsdp[32] ^= 1;
 
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic[..35]).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic[..43]).is_none());
         xsdt[9] ^= 1;
-        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
-        rsdp[32] = 0;
-        rsdp[32] = checksum(&rsdp);
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
+        xsdt[36..].fill(0);
+        xsdt[9] = 0;
+        xsdt[9] = checksum(&xsdt);
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
+
+        // Check a second XSDT child and ensure denied headers are never dereferenced.
+        let mut second = [0u8; 44];
+        second[..4].copy_from_slice(b"MCFG");
+        second[4..8].copy_from_slice(&44u32.to_le_bytes());
+        second[9] = checksum(&second);
+        let mut xsdt2 = [0u8; 52];
+        xsdt2[..4].copy_from_slice(b"XSDT");
+        xsdt2[4..8].copy_from_slice(&52u32.to_le_bytes());
+        xsdt2[36..44].copy_from_slice(&(apic.as_ptr() as u64).to_le_bytes());
+        xsdt2[44..52].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        xsdt2[9] = checksum(&xsdt2);
+        let mut rsdp2 = rsdp;
+        rsdp2[24..32].copy_from_slice(&(xsdt2.as_ptr() as u64).to_le_bytes());
+        rsdp2[32] = 0;
+        rsdp2[32] = checksum(&rsdp2);
+        let check_two = |second_view: &[u8]| {
+            let touched = core::cell::Cell::new(false);
+            let reserved = |start: usize, len: usize| {
+                [&rsdp2[..], &xsdt2[..], &apic[..], second_view]
+                    .iter()
+                    .any(|table| start == table.as_ptr() as usize && len <= table.len())
+            };
+            // SAFETY: stack fixtures back all tables; denied headers abort before reading.
+            let ok = unsafe {
+                validate_warm_acpi_with(rsdp2.as_ptr() as usize, reserved, |addr| {
+                    if addr == second.as_ptr() as usize {
+                        touched.set(true);
+                    }
+                    addr as *mut u8
+                })
+            };
+            (ok.is_some(), touched.get())
+        };
+        assert_eq!(check_two(&second[..35]), (false, false));
+        assert_eq!(check_two(&second[..43]), (false, true));
+        assert_eq!(check_two(&second), (true, true));
+    }
+
+    #[test]
+    fn warm_acpi_validates_fadt_indirect_tables() {
+        let mut dsdt = [0u8; 48];
+        dsdt[..4].copy_from_slice(b"DSDT");
+        dsdt[4..8].copy_from_slice(&48u32.to_le_bytes());
+        dsdt[9] = checksum(&dsdt);
+
+        let mut facs = [0u8; 64];
+        facs[..4].copy_from_slice(b"FACS");
+        facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+
+        let check = |fadt: &[u8], dsdt_view: &[u8], facs_view: &[u8]| {
+            let (mut rsdp, mut xsdt) = ([0u8; 36], [0u8; 44]);
+            let xsdt_addr = xsdt.as_ptr() as u64;
+            init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, xsdt_addr, fadt.as_ptr() as u64);
+            let (dsdt_hit, facs_hit) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
+            let (dsdt_addr, facs_addr) = (dsdt_view.as_ptr() as usize, facs_view.as_ptr() as usize);
+            let reserved = |start: usize, len: usize| {
+                [&rsdp[..], &xsdt[..], fadt, dsdt_view, facs_view]
+                    .iter()
+                    .any(|t| !t.is_empty() && start == t.as_ptr() as usize && len <= t.len())
+            };
+            // SAFETY: stack fixtures back all permitted slices; denied headers are never read.
+            let ok = unsafe {
+                validate_warm_acpi_with(rsdp.as_ptr() as usize, reserved, |addr| {
+                    if addr == dsdt_addr {
+                        dsdt_hit.set(true);
+                    }
+                    if addr == facs_addr {
+                        facs_hit.set(true);
+                    }
+                    addr as *mut u8
+                })
+            };
+            (ok.is_some(), dsdt_hit.get(), facs_hit.get())
+        };
+
+        let (dsdt_u64, facs_u64) = (dsdt.as_ptr() as u64, facs.as_ptr() as u64);
+        let mut fadt = [0u8; size_of::<Fadt>()];
+
+        // Nonzero extended pointers override legacy fields on rev >= 2; denied headers are untouched.
+        init_test_fadt(&mut fadt, 2, 0xdead_beef, dsdt_u64, 0xbadc_afe0, facs_u64);
+        assert_eq!(check(&fadt, &dsdt, &facs), (true, true, true));
+        assert_eq!(check(&fadt, &dsdt[..35], &facs), (false, false, false));
+        assert_eq!(check(&fadt, &dsdt[..47], &facs), (false, true, false));
+        assert_eq!(check(&fadt, &dsdt, &facs[..7]), (false, true, false));
+        assert_eq!(check(&fadt, &dsdt, &facs[..63]), (false, true, true));
+
+        // Bad signatures and undersized headers are rejected for both DSDT and FACS.
+        let mut bad_dsdt = dsdt;
+        bad_dsdt[..4].copy_from_slice(b"XXXX");
+        init_test_fadt(&mut fadt, 2, 0, bad_dsdt.as_ptr() as u64, 0, facs_u64);
+        assert_eq!(check(&fadt, &bad_dsdt, &facs), (false, true, false));
+        bad_dsdt = dsdt;
+        bad_dsdt[4..8].copy_from_slice(&35u32.to_le_bytes());
+        init_test_fadt(&mut fadt, 2, 0, bad_dsdt.as_ptr() as u64, 0, facs_u64);
+        assert_eq!(check(&fadt, &bad_dsdt, &facs), (false, true, false));
+
+        let mut bad_facs = facs;
+        bad_facs[..4].copy_from_slice(b"XXXX");
+        init_test_fadt(&mut fadt, 2, 0, dsdt_u64, 0, bad_facs.as_ptr() as u64);
+        assert_eq!(check(&fadt, &dsdt, &bad_facs), (false, true, true));
+        bad_facs = facs;
+        bad_facs[4..8].copy_from_slice(&63u32.to_le_bytes());
+        init_test_fadt(&mut fadt, 2, 0, dsdt_u64, 0, bad_facs.as_ptr() as u64);
+        assert_eq!(check(&fadt, &dsdt, &bad_facs), (false, true, true));
+
+        // Revision 1 ignores extended pointers even when the FADT buffer is full-sized.
+        init_test_fadt(&mut fadt, 1, 0xdead_beef, dsdt_u64, 0xbadc_afe0, facs_u64);
+        assert_eq!(check(&fadt, &dsdt, &facs), (false, false, false));
+
+        // Absent FACS is allowed; absent DSDT is rejected without touching memory.
+        init_test_fadt(&mut fadt, 2, 0, dsdt_u64, 0, 0);
+        assert_eq!(check(&fadt, &dsdt, &[]), (true, true, false));
+        init_test_fadt(&mut fadt, 2, 0, 0, 0, facs_u64);
+        assert_eq!(check(&fadt, &dsdt, &facs), (false, false, false));
+
+        // A revision-2 FADT truncated before the 64-bit extended fields is rejected.
+        let mut short_fadt = [0u8; 116];
+        init_test_fadt(&mut short_fadt, 2, 0x1000_0000, 0, 0x2000_0000, 0);
+        assert_eq!(check(&short_fadt, &dsdt, &facs), (false, false, false));
+
+        // Zero extended pointers, revision 1, and short rev-1 FADT fall back to legacy 32-bit fields.
+        const LEGACY_DSDT: u32 = 0x1000_0000;
+        const LEGACY_FACS: u32 = 0x2000_0000;
+        for (is_short, rev, ext_d, ext_f) in [
+            (false, 2, 0, 0),
+            (false, 1, 0xdead_beef_u64, 0xbadc_afe0_u64),
+            (true, 1, 0, 0),
+        ] {
+            let buf = if is_short {
+                &mut short_fadt[..]
+            } else {
+                &mut fadt[..]
+            };
+            init_test_fadt(buf, rev, LEGACY_DSDT, ext_d, LEGACY_FACS, ext_f);
+            let (mut rsdp, mut xsdt) = ([0u8; 36], [0u8; 44]);
+            let xsdt_addr = xsdt.as_ptr() as u64;
+            init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, xsdt_addr, buf.as_ptr() as u64);
+            for (facs_len, expected) in [(facs.len(), true), (facs.len() - 1, false)] {
+                let facs_hit = core::cell::Cell::new(false);
+                let reserved = |start: usize, len: usize| {
+                    (start == rsdp.as_ptr() as usize && len <= rsdp.len())
+                        || (start == xsdt.as_ptr() as usize && len <= xsdt.len())
+                        || (start == buf.as_ptr() as usize && len <= buf.len())
+                        || (start == LEGACY_DSDT as usize && len <= dsdt.len())
+                        || (start == LEGACY_FACS as usize && len <= facs_len)
+                };
+                // SAFETY: synthetic 32-bit addresses resolve to live stack fixtures.
+                let ok = unsafe {
+                    validate_warm_acpi_with(rsdp.as_ptr() as usize, reserved, |addr| match addr {
+                        a if a == LEGACY_DSDT as usize => dsdt.as_ptr().cast_mut(),
+                        a if a == LEGACY_FACS as usize => {
+                            facs_hit.set(true);
+                            facs.as_ptr().cast_mut()
+                        }
+                        _ => addr as *mut u8,
+                    })
+                };
+                assert_eq!((ok.is_some(), facs_hit.get()), (expected, true));
+            }
+        }
     }
 }
