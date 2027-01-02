@@ -11,7 +11,7 @@ sidebar_label: "应用运行"
 cargo xtask app qemu --os starry --arch riscv64 --list
 cargo xtask app qemu --os starry --arch riscv64 --app git --plan --json
 cargo xtask app qemu --os starry --arch riscv64 --app git
-cargo xtask app qemu --os starry --arch x86_64 --app apache --variant debug --plan
+cargo xtask app qemu --os starry --arch x86_64 --app apache --variant debug/accept-mutex --plan
 cargo xtask app qemu --os starry --arch x86_64 --all
 cargo xtask app board --os starry --board orangepi-5-plus --app aka-rk3588 --plan
 ```

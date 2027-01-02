@@ -406,7 +406,7 @@ cargo xtask test qemu --os arceos --arch riscv64 --case rust/task-yield
 | 子命令 | 用法 | 关键参数 |
 |--------|------|----------|
 | `app list` | `app list [--kind qemu\|board]` | — |
-| `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 跑全部；`--cap` 声明能力 |
+| `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 仅运行已准入且能力匹配的常规项；`--cap` 声明能力 |
 | `app board` | `app board -t <CASE> [--board-config <P>] [-b <T>] [--server <H>] [--port <P>] [--debug] [--linux-stage]` | `-t` 必需 |
 
 **内核模块**（`kmod build`）：
