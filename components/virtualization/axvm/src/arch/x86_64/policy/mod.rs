@@ -239,9 +239,79 @@ pub(crate) fn host_tsc_frequency_mhz<H: X86HostOps>() -> Option<u32> {
         .filter(|&freq| freq > 0)
 }
 
+fn walk_guest_page_table_4level(
+    cr3: u64,
+    gva: usize,
+    mut read: impl FnMut(usize) -> X86VcpuResult<u64>,
+) -> X86VcpuResult<X86GuestPhysAddr> {
+    // Both AxVM backends use all 52 physical address bits in a guest PTE.
+    ax_cpu::virtualization::translate_guest_4level(cr3, gva as u64, 52, |gpa| read(gpa as usize))?
+        .map(|gpa| X86GuestPhysAddr::from(gpa as usize))
+        .ok_or(X86VcpuError::InvalidInput)
+}
+
 #[cfg(test)]
 mod tests {
+    use ax_cpu::virtualization::translate_guest_4level;
+
     use super::*;
+
+    // A high-half address with distinct indexes at each level.
+    const GVA: u64 = 0xffff_8080_8060_4567;
+
+    fn walk(entries: &[u64], bits: u32) -> Result<Option<u64>, u64> {
+        translate_guest_4level(0x1018, GVA, bits, |gpa| {
+            let index = match gpa {
+                0x1808 => 0,
+                0x2010 => 1,
+                0x3018 => 2,
+                0x4020 => 3,
+                _ => return Err(gpa),
+            };
+            entries.get(index).copied().ok_or(gpa)
+        })
+    }
+
+    #[test]
+    fn guest_walk_preserves_4k_frame_and_excludes_large_page_pat() {
+        // Bit 7 selects PAT on a 4 KiB page. On larger pages PAT moves to bit 12.
+        assert_eq!(
+            walk(&[0x2001, 0x3001, 0x4001, 0x9081], 36),
+            Ok(Some(0x9567))
+        );
+        for pat in [0, 1 << 12] {
+            assert_eq!(
+                walk(&[0x2001, 0x3001, 0x0080_0081 | pat], 36),
+                Ok(Some(0x0080_4567))
+            );
+            assert_eq!(
+                walk(&[0x2001, 0x4000_0081 | pat], 36),
+                Ok(Some(0x4060_4567))
+            );
+        }
+        let high = (1 << 63) | (1 << 40) | 0x81; // NX is not part of the frame.
+        let gpa = walk_guest_page_table_4level(0x1000, GVA as usize, |addr| match addr {
+            0x1808 => Ok(0x2001),
+            0x2010 => Ok(high),
+            _ => Err(X86VcpuError::InvalidInput),
+        })
+        .unwrap();
+        assert_eq!(gpa.as_usize(), (1 << 40) | 0x0060_4567);
+        assert_eq!(walk(&[0x2001, high], 36), Ok(None));
+    }
+
+    #[test]
+    fn guest_walk_distinguishes_invalid_mapping_from_read_error() {
+        assert_eq!(walk(&[0x2000], 36), Ok(None)); // Not present.
+        assert_eq!(walk(&[0x2081], 36), Ok(None)); // PS in PML4.
+        assert_eq!(walk(&[0x2001, 0x2081], 36), Ok(None)); // Reserved bit 13.
+        assert_eq!(walk(&[0x2001, 0x3001, 0x2081], 36), Ok(None));
+        assert_eq!(walk(&[0x2001, (1 << 36) | 1], 36), Ok(None));
+        assert_eq!(walk(&[0x2001], 36), Err(0x2010));
+        for (root, va) in [(1 << 36, GVA), (0x1000, 1 << 47)] {
+            assert_eq!(translate_guest_4level(root, va, 36, Err), Ok(None));
+        }
+    }
 
     #[test]
     fn real_mode_entry_keeps_normal_entry_flat() {

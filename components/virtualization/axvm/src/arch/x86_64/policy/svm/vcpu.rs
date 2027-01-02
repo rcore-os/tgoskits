@@ -1775,7 +1775,17 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
         let addr = gva.as_usize();
         match self.get_paging_level() {
             0 => Ok(X86GuestPhysAddr::from(addr)),
-            4 => self.walk_guest_page_table_4level(addr),
+            4 => {
+                let cr3 = self
+                    .cpu
+                    .svm_controls()
+                    .expect("SVM policy CPU")
+                    .image()
+                    .state
+                    .cr3
+                    .get();
+                walk_guest_page_table_4level(cr3, addr, read_guest_phys_u64::<H>)
+            }
             level => x86_err!(
                 Unsupported,
                 format_args!("unsupported SVM MMIO decode paging level {level}")
@@ -1801,55 +1811,6 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
             }
         }
         level
-    }
-
-    fn walk_guest_page_table_4level(&self, gva: usize) -> X86VcpuResult<X86GuestPhysAddr> {
-        const PRESENT: u64 = 1 << 0;
-        const HUGE_PAGE: u64 = 1 << 7;
-        const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-        const PAGE_4K_MASK: usize = 0xfff;
-        const PAGE_2M_MASK: usize = 0x1f_ffff;
-        const PAGE_1G_MASK: usize = 0x3fff_ffff;
-
-        let mut table = self
-            .cpu
-            .svm_controls()
-            .expect("SVM policy CPU")
-            .image()
-            .state
-            .cr3
-            .get()
-            & ADDR_MASK;
-        let indexes = [
-            (gva >> 39) & 0x1ff,
-            (gva >> 30) & 0x1ff,
-            (gva >> 21) & 0x1ff,
-            (gva >> 12) & 0x1ff,
-        ];
-
-        for (level, index) in indexes.into_iter().enumerate() {
-            let entry = read_guest_phys_u64::<H>(table as usize + index * size_of::<u64>())?;
-            if entry & PRESENT == 0 {
-                return x86_err!(
-                    InvalidInput,
-                    format_args!("guest RIP page table entry is not present at level {level}")
-                );
-            }
-
-            let paddr = (entry & ADDR_MASK) as usize;
-            match level {
-                1 if entry & HUGE_PAGE != 0 => {
-                    return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_1G_MASK)));
-                }
-                2 if entry & HUGE_PAGE != 0 => {
-                    return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_2M_MASK)));
-                }
-                3 => return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_4K_MASK))),
-                _ => table = paddr as u64,
-            }
-        }
-
-        x86_err!(InvalidInput, "failed to translate guest RIP")
     }
 }
 

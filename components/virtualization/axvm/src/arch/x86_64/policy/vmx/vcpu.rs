@@ -1759,60 +1759,20 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         let addr = gva.as_usize();
         match self.get_paging_level() {
             0 => Ok(X86GuestPhysAddr::from(addr)),
-            4 => self.walk_guest_page_table_4level(addr),
+            4 => {
+                let cr3 = self
+                    .cpu
+                    .vmx_controls()
+                    .expect("VMX policy CPU")
+                    .read(VmcsGuestNW::CR3)
+                    .map_err(X86VcpuError::from)? as u64;
+                walk_guest_page_table_4level(cr3, addr, |gpa| self.read_guest_phys_u64(gpa.into()))
+            }
             level => x86_err!(
                 Unsupported,
                 format_args!("unsupported APIC MMIO write decode paging level {level}")
             ),
         }
-    }
-
-    fn walk_guest_page_table_4level(&self, gva: usize) -> X86VcpuResult<X86GuestPhysAddr> {
-        const PRESENT: u64 = 1 << 0;
-        const HUGE_PAGE: u64 = 1 << 7;
-        const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-        const PAGE_4K_MASK: usize = 0xfff;
-        const PAGE_2M_MASK: usize = 0x1f_ffff;
-        const PAGE_1G_MASK: usize = 0x3fff_ffff;
-
-        let mut table = self
-            .cpu
-            .vmx_controls()
-            .expect("VMX policy CPU")
-            .read(VmcsGuestNW::CR3)
-            .map_err(X86VcpuError::from)?
-            & ADDR_MASK as usize;
-        let indexes = [
-            (gva >> 39) & 0x1ff,
-            (gva >> 30) & 0x1ff,
-            (gva >> 21) & 0x1ff,
-            (gva >> 12) & 0x1ff,
-        ];
-
-        for (level, index) in indexes.into_iter().enumerate() {
-            let entry =
-                self.read_guest_phys_u64(X86GuestPhysAddr::from(table + index * size_of::<u64>()))?;
-            if entry & PRESENT == 0 {
-                return x86_err!(
-                    InvalidInput,
-                    format_args!("guest RIP page table entry is not present at level {level}")
-                );
-            }
-
-            let paddr = (entry & ADDR_MASK) as usize;
-            match level {
-                1 if entry & HUGE_PAGE != 0 => {
-                    return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_1G_MASK)));
-                }
-                2 if entry & HUGE_PAGE != 0 => {
-                    return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_2M_MASK)));
-                }
-                3 => return Ok(X86GuestPhysAddr::from(paddr + (gva & PAGE_4K_MASK))),
-                _ => table = paddr,
-            }
-        }
-
-        x86_err!(InvalidInput, "failed to translate guest RIP")
     }
 
     fn handle_vmx_preemption_timer(&mut self) -> X86VcpuResult {
