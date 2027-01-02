@@ -748,6 +748,14 @@ impl FileLike for Memfd {
         self.inner.set_append(append)
     }
 
+    fn mutable_status_flags(&self) -> Option<u32> {
+        self.inner.mutable_status_flags()
+    }
+
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        self.inner.try_set_status_flags(flags, expected_noatime)
+    }
+
     fn nonblocking(&self) -> bool {
         self.inner.nonblocking()
     }

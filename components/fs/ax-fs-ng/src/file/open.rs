@@ -30,6 +30,8 @@ bitflags::bitflags! {
         const APPEND = 8;
         /// Path-only handle, no actual I/O is permitted.
         const PATH = 16;
+        /// Suppress access-time accounting for I/O on this description.
+        const NOATIME = 32;
     }
 }
 

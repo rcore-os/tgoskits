@@ -384,6 +384,18 @@ pub trait FileLike: Readiness + DowncastSync {
         Ok(())
     }
 
+    /// One snapshot of the open flags for descriptions with mutable
+    /// O_APPEND and O_NOATIME. Other descriptions retain append-only handling.
+    fn mutable_status_flags(&self) -> Option<u32> {
+        None
+    }
+
+    /// Commit both bits only if the ownership check still applies.
+    /// A stale NOATIME sample leaves both bits unchanged.
+    fn try_set_status_flags(&self, _flags: u32, _expected_noatime: bool) -> StarryResult<bool> {
+        Err(StarryError::OperationNotSupported)
+    }
+
     /// Per-close hook, invoked with the closing process's stable identity
     /// generation whenever a file
     /// descriptor referring to this object is dropped from an fd table -

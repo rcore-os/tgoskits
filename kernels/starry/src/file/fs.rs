@@ -16,7 +16,7 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Query, Readiness};
 use linux_raw_sys::{
-    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL, O_NOATIME, O_PATH},
     ioctl::{FIONREAD, TIOCSCTTY},
 };
 
@@ -321,9 +321,13 @@ impl File {
         })
     }
 
+    pub(crate) fn is_regular_file(&self) -> bool {
+        !self.inner.is_path() && self.inner.location().node_type() == NodeType::RegularFile
+    }
+
     fn owner_state(&self) -> StarryResult<&Mutex<Option<FileOwner>>> {
         // File also wraps devices and path-only handles, which keep their prior behavior.
-        if self.inner.is_path() || self.inner.location().node_type() != NodeType::RegularFile {
+        if !self.is_regular_file() {
             return Err(StarryError::NotATty);
         }
         Ok(&self.owner)
@@ -594,8 +598,32 @@ impl FileLike for File {
         Ok(())
     }
 
+    fn mutable_status_flags(&self) -> Option<u32> {
+        let flags = self.inner.flags();
+        if flags.contains(FileFlags::PATH)
+            || self.inner.location().node_type() != NodeType::RegularFile
+        {
+            return None;
+        }
+        let mut result = self.open_flags & !(O_APPEND | O_NOATIME);
+        if flags.contains(FileFlags::APPEND) {
+            result |= O_APPEND;
+        }
+        if flags.contains(FileFlags::NOATIME) {
+            result |= O_NOATIME;
+        }
+        Some(result)
+    }
+
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        let mut status = FileFlags::empty();
+        status.set(FileFlags::APPEND, flags & O_APPEND != 0);
+        status.set(FileFlags::NOATIME, flags & O_NOATIME != 0);
+        Ok(self.inner.try_set_status_flags(status, expected_noatime))
+    }
+
     fn open_flags(&self) -> u32 {
-        self.open_flags
+        self.mutable_status_flags().unwrap_or(self.open_flags)
     }
 
     fn path(&self) -> Cow<'_, str> {
@@ -623,8 +651,8 @@ pub struct Directory {
     // description. This is a sleepable mutex because filesystem reads may
     // block; dup/fork share the Directory and therefore this position.
     pub(crate) position: Mutex<DirectoryPosition>,
-    /// Open flags including the live append bit shared by dup and fork.
-    /// Updating O_APPEND does not publish any other state.
+    /// Live O_APPEND and O_NOATIME bits are shared by dup and fork.
+    /// Updating these flags does not publish any other state.
     open_flags: AtomicU32,
     /// Whether this is the original handle returned by fsmount(2).
     /// Reopening it as a normal directory deliberately drops this authority.
@@ -723,6 +751,22 @@ impl FileLike for Directory {
             self.open_flags.fetch_and(!O_APPEND, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn mutable_status_flags(&self) -> Option<u32> {
+        let flags = self.open_flags();
+        (flags & O_PATH == 0).then_some(flags)
+    }
+
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        const MASK: u32 = O_APPEND | O_NOATIME;
+        Ok(self
+            .open_flags
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                ((old & O_NOATIME != 0) == expected_noatime)
+                    .then_some((old & !MASK) | (flags & MASK))
+            })
+            .is_ok())
     }
 
     fn path(&self) -> Cow<'_, str> {

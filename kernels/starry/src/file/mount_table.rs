@@ -218,6 +218,14 @@ impl FileLike for MountTableFile {
         self.file.set_append(append)
     }
 
+    fn mutable_status_flags(&self) -> Option<u32> {
+        self.file.mutable_status_flags()
+    }
+
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        self.file.try_set_status_flags(flags, expected_noatime)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         self.file.path()
     }

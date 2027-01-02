@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,6 +229,193 @@ static int try_realtime_now(struct timespec *ts)
 		return -1;
 	}
 	return 0;
+}
+
+struct flag_writer {
+	pthread_barrier_t *barrier;
+	int fd;
+	int flags;
+	int failed;
+	int observed;
+};
+
+static void *race_status_flags(void *arg)
+{
+	struct flag_writer *writer = arg;
+
+	for (int i = 0; i < 256; i++) {
+		pthread_barrier_wait(writer->barrier);
+		int ret = fcntl(writer->fd, F_SETFL, writer->flags);
+		/* Sample while the other setter may still be running. */
+		int flags = fcntl(writer->fd, F_GETFL) & (O_APPEND | O_NOATIME);
+		if (!writer->failed && (ret != 0 || (flags != O_APPEND && flags != O_NOATIME))) {
+			writer->failed = 1;
+			writer->observed = ret ? -1 : flags;
+		}
+		pthread_barrier_wait(writer->barrier);
+	}
+	return NULL;
+}
+
+static void check_shared_status_flags(int fd)
+{
+	int original = fcntl(fd, F_GETFL);
+	int alias = dup(fd);
+	pthread_barrier_t barrier;
+	pthread_t thread;
+
+	if (alias < 0) {
+		CHECK(0, "duplicate status flags fd");
+		return;
+	}
+	if (original < 0 || pthread_barrier_init(&barrier, NULL, 2) != 0) {
+		CHECK(0, "prepare shared flags");
+		goto out;
+	}
+
+	struct flag_writer peer = { &barrier, alias, O_NOATIME, 0, 0 };
+	if (pthread_create(&thread, NULL, race_status_flags, &peer) == 0) {
+		struct flag_writer local = { &barrier, fd, O_APPEND, 0, 0 };
+		race_status_flags(&local);
+		CHECK_CLEANUP(pthread_join(thread, NULL) == 0, "join flag writer");
+		if (local.failed || peer.failed) {
+			fprintf(stderr, "FAIL:%s: fd %d observed invalid flags %#x\n",
+				current_test, fd, local.failed ? local.observed : peer.observed);
+			fail_count++;
+		}
+		int final = fcntl(fd, F_GETFL);
+		CHECK(final == (original | O_APPEND) || final == (original | O_NOATIME),
+		      "shared flags must match one complete F_SETFL");
+		CHECK_CLEANUP(fcntl(fd, F_SETFL, original) == 0, "restore flags");
+	} else {
+		CHECK(0, "create flag writer");
+	}
+	CHECK_CLEANUP(pthread_barrier_destroy(&barrier) == 0, "destroy flag barrier");
+out:
+	CHECK_CLEANUP(close(alias) == 0, "close flag alias");
+}
+
+static void check_write_times(int flags, int read_first)
+{
+	struct timespec times[2] = { { .tv_sec = 42 }, { .tv_sec = 43 } };
+	int fd = sys_open_at(TMPFILE, O_RDWR, 0);
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, times, 0), 0,
+		  "reset access and modification times");
+	struct stat before = fd_status(fd);
+	CHECK(timespec_eq(before.st_atim, times[0]), "old atime installed");
+	wait_timestamp_tick();
+
+	if (read_first) {
+		char byte;
+		CHECK_RET(read(fd, &byte, 1), 1, "ordinary read before write");
+	}
+	CHECK_RET(fcntl(fd, F_SETFL, flags | O_NOATIME), 0, "enable before write");
+	if (!(flags & O_NOATIME))
+		CHECK_RET(fcntl(fd, F_SETFL, flags), 0, "clear before write");
+	CHECK_RET(write(fd, "w", 1), 1, "write one byte");
+	CHECK_RET(close(fd), 0, "close after write");
+
+	struct stat after;
+	if (stat(TMPFILE, &after) != 0) {
+		CHECK(0, "stat after write");
+		return;
+	}
+	if (read_first)
+		CHECK(timespec_gt(after.st_atim, before.st_atim), "write lost prior read");
+	else
+		CHECK(timespec_eq(after.st_atim, before.st_atim), "pure write changed atime");
+	CHECK(timespec_gt(after.st_mtim, before.st_mtim), "write must advance mtime");
+	CHECK(timespec_gt(after.st_ctim, before.st_ctim), "write must advance ctime");
+}
+
+static void test_fcntl_noatime(void)
+{
+	TEST_START("fcntl_noatime");
+	sys_unlink_ignore(TMPFILE);
+	int writer = sys_open_at(TMPFILE, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	CHECK_RET(write(writer, "x", 1), 1, "seed file");
+	CHECK_RET(close(writer), 0, "close writer");
+
+	struct timespec times[2] = { { .tv_sec = 42 }, { .tv_nsec = UTIME_OMIT } };
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, times, 0), 0,
+		  "set old atime");
+	int fd = sys_open_at(TMPFILE, O_RDONLY, 0);
+	int other = sys_open_at(TMPFILE, O_RDONLY | O_NOATIME, 0);
+	int alias = dup(fd);
+	CHECK(alias >= 0, "duplicate fd");
+	int original = fcntl(fd, F_GETFL);
+	CHECK(original >= 0 && !(original & O_NOATIME), "initial flags");
+
+	CHECK_RET(fcntl(other, F_GETFL), original | O_NOATIME, "initial O_NOATIME");
+	int mem = syscall(SYS_memfd_create, "noatime", 0);
+	int dir = sys_open_at("/tmp", O_RDONLY | O_DIRECTORY | O_NOATIME, 0);
+	int mounts = sys_open_at("/proc/self/mounts", O_RDONLY, 0);
+	CHECK(mem >= 0 && dir >= 0 && mounts >= 0, "open wrapped files and directory");
+	CHECK_RET(fcntl(dir, F_SETFL, 0), 0, "clear directory O_NOATIME");
+	int dir_flags = fcntl(dir, F_GETFL);
+	CHECK(dir_flags >= 0 && !(dir_flags & O_NOATIME), "directory cleared");
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork non-owner");
+	if (pid == 0) {
+		if (syscall(SYS_setresuid, 1000, 1000, 1000) != 0)
+			_exit(2);
+		/* Only enabling the bit needs ownership. */
+		if (fcntl(other, F_SETFL, O_NOATIME) != 0 ||
+		    fcntl(other, F_SETFL, 0) != 0)
+			_exit(3);
+		int flags = O_NOATIME | O_APPEND | O_NONBLOCK;
+		if (fcntl(alias, F_SETFL, flags) != -1 || errno != EPERM)
+			_exit(1);
+		if (fcntl(mem, F_SETFL, flags) != -1 || errno != EPERM)
+			_exit(4);
+		_exit(fcntl(dir, F_SETFL, flags) == -1 && errno == EPERM ? 0 : 5);
+	}
+	if (pid > 0) {
+		int status;
+		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+			      WEXITSTATUS(status) == 0, "non-owner can retain/clear but not enable");
+		CHECK_RET(fcntl(fd, F_GETFL), original, "rejection preserves all flags");
+	}
+
+	CHECK_RET(fcntl(dir, F_GETFL), dir_flags, "rejection preserves directory flags");
+	check_shared_status_flags(fd);
+	check_shared_status_flags(dir);
+	int fds[] = { mem, dir, mounts };
+	for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i) {
+		int before = fcntl(fds[i], F_GETFL);
+		CHECK(before >= 0 && !(before & (O_NOATIME | O_APPEND | O_NONBLOCK)),
+		      "initial wrapper or directory flags");
+		CHECK_RET(fcntl(fds[i], F_SETFL, O_NOATIME), 0, "enable O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_GETFL), before | O_NOATIME, "read back O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_SETFL, 0), 0, "clear O_NOATIME");
+		CHECK_RET(fcntl(fds[i], F_GETFL), before, "restore original flags");
+		CHECK_RET(close(fds[i]), 0, "close wrapper or directory");
+	}
+
+	CHECK_RET(fcntl(alias, F_SETFL, O_NOATIME), 0, "enable via dup");
+	CHECK_RET(fcntl(fd, F_GETFL), original | O_NOATIME, "shared status flags");
+	CHECK_RET(fcntl(other, F_GETFL), original, "independent open");
+	char byte;
+	CHECK_RET(read(fd, &byte, 1), 1, "read with O_NOATIME");
+	/* Clearing before the last close must not retroactively charge the read. */
+	CHECK_RET(fcntl(fd, F_SETFL, 0), 0, "clear O_NOATIME");
+	CHECK_RET(fcntl(alias, F_GETFL), original, "dup sees cleared flags");
+	CHECK_RET(close(alias), 0, "close dup");
+	CHECK_RET(close(fd), 0, "close original");
+	CHECK(timespec_eq(fd_status(other).st_atim, times[0]), "atime preserved");
+
+	CHECK_RET(read(other, &byte, 1), 1, "ordinary read");
+	CHECK_RET(fcntl(other, F_SETFL, O_NOATIME), 0, "enable after read");
+	CHECK_RET(close(other), 0, "close independent fd");
+	struct stat st;
+	CHECK(stat(TMPFILE, &st) == 0 && st.st_atim.tv_sec > times[0].tv_sec,
+	      "earlier ordinary read still updates atime");
+	check_write_times(0, 0);
+	check_write_times(O_APPEND | O_NOATIME, 0);
+	check_write_times(O_NOATIME, 1);
+	CHECK_CLEANUP(unlink(TMPFILE) == 0, "unlink noatime file");
+	TEST_DONE();
 }
 
 static void test_create_timestamps(void)
@@ -638,6 +826,7 @@ int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
 
+	test_fcntl_noatime();
 	test_create_timestamps();
 	test_chmod_chown_ctime();
 	test_link_and_unlink_ctime();
