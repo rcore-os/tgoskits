@@ -593,21 +593,32 @@ impl FileLike for File {
         Ok(())
     }
 
-    fn noatime(&self) -> Option<bool> {
-        self.is_regular_file()
-            .then(|| self.inner.flags().contains(FileFlags::NOATIME))
+    fn mutable_status_flags(&self) -> Option<u32> {
+        let flags = self.inner.flags();
+        if flags.contains(FileFlags::PATH)
+            || self.inner.location().node_type() != NodeType::RegularFile
+        {
+            return None;
+        }
+        let mut result = self.open_flags & !(O_APPEND | O_NOATIME);
+        if flags.contains(FileFlags::APPEND) {
+            result |= O_APPEND;
+        }
+        if flags.contains(FileFlags::NOATIME) {
+            result |= O_NOATIME;
+        }
+        Some(result)
     }
 
-    fn set_noatime(&self, enabled: bool) {
-        self.inner.set_flag(FileFlags::NOATIME, enabled);
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        let mut status = FileFlags::empty();
+        status.set(FileFlags::APPEND, flags & O_APPEND != 0);
+        status.set(FileFlags::NOATIME, flags & O_NOATIME != 0);
+        Ok(self.inner.try_set_status_flags(status, expected_noatime))
     }
 
     fn open_flags(&self) -> u32 {
-        match self.noatime() {
-            Some(true) => self.open_flags | O_NOATIME,
-            Some(false) => self.open_flags & !O_NOATIME,
-            None => self.open_flags,
-        }
+        self.mutable_status_flags().unwrap_or(self.open_flags)
     }
 
     fn path(&self) -> Cow<'_, str> {
@@ -675,14 +686,6 @@ pub(crate) struct DirectoryPosition {
 }
 
 impl Directory {
-    fn set_status_flag(&self, flag: u32, enabled: bool) {
-        if enabled {
-            self.open_flags.fetch_or(flag, Ordering::Relaxed);
-        } else {
-            self.open_flags.fetch_and(!flag, Ordering::Relaxed);
-        }
-    }
-
     pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
         Self::from_admitted(PinnedLocation::new(inner)?, open_flags)
     }
@@ -765,17 +768,28 @@ impl FileLike for Directory {
     }
 
     fn set_append(&self, append: bool) -> StarryResult {
-        self.set_status_flag(O_APPEND, append);
+        if append {
+            self.open_flags.fetch_or(O_APPEND, Ordering::Relaxed);
+        } else {
+            self.open_flags.fetch_and(!O_APPEND, Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    fn noatime(&self) -> Option<bool> {
+    fn mutable_status_flags(&self) -> Option<u32> {
         let flags = self.open_flags();
-        (flags & O_PATH == 0).then_some(flags & O_NOATIME != 0)
+        (flags & O_PATH == 0).then_some(flags)
     }
 
-    fn set_noatime(&self, enabled: bool) {
-        self.set_status_flag(O_NOATIME, enabled);
+    fn try_set_status_flags(&self, flags: u32, expected_noatime: bool) -> StarryResult<bool> {
+        const MASK: u32 = O_APPEND | O_NOATIME;
+        Ok(self
+            .open_flags
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                ((old & O_NOATIME != 0) == expected_noatime)
+                    .then_some((old & !MASK) | (flags & MASK))
+            })
+            .is_ok())
     }
 
     fn path(&self) -> Cow<'_, str> {

@@ -55,18 +55,23 @@ impl FileCursor<'_> {
 
     /// Writes with the same access, append and accounting rules as [File::write].
     pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
-        self.file.check_write()?;
-        if !self.file.location().node_type().is_device()
+        // O_RDONLY | O_APPEND does not grant write access.
+        self.file
+            .access(FileFlags::WRITE)
+            .map_err(vfs_error_to_io_error)?;
+        let written = if !self.file.location().node_type().is_device()
             && let Ok(f) = self.file.access(FileFlags::APPEND)
         {
             let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
             if written != 0 {
                 *self.position = new_size;
             }
-            Ok(written)
+            written
         } else {
-            self.write_at_current(src).map_err(vfs_error_to_io_error)
-        }
+            self.write_at_current(src).map_err(vfs_error_to_io_error)?
+        };
+        self.file.record_write(written);
+        Ok(written)
     }
 
     /// Writes at the locked offset, ignoring append like [File::write_at].
@@ -191,6 +196,19 @@ impl File {
         } else {
             self.flags.fetch_and(!bits, Ordering::AcqRel);
         }
+    }
+
+    /// Atomically replaces APPEND and NOATIME, preserving all other flags.
+    /// Returns false without changing either bit if NOATIME changed since
+    /// the caller checked whether enabling it required permission.
+    pub fn try_set_status_flags(&self, flags: FileFlags, expected_noatime: bool) -> bool {
+        let mask = (FileFlags::APPEND | FileFlags::NOATIME).bits();
+        self.flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                ((old & FileFlags::NOATIME.bits() != 0) == expected_noatime)
+                    .then_some((old & !mask) | (flags.bits() & mask))
+            })
+            .is_ok()
     }
 
     /// Returns the file's current read/write cursor, or `None` for stream
@@ -354,17 +372,11 @@ impl File {
         }
     }
 
-    fn check_write(&self) -> ax_io::Result<()> {
-        let updates = if self.flags().contains(FileFlags::NOATIME) {
-            WRITTEN
-        } else {
-            ACCESSED | WRITTEN
-        };
-        self.access_flags.fetch_or(updates, Ordering::AcqRel);
-        // O_RDONLY|O_APPEND must not grant write access.
-        self.access(FileFlags::WRITE)
-            .map_err(vfs_error_to_io_error)?;
-        Ok(())
+    fn record_write(&self, written: usize) {
+        if written != 0 {
+            // A write must neither create nor discard a prior read's atime update.
+            self.access_flags.fetch_or(WRITTEN, Ordering::AcqRel);
+        }
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
@@ -372,8 +384,9 @@ impl File {
         if let Some(mut writer) = self.lock_cursor() {
             writer.write(src)
         } else {
-            self.check_write()?;
-            self.write_at(src, 0).map_err(vfs_error_to_io_error)
+            let written = self.write_at(src, 0).map_err(vfs_error_to_io_error)?;
+            self.record_write(written);
+            Ok(written)
         }
     }
 
@@ -681,6 +694,24 @@ mod tests {
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
         DirEntry::new_file(FileNode::new(node), Reference::root())
+    }
+
+    #[test]
+    fn stale_noatime_sample_cannot_restore_a_cleared_bit_or_change_append() {
+        let location = MetadataTrackingTestFile::fixture(false).into_location();
+        let file = File::new(
+            FileBackend::new_direct(location),
+            FileFlags::READ | FileFlags::NOATIME,
+        );
+
+        // One caller intends to retain NOATIME. A second clears it before commit.
+        let sampled = file.flags().contains(FileFlags::NOATIME);
+        assert!(file.try_set_status_flags(FileFlags::APPEND, true));
+        assert!(!file.try_set_status_flags(FileFlags::NOATIME, sampled));
+        assert_eq!(
+            file.flags().bits(),
+            (FileFlags::READ | FileFlags::APPEND).bits()
+        );
     }
 
     /// State shared by every description opened on one append provider.
@@ -1451,6 +1482,22 @@ mod tests {
             assert_eq!(recorded[0].ctime, None);
         }
 
+        // Rejected, failed and empty writes must leave no work for the final close.
+        let readonly = File::new(
+            FileBackend::new_direct(location.clone()),
+            FileFlags::READ | FileFlags::APPEND,
+        );
+        assert!(readonly.write(&b"x"[..]).is_err());
+        drop(readonly);
+        let failed = File::new(FileBackend::new_direct(location.clone()), FileFlags::WRITE);
+        assert!(matches!(
+            failed.write(&[0xff][..]),
+            Err(ax_io::Error::InvalidInput)
+        ));
+        assert_eq!(failed.write(&[][..]).unwrap(), 0);
+        drop(failed);
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
         // Write at t1 -> delayed drop at t2: mtime and ctime share the single t2 sample.
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
         let writer = File::new(FileBackend::new_direct(location), FileFlags::WRITE);
@@ -1462,6 +1509,6 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1].mtime, Some(t2));
         assert_eq!(recorded[1].ctime, Some(t2));
-        assert_eq!(recorded[1].atime, Some(t2));
+        assert_eq!(recorded[1].atime, None);
     }
 }

@@ -382,13 +382,17 @@ pub trait FileLike: Pollable + DowncastSync {
         Ok(())
     }
 
-    /// Returns the live O_NOATIME bit, or None for descriptions without a mutable bit.
-    fn noatime(&self) -> Option<bool> {
+    /// One snapshot of the open flags for descriptions with mutable
+    /// O_APPEND and O_NOATIME. Other descriptions retain append-only handling.
+    fn mutable_status_flags(&self) -> Option<u32> {
         None
     }
 
-    /// Updates O_NOATIME after the caller has checked ownership.
-    fn set_noatime(&self, _enabled: bool) {}
+    /// Commit both bits only if the ownership check still applies.
+    /// A stale NOATIME sample leaves both bits unchanged.
+    fn try_set_status_flags(&self, _flags: u32, _expected_noatime: bool) -> StarryResult<bool> {
+        Err(StarryError::OperationNotSupported)
+    }
 
     /// Per-close hook, invoked with the closing process's stable identity
     /// generation whenever a file

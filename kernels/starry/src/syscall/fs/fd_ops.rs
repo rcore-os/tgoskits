@@ -806,37 +806,44 @@ pub fn sys_fcntl(
         F_DUPFD_CLOEXEC => dup_fd_min(current, fd, arg as _, true),
         F_SETFL => {
             let f = get_file_like(fd)?;
-            let noatime = arg & O_NOATIME as usize != 0;
-            let change_noatime = f.noatime().is_some_and(|old| old != noatime);
-            // Check only the transition to O_NOATIME, before mutating any flags.
-            if change_noatime && noatime {
-                check_noatime_owner(&current.as_thread().cred(), f.stat()?.uid)?;
-            }
+            let flags = arg as u32;
             // linux-raw-sys exposes the O_ASYNC file status bit as FASYNC.
-            let async_mode = arg & (FASYNC as usize) != 0;
+            let async_mode = flags & FASYNC != 0;
             let async_mode_changed = async_mode != f.async_mode();
-            if async_mode_changed && !f.supports_async_mode() {
-                return Err(StarryError::NotATty);
+            loop {
+                let status = f.mutable_status_flags();
+                if flags & O_NOATIME != 0 && status.is_some_and(|old| old & O_NOATIME == 0) {
+                    check_noatime_owner(&current.as_thread().cred(), f.stat()?.uid)?;
+                }
+                if async_mode_changed && !f.supports_async_mode() {
+                    return Err(StarryError::NotATty);
+                }
+                // A concurrent clear can turn retention into a new enable.
+                if let Some(old) = status
+                    && !f.try_set_status_flags(flags, old & O_NOATIME != 0)?
+                {
+                    continue;
+                }
+                f.set_nonblocking(flags & O_NONBLOCK != 0)?;
+                if status.is_none() {
+                    f.set_append(flags & O_APPEND != 0)?;
+                }
+                break;
             }
-            f.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
-            f.set_append(arg & (O_APPEND as usize) > 0)?;
             if async_mode_changed {
                 f.set_async_mode(async_mode)?;
-            }
-            if change_noatime {
-                f.set_noatime(noatime);
             }
             Ok(0)
         }
         F_GETFL => {
             let f = get_file_like(fd)?;
 
-            let mut ret = f.open_flags() & !O_APPEND;
+            let mut ret = f.mutable_status_flags().unwrap_or_else(|| {
+                let flags = f.open_flags() & !O_APPEND;
+                if f.append() { flags | O_APPEND } else { flags }
+            });
             if f.nonblocking() {
                 ret |= O_NONBLOCK;
-            }
-            if f.append() {
-                ret |= O_APPEND;
             }
             if f.async_mode() {
                 // linux-raw-sys exposes the O_ASYNC file status bit as FASYNC.
