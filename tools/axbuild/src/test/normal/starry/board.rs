@@ -319,14 +319,7 @@ impl Starry {
                 let config_path = board_test_config.clone();
                 let case_dir = config_path.parent().context("board config has no parent")?;
                 super::board_params::apply_case_params(&mut config, &resolved_params)?;
-                if let Some(dtb) = &dtb_override {
-                    super::board_params::apply_dtb_override(&mut config, dtb);
-                } else if let Some(raw_dtb) = config.dtb_file.clone()
-                    && !raw_dtb.starts_with("${")
-                    && !Path::new(&raw_dtb).is_absolute()
-                {
-                    config.dtb_file = Some(case_dir.join(raw_dtb).to_string_lossy().into_owned());
-                }
+                super::board_params::apply_dtb_override(&mut config, dtb_override.as_ref());
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),
                     target_dir: self.app.target_dir(),
