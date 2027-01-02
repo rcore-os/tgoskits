@@ -7,6 +7,37 @@ license.workspace = true
 repository.workspace = true
 description = "ArceOS rdrive driver registration and rdif binding collection"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+display+rtc+serial+starfive-jh7110-dwmmc"
+features = ["host-test", "display", "rtc", "serial", "starfive-jh7110-dwmmc"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "pci-fdt-irq-capability"
+features = ["pci"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+rk3588-cpufreq"
+features = ["host-test", "rk3588-cpufreq"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+rockchip-sdhci"
+features = ["host-test", "rockchip-sdhci"]
+
+# Exercise the device-session state machine, not just the FDT parser.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+rknpu"
+features = ["host-test", "rknpu"]
+
+# Exercise the instance-DMA VirtIO block queue and its protocol tests.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+virtio-blk"
+features = ["host-test", "virtio-blk"]
+
+# Exercise the VirtIO network consumer and its protocol tests.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+virtio-net"
+features = ["host-test", "virtio-net"]
+
 [lib]
 name = "ax_driver"
 

@@ -8,6 +8,11 @@ documentation = "https://docs.rs/sdmmc-protocol"
 keywords = ["sd", "mmc", "sdio", "embedded", "no_std"]
 categories = ["embedded", "no-std", "hardware-support"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "rdif"
+no_default_features = true
+features = ["rdif"]
+
 [dependencies]
 embedded-hal = { version = "1", optional = true }
 dma-api.workspace = true

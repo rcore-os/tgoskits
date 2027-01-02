@@ -10,6 +10,9 @@ name = "nvme-driver"
 repository.workspace = true
 version = "0.8.2"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [dependencies]
 bytemuck = { workspace = true, features = ["derive"] }
 dma-api.workspace = true

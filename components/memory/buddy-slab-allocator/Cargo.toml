@@ -22,6 +22,10 @@ name = "buddy-slab-allocator"
 repository = "https://github.com/arceos-hypervisor/buddy-slab-allocator"
 version = "0.6.1"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [[bench]]
 harness = false
 name = "buddy_allocator"

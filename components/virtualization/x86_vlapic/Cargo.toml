@@ -12,6 +12,10 @@ license = "Apache-2.0"
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-none"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 host-test = ["ax-sync/host-test"]

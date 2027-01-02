@@ -9,6 +9,10 @@ name = "rdrive"
 repository.workspace = true
 version = "0.25.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 

@@ -7,6 +7,10 @@ authors = ["Yuekai Jia <equation618@gmail.com>"]
 description = "Public APIs and types for ArceOS modules"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 

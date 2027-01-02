@@ -9,6 +9,13 @@ name = "crab-usb"
 repository.workspace = true
 version = "0.12.1"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "kmod"
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "libusb"
+features = ["libusb"]
+
 [features]
 default = []
 host-test = ["ax-sync/host-test"]

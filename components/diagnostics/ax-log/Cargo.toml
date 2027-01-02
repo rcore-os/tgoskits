@@ -7,6 +7,10 @@ authors = ["Yuekai Jia <equation618@gmail.com>"]
 description = "Macros for multi-level formatted logging used by ArceOS"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 host-test = []

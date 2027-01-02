@@ -9,6 +9,14 @@ name = "someboot"
 repository.workspace = true
 version = "0.7.2"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "boot-resources"
+features = ["boot-resources"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "boot-resources+x86_64-elf"
+features = ["boot-resources", "x86_64-elf"]
+
 [[package.metadata.clippy.configurations]]
 name = "x86_64-bare"
 target = "x86_64-unknown-none"

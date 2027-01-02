@@ -9,6 +9,9 @@ repository.workspace = true
 version = "0.9.1"
 description = "An OS build lib toolkit used by arceos"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 

@@ -12,6 +12,10 @@ description = "OS-independent AIC8800 Wi-Fi driver core"
 # to the package-root firmware cache; source modules remain packaged.
 exclude = ["/firmware/"]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+rdif"
+features = ["host-test", "rdif"]
+
 [features]
 default = []
 host-test = []
