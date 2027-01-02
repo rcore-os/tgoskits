@@ -189,7 +189,7 @@ async fn run_request(root: &Path, request: Request) -> anyhow::Result<()> {
         external.as_deref(),
         selection.group.as_deref(),
     )?;
-    let selected = request.select(candidates)?;
+    let (mut selected, skipped) = request.select(candidates)?;
     if selection.list || selection.plan {
         return render_plan(root, external.as_deref(), &request, &selected);
     }
@@ -205,19 +205,54 @@ async fn run_request(root: &Path, request: Request) -> anyhow::Result<()> {
     if selection.os == Os::Axvisor {
         return axvisor::execute(root, &request, selected).await;
     }
-    for candidate in selected {
-        let entry = &candidate.entry;
-        match candidate.runtime {
-            Runtime::Arceos(build) => {
-                arceos::execute(root, entry, *build, &request.board_options).await?
+    if !request.all {
+        let Some(candidate) = selected.pop() else {
+            bail!("no application selected")
+        };
+        ensure!(selected.is_empty(), "expected exactly one application");
+        return run_one(root, &request, candidate).await;
+    }
+    run_batch(root, &request, selected, skipped).await
+}
+
+async fn run_one(root: &Path, request: &Request, candidate: Candidate) -> anyhow::Result<()> {
+    let entry = &candidate.entry;
+    match candidate.runtime {
+        Runtime::Arceos(build) => {
+            arceos::execute(root, entry, *build, &request.board_options).await
+        }
+        Runtime::Starry => {
+            starry::execute_entry(entry, &request.selection.cap, request.linux_stage).await
+        }
+        Runtime::Axvisor(_) => bail!("expected a grouped AxVisor execution"),
+    }
+}
+
+async fn run_batch(
+    root: &Path,
+    request: &Request,
+    selected: Vec<Candidate>,
+    skipped: usize,
+) -> anyhow::Result<()> {
+    // A failed preparation stops that application, not independent smoke jobs.
+    let mut summary = crate::execution::qemu::QemuTestSummary::default();
+    let total = selected.len();
+    for (index, candidate) in selected.into_iter().enumerate() {
+        let name = candidate.entry.id.clone();
+        println!("RUN [{}/{total}] {name} ({})", index + 1, request.target);
+        match run_one(root, request, candidate).await {
+            Ok(()) => summary.pass_with_detail(name, &request.target),
+            Err(error) => {
+                eprintln!("failed: {name}: {error:#}");
+                summary.fail_with_detail(name, format!("{error:#}"));
             }
-            Runtime::Starry => {
-                starry::execute_entry(entry, &selection.cap, request.linux_stage).await?
-            }
-            Runtime::Axvisor(_) => bail!("unexpected AxVisor application in another OS catalog"),
         }
     }
-    Ok(())
+    summary.finish_with_total_detail(
+        &format!("{} apps", request.selection.os.name()),
+        "app",
+        Some(&format!("selected={} skipped={skipped}", total + skipped)),
+    )
 }
 
 fn discover(
@@ -348,7 +383,7 @@ impl Request {
             validate_component(variant)?;
         }
         for capability in &selection.cap {
-            validate_component(capability)?;
+            catalog::validate_capability(capability)?;
         }
         ensure!(
             selection.os == Os::Starry || !self.linux_stage,
@@ -372,7 +407,7 @@ impl Request {
         Ok(())
     }
 
-    fn select(&self, candidates: Vec<Candidate>) -> anyhow::Result<Vec<Candidate>> {
+    fn select(&self, candidates: Vec<Candidate>) -> anyhow::Result<(Vec<Candidate>, usize)> {
         let mut selected: Vec<_> = candidates
             .into_iter()
             .filter(|app| {
@@ -387,18 +422,15 @@ impl Request {
         if self.selection.app.is_some() {
             self.select_variant(&mut selected)?;
         }
+        let total = selected.len();
         if self.all && !(self.selection.plan || self.selection.list) {
-            let mut excluded = Vec::new();
             selected.retain(|app| {
                 let blockers = self.blockers(app);
                 if !blockers.is_empty() {
-                    excluded.push(format!("{}: {}", app.entry.id, blockers.join("; ")));
+                    println!("SKIP\t{}\t{}", app.entry.id, blockers.join("; "));
                 }
                 blockers.is_empty()
             });
-            for reason in excluded {
-                eprintln!("Skipping blocked application: {reason}");
-            }
         }
         if let Some(id) = &self.selection.app {
             ensure!(
@@ -416,7 +448,8 @@ impl Request {
                 self.target
             );
         }
-        Ok(selected)
+        let skipped = total - selected.len();
+        Ok((selected, skipped))
     }
 
     fn select_variant(&self, selected: &mut Vec<Candidate>) -> anyhow::Result<()> {
@@ -488,7 +521,8 @@ mod tests {
         let mut apps = apps;
         apps[3].entry.requires.clone_from(&needs_cap.entry.requires);
         let request = qemu(&["--all"]);
-        let selected = request.select(apps).unwrap();
+        let (selected, skipped) = request.select(apps).unwrap();
+        assert_eq!(skipped, 1);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].entry.id, "smoke");
         assert!(selected[0].entry.variant.is_none());
@@ -497,7 +531,7 @@ mod tests {
         let variant = candidate("smoke", Some("debug"), false);
         let timer = candidate("timer/diagnostic", None, false);
         let request = qemu(&["--app", "smoke", "--variant", "debug"]);
-        let selected = request.select(vec![variant, smoke]).unwrap();
+        let (selected, _) = request.select(vec![variant, smoke]).unwrap();
         assert_eq!(selected[0].entry.variant.as_deref(), Some("debug"));
         assert!(qemu(&["--app", "timer"]).select(vec![timer]).is_err());
 
@@ -516,6 +550,12 @@ mod tests {
     #[test]
     fn query_only_requests_can_omit_app_but_board_runs_cannot() {
         assert!(qemu(&[]).validate().is_err());
+        assert!(
+            qemu(&["--list", "--cap", "board:OrangePi-5-Plus"])
+                .validate()
+                .is_ok()
+        );
+        assert!(qemu(&["--list", "--cap", "board:.."]).validate().is_err());
         assert!(qemu(&["--plan", "--json"]).validate().is_ok());
         assert!(AppCli::try_parse_from(["app", "qemu", "--arch", "aarch64", "--list"]).is_err());
         assert!(

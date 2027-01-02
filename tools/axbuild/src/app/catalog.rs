@@ -150,7 +150,7 @@ pub(super) fn validate_entries<'a>(
             );
         }
         for requirement in &entry.requires {
-            validate_component(requirement)?;
+            validate_capability(requirement)?;
         }
     }
     Ok(())
@@ -158,6 +158,10 @@ pub(super) fn validate_entries<'a>(
 
 pub(super) fn validate_id(id: &str) -> anyhow::Result<()> {
     id.split('/').try_for_each(validate_component)
+}
+
+pub(super) fn validate_capability(capability: &str) -> anyhow::Result<()> {
+    capability.split(':').try_for_each(validate_component)
 }
 
 pub(super) fn validate_component(component: &str) -> anyhow::Result<()> {
