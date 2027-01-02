@@ -542,6 +542,13 @@ impl Inotify {
                     retire_oneshot,
                 } => {
                     if !state.watches.contains_key(&wd) {
+                        // Release skipped event's Arc<str> outside the IRQ-save spinlock.
+                        evicted[idx][0] = Some(QueuedEvent {
+                            wd,
+                            mask,
+                            cookie,
+                            name,
+                        });
                         continue;
                     }
                     evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, cookie, name);
