@@ -1287,8 +1287,27 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         Ok(exit_reason)
     }
 
+    fn is_32bit_protected_mode(&self) -> X86VcpuResult<bool> {
+        if self.get_cpu_mode() != VmCpuMode::Protected {
+            return Ok(false);
+        }
+
+        let cs_access_rights = self
+            .cpu
+            .vmx_controls()
+            .expect("VMX policy CPU")
+            .read(VmcsGuest32::CS_ACCESS_RIGHTS)
+            .map_err(X86VcpuError::from)?;
+        Ok(cs_access_rights & (1 << 14) != 0)
+    }
+
     fn decode_apic_mmio_write_value(&self, exit_info: &VmxExitInfo) -> X86VcpuResult<usize> {
-        let mut rip = self.gla2gva(X86GuestVirtAddr::from(exit_info.guest_rip));
+        let start = self.gla2gva(X86GuestVirtAddr::from(exit_info.guest_rip));
+        if self.read_guest_u8(start)? == 0xa3 && self.is_32bit_protected_mode()? {
+            return Ok(self.cpu.registers().get_reg_of_index(0) as u32 as usize);
+        }
+
+        let mut rip = start;
         let mut rex = 0u8;
         let mut _operand_size_override = false;
 
@@ -1342,6 +1361,26 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
         }
 
         let start = self.gla2gva(X86GuestVirtAddr::from(exit_info.guest_rip));
+        if (local_apic || ioapic)
+            && let Ok(opcode) = self.read_guest_u8(start)
+            && matches!((write, opcode), (false, 0xa1) | (true, 0xa3))
+            && self.is_32bit_protected_mode().ok()?
+        {
+            // Reuse the 0x89/0x8b paths with reg 0 and a fixed 5-byte moffs32 length.
+            return self.decode_ept_apic_mmio_access(
+                crate::arch::x86_64::policy::decode::X86ApicMmioDecode {
+                    start,
+                    rip: start + 5,
+                    modrm: 0,
+                    rex: 0,
+                    opcode: if write { 0x89 } else { 0x8b },
+                    addr,
+                    write,
+                    local_apic,
+                },
+            );
+        }
+
         let mut rip = start;
         let mut rex = 0u8;
         let mut operand_size_override = false;
