@@ -17,14 +17,15 @@ pub(super) fn rights(segment: Segment) -> u32 {
 ///
 /// AMD VMCB packs `AVL/L/DB/G` at bits `8..=11` (removing bits `16..=19` of the
 /// GDT descriptor high dword), whereas Intel VMCS places them at bits `12..=15`.
+/// An unusable segment keeps every other attribute and only clears `P`, as
+/// Linux v6.12 `svm_set_segment` does, so `KVM_SET_SREGS` -> `KVM_GET_SREGS`
+/// preserves the same fields as the VMX access-rights encoding.
 pub(super) const fn vmcb_attr(segment: Segment) -> u16 {
-    if segment.unusable != 0 || segment.present == 0 {
-        return 0;
-    }
+    let present = (segment.present & 1 != 0) && segment.unusable == 0;
     (segment.segment_type as u16 & 0xf)
         | ((segment.s as u16 & 1) << 4)
         | ((segment.dpl as u16 & 0x3) << 5)
-        | ((segment.present as u16 & 1) << 7)
+        | ((present as u16) << 7)
         | ((segment.avl as u16 & 1) << 8)
         | ((segment.l as u16 & 1) << 9)
         | ((segment.db as u16 & 1) << 10)
@@ -133,11 +134,20 @@ mod tests {
             bytes_of(&code32)
         );
 
+        // Unusable segments keep every attribute except P, matching Linux
+        // v6.12 `svm_set_segment`, so `KVM_SET_SREGS` -> `KVM_GET_SREGS`
+        // preserves type/s/dpl/l/db/g like the VMX access-rights encoding.
         let unusable = Segment {
             unusable: 1,
             ..code64
         };
-        assert_eq!(vmcb_attr(unusable), 0);
+        assert_eq!(vmcb_attr(unusable), 0x0a1b);
+        let decoded = from_vmcb_segment(0x08, 0, 0xffff_ffff, 0x0a1b);
+        assert_eq!(
+            (decoded.unusable, decoded.present, decoded.segment_type),
+            (1, 0, 0xb)
+        );
+        assert_eq!((decoded.s, decoded.l, decoded.g), (1, 1, 1));
         assert_eq!(from_vmcb_segment(0, 0, 0, 0).unusable, 1);
     }
 }

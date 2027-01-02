@@ -1508,9 +1508,9 @@ mod tests {
         // Guest-visible CR0 and `KVM_GET_SREGS` must agree at every stop.
         vcpu.state().regs.rip = CR0_PROBE_IP;
         let expect_halt = |session: &mut super::super::Session<'_>,
-                               vcpu: &mut X86Vcpu,
-                               read: fn(&Regs) -> u64,
-                               cr0: u64| {
+                           vcpu: &mut X86Vcpu,
+                           read: fn(&Regs) -> u64,
+                           cr0: u64| {
             match next_exit(session, vcpu) {
                 Exit::Halt => {
                     assert_eq!(read(&vcpu.state().regs) & 0xffff_ffff, cr0);
@@ -1578,19 +1578,42 @@ mod tests {
         vmcb.state.ss.attr.set(0x0c93);
         vmcb.state.cpl.set(3);
         read_sregs_from_vmcb(&vmcb, &mut sregs);
-        assert_eq!((sregs.cs.g, sregs.cs.db, sregs.cs.segment_type), (1, 1, 0xb));
+        assert_eq!(
+            (sregs.cs.g, sregs.cs.db, sregs.cs.segment_type),
+            (1, 1, 0xb)
+        );
         assert_eq!((sregs.ds.g, sregs.ds.segment_type), (0, 3));
         assert_eq!((sregs.ss.dpl, sregs.ss.db, sregs.ss.unusable), (3, 1, 0));
-        assert_eq!(
-            effective_cpl(CR0_PE, RFLAGS_RESERVED_ONE, sregs.ss.dpl),
-            3
-        );
+        assert_eq!(effective_cpl(CR0_PE, RFLAGS_RESERVED_ONE, sregs.ss.dpl), 3);
 
         // An unusable SS (P=0) whose hardware attribute still carries DB.
         vmcb.state.ss.attr.set(0x0413);
         vmcb.state.cpl.set(0);
         read_sregs_from_vmcb(&vmcb, &mut sregs);
         assert_eq!((sregs.ss.unusable, sregs.ss.db, sregs.ss.dpl), (1, 0, 0));
+
+        // An unusable LDTR (no LDT loaded) keeps its system type through
+        // `KVM_SET_SREGS` -> VMCB -> `KVM_GET_SREGS`; only P is cleared.
+        let no_ldt = Sregs {
+            ldt: Segment {
+                present: 0,
+                unusable: 1,
+                ..reset.ldt
+            },
+            ..reset
+        };
+        write_sregs_to_vmcb(&no_ldt, RFLAGS_RESERVED_ONE, &mut vmcb);
+        assert_eq!(vmcb.state.ldtr.attr.get(), 0x0002);
+        read_sregs_from_vmcb(&vmcb, &mut sregs);
+        assert_eq!(
+            (
+                sregs.ldt.segment_type,
+                sregs.ldt.s,
+                sregs.ldt.present,
+                sregs.ldt.unusable
+            ),
+            (2, 0, 0, 1)
+        );
     }
 
     fn verify_svm_admission_and_exit_atomicity() {
