@@ -244,6 +244,8 @@ fn diskstats_row_preserves_linux_columns_and_truncates_milliseconds() {
         minor: 7,
     };
     let stats = ax_block::BlockIoStats {
+        sg_reads: 7,
+        sg_writes: 13,
         reads: 11,
         sectors_read: 17,
         read_ns: 999_999,

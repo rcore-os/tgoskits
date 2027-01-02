@@ -13,6 +13,7 @@ case "$CODEX_TEST_API_BASE" in
 esac
 case "${CODEX_TEST_SUITE:-all}" in
     all) set -- noninteractive tui ;;
+    crash) set -- before after ;;
     interrupt) set -- control interrupt stop ;;
     noninteractive|tui|resume) set -- "$CODEX_TEST_SUITE" ;;
     *) echo 'Unknown Codex test suite' >&2; exit 2 ;;

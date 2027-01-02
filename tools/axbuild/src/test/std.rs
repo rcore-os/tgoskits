@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use anyhow::{Context, bail};
 use cargo_metadata::{Metadata, Package};
@@ -51,18 +55,18 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
-    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    // Exercise the device-session state machine, not just the FDT parser.
     PackageFeatureProfile {
-        name: "host-test+virtio-blk",
+        name: "host-test+rknpu",
         no_default_features: false,
-        features: &["host-test", "virtio-blk"],
+        features: &["host-test", "rknpu"],
     },
-    // Exercises the VirtIO network consumer and its protocol
-    // tests.
+    // Probe adapters and the input IRQ action share a host binary. Block
+    // and network protocol tests live in the portable frontend packages.
     PackageFeatureProfile {
-        name: "host-test+virtio-net",
+        name: "host-test+virtio-blk+virtio-net+virtio-input",
         no_default_features: false,
-        features: &["host-test", "virtio-net"],
+        features: &["host-test", "virtio-blk", "virtio-net", "virtio-input"],
     },
 ];
 
@@ -306,8 +310,9 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let configured = declared_invocations(&metadata, &packages)?;
     let mut runner = ProcessCargoRunner;
-    let failed = run_std_tests(&mut runner, &workspace_root, &packages)?;
+    let failed = run_std_tests(&mut runner, &workspace_root, &packages, &configured)?;
 
     if failed.is_empty() {
         println!("all std tests passed");
@@ -401,10 +406,55 @@ fn parse_std_crates_csv(
     Ok(packages)
 }
 
+// The selected packages can enable features on their normal, single
+// invocation. Keep feature policy with its owner rather than in the runner.
+fn declared_invocations(
+    metadata: &Metadata,
+    selected: &[String],
+) -> anyhow::Result<HashMap<String, CargoTestInvocation>> {
+    let mut configured = HashMap::new();
+    for package in metadata.workspace_packages() {
+        let name = package.name.as_str();
+        if !selected.iter().any(|selected| selected == name) {
+            continue;
+        }
+        if let Some(invocation) = declared_invocation(name, &package.metadata, |feature| {
+            package.features.contains_key(feature)
+        })? {
+            configured.insert(name.to_owned(), invocation);
+        }
+    }
+    Ok(configured)
+}
+
+fn declared_invocation(
+    name: &str,
+    metadata: &serde_json::Value,
+    is_feature: impl Fn(&str) -> bool,
+) -> anyhow::Result<Option<CargoTestInvocation>> {
+    let Some(value) = metadata.pointer("/axbuild/std_test_features") else {
+        return Ok(None);
+    };
+    if package_feature_profiles(name).is_some() {
+        bail!("package `{name}` already has fixed std test profiles");
+    }
+    let features: Vec<String> = serde_json::from_value(value.clone()).with_context(|| {
+        format!("invalid [package.metadata.axbuild].std_test_features for `{name}`")
+    })?;
+    if features.is_empty() || features.iter().any(|feature| !is_feature(feature)) {
+        bail!("package `{name}` must select existing features in std_test_features");
+    }
+    Ok(Some(CargoTestInvocation {
+        features,
+        ..CargoTestInvocation::default_for(name)
+    }))
+}
+
 fn run_std_tests<R: CargoRunner>(
     runner: &mut R,
     workspace_root: &Path,
     packages: &[String],
+    configured: &HashMap<String, CargoTestInvocation>,
 ) -> anyhow::Result<Vec<String>> {
     let mut failed = Vec::new();
 
@@ -419,7 +469,10 @@ fn run_std_tests<R: CargoRunner>(
             );
             run_feature_profiles(runner, workspace_root, package, profiles)?
         } else {
-            let invocation = CargoTestInvocation::default_for(package);
+            let invocation = configured
+                .get(package)
+                .cloned()
+                .unwrap_or_else(|| CargoTestInvocation::default_for(package));
             println!(
                 "[{}/{}] cargo {}",
                 index + 1,
@@ -457,10 +510,14 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
-        | "ax-net"
         | "dma-api"
         | "buddy-slab-allocator"
         | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
+        "ax-net" => Some(&[PackageFeatureProfile {
+            name: "host-test+vsock",
+            no_default_features: false,
+            features: &["host-test", "vsock"],
+        }]),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
@@ -474,6 +531,25 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         }]),
         "ax-plat" | "ax-time" => Some(HOST_TEST_FEATURE_PROFILES),
         "ax-driver" => Some(AX_DRIVER_FEATURE_PROFILES),
+        // Keep the default kernel profile. File handles, quotas and task
+        // snapshots only exist with the optional device consumers enabled.
+        "starry" => Some(&[
+            PackageFeatureProfile {
+                name: "default",
+                no_default_features: false,
+                features: &[],
+            },
+            PackageFeatureProfile {
+                name: "rknpu+jpeg+rga",
+                no_default_features: false,
+                features: &["rknpu", "jpeg", "rga"],
+            },
+            PackageFeatureProfile {
+                name: "kvm",
+                no_default_features: false,
+                features: &["kvm"],
+            },
+        ]),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
         "crab-usb" => Some(CRAB_USB_FEATURE_PROFILES),
         "acpica-interpreter" => Some(ACPICA_FEATURE_PROFILES),
@@ -565,7 +641,7 @@ pub(crate) fn count_test_cases(output: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::PathBuf};
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -654,11 +730,21 @@ mod tests {
     fn std_test_runner_collects_all_failures() {
         let root = PathBuf::from("/tmp/workspace");
         let packages = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let metadata = serde_json::json!({"axbuild":{"std_test_features":["render"]}});
+        assert!(declared_invocation("gamma", &metadata, |_| false).is_err());
+        let configured = declared_invocation("gamma", &metadata, |feature| feature == "render")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            configured.args(),
+            ["test", "-p", "gamma", "--features", "render"]
+        );
         let mut runner = FakeCargoRunner::succeeding()
             .with_status(CargoTestInvocation::default_for("alpha"), false)
-            .with_status(CargoTestInvocation::default_for("gamma"), false);
+            .with_status(configured.clone(), false);
 
-        let failed = run_std_tests(&mut runner, &root, &packages).unwrap();
+        let overrides = HashMap::from([("gamma".to_owned(), configured)]);
+        let failed = run_std_tests(&mut runner, &root, &packages, &overrides).unwrap();
 
         assert_eq!(failed, vec!["alpha", "gamma"]);
         assert_eq!(runner.invocations.len(), packages.len());
@@ -707,7 +793,8 @@ mod tests {
             invocations: Vec::new(),
         };
 
-        let failed = run_std_tests(&mut runner, &root, &["alpha".to_owned()]).unwrap();
+        let failed =
+            run_std_tests(&mut runner, &root, &["alpha".to_owned()], &HashMap::new()).unwrap();
 
         assert_eq!(failed, vec!["alpha"]);
         assert_eq!(runner.invocations, vec![(root, invocation)]);

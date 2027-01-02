@@ -2,6 +2,7 @@
 
 use ax_io::prelude::*;
 use ax_sync::Mutex;
+use axpoll::IoEvents;
 
 use super::VsockStreamTransport;
 use crate::{
@@ -11,13 +12,6 @@ use crate::{
     state::*,
     vsock::{VsockAddr, VsockConnId, connection_manager::*},
 };
-
-fn retire_listener(port: u32) {
-    let retired = VSOCK_CONN_MANAGER.lock().unlisten(port);
-    for (conn_id, connection) in retired {
-        retire_connection(conn_id, connection);
-    }
-}
 
 impl VsockStreamTransport {
     pub(in crate::vsock) fn bind(&self, mut local_addr: VsockAddr) -> NetResult<()> {
@@ -31,7 +25,13 @@ impl VsockStreamTransport {
                         local_addr.port = manager.allocate_port()?;
                     }
                     let conn_id = VsockConnId::listening(local_addr.port);
-                    manager.create_connection(conn_id, local_addr, None, ConnectionState::Idle)?
+                    manager.create_connection(
+                        conn_id,
+                        local_addr,
+                        None,
+                        ConnectionState::Idle,
+                        self.source.clone(),
+                    )?
                 };
                 let conn_id = VsockConnId::listening(local_addr.port);
 
@@ -64,7 +64,10 @@ impl VsockStreamTransport {
             conn.lock().set_state(ConnectionState::Listening);
             trace!("Vsock listening on {:?}", local_addr);
             Ok(())
-        })
+        })?;
+        // The worker may already have queued a request during device setup.
+        self.source.notify(IoEvents::IN);
+        Ok(())
     }
 
     pub(in crate::vsock) fn try_accept(&self) -> NetResult<(VsockStreamTransport, VsockAddr)> {
@@ -86,6 +89,7 @@ impl VsockStreamTransport {
         drop(manager);
 
         let new_transport = VsockStreamTransport {
+            source: conn.source.clone(),
             conn_id: Mutex::new_initialized(Some(conn_id)),
             connection: Mutex::new_initialized(Some(conn)),
             state: StateLock::new(State::Connected),
@@ -133,6 +137,7 @@ impl VsockStreamTransport {
                 local_addr,
                 Some(peer_addr),
                 ConnectionState::Connecting,
+                self.source.clone(),
             )?;
 
             if let Err(error) = vsock_connect(conn_id) {
@@ -152,7 +157,11 @@ impl VsockStreamTransport {
             *self.connection.lock() = Some(conn);
             debug!("Vsock connecting from {} to {:?}", local_port, peer_addr);
             Ok(())
-        })
+        })?;
+        // Cover completion racing publication of the replacement handle.
+        self.source
+            .notify(IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+        Ok(())
     }
 
     pub(in crate::vsock) fn connect_status(&self) -> NetResult<ConnectStatus> {
@@ -267,6 +276,7 @@ impl VsockStreamTransport {
             state.set_state(ConnectionState::Closed);
             previous
         };
+        conn.wake_closed();
         let conn_id = *self.conn_id.lock();
         if let Some(conn_id) = conn_id {
             match previous_state {
@@ -292,5 +302,12 @@ impl VsockStreamTransport {
             .get_connection()
             .ok()
             .and_then(|conn| conn.lock().peer_addr()))
+    }
+}
+
+fn retire_listener(port: u32) {
+    let retired = VSOCK_CONN_MANAGER.lock().unlisten(port);
+    for (conn_id, connection) in retired {
+        retire_connection(conn_id, connection);
     }
 }

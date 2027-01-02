@@ -351,6 +351,16 @@ pub trait BlockController: crate::DriverGeneric {
     /// Returns immutable namespace information for the exposed block device.
     fn device_info(&self) -> DeviceInfo;
 
+    /// Stable platform registration ID for a controller whose entire binding
+    /// supports kernel handoff. Only an adapter owning the DMA and interrupt
+    /// binding may opt in. It must mask sources on `QuiesceIrqs` and confirm
+    /// DMA retirement before reporting `Shutdown`; the runtime still drains
+    /// requests and checks the actual shutdown result. Wrappers must establish
+    /// this guarantee for their own resources rather than forwarding blindly.
+    fn handoff_device_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns the maximum number of I/O queues this configured controller can
     /// expose. Runtime CPU and IRQ-vector limits may reduce the requested count.
     fn max_io_queues(&self) -> usize;

@@ -231,8 +231,12 @@ impl NvmeQueueState {
         request: &OwnedRequest,
     ) -> Result<PrpMapping, BlkError> {
         let data = request.data.as_ref().ok_or(BlkError::InvalidRequest)?;
+        let list_entries = page_size / core::mem::size_of::<u64>();
+        let max_pages = list_entries
+            .saturating_mul(MAX_PRP_LIST_PAGES)
+            .saturating_add(1);
         let (prp_pages, free_prp_lists) = (&mut self.prp_pages, &mut self.free_prp_lists);
-        let mut prps = PrpPageAccumulator::new(prp_pages);
+        let mut prps = PrpPageAccumulator::new(prp_pages, max_pages);
         for segment in data.segments() {
             prps.push_segment(segment.addr.as_u64(), segment.len.get(), page_size)?;
         }
@@ -367,15 +371,17 @@ pub(super) fn alloc_prp_lists(nvme: &Nvme, depth: usize) -> NvmeResult<Vec<Coher
 
 struct PrpPageAccumulator<'a> {
     pages: &'a mut Vec<u64>,
+    max_pages: usize,
     last_end: Option<u64>,
     current_page_end: Option<u64>,
 }
 
 impl<'a> PrpPageAccumulator<'a> {
-    fn new(pages: &'a mut Vec<u64>) -> Self {
+    fn new(pages: &'a mut Vec<u64>, max_pages: usize) -> Self {
         pages.clear();
         Self {
             pages,
+            max_pages,
             last_end: None,
             current_page_end: None,
         }
@@ -386,7 +392,7 @@ impl<'a> PrpPageAccumulator<'a> {
     }
 
     fn push_segment(&mut self, addr: u64, len: usize, page_size: usize) -> Result<(), BlkError> {
-        if page_size == 0 || len == 0 {
+        if !page_size.is_power_of_two() || page_size < core::mem::size_of::<u64>() || len == 0 {
             return Err(BlkError::InvalidRequest);
         }
         let page_size = u64::try_from(page_size).map_err(|_| BlkError::InvalidRequest)?;
@@ -410,19 +416,20 @@ impl<'a> PrpPageAccumulator<'a> {
 
     fn ensure_page_entry(&mut self, cursor: u64, page_size: u64) -> Result<(), BlkError> {
         let Some(last_end) = self.last_end else {
-            self.push_page(cursor, page_size)?;
-            return Ok(());
+            // Only the very first PRP entry may carry an intra-page offset.
+            return self.push_page(cursor, page_size);
         };
         let current_page_end = self.current_page_end.ok_or(BlkError::InvalidRequest)?;
-        if cursor < last_end {
-            return Err(BlkError::InvalidRequest);
-        }
-        if cursor == last_end && cursor < current_page_end {
+        if last_end != current_page_end {
+            // Until the current controller page ends, the next segment must
+            // continue seamlessly with no intra-page hole.
+            if cursor != last_end {
+                return Err(BlkError::InvalidRequest);
+            }
             return Ok(());
         }
-        if cursor != last_end && last_end != current_page_end {
-            return Err(BlkError::InvalidRequest);
-        }
+        // At a completed controller page boundary, the next PRP entry may jump
+        // to any lower or higher page-aligned device address in logical order.
         if !cursor.is_multiple_of(page_size) {
             return Err(BlkError::InvalidRequest);
         }
@@ -430,6 +437,9 @@ impl<'a> PrpPageAccumulator<'a> {
     }
 
     fn push_page(&mut self, addr: u64, page_size: u64) -> Result<(), BlkError> {
+        if self.pages.len() >= self.max_pages {
+            return Err(BlkError::InvalidRequest);
+        }
         let page_base = addr / page_size * page_size;
         let page_end = page_base
             .checked_add(page_size)
@@ -459,16 +469,21 @@ pub(super) fn limits(
         .unwrap_or_default()
         .min(u16::MAX as usize + 1) as u32;
     let max_bytes = (max_blocks as usize).saturating_mul(lba_size);
+    let prp_max_pages = prp_entries
+        .saturating_mul(MAX_PRP_LIST_PAGES)
+        .saturating_add(1);
     let current = dma.constraints();
-    let dma = dma.with_constraints(dma_api::DmaConstraints {
-        align: current.align.max(lba_size),
-        max_segment_size: Some(
-            current
-                .max_segment_size
-                .map_or(max_bytes, |limit| limit.min(max_bytes)),
-        ),
-        ..current
-    });
+    let max_segments = current
+        .max_segments
+        .map_or(prp_max_pages, |limit| limit.get().min(prp_max_pages))
+        .max(1);
+    let mut queue_constraints = dma_api::DmaConstraints::new(u64::MAX)
+        .with_align(lba_size)
+        .with_max_segment_size(max_bytes);
+    if let Some(max_segments) = core::num::NonZeroUsize::new(max_segments) {
+        queue_constraints = queue_constraints.with_max_segments(max_segments);
+    }
+    let dma = dma.with_constraints(current.intersect(queue_constraints));
     QueueLimits {
         dma,
         dma_length_alignment: lba_size,
@@ -476,7 +491,7 @@ pub(super) fn limits(
         max_submit_batch: max_inflight.max(1),
         max_blocks_per_request: max_blocks,
         max_write_zeroes_blocks: 0,
-        max_segments: 1,
+        max_segments,
         supported_flags: RequestFlags::NONE,
         supports_flush: true,
     }
@@ -574,7 +589,10 @@ mod tests {
         assert_eq!(limits.dma_length_alignment, 512);
         assert_eq!(limits.max_blocks_per_request, 1024);
         assert_eq!(limits.dma.constraints().max_segment_size, Some(256 * 1024));
-        assert_eq!(limits.max_segments, 1);
+        assert_eq!(
+            limits.max_segments,
+            4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1
+        );
         assert_eq!(limits.max_submit_batch, 8);
         assert!(limits.supports_flush);
     }
@@ -638,7 +656,8 @@ mod tests {
         let list_entries = page_size / core::mem::size_of::<u64>();
         let page_count = {
             let mut pages = Vec::new();
-            let mut accumulator = PrpPageAccumulator::new(&mut pages);
+            let mut accumulator =
+                PrpPageAccumulator::new(&mut pages, list_entries * MAX_PRP_LIST_PAGES + 1);
             assert_eq!(
                 accumulator.push_segment(0x1e00, max_request_bytes, page_size),
                 Ok(())
@@ -653,7 +672,10 @@ mod tests {
     #[test]
     fn prp_pages_split_at_controller_page_boundaries() {
         let mut scratch = Vec::new();
-        let mut pages = PrpPageAccumulator::new(&mut scratch);
+        let mut pages = PrpPageAccumulator::new(
+            &mut scratch,
+            4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1,
+        );
 
         pages.push_segment(0x1800, 4096, 4096).unwrap();
 
@@ -663,7 +685,10 @@ mod tests {
     #[test]
     fn prp_pages_coalesce_contiguous_split_segments() {
         let mut scratch = Vec::new();
-        let mut pages = PrpPageAccumulator::new(&mut scratch);
+        let mut pages = PrpPageAccumulator::new(
+            &mut scratch,
+            4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1,
+        );
 
         pages.push_segment(0x1000, 4096, 4096).unwrap();
         pages.push_segment(0x2000, 2048, 4096).unwrap();
@@ -675,10 +700,206 @@ mod tests {
     #[test]
     fn prp_pages_reject_unaligned_non_contiguous_segment() {
         let mut scratch = Vec::new();
-        let mut pages = PrpPageAccumulator::new(&mut scratch);
+        let mut pages = PrpPageAccumulator::new(
+            &mut scratch,
+            4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1,
+        );
 
         pages.push_segment(0x1000, 2048, 4096).unwrap();
 
         assert!(pages.push_segment(0x2800, 512, 4096).is_err());
+    }
+
+    #[test]
+    fn prp_pages_allow_descending_cross_page_jumps_in_logical_order() {
+        let mut scratch = Vec::new();
+        let max_pages = 4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1;
+        let mut pages = PrpPageAccumulator::new(&mut scratch, max_pages);
+
+        pages.push_segment(0x5800, 2048, 4096).unwrap();
+        pages.push_segment(0x2000, 4096, 4096).unwrap();
+        pages.push_segment(0x1000, 4096, 4096).unwrap();
+
+        assert_eq!(pages.into_pages(), [0x5800, 0x2000, 0x1000]);
+    }
+
+    #[test]
+    fn prp_pages_reject_intra_page_holes_and_capacity_overflow() {
+        let mut scratch = Vec::new();
+        let max_pages = 4096 / core::mem::size_of::<u64>() * MAX_PRP_LIST_PAGES + 1;
+
+        for (first, second) in [
+            ((0x1000, 2048), (0x1a00, 512)),
+            ((0x1000, 2048), (0x2000, 2048)),
+            ((0x5000, 2048), (0x2000, 2048)),
+            ((0x1000, 2048), (0x1000, 2048)),
+        ] {
+            let mut pages = PrpPageAccumulator::new(&mut scratch, max_pages);
+            pages.push_segment(first.0, first.1, 4096).unwrap();
+            assert_eq!(
+                pages.push_segment(second.0, second.1, 4096),
+                Err(BlkError::InvalidRequest),
+                "hole or overlap {first:?} -> {second:?} must be rejected"
+            );
+        }
+
+        let mut pages = PrpPageAccumulator::new(&mut scratch, max_pages);
+        for index in 0..max_pages {
+            let addr = ((max_pages - index) as u64) * 4096;
+            pages.push_segment(addr, 4096, 4096).unwrap();
+        }
+        assert_eq!(pages.into_pages().len(), max_pages);
+
+        let mut overflow = PrpPageAccumulator::new(&mut scratch, max_pages);
+        for index in 0..max_pages {
+            overflow
+                .push_segment((index as u64 + 1) * 4096, 4096, 4096)
+                .unwrap();
+        }
+        assert_eq!(
+            overflow.push_segment(0x90_0000, 4096, 4096),
+            Err(BlkError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn queue_limits_narrow_max_segments_with_device_constraints() {
+        let namespace = Namespace {
+            id: 1,
+            lba_size: 4096,
+            lba_count: 1024,
+            metadata_size: 0,
+        };
+        let limits = limits(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::Coherent,
+                dma_api::DmaConstraints::new(u64::MAX)
+                    .with_max_segments(core::num::NonZeroUsize::new(8).unwrap()),
+            ),
+            4096,
+            None,
+            namespace,
+            4,
+        );
+        assert_eq!(limits.max_segments, 8);
+        assert_eq!(
+            limits.dma.constraints().max_segments,
+            core::num::NonZeroUsize::new(8)
+        );
+    }
+
+    #[test]
+    fn build_prp_mapping_retries_without_losing_data_when_prp_list_pool_is_empty() {
+        use alloc::{
+            alloc::{alloc_zeroed, dealloc},
+            boxed::Box,
+        };
+        use core::{
+            alloc::Layout,
+            num::NonZeroUsize,
+            ptr::NonNull,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ThreeAddrDma(AtomicUsize);
+        unsafe impl dma_api::DmaAllocation for ThreeAddrDma {
+            fn page_size(&self) -> usize {
+                4096
+            }
+            unsafe fn alloc_contiguous(
+                &self,
+                _constraints: dma_api::DmaConstraints,
+                layout: Layout,
+            ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+                const ADDRS: [u64; 3] = [0x9000, 0x5000, 0x2000];
+                let addr = ADDRS[self.0.fetch_add(1, Ordering::Relaxed)];
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
+                    .ok_or(dma_api::DmaError::NoMemory)?;
+                Ok(unsafe {
+                    dma_api::DmaAllocHandle::new(ptr, ptr, dma_api::DmaAddr::from(addr), layout)
+                })
+            }
+            unsafe fn dealloc_contiguous(
+                &self,
+                handle: dma_api::DmaAllocHandle,
+            ) -> Result<(), dma_api::DmaError> {
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+            unsafe fn alloc_coherent(
+                &self,
+                _constraints: dma_api::DmaConstraints,
+                _layout: Layout,
+            ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+                Err(dma_api::DmaError::NoMemory)
+            }
+            unsafe fn dealloc_coherent(
+                &self,
+                _handle: dma_api::DmaAllocHandle,
+            ) -> Result<(), dma_api::DmaError> {
+                Ok(())
+            }
+        }
+        unsafe impl dma_api::DmaStreaming for ThreeAddrDma {
+            unsafe fn map_streaming(
+                &self,
+                _constraints: dma_api::DmaConstraints,
+                _addr: NonNull<u8>,
+                _size: NonZeroUsize,
+                _direction: dma_api::DmaDirection,
+            ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
+                Err(dma_api::DmaError::NoMemory)
+            }
+            unsafe fn unmap_streaming(
+                &self,
+                _handle: dma_api::DmaMapHandle,
+            ) -> Result<(), dma_api::DmaError> {
+                Ok(())
+            }
+        }
+        impl dma_api::DmaBinding for ThreeAddrDma {}
+        impl dma_api::DmaCache for ThreeAddrDma {}
+
+        let op = Box::leak(Box::new(ThreeAddrDma(AtomicUsize::new(0))));
+        let dma = dma_api::DeviceDma::new(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::Coherent,
+                dma_api::DmaConstraints::new(u64::MAX).with_align(4096),
+            ),
+            op,
+        );
+        let page = NonZeroUsize::new(4096).unwrap();
+        let buffers = alloc::vec![
+            dma_api::CpuDmaBuffer::new_zero(&dma, page, 4096, dma_api::DmaDirection::ToDevice)
+                .unwrap(),
+            dma_api::CpuDmaBuffer::new_zero(&dma, page, 4096, dma_api::DmaDirection::ToDevice)
+                .unwrap(),
+            dma_api::CpuDmaBuffer::new_zero(&dma, page, 4096, dma_api::DmaDirection::ToDevice)
+                .unwrap(),
+        ];
+        let prepared = dma_api::PreparedDma::prepare_scatter(
+            &dma,
+            dma_api::DmaDirection::ToDevice,
+            buffers,
+            NonZeroUsize::new(3).unwrap(),
+        )
+        .unwrap();
+        let request = OwnedRequest {
+            op: RequestOp::Write,
+            lba: 0,
+            block_count: 3,
+            data: Some(prepared),
+            flags: RequestFlags::NONE,
+        };
+        let mut state = empty_queue_state(1);
+
+        // Two-page descending works without any PRP list; three pages require a list.
+        assert!(matches!(
+            state.build_prp_mapping(4096, &request),
+            Err(BlkError::Retry)
+        ));
+        assert_eq!(request.data.as_ref().unwrap().segments().len(), 3);
     }
 }

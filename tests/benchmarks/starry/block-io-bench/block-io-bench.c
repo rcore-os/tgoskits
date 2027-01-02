@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -121,6 +122,33 @@ static uint64_t now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
+static int parse_diskstats_line(const char *line, unsigned *major_out, unsigned *minor_out,
+                                char name[64], struct disk_counters *counters) {
+    unsigned long long reads;
+    unsigned long long reads_merged;
+    unsigned long long sectors_read;
+    unsigned long long read_ms;
+    unsigned long long writes;
+    unsigned long long writes_merged;
+    unsigned long long sectors_written;
+    unsigned long long write_ms;
+    unsigned long long inflight;
+    unsigned long long io_ms;
+    unsigned long long weighted_io_ms;
+    int fields = sscanf(
+        line, "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        major_out, minor_out, name, &reads, &reads_merged, &sectors_read, &read_ms, &writes,
+        &writes_merged, &sectors_written, &write_ms, &inflight, &io_ms, &weighted_io_ms);
+    if (fields != 14) {
+        return 0;
+    }
+    counters->reads = (uint64_t)reads;
+    counters->sectors_read = (uint64_t)sectors_read;
+    counters->writes = (uint64_t)writes;
+    counters->sectors_written = (uint64_t)sectors_written;
+    return 1;
+}
+
 static int read_disk_counters(const char *device, struct disk_counters *counters) {
     FILE *diskstats = fopen("/proc/diskstats", "r");
     if (diskstats == NULL) {
@@ -128,32 +156,17 @@ static int read_disk_counters(const char *device, struct disk_counters *counters
     }
 
     char line[512];
+    char name[64];
+    unsigned disk_major;
+    unsigned disk_minor;
+    struct disk_counters current;
     int found = 0;
     while (fgets(line, sizeof(line), diskstats) != NULL) {
-        unsigned major;
-        unsigned minor;
-        char name[64];
-        unsigned long long reads;
-        unsigned long long reads_merged;
-        unsigned long long sectors_read;
-        unsigned long long read_ms;
-        unsigned long long writes;
-        unsigned long long writes_merged;
-        unsigned long long sectors_written;
-        unsigned long long write_ms;
-        unsigned long long inflight;
-        unsigned long long io_ms;
-        unsigned long long weighted_io_ms;
-        int fields = sscanf(
-            line,
-            "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
-            &major, &minor, name, &reads, &reads_merged, &sectors_read, &read_ms, &writes,
-            &writes_merged, &sectors_written, &write_ms, &inflight, &io_ms, &weighted_io_ms);
-        if (fields == 14 && strcmp(name, device) == 0) {
-            counters->reads = (uint64_t)reads;
-            counters->sectors_read = (uint64_t)sectors_read;
-            counters->writes = (uint64_t)writes;
-            counters->sectors_written = (uint64_t)sectors_written;
+        if (!parse_diskstats_line(line, &disk_major, &disk_minor, name, &current)) {
+            continue;
+        }
+        if (strcmp(name, device) == 0) {
+            *counters = current;
             found = 1;
             break;
         }
@@ -186,28 +199,68 @@ static struct disk_probe discover_root_disk(void) {
     char target[256];
     char filesystem[64];
     char options[256];
+    char mount_device[64] = {0};
     while (fscanf(mounts, "%255s %255s %63s %255s %*u %*u", source, target, filesystem,
                   options) == 4) {
         if (strcmp(target, "/") == 0 && strncmp(source, "/dev/", 5) == 0) {
             const char *device = source + 5;
             size_t device_len = strlen(device);
-            if (device_len < sizeof(probe.device)) {
-                memcpy(probe.device, device, device_len + 1);
+            if (device_len < sizeof(mount_device)) {
+                memcpy(mount_device, device, device_len + 1);
             }
             break;
         }
     }
     fclose(mounts);
 
-    struct disk_counters counters;
-    if (probe.device[0] != '\0' && read_disk_counters(probe.device, &counters)) {
-        probe.available = 1;
+    char base_device[64] = {0};
+    size_t mount_len = strlen(mount_device);
+    memcpy(base_device, mount_device, mount_len + 1);
+    base_block_device(base_device);
+
+    struct stat root_stat;
+    unsigned root_major = 0;
+    unsigned root_minor = 0;
+    int have_root_device = stat("/", &root_stat) == 0;
+    if (have_root_device) {
+        root_major = (unsigned)major(root_stat.st_dev);
+        root_minor = (unsigned)minor(root_stat.st_dev);
+    }
+
+    FILE *diskstats = fopen("/proc/diskstats", "r");
+    if (diskstats == NULL) {
         return probe;
     }
-    base_block_device(probe.device);
-    if (probe.device[0] != '\0' && read_disk_counters(probe.device, &counters)) {
-        probe.available = 1;
+
+    /* Prefer direct names, then resolve aliases such as /dev/root by device number. */
+    char line[512];
+    char name[64];
+    unsigned major_value;
+    unsigned minor_value;
+    struct disk_counters ignored;
+    int best_priority = 0;
+    while (fgets(line, sizeof(line), diskstats) != NULL) {
+        if (!parse_diskstats_line(line, &major_value, &minor_value, name, &ignored)) {
+            continue;
+        }
+        int priority = 0;
+        if (mount_device[0] != '\0' && strcmp(name, mount_device) == 0) {
+            priority = 3;
+        } else if (base_device[0] != '\0' && strcmp(name, base_device) == 0) {
+            priority = 2;
+        } else if (have_root_device && major_value == root_major && minor_value == root_minor) {
+            priority = 1;
+        }
+        if (priority > best_priority) {
+            memcpy(probe.device, name, strlen(name) + 1);
+            best_priority = priority;
+            if (priority == 3) {
+                break;
+            }
+        }
     }
+    fclose(diskstats);
+    probe.available = best_priority != 0;
     return probe;
 }
 

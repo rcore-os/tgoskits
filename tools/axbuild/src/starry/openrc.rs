@@ -65,7 +65,7 @@ fn prepare_overlay(workspace: &Path, image: &Path) -> anyhow::Result<Option<temp
             digest.update(fs::read_link(entry.path())?.as_os_str().as_encoded_bytes());
         }
     }
-    let version = format!("{:x}\n", digest.finalize());
+    let version = format!("{}\n", hex::encode(digest.finalize()));
     if inject::read_text_file(image, MARKER)?.as_deref() == Some(&version) {
         return Ok(None);
     }

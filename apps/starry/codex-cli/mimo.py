@@ -160,12 +160,19 @@ class Session:
                     self.end_headers()
                     started = True
                     completed = False
+                    data = bytearray()
                     for line in response:
-                        if line.startswith(b'data:') and line[5:].lstrip().startswith(b'{'):
-                            event = json.loads(line[5:])
-                            session.record(event, mode)
-                            if event.get('type') == 'response.completed':
-                                completed = True
+                        # Account only through the first complete response.completed
+                        # event. Forward trailing bytes and still check for I/O errors.
+                        if not completed and line.startswith(b'data:'):
+                            data.extend(line[5:])  # Keep newlines between JSON fragments.
+                        elif line in (b'\n', b'\r\n'):
+                            if data.lstrip().startswith(b'{'):
+                                event = json.loads(data)
+                                session.record(event, mode)
+                                if event.get('type') == 'response.completed':
+                                    completed = True
+                            data.clear()
                         self.wfile.write(line)
                     error = None if completed else 'MiMo stream ended before response.completed'
                     session.finish_request(request_id, error)

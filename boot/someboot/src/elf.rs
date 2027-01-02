@@ -15,6 +15,65 @@ impl Rela {
     }
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) mod hot {
+    use core::ops::Range;
+
+    use crate::{arch::relocate, boot_resources::PhysicalRange, kexec};
+
+    /// Check the image before calling the statically selected relocation pass.
+    /// No function pointer or GOT entry is available at physical entry.
+    ///
+    /// # Safety
+    /// The boot CPU must have exclusive access to the image with translation off.
+    /// `window_paddr` must name a readable, immutable two-page handoff window.
+    /// `image` and `rela` must be PC-relative addresses from the same image that
+    /// `relocate::try_apply` relocates without accessing globals or the GOT.
+    #[inline(always)]
+    pub(crate) unsafe fn apply(window_paddr: usize, image: usize, rela: Range<usize>) -> usize {
+        let empty = rela.start == rela.end;
+        // SAFETY: the physical entry supplies the live linker addresses and
+        // keeps the handoff window readable and immutable through this check.
+        if let Err(error) = unsafe { kexec::precheck_hot_relocations(window_paddr, image, rela) } {
+            return error as usize;
+        }
+        if empty {
+            return 0;
+        }
+        usize::from(!relocate::try_apply())
+    }
+
+    /// Restore link-time values once the final mapping is available. Cold boots
+    /// and unrepresentable ranges use the architecture's linker-based reset.
+    ///
+    /// # Safety
+    /// The boot CPU must still exclusively own the image and its writable
+    /// destinations. The published record, if any, must describe the same
+    /// immutable table already validated and applied with `r_type`.
+    pub(crate) unsafe fn reset(r_type: u32, sync: impl FnOnce()) {
+        let Some(record) = kexec::record() else {
+            return relocate::reset();
+        };
+        if record.rela.len == 0 {
+            return;
+        }
+        let Some(table) = mapped_rela(&record.rela) else {
+            return relocate::reset();
+        };
+        // SAFETY: this is the live alias of the prechecked, unchanged table.
+        // Its validated targets are writable at their linked addresses now.
+        unsafe { super::reset(table.start as *mut u8, table.end as *const u8, r_type) };
+        sync();
+    }
+
+    fn mapped_rela(rela: &PhysicalRange) -> Option<Range<usize>> {
+        let start = usize::try_from(rela.start).ok()?;
+        let len = usize::try_from(rela.len).ok()?;
+        let start = crate::mem::phys_to_virt(start) as usize;
+        Some(start..start.checked_add(len)?)
+    }
+}
+
 /// Validates the complete linker table before applying any relative relocation.
 /// Returns `false` without writing when a record violates the image bounds.
 ///
@@ -86,14 +145,7 @@ pub unsafe fn apply_reloc(
 /// 应用 .rela.dyn 重定位
 /// # Safety
 /// 此函数操作裸指针，调用者必须确保传入的指针范围有效且指向合法的 RELA 重定位表。
-pub unsafe fn reset(r_type: u32) {
-    unsafe extern "C" {
-        fn __rela_dyn_begin();
-        fn __rela_dyn_end();
-    }
-    let start = __rela_dyn_begin as *mut u8;
-    let end = __rela_dyn_end as *const u8;
-
+pub unsafe fn reset(start: *mut u8, end: *const u8, r_type: u32) {
     let num_entries = (end as usize - start as usize) / size_of::<Rela>();
     let relocations = unsafe { core::slice::from_raw_parts_mut(start as *mut Rela, num_entries) };
     for reloc in relocations {

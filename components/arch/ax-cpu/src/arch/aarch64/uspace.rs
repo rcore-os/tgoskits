@@ -6,7 +6,7 @@ use core::{
 };
 
 use aarch64_cpu::registers::FAR_EL1;
-pub use aarch64_cpu::registers::{ESR_EL1, Readable};
+pub use aarch64_cpu::registers::{ESR_EL1, Read};
 use ax_memory_addr::VirtAddr;
 pub use tock_registers::{
     LocalRegisterCopy, RegisterLongName, UIntLike,

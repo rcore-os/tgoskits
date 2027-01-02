@@ -14,8 +14,8 @@ use std::{
 };
 
 use dma_api::{
-    DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-    InFlightDma,
+    CacheOps, DeviceDma, DmaAllocHandle, DmaAllocation, DmaBinding, DmaCache, DmaConstraints,
+    DmaDirection, DmaError, DmaMapHandle, DmaStreaming, InFlightDma,
 };
 use irq_framework::{HwIrq, IrqDomainId, IrqId};
 use rdif_block::{
@@ -46,7 +46,7 @@ std::thread_local! {
     static DMA_ALLOCATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-impl DmaOp for TestDmaOp {
+unsafe impl DmaAllocation for TestDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -55,10 +55,10 @@ impl DmaOp for TestDmaOp {
         &self,
         _constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        let cpu_addr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+    ) -> Result<DmaAllocHandle, DmaError> {
+        let cpu_addr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(DmaError::NoMemory)?;
         DMA_ALLOCATIONS.set(DMA_ALLOCATIONS.get() + 1);
-        Some(unsafe {
+        Ok(unsafe {
             DmaAllocHandle::new(
                 cpu_addr,
                 cpu_addr,
@@ -68,23 +68,25 @@ impl DmaOp for TestDmaOp {
         })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         constraints: DmaConstraints,
         layout: Layout,
-    ) -> Option<DmaAllocHandle> {
+    ) -> Result<DmaAllocHandle, DmaError> {
         unsafe { self.alloc_contiguous(constraints, layout) }
     }
 
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        unsafe { self.dealloc_contiguous(handle) };
-        Ok(())
+        unsafe { self.dealloc_contiguous(handle) }
     }
+}
 
+unsafe impl DmaStreaming for TestDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: DmaConstraints,
@@ -96,7 +98,23 @@ impl DmaOp for TestDmaOp {
         Ok(unsafe { DmaMapHandle::new(addr, (addr.as_ptr() as u64).into(), layout, None) })
     }
 
-    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
+
+impl DmaBinding for TestDmaOp {}
+
+impl DmaCache for TestDmaOp {
+    fn cache_ops(&self) -> Option<&dyn CacheOps> {
+        Some(self)
+    }
+}
+
+impl CacheOps for TestDmaOp {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
 }
 
 static TEST_DMA_OP: TestDmaOp = TestDmaOp;
@@ -686,6 +704,10 @@ impl BlockController for LifecycleController {
         test_queue_info().device
     }
 
+    fn handoff_device_id(&self) -> Option<u64> {
+        Some(42)
+    }
+
     fn max_io_queues(&self) -> usize {
         1
     }
@@ -1061,7 +1083,6 @@ impl BlockIrqRegistrar for TestIrqRegistrar {
         &self,
         _name: String,
         _irq: IrqId,
-        _cpu: usize,
         action: BlockIrqAction,
     ) -> BlockResult<Box<dyn BlockIrqRegistration>> {
         let log = self

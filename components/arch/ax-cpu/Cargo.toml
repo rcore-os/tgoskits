@@ -44,13 +44,14 @@ x86_64 = { version = "0.15", default-features = false, features = [
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu.workspace = true
-tock-registers.workspace = true
+# Keep system-register fields and local copies on aarch64-cpu's version.
+tock-registers = "0.12"
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv.workspace = true
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-loongArch64 = "0.2"
+loongArch64 = "0.2.7"
 
 
 [lints.clippy]

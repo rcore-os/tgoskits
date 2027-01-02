@@ -2,7 +2,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use aarch64_cpu::registers::{ESR_EL2, FAR_EL2, HCR_EL2, Readable};
+use aarch64_cpu::registers::{ESR_EL2, FAR_EL2, HCR_EL2, Read};
 
 use super::super::{
     fp,

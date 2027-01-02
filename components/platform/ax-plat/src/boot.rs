@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::{fmt, marker::PhantomData, num::NonZeroUsize};
 
 #[cfg(feature = "fdt")]
-pub use fdt_parser::Fdt;
+pub use fdt_parser::{FdtError, base::Fdt};
 pub use rdif_image_core::Scanout;
 use trait_ffi::def_extern_trait;
 
@@ -101,9 +101,16 @@ pub trait BootIf {
         None
     }
 
-    /// Returns the platform's validated flattened device tree, if present.
+    /// Returns a borrowed, allocation-free view of the platform's validated
+    /// flattened device tree, if present.
     #[cfg(feature = "fdt")]
     fn get_fdt() -> Option<&'static Fdt<'static>> {
+        None
+    }
+
+    /// Returns the raw bytes of the platform's validated flattened device tree,
+    /// if present.
+    fn fdt_bytes() -> Option<&'static [u8]> {
         None
     }
 
@@ -139,6 +146,25 @@ pub trait BootIf {
     fn reclaimed_initramfs() -> Option<PhysicalRange> {
         None
     }
+
+    /// Returns the unique device registration ID admitted for a userspace
+    /// kernel handoff. The platform must establish the boot source, fixed
+    /// topology and absence of unaccounted devices, including unbound ones.
+    /// The runtime separately verifies root ownership and shutdown capability.
+    fn uspace_handoff_device() -> Option<u64> {
+        None
+    }
+
+    /// Offers retired execution pages once. Platforms without inherited pages
+    /// have nothing to transfer. Only a successful transfer permits later reuse.
+    ///
+    /// # Safety
+    /// Call on the primary CPU after installing the new stack, page tables,
+    /// vectors and CPU-local state, before starting other CPUs or consumers.
+    /// The platform must offer only exclusive, permanently mapped RAM excluded
+    /// from the allocator. The callback must not reenter and may return true
+    /// only after taking ownership of the entire range.
+    unsafe fn complete_kexec_boot_takeover(_transfer: fn(PhysicalRange) -> bool) {}
 
     /// Draws through the current boot mapping without exporting its address.
     /// Returns `false` if no usable display was supplied.

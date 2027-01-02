@@ -17,7 +17,7 @@ use super::{
 use crate::{
     context::{AXVISOR_SNAPSHOT_FILE, STARRY_SNAPSHOT_FILE, WorkspaceContext, axbuild_tmp_dir},
     image::{config::ImageConfig, spec::ImageSpecRef, storage::Storage},
-    support::ovmf::OvmfFirmware,
+    support::{fingerprint::sha256_hex, ovmf::OvmfFirmware},
 };
 
 pub(super) struct OsPayloads {
@@ -117,6 +117,7 @@ impl OsPayloads {
                 None,
                 BootScenario {
                     name: "starry-userspace",
+                    dtb: None,
                     kernel: &self.starry,
                     initramfs: Some(&self.userspace),
                     cmdline: Some("rdinit=/bin/sh -- /axloader-smoke.sh x86-handoff STARRY"),
@@ -130,6 +131,7 @@ impl OsPayloads {
                 Some(1),
                 BootScenario {
                     name: "axvisor-linux-guest",
+                    dtb: None,
                     kernel: &self.axvisor,
                     initramfs: Some(&self.guests),
                     cmdline: Some("axvisor.vm_start=1"),
@@ -206,8 +208,6 @@ async fn build_os(workspace: &WorkspaceContext, os: &str, config: &Path) -> anyh
 }
 
 fn read_published_guest_bundle(stdout: &str) -> anyhow::Result<Vec<u8>> {
-    use sha2::{Digest, Sha256};
-
     use crate::axvisor::bundle::{BUNDLE_REPORT_PREFIX, GuestBundleArtifact};
     let reports = stdout
         .lines()
@@ -220,7 +220,7 @@ fn read_published_guest_bundle(stdout: &str) -> anyhow::Result<Vec<u8>> {
     let artifact: GuestBundleArtifact = serde_json::from_str(reports[0])?;
     let bytes = fs::read(&artifact.path).context("read published AxVisor guest archive")?;
     ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == artifact.sha256,
+        sha256_hex(&bytes) == artifact.sha256,
         "published AxVisor guest archive checksum mismatch"
     );
     Ok(bytes)
@@ -260,8 +260,6 @@ async fn attach_guest_console(qemu: &QemuChild, root: &Path, vm_id: u32) -> anyh
 
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::axvisor::bundle::{BUNDLE_REPORT_PREFIX, GuestBundleArtifact};
 
@@ -272,7 +270,7 @@ mod tests {
         fs::write(&archive, b"selected guest catalog").unwrap();
         let record = serde_json::to_string(&GuestBundleArtifact {
             path: archive.clone(),
-            sha256: format!("{:x}", Sha256::digest(b"selected guest catalog")),
+            sha256: sha256_hex(b"selected guest catalog"),
         })
         .unwrap();
         let output = format!("ordinary build output\n{BUNDLE_REPORT_PREFIX}{record}\n");

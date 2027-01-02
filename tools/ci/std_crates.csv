@@ -16,6 +16,8 @@ trait-ffi
 irq-framework
 rdif-base
 rdif-cpufreq
+rdif-intc
+rdif-msi
 rdrive
 mmio-api
 axbacktrace
@@ -33,12 +35,19 @@ ax-fs-ng
 ax-io
 axfs-ng-vfs
 ax-graphics
+ax-mm
 ax-memory-set
 ax-task
 ax-sched
 ax-linked-list-r4l
 axpanic
 axklib
+ax-virtio-blk
+ax-virtio-input
+ax-virtio-net
+ax-virtio-queue
+ax-virtio-transport
+ax-virtio-vsock
 virtio-gpu
 ax-log
 axfs-backends
@@ -57,7 +66,10 @@ dwmmc-host
 intel-hda
 motorcomm-yt6801
 nvme-driver
+dwmac
+pcie
 realtek-rtl8125
+rockchip-iommu
 rockchip-jpeg
 rockchip-npu
 rockchip-pwm
@@ -72,6 +84,7 @@ someboot
 efi-boot
 ranges-ext
 somehal
+ax-riscv-plic
 riscv-aia-driver
 arm-gic-driver
 loongarch-intc-driver
@@ -111,3 +124,5 @@ tg-studio
 claude-code-runner
 starry-harness-terminal
 tg-xtask
+linux-ivshmem-subscriber
+tgos-ivshmem-zephyr

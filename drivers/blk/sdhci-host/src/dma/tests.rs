@@ -237,7 +237,7 @@ impl TestDma {
     }
 }
 
-impl dma_api::DmaOp for TestDma {
+unsafe impl dma_api::DmaAllocation for TestDma {
     fn page_size(&self) -> usize {
         4096
     }
@@ -246,48 +246,40 @@ impl dma_api::DmaOp for TestDma {
         &self,
         _constraints: dma_api::DmaConstraints,
         layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(unsafe {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+        let ptr =
+            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(dma_api::DmaError::NoMemory)?;
+        Ok(unsafe {
             dma_api::DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as usize as u64).into(), layout)
         })
     }
 
-    unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+    unsafe fn dealloc_contiguous(
+        &self,
+        handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
         self.deallocations.fetch_add(1, Ordering::SeqCst);
         unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        Ok(())
     }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: dma_api::DmaConstraints,
         _layout: Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
-        None
-    }
-
-    fn sync_alloc_for_device(
-        &self,
-        handle: &dma_api::DmaAllocHandle,
-        offset: usize,
-        size: usize,
-        direction: DmaDirection,
-    ) {
-        assert_eq!(offset, 0);
-        assert!(size <= handle.size());
-        if direction == DmaDirection::ToDevice {
-            self.published.store(size, Ordering::Relaxed);
-        }
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+        Err(dma_api::DmaError::NoMemory)
     }
 
     unsafe fn dealloc_coherent(
         &self,
         handle: dma_api::DmaAllocHandle,
     ) -> Result<(), dma_api::DmaError> {
-        unsafe { self.dealloc_contiguous(handle) };
-        Ok(())
+        unsafe { self.dealloc_contiguous(handle) }
     }
+}
 
+unsafe impl dma_api::DmaStreaming for TestDma {
     unsafe fn map_streaming(
         &self,
         _constraints: dma_api::DmaConstraints,
@@ -307,7 +299,40 @@ impl dma_api::DmaOp for TestDma {
         })
     }
 
-    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+    unsafe fn unmap_streaming(
+        &self,
+        _handle: dma_api::DmaMapHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
+}
+
+impl dma_api::DmaBinding for TestDma {}
+
+impl dma_api::DmaCache for TestDma {
+    fn cache_ops(&self) -> Option<&dyn dma_api::CacheOps> {
+        Some(self)
+    }
+
+    unsafe fn sync_alloc_for_device(
+        &self,
+        handle: &dma_api::DmaAllocHandle,
+        offset: usize,
+        size: usize,
+        direction: DmaDirection,
+    ) {
+        assert_eq!(offset, 0);
+        assert!(size <= handle.size());
+        if direction == DmaDirection::ToDevice {
+            self.published.store(size, Ordering::Relaxed);
+        }
+    }
+}
+
+impl dma_api::CacheOps for TestDma {
+    unsafe fn flush(&self, _addr: NonNull<u8>, _size: usize) {}
+
+    unsafe fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {}
 }
 
 fn test_device_dma(provider: &'static TestDma) -> DeviceDma {

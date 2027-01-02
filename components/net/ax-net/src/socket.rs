@@ -27,7 +27,7 @@ use core::{
 };
 
 use ax_io::prelude::*;
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness};
 use bitflags::bitflags;
 use enum_dispatch::enum_dispatch;
 
@@ -483,41 +483,15 @@ impl From<VsockSocket> for Socket {
     }
 }
 
-impl Pollable for Socket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Socket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
         match self {
-            Socket::Tcp(tcp) => tcp.poll(),
-            Socket::Udp(udp) => udp.poll(),
-            Socket::Raw(raw) => raw.poll(),
-            Socket::Unix(unix) => unix.poll(),
+            Socket::Tcp(tcp) => tcp.poll_ready(q),
+            Socket::Udp(udp) => udp.poll_ready(q),
+            Socket::Raw(raw) => raw.poll_ready(q),
+            Socket::Unix(unix) => unix.poll_ready(q),
             #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => vsock.poll(),
-        }
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        match self {
-            Socket::Tcp(tcp) => unsafe { tcp.register_shared(sink, events) },
-            Socket::Udp(udp) => unsafe { udp.register_shared(sink, events) },
-            Socket::Raw(raw) => unsafe { raw.register_shared(sink, events) },
-            Socket::Unix(unix) => unsafe { unix.register_shared(sink, events) },
-            #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => unsafe { vsock.register_shared(sink, events) },
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        match self {
-            Socket::Tcp(tcp) => unsafe { tcp.register_exclusive(sink, events) },
-            Socket::Udp(udp) => unsafe { udp.register_exclusive(sink, events) },
-            Socket::Raw(raw) => unsafe { raw.register_exclusive(sink, events) },
-            Socket::Unix(unix) => unsafe { unix.register_exclusive(sink, events) },
-            #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => unsafe { vsock.register_exclusive(sink, events) },
+            Socket::Vsock(vsock) => vsock.poll_ready(q),
         }
     }
 }

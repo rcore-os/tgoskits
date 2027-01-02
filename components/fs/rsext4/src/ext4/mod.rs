@@ -41,6 +41,7 @@ pub use mkfs::{
     BlockGroupLayout, FsLayoutInfo, MkfsOptions, compute_fs_layout, mkfs, mkfs_with_options,
 };
 pub use mount::MountOptions;
+pub(crate) use mount::MountPolicy;
 pub use owned::{
     CompletedDirectoryLookup, CompletedInodeRead, CompletedInodeTableRead, CompletedInodeWrite,
     CompletedLiveInodeRead, CreateOutcome, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,

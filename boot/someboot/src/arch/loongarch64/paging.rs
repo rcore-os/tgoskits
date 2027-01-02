@@ -88,7 +88,7 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
 ) -> Result<(), E> {
     use crate::mem::mmu::MappingPurpose;
     let excluded = inputs.excluded;
-    let kernel = inputs.kernel.clone();
+    let image = &inputs.layout.image;
     let pte = PteConfig {
         read: true,
         writable: true,
@@ -99,9 +99,9 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     visit(
         MappingPurpose::Memory(crate::mem::MemoryType::KImage),
         MapConfig {
-            vaddr: VirtAddr::from_usize(inputs.kernel_va),
-            paddr: kernel.start.into(),
-            size: kernel.len(),
+            vaddr: VirtAddr::from_usize(image.virt.start),
+            paddr: image.phys.start.into(),
+            size: image.phys.len(),
             pte,
             allow_huge: true,
             flush: false,
@@ -176,14 +176,14 @@ pub(crate) fn reserve_fixed_resources(
 }
 
 pub fn relocate_kernel_to_vm_code(memory: BootMappingMemory) -> ! {
-    let table = memory.mappings.build().unwrap_or_else(|error| {
+    let (table, layout) = memory.mappings.build().unwrap_or_else(|error| {
         crate::entry::abort_boot(format_args!(
             "failed to build LoongArch page tables: {error}"
         ))
     });
 
     let tb_addr = table.root_paddr();
-    crate::mem::mmu::set_boot_table(table);
+    crate::mem::mmu::set_boot_table(table, layout);
 
     println!(
         "Boot page table at physical address: {:#x}",
@@ -203,7 +203,6 @@ pub fn relocate_kernel_to_vm_code(memory: BootMappingMemory) -> ! {
     };
 
     let v_sp = __va(to_phys(sym_running_addr!(__cpu0_stack_top))) as usize;
-    let v_entry = __kimage_va(mmu_entry_phys) as usize;
 
     println!("Setting up page table...");
 

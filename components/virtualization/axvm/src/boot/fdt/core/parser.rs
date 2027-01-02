@@ -1266,6 +1266,13 @@ impl PassthroughFirmware {
             }
         }
 
+        // Every direct guest parent above is an enabled PLIC. Before
+        // publishing bare source numbers, prove that they all refer to the
+        // same controller. The physical tree may instead contain an APLIC.
+        #[cfg(target_arch = "riscv64")]
+        if guest_handles.is_some() && !passthrough_interrupts.is_empty() {
+            super::interrupt::guest_plic_controller(fdt)?;
+        }
         Ok(passthrough_interrupts)
     }
 }
@@ -4188,6 +4195,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             [11]
         );
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn passthrough_does_not_merge_equal_source_numbers_from_different_controllers() {
+        let mut fdt = Fdt::from_bytes(&fdt_with_platform_timer_and_device_interrupts()).unwrap();
+        let second = fdt.add_node(fdt.root_id(), Node::new("interrupt-controller@1"));
+        let intc = fdt.node_mut(second).unwrap();
+        set_test_interrupt_controller(intc);
+        intc.set_property(fdt_edit::Property::new("interrupt-controller", vec![]));
+        intc.set_property(prop_u32("phandle", 2));
+        let gpio = fdt.get_by_path_id("/gpio@10003000").unwrap();
+        let device = fdt.node_mut(gpio).unwrap();
+        device.set_property(prop_u32("interrupt-parent", 2));
+        device.set_property(prop_u32_list("interrupts", &[11]));
+        let mut config = AxVMConfig::new(AxVMConfigParams {
+            id: 1,
+            name: "passthrough".to_string(),
+            phys_cpu_ls: PhysCpuList::new(1, None, None),
+            pass_through_devices: ["/virtio_mmio@10001000", "/gpio@10003000"]
+                .into_iter()
+                .map(|path| HostDeviceAssignment {
+                    name: path.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        // Both host devices share the same physical line. A projected
+        // second guest controller would silently merge distinct identities.
+        let mut host = Fdt::from_bytes(&fdt_with_platform_timer_and_device_interrupts()).unwrap();
+        let host_gpio = host.get_by_path_id("/gpio@10003000").unwrap();
+        host.node_mut(host_gpio)
+            .unwrap()
+            .set_property(prop_u32_list("interrupts", &[11]));
+        let result = super::resolve_passthrough(
+            &mut config,
+            &GuestConfig::default(),
+            &fdt.encode(),
+            Some(&host.encode()),
+        );
+        assert!(
+            matches!(result, Err(crate::AxVmError::Unsupported { .. })),
+            "{result:?}"
+        );
+        assert!(config.pass_through_irqs().is_empty());
+        assert!(
+            config
+                .pass_through_devices()
+                .iter()
+                .all(|device| device.length == 0)
+        );
+        super::resolve_passthrough(
+            &mut config,
+            &GuestConfig::default(),
+            &host.encode(),
+            Some(&host.encode()),
+        )
+        .unwrap();
+        assert_eq!(config.pass_through_irqs().len(), 1);
+        assert_eq!(config.pass_through_devices().len(), 2);
     }
 
     #[test]

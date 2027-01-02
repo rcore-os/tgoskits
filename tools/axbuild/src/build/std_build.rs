@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::fingerprint::sha256_hex;
 
 pub(super) struct StdBuildTarget {
     pub(super) target_name: String,
@@ -621,8 +622,8 @@ pub(super) fn shell_single_quote(value: &str) -> String {
 }
 
 pub(super) fn short_content_hash(contents: &str) -> String {
-    let digest = Sha256::digest(contents.as_bytes());
-    format!("{digest:x}").chars().take(16).collect()
+    let digest = sha256_hex(contents.as_bytes());
+    digest[..16].to_owned()
 }
 
 pub(super) fn set_executable(path: &Path) -> anyhow::Result<()> {

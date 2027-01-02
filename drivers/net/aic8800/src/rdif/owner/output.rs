@@ -90,7 +90,9 @@ impl OwnerOutputs {
     fn take_tx_frame_inner(&mut self) -> Option<(TxToken, Vec<u8>)> {
         let buffer = self.queues.tx_submit.try_pop()?;
         let length = buffer.len();
-        buffer.complete_for_cpu(length);
+        buffer
+            .complete_from_cpu()
+            .expect("aic8800 software TX queue rejects in-flight buffers");
         let frame = buffer.read_with_cpu(length, |bytes| bytes.to_vec());
         let token = TxToken::new(self.next_tx_token);
         self.next_tx_token = self.next_tx_token.wrapping_add(1).max(1);
@@ -233,6 +235,8 @@ impl OwnerOutputs {
             .tx_tokens
             .remove(index)
             .ok_or(AicError::CompletionMismatch)?;
+        // SAFETY: firmware reported completion of `token`, so `buffer` is no longer in flight.
+        unsafe { buffer.complete_tx() };
         match self.queues.tx_complete.try_push(buffer) {
             Ok(()) => {
                 self.queue_progress = true;
@@ -257,7 +261,9 @@ impl OwnerOutputs {
             return Ok(false);
         };
         debug_assert!(frame.len() <= buffer.capacity());
-        buffer.complete_for_cpu(buffer.capacity());
+        buffer
+            .complete_from_cpu()
+            .expect("aic8800 software RX queue rejects in-flight buffers");
         buffer.write_with_cpu(|target| target[..frame.len()].copy_from_slice(&frame));
         let completion = RxCompletion::from_cpu(buffer, frame.len());
         match self.queues.rx_complete.try_push(completion) {

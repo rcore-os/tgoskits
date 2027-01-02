@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     build::CommonConfig,
     context::{AppContext, WorkspaceContext},
-    support::{ovmf::OvmfFirmware, process::output_tail},
+    support::{fingerprint::sha256_hex, ovmf::OvmfFirmware, process::output_tail},
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(75);
@@ -306,6 +306,7 @@ struct BootKernels {
 struct BootScenario<'a> {
     name: &'a str,
     kernel: &'a [u8],
+    dtb: Option<&'a [u8]>,
     initramfs: Option<&'a [u8]>,
     cmdline: Option<&'a str>,
     expected_lines: &'a [&'a str],
@@ -491,9 +492,17 @@ pub(crate) async fn test_direct_ota(
 
     let kernels = kernels.context("boot smoke kernels were not built")?;
     let host_initramfs = host_initramfs.context("host initramfs was not packed")?;
+    // Exercise EFI table rollback on the injected 202 failure in the combined
+    // scenario. The LoongArch frontend has already left boot services.
+    let dtb = matches!(profile.firmware_arch, Arch::X64).then(|| {
+        let mut tree = fdt_edit::Fdt::new();
+        tree.add_node(tree.root_id(), fdt_edit::Node::new("chosen"));
+        tree.encode().as_ref().to_vec()
+    });
     let scenarios = [
         BootScenario {
             name: "no-options",
+            dtb: None,
             kernel: &kernels.cmdline,
             initramfs: None,
             cmdline: None,
@@ -502,6 +511,7 @@ pub(crate) async fn test_direct_ota(
         },
         BootScenario {
             name: "cmdline-only",
+            dtb: None,
             kernel: &kernels.cmdline,
             initramfs: None,
             cmdline: Some("axloader.cmdline=qemu-direct"),
@@ -513,6 +523,7 @@ pub(crate) async fn test_direct_ota(
         },
         BootScenario {
             name: "initramfs-only",
+            dtb: None,
             kernel: &kernels.initramfs,
             initramfs: Some(&host_initramfs),
             cmdline: None,
@@ -521,6 +532,7 @@ pub(crate) async fn test_direct_ota(
         },
         BootScenario {
             name: "both",
+            dtb: dtb.as_deref(),
             kernel: &kernels.initramfs,
             initramfs: Some(&host_initramfs),
             cmdline: Some("axloader.cmdline=qemu-direct"),
@@ -555,6 +567,7 @@ pub(crate) async fn test_direct_ota(
         root,
         BootScenario {
             name: "esp-initramfs-fallback",
+            dtb: None,
             kernel: &kernels.initramfs,
             initramfs: None,
             cmdline: None,
@@ -576,7 +589,7 @@ pub(crate) async fn test_direct_ota(
     .await?;
     println!("axloader OTA QEMU: checking failed uploads on stable B");
 
-    let digest = format!("{:x}", Sha256::digest(&old_loader));
+    let digest = sha256_hex(&old_loader);
     let wrong = upload(&client, port, &old_loader, &"0".repeat(64)).await?;
     ensure!(
         wrong.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
@@ -867,7 +880,7 @@ async fn server_assignment(
     image: &[u8],
 ) -> anyhow::Result<()> {
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-    let digest = format!("{:x}", Sha256::digest(image));
+    let digest = sha256_hex(image);
     let response = client
         .put(format!("http://127.0.0.1:{port}/api/v1/ota/image"))
         .header(
@@ -1129,7 +1142,7 @@ async fn elf_rejection_matrix(
 ) -> anyhow::Result<()> {
     let base = format!("http://127.0.0.1:{port}/api/v1/boot/jobs");
     let mismatch_id = "qemu-length-mismatch";
-    let mismatch_digest = format!("{:x}", Sha256::digest(kernel));
+    let mismatch_digest = sha256_hex(kernel);
     let mismatch_manifest = serde_json::json!({
         "boot_id": mismatch_id,
         "kernel": {"size": kernel.len(), "sha256": mismatch_digest.clone()},
@@ -1212,7 +1225,7 @@ async fn elf_rejection_matrix(
     );
 
     let short_id = "qemu-short-upload";
-    let short_digest = format!("{:x}", Sha256::digest(kernel));
+    let short_digest = sha256_hex(kernel);
     let short_manifest = serde_json::json!({
         "boot_id": short_id,
         "kernel": {"size": kernel.len(), "sha256": short_digest.clone()},
@@ -1295,7 +1308,7 @@ async fn elf_rejection_matrix(
 
     for (name, image, expected_code) in invalid_elf_cases(kernel)? {
         let boot_id = format!("qemu-invalid-{name}");
-        let digest = format!("{:x}", Sha256::digest(&image));
+        let digest = sha256_hex(&image);
         let manifest = serde_json::json!({
             "boot_id": boot_id.clone(),
             "kernel": {"size": image.len(), "sha256": digest.clone()},
@@ -1430,14 +1443,19 @@ async fn boot_smoke(
     } else {
         format!("qemu-v7-{}", scenario.name)
     };
-    let mut manifest = serde_json::json!({
-        "boot_id": boot_id,
-        "kernel": {"size": kernel.len(), "sha256": format!("{:x}", Sha256::digest(kernel))},
-    });
-    if let Some(initramfs) = scenario.initramfs {
-        manifest["initramfs"] = serde_json::json!({
-            "size": initramfs.len(),
-            "sha256": format!("{:x}", Sha256::digest(initramfs)),
+    let mut manifest = serde_json::json!({ "boot_id": boot_id });
+    let resources = [
+        ("kernel", Some(kernel)),
+        ("initramfs", scenario.initramfs),
+        ("dtb", scenario.dtb),
+    ];
+    let uploads = resources
+        .into_iter()
+        .filter_map(|(kind, bytes)| bytes.map(|bytes| (kind, bytes)));
+    for (kind, bytes) in uploads.clone() {
+        manifest[kind] = serde_json::json!({
+            "size": bytes.len(),
+            "sha256": sha256_hex(bytes),
         });
     }
     if let Some(cmdline) = scenario.cmdline {
@@ -1627,7 +1645,7 @@ async fn boot_smoke(
                 device_protocol_version_header_value(),
             )
             .header("X-Boot-Epoch", &epoch)
-            .header("X-Image-Sha256", format!("{:x}", Sha256::digest(kernel)))
+            .header("X-Image-Sha256", sha256_hex(kernel))
             .body(vec![0])
             .send()
             .await?;
@@ -1677,29 +1695,29 @@ async fn boot_smoke(
             "fresh transaction after DELETE was rejected"
         );
     }
-    let mut uploads = vec![("kernel", kernel)];
-    if let Some(initramfs) = scenario.initramfs {
-        uploads.push(("initramfs", initramfs));
-    }
-    for (kind, bytes) in uploads {
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        let response = client
-            .put(format!("{base}/{boot_id}/{kind}"))
-            .header(
-                DEVICE_PROTOCOL_VERSION_HEADER,
-                device_protocol_version_header_value(),
-            )
-            .header("X-Boot-Epoch", &epoch)
-            .header("X-Image-Sha256", digest)
-            .body(bytes.to_vec())
-            .send()
-            .await?;
-        ensure!(
-            response.status().is_success(),
-            "{kind} upload failed: {}",
-            response.status()
-        );
-    }
+    let upload_resources = || async {
+        for (kind, bytes) in uploads.clone() {
+            let digest = sha256_hex(bytes);
+            let response = client
+                .put(format!("{base}/{boot_id}/{kind}"))
+                .header(
+                    DEVICE_PROTOCOL_VERSION_HEADER,
+                    device_protocol_version_header_value(),
+                )
+                .header("X-Boot-Epoch", &epoch)
+                .header("X-Image-Sha256", digest)
+                .body(bytes.to_vec())
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "{kind} upload failed: {}",
+                response.status()
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    upload_resources().await?;
     // Upload is allowed before binding; handoff requires an exact current token.
     let gated = client
         .post(format!("{base}/{boot_id}/start"))
@@ -1723,15 +1741,17 @@ async fn boot_smoke(
         .await?;
     let binding_id = "1234567890abcdef1234567890abcdef";
     let bound = scenario.name == "no-options";
-    let frame = if bound {
-        let id = observed["serial"]["serial_id"]
-            .as_str()
-            .context("missing UART ID")?;
-        format!("AXLOADER-SERIAL/1 {id}")
+    let serial_id = if bound {
+        Some(
+            observed["serial"]["serial_id"]
+                .as_str()
+                .context("missing UART ID")?
+                .to_owned(),
+        )
     } else {
-        String::new()
+        None
     };
-    if bound {
+    if let Some(id) = serial_id.as_deref() {
         ensure!(
             observed["serial"]["ready"] == true,
             "firmware UART unavailable: {}",
@@ -1739,13 +1759,14 @@ async fn boot_smoke(
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let log = fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default();
-            if log.lines().any(|line| line.trim_end_matches('\r') == frame) {
+            let log = fs::read(root.join("ota-qemu.log")).unwrap_or_default();
+            if crate::axloader::serial::poll_matching_beacon(&log, id)?.is_some() {
                 break;
             }
             ensure!(
                 Instant::now() < deadline,
-                "UART identity frame did not arrive: {log}"
+                "UART identity frame did not arrive: {}",
+                String::from_utf8_lossy(&log)
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1797,12 +1818,11 @@ async fn boot_smoke(
             granted.text().await?
         );
     }
-    if bound {
-        let frames_before_revoke = fs::read_to_string(root.join("ota-qemu.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.trim_end_matches('\r') == frame)
-            .count();
+    if let Some(id) = serial_id.as_deref() {
+        let frames_before_revoke = crate::axloader::serial::verify_matching_beacon(
+            &fs::read(root.join("ota-qemu.log")).unwrap_or_default(),
+            id,
+        )?;
         let revoked = client
             .delete(format!(
                 "http://127.0.0.1:{port}/api/v1/serial/bindings/{binding_id}"
@@ -1840,12 +1860,10 @@ async fn boot_smoke(
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let frames = fs::read_to_string(root.join("ota-qemu.log"))
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.trim_end_matches('\r') == frame)
-                .count();
-            if frames > frames_before_revoke {
+            let log = fs::read(root.join("ota-qemu.log")).unwrap_or_default();
+            if crate::axloader::serial::poll_matching_beacon(&log, id)?
+                .is_some_and(|frames| frames > frames_before_revoke)
+            {
                 break;
             }
             ensure!(
@@ -1900,29 +1918,9 @@ async fn boot_smoke(
             recreated.status() == reqwest::StatusCode::CREATED,
             "boot job could not be recreated after the ELF error matrix"
         );
-        let mut uploads = vec![("kernel", kernel)];
-        if let Some(initramfs) = scenario.initramfs {
-            uploads.push(("initramfs", initramfs));
-        }
-        for (kind, bytes) in uploads {
-            let digest = format!("{:x}", Sha256::digest(bytes));
-            let response = client
-                .put(format!("{base}/{boot_id}/{kind}"))
-                .header(
-                    DEVICE_PROTOCOL_VERSION_HEADER,
-                    device_protocol_version_header_value(),
-                )
-                .header("X-Boot-Epoch", &epoch)
-                .header("X-Image-Sha256", digest)
-                .body(bytes.to_vec())
-                .send()
-                .await?;
-            ensure!(
-                response.status().is_success(),
-                "{kind} upload after ELF error matrix failed: {}",
-                response.status()
-            );
-        }
+        upload_resources()
+            .await
+            .context("upload after ELF error matrix")?;
         expect_injected_start_failure(qemu, client, port, root, &boot_id, binding_id).await?;
     }
     let wrong = client
@@ -1965,6 +1963,13 @@ async fn boot_smoke(
             .iter()
             .all(|expected| lines.clone().any(|line| line == *expected))
         {
+            if let Some(tree) = scenario.dtb {
+                let marker = format!("uefi_dtb_published: bytes={} acpi=true", tree.len());
+                ensure!(
+                    log.matches(&marker).count() >= 2,
+                    "EFI DTB was not published on both attempts"
+                );
+            }
             println!("axloader QEMU: {} kernel output passed", scenario.name);
             return Ok(());
         }

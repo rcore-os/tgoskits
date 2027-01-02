@@ -1,0 +1,17 @@
+[base]
+id = 1
+name = "arceos-startup"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x200]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_load_addr = 0x8020_0000
+kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/arceos-startup-shell.bin"
+dtb_load_addr = 0x8000_0000
+memory_regions = [{ gpa = 0x8000_0000, size = 0x0800_0000 }]
+
+[devices]
+passthrough = []
+disabled = []

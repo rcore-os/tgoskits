@@ -16,11 +16,11 @@ use alloc::{
 use core::{
     any::Any,
     ops::Deref,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::Ordering,
 };
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness, Source};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
@@ -104,10 +104,10 @@ pub struct Tty<R, W> {
     this: Weak<Self>,
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
+    input_source: Arc<Source>,
     writer: W,
     is_ptm: bool,
     origin: TtyOrigin,
-    open_count: AtomicUsize,
     binding: RawSpinLock<Option<Weak<dyn Any + Send + Sync>>>,
 }
 
@@ -115,15 +115,15 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
     fn new(terminal: Arc<Terminal>, origin: TtyOrigin, config: TtyConfig<R, W>) -> Arc<Self> {
         let writer = config.writer.clone();
         let is_ptm = matches!(&config.process_mode, ProcessMode::Passive(_));
-        let ldisc = Mutex::new(LineDiscipline::new(terminal.clone(), config));
+        let ldisc = LineDiscipline::new(terminal.clone(), config);
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             terminal,
-            ldisc,
+            input_source: ldisc.rx_poll_source(),
+            ldisc: Mutex::new(ldisc),
             writer,
             is_ptm,
             origin,
-            open_count: AtomicUsize::new(0),
             binding: RawSpinLock::new(None),
         })
     }
@@ -263,12 +263,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
-        // The writer accounts for the open before the count moves: a pty refuses
-        // an open whose peer is already gone, and a refused open must not count.
+        // The PTY link owns both endpoints' counts and the last-close transition.
         self.writer.opened().map_err(VfsError::from)?;
-        self.open_count.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = self.writer.open() {
-            self.open_count.fetch_sub(1, Ordering::AcqRel);
             self.writer.closing();
             return Err(error.into());
         }
@@ -277,18 +274,6 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn close(&self, _exclusive: bool) {
         self.writer.closing();
-        // On the last fd close, notify the writer side so the peer reader can
-        // observe POLLHUP / EOF. Without this, a PTY master/slave close never
-        // wakes the peer and poll()/read() hang.
-        if self
-            .open_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok_and(|old| old == 1)
-        {
-            self.writer.close();
-        }
     }
 
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -307,7 +292,15 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     buf[0] = status;
                     Ok(1)
                 }
-                None => ldisc.read(buf).map_err(VfsError::from),
+                None => {
+                    let read = ldisc.read(buf).map_err(VfsError::from)?;
+                    if read != 0 {
+                        let worker = ldisc.worker_source();
+                        drop(ldisc);
+                        worker.notify(IoEvents::OUT);
+                    }
+                    Ok(read)
+                }
             }
         } else {
             Err(VfsError::WouldBlock)
@@ -353,7 +346,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
@@ -368,7 +366,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TIOCGPGRP => {
                     let foreground = self
@@ -516,10 +519,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             }
             Ok(0)
         };
-        operation().map_err(VfsError::from)
+        let result = operation();
+        self.writer.publish_pending();
+        result.map_err(VfsError::from)
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -550,13 +555,17 @@ fn apply_termios_update<W: TtyWrite>(
     })
 }
 
-impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
-    fn poll(&self) -> IoEvents {
+impl<R: TtyRead, W: TtyWrite> Readiness for Tty<R, W> {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
         let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
-        if self.is_ptm || events.contains(IoEvents::IN) {
-            events.set(IoEvents::IN, self.ldisc.lock().poll_read());
-        }
+        q.watch(&self.input_source, IoEvents::IN | IoEvents::PRI | IoEvents::HUP);
+        let foreground = self.is_ptm
+            || self
+                .terminal
+                .job_control
+                .poll_ready(q)
+                .contains(IoEvents::IN);
+        let mut events = IoEvents::OUT | self.ldisc.lock().input_events(foreground);
         if self
             .writer
             .packet_mode()
@@ -565,44 +574,6 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
             events |= IoEvents::IN | IoEvents::PRI;
         }
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let _ = self.writer.open();
-        if !self.is_ptm {
-            unsafe { self.terminal.job_control.register_shared(sink, events) };
-        }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_shared(&source, read_events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        let _ = self.writer.open();
-        if !self.is_ptm {
-            unsafe {
-                self.terminal
-                    .job_control
-                    .register_shared(sink.as_shared(), events)
-            };
-        }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_exclusive(&source, read_events) };
-        }
     }
 }
 

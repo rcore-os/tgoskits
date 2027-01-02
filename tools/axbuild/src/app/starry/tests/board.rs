@@ -1,10 +1,18 @@
-use std::process::Command;
+use std::{path::PathBuf, process::Command};
 
 use ostool::{board::config::BoardRunConfig, run::ShellCheckStep};
 use tempfile::tempdir;
 
-use super::{configure_board_init_step, merge_board_init_command, resolve_board_case};
-use crate::starry::app::test_support::{write_benchmark_case_file, write_minimal_board_case};
+use super::{
+    MAX_STARRY_BENCHMARK_COMMAND_BYTES, STARRY_BENCHMARK_COMPLETION_REGEX,
+    STARRY_BENCHMARK_FAILURE_REGEX, STARRY_BENCHMARK_RUNNER_PATH, STARRY_BENCHMARK_TEMPLATE_PATH,
+    benchmark_board_script, configure_board_init_step, merge_board_init_command,
+    prepare_starry_benchmark_board, resolve_board_case,
+};
+use crate::{
+    starry::app::test_support::{write_benchmark_case_file, write_minimal_board_case},
+    support::fingerprint::sha256_hex,
+};
 
 #[test]
 fn resolves_board_case_from_apps_dir() {
@@ -200,4 +208,215 @@ fn board_init_step_rejects_ambiguous_or_unmatchable_config() {
         ..Default::default()
     };
     assert!(configure_board_init_step(&mut missing_prefix, "app").is_err());
+}
+
+#[test]
+fn benchmark_board_scripts_inject_the_operating_system_before_the_prelude() {
+    let board = BoardRunConfig {
+        board_type: "fixture".into(),
+        shell_check_steps: vec![ShellCheckStep {
+            shell_prefix: Some("root@starry:".into()),
+            shell_cmd: Some("export FIXTURE=1\necho prelude".into()),
+            success_regex: Some(vec!["PASSED".into()]),
+            fail_regex: Some(vec!["FAILED".into()]),
+            timeout: Some(42),
+        }],
+        fail_regex: vec!["FAILED".into()],
+        timeout: Some(90),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        benchmark_board_script(&board, "echo init", "linux").unwrap(),
+        "export TG_BENCH_OS=linux\nexport FIXTURE=1\necho prelude\necho init\n"
+    );
+    assert_eq!(
+        benchmark_board_script(&board, "echo init", "starry").unwrap(),
+        "export TG_BENCH_OS=starry\nexport FIXTURE=1\necho prelude\necho init\n"
+    );
+}
+
+#[test]
+fn starry_benchmark_plan_delivers_the_script_through_session_files() {
+    let prelude = concat!(
+        "export FIXTURE=1\n",
+        "export SERVER='${boardServerIp}'\n",
+        "export BASE='${boardServerHttpBaseUrl}'\n",
+        "printf 'PRELUDE_BODY\\n'",
+    );
+    let init = concat!(
+        "printf 'UNIQUE_INIT_BODY\\n'\n",
+        "url='${sessionFile:usr/bin/payload}'\n",
+        "printf '%s\\n' \"${HOME}\"",
+    );
+    let board = BoardRunConfig {
+        board_type: "fixture".into(),
+        shell_check_steps: vec![ShellCheckStep {
+            shell_prefix: Some("root@starry:".into()),
+            shell_cmd: Some(prelude.into()),
+            success_regex: Some(vec!["PASSED".into()]),
+            fail_regex: Some(vec!["FAILED".into()]),
+            timeout: Some(42),
+        }],
+        fail_regex: vec!["FAILED".into()],
+        timeout: Some(90),
+        ..Default::default()
+    };
+
+    let plan =
+        prepare_starry_benchmark_board(&board, init, &[PathBuf::from("usr/bin/payload")]).unwrap();
+
+    assert_eq!(board.shell_check_steps.len(), 1);
+    assert_eq!(
+        board.shell_check_steps[0].shell_cmd.as_deref(),
+        Some(prelude)
+    );
+    assert_eq!(plan.board_config.shell_check_steps.len(), 2);
+
+    let command = plan.board_config.shell_check_steps[0]
+        .shell_cmd
+        .as_deref()
+        .unwrap();
+    assert!(!command.contains('\n'));
+    assert!(command.len() < MAX_STARRY_BENCHMARK_COMMAND_BYTES);
+    assert!(!command.contains("UNIQUE_INIT_BODY"));
+    assert!(!command.contains("PRELUDE_BODY"));
+    assert!(!command.contains("export FIXTURE"));
+    assert!(command.contains("mktemp -d /tmp/tg-bench.XXXXXX"));
+    assert!(!command.contains("tg-bench-$$"));
+    assert!(command.contains(&format!("${{sessionFile:{STARRY_BENCHMARK_RUNNER_PATH}}}")));
+    assert!(command.contains(&format!(
+        "${{sessionFile:{STARRY_BENCHMARK_TEMPLATE_PATH}}}"
+    )));
+    assert!(command.contains("'${boardServerIp}'"));
+    assert!(command.contains("'${boardServerHttpBaseUrl}'"));
+    assert!(command.contains("'${sessionFile:usr/bin/payload}'"));
+    assert!(command.contains("'__TG_BENCH_0__'"));
+    assert!(command.contains("'__TG_BENCH_1__'"));
+    assert!(command.contains("'__TG_BENCH_2__'"));
+    assert!(!command.contains("AXBUILD_BENCH_STARRY_FAILED"));
+    assert!(!command.contains("AXBUILD_BENCH_STARRY_DONE"));
+
+    let first = &plan.board_config.shell_check_steps[0];
+    assert_eq!(
+        first.success_regex,
+        board.shell_check_steps[0].success_regex
+    );
+    assert_eq!(first.fail_regex, board.shell_check_steps[0].fail_regex);
+    assert_eq!(first.timeout, Some(42));
+    let finish = &plan.board_config.shell_check_steps[1];
+    assert_eq!(finish.shell_prefix, None);
+    assert_eq!(finish.shell_cmd, None);
+    assert_eq!(
+        finish.success_regex,
+        Some(vec![STARRY_BENCHMARK_COMPLETION_REGEX.to_string()])
+    );
+    assert_eq!(finish.fail_regex, Some(vec!["FAILED".to_string()]));
+    assert_eq!(finish.timeout, None);
+    assert!(plan.board_config.fail_regex.contains(&"FAILED".to_string()));
+    assert!(
+        plan.board_config
+            .fail_regex
+            .contains(&STARRY_BENCHMARK_FAILURE_REGEX.to_string())
+    );
+    assert_eq!(plan.board_config.timeout, Some(90));
+
+    let runner = plan
+        .generated_uploads
+        .iter()
+        .find(|upload| upload.relative_path == PathBuf::from(STARRY_BENCHMARK_RUNNER_PATH))
+        .unwrap();
+    let template = plan
+        .generated_uploads
+        .iter()
+        .find(|upload| upload.relative_path == PathBuf::from(STARRY_BENCHMARK_TEMPLATE_PATH))
+        .unwrap();
+    assert!(command.contains(&sha256_hex(&runner.contents)));
+    assert!(command.contains(&sha256_hex(&template.contents)));
+
+    let runner = std::str::from_utf8(&runner.contents).unwrap();
+    let template = std::str::from_utf8(&template.contents).unwrap();
+    assert_valid_shell(runner);
+    assert_valid_shell(template);
+    let expanded_command = command
+        .replace(
+            &format!("${{sessionFile:{STARRY_BENCHMARK_RUNNER_PATH}}}"),
+            "http://192.0.2.1:2999/sessions/s/files/tg-bench/starry-runner.sh",
+        )
+        .replace(
+            &format!("${{sessionFile:{STARRY_BENCHMARK_TEMPLATE_PATH}}}"),
+            "http://192.0.2.1:2999/sessions/s/files/tg-bench/starry-template.sh",
+        )
+        .replace("${boardServerIp}", "192.0.2.1")
+        .replace("${boardServerHttpBaseUrl}", "http://192.0.2.1:2999/")
+        .replace(
+            "${sessionFile:usr/bin/payload}",
+            "http://192.0.2.1:2999/sessions/s/files/usr/bin/payload",
+        );
+    assert_valid_shell(&expanded_command);
+
+    assert!(template.starts_with("export TG_BENCH_OS=starry\n"));
+    assert!(template.contains("export FIXTURE=1"));
+    assert!(template.contains("PRELUDE_BODY"));
+    assert!(template.contains("UNIQUE_INIT_BODY"));
+    assert!(template.contains("'__TG_BENCH_0__'"));
+    assert!(template.contains("'__TG_BENCH_1__'"));
+    assert!(template.contains("'__TG_BENCH_2__'"));
+    assert!(template.contains("\"${HOME}\""));
+    assert!(!template.contains("${boardServerIp}"));
+    assert!(!template.contains("${boardServerHttpBaseUrl}"));
+    assert!(!template.contains("${sessionFile:usr/bin/payload}"));
+}
+
+#[test]
+fn starry_benchmark_plan_rejects_unknown_or_missing_session_placeholders() {
+    let board = BoardRunConfig {
+        board_type: "fixture".into(),
+        shell_check_steps: vec![ShellCheckStep {
+            shell_prefix: Some("root@starry:".into()),
+            shell_cmd: Some("export FIXTURE=1".into()),
+            success_regex: Some(vec!["PASSED".into()]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let missing =
+        prepare_starry_benchmark_board(&board, "echo ${sessionFile:missing.bin}", &[]).unwrap_err();
+    assert!(missing.to_string().contains("was not uploaded"));
+
+    let unknown =
+        prepare_starry_benchmark_board(&board, "echo ${boardServerUnknown}", &[]).unwrap_err();
+    assert!(
+        unknown
+            .to_string()
+            .contains("unknown board session placeholder")
+    );
+
+    let bare = prepare_starry_benchmark_board(&board, "echo ${sessionFile}", &[]).unwrap_err();
+    assert!(bare.to_string().contains("relative path"));
+
+    let collision = prepare_starry_benchmark_board(
+        &board,
+        "echo ready",
+        &[PathBuf::from(STARRY_BENCHMARK_RUNNER_PATH)],
+    )
+    .unwrap_err();
+    assert!(
+        collision
+            .to_string()
+            .contains("reserved Starry benchmark path")
+    );
+}
+
+fn assert_valid_shell(script: &str) {
+    let output = Command::new("sh")
+        .args(["-n", "-c", script])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "shell syntax check failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

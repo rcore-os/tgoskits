@@ -39,23 +39,59 @@ pub fn enumerate_by_controller_skipping<'a>(
     range: Option<core::ops::Range<usize>>,
     skip_endpoint: impl FnMut(PciAddress) -> bool + 'a,
 ) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
-    let range = range.unwrap_or(0..0x100);
+    enumerate_observing_functions(controller, range, skip_endpoint, |_| {})
+}
+
+/// Identity of a present PCI function, before any driver match or BAR allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciFunction {
+    /// Segment and bus/device/function address.
+    pub address: PciAddress,
+    /// Vendor and device IDs from the common header.
+    pub id: (u16, u16),
+    /// Base class, subclass and programming interface.
+    pub class: [u8; 3],
+    /// Whether this function has a type-zero (endpoint) header.
+    pub endpoint: bool,
+}
+
+/// Like [`enumerate_by_controller_skipping`], but reports every present header,
+/// including bridges, unsupported header types and already claimed functions.
+/// The inventory is complete only after exhausting the iterator.
+pub fn enumerate_observing_functions<'a>(
+    controller: &'a mut PcieController,
+    range: Option<core::ops::Range<usize>>,
+    skip_endpoint: impl FnMut(PciAddress) -> bool + 'a,
+    observe: impl FnMut(PciFunction) + 'a,
+) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
+    let (bus_start, bus_max) = match range {
+        Some(range) => {
+            assert!(!range.is_empty(), "PCI bus enumeration range is empty");
+            (
+                u8::try_from(range.start).expect("PCI bus start exceeds u8"),
+                u8::try_from(range.end - 1).expect("PCI bus end exceeds u8"),
+            )
+        }
+        None => controller.bus_range(),
+    };
+    let segment = controller.segment();
 
     PciIterator {
         root: controller,
         skip_endpoint,
-        segment: 0,
-        bus_max: (range.end - 1) as _,
-        next_bus: range.start + 1,
+        observe,
+        segment,
+        bus_max,
+        next_bus: usize::from(bus_start) + 1,
         function: 0,
         is_mulitple_function: false,
         is_finish: false,
-        stack: alloc::vec![Bridge::root(range.start as _)],
+        stack: alloc::vec![Bridge::root(bus_start)],
     }
 }
 
 /// One enumerated endpoint, with its optional root-bus legacy INTx route and the
-/// depth of the path the walk took to reach it.
+/// bridge path the walk took to reach it.
 #[derive(Debug)]
 pub struct EnumeratedEndpoint {
     /// Decoded endpoint configuration space and BAR resources.
@@ -67,6 +103,9 @@ pub struct EnumeratedEndpoint {
     /// Zero reports a function on the root bus itself, which is the only depth
     /// whose bus address space is the one the root bus defines.
     pub bridge_depth: u8,
+    /// Traversed PCI-to-PCI bridge addresses from the root side to the
+    /// endpoint's immediate parent bridge, excluding the endpoint itself.
+    pub bridges: Vec<PciAddress>,
 }
 
 /// Legacy INTx interrupt route after PCI bridge pin swizzling.
@@ -80,9 +119,10 @@ pub struct PciIntxRoute {
     pub root_pin: u8,
 }
 
-struct PciIterator<'a, F> {
+struct PciIterator<'a, F, O> {
     root: &'a mut PcieController,
     skip_endpoint: F,
+    observe: O,
     segment: u16,
     stack: Vec<Bridge>,
     bus_max: u8,
@@ -92,7 +132,7 @@ struct PciIterator<'a, F> {
     is_finish: bool,
 }
 
-impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
+impl<F: FnMut(PciAddress) -> bool, O: FnMut(PciFunction)> Iterator for PciIterator<'_, F, O> {
     type Item = EnumeratedEndpoint;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -104,12 +144,19 @@ impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
                     }
                     PciConfigSpace::Endpoint(ep) => {
                         let intx_route = self.intx_route_for_endpoint(&ep);
+                        let bridges = self
+                            .stack
+                            .iter()
+                            .skip(1)
+                            .map(|bridge| bridge.bridge.address())
+                            .collect();
                         let item = EnumeratedEndpoint {
                             endpoint: ep,
                             intx_route,
                             // The stack starts with the root bridge, so every
                             // further entry is an intermediate bridge.
                             bridge_depth: (self.stack.len() - 1) as u8,
+                            bridges,
                         };
                         self.next(None);
                         return Some(item);
@@ -127,13 +174,25 @@ impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
     }
 }
 
-impl<F: FnMut(PciAddress) -> bool> PciIterator<'_, F> {
+impl<F: FnMut(PciAddress) -> bool, O: FnMut(PciFunction)> PciIterator<'_, F, O> {
     fn get_current_valid(&mut self) -> Option<PciConfigSpace> {
         let address = self.address();
         let header_base = PciHeaderBase::new(self.root, address)?;
-        self.is_mulitple_function = header_base.has_multiple_functions();
+        // Only function zero describes the slot. A later function must not
+        // hide its remaining siblings by advertising a single-function header.
+        if self.function == 0 {
+            self.is_mulitple_function = header_base.has_multiple_functions();
+        }
 
-        match header_base.header_type() {
+        let kind = header_base.header_type();
+        let class = header_base.revision_and_class();
+        (self.observe)(PciFunction {
+            address,
+            id: (header_base.vendor_id(), header_base.device_id()),
+            class: [class.base_class, class.sub_class, class.interface],
+            endpoint: matches!(kind, pci_types::HeaderType::Endpoint),
+        });
+        match kind {
             pci_types::HeaderType::Endpoint => {
                 if (self.skip_endpoint)(address) {
                     return None;
@@ -160,9 +219,9 @@ impl<F: FnMut(PciAddress) -> bool> PciIterator<'_, F> {
 
                 Some(PciConfigSpace::PciPciBridge(bridge))
             }
-            pci_types::HeaderType::CardBusBridge => todo!(),
-            pci_types::HeaderType::Unknown(_) => todo!(),
-            _ => unreachable!(),
+            // Other headers have no supported resource allocator. They remain
+            // visible to the discovery owner, but never become endpoints.
+            _ => None,
         }
     }
 
@@ -265,8 +324,8 @@ struct Bridge {
 impl Bridge {
     fn root(bus_start: u8) -> Self {
         Self {
-            bridge: PciPciBridge::root(),
-            device: bus_start,
+            bridge: PciPciBridge::root(bus_start),
+            device: 0,
             parent_device: 0,
             parent_function: 0,
         }

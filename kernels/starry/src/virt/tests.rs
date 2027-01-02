@@ -176,6 +176,73 @@ fn fixture() -> (MmHandle, [UserRegion; 2]) {
     )
 }
 
+#[axtest::axtest]
+fn one_guest_region_crosses_two_user_mappings() {
+    let user = VirtAddr::from_usize(0x7260_0000);
+    let rights = UserFlags::USER | UserFlags::READ | UserFlags::WRITE;
+    let mut space = AddrSpace::new_empty(user, 2 * PAGE).unwrap();
+    for (start, label) in [(user, "[first]"), (user + PAGE, "[second]")] {
+        space
+            .map(
+                start,
+                PAGE,
+                rights,
+                true,
+                MappingOperation::new_alloc(start, PAGE, label),
+            )
+            .unwrap();
+    }
+    assert!(
+        !space
+            .find_area_snapshot(user)
+            .unwrap()
+            .contains(user + PAGE)
+    );
+
+    let handle = MmHandle::from_arc(Arc::new(Mutex::new(space))).unwrap();
+    let pin = handle.pin().unwrap();
+    let vm = HostVm::<Table>::new(&pin, enabled_cpus(), 2 * PAGE).unwrap();
+    let region = UserRegion {
+        guest: GuestPhysAddr::from(0),
+        user,
+        len: 2 * PAGE,
+        writable: true,
+    };
+    // Reusing the first mapping past its end would reject the second page.
+    vm.replace_memory(&pin, &[region]).unwrap();
+    assert!(vm.memory.lock().root().is_ok());
+
+    pin.lock()
+        .protect(user + PAGE, PAGE, rights - UserFlags::WRITE)
+        .unwrap();
+    assert!(vm.memory.lock().root().is_err());
+    assert!(
+        matches!(vm.replace_memory(&pin, &[region]), Err(e) if e.linux_errno() == Errno::EFAULT)
+    );
+    // A range precheck can reject the request before authorization.
+    // Check the boundary under the final MM guard independently.
+    let check_denied = |write| {
+        let mm = pin.lock_secondary().unwrap();
+        let mut resolve = mm.secondary_page_resolver(write);
+        assert!(resolve(user).is_ok());
+        assert!(matches!(resolve(user + PAGE), Err(e) if e.linux_errno() == Errno::EFAULT));
+    };
+    check_denied(true);
+    let read = UserRegion {
+        writable: false,
+        ..region
+    };
+    vm.replace_memory(&pin, &[read]).unwrap();
+    assert!(vm.memory.lock().root().is_ok());
+
+    pin.lock().unmap(user + PAGE, PAGE).unwrap();
+    assert!(vm.memory.lock().root().is_err());
+    check_denied(false);
+    drop(vm);
+    drop(pin);
+    handle.release_user_ref().unwrap().reclaim().unwrap();
+}
+
 fn enabled_cpus() -> Arc<CpuSet> {
     let cpus = Arc::new(CpuSet::new());
     for cpu in 0..ax_percpu::cpu_num() {
@@ -342,4 +409,63 @@ fn failed_update_after_cow_restores_authorized_layout() {
     permit.reclaim().unwrap();
     assert_eq!(handle.state(), crate::MmState::Freed);
     assert!(lease.upgrade().is_none());
+}
+
+#[axtest::axtest]
+fn prefault_stops_at_the_end_of_a_resident_huge_leaf() {
+    use ax_memory_addr::PAGE_SIZE_2M;
+    use ax_plat::arch::trap::PageFaultFlags;
+
+    use crate::mm::HugePageAdvice;
+
+    let start = VirtAddr::from_usize(0x7240_0000);
+    let next = start + PAGE_SIZE_2M;
+    let rights = UserFlags::USER | UserFlags::READ | UserFlags::WRITE;
+    let len = PAGE_SIZE_2M + PAGE;
+    let mut mm = AddrSpace::new_empty(start, len).unwrap();
+    mm.map(
+        start,
+        len,
+        rights,
+        false,
+        MappingOperation::new_alloc(start, PAGE, "[virt-huge]"),
+    )
+    .unwrap();
+    mm.advise_huge_pages(start, len, HugePageAdvice::Prefer)
+        .unwrap();
+
+    let handle = MmHandle::from_arc(Arc::new(Mutex::new(mm))).unwrap();
+    let pin = handle.pin().unwrap();
+    // One VMA spans the boundary, so clipping at the VMA end alone fails.
+    assert!(pin.handle_page_fault(start, PageFaultFlags::WRITE | PageFaultFlags::USER));
+    assert_eq!(
+        pin.lock().secondary_prefault_end(start + PAGE, rights),
+        Some(next)
+    );
+    assert!(pin.lock().query_mapping(next).is_none());
+
+    let vm = HostVm::<Table>::new(&pin, enabled_cpus(), 2 * PAGE).unwrap();
+    // Starting in the last 4 KiB leaves just one page in the first leaf.
+    // Advancing by a full 2 MiB would skip the required fault at next.
+    let region = UserRegion {
+        guest: GuestPhysAddr::from(0),
+        user: next - PAGE,
+        len: 2 * PAGE,
+        writable: true,
+    };
+    vm.replace_memory(&pin, &[region]).unwrap();
+    assert!(pin.lock().secondary_page(next, true).is_ok());
+    assert!(vm.memory.lock().root().is_ok());
+
+    // Splitting the borrowed leaf must still revoke the installed root.
+    pin.lock()
+        .protect(region.user, PAGE, rights - UserFlags::WRITE)
+        .unwrap();
+    assert!(vm.memory.lock().root().is_err());
+    assert!(
+        matches!(vm.replace_memory(&pin, &[region]), Err(e) if e.linux_errno() == Errno::EFAULT)
+    );
+    drop(vm);
+    drop(pin);
+    handle.release_user_ref().unwrap().reclaim().unwrap();
 }

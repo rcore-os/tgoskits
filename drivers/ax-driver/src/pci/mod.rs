@@ -1,51 +1,21 @@
 use alloc::format;
-#[cfg(any(virtio_dev, feature = "arm-smmu-v3"))]
+#[cfg(feature = "arm-smmu-v3")]
 use alloc::sync::Arc;
 #[cfg(feature = "arm-smmu-v3")]
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 use dma_api::DeviceDma;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
-use dma_api::DmaCoherency;
 #[cfg(feature = "arm-smmu-v3")]
-use dma_api::DmaOp;
+use dma_api::DmaBinding;
+#[cfg(feature = "arm-smmu-v3")]
+use dma_api::DmaCoherency;
 use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
-#[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 use rdrive::probe::pci::ProbePci;
-#[cfg(virtio_dev)]
-use rdrive::probe::pci::{Endpoint, EndpointRc};
 use rdrive::{
     PlatformDevice,
     probe::{
@@ -53,35 +23,19 @@ use rdrive::{
         pci::{PciAddress, PciInfo, PciMem32, PciMem64},
     },
 };
-#[cfg(virtio_dev)]
-use virtio_drivers::transport::{
-    DeviceType, Transport,
-    pci::{
-        PciTransport,
-        bus::{ConfigurationAccess, DeviceFunction, DeviceFunctionInfo, HeaderType, PciRoot},
-        virtio_device_type,
-    },
-};
 
 use crate::BindingIrq;
-#[cfg(virtio_dev)]
-use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 mod endpoint_dma;
 mod fdt;
-#[cfg(feature = "arm-smmu-v3")]
-mod iommu_dma;
+#[cfg(feature = "virtio")]
+pub(crate) mod virtio;
+#[cfg(feature = "virtio-gpu-base")]
+pub use virtio::VirtioShmRegion;
+#[cfg(feature = "virtio")]
+pub use virtio::{VirtioPciIntxControl, take_virtio_transport_masked, virtio_intx_control};
 #[cfg(feature = "ivshmem-pci")]
 pub mod ivshmem;
 /// PCI MSI and MSI-X target discovery and vector allocation leases.
@@ -92,13 +46,12 @@ mod smmu;
 mod testdev;
 pub(crate) use acpi::acpi_irq_for_endpoint;
 pub(crate) use fdt::fdt_irq_for_endpoint;
-#[cfg(feature = "iommu-dma-test")]
-pub use iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
 pub use msi::{PciIrqLease, PciMsiTarget, PciMsixAllocation};
 
+#[cfg(feature = "iommu-dma-test")]
+pub use crate::iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
+
 const MAX_PCIE_LEGACY_IRQS: usize = 8;
-#[cfg(virtio_dev)]
-const MAX_TAKEN_ENDPOINT_CONFIGS: usize = 16;
 
 fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
     // SAFETY: PCI discovery/configuration excludes same-CPU re-entry around
@@ -107,16 +60,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 }
 const PCI_INTX_LINES: usize = 4;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_dma)]
 pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
@@ -129,17 +73,7 @@ pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDm
             info.address
         )));
     }
-    // A firmware view that proves this requester's own windows binds them. A view
-    // that proves nothing keeps the existing binding below, and a view that
-    // contradicts itself is an error instead of a silent fallback.
-    if let Some(dma) = endpoint_dma::direct_dma(probe.route(), info, dma_mask)? {
-        return Ok(dma);
-    }
-    Ok(axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        dma_coherency(info),
-        dma_api::DmaConstraints::new(dma_mask),
-    )))
+    endpoint_dma::direct_dma(probe.route(), info, dma_mask)
 }
 
 /// One published DMA binding of a translated PCI requester.
@@ -155,7 +89,7 @@ struct PciRequesterDma {
     /// Domain instance that owns this requester's translations.
     domain: Arc<dyn rdif_iommu::IommuDomain>,
     /// IOVA allocator and mapping backend shared inside the requester.
-    backend: Arc<iommu_dma::IommuDma>,
+    backend: Arc<crate::iommu_dma::IommuDma>,
     /// First published capability; every later request derives from it.
     capability: DeviceDma,
 }
@@ -236,11 +170,11 @@ static IOMMU_DMA: RawSpinLock<BTreeMap<PciAddress, Arc<PciRequesterDma>>> =
 #[cfg(feature = "arm-smmu-v3")]
 fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
     let address = info.address;
-    if info.iommu.is_none() {
-        return Err(OnProbeError::other(format!(
+    let route = info.iommu.ok_or_else(|| {
+        OnProbeError::other(format!(
             "PCI endpoint {address} has no firmware IOMMU route for a translated DMA binding"
-        )));
-    }
+        ))
+    })?;
     // Resolve the live binding before taking the record lock, so revalidating a
     // published record never nests another registry lookup inside it.
     let domain = bound_domain(address)?;
@@ -249,7 +183,7 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         binding.verify(info, &domain)?;
         return Ok(binding.clone());
     }
-    let backend = Arc::new(iommu_dma::IommuDma::new(
+    let backend = Arc::new(crate::iommu_dma::IommuDma::new(
         domain.clone(),
         dma_coherency(info),
     ));
@@ -257,7 +191,7 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         .device(dma_api::DmaDeviceInfo::new(
             backend.domain_id(),
             dma_coherency(info),
-            dma_api::DmaConstraints::new(u64::MAX),
+            dma_api::DmaConstraints::new(route.dma_mask),
         ))
         .map_err(|err| OnProbeError::other(format!("PCI DMA backend failed: {err}")))?;
     let binding = Arc::new(PciRequesterDma {
@@ -272,7 +206,9 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
 
 /// Shares the IOVA backend of `info` with its MSI-X doorbell mappings.
 #[cfg(feature = "arm-smmu-v3")]
-pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
+pub(crate) fn iommu_backend(
+    info: PciInfo,
+) -> Result<Arc<crate::iommu_dma::IommuDma>, OnProbeError> {
     Ok(requester_dma(info)?.backend.clone())
 }
 
@@ -321,16 +257,7 @@ pub struct DirectBindingFacts {
 
 /// Lists the immutable facts of the PCI requesters bound from their own tagged
 /// root `dma-ranges`.
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_dma)]
 pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
     endpoint_dma::published_bindings()
 }
@@ -341,19 +268,7 @@ pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
 /// names the address it handed out. This is the in-kernel test seam for the window
 /// scope: the request runs inside the owner, the capability is never returned, and
 /// the probe-free caller only learns the verdict.
-#[cfg(all(
-    feature = "pci-direct-dma-test",
-    any(
-        all(feature = "net", feature = "pci"),
-        feature = "ahci",
-        feature = "arm-smmu-v3",
-        feature = "intel-hda",
-        feature = "intel-net",
-        feature = "nvme",
-        feature = "realtek-rtl8125",
-        feature = "xhci-pci",
-    )
-))]
+#[cfg(all(feature = "pci-direct-dma-test", pci_dma))]
 pub fn require_direct_window_refusal(
     address: PciAddress,
     dma_mask: u64,
@@ -405,16 +320,7 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 #[cfg(feature = "arm-smmu-v3")]
 pub use testdev::iommu_testdev_endpoint;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(feature = "arm-smmu-v3")]
 pub(crate) const fn dma_coherency(info: PciInfo) -> DmaCoherency {
     if info.dma_coherent {
         DmaCoherency::Coherent
@@ -454,6 +360,7 @@ impl LegacyIrq {
 
 #[derive(Clone)]
 struct LegacyIrqRoute {
+    segment: u16,
     bus_start: u8,
     bus_end: u8,
     irqs: ArrayVec<LegacyIrq, PCI_INTX_LINES>,
@@ -465,10 +372,15 @@ impl LegacyIrqRoute {
         for irq in irq_list.iter().take(PCI_INTX_LINES) {
             irqs.push(LegacyIrq::try_legacy(*irq)?).ok()?;
         }
-        Self::from_legacy_irqs(bus_start, bus_end, &irqs)
+        Self::from_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn from_legacy_irqs(bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> Option<Self> {
+    fn from_legacy_irqs(
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> Option<Self> {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
         if irq_count == 0 {
             return None;
@@ -479,6 +391,7 @@ impl LegacyIrqRoute {
             irqs.push(irq.clone()).ok()?;
         }
         Some(Self {
+            segment,
             bus_start,
             bus_end,
             irqs,
@@ -495,19 +408,27 @@ impl LegacyIrqRoute {
                 return false;
             }
         }
-        self.matches_legacy_irqs(bus_start, bus_end, &irqs)
+        self.matches_legacy_irqs(0, bus_start, bus_end, &irqs)
     }
 
-    fn matches_legacy_irqs(&self, bus_start: u8, bus_end: u8, irq_list: &[LegacyIrq]) -> bool {
+    fn matches_legacy_irqs(
+        &self,
+        segment: u16,
+        bus_start: u8,
+        bus_end: u8,
+        irq_list: &[LegacyIrq],
+    ) -> bool {
         let irq_count = irq_list.len().min(PCI_INTX_LINES);
-        self.bus_start == bus_start
+        self.segment == segment
+            && self.bus_start == bus_start
             && self.bus_end == bus_end
             && self.irqs.len() == irq_count
             && self.irqs.iter().eq(irq_list[..irq_count].iter())
     }
     fn native_binding_for(&self, info: PciInfo) -> Option<BindingIrq> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -527,7 +448,8 @@ impl LegacyIrqRoute {
 
     fn irq_for(&self, info: PciInfo) -> Option<usize> {
         let route = info.intx_route?;
-        if info.address.bus() < self.bus_start
+        if info.address.segment() != self.segment
+            || info.address.bus() < self.bus_start
             || info.address.bus() > self.bus_end
             || !(1..=PCI_INTX_LINES as u8).contains(&route.root_pin)
         {
@@ -546,10 +468,6 @@ impl LegacyIrqRoute {
 
 static LEGACY_IRQ_ROUTES: RawSpinLock<ArrayVec<LegacyIrqRoute, MAX_PCIE_LEGACY_IRQS>> =
     RawSpinLock::new(ArrayVec::new());
-#[cfg(virtio_dev)]
-static TAKEN_ENDPOINT_CONFIGS: RawSpinLock<
-    ArrayVec<TakenEndpointConfig, MAX_TAKEN_ENDPOINT_CONFIGS>,
-> = RawSpinLock::new(ArrayVec::new());
 
 /// Stable name used for PCI ECAM controller registrations and diagnostics.
 pub const DEVICE_NAME: &str = "pci-ecam";
@@ -576,6 +494,7 @@ pub const fn has_pci_endpoint_drivers() -> bool {
         feature = "virtio-net",
         feature = "virtio-gpu-base",
         feature = "virtio-input",
+        feature = "virtio-snd",
         feature = "virtio-socket",
         feature = "list-pci-devices",
     ))
@@ -771,36 +690,12 @@ pub fn resolve_intx_irq(info: PciInfo) -> Result<Option<usize>, OnProbeError> {
 /// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
 /// endpoint handoff is not compiled into this build.
 pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
-    #[cfg(virtio_dev)]
-    {
-        if info.interrupt_pin == 0 {
-            return Err(OnProbeError::NotMatch);
-        }
-
-        let bdf = as_device_function(info.address);
-        let configs = raw_lock(&TAKEN_ENDPOINT_CONFIGS);
-        let config = configs
-            .iter()
-            .find(|config| config.bdf == bdf)
-            .ok_or(OnProbeError::NotMatch)?;
-
-        config
-            .access
-            .update_command(prepare_intx_passthrough_command);
-        log::info!(
-            "prepared PCI INTx passthrough endpoint {} with native config handoff",
-            info.address
-        );
-        Ok(())
-    }
-
-    #[cfg(not(virtio_dev))]
-    {
-        let _ = info;
-        Err(OnProbeError::Unsupported(
-            "PCI INTx passthrough handoff requires captured endpoint config access",
-        ))
-    }
+    update_intx_passthrough(info, prepare_intx_passthrough_command)?;
+    log::info!(
+        "prepared PCI INTx passthrough endpoint {} with native config handoff",
+        info.address
+    );
+    Ok(())
 }
 
 /// Unmasks PCI INTx for a captured VirtIO endpoint.
@@ -814,39 +709,34 @@ pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
 /// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
 /// endpoint handoff is not compiled into this build.
 pub fn unmask_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
-    #[cfg(virtio_dev)]
-    {
-        if info.interrupt_pin == 0 {
-            return Err(OnProbeError::NotMatch);
+    update_intx_passthrough(info, unmask_intx_passthrough_command)?;
+    log::info!(
+        "unmasked PCI INTx passthrough endpoint {} after guest route became ready",
+        info.address
+    );
+    Ok(())
+}
+
+fn update_intx_passthrough(
+    info: PciInfo,
+    update: fn(CommandRegister) -> CommandRegister,
+) -> Result<(), OnProbeError> {
+    core::cfg_select! {
+        feature = "virtio" => {
+            if info.interrupt_pin == 0 {
+                return Err(OnProbeError::NotMatch);
+            }
+            virtio::update_captured_command(info.address, update)
         }
-
-        let bdf = as_device_function(info.address);
-        let configs = raw_lock(&TAKEN_ENDPOINT_CONFIGS);
-        let config = configs
-            .iter()
-            .find(|config| config.bdf == bdf)
-            .ok_or(OnProbeError::NotMatch)?;
-
-        config
-            .access
-            .update_command(unmask_intx_passthrough_command);
-        log::info!(
-            "unmasked PCI INTx passthrough endpoint {} after guest route became ready",
-            info.address
-        );
-        Ok(())
-    }
-
-    #[cfg(not(virtio_dev))]
-    {
-        let _ = info;
-        Err(OnProbeError::Unsupported(
-            "PCI INTx passthrough handoff requires captured endpoint config access",
-        ))
+        _ => {
+            let _ = (info, update);
+            Err(OnProbeError::Unsupported(
+                "PCI INTx passthrough handoff requires captured endpoint config access",
+            ))
+        }
     }
 }
 
-#[cfg(any(test, virtio_dev))]
 fn prepare_intx_passthrough_command(mut command: CommandRegister) -> CommandRegister {
     command.insert(
         CommandRegister::IO_ENABLE
@@ -857,7 +747,6 @@ fn prepare_intx_passthrough_command(mut command: CommandRegister) -> CommandRegi
     command
 }
 
-#[cfg(any(test, virtio_dev))]
 fn unmask_intx_passthrough_command(mut command: CommandRegister) -> CommandRegister {
     command.remove(CommandRegister::INTERRUPT_DISABLE);
     command
@@ -1496,461 +1385,35 @@ pub fn register_native_legacy_irq_route(
     irq: BindingIrq,
     raw_irq: Option<usize>,
 ) {
+    register_segment_legacy_irq_route(0, bus_start, bus_end, irq, raw_irq);
+}
+
+fn register_segment_legacy_irq_route(
+    segment: u16,
+    bus_start: u8,
+    bus_end: u8,
+    irq: BindingIrq,
+    raw_irq: Option<usize>,
+) {
     let irq = LegacyIrq::native(irq, raw_irq);
     let Some(route) =
-        LegacyIrqRoute::from_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq))
+        LegacyIrqRoute::from_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
     else {
         return;
     };
 
     let mut routes = raw_lock(&LEGACY_IRQ_ROUTES);
-    if routes
-        .iter()
-        .any(|route| route.matches_legacy_irqs(bus_start, bus_end, core::slice::from_ref(&irq)))
-    {
+    if routes.iter().any(|route| {
+        route.matches_legacy_irqs(segment, bus_start, bus_end, core::slice::from_ref(&irq))
+    }) {
         return;
     }
     if routes.push(route).is_err() {
         log::warn!("too many PCIe native legacy IRQ routes; dropping IRQ {irq:?}");
     } else {
-        log::info!("PCIe native legacy IRQ route: logical bus {bus_start}..={bus_end} -> {irq:?}");
-    }
-}
-
-#[cfg(virtio_dev)]
-/// Takes a VirtIO PCI transport from a matched endpoint with INTx unmasked.
-///
-/// The endpoint's I/O, memory, and bus-mastering command bits are enabled.
-///
-/// # Errors
-///
-/// Returns [`OnProbeError::NotMatch`] for a non-VirtIO endpoint or a device type
-/// other than `expected`. Returns an error for IOMMU-bound endpoints, which
-/// `VirtIoHalImpl` cannot drive, or when the transport cannot be initialized.
-pub fn take_virtio_transport(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-) -> Result<impl Transport + 'static, OnProbeError> {
-    take_virtio_transport_with_intx_policy(endpoint, expected, false)
-        .map(|(transport, _)| transport)
-}
-
-#[cfg(virtio_dev)]
-/// Takes a VirtIO PCI transport while keeping INTx masked.
-///
-/// This behaves like [`take_virtio_transport`], but keeps the endpoint's INTx
-/// disabled until a later passthrough-unmask step.
-///
-/// # Errors
-///
-/// Returns [`OnProbeError::NotMatch`] for a non-VirtIO endpoint or a device type
-/// other than `expected`, and an error for IOMMU-bound endpoints or transport
-/// initialization failures.
-pub fn take_virtio_transport_masked(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-) -> Result<impl Transport + 'static, OnProbeError> {
-    take_virtio_transport_with_intx_policy(endpoint, expected, true).map(|(transport, _)| transport)
-}
-
-/// Transfers the masked input function together with its INTx ownership.
-#[cfg(feature = "virtio-input")]
-pub(crate) fn take_virtio_input_transport(
-    endpoint: &mut EndpointRc,
-) -> Result<(impl Transport + 'static, VirtioPciIntxControl), OnProbeError> {
-    let (transport, access) =
-        take_virtio_transport_with_intx_policy(endpoint, DeviceType::Input, true)?;
-    Ok((transport, VirtioPciIntxControl(access)))
-}
-
-/// Keeps PCI interrupts masked until the consumer installs its action.
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
-pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
-
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
-impl VirtioPciIntxControl {
-    pub(crate) fn enable(&mut self) {
-        self.0.update_command(|mut command| {
-            command.remove(CommandRegister::INTERRUPT_DISABLE);
-            command
-        });
-    }
-
-    pub(crate) fn disable(&mut self) {
-        self.0.update_command(|mut command| {
-            command.insert(CommandRegister::INTERRUPT_DISABLE);
-            command
-        });
-    }
-}
-
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
-impl Drop for VirtioPciIntxControl {
-    fn drop(&mut self) {
-        self.disable();
-    }
-}
-
-#[cfg(virtio_dev)]
-fn take_virtio_transport_with_intx_policy(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-    mask_intx_after_match: bool,
-) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
-    let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected)?;
-    config_access.update_command(|mut command| {
-        command.insert(
-            CommandRegister::IO_ENABLE
-                | CommandRegister::MEMORY_ENABLE
-                | CommandRegister::BUS_MASTER_ENABLE,
-        );
-        if mask_intx_after_match {
-            command.insert(CommandRegister::INTERRUPT_DISABLE);
-        }
-        command
-    });
-    remember_taken_endpoint_config(&config_access);
-    let mut root = PciRoot::new(config_access.clone_for_handoff());
-    let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
-        OnProbeError::other(format!(
-            "failed to create VirtIO PCI transport at {bdf}: {err:?}"
-        ))
-    })?;
-    Ok((transport, config_access))
-}
-
-#[cfg(virtio_dev)]
-pub(crate) fn virtio_endpoint_type(endpoint: &Endpoint) -> Option<DeviceType> {
-    match (endpoint.vendor_id(), endpoint.device_id()) {
-        (0x1af4, 0x1000..=0x107f) => virtio_device_type(&as_device_function_info(endpoint)),
-        _ => None,
-    }
-}
-
-#[cfg(virtio_dev)]
-pub(crate) fn take_virtio_pci_endpoint(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-) -> Result<(DeviceFunction, EndpointConfigAccess), OnProbeError> {
-    if virtio_endpoint_type(endpoint) != Some(expected) {
-        return Err(OnProbeError::NotMatch);
-    }
-    let bdf = as_device_function(endpoint.address());
-    if rdrive::probe::pci::bound_iommu_domain(endpoint.address()).is_some() {
-        return Err(OnProbeError::other(format!(
-            "VirtIO PCI endpoint {bdf} requires translated DMA, which VirtIoHalImpl does not \
-             support"
-        )));
-    }
-
-    let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
-    Ok((bdf, config_access))
-}
-
-#[cfg(virtio_dev)]
-fn remember_taken_endpoint_config(access: &EndpointConfigAccess) {
-    let mut configs = raw_lock(&TAKEN_ENDPOINT_CONFIGS);
-    if let Some(config) = configs.iter_mut().find(|config| config.bdf == access.bdf) {
-        config.access = access.clone_for_handoff();
-        return;
-    }
-
-    if configs
-        .push(TakenEndpointConfig {
-            bdf: access.bdf,
-            access: access.clone_for_handoff(),
-        })
-        .is_err()
-    {
-        log::warn!(
-            "too many taken PCI endpoint configs; dropping passthrough handoff access for {}",
-            access.bdf
+        log::info!(
+            "PCIe native legacy IRQ route: segment {segment}, bus {bus_start}..={bus_end} -> \
+             {irq:?}"
         );
     }
-}
-
-#[cfg(virtio_dev)]
-fn as_device_function(address: rdrive::probe::pci::PciAddress) -> DeviceFunction {
-    DeviceFunction {
-        bus: address.bus(),
-        device: address.device(),
-        function: address.function(),
-    }
-}
-
-#[cfg(virtio_dev)]
-fn as_device_function_info(endpoint: &Endpoint) -> DeviceFunctionInfo {
-    let class_info = endpoint.revision_and_class();
-    let header_type = HeaderType::from(((endpoint.read(0x0c) >> 16) as u8) & 0x7f);
-    DeviceFunctionInfo {
-        vendor_id: endpoint.vendor_id(),
-        device_id: endpoint.device_id(),
-        class: class_info.base_class,
-        subclass: class_info.sub_class,
-        prog_if: class_info.interface,
-        revision: class_info.revision_id,
-        header_type,
-    }
-}
-
-#[cfg(virtio_dev)]
-struct TakenEndpointConfig {
-    bdf: DeviceFunction,
-    access: EndpointConfigAccess,
-}
-
-#[cfg(virtio_dev)]
-pub(crate) struct EndpointConfigAccess {
-    bdf: DeviceFunction,
-    endpoint: Arc<RawSpinLock<Endpoint>>,
-}
-
-#[cfg(virtio_dev)]
-impl EndpointConfigAccess {
-    fn new(bdf: DeviceFunction, endpoint: Endpoint) -> Self {
-        Self {
-            bdf,
-            endpoint: Arc::new(RawSpinLock::new_initialized(endpoint)),
-        }
-    }
-
-    fn assert_same_function(&self, device_function: DeviceFunction) {
-        assert_eq!(device_function, self.bdf);
-    }
-
-    fn clone_for_handoff(&self) -> Self {
-        // SAFETY: EndpointConfigAccess serializes all shared config-space
-        // accesses through the same internal mutex.
-        unsafe { self.unsafe_clone() }
-    }
-
-    fn update_command<F>(&self, f: F)
-    where
-        F: FnOnce(CommandRegister) -> CommandRegister,
-    {
-        raw_lock(&self.endpoint).update_command(f);
-    }
-}
-
-#[cfg(virtio_dev)]
-impl ConfigurationAccess for EndpointConfigAccess {
-    fn read_word(&self, device_function: DeviceFunction, register_offset: u8) -> u32 {
-        self.assert_same_function(device_function);
-        raw_lock(&self.endpoint).read(register_offset.into())
-    }
-
-    fn write_word(&mut self, device_function: DeviceFunction, register_offset: u8, data: u32) {
-        self.assert_same_function(device_function);
-        raw_lock(&self.endpoint).write(register_offset.into(), data);
-    }
-
-    unsafe fn unsafe_clone(&self) -> Self {
-        Self {
-            bdf: self.bdf,
-            endpoint: Arc::clone(&self.endpoint),
-        }
-    }
-}
-
-/// A virtio device shared-memory region (e.g. the virtio-gpu hostmem
-/// BAR backing mappable blob resources), resolved from the PCI
-/// `SHARED_MEMORY_CFG` vendor capability.
-#[cfg(virtio_dev)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtioShmRegion {
-    /// Guest-physical base address (BAR value + capability offset).
-    pub phys: u64,
-    /// Size in bytes of the shared-memory region.
-    pub length: u64,
-}
-
-/// PCI vendor-capability subtype carrying a shared memory region.
-#[cfg(feature = "virtio-gpu-base")]
-const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
-/// Legacy PCI capability list id for vendor-specific capabilities.
-#[cfg(feature = "virtio-gpu-base")]
-const PCI_CAP_ID_VNDR: u8 = 0x09;
-/// Config-space offset of the first PCI BAR.
-#[cfg(feature = "virtio-gpu-base")]
-const PCI_BAR_OFFSET: u8 = 0x10;
-/// `sizeof(struct virtio_pci_cap64)`: the only capability length Linux
-/// accepts for a `SHARED_MEMORY_CFG` region (`virtio_pci_find_shm_cap`).
-#[cfg(feature = "virtio-gpu-base")]
-const VIRTIO_PCI_CAP64_LEN: u8 = 24;
-
-/// Takes the masked GPU function and resolves hostmem and the cursorq doorbell.
-#[cfg(feature = "virtio-gpu-base")]
-pub(crate) struct TakenVirtioGpu {
-    pub transport: PciTransport,
-    pub shm: Option<VirtioShmRegion>,
-    pub cursor_notify: bool,
-    pub intx: VirtioPciIntxControl,
-}
-
-#[cfg(feature = "virtio-gpu-base")]
-pub(crate) fn take_virtio_gpu_transport(
-    endpoint: &mut EndpointRc,
-) -> Result<TakenVirtioGpu, OnProbeError> {
-    const HOST_VISIBLE_SHM_ID: u8 = 1;
-    let (transport, access) =
-        take_virtio_transport_with_intx_policy(endpoint, DeviceType::GPU, true)?;
-    let shm = parse_virtio_shm_cap(&access, access.bdf, HOST_VISIBLE_SHM_ID);
-    let cursor_notify =
-        cfg!(feature = "virtio-gpu-cursor") && pci_cursor_doorbell_available(&access).is_some();
-    Ok(TakenVirtioGpu {
-        transport,
-        shm,
-        cursor_notify,
-        intx: VirtioPciIntxControl(access),
-    })
-}
-
-// PciTransport validates and maps the regions, but notify() indexes the
-// doorbell slice with unwrap(). Check queue 1 against the same capabilities
-// before allowing that queue to publish work. This runs before the transport
-// is shared with any IRQ endpoint or config/queue selector user.
-#[cfg(feature = "virtio-gpu-base")]
-fn pci_cursor_doorbell_available(access: &EndpointConfigAccess) -> Option<()> {
-    use virtio_drivers::transport::pci::{VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG};
-
-    const CURSOR_QUEUE: u16 = 1;
-    const NUM_QUEUES: usize = 18;
-    const QUEUE_SELECT: usize = 22;
-    const QUEUE_NOTIFY_OFF: usize = 30;
-    const COMMON_BYTES: usize = QUEUE_NOTIFY_OFF + size_of::<u16>();
-
-    let bdf = access.bdf;
-    let root = PciRoot::new(access.clone_for_handoff());
-    let mut common = None;
-    let mut notify = None;
-    for cap in root.capabilities(bdf) {
-        let len = cap.private_header as u8;
-        let kind = (cap.private_header >> 8) as u8;
-        if cap.id != PCI_CAP_ID_VNDR || len < 16 {
-            continue;
-        }
-        match kind {
-            VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
-                common = Some(cap.offset);
-            }
-            VIRTIO_PCI_CAP_NOTIFY_CFG if len >= 20 && notify.is_none() => {
-                notify = Some(cap.offset);
-            }
-            _ => {}
-        }
-    }
-    let common = common?;
-    let notify = notify?;
-    let common_len = access.read_word(bdf, common.checked_add(12)?);
-    let bar = access.read_word(bdf, common.checked_add(4)?) as u8;
-    if common_len < COMMON_BYTES as u32 || bar >= 6 {
-        return None;
-    }
-    let bar_offset = u64::from(access.read_word(bdf, common.checked_add(8)?));
-    let phys =
-        usize::try_from(bar_physical_address(access, bdf, bar)?.checked_add(bar_offset)?).ok()?;
-    if !phys.is_multiple_of(size_of::<u16>()) {
-        return None;
-    }
-    let mmio = axklib::mmio::ioremap_raw(phys.into(), COMMON_BYTES).ok()?;
-    if u16::from_le(mmio.read::<u16>(NUM_QUEUES)) <= CURSOR_QUEUE {
-        return None;
-    }
-    let previous = mmio.read::<u16>(QUEUE_SELECT);
-    mmio.write(QUEUE_SELECT, CURSOR_QUEUE.to_le());
-    let queue_off = u64::from(u16::from_le(mmio.read::<u16>(QUEUE_NOTIFY_OFF)));
-    mmio.write(QUEUE_SELECT, previous);
-    let multiplier = u64::from(access.read_word(bdf, notify.checked_add(16)?));
-    let notify_len = u64::from(access.read_word(bdf, notify.checked_add(12)?));
-    let end = queue_off
-        .checked_mul(multiplier)?
-        .checked_add(size_of::<u16>() as u64)?;
-    (end <= notify_len).then_some(())
-}
-
-/// Walks the PCI capability list looking for a virtio vendor capability
-/// of subtype `SHARED_MEMORY_CFG` with the given shm id, and resolves it
-/// to a guest-physical address range.
-#[cfg(feature = "virtio-gpu-base")]
-fn parse_virtio_shm_cap(
-    access: &EndpointConfigAccess,
-    bdf: DeviceFunction,
-    want_shm_id: u8,
-) -> Option<VirtioShmRegion> {
-    // Capability pointer lives at config offset 0x34, lower two bits
-    // reserved-zero.
-    let mut next = Some((access.read_word(bdf, 0x34) as u8) & 0xfc);
-    while let Some(off) = next {
-        let header = access.read_word(bdf, off);
-        let cap_id = header as u8;
-        let next_off = (header >> 8) as u8;
-        let cap_len = (header >> 16) as u8;
-        let cfg_type = (header >> 24) as u8;
-
-        if cap_id == PCI_CAP_ID_VNDR && cfg_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG {
-            // Linux `virtio_pci_find_shm_cap` accepts the cap64 form only:
-            // a capability whose length is not exactly
-            // `sizeof(struct virtio_pci_cap64)` is malformed and skipped, so
-            // words beyond the capability never leak into the window (a
-            // 16-byte cap has no hi words; 17..23 would read config space
-            // past the capability).
-            if cap_len == VIRTIO_PCI_CAP64_LEN {
-                // virtio_pci_cap: bar@4, id@5, offset@8, length@12; the
-                // cap64 extension appends offset_hi@16, length_hi@20.
-                let bar_and_id = access.read_word(bdf, off + 4);
-                let bar_index = bar_and_id as u8;
-                let shm_id = (bar_and_id >> 8) as u8;
-                let offset = access.read_word(bdf, off + 8) as u64
-                    | ((access.read_word(bdf, off + 16) as u64) << 32);
-                let length = access.read_word(bdf, off + 12) as u64
-                    | ((access.read_word(bdf, off + 20) as u64) << 32);
-                if shm_id == want_shm_id
-                    && bar_index < 6
-                    && length > 0
-                    && let Some(base) = bar_physical_address(access, bdf, bar_index)
-                    // A window ending past the physical address space would
-                    // defeat every downstream bound check; a wrapping base
-                    // means the BAR or offset is garbage, so no hostmem.
-                    && let Some(phys) = base.checked_add(offset)
-                {
-                    return Some(VirtioShmRegion { phys, length });
-                }
-            } else {
-                log::warn!(
-                    "pci: skipping malformed SHARED_MEMORY_CFG capability at offset {off:#x} \
-                     (cap_len {cap_len})"
-                );
-            }
-        }
-
-        next = match next_off {
-            0 => None,
-            value if value >= 0x40 && value < off => Some(value),
-            _ => {
-                log::warn!("pci: malformed capability list at offset {off:#x}");
-                None
-            }
-        };
-    }
-    None
-}
-
-/// Reads the assigned base address of a memory BAR from config space,
-/// reconstructing 64-bit bars from their two registers.
-#[cfg(feature = "virtio-gpu-base")]
-fn bar_physical_address(
-    access: &EndpointConfigAccess,
-    bdf: DeviceFunction,
-    bar_index: u8,
-) -> Option<u64> {
-    let low = access.read_word(bdf, PCI_BAR_OFFSET + 4 * bar_index);
-    if low & 0x1 == 1 {
-        return None; // I/O port BAR, not usable as a shared memory region.
-    }
-    if low & 0x6 == 0x4 {
-        // 64-bit memory BAR: the upper half lives in the next register.
-        let high = access.read_word(bdf, PCI_BAR_OFFSET + 4 * bar_index + 4);
-        return Some((((high as u64) << 32) | (low & 0xFFFF_FFF0) as u64) & !0xF);
-    }
-    Some((low & 0xFFFF_FFF0) as u64)
 }

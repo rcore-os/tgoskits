@@ -52,3 +52,46 @@ fn proc_sysctl_paths_reuse_static_dentries_under_namespace_access() {
             .ptr_eq(&value)
     );
 }
+
+#[test]
+fn proc_iomem_formats_inclusive_ranges_and_masks_without_cap_sys_admin() {
+    use ax_plat::mem::{MemRegionFlags, PhysAddr, PhysMemRegion};
+
+    let regions = [
+        PhysMemRegion::new_mmio(0x0900_0000, 0x1000, "mmio"),
+        PhysMemRegion::new_reserved(0x8000_0000, 0x0004_0000, "reserved"),
+        PhysMemRegion {
+            paddr: PhysAddr::from_usize(0x8004_0000),
+            size: 0x001c_0000,
+            flags: MemRegionFlags::RESERVED | MemRegionFlags::NO_MAP,
+            name: "reserved",
+        },
+        PhysMemRegion::new_ram(0x8020_0000, 0x0fe0_0000, "free memory"),
+        PhysMemRegion::new_ram(0x1_0000_0000, 0x4000_0000, "free memory"),
+        PhysMemRegion::new_ram(0x2_0000_0000, 0, "empty"),
+    ];
+
+    let privileged = super::system::render_iomem_from_regions(&regions, true);
+    assert_eq!(
+        privileged,
+        "\
+09000000-09000fff : mmio
+80000000-8003ffff : reserved
+80040000-801fffff : reserved
+80200000-8fffffff : System RAM
+100000000-13fffffff : System RAM
+"
+    );
+
+    let unprivileged = super::system::render_iomem_from_regions(&regions, false);
+    assert_eq!(
+        unprivileged,
+        "\
+00000000-00000000 : mmio
+00000000-00000000 : reserved
+00000000-00000000 : reserved
+00000000-00000000 : System RAM
+00000000-00000000 : System RAM
+"
+    );
+}

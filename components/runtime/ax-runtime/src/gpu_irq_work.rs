@@ -47,9 +47,11 @@ pub(crate) fn start() -> bool {
     ax_graphics::set_irq_work_notifier(notify);
     let mut handles = Vec::with_capacity(sources.len());
     for (irq, owner) in sources {
-        let endpoint = owner.clone();
+        let Some(mut acknowledge) = owner.take_irq_action() else {
+            continue;
+        };
         let request = ax_irq::IrqRequest::new(move |_| {
-            if endpoint.handle_irq() {
+            if acknowledge() {
                 ax_irq::IrqReturn::Handled
             } else {
                 ax_irq::IrqReturn::Unhandled
@@ -65,7 +67,7 @@ pub(crate) fn start() -> bool {
             }
         };
         if let Err(error) = ax_irq::enable_irq(handle) {
-            if let Err(free_error) = ax_irq::free_irq(handle) {
+            if let Err(free_error) = ax_irq::retire_irq(handle) {
                 warn!("failed to release GPU IRQ after enable failure: {free_error:?}");
             }
             warn!("failed to enable GPU IRQ handler for {irq:?}: {error:?}");

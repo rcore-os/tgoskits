@@ -253,7 +253,13 @@ fn publish_prebuilt_rootfs(
         "offline rootfs checksum mismatch for {}",
         source.display()
     );
-    prepare(&copy)?;
+    prepare(&copy).with_context(|| {
+        format!(
+            "failed to prepare prebuilt rootfs source {} for publication to {}",
+            source.display(),
+            destination.display()
+        )
+    })?;
     replace_extracted_rootfs(&copy, destination)
 }
 
@@ -522,7 +528,12 @@ async fn extract_rootfs_archive(
             .with_context(|| format!("failed to open {}", archive_path_for_task.display()))?;
         unpack_archive(&archive_path_for_task, &mut archive_file, temp_dir.path())?;
         let extracted_rootfs = find_extracted_rootfs_image(temp_dir.path(), &image_name)?;
-        prepare_new(&extracted_rootfs).context("failed to prepare extracted rootfs")?;
+        prepare_new(&extracted_rootfs).with_context(|| {
+            format!(
+                "failed to prepare rootfs image `{image_name}` extracted from {}",
+                archive_path_for_task.display()
+            )
+        })?;
         replace_extracted_rootfs(&extracted_rootfs, &rootfs_path_for_task)?;
         fs::remove_file(rootfs_path_for_task.with_extension("img.pending")).with_context(|| {
             format!(

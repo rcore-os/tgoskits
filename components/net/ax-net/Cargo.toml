@@ -8,9 +8,11 @@ description = "Unified network stack for TGOSKits (ArceOS, Starry, Axvisor)"
 license.workspace = true
 
 [features]
+# Run-bound RX delivery observation for the ArceOS network test.
+irq-test = []
 host-test = [
     "ax-time/host-test",
-    "axpoll-set/host-test",
+    "axpoll/host-test",
     "ax-sync/host-test",
     "ax-task/host-test",
 ]
@@ -25,7 +27,6 @@ async-trait = "0.1"
 ax-io = { workspace = true }
 ax-lazyinit.workspace = true
 axpoll = { workspace = true }
-axpoll-set.workspace = true
 ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 ax-task.workspace = true
 bitflags.workspace = true

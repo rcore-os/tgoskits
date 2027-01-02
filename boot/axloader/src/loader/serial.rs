@@ -1,11 +1,14 @@
 //! Firmware UART identity output. No protocol borrow crosses network polling.
-use alloc::{format, rc::Rc, string::String, vec::Vec};
-use core::cell::RefCell;
+use alloc::{format, string::String};
 
-use axloader::serial_path::console_matches;
+use axloader::{
+    http_session::{
+        SERIAL_BEACON_FRAME_LEN, beacon_serial_id, format_serial_beacon_frame, is_serial_bound,
+    },
+    serial_path::console_matches,
+};
 use httpboot_protocol::{
-    LoaderSerialStatus, SerialBindingMode, SerialFlowControl, SerialParameters, SerialParity,
-    SerialStopBits,
+    LoaderSerialStatus, SerialFlowControl, SerialParameters, SerialParity, SerialStopBits,
 };
 use uefi::{
     Event, Handle, Status,
@@ -26,14 +29,13 @@ pub struct SerialBeacon {
     timer: Option<Event>,
     force_parameters: bool,
     on_console: bool,
-    frame: Vec<u8>,
+    frame: [u8; SERIAL_BEACON_FRAME_LEN],
     offset: usize,
     write_failed: bool,
     startup_error: Option<String>,
-    pub state: Rc<RefCell<LoaderSerialStatus>>,
 }
 impl SerialBeacon {
-    pub fn new(serial_id: alloc::string::String) -> Self {
+    pub fn new(serial_id: alloc::string::String) -> (Self, LoaderSerialStatus) {
         let selection = select_console();
         crate::logln!(
             "loader_serial_probe: handles={} conout_matches={} selected={}",
@@ -59,8 +61,16 @@ impl SerialBeacon {
             Ok(timer) => (Some(timer), None),
             Err(error) => (None, Some(format!("UART timer unavailable: {error:?}"))),
         };
-        let ready = handle.is_some() && timer.is_some() && parameters.is_some();
-        let error = error.or(timer_error);
+        let (frame, frame_error) = match format_serial_beacon_frame(&serial_id) {
+            Ok(frame) => (frame, None),
+            Err(_) => (
+                [0; SERIAL_BEACON_FRAME_LEN],
+                Some(String::from("UART serial ID is invalid")),
+            ),
+        };
+        let ready =
+            handle.is_some() && timer.is_some() && parameters.is_some() && frame_error.is_none();
+        let error = error.or(timer_error).or(frame_error);
         let startup_error = error.clone();
         if ready {
             let parameters = parameters.expect("ready serial has parameters");
@@ -81,36 +91,32 @@ impl SerialBeacon {
                 error.as_deref().unwrap_or("UART identity unavailable")
             );
         }
-        let frame = format!("\r\nAXLOADER-SERIAL/1 {serial_id}\r\n").into_bytes();
-        Self {
-            handle,
-            timer,
-            force_parameters,
-            on_console: selection.conout_matches == 1,
-            frame,
-            offset: 0,
-            write_failed: false,
-            startup_error,
-            state: Rc::new(RefCell::new(LoaderSerialStatus {
-                serial_id,
-                ready,
-                parameters,
-                binding: None,
-                error: error.or_else(|| (!ready).then(|| "UART timer unavailable".into())),
-            })),
-        }
+        let state = LoaderSerialStatus {
+            serial_id,
+            ready,
+            parameters,
+            binding: None,
+            error: error.or_else(|| (!ready).then(|| "UART timer unavailable".into())),
+        };
+        (
+            Self {
+                handle,
+                timer,
+                force_parameters,
+                on_console: selection.conout_matches == 1,
+                frame,
+                offset: 0,
+                write_failed: false,
+                startup_error,
+            },
+            state,
+        )
     }
     /// Mirror diagnostics to the bound UART only when ConOut does not cover it.
     /// A missing or slow terminal must not fail an otherwise valid upload.
-    pub fn report(&self, message: &str) {
+    pub fn report(&self, state: &LoaderSerialStatus, message: &str) {
         crate::logln!("axloader: {message}");
-        let state = self.state.borrow();
-        if self.on_console
-            || !matches!(
-                state.binding.as_ref().map(|b| b.mode),
-                Some(SerialBindingMode::Bound)
-            )
-        {
+        if self.on_console || !is_serial_bound(state) {
             return;
         }
         if let Some(handle) = self.handle {
@@ -124,8 +130,8 @@ impl SerialBeacon {
         }
     }
 
-    pub fn progress(&mut self) {
-        if self.state.borrow().binding.is_some() || self.state.borrow().parameters.is_none() {
+    pub fn progress(&mut self, state: &mut LoaderSerialStatus) {
+        if beacon_serial_id(state, true).is_none() {
             self.offset = 0;
             return;
         }
@@ -146,7 +152,7 @@ impl SerialBeacon {
         };
         let end = (self.offset + 4).min(self.frame.len());
         let parameters = if self.force_parameters {
-            self.state.borrow().parameters
+            state.parameters
         } else {
             None
         };
@@ -160,14 +166,12 @@ impl SerialBeacon {
                     self.offset = 0;
                 }
                 if self.write_failed {
-                    let mut state = self.state.borrow_mut();
                     state.ready = true;
                     state.error = self.startup_error.clone();
                     self.write_failed = false;
                 }
             }
             Err(error) => {
-                let mut state = self.state.borrow_mut();
                 state.ready = false;
                 state.error = Some(format!("UART write failed: {error:?}"));
                 self.write_failed = true;
@@ -185,7 +189,10 @@ impl Drop for SerialBeacon {
 fn timer() -> uefi::Result<Event> {
     // SAFETY: a timer without a callback retains no Rust context or pointer.
     let event = unsafe { boot::create_event(EventType::TIMER, Tpl::CALLBACK, None, None) }?;
-    if let Err(error) = boot::set_timer(&event, TimerTrigger::Periodic(2_500_000)) {
+    if let Err(error) = boot::set_timer(
+        &event,
+        TimerTrigger::Periodic(core::time::Duration::from_millis(250)),
+    ) {
         let _ = boot::close_event(event);
         return Err(error);
     }

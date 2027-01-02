@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use dma_api::{DmaAccessId, DmaAccessPool, DmaDirection};
-use virtio_drivers::transport::Transport;
 
 use super::{GuestAccess, GuestBacking, Resource, ResourceKind, VirtIoGpuDevice};
 use crate::{
@@ -52,13 +51,6 @@ impl Resource {
         Ok(true)
     }
 
-    fn render_epoch(&mut self) -> Option<&mut Option<RenderEpoch>> {
-        match self.backing.as_mut()?.access {
-            GuestAccess::Commands(ref mut epoch) => Some(epoch),
-            GuestAccess::Persistent(_) => None,
-        }
-    }
-
     pub(super) fn render_in_flight(&self) -> bool {
         self.backing
             .as_ref()
@@ -67,11 +59,7 @@ impl Resource {
 
     // All removed tickets have matching successful fenced responses.
     // Returns whether the epoch remains active.
-    pub(super) fn reap_render_epoch<T: Transport>(
-        &mut self,
-        raw: &VirtIoGpu<T>,
-        pool: &mut DmaAccessPool,
-    ) -> bool {
+    pub(super) fn reap_render_epoch(&mut self, raw: &VirtIoGpu, pool: &mut DmaAccessPool) -> bool {
         #[cfg(test)]
         crate::render_test::record_render_epoch_visit();
 
@@ -89,28 +77,48 @@ impl Resource {
         }
         false
     }
+    fn render_epoch(&mut self) -> Option<&mut Option<RenderEpoch>> {
+        match self.backing.as_mut()?.access {
+            GuestAccess::Commands(ref mut epoch) => Some(epoch),
+            GuestAccess::Persistent(_) => None,
+        }
+    }
 }
 
-impl<T: Transport> VirtIoGpuDevice<T> {
-    pub(super) fn reap_render_completions(&mut self) {
-        let completed = self.raw.ctrl.render_completions;
-        if self.render_completions_seen == completed || self.render_dma.is_closed() {
-            return;
+impl VirtIoGpuDevice {
+    pub(super) fn submit_context(
+        &mut self,
+        context: ContextHandle,
+        commands: &[u8],
+        ring: Option<u8>,
+    ) -> Result<Completion, GpuError> {
+        let ctx_id = self.context_id(context)?;
+        let owner = context.id().get();
+        // The stream is opaque: include all the context's attachments, not
+        // just the caller's most recent batch of attachments. In particular,
+        // taking a fence does not imply that another ring has stopped.
+        let mut resources = Vec::new();
+        for &(_, key) in self.attachments.range((owner, 0)..=(owner, u64::MAX)) {
+            if matches!(
+                self.resources[&key].backing.as_ref().map(|b| &b.access),
+                Some(GuestAccess::Commands(_))
+            ) {
+                resources
+                    .try_reserve(1)
+                    .map_err(|_| GpuError::OutOfMemory)?;
+                resources.push(key);
+            }
         }
-        self.live_render_epochs.retain(|key| {
-            self.resources
-                .get_mut(key)
-                .expect("indexed live render resource")
-                .reap_render_epoch(&self.raw, &mut self.render_dma)
-        });
-        self.reap_teardown_render_epochs();
-        self.render_completions_seen = completed;
+        self.submit_with_render_access(&resources, |raw| match ring {
+            Some(ring) => raw.submit_3d_ring(ctx_id, commands, ring),
+            None => raw.submit_3d(ctx_id, commands),
+        })
     }
 
     pub(super) fn submit_with_render_access(
         &mut self,
         resources: &[u64],
-        submit: impl FnOnce(&mut VirtIoGpu<T>) -> Result<u64, Error>,
+        submit: impl FnOnce(&mut VirtIoGpu) -> Result<u64, Error>,
     ) -> Result<Completion, GpuError> {
         self.reap_render_completions();
         // Context attachments are unique, and a transfer has just one key.
@@ -156,38 +164,24 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             Err(error) => {
                 self.rollback_render_use(live_before);
                 self.reap_render_completions();
-                Err(super::map_error(error))
+                Err(self.command_error(error))
             }
         }
     }
 
-    pub(super) fn submit_context(
-        &mut self,
-        context: ContextHandle,
-        commands: &[u8],
-        ring: Option<u8>,
-    ) -> Result<Completion, GpuError> {
-        let ctx_id = self.context_id(context)?;
-        let owner = context.id().get();
-        // The stream is opaque: include all the context's attachments, not
-        // just the caller's most recent batch of attachments. In particular,
-        // taking a fence does not imply that another ring has stopped.
-        let mut resources = Vec::new();
-        for &(_, key) in self.attachments.range((owner, 0)..=(owner, u64::MAX)) {
-            if matches!(
-                self.resources[&key].backing.as_ref().map(|b| &b.access),
-                Some(GuestAccess::Commands(_))
-            ) {
-                resources
-                    .try_reserve(1)
-                    .map_err(|_| GpuError::OutOfMemory)?;
-                resources.push(key);
-            }
+    pub(super) fn reap_render_completions(&mut self) {
+        let completed = self.raw.ctrl.render_completions;
+        if self.render_completions_seen == completed || self.render_dma.is_closed() {
+            return;
         }
-        self.submit_with_render_access(&resources, |raw| match ring {
-            Some(ring) => raw.submit_3d_ring(ctx_id, commands, ring),
-            None => raw.submit_3d(ctx_id, commands),
-        })
+        self.live_render_epochs.retain(|key| {
+            self.resources
+                .get_mut(key)
+                .expect("indexed live render resource")
+                .reap_render_epoch(&self.raw, &mut self.render_dma)
+        });
+        self.reap_teardown_render_epochs();
+        self.render_completions_seen = completed;
     }
 
     fn rollback_render_use(&mut self, live_before: usize) {

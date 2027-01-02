@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use bytemuck::{Pod, Zeroable};
 use dma_api::{CoherentArray, DmaDirection};
 use mbarrier::mb;
 use xhci::ring::trb::event::Allowed;
@@ -8,12 +9,20 @@ use super::ring::{Ring, TRBS_PER_SEGMENT};
 use crate::{err::*, osal::Kernel};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 struct EventRingSte {
     addr: u64,
     size: u16,
     _reserved: [u8; 6],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<EventRingSte>() == 16);
+    assert!(core::mem::align_of::<EventRingSte>() == core::mem::align_of::<u64>());
+    assert!(core::mem::offset_of!(EventRingSte, addr) == 0);
+    assert!(core::mem::offset_of!(EventRingSte, size) == 8);
+    assert!(core::mem::offset_of!(EventRingSte, _reserved) == 10);
+};
 
 pub(crate) struct EventRing {
     segments: Vec<Ring>,

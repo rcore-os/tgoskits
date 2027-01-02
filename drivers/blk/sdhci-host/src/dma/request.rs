@@ -283,9 +283,15 @@ impl Sdhci {
                 return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
             }
         };
-        if buffer.direction() != expected_direction || buffer.domain_id() != dma.info().domain() {
+        if !buffer.belongs_to(dma)
+            || buffer.direction() != expected_direction
+            || buffer.domain_id() != dma.info().domain()
+        {
             return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
         }
+        let Some(dma_addr) = buffer.single_dma_addr() else {
+            return Err(PreparedDmaSubmitError::new(Error::InvalidArgument, buffer));
+        };
         let len = buffer.len().get();
         if let Err(err) = validate_adma2_data_shape(block_size, block_count, len) {
             return Err(PreparedDmaSubmitError::new(err, buffer));
@@ -300,7 +306,7 @@ impl Sdhci {
             cmd,
             block_size,
             block_count,
-            buffer.dma_addr().as_u64(),
+            dma_addr.as_u64(),
             len,
             direction,
             phase,

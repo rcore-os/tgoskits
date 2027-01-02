@@ -4,9 +4,8 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 
-use ax_memory_addr::{PhysAddrRange, VirtAddr};
-use ax_plat::mem::virt_to_phys;
-use axpoll::{IoEvents, Pollable};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
+use axpoll::{IoEvents, Query, Readiness};
 use sg2002_tpu::ion::IonBuffer;
 
 use super::{FileLike, Kstat, StatfsIdentity};
@@ -17,6 +16,7 @@ use crate::{StarryError, StarryResult, mm::SharedMapping, pseudofs::dev::ION_DEV
 /// 持有底层 [`IonBuffer`] 的强引用，保证只要 fd（以及由 fd 衍生的 mmap）还存活，
 /// 物理页就不会被归还给 DMA / page allocator。
 pub struct IonBufferFile {
+    epoll_links: crate::file::EpollLinks,
     /// 底层缓冲区
     buffer: Arc<IonBuffer>,
 }
@@ -24,7 +24,10 @@ pub struct IonBufferFile {
 impl IonBufferFile {
     /// 创建新的 Ion Buffer 文件
     pub fn new(buffer: Arc<IonBuffer>) -> Self {
-        Self { buffer }
+        Self {
+            epoll_links: crate::file::EpollLinks::new(),
+            buffer,
+        }
     }
 
     /// 获取底层缓冲区的强引用
@@ -33,21 +36,17 @@ impl IonBufferFile {
     }
 }
 
-impl Pollable for IonBufferFile {
-    fn poll(&self) -> IoEvents {
+impl Readiness for IonBufferFile {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
         IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-        // Ion buffer 总是就绪
     }
 }
 
 impl FileLike for IonBufferFile {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::DMA_BUF_MAGIC,
@@ -83,20 +82,34 @@ impl FileLike for IonBufferFile {
         if length > self.buffer.mapped_len() as u64 {
             return Err(StarryError::InvalidInput);
         }
-        Ok(Some(ion_mapping(self.buffer.clone())))
+        ion_mapping(self.buffer.clone()).map(Some)
     }
 }
 
-/// Both the fd and the device handle already select the buffer. Keep the
-/// allocation alive independently of the fd and the handle registry.
-pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> SharedMapping {
-    let start = virt_to_phys(VirtAddr::from(buffer.cpu_ptr().as_ptr() as usize));
-    SharedMapping::linear(
-        PhysAddrRange::from_start_size(start, buffer.mapped_len()),
+/// Maps an owned non-cacheable ION buffer into user space.
+///
+/// Uses only the allocation's proven physical address rather than assuming
+/// `dma_addr` is identity-mapped or `cpu_ptr` lives in the linear direct map,
+/// and validates page alignment and overflow across the full mapped span.
+pub(crate) fn ion_mapping(buffer: Arc<IonBuffer>) -> StarryResult<SharedMapping> {
+    let phys = buffer
+        .physical_addr()
+        .ok_or(StarryError::OperationNotSupported)?;
+    let start = usize::try_from(phys.as_u64()).map_err(|_| StarryError::InvalidInput)?;
+    let len = buffer.mapped_len();
+    if len == 0
+        || !start.is_multiple_of(PAGE_SIZE_4K)
+        || !len.is_multiple_of(PAGE_SIZE_4K)
+        || start.checked_add(len).is_none()
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(SharedMapping::linear(
+        PhysAddrRange::from_start_size(PhysAddr::from_usize(start), len),
         Some(buffer),
         crate::mm::OffsetMode::Resolved,
         true,
-    )
+    ))
 }
 
 impl Drop for IonBufferFile {

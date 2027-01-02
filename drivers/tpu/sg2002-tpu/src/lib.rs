@@ -14,3 +14,6 @@ extern crate log;
 
 pub mod ion;
 pub mod tpu;
+
+#[cfg(all(test, not(target_os = "none")))]
+mod host_sync;

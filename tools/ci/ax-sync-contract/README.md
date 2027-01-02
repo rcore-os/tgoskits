@@ -1,10 +1,21 @@
 # ax-sync public contract fixture
 
-This is an independent Cargo workspace, not a member of the repository workspace.
-It exercises only public APIs and contains no `#[path]` or `include!` access to
-production source.
+运行脚本先在主工作区检查可移植接口，再用独立 Cargo 工作区验证公开 API。
+首次运行前用 `rustup target add riscv32imac-unknown-none-elf` 安装交叉编译目标。
+脚本仅检查该目标上的组件，不启动 RV32 内核。
+
+只验证 DMA 时，在仓库根目录运行 `bash tools/ci/ax-sync-contract/run.sh --dma-only`。
+`dma-consumer` 只直接依赖 `dma-api`。默认配置不引入 `ax-sync`，直接读写描述符；
+打开 `pool` 后只从 `dma_api::sync` 接入 `SpinOps`、`ContextOps`，实际验证固定池
+耗尽、归还、复用和上下文恢复。反例分别检查缺失和重复的绑定符号，以及
+`bool`、引用、非零整数、带填充的普通 `Copy` 类型不能用作描述符。
+RV32 检查单独编译 `dma-api/pool`，不使用宿主程序或 `host-test`。
+示例的模拟 CPU 和地址只在进程内有效，不验证真实硬件上的中断、缓存或总线窗口。
 
 ## Coverage
+
+- RV32 只开启 `ax-sync/mutex`。检查普通依赖树中没有 `ax-atomic` 和 `portable-atomic`，
+  再在缺少原生 64 位原子操作的目标上编译，防止内联存储重新引入宽原子要求。
 
 - `rsext4-consumer` has exactly one direct dependency: `rsext4`. It binds the
   re-exported 0.5 `RawMutex` through `bind_mutex!`, checks nonblocking

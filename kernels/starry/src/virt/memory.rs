@@ -69,7 +69,7 @@ impl<T: GuestTable> Memory<T> {
 
 struct Grants(Vec<(GuestPhysAddr, Box<SecondaryPage>)>);
 
-// SAFETY: only secondary_page supplies backing. It checks the MM, user PTE,
+// SAFETY: the MM supplies each page after checking the user PTE,
 // slot identity and write authorization under the publication lock. Every
 // alias holds its own lease. Writers retire the whole root before dropping
 // any lease and cannot run concurrently with a loaded CPU.
@@ -137,12 +137,11 @@ fn prefault<'a, T: GuestTable>(
     previous: &mut Layout,
 ) -> StarryResult<MappingGuard<'a>> {
     for region in regions {
-        for offset in (0..region.len).step_by(PAGE) {
-            let user = region.user + offset;
-            if mm
-                .query_mapping(user)
-                .is_some_and(|(_, flags)| flags.contains(region.required()))
-            {
+        let mut user = region.user;
+        let end = user + region.len;
+        while user < end {
+            if let Some(next) = mm.secondary_prefault_end(user, region.required()) {
+                user = next.min(end);
                 continue;
             }
             // Preserve only the identities, and only if we must drop MM.
@@ -154,6 +153,7 @@ fn prefault<'a, T: GuestTable>(
             drop(mm);
             region.fault(pin, user)?;
             mm = pin.lock_secondary()?;
+            user += PAGE;
         }
     }
     Ok(mm)
@@ -168,8 +168,9 @@ impl Grants {
 
     fn authorize(&mut self, mm: &AddrSpace, regions: &[UserRegion]) -> StarryResult {
         for region in regions {
+            let mut resolve = mm.secondary_page_resolver(region.writable);
             for offset in (0..region.len).step_by(PAGE) {
-                let page = mm.secondary_page(region.user + offset, region.writable)?;
+                let page = resolve(region.user + offset)?;
                 self.0.push((region.guest + offset, page));
             }
         }

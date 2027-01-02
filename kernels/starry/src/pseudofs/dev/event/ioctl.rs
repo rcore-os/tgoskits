@@ -176,9 +176,8 @@ impl EventDevice {
                             let axis = nr & (ABS_CNT - 1);
                             // Linux's evdev returns EINVAL for any axis the
                             // device does not advertise in its EV_ABS bitmap.
-                            // virtio-drivers surfaces the same as Error::IoError
-                            // (size==0 selector), so without this pre-check
-                            // userspace would see EIO and reject the device.
+                            // Reject it before querying the transport: a
+                            // missing selector is not a device I/O failure.
                             if !self.info.supports(EventType::Absolute, axis as usize) {
                                 return Err(VfsError::InvalidInput);
                             }

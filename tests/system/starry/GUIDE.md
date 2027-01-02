@@ -44,6 +44,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
 
 - QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- x86_64 的 [KVM 接口测试](qemu/x86_64/kvm/README.md) 保留无 VMX 的常规覆盖。`qemu/x86_64/kvm-vmx` 设置 `[axbuild] standalone = true`，仅按需运行。缺少嵌套 VMX 时记录未验证。
 - `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
 - 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
 - 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
@@ -76,7 +77,11 @@ starry/
 
 ### AArch64特殊执行环境
 
-GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认41次（ARM15），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
+AArch64 默认执行 17 个外层用例，共启动 QEMU 19 次，内核自测另计。OpenRC 使用四核 `virt,gic-version=2`，依次执行 GICv2 启动、终端、服务和关机检查。旧选择 `qemu/gicv2-boot` 在 AArch64 上运行整个 OpenRC 批次，在其他架构上报错。普通系统测试使用 GICv3，与 OpenRC 共享标准内核。
+
+ARM64 的 `qemu/pid1` 使用标准内核和四核 GICv3 环境。启动参数 `ax.exclusive_cpu=2` 仅为本次启动保留逻辑处理器 2。`test_child_affinity` 在安装信号处理程序前派生子进程，验证默认掩码为 `0xb`、混合请求只保留共享处理器、纯独占请求返回 `EINVAL` 且原掩码不变。父进程回收子进程后继续检查 PID 1 的信号、孤儿收养及线程退出。必须依次收到 `AFFINITY_PASSED` 和 `STARRY_PID1_PASSED`。原 `-c qemu/exclusive-affinity` 可定向运行完整批次。
+
+持续集成仅在 ARM64 完整功能测试任务内设置 `CARGO_PROFILE_RELEASE_LTO=thin`，两条测试命令共用该设置。正式发布和性能测试保留工作区的完整链接时优化。动态调试的并发写入通过 `STARRY_TEST_ROUNDS` 选择每线程 16 轮功能检查或夜间 `stress/system-concurrency` 的 128 轮压力检查。
 
 ### CI路径路由
 
@@ -706,7 +711,8 @@ Starry 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 ```bash
 cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
-cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
+cargo xtask benchmark --os starry --test network-throughput \
+  --board-type OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
 ```
 
@@ -718,8 +724,9 @@ cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus 
 `upload-source` 和双向传输；无需预装 iperf 或 curl。
 
 nightly 性能用例在 `tests/benchmarks/starry/network-throughput` 提供完整 HTTP 吞吐测试，
-通过上面的 `-t benchmark/network-throughput` 命令启动板测。应用同时提供 OrangePi
-与 AKA 配置，因此必须显式选择 `--board-config`。board 配置步骤内的 `shell_cmd`
+通过上面的 `cargo xtask benchmark --os starry --test network-throughput` 命令启动板测。
+应用同时提供 OrangePi 与 AKA 配置；上面的示例显式选择 OrangePi，其他板卡通过
+`--board-config` 覆盖。board 配置步骤内的 `shell_cmd`
 通过活动 session 的 `${boardServerIp}` 和 `${sessionFile:bootstrap.sh}` 提供地址；
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
@@ -741,9 +748,9 @@ OrangePi 运行 4 秒、预热 1 秒；AKA Wi-Fi
 结果与测试 ID 同时输出，便于按服务端记录排查。专用端口默认最多允许 64 个
 活动测试；容量满时创建请求返回 429，smoke 会失败而不是误报通过。
 
-完整吞吐矩阵位于 `tests/benchmarks/starry/network-throughput`，通过上面的
-`cargo xtask starry app board` 手工启动。它覆盖单流上传、单流下载、单流双向、
-2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
+完整吞吐矩阵位于 `tests/benchmarks/starry/network-throughput`。上面的命令仅测量 StarryOS，
+与 Linux 对比时按[网络基准说明](../../../tests/benchmarks/starry/network-throughput/README.md)分别运行两端。
+它覆盖单流上传、单流下载、单流双向、2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
 `upload-source`，下载由服务端流式生成。板端用 `curl` 与服务端的状态字节计数
 计算 Mbps；这是 HTTP 流式吞吐指标，不能和旧 iperf3 报告直接比较。
 
@@ -808,6 +815,38 @@ cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ```
+
+## kexec 验证
+
+AArch64 和 RISC-V64 的 `qemu/kexec-abi` 与 `qemu/kexec-two-hop` 都使用单核 `virt` 和一个 NVMe 根盘。
+每次启动前，`qemu_preflight` 调用 [`verify_host.py`](qemu/verify_host.py)，检查根盘注入后的实际参数，包括
+`snapshot=on`、`-no-reboot`、CPU 拓扑、设备及控制通道。即使根文件系统缓存命中也要检查。
+通过 `cargo xtask` 的私有前台服务运行，不要指定外部 `OSTOOL_SERVICE_DIR`，否则服务无法继承本次核验的工具路径。
+
+宿主必须是 Linux。Nix 按 [`qemu-nix.lock.json`](qemu/qemu-nix.lock.json) 核对包装程序、实际模拟器和 RISC-V 固件摘要。
+未安装该固定输出时，仓库容器必须通过 [`check-qemu.sh --require-warm-handoff`](../../../tools/containers/check-qemu.sh)
+的安装收据和热切换能力检查；RISC-V 的 `-bios` 绑定同一软件包的 OpenSBI。只有版本横幅一致不能通过检查。
+CI Configuration 通过 `test_ci_*.py` 发现宿主负向回归，可在仓库根目录单独运行：
+
+```bash
+python3 -m unittest discover -s tools/ci -p 'test_ci_starry_qemu_host.py' -v
+```
+
+客户机测试按实际启动条件分开。ABI 用例需要登录 shell；两跳程序独占 PID 1 并替换内核；拒绝用例需要不同的设备拓扑。
+单独复现时使用 `cargo xtask starry test qemu --arch <arch> -c qemu/kexec-two-hop`，也可替换为其他公开用例 ID。
+
+- `qemu/kexec-abi` 检查直接系统调用的错误顺序、标志组合、已装入镜像的保留和命名空间权限。
+- `qemu/kexec-unsupported` 在 AArch64 增加驱动会绑定的 `virtio-net-pci`。RISC-V64 只在已核验的单核 PLIC 配置末尾增加 `pci-testdev`，用未绑定的 PCI 端点检验只查驱动列表会漏掉的设备。`--unbound-pci` 预检要求该端点存在，正向配置仍拒绝它。
+- `qemu/kexec-its` 在 AArch64 启用 GICv3 ITS。该用例与上述两个额外设备场景均要求装入返回 `EOPNOTSUPP`，卸载仍可用。
+- `qemu/kexec-two-hop` 在同一 QEMU 进程内执行 A → B → C。两个目标都必须在 `runtime_handoff_devices_stopped` 后从对应架构的热入口启动，输出各自的编译日志级别和非零的 `kexec admitted`，然后干净挂载 ext4。`Mount(Succeeded)` 不能抵消 `Recovery(Required)`。非零接纳量不等于旧页已再次分配。
+
+[`c/prepare-host.sh`](qemu/standard/kexec-two-hop/c/prepare-host.sh) 从标准配置构建 `axplat-dyn-starry` 的 `starry`，
+在 Cargo 目标目录下按 `AX_TARGET` 隔离编译缓存，避免覆盖冷启动内核 A。构建配置、B（Debug）、C（Trace）的不同 ELF 和首跳归档写入
+`AXBUILD_HOST_ASSETS`，在根文件系统缓存查询前参与摘要。目标使用 `Someboot` 的 `PT_NOTE` 声明热入口，不能用 Linux Image、PE 或普通 ELF 替代。
+
+B 解包首跳归档，在 NVMe 上核对迁移的 `/boot/config`，再保持共享可写映射发起第二跳。C 必须收到空命令行，
+不得再次领取归档；即使旧文件还在盘上，第二跳出现归档处理日志也判失败。只有 C 核对映射写入的内容、完成新的 NVMe 读写并输出
+`KEXEC_SECOND_HOP_OK` 才算通过。
 
 ## 维护注意事项
 

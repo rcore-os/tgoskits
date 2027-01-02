@@ -566,6 +566,28 @@ fn qemu_markers_make_the_suite_gate_the_only_success_condition() {
     for pattern in [PANIC_FAIL, AXTEST_SUITE_FAIL, AXTEST_CASE_FAIL] {
         assert!(qemu.fail_regex.iter().any(|candidate| candidate == pattern));
     }
+    assert_eq!(
+        qemu.args
+            .iter()
+            .filter(|arg| arg.as_str() == "-no-reboot")
+            .count(),
+        1
+    );
+    apply_axtest_qemu_markers(&mut qemu);
+    assert_eq!(
+        qemu.args
+            .iter()
+            .filter(|arg| arg.as_str() == "-no-reboot")
+            .count(),
+        1
+    );
+
+    let mut explicit = QemuConfig {
+        args: vec!["-action".into(), "reboot=shutdown".into()],
+        ..QemuConfig::default()
+    };
+    apply_axtest_qemu_markers(&mut explicit);
+    assert!(explicit.args.iter().all(|arg| arg != "-no-reboot"));
 }
 
 #[test]

@@ -13,13 +13,14 @@
 //!
 //! # Readiness
 //!
-//! Poll readiness comes from connection-manager wait queues and poll sets. The
+//! A stable source receives connection and listener events from the owner. The
 //! stream transport must not acquire smoltcp service/socket locks because vsock
 //! is independent from the IP protocol core.
 
 use alloc::sync::Arc;
 
 use ax_sync::Mutex;
+use axpoll::Source;
 
 use super::connection_manager::Connection;
 use crate::{
@@ -35,6 +36,8 @@ mod poll;
 
 /// Stream transport for vsock sockets.
 pub struct VsockStreamTransport {
+    /// Shared by the idle endpoint, listen queue or active connection.
+    source: Arc<Source>,
     /// Connection id registered with the vsock manager.
     conn_id: Mutex<Option<VsockConnId>>,
     /// Shared connection state once bound, connecting, or connected.
@@ -49,6 +52,7 @@ impl VsockStreamTransport {
     /// Create a new idle vsock stream transport.
     pub fn new() -> Self {
         Self {
+            source: Arc::default(),
             conn_id: Mutex::new_initialized(None),
             connection: Mutex::new_initialized(None),
             state: StateLock::new(State::Idle),

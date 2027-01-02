@@ -39,96 +39,6 @@ struct Theme {
     footer: Option<bool>,
 }
 
-fn color(value: &str) -> Result<u32> {
-    let digits = value.strip_prefix('#').unwrap_or(value);
-    ensure!(
-        digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
-        "expected RRGGBB color"
-    );
-    Ok(u32::from_str_radix(digits, 16)?)
-}
-
-fn read(path: &Path) -> Result<Vec<u8>> {
-    ensure!(
-        fs::metadata(path)?.len() <= MAX_ASSETS as u64,
-        "oversized input {}",
-        path.display()
-    );
-    Ok(fs::read(path)?)
-}
-
-fn bitmap(path: &Path, bg: u32, width: u32, height: u32) -> Result<Vec<u8>> {
-    let bytes = read(path)?;
-    let mut rgba = if path.extension().is_some_and(|e| e == "svg") {
-        let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default())?;
-        let size = tree.size().to_int_size();
-        ensure!(
-            size.width() <= 4096 && size.height() <= 4096,
-            "SVG exceeds 4096 pixels"
-        );
-        let mut pix = tiny_skia::Pixmap::new(size.width(), size.height())
-            .context("invalid SVG dimensions")?;
-        pix.fill(tiny_skia::Color::from_rgba8(
-            (bg >> 16) as u8,
-            (bg >> 8) as u8,
-            bg as u8,
-            255,
-        ));
-        resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
-        RgbaImage::from_raw(size.width(), size.height(), pix.take())
-            .context("unexpected raster size")?
-    } else {
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        reader.limits(limits);
-        reader.decode()?.into_rgba8()
-    };
-    for pixel in rgba.pixels_mut() {
-        let a = u32::from(pixel[3]);
-        for (index, shift) in [16, 8, 0].into_iter().enumerate() {
-            pixel[index] = ((u32::from(pixel[index]) * a + ((bg >> shift) & 255) * (255 - a) + 127)
-                / 255) as u8;
-        }
-        pixel[3] = 255;
-    }
-    let rgb = DynamicImage::ImageRgba8(rgba)
-        .thumbnail(width, height)
-        .into_rgb8();
-    let mut buffer = Cursor::new(Vec::new());
-    rgb.write_to(&mut buffer, ImageFormat::Bmp)?;
-    Ok(buffer.into_inner())
-}
-
-fn validate(bytes: &[u8]) -> Result<()> {
-    ensure!(
-        BootAssets::open(bytes).is_some_and(|a| a.prefix_len() == bytes.len()),
-        "expected exactly one bounded boot-assets archive"
-    );
-    Ok(())
-}
-
-fn artwork_path(dir: &Path, product: &str, name: &str) -> Result<Option<PathBuf>> {
-    let mut paths = Vec::new();
-    for ext in ["svg", "png", "bmp"] {
-        let path = dir.join(format!("{name}.{ext}"));
-        if path.try_exists()? {
-            paths.push(path);
-        }
-    }
-    ensure!(
-        paths.len() <= 1,
-        "conflicting artwork for {product}: {}",
-        paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Ok(paths.pop())
-}
-
 impl Pack {
     pub(super) fn execute(self) -> Result<()> {
         ensure!(self.source.is_dir(), "missing artwork directory");
@@ -211,6 +121,100 @@ impl Compose {
         tmp.persist(output)?;
         Ok(())
     }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        fs::metadata(path)?.len() <= MAX_ASSETS as u64,
+        "oversized input {}",
+        path.display()
+    );
+    Ok(fs::read(path)?)
+}
+
+fn color(value: &str) -> Result<u32> {
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    ensure!(
+        digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected RRGGBB color"
+    );
+    Ok(u32::from_str_radix(digits, 16)?)
+}
+
+fn artwork_path(dir: &Path, product: &str, name: &str) -> Result<Option<PathBuf>> {
+    let mut paths = Vec::new();
+    for ext in ["svg", "png", "bmp"] {
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.try_exists()? {
+            paths.push(path);
+        }
+    }
+    ensure!(
+        paths.len() <= 1,
+        "conflicting artwork for {product}: {}",
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(paths.pop())
+}
+
+fn bitmap(path: &Path, bg: u32, width: u32, height: u32) -> Result<Vec<u8>> {
+    let bytes = read(path)?;
+    let mut rgba = if path.extension().is_some_and(|e| e == "svg") {
+        let tree = usvg::Tree::from_data(
+            &bytes,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )?;
+        let size = tree.size().to_int_size();
+        ensure!(
+            size.width() <= 4096 && size.height() <= 4096,
+            "SVG exceeds 4096 pixels"
+        );
+        let mut pix = tiny_skia::Pixmap::new(size.width(), size.height())
+            .context("invalid SVG dimensions")?;
+        pix.fill(tiny_skia::Color::from_rgba8(
+            (bg >> 16) as u8,
+            (bg >> 8) as u8,
+            bg as u8,
+            255,
+        ));
+        resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
+        RgbaImage::from_raw(size.width(), size.height(), pix.take())
+            .context("unexpected raster size")?
+    } else {
+        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        reader.limits(limits);
+        reader.decode()?.into_rgba8()
+    };
+    for pixel in rgba.pixels_mut() {
+        let a = u32::from(pixel[3]);
+        for (index, shift) in [16, 8, 0].into_iter().enumerate() {
+            pixel[index] = ((u32::from(pixel[index]) * a + ((bg >> shift) & 255) * (255 - a) + 127)
+                / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let rgb = DynamicImage::ImageRgba8(rgba)
+        .thumbnail(width, height)
+        .into_rgb8();
+    let mut buffer = Cursor::new(Vec::new());
+    rgb.write_to(&mut buffer, ImageFormat::Bmp)?;
+    Ok(buffer.into_inner())
+}
+
+fn validate(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        BootAssets::open(bytes).is_some_and(|a| a.prefix_len() == bytes.len()),
+        "expected exactly one bounded boot-assets archive"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

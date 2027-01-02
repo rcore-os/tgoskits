@@ -42,6 +42,7 @@ pub use namespace::{
     MountEventObserver, MountNamespace, MountNamespaceCloneMode, MountOwnerScope, NamespaceId,
 };
 pub use options::{AtimePolicy, MountFlags, MountLocks, MountOptions};
+pub use transaction::{RemoveReport, RemovedEntry};
 pub use unmount::*;
 
 struct SyntheticMountDir {
@@ -1214,6 +1215,32 @@ impl Location {
     pub fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>>;
 }
 
+/// Namespace binding state of a [`Location`] relative to its parent directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocationBinding {
+    /// Root of a filesystem or mount tree with no parent binding.
+    Root,
+    /// Currently bound to a live name in its parent directory.
+    Linked,
+    /// Detached from its former parent binding; parent and name are retained for display/events.
+    Disconnected,
+    /// Former binding could not be proven linked or disconnected after a backend I/O error.
+    Indeterminate,
+    /// Parentless anonymous entry with no directory binding.
+    Anonymous,
+}
+
+/// Single-snapshot view of a [`Location`]'s binding state, parent location, and name.
+#[derive(Clone, Debug)]
+pub struct LocationPosition {
+    /// Binding state captured atomically from the entry or mount attachment.
+    pub binding: LocationBinding,
+    /// Parent directory location, crossing mount roots when attached.
+    pub parent: Option<Location>,
+    /// Entry name within `parent`, or empty for unattached roots.
+    pub name: Arc<str>,
+}
+
 impl Location {
     /// Retains a backing path independently of its original mount namespace.
     /// This internal binding omits parent, child and propagation relations.
@@ -1399,6 +1426,65 @@ impl Location {
             mount = parent;
         }
         Cow::Borrowed("")
+    }
+
+    /// Captures a single consistent snapshot of this location's binding state,
+    /// parent directory (crossing mount roots when attached), and component name.
+    pub fn position(&self) -> LocationPosition {
+        if !self.is_root_of_mount() {
+            return match self.entry.position() {
+                crate::DentryPosition::Root => LocationPosition {
+                    binding: LocationBinding::Root,
+                    parent: None,
+                    name: Arc::from(""),
+                },
+                crate::DentryPosition::Linked { parent, name } => LocationPosition {
+                    binding: LocationBinding::Linked,
+                    parent: Some(self.wrap(parent)),
+                    name,
+                },
+                crate::DentryPosition::Disconnected { parent, name } => LocationPosition {
+                    binding: LocationBinding::Disconnected,
+                    parent: Some(self.wrap(parent)),
+                    name,
+                },
+                crate::DentryPosition::Indeterminate { parent, name } => LocationPosition {
+                    binding: LocationBinding::Indeterminate,
+                    parent: Some(self.wrap(parent)),
+                    name,
+                },
+                crate::DentryPosition::Anonymous { name } => LocationPosition {
+                    binding: LocationBinding::Anonymous,
+                    parent: None,
+                    name,
+                },
+            };
+        }
+
+        let mut mount = self.mountpoint.clone();
+        while let Some((parent, anchor)) = mount.binding() {
+            if let Some(name) = anchor.name() {
+                let binding = match anchor.covered.position() {
+                    crate::DentryPosition::Root => LocationBinding::Root,
+                    crate::DentryPosition::Linked { .. } => LocationBinding::Linked,
+                    crate::DentryPosition::Disconnected { .. } => LocationBinding::Disconnected,
+                    crate::DentryPosition::Indeterminate { .. } => LocationBinding::Indeterminate,
+                    crate::DentryPosition::Anonymous { .. } => LocationBinding::Anonymous,
+                };
+                return LocationPosition {
+                    binding,
+                    parent: anchor.directory(&parent),
+                    name: Arc::from(name),
+                };
+            }
+            mount = parent;
+        }
+
+        LocationPosition {
+            binding: LocationBinding::Root,
+            parent: None,
+            name: Arc::from(""),
+        }
     }
 
     /// Returns the parent location, crossing mount roots to their attachment

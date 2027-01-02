@@ -162,6 +162,9 @@ pub struct PcieController {
     chip: Arc<ChipRaw>,
     /// Optional BAR allocator configured with 32-bit and 64-bit MMIO windows.
     pub bar_allocator: Option<SimpleBarAllocator>,
+    segment: u16,
+    bus_start: u8,
+    bus_end: u8,
     dma_coherent: bool,
     iommu_map: Option<PciIommuMap>,
 }
@@ -173,9 +176,38 @@ impl PcieController {
         Self {
             chip: Arc::new(ChipRaw::new(chip)),
             bar_allocator: None,
+            segment: 0,
+            bus_start: 0,
+            bus_end: u8::MAX,
             dma_coherent: false,
             iommu_map: None,
         }
+    }
+
+    /// Sets the PCI segment group owned by this controller.
+    pub fn set_segment(&mut self, segment: u16) {
+        self.segment = segment;
+    }
+
+    /// Returns the PCI segment group owned by this controller.
+    pub fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    /// Sets the inclusive root-to-subordinate bus range owned by this controller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bus_start > bus_end`.
+    pub fn set_bus_range(&mut self, bus_start: u8, bus_end: u8) {
+        assert!(bus_start <= bus_end, "PCI bus range start exceeds end");
+        self.bus_start = bus_start;
+        self.bus_end = bus_end;
+    }
+
+    /// Returns the inclusive `(bus_start, bus_end)` range owned by this controller.
+    pub fn bus_range(&self) -> (u8, u8) {
+        (self.bus_start, self.bus_end)
     }
 
     /// Sets whether DMA performed by this controller is cache-coherent.

@@ -552,7 +552,7 @@ fn test_dma() -> &'static DeviceDma {
 /// Backend of a test capability that must never move a payload.
 struct NoPayloadDmaOp;
 
-impl dma_api::DmaOp for NoPayloadDmaOp {
+unsafe impl dma_api::DmaAllocation for NoPayloadDmaOp {
     fn page_size(&self) -> usize {
         4096
     }
@@ -561,17 +561,22 @@ impl dma_api::DmaOp for NoPayloadDmaOp {
         &self,
         _constraints: dma_api::DmaConstraints,
         _layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         unreachable!("hctx test queues never allocate DMA")
     }
 
-    unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {}
+    unsafe fn dealloc_contiguous(
+        &self,
+        _handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
 
     unsafe fn alloc_coherent(
         &self,
         _constraints: dma_api::DmaConstraints,
         _layout: core::alloc::Layout,
-    ) -> Option<dma_api::DmaAllocHandle> {
+    ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
         unreachable!("hctx test queues never allocate coherent DMA")
     }
 
@@ -581,7 +586,9 @@ impl dma_api::DmaOp for NoPayloadDmaOp {
     ) -> Result<(), dma_api::DmaError> {
         Ok(())
     }
+}
 
+unsafe impl dma_api::DmaStreaming for NoPayloadDmaOp {
     unsafe fn map_streaming(
         &self,
         _constraints: dma_api::DmaConstraints,
@@ -592,8 +599,17 @@ impl dma_api::DmaOp for NoPayloadDmaOp {
         unreachable!("hctx test queues never map streaming DMA")
     }
 
-    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+    unsafe fn unmap_streaming(
+        &self,
+        _handle: dma_api::DmaMapHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
 }
+
+impl dma_api::DmaBinding for NoPayloadDmaOp {}
+
+impl dma_api::DmaCache for NoPayloadDmaOp {}
 
 static NO_PAYLOAD_DMA_OP: NoPayloadDmaOp = NoPayloadDmaOp;
 

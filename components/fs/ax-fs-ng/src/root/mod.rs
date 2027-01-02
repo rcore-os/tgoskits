@@ -27,7 +27,7 @@ pub use grow::host_test;
 
 pub use self::cmdline::{RootAction, RootRequest, RootSelector};
 use self::{
-    automount::{ensure_mountpoint_dir_result, mount_additional_partitions},
+    automount::{Automount, ensure_mountpoint_dir_result, mount_additional_partitions},
     cmdline::{root_is_readonly, root_value},
     probe::{collect_disks, collect_root_candidates, partition_info_from_volume},
     selector::select_root_candidate,
@@ -137,6 +137,19 @@ pub fn root_block_identity() -> Option<RootBlockIdentity> {
     };
     // Owned names may allocate when cloned, so copy them outside IRQ exclusion.
     Some(identity.as_ref().clone())
+}
+
+/// Checks the physical disk behind the published root against the platform's
+/// handoff binding. A memory root or an expired disk handle cannot qualify.
+pub fn block_handoff_supported(device_id: u64) -> bool {
+    let handle = {
+        let stage = ROOT_STAGE.lock_irqsave();
+        let RootStage::Block(root) = &*stage else {
+            return false;
+        };
+        root.handle.upgrade()
+    };
+    handle.is_some_and(|root| BlockRuntime::root_handoff_supported(&root, device_id))
 }
 
 /// Returns the published disk root and that device's own I/O counters.
@@ -353,6 +366,68 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
     prepare_root(devices.iter().cloned(), bootargs, AutomaticFilesystems::All)
 }
 
+/// Opens the physical volume matching `selector` strictly read-only without
+/// journal replay, growth, or any writes to the device.
+///
+/// Returns the resolved volume description and an unpublished read-only
+/// filesystem context. Missing volumes return `NoSuchDevice`, ambiguous
+/// selections return `InvalidInput`, and malformed or dirty volumes fail
+/// without falling back or modifying the device.
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+pub fn open_readonly_volume(
+    selector: &RootSelector,
+) -> axfs_ng_vfs::VfsResult<(String, crate::highlevel::FsContext)> {
+    let devices = BlockRuntime::installed_devices().ok_or(VfsError::NoSuchDevice)?;
+    let disks =
+        collect_disks(devices.iter().cloned()).map_err(crate::error::block_error_to_vfs_error)?;
+    let candidates = collect_root_candidates(&disks, Some(selector), AutomaticFilesystems::All)?;
+    let (selected_disk_index, selected_partition) =
+        selector::select_explicit_root_result(&candidates, selector)?;
+    let selected = disks
+        .iter()
+        .find(|disk| disk.disk_index == selected_disk_index)
+        .ok_or(VfsError::NoSuchDevice)?;
+    let (partition, kind, descriptor) = resolve_selected_volume(selected, selected_partition)?;
+    let filesystem =
+        fs::new_strict_read_only_from_handle(selected.handle.clone(), &descriptor, kind)?;
+    let root_device = selected.identity.device_id(selected_partition)?.0;
+    let source = default_root_source(&selected.identity, selected_partition);
+    let context = crate::highlevel::FsContext::new(
+        axfs_ng_vfs::Mountpoint::new_root_with_device_source(&filesystem, root_device, &source)
+            .root_location(),
+    )?;
+    context.root_dir().mountpoint().set_readonly(true)?;
+    Ok((describe_selection(selected.disk_index, partition), context))
+}
+
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+fn resolve_selected_volume(
+    selected: &DiscoveredDisk,
+    selected_partition: Option<usize>,
+) -> axfs_ng_vfs::VfsResult<(
+    Option<&DetectedPartition>,
+    BlockFilesystemType,
+    ax_block::VolumeDescriptor,
+)> {
+    let partition = selected_partition
+        .and_then(|index| selected.partitions.iter().find(|p| p.info.index == index));
+    let region = partition.map_or_else(
+        || BlockRegion::from_num_blocks(selected.handle.device_info().num_blocks),
+        |p| p.info.region,
+    );
+    let kind = selected_filesystem_type(
+        selected.raw_filesystem,
+        &selected.partitions,
+        selected_partition,
+    )
+    .ok_or(VfsError::InvalidData)?;
+    let descriptor = selected
+        .layout
+        .subregion(region)
+        .map_err(crate::block_error_to_vfs_error)?;
+    Ok((partition, kind, descriptor))
+}
+
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
     /// Registered block family name, absent for unassigned generic identities.
@@ -550,15 +625,19 @@ fn prepare_root(
         context.root_dir().mountpoint().set_readonly(true)?;
     }
     let mut owners = alloc::vec![filesystem];
-    mount_additional_partitions(
-        context.root_dir(),
-        &selected,
-        selected_partition,
-        automatic,
-        &mut owners,
-    );
-    for disk in &disks {
-        mount_additional_partitions(context.root_dir(), disk, None, automatic, &mut owners);
+    let policy = Automount::from_bootargs(bootargs);
+    // Only the root disk has an already mounted partition to skip.
+    for (disk, skip) in core::iter::once((&selected, selected_partition))
+        .chain(disks.iter().map(|disk| (disk, None)))
+    {
+        mount_additional_partitions(
+            context.root_dir(),
+            disk,
+            skip,
+            automatic,
+            &policy,
+            &mut owners,
+        );
     }
     Ok(PreparedRoot {
         owners,
@@ -962,8 +1041,8 @@ mod tests {
     #[cfg(feature = "native-block")]
     use super::probe::{axtest_protected_regions, collect_partitions, read_filesystem_uuid};
     use super::{
-        automount::mount_path_for_partition, cmdline::parse_sd_like,
-        probe::collect_device_root_candidates, selector::select_default_root,
+        cmdline::parse_sd_like, probe::collect_device_root_candidates,
+        selector::select_default_root,
     };
     use crate::block::FsBlockDevice;
     #[cfg(feature = "native-block")]
@@ -980,6 +1059,28 @@ mod tests {
                 Err(axfs_ng_vfs::VfsError::NoSuchDevice)
             ));
         }
+    }
+
+    #[test]
+    fn explicit_root_selection_distinguishes_missing_and_ambiguous_matches() {
+        let mut first = mbr_partition(0, Some(BlockFilesystemType::new("ext4")), false);
+        first.partition.as_mut().unwrap().info.name = Some("rootfs".to_string());
+        let mut second = mbr_partition(1, Some(BlockFilesystemType::new("ext4")), false);
+        second.partition.as_mut().unwrap().info.name = Some("rootfs".to_string());
+        let selector = RootSelector::PartLabel("rootfs".to_string());
+
+        assert_eq!(
+            selector::select_explicit_root_result(&[], &selector),
+            Err(VfsError::NoSuchDevice)
+        );
+        assert_eq!(
+            selector::select_explicit_root_result(core::slice::from_ref(&first), &selector),
+            Ok((0, Some(0)))
+        );
+        assert_eq!(
+            selector::select_explicit_root_result(&[first, second], &selector),
+            Err(VfsError::InvalidInput)
+        );
     }
 
     use core::any::Any;
@@ -1534,17 +1635,6 @@ mod tests {
         }
     }
 
-    fn gpt_partition_info(name: &str) -> PartitionInfo {
-        PartitionInfo {
-            index: 0,
-            table_kind: PartitionTableKind::Gpt,
-            region: BlockRegion::new(0, 100),
-            name: Some(name.to_string()),
-            part_uuid: None,
-            bootable: false,
-        }
-    }
-
     /// Resolves identities through production discovery and candidate building,
     /// isolates bad media/partition reads, and rejects missing/duplicate roots.
     #[cfg(feature = "native-block")]
@@ -1797,18 +1887,6 @@ mod tests {
         assert_eq!(region.start_lba, 2_099_200);
         assert_eq!(region.end_lba, 2_099_456);
         assert_eq!(region.num_blocks(), 256);
-    }
-
-    #[test]
-    fn additional_partition_mount_paths_preserve_userdata_overlay_path() {
-        assert_eq!(
-            mount_path_for_partition(&gpt_partition_info("userdata")),
-            "/userdata"
-        );
-        assert_eq!(
-            mount_path_for_partition(&gpt_partition_info("boot")),
-            "/boot"
-        );
     }
 
     #[test]

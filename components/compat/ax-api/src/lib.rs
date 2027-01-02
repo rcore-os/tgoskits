@@ -81,6 +81,8 @@ pub mod stdio {
         pub fn ax_console_write_bytes(buf: &[u8]) -> crate::ApiResult<usize>;
         /// Writes a formatted string through the sleepable TTY console path.
         pub fn ax_console_write_fmt(args: fmt::Arguments) -> fmt::Result;
+        /// Observes task-console readiness without claiming its unique reader.
+        pub fn ax_console_poll_ready(q: &mut axpoll::Query<'_>) -> axpoll::IoEvents;
         /// Sleeps until task-console input becomes readable.
         pub fn ax_console_wait_readable() -> crate::ApiResult;
         /// Drains queued task output through the physical UART.
@@ -334,6 +336,8 @@ pub mod net {
         pub fn ax_udp_peer_addr(socket: &AxUdpSocketHandle) -> ApiResult<SocketAddr>;
         /// Moves this UDP socket into or out of nonblocking mode.
         pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> ApiResult;
+        /// Enables or disables sending IPv4 broadcasts on this socket.
+        pub fn ax_udp_set_broadcast(socket: &AxUdpSocketHandle, enabled: bool) -> ApiResult;
 
         /// Binds the UDP socket to the given address and port.
         pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> ApiResult;

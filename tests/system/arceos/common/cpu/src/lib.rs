@@ -12,7 +12,10 @@ pub mod guest_entry;
 pub mod hypervisor_probe;
 #[cfg(feature = "kernel-access")]
 pub mod kernel_access;
-#[cfg(feature = "paging")]
+#[cfg(any(
+    feature = "paging",
+    all(feature = "boot-trap", target_arch = "loongarch64")
+))]
 pub mod paging;
 #[cfg(all(feature = "pmu", target_arch = "aarch64"))]
 pub mod pmu;

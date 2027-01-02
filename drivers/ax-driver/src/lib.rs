@@ -1,6 +1,10 @@
 //! rdrive + rdif host driver registration collection.
 
 #![no_std]
+#![cfg_attr(
+    any(feature = "arm-smmu-v3", feature = "rknpu"),
+    feature(allocator_ext)
+)]
 #![feature(used_with_arg)]
 
 extern crate alloc;
@@ -50,32 +54,20 @@ model_register!(
     probe_kinds: &[],
 );
 
+mod acpi_dma;
 mod binding_info;
 mod binding_resolver;
 
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
-/// `dma-ranges` window composition for the two requesters that own it.
-///
-/// The VirtIO MMIO binder and the PCI requester path are the only callers of the
-/// composition, and the crate tests drive both, so the module exists exactly where
-/// one of them does. The DMA parent-chain walk it shares with the coherency reader
-/// lives in [`binding_resolver`], which the coherency consumers already compile.
-#[cfg(any(
-    test,
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "virtio-blk",
-    feature = "xhci-pci",
-))]
+/// `dma-ranges` window composition for FDT and PCI DMA requesters.
 mod dma_windows;
 /// Host driver discovery and binding error types.
 pub mod error;
+#[cfg(any(test, feature = "rknpu"))]
+mod fdt_iommu;
+#[cfg(any(feature = "arm-smmu-v3", feature = "rknpu"))]
+mod iommu_dma;
 mod irq_binding;
 /// Physical MMIO mapping helpers used by host drivers.
 pub mod mmio;
@@ -89,6 +81,8 @@ pub mod mmio;
     feature = "vsock"
 ))]
 mod registration;
+#[cfg(feature = "rknpu")]
+mod rockchip_iommu;
 #[cfg(any(
     feature = "aic8800-wifi",
     feature = "cv181x-sdhci",
@@ -145,10 +139,11 @@ pub mod time;
 #[cfg(feature = "usb")]
 /// USB host controller discovery, registration, and IRQ handling.
 pub mod usb;
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio")]
 /// Virtio MMIO transport discovery and device registration.
 pub mod virtio;
 
+pub use acpi_dma::acpi_device_dma;
 #[cfg(feature = "pci")]
 pub use binding_info::PciIrqRequirement;
 pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSource, FdtIrqSpec};
@@ -156,7 +151,7 @@ pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSou
 pub use binding_resolver::binding_info_from_pci;
 pub use binding_resolver::{
     binding_info_from_acpi, binding_info_from_acpi_route, binding_info_from_fdt,
-    binding_irq_from_named_fdt_interrupt,
+    binding_irq_from_named_fdt_interrupt, fdt_device_dma, fdt_device_dma_for_active_node,
 };
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;

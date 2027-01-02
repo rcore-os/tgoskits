@@ -89,6 +89,25 @@ fn sv39x4_rejects_gpa_outside_41_bits() {
         })
         .unwrap_err();
     assert!(matches!(err, PagingError::AddressOverflow { .. }));
+
+    // The out-of-width GPA has the same masked index as GPA zero.
+    // Copying it must not import the first guest mapping.
+    type Table = PageTable<Sv39x4Meta, Fram4k>;
+    map_one(&mut pt, 0, 0x1000_0000);
+    let mut dest = Table::new(Fram4k).unwrap();
+    for copy in [
+        Table::copy_missing_leaves_from,
+        Table::clone_missing_root_entries_from,
+    ] {
+        for (start, size) in [(1usize << 41, 4096), ((1usize << 41) - 4096, 8192)] {
+            let result = copy(&mut dest, &pt, start.into(), size);
+            assert!(
+                matches!(result, Err(PagingError::AddressOverflow { .. })),
+                "{result:?}"
+            );
+            assert!(dest.query(0.into()).is_err());
+        }
+    }
 }
 
 #[test]

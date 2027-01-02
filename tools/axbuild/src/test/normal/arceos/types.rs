@@ -28,8 +28,9 @@ pub(crate) struct ArceosQemuCase {
     pub(crate) features: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct ResolvedArceosQemuCase {
+    pub(crate) builds: Option<crate::axvisor::guest_build::GuestBuilds>,
     pub(crate) files: crate::build::BuildFiles,
     pub(crate) case: ArceosQemuCase,
     pub(crate) request: ResolvedBuildRequest,

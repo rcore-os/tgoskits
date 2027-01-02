@@ -4,7 +4,6 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use anyhow::{Context, bail};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::{
     super::{
@@ -14,7 +13,7 @@ use super::{
     SuiteCatalog, load_catalog,
     profile::apply_rust_qemu_feature_overrides,
 };
-use crate::arceos::ArceOS;
+use crate::{arceos::ArceOS, support::fingerprint::sha256_hex};
 
 #[derive(Debug, Serialize)]
 struct SuitePlan {
@@ -171,7 +170,7 @@ fn plan_run(
     if case.case.host_http_server.is_some() {
         host_fixtures.push("http-server");
     }
-    if profile == "serial-rx" {
+    if super::super::serial_rx::configured(&runtime, &case.features)? {
         host_fixtures.push("serial-rx");
     }
     if crate::execution::host_udp::HostUdpEchoGuard::is_configured(&runtime)? {
@@ -182,7 +181,7 @@ fn plan_run(
     }
     Ok(RunPlan {
         profile: profile.to_owned(),
-        build_identity: format!("{:x}", Sha256::digest(&build_identity)),
+        build_identity: sha256_hex(&build_identity),
         build_config: case.build_config_path.display().to_string(),
         qemu_config: case.case.qemu_config_path.display().to_string(),
         cargo_features,

@@ -53,7 +53,7 @@ mod tests {
     struct TestDma;
     static TEST_DMA: TestDma = TestDma;
 
-    impl dma_api::DmaOp for TestDma {
+    unsafe impl dma_api::DmaAllocation for TestDma {
         fn page_size(&self) -> usize {
             protocol_rdif_config::BLOCK_SIZE
         }
@@ -62,18 +62,23 @@ mod tests {
             &self,
             _constraints: dma_api::DmaConstraints,
             _layout: core::alloc::Layout,
-        ) -> Option<dma_api::DmaAllocHandle> {
-            None
+        ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+            Err(dma_api::DmaError::NoMemory)
         }
 
-        unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {}
+        unsafe fn dealloc_contiguous(
+            &self,
+            _handle: dma_api::DmaAllocHandle,
+        ) -> Result<(), dma_api::DmaError> {
+            Ok(())
+        }
 
         unsafe fn alloc_coherent(
             &self,
             _constraints: dma_api::DmaConstraints,
             _layout: core::alloc::Layout,
-        ) -> Option<dma_api::DmaAllocHandle> {
-            None
+        ) -> Result<dma_api::DmaAllocHandle, dma_api::DmaError> {
+            Err(dma_api::DmaError::NoMemory)
         }
 
         unsafe fn dealloc_coherent(
@@ -82,7 +87,9 @@ mod tests {
         ) -> Result<(), dma_api::DmaError> {
             Ok(())
         }
+    }
 
+    unsafe impl dma_api::DmaStreaming for TestDma {
         unsafe fn map_streaming(
             &self,
             _constraints: dma_api::DmaConstraints,
@@ -93,6 +100,15 @@ mod tests {
             Err(dma_api::DmaError::NoMemory)
         }
 
-        unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+        unsafe fn unmap_streaming(
+            &self,
+            _handle: dma_api::DmaMapHandle,
+        ) -> Result<(), dma_api::DmaError> {
+            Ok(())
+        }
     }
+
+    impl dma_api::DmaBinding for TestDma {}
+
+    impl dma_api::DmaCache for TestDma {}
 }

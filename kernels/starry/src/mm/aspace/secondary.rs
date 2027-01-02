@@ -9,7 +9,8 @@ use ax_memory_addr::MemoryAddr;
 
 use super::{
     AddrSpace, MappingFlags, MappingId, MappingSlot, MappingSlotKey, MappingSource, PAGE_SIZE_4K,
-    PhysAddr, SlotState, TlbRange, TlbRequest, VirtAddr, VmEpoch, lifecycle::SecondaryExecution,
+    PhysAddr, SlotState, TlbRange, TlbRequest, VirtAddr, VmEpoch, VmaSnapshot,
+    lifecycle::SecondaryExecution,
 };
 use crate::{Errno, StarryResult};
 
@@ -141,6 +142,20 @@ impl AddrSpace {
         });
     }
 
+    /// Bound a prefault step by the current leaf and VMA. This does not
+    /// authorize any guest mapping and must not survive an MM unlock.
+    pub(crate) fn secondary_prefault_end(
+        &self,
+        user: VirtAddr,
+        required: MappingFlags,
+    ) -> Option<VirtAddr> {
+        let end = self.materialized_leaf_end(user, required)?;
+        if end - user <= PAGE_SIZE_4K {
+            return Some(end);
+        }
+        Some(end.min(self.vma_root.lookup_entry(user)?.end()))
+    }
+
     /// Resolve an already faulted-in page. The caller installs the reference
     /// under this same mapping lock. Only normal, write-back user RAM is eligible.
     pub(crate) fn secondary_page(
@@ -148,11 +163,37 @@ impl AddrSpace {
         user: VirtAddr,
         write: bool,
     ) -> StarryResult<Box<SecondaryPage>> {
+        let area = self.find_area_snapshot(user).ok_or(Errno::EFAULT)?;
+        self.secondary_page_in_area(user, write, &area)
+    }
+
+    /// Resolve pages of a single region while the caller holds the final MM
+    /// guard. Cache only VMA metadata. Each page still needs a fresh PTE,
+    /// mapping identity check and lease, even when it shares a huge leaf.
+    pub(crate) fn secondary_page_resolver(
+        &self,
+        write: bool,
+    ) -> impl FnMut(VirtAddr) -> StarryResult<Box<SecondaryPage>> + '_ {
+        let mut current: Option<Arc<VmaSnapshot>> = None;
+        move |user| {
+            if current.as_ref().is_none_or(|area| !area.contains(user)) {
+                current = self.find_area_snapshot(user);
+            }
+            let area = current.as_deref().ok_or(Errno::EFAULT)?;
+            self.secondary_page_in_area(user, write, area)
+        }
+    }
+
+    fn secondary_page_in_area(
+        &self,
+        user: VirtAddr,
+        write: bool,
+        area: &VmaSnapshot,
+    ) -> StarryResult<Box<SecondaryPage>> {
         let mut required = MappingFlags::USER | MappingFlags::READ;
         required.set(MappingFlags::WRITE, write);
         // A borrowed page set can be charged as shared memory without owning
         // the frames. Check the provider as well as the VMA and actual PTE.
-        let area = self.find_area_snapshot(user).ok_or(Errno::EFAULT)?;
         if !user.as_usize().is_multiple_of(PAGE_SIZE_4K)
             || !self.secondary_ready()
             || !area.rights.contains(required)

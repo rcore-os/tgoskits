@@ -27,6 +27,12 @@ pub mod serial_rx;
 ))]
 mod virtio_block_lifecycle;
 
+#[cfg(all(feature = "plic0-uart-rx", target_arch = "riscv64"))]
+mod plic0_uart_rx;
+
+#[cfg(all(feature = "virtio-plic-routing", target_arch = "riscv64"))]
+mod virtio_plic_routing;
+
 // Board bindings are generated only for an explicitly selected board batch.
 #[cfg(feature = "board-cpu-tests")]
 use cpu_tests as _;
@@ -87,7 +93,11 @@ pub mod mem;
 ))]
 pub mod net;
 #[cfg(all(
-    any(feature = "nvme-qemu", feature = "nvme-direct-dma"),
+    any(
+        feature = "nvme-qemu",
+        feature = "nvme-direct-dma",
+        feature = "iommu-dma"
+    ),
     feature = "ax-std",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]

@@ -6,10 +6,23 @@ publish = false
 
 [features]
 default = ["arceos"]
-arceos = ["ax-plat/fdt", "dep:ax-plat", "dep:ax-std", "ax-std/arceos"]
+arceos = [
+    "ax-plat/fdt",
+    "dep:ax-plat",
+    "dep:ax-std",
+    "ax-std/arceos",
+    "dep:ax-virtio-blk",
+    "dep:ax-virtio-transport",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+]
 
 [dependencies]
 ax-plat = { workspace = true, optional = true }
-ax-driver = { workspace = true, features = ["virtio-core"] }
 ax-std = { workspace = true, optional = true, features = ["default"] }
-virtio-drivers.workspace = true
+ax-virtio-blk = { workspace = true, optional = true }
+ax-virtio-transport = { workspace = true, optional = true }
+axklib = { workspace = true, optional = true }
+dma-api = { workspace = true, optional = true }
+rdif-block = { workspace = true, optional = true }

@@ -181,43 +181,36 @@ pub fn poll_cmdbuf_done(
     Ok(())
 }
 
-/// 执行 DMA buffer
-///
-/// 这是核心执行函数，对应原 platform_run_dmabuf
-///
-/// # Safety
-/// `dmabuf_vaddr` 必须指向一段大小至少为 `DmaHeader` 加上其声明的所有
-/// CPU/TDMA/PMU 描述符的有效内存，且地址在调用期间保持有效。
-pub unsafe fn run_dmabuf(
+/// Programs one buffer after the worker has verified its DMA owner.
+pub(super) fn run_dmabuf(
     tdma: &TdmaRegs,
     tiu: &TiuRegs,
-    dmabuf_vaddr: *const u8,
-    dmabuf_paddr: u64,
+    buffer: &crate::ion::IonBuffer,
     state: &mut TpuRuntimeState,
     wait_irq: impl Fn() -> Result<(), TpuError>,
     timeout_checker: impl Fn() -> bool,
 ) -> Result<(), TpuError> {
-    // 解析 header
-    let header = unsafe { &*(dmabuf_vaddr as *const DmaHeader) };
-
-    if !header.is_valid() {
+    let len = buffer.mapped_len();
+    if len < core::mem::size_of::<DmaHeader>() {
         return Err(TpuError::InvalidDmabuf);
     }
-
-    // 检查 DMA buffer 对齐
-    if (dmabuf_paddr & 0xFFF) != 0 {
-        return Err(TpuError::DmabufNotAligned);
-    }
+    let dma_addr = buffer.dma_addr().as_u64();
+    let header_ptr = buffer.cpu_ptr().as_ptr().cast::<DmaHeader>();
+    // SAFETY: The borrowed ION owner keeps this page-aligned, zero-initialized
+    // allocation live. The size check covers the integer-only header. Use a
+    // local snapshot so later writes cannot change the validated loop bound.
+    let header = unsafe { header_ptr.read_volatile() };
+    validate_dmabuf_submission(&header, dma_addr, len)?;
 
     // 重置状态
     state.irq_received = false;
 
     // 设置 array base
-    tdma.set_array_bases(header);
+    tdma.set_array_bases(&header);
 
     // 检查是否启用 PMU
     let pmu_enabled = header.has_valid_pmu();
-    let pmubuf_addr = dmabuf_paddr + header.pmubuf_offset as u64;
+    let pmubuf_addr = dma_addr + header.pmubuf_offset as u64;
 
     if pmu_enabled {
         pmu_enable(
@@ -228,16 +221,15 @@ pub unsafe fn run_dmabuf(
         );
     }
 
-    // 获取 CPU 描述符指针
-    let desc_base =
-        unsafe { dmabuf_vaddr.add(core::mem::size_of::<DmaHeader>()) as *const CpuSyncDesc };
-
-    // 遍历所有 CPU 描述符
+    let desc_base = header_ptr.wrapping_add(1).cast::<CpuSyncDesc>();
     for i in 0..header.cpu_desc_count {
-        let desc = unsafe { &*desc_base.add(i as usize) };
+        // SAFETY: The checked header snapshot bounds the complete descriptor
+        // array in the live, initialized ION allocation. Each entry has u32
+        // alignment and only integer fields. Never borrow shared DMA memory.
+        let desc = unsafe { desc_base.add(i as usize).read_volatile() };
 
-        let bd_num = (desc.num_bd & 0xFFFF) as u32;
-        let tdma_num = (desc.num_gdma & 0xFFFF) as u32;
+        let bd_num = desc.num_bd & 0xFFFF;
+        let tdma_num = desc.num_gdma & 0xFFFF;
         let bd_offset = desc.offset_bd;
         let tdma_offset = desc.offset_gdma;
 
@@ -276,6 +268,80 @@ pub unsafe fn run_dmabuf(
         wait_irq()?;
     }
 
+    Ok(())
+}
+
+/// Validates a TPU DMA buffer header and address range before programming hardware.
+///
+/// Rejects high array-base bits because `TdmaRegs::set_array_bases` writes zero
+/// to `TDMA_ARRAYBASE0_H` / `TDMA_ARRAYBASE1_H` and has no high registers for
+/// slots 2..=7, and rejects PMU ranges that overflow, leave the buffer, or
+/// exceed the 36-bit shifted `TPUPMU_BUFBASE` register.
+fn validate_dmabuf_submission(
+    header: &DmaHeader,
+    dma_addr: u64,
+    len: usize,
+) -> Result<(), TpuError> {
+    if !header.is_valid() {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    if (dma_addr & (super::TPU_DMA_ALIGN as u64 - 1)) != 0 {
+        return Err(TpuError::DmabufNotAligned);
+    }
+    if dma_addr > super::TPU_DMA_MAX_ADDR {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    let high_bases = [
+        header.arraybase_0_h,
+        header.arraybase_1_h,
+        header.arraybase_2_h,
+        header.arraybase_3_h,
+        header.arraybase_4_h,
+        header.arraybase_5_h,
+        header.arraybase_6_h,
+        header.arraybase_7_h,
+    ];
+    if high_bases.iter().any(|&high| high != 0) {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    let header_size = core::mem::size_of::<DmaHeader>();
+    if len < header_size {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    let last_addr = dma_addr
+        .checked_add((len - 1) as u64)
+        .ok_or(TpuError::InvalidDmabuf)?;
+    if last_addr > super::TPU_DMA_MAX_ADDR {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    if header.dmabuf_size != 0 && (header.dmabuf_size as usize) > len {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    let desc_bytes = (header.cpu_desc_count as usize)
+        .checked_mul(core::mem::size_of::<CpuSyncDesc>())
+        .and_then(|bytes| bytes.checked_add(header_size))
+        .ok_or(TpuError::InvalidDmabuf)?;
+    if desc_bytes > len {
+        return Err(TpuError::InvalidDmabuf);
+    }
+    if header.has_valid_pmu() {
+        let pmu_end = header
+            .pmubuf_offset
+            .checked_add(header.pmubuf_size)
+            .ok_or(TpuError::InvalidDmabuf)?;
+        if header.dmabuf_size != 0 && pmu_end > header.dmabuf_size {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        if (pmu_end as usize) > len {
+            return Err(TpuError::InvalidDmabuf);
+        }
+        let pmubuf_addr = dma_addr
+            .checked_add(header.pmubuf_offset as u64)
+            .ok_or(TpuError::PmuBufferNotAligned)?;
+        if (pmubuf_addr >> 4) > u32::MAX as u64 {
+            return Err(TpuError::InvalidDmabuf);
+        }
+    }
     Ok(())
 }
 
@@ -326,4 +392,113 @@ pub fn restore_registers(tdma: &TdmaRegs, tiu: &TiuRegs, backup: &TpuRegBackup) 
     tdma.write(TDMA_DES_BASE, backup.tdma_des_base);
     tdma.write(TDMA_DEBUG_MODE, backup.tdma_dbg_mode);
     tdma.write(TDMA_DCM_DISABLE, backup.tdma_dcm_disable);
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::{TpuError, validate_dmabuf_submission};
+    use crate::tpu::{
+        TPU_DMABUF_HEADER_M,
+        types::{CpuSyncDesc, DmaHeader},
+    };
+
+    fn valid_header() -> DmaHeader {
+        DmaHeader {
+            dmabuf_magic_m: TPU_DMABUF_HEADER_M,
+            dmabuf_magic_s: 0,
+            dmabuf_size: 4096,
+            cpu_desc_count: 1,
+            bd_desc_count: 0,
+            tdma_desc_count: 0,
+            tpu_clk_rate: 0,
+            pmubuf_size: 0x100,
+            pmubuf_offset: 0x200,
+            arraybase_0_l: 0x8000_0000,
+            arraybase_0_h: 0,
+            arraybase_1_l: 0,
+            arraybase_1_h: 0,
+            arraybase_2_l: 0,
+            arraybase_2_h: 0,
+            arraybase_3_l: 0,
+            arraybase_3_h: 0,
+            arraybase_4_l: 0,
+            arraybase_4_h: 0,
+            arraybase_5_l: 0,
+            arraybase_5_h: 0,
+            arraybase_6_l: 0,
+            arraybase_6_h: 0,
+            arraybase_7_l: 0,
+            arraybase_7_h: 0,
+            reserved: [0; 8],
+        }
+    }
+
+    #[test]
+    fn rejects_unaligned_and_above_32bit_dmabuf_addresses() {
+        let header = valid_header();
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0000, 4096),
+            Ok(())
+        );
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0100, 4096),
+            Err(TpuError::DmabufNotAligned)
+        );
+        assert_eq!(
+            validate_dmabuf_submission(&header, 1u64 << 32, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0xffff_f000, 8192),
+            Err(TpuError::InvalidDmabuf)
+        );
+    }
+
+    #[test]
+    fn rejects_nonzero_arraybase_high_words() {
+        let mut header = valid_header();
+        header.arraybase_0_h = 1;
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+        header.arraybase_0_h = 0;
+        header.arraybase_7_h = 1;
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+    }
+
+    #[test]
+    fn rejects_pmu_and_desc_bounds_violations() {
+        let mut header = valid_header();
+        header.pmubuf_offset = u32::MAX & !0xF;
+        header.pmubuf_size = 0x20;
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+
+        let mut header = valid_header();
+        header.pmubuf_offset = 0xF00;
+        header.pmubuf_size = 0x200;
+        assert_eq!(
+            validate_dmabuf_submission(&header, 0x8000_0000, 4096),
+            Err(TpuError::InvalidDmabuf)
+        );
+
+        let mut header = valid_header();
+        header.cpu_desc_count = 100;
+        assert_eq!(
+            validate_dmabuf_submission(
+                &header,
+                0x8000_0000,
+                size_of::<DmaHeader>() + size_of::<CpuSyncDesc>()
+            ),
+            Err(TpuError::InvalidDmabuf)
+        );
+    }
 }

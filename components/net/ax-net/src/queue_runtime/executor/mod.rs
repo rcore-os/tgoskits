@@ -103,6 +103,11 @@ impl RxRecycler {
 
 impl RxBufferRecycler for RxRecycler {
     fn recycle(&self, buffer: DmaBuffer) {
+        if buffer.is_quarantined() {
+            // Never return a quarantined token to a live queue ring.
+            core::mem::forget(buffer);
+            return;
+        }
         let mut state = self.state.lock_irqsave();
         if let Err(buffer) = state.producer.push(buffer) {
             state.overflow.push(buffer);
@@ -588,6 +593,26 @@ impl QueueGroupExecutor {
         outcome
     }
 
+    fn publish_rx(&mut self, completion: RxCompletion) -> Result<(), RxCompletion> {
+        let len = completion.packet_len;
+        #[cfg(feature = "irq-test")]
+        let matched = self.shared.probe.match_frame(&completion);
+        self.rx_ready.push(completion)?;
+        #[cfg(feature = "irq-test")]
+        {
+            self.shared.probe.issued();
+            if let Some(word) = matched {
+                self.shared.probe.published(word);
+            }
+        }
+        report_rx_publish(RxPublishReport {
+            identity: self.shared.identity,
+            len,
+        });
+        crate::request_poll();
+        Ok(())
+    }
+
     fn poll_inner(&mut self, cpu_budget: usize) -> GroupPollOutcome {
         if self.shared.is_disabled() {
             return GroupPollOutcome::Failed(0);
@@ -612,6 +637,8 @@ impl QueueGroupExecutor {
             let Some(buffer) = self.group.tx.reclaim() else {
                 break;
             };
+            #[cfg(feature = "irq-test")]
+            self.shared.probe.retired(1);
             tx_completed += 1;
             work += 1;
             if let Err(buffer) = self.tx_free.push(buffer) {
@@ -637,6 +664,8 @@ impl QueueGroupExecutor {
                 .submit_with_options(request.buffer, request.options)
             {
                 Ok(()) => {
+                    #[cfg(feature = "irq-test")]
+                    self.shared.probe.issued();
                     submitted += 1;
                     work += 1;
                     report_tx_submit(TxSubmitReport {
@@ -675,27 +704,19 @@ impl QueueGroupExecutor {
             self.group.tx.flush();
         }
 
-        if let Some(completion) = self.pending_rx.take() {
-            let len = completion.packet_len;
-            match self.rx_ready.push(completion) {
-                Ok(()) => {
-                    report_rx_publish(RxPublishReport {
-                        identity: self.shared.identity,
-                        len,
-                    });
-                    crate::request_poll();
-                }
-                Err(completion) => {
-                    self.pending_rx = Some(completion);
-                    return GroupPollOutcome::Blocked(work);
-                }
-            }
+        if let Some(completion) = self.pending_rx.take()
+            && let Err(completion) = self.publish_rx(completion)
+        {
+            self.pending_rx = Some(completion);
+            return GroupPollOutcome::Blocked(work);
         }
 
         let per_class = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let recycled =
             self.rx_recycler
                 .drain_into(&mut self.rx_recycle, &mut self.rx_spares, per_class);
+        #[cfg(feature = "irq-test")]
+        self.shared.probe.retired(recycled);
         work += recycled;
 
         let rx_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
@@ -709,17 +730,11 @@ impl QueueGroupExecutor {
                 match self.group.rx.recycle(pending.replacement) {
                     Ok(()) => {
                         work += 1;
-                        if let Some(completion) = pending.completion {
-                            let len = completion.packet_len;
-                            if let Err(completion) = self.rx_ready.push(completion) {
-                                self.pending_rx = Some(completion);
-                                return GroupPollOutcome::Blocked(work);
-                            }
-                            report_rx_publish(RxPublishReport {
-                                identity: self.shared.identity,
-                                len,
-                            });
-                            crate::request_poll();
+                        if let Some(completion) = pending.completion
+                            && let Err(completion) = self.publish_rx(completion)
+                        {
+                            self.pending_rx = Some(completion);
+                            return GroupPollOutcome::Blocked(work);
                         }
                     }
                     Err(error) => {
@@ -814,7 +829,12 @@ impl QueueGroupExecutor {
             .irq_control
             .rearm_and_check(ax_time::monotonic_time_nanos())
         {
-            Ok(NetRearmResult::Idle) => {}
+            Ok(NetRearmResult::Idle) => {
+                #[cfg(feature = "irq-test")]
+                if self.shared.state.load(Ordering::Acquire) == super::STATE_IDLE {
+                    self.shared.probe.rearmed();
+                }
+            }
             Ok(NetRearmResult::WorkPending(_)) => {
                 self.shared.stats.rearm_race.fetch_add(1, Ordering::Relaxed);
                 self.shared.schedule_task();
@@ -1145,6 +1165,7 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
         }
     }
     if !dma_stopped {
+        mark_groups_quarantined(&groups);
         log::warn!(
             "quarantining {} network poll groups because DMA shutdown was not confirmed",
             groups.len()
@@ -1158,9 +1179,7 @@ fn shutdown_queue_groups(mut groups: Vec<QueueGroupExecutor>, irq_synchronized: 
 }
 
 fn quarantine_executor_resources(groups: Vec<QueueGroupExecutor>, wifi: Vec<WifiExecutorSlot>) {
-    for group in &groups {
-        group.shared.disable();
-    }
+    mark_groups_quarantined(&groups);
     for slot in &wifi {
         slot.abandon_active();
     }
@@ -1171,6 +1190,32 @@ fn quarantine_executor_resources(groups: Vec<QueueGroupExecutor>, wifi: Vec<Wifi
     );
     core::mem::forget(groups);
     core::mem::forget(wifi);
+}
+
+fn mark_groups_quarantined(groups: &[QueueGroupExecutor]) {
+    for group in groups {
+        group.shared.disable();
+        group.group.rx.pool().quarantine();
+        group.group.tx_pool.quarantine();
+        for buffer in &group.rx_spares {
+            buffer.quarantine();
+        }
+        if let Some(completion) = &group.pending_rx {
+            completion.buffer.quarantine();
+        }
+        for pending in &group.pending_rx_refill {
+            pending.replacement.quarantine();
+            if let Some(completion) = &pending.completion {
+                completion.buffer.quarantine();
+            }
+        }
+        if let Some(request) = &group.pending_tx {
+            request.buffer.quarantine();
+        }
+        if let Some(buffer) = &group.pending_tx_free {
+            buffer.quarantine();
+        }
+    }
 }
 
 pub(super) fn release_or_quarantine<T>(resource: T, dma_stopped: bool) {

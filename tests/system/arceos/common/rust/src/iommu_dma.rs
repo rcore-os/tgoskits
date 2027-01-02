@@ -1,15 +1,15 @@
-use std::fs;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use ax_driver::pci::PciIommuFault;
+use ax_mm::SharedBuffer;
 use ax_plat::mem::{VirtAddr, virt_to_phys};
-use dma_api::{DmaConstraints, DmaDomainId, DmaError};
+use dma_api::{CpuMemoryType, DmaAccessPool, DmaConstraints, DmaDirection, DmaDomainId, DmaError};
 use mmio_api::{MmioAddr, MmioRaw};
 use rdif_iommu::{Iommu, IommuError, StreamId};
 use rdrive::probe::pci::PciAddress;
 
 use crate::TestResult;
 
-const NVME_FILE: &str = "/arceos-iommu-dma.bin";
 const TESTDEV_BAR_SIZE: usize = 0x1000;
 const DMA_TRIGGER: usize = 0x00;
 const DMA_IOVA_LO: usize = 0x04;
@@ -21,13 +21,14 @@ const DMA_PHYS_LO: usize = 0x1c;
 const DMA_PHYS_HI: usize = 0x20;
 const DMA_TX_FAIL: u32 = 0xdead_0002;
 const DMA_PATTERN: u32 = 0x1234_5678;
+const DMA_SHARED_MARKER: u8 = 0xa5;
 const SMMU_TRANSLATION_FAULT: u8 = 0x10;
 
 pub fn run() -> TestResult {
     verify_pci_bindings()?;
     verify_iova_limits_and_rebinding()?;
     ax_driver::pci::verify_iommu_dma_failure_paths()?;
-    verify_nvme_io()?;
+    crate::nvme::verify_nvme_io()?;
     verify_iommu_testdev()?;
     println!("IOMMU_DMA_TEST_OK");
     Ok(())
@@ -155,20 +156,6 @@ fn verify_pci_bindings() -> TestResult {
     Ok(())
 }
 
-fn verify_nvme_io() -> TestResult {
-    let expected = (0..16 * 1024)
-        .map(|index| (index as u8).wrapping_mul(17).wrapping_add(0x53))
-        .collect::<Vec<_>>();
-
-    fs::write(NVME_FILE, &expected).map_err(|_| "NVMe-backed write failed")?;
-    let actual = fs::read(NVME_FILE).map_err(|_| "NVMe-backed read failed")?;
-    fs::remove_file(NVME_FILE).map_err(|_| "NVMe-backed file cleanup failed")?;
-    if actual != expected {
-        return Err("NVMe-backed read returned different bytes");
-    }
-    Ok(())
-}
-
 fn verify_iommu_testdev() -> TestResult {
     let (address, bar0) = ax_driver::pci::iommu_testdev_endpoint()
         .ok_or("QEMU iommu-testdev was not bound to PCI")?;
@@ -240,6 +227,115 @@ fn verify_iommu_testdev() -> TestResult {
     if faults_after_release <= faults_after_unmapped {
         return Err("SMMU EVTQ did not record access after unmap");
     }
+    verify_shared_iommu_testdev_transfer(&mmio, &dma, address, requester_id)?;
+    Ok(())
+}
+
+fn verify_shared_iommu_testdev_transfer(
+    mmio: &MmioRaw,
+    dma: &dma_api::DeviceDma,
+    address: PciAddress,
+    requester_id: u32,
+) -> TestResult {
+    let buffer = Arc::new(
+        SharedBuffer::allocate_for_device(
+            dma,
+            NonZeroUsize::new(TESTDEV_BAR_SIZE).ok_or("empty shared DMA test buffer")?,
+            CpuMemoryType::WriteBack,
+        )
+        .map_err(|_| "failed to allocate shared DMA test buffer")?,
+    );
+    let segment = buffer
+        .contiguous_segment()
+        .ok_or("shared DMA test buffer is not physically contiguous")?;
+    let physical = segment.physical_start.as_usize() as u64;
+    let cpu = segment.virtual_start.as_usize() as *mut u8;
+    {
+        let _cpu_access = buffer
+            .access_gate()
+            .try_cpu_access()
+            .map_err(|_| "could not reserve shared buffer for CPU initialization")?;
+        // SAFETY: the shared owner pins this full page and the gate excludes
+        // every coordinated CPU or device access while the marker is written.
+        unsafe { cpu.write_bytes(DMA_SHARED_MARKER, TESTDEV_BAR_SIZE) };
+    }
+
+    // Stage 1 AP cannot enforce a write-only binding. Request both
+    // permissions explicitly, then lease only the operation we will perform.
+    if !matches!(
+        buffer.attach_with_owner(dma, DmaDirection::FromDevice, ()),
+        Err(dma_api::DmaAccessError::Dma(
+            dma_api::DmaError::Unsupported(_)
+        ))
+    ) {
+        return Err("SMMUv3 accepted an unrepresentable write-only shared binding");
+    }
+    let mapping = buffer
+        .attach_with_owner(dma, DmaDirection::Bidirectional, ())
+        .map_err(|_| "could not attach shared buffer to iommu-testdev")?;
+    let mut pool = DmaAccessPool::new_growing(dma.clone());
+    let prepared = pool
+        .prepare_batch(&[(&mapping, DmaDirection::FromDevice)])
+        .map_err(|_| "could not prepare shared DMA access")?;
+    let segments = prepared
+        .segments(0)
+        .map_err(|_| "prepared shared DMA access has no segments")?;
+    if segments.len() != 1 || segments[0].len.get() != TESTDEV_BAR_SIZE {
+        return Err("shared DMA mapping did not cover the complete test buffer in one segment");
+    }
+    let iova = segments
+        .first()
+        .ok_or("prepared shared DMA access has an empty segment list")?
+        .addr
+        .as_u64();
+    let batch = prepared
+        .publish()
+        .map_err(|_| "shared DMA publication rejected")?;
+
+    let faults_before = ax_driver::pci::iommu_fault_count(address)
+        .map_err(|_| "failed to inspect SMMU event queue before shared transfer")?;
+    if trigger_dma(mmio, iova, physical) != 0 {
+        return Err("iommu-testdev could not access the shared DMA mapping");
+    }
+    // SAFETY: the synchronous testdev command returned completion, so all DMA
+    // covered by this published batch has stopped and can be retired.
+    unsafe { pool.retire_batch_after_stop(batch) }
+        .map_err(|_| "could not retire the completed shared DMA access")?;
+
+    {
+        let _cpu_access = buffer
+            .access_gate()
+            .try_cpu_access()
+            .map_err(|_| "could not reserve shared buffer for CPU verification")?;
+        // SAFETY: the access pool retired the completed device write and
+        // synchronized CPU visibility; the gate excludes coordinated DMA users.
+        let bytes = unsafe {
+            [
+                cpu.read(),
+                cpu.add(1).read(),
+                cpu.add(2).read(),
+                cpu.add(3).read(),
+            ]
+        };
+        if u32::from_le_bytes(bytes) != DMA_PATTERN {
+            return Err("iommu-testdev did not write the shared DMA marker target");
+        }
+    }
+    if ax_driver::pci::iommu_fault_count(address)
+        .map_err(|_| "failed to inspect SMMU event queue after shared transfer")?
+        != faults_before
+    {
+        return Err("SMMU faulted on the valid shared DMA transfer");
+    }
+
+    drop(mapping);
+    if trigger_dma(mmio, iova, physical) != DMA_TX_FAIL {
+        return Err("SMMU accepted a shared IOVA after dropping its mapping");
+    }
+    let faults = ax_driver::pci::iommu_drain_faults(address)
+        .map_err(|_| "failed to drain SMMU fault after shared unmap")?;
+    verify_fault_records(&faults, requester_id, iova)?;
+    println!("IOMMU_SHARED_DMA_OK");
     Ok(())
 }
 

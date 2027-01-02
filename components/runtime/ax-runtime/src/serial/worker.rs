@@ -29,6 +29,7 @@ pub(super) struct SerialWorker {
     pending_log: Option<LogRecordCursor>,
     pending_control: Option<ControlCommand>,
     pending_drain: Option<DrainCompletion>,
+    irq_disable_pending: bool,
     prefer_log: bool,
     pending_rearm: SerialEventSet,
     immediate_events: SerialEventSet,
@@ -55,6 +56,7 @@ impl SerialWorker {
             pending_log: None,
             pending_control: None,
             pending_drain: None,
+            irq_disable_pending: false,
             prefer_log: false,
             pending_rearm: SerialEventSet::empty(),
             immediate_events: SerialEventSet::empty(),
@@ -117,7 +119,11 @@ impl SerialWorker {
                 if path == RxPath::Port {
                     self.port_rx_ready = false;
                 }
-                let outcome = self.service_rx(path);
+                let outcome = self.service_rx(
+                    path,
+                    #[cfg(feature = "fault-injection")]
+                    register_retry,
+                );
                 rx_blocked = outcome.blocked;
                 if worker_budget_requires_yield(outcome.budget_exhausted) {
                     yield_after_worker_budget();
@@ -246,10 +252,7 @@ impl SerialWorker {
                 force_service |= result.is_ok();
                 result
             }
-            ControlOp::Shutdown => {
-                self.shutdown_port();
-                Ok(())
-            }
+            ControlOp::Shutdown => self.shutdown_port(),
             ControlOp::SetConfig(config) => {
                 let result = self.set_config(config);
                 force_service |= result.is_ok();
@@ -276,12 +279,17 @@ impl SerialWorker {
         {
             return Err(RuntimeError::SerialConsoleBusy);
         }
+        if self.irq_disable_pending {
+            self.disable_irq()?;
+        }
         let startup_baudrate = self
             .shared
             .with_port(|port| prepare_port_for_start(port, start))
             .ok_or(RuntimeError::SerialNotStarted)??;
         if let Err(err) = self.shared.enable_irq() {
-            self.shared.disable_irq();
+            // Preserve the startup error and finish device cleanup even if
+            // the line requires another disable before the next start.
+            let _ = self.disable_irq();
             self.shared
                 .with_port(|port| cleanup_failed_port_start(port, start));
             return Err(err);
@@ -292,15 +300,26 @@ impl SerialWorker {
         );
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
+        self.shared.publish_tx_space();
         self.pending_rearm = SerialEventSet::RX;
         Ok(())
     }
 
-    fn shutdown_port(&mut self) {
+    fn disable_irq(&mut self) -> RuntimeResult {
+        let result = self.shared.disable_irq();
+        self.irq_disable_pending = result.is_err();
+        result
+    }
+
+    fn shutdown_port(&mut self) -> RuntimeResult {
         if !self.shared.started() {
-            return;
+            return if self.irq_disable_pending {
+                self.disable_irq()
+            } else {
+                Ok(())
+            };
         }
-        self.shared.disable_irq();
+        let disabled = self.disable_irq();
         self.shared.set_started(false);
         self.shared.ingress.stop_and_discard();
         self.pending_frame = None;
@@ -315,6 +334,10 @@ impl SerialWorker {
         });
         self.irq_rx.clear();
         self.pending_rx = None;
+        let terminal = IoEvents::ERR | IoEvents::HUP;
+        self.shared.rx_source.notify_all(terminal);
+        self.shared.tx_source.notify_all(terminal);
+        disabled
     }
 
     fn set_config(&mut self, config: &Config) -> RuntimeResult {
@@ -338,14 +361,8 @@ impl SerialWorker {
     }
 
     fn stop_faulted_port(&mut self) {
-        self.shutdown_port();
-        // SAFETY: the maintenance task is task context and publishes the
-        // stopped state before waking poll waiters.
-        unsafe {
-            self.shared.rx_source.wake(IoEvents::ERR | IoEvents::HUP);
-            self.shared.tx_source.wake(IoEvents::ERR | IoEvents::HUP);
-        }
-        self.shared.tx_progress.notify_all();
+        // Fault notification must proceed even if IRQ disable is pending.
+        let _ = self.shutdown_port();
     }
 
     fn discard_tx(&mut self) -> RuntimeResult {
@@ -388,7 +405,11 @@ impl SerialWorker {
         Ok(())
     }
 
-    fn service_rx(&mut self, path: RxPath) -> RxServiceOutcome {
+    fn service_rx(
+        &mut self,
+        path: RxPath,
+        #[cfg(feature = "fault-injection")] register_retry: bool,
+    ) -> RxServiceOutcome {
         let mut processed = 0;
         let mut published = false;
         let mut blocked = false;
@@ -408,7 +429,17 @@ impl SerialWorker {
                             // this path was selected. Check its queue under the
                             // same register gate as the hardware read so that
                             // no IRQ can insert an older sample between them.
-                            self.irq_rx.pop().or_else(|| port.read_rx())
+                            self.irq_rx.pop().or_else(|| {
+                                let sample = port.read_rx()?;
+                                #[cfg(feature = "fault-injection")]
+                                if register_retry && let Some(byte) = sample.byte {
+                                    self.shared.bridge.retry_rx_byte.store(
+                                        u32::from(byte),
+                                        core::sync::atomic::Ordering::Release,
+                                    );
+                                }
+                                Some(sample)
+                            })
                         })
                         .flatten(),
                 };
@@ -466,9 +497,7 @@ impl SerialWorker {
         if published {
             self.shared.rx_progress.notify_all();
             self.shared.console_progress.notify_all();
-            // SAFETY: the worker Release-publishes ring entries before waking
-            // task-context waiters.
-            unsafe { self.shared.rx_source.wake(IoEvents::IN) };
+            self.shared.rx_source.notify(IoEvents::IN);
         }
 
         if path == RxPath::Port && source_drained {

@@ -1,10 +1,9 @@
 use std::io::Write;
 
-use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 use super::*;
-use crate::support::download::test_support;
+use crate::support::{download::test_support, fingerprint::sha256_hex};
 
 fn sample_registry() -> &'static str {
     r#"
@@ -51,12 +50,6 @@ fn make_tar_xz(files: &[(&str, &[u8])]) -> Vec<u8> {
         builder.append(&header, *contents).unwrap();
     }
     builder.into_inner().unwrap().finish().unwrap()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
 
 fn image_entry(name: &str, version: &str, sha256: &str, url: &str) -> ImageEntry {
@@ -427,7 +420,7 @@ fn offline_rootfs_prepares_private_copy_and_rejects_corruption() {
     fs::write(&source, b"original").unwrap();
     fs::write(
         base.join("SHA256SUMS"),
-        format!("{:x}  rootfs-test.img\n", Sha256::digest(b"original")),
+        format!("{}  rootfs-test.img\n", sha256_hex(b"original")),
     )
     .unwrap();
     publish_prebuilt_rootfs(&source, &target, |image| {

@@ -1,0 +1,15 @@
+# Virtualized PMU task-switch guest build.
+#
+# The profile keeps the benchmark-local FIFO(80) policy and full PMU workload,
+# while compiling out the GPIO diagnostic path.
+package = "task-switch"
+target = "aarch64-unknown-none-softfloat"
+features = ["task-switch-pmu"]
+log = "Info"
+max_cpu_num = 1
+to_bin = true
+rustflags = [
+    "-Ctarget-cpu=cortex-a76",
+    "-Ctarget-feature=-neon",
+    "-Cllvm-args=--max-store-memcpy=16",
+]

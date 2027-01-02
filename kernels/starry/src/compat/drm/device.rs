@@ -568,7 +568,7 @@ mod tests {
         },
     };
     use dma_api::{
-        DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping,
+        DeviceDma, DmaDomainId, DmaMapping,
     };
 
     use super::*;
@@ -741,11 +741,7 @@ mod tests {
         display: Option<transaction::DisplayTopology>,
         releases: Option<Arc<AtomicUsize>>,
     ) -> (GpuRegistration, DeviceDma) {
-        let dma = axklib::dma::device(DmaDeviceInfo::new(
-            DmaDomainId::Direct,
-            DmaCoherency::Coherent,
-            DmaConstraints::new(u64::MAX),
-        ));
+        let dma = crate::compat::drm::test_dma::device();
         (
             GpuRegistration {
                 device: Box::new(TestOwner {

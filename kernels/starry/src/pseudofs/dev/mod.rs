@@ -31,6 +31,8 @@ mod irq_service;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+mod kvm;
 #[cfg(feature = "dev-log")]
 mod log;
 pub(crate) mod r#loop;
@@ -354,7 +356,7 @@ impl DeviceDriver for Random {
         Ok(crate::random::random_ioctl(current, cmd, arg)?)
     }
 
-    fn as_pollable(&self) -> Option<&dyn axpoll::Pollable> {
+    fn as_readiness(&self) -> Option<&dyn axpoll::Readiness> {
         Some(&crate::random::RandomReady)
     }
 
@@ -620,6 +622,19 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    if let Some(device) = kvm::Kvm::probe() {
+        root.add(
+            "kvm",
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceId::new(kvm_uapi::KVM_DEV_MAJOR, kvm_uapi::KVM_DEV_MINOR),
+                Arc::new(device),
+            )
+            .into_ops(),
+        );
+    }
     root.add(
         "rtc0",
         DeviceNode::new(
@@ -822,6 +837,8 @@ fn builder(
     #[cfg(feature = "sg2002")]
     {
         if let Some(tpu) = tpu::TpuDevice::probe() {
+            let ion_device = Arc::new(ion::IonDevice::new(tpu.dma().clone()));
+            ION_DEVICE.call_once(|| ion_device.clone());
             root.add(
                 "cvi-tpu0",
                 DeviceNode::new(
@@ -832,19 +849,19 @@ fn builder(
                 )
                 .into_ops(),
             );
+            root.add(
+                "ion",
+                DeviceNode::new(
+                    fs.clone(),
+                    SpecialNodeKind::CharacterDevice,
+                    DeviceId::new(10, 56),
+                    ion_device,
+                )
+                .into_ops(),
+            );
+        } else {
+            warn!("[ION] skipping /dev/ion because SG2002 TPU DMA capability is unavailable");
         }
-        let ion_device = Arc::new(ion::IonDevice::new());
-        ION_DEVICE.call_once(|| ion_device.clone());
-        root.add(
-            "ion",
-            DeviceNode::new(
-                fs.clone(),
-                SpecialNodeKind::CharacterDevice,
-                DeviceId::new(10, 56),
-                ion_device,
-            )
-            .into_ops(),
-        );
         root.add(
             "pinmux",
             DeviceNode::new(

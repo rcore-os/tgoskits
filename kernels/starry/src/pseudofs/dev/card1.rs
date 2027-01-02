@@ -2,13 +2,14 @@ use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 use core::{convert::TryFrom, mem};
 
 use ax_driver::rknpu::{
-    self, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction,
-    RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit, RknpuTask,
+    self, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction, RknpuMemCreate,
+    RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit, RknpuTask,
 };
+use ax_mm::CpuSync;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 use bytemuck::{AnyBitPattern, NoUninit};
-use dma_api::CpuMemoryType;
+use dma_api::{ByteRange, CpuMemoryType};
 use linux_raw_sys::general::O_CLOEXEC;
 
 use crate::{
@@ -16,10 +17,12 @@ use crate::{
     compat::drm::DriverVersion,
     device::DeviceDriver,
     file::{
-        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
-        current_fd_table,
-        dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
-        release_locks_on_close,
+        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, PreparedFileDescriptor, StatfsIdentity,
+        dmabuf::{
+            DmaBufBacking, DmaBufFile, GemOwner, NpuRegistration, ObjectToken, map_rknpu_error,
+            resolve_contiguous_dmabuf,
+        },
+        prepare_file_like,
     },
     mm::{SharedMapping, vm_load, vm_write_slice},
     pseudofs::dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
@@ -58,11 +61,6 @@ const DRM_IOCTL_GEM_FLINK_NR: u32 = 10;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD_NR: u32 = 0x2d;
 /// DRM ioctl prime fd to handle command number (import an external dma-buf)
 const DRM_IOCTL_PRIME_FD_TO_HANDLE_NR: u32 = 0x2e;
-
-/// GEM handles whose destruction could not acquire the global NPU lock yet.
-/// The backing allocations remain owned by the driver until a later card1
-/// operation retries these handles.
-static DEFERRED_GEM_DESTROYS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// RKNPU command types
 #[repr(u32)]
@@ -110,39 +108,6 @@ struct RknpuUserAction {
     pub flags: u32,
     /// Action value
     pub value: u32,
-}
-
-fn decode_rknpu_action(raw: u32) -> VfsResult<RknpuAction> {
-    let action = match raw {
-        0 => RknpuAction::GetHwVersion,
-        1 => RknpuAction::GetDrvVersion,
-        2 => RknpuAction::GetFreq,
-        3 => RknpuAction::SetFreq,
-        4 => RknpuAction::GetVolt,
-        5 => RknpuAction::SetVolt,
-        6 => RknpuAction::ActReset,
-        7 => RknpuAction::GetBwPriority,
-        8 => RknpuAction::SetBwPriority,
-        9 => RknpuAction::GetBwExpect,
-        10 => RknpuAction::SetBwExpect,
-        11 => RknpuAction::GetBwTw,
-        12 => RknpuAction::SetBwTw,
-        13 => RknpuAction::ActClrTotalRwAmount,
-        14 => RknpuAction::GetDtWrAmount,
-        15 => RknpuAction::GetDtRdAmount,
-        16 => RknpuAction::GetWtRdAmount,
-        17 => RknpuAction::GetTotalRwAmount,
-        18 => RknpuAction::GetIommuEn,
-        19 => RknpuAction::SetProcNice,
-        20 => RknpuAction::PowerOn,
-        21 => RknpuAction::PowerOff,
-        22 => RknpuAction::GetTotalSramSize,
-        23 => RknpuAction::GetFreeSramSize,
-        24 => RknpuAction::GetIommuDomainId,
-        25 => RknpuAction::SetIommuDomainId,
-        _ => return Err(VfsError::InvalidInput),
-    };
-    Ok(action)
 }
 
 /// DRM card1 device implementation
@@ -206,23 +171,36 @@ impl DeviceDriver for Card1 {
 }
 
 fn open_card1_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
-    retry_deferred_gem_destroys();
     Ok(Arc::new(Card1File::new(KernelFile::open_device(
         file, open_flags,
     )?)))
 }
 
 struct Card1File {
+    epoll_links: crate::file::EpollLinks,
     base: KernelFile,
     owner: GemOwner,
-    /// Local handles are translated to global driver handles. This prevents a
-    /// handle obtained from another card1 open from reaching the NPU GEM pool.
-    handles: Mutex<BTreeMap<u32, u32>>,
-    next_handle: Mutex<u32>,
-    /// Serializes operations that validate and then use a GEM buffer. In
-    /// particular, `MemDestroy` cannot free a buffer between submit validation
-    /// and programming its DMA address.
+    handles: Mutex<GemHandles>,
+    /// Serializes validation/use against handle publication and removal. Never held during user copies.
     operation: Mutex<()>,
+}
+
+struct GemHandles {
+    entries: BTreeMap<u32, GemEntry>,
+    next: u64,
+}
+
+#[derive(Clone)]
+struct GemEntry {
+    registration: NpuRegistration,
+    backing: Arc<DmaBufBacking>,
+    token: ObjectToken,
+    published: bool,
+}
+
+enum SubmitFeedback {
+    Written,
+    Unavailable,
 }
 
 const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK];
@@ -230,69 +208,264 @@ const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CO
 impl Card1File {
     fn new(base: KernelFile) -> Self {
         Self {
+            epoll_links: crate::file::EpollLinks::new(),
             base,
             owner: GemOwner::default(),
-            handles: Mutex::new(BTreeMap::new()),
-            next_handle: Mutex::new(1),
+            handles: Mutex::new(GemHandles {
+                entries: BTreeMap::new(),
+                next: 1,
+            }),
             operation: Mutex::new(()),
         }
     }
+}
 
-    fn add_handle(&self, global_handle: u32) -> VfsResult<u32> {
-        let mut handles = self.handles.lock();
-        let mut next = self.next_handle.lock();
-        for _ in 0..=u32::MAX {
-            let handle = *next;
-            *next = handle.wrapping_add(1);
-            if handle == 0 || handles.contains_key(&handle) {
-                continue;
-            }
-            handles.insert(handle, global_handle);
-            return Ok(handle);
+impl FileLike for Card1File {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        self.base.validate_write_access()
+    }
+
+    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        self.base.read(dst)
+    }
+
+    fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        self.base.write(src)
+    }
+
+    fn stat(&self) -> StarryResult<Kstat> {
+        self.base.stat()
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        self.base.path()
+    }
+
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
+        if arg == 0 {
+            return Err(StarryError::BadAddress);
         }
-        Err(VfsError::NoMemory)
-    }
+        let nr = ioctl_nr(cmd);
+        debug!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
+        if is_driver_ioctl(nr) {
+            let op = RknpuCmd::try_from(nr).map_err(|_| StarryError::NotATty)?;
+            return Ok(self.rknpu_driver_ioctl(current, op, arg)?);
+        }
 
-    fn global_handle(&self, handle: u32) -> VfsResult<u32> {
-        self.handles
-            .lock()
-            .get(&handle)
-            .copied()
-            .ok_or(VfsError::InvalidInput)
-    }
-
-    fn remove_handle(&self, handle: u32) -> VfsResult<u32> {
-        self.handles
-            .lock()
-            .remove(&handle)
-            .ok_or(VfsError::InvalidInput)
-    }
-
-    fn exported_gem_buffer(&self, handle: u32) -> StarryResult<Arc<DmaBufFile>> {
-        let global_handle = self.global_handle(handle)?;
-        rknpu::buffer_retainer(global_handle)
-            .map_err(map_rknpu_err)?
-            .downcast::<DmaBufFile>()
-            .map_err(|_| StarryError::BadState)
-    }
-
-    fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> bool {
-        let handles: Vec<u32> = self.handles.lock().values().copied().collect();
-        handles.into_iter().any(|global_handle| {
-            let Ok((base, size)) = rknpu::obj_addr_and_size(global_handle) else {
-                return false;
-            };
-            let Some(address_offset) = address.checked_sub(base as u64) else {
-                return false;
-            };
-            if address_offset >= size as u64 {
-                return false;
+        if nr > MAX_IOCTL_NR {
+            return Err(StarryError::NotATty);
+        }
+        let mut stack_data = AlignedIoctlData([0u8; STACK_DATA_SIZE]);
+        let in_size = io_size(cmd) as usize;
+        if in_size > stack_data.0.len() {
+            return Err(StarryError::InvalidInput);
+        }
+        copy_from_user(current, &mut stack_data.0[..in_size], arg)?;
+        match nr {
+            DRM_IOCTL_VERSION_NR => VERSION
+                .query(current, &mut stack_data.0)
+                .map_err(StarryError::from)?,
+            // This platform device has no bus ID. Only unique_len is output.
+            DRM_IOCTL_GET_UNIQUE_NR => stack_data.0[..size_of::<usize>()].fill(0),
+            DRM_IOCTL_GEM_FLINK_NR => {
+                drm_gem_flink_ioctl(&mut stack_data.0[..in_size])?;
             }
-            let Some(total_offset) = address_offset.checked_add(offset) else {
-                return false;
-            };
-            range_contains(0, size, total_offset, length)
-        })
+            DRM_IOCTL_PRIME_HANDLE_TO_FD_NR => {
+                let fd = self.drm_prime_handle_to_fd_ioctl(&mut stack_data.0[..in_size])?;
+                copy_to_user(current, arg, &stack_data.0[..in_size])?;
+                fd.install();
+                return Ok(0);
+            }
+            DRM_IOCTL_PRIME_FD_TO_HANDLE_NR => {
+                let pending = {
+                    let _operation = self.operation.lock();
+                    self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0[..in_size])?
+                };
+                copy_to_user(current, arg, &stack_data.0[..in_size])?;
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
+                return Ok(0);
+            }
+            _ => return Err(VfsError::NotATty.into()),
+        }
+        copy_to_user(current, arg, &stack_data.0[..in_size])?;
+        Ok(0)
+    }
+
+    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        let _operation = self.operation.lock();
+        let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
+        let backing = self.gem(handle)?.backing;
+        if backing.is_quarantined() {
+            return Err(StarryError::Io);
+        }
+        Ok(Some(backing.gem_mapping()))
+    }
+
+    fn open_flags(&self) -> u32 {
+        self.base.open_flags()
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.base.nonblocking()
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> StarryResult {
+        self.base.set_nonblocking(nonblocking)
+    }
+}
+
+impl Readiness for Card1File {
+    /// The engine is driven synchronously inside `ioctl`, so the fd is always ready.
+    fn poll_ready(&self, _q: &mut axpoll::Query<'_>) -> IoEvents {
+        IoEvents::IN | IoEvents::OUT
+    }
+}
+
+impl Card1File {
+    fn rknpu_driver_ioctl(
+        &self,
+        current: &UserTaskRef,
+        op: RknpuCmd,
+        arg: usize,
+    ) -> VfsResult<usize> {
+        debug!("rknpu_driver_ioctl: op = {:?}", op);
+        match op {
+            RknpuCmd::Submit => {
+                // Check the current caller, including descriptors inherited
+                // before a capability drop, before reading any task data.
+                if !current.as_thread().cred().has_cap_sys_rawio() {
+                    return Err(VfsError::OperationNotPermitted);
+                }
+                let mut submit_args = RknpuSubmit::default();
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut submit_args), arg)?;
+                let submit_result = {
+                    let _operation = self.operation.lock();
+                    self.handle_submit(&mut submit_args)
+                };
+                let copy_result = copy_to_user(current, arg, bytemuck::bytes_of(&submit_args));
+                finish_submit(submit_result, copy_result)?;
+            }
+            RknpuCmd::MemCreate => {
+                let mut request = RknpuMemCreate::default();
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut request), arg)?;
+                let pending = {
+                    let _operation = self.operation.lock();
+                    self.create_or_query_gem(&mut request)?
+                };
+                copy_to_user(current, arg, bytemuck::bytes_of(&request))?;
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
+            }
+            RknpuCmd::MemMap => {
+                let mut mem_map = RknpuMemMap::default();
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
+                {
+                    let _operation = self.operation.lock();
+                    self.gem(mem_map.handle)?;
+                }
+                mem_map.offset = (mem_map.handle as u64) << PAGE_SHIFT;
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_map))?;
+            }
+            RknpuCmd::MemDestroy => {
+                let mut mem_destroy = RknpuMemDestroy::default();
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_destroy), arg)?;
+                let removed = {
+                    let _operation = self.operation.lock();
+                    self.remove_handle(mem_destroy.handle)?
+                };
+                drop(removed);
+            }
+            RknpuCmd::MemSync => {
+                let mut mem_sync = RknpuMemSync::default();
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_sync), arg)?;
+                {
+                    let _operation = self.operation.lock();
+                    self.sync_gem(&mem_sync)?;
+                }
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_sync))?;
+            }
+            RknpuCmd::Action => {
+                let mut action = RknpuUserAction { flags: 0, value: 0 };
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut action), arg)?;
+                let action_kind = decode_rknpu_action(action.flags)?;
+                action.value = {
+                    let _operation = self.operation.lock();
+                    rknpu::action(action_kind).map_err(map_rknpu_error)?
+                };
+                copy_to_user(current, arg, bytemuck::bytes_of(&action))?;
+            }
+        }
+        Ok(0)
+    }
+
+    fn handle_submit(&self, args: &mut RknpuSubmit) -> VfsResult<SubmitFeedback> {
+        let core_mask = rknpu::normalize_core_mask(args.core_mask).map_err(map_rknpu_error)?;
+        let (first, end) = Self::submit_task_span(args, core_mask)?;
+        let task_size = mem::size_of::<RknpuTask>();
+        let byte_offset = first.checked_mul(task_size).ok_or(VfsError::BadAddress)?;
+        let byte_len = (end - first)
+            .checked_mul(task_size)
+            .ok_or(VfsError::BadAddress)?;
+        let token = ObjectToken::from_abi(args.task_obj_addr).ok_or(VfsError::BadAddress)?;
+        let (buffer, relative) = self.resolve_object(token).ok_or(VfsError::BadAddress)?;
+        let range = object_range(buffer.size(), relative, byte_offset as u64, byte_len as u64)
+            .ok_or(VfsError::BadAddress)?;
+        let mut tasks = Self::load_tasks(&buffer, range)?;
+        self.validate_submit_dma(args, &tasks, byte_len as u64)?;
+
+        let mut driver_args = *args;
+        driver_args.core_mask = core_mask;
+        // The driver consumes the owned task snapshot, not the file's token.
+        driver_args.task_obj_addr = 0;
+        let active_core_count = Self::active_core_count(core_mask);
+        let active_subcore_indices = Self::active_subcore_task_indices(core_mask);
+        let only_active_subcore_idx = Self::active_subcore_task_indices(core_mask)
+            .next()
+            .ok_or(VfsError::InvalidData)?;
+        if active_core_count == 1
+            && driver_args.task_number != 0
+            && driver_args.subcore_task[only_active_subcore_idx].task_number == 0
+        {
+            driver_args.task_start = driver_args
+                .task_start
+                .checked_sub(first as u32)
+                .ok_or(VfsError::InvalidData)?;
+        }
+        for subcore_idx in active_subcore_indices {
+            let subcore = &mut driver_args.subcore_task[subcore_idx];
+            if subcore.task_number != 0 {
+                subcore.task_start = subcore
+                    .task_start
+                    .checked_sub(first as u32)
+                    .ok_or(VfsError::InvalidData)?;
+            }
+        }
+        // SAFETY: The ioctl entry checked CAP_SYS_RAWIO and trusts its producer for
+        // addresses encoded in the raw stream outside the registered buffers.
+        // This operation pins the file's handles; the device session retains
+        // all reachable registrations until stop, including after timeout.
+        // The task array itself is a kernel-owned snapshot.
+        unsafe { rknpu::submit_rawio(&mut driver_args, &mut tasks) }.map_err(map_rknpu_error)?;
+        self.log_first_completed_command(&tasks);
+        args.task_counter = driver_args.task_counter;
+        args.hw_elapse_time = driver_args.hw_elapse_time;
+
+        if let Err(error) = Self::write_task_status(&buffer, range, &tasks) {
+            warn!("rknpu: completed submission, task status write-back failed: {error:?}");
+            return Ok(SubmitFeedback::Unavailable);
+        }
+        Ok(SubmitFeedback::Written)
     }
 
     fn submit_task_span(args: &RknpuSubmit, core_mask: u32) -> VfsResult<(usize, usize)> {
@@ -332,13 +505,6 @@ impl Card1File {
         Ok((first, end))
     }
 
-    fn active_core_count(core_mask: u32) -> usize {
-        RKNPU_CORE_MASKS
-            .into_iter()
-            .filter(|core_bit| core_mask & core_bit != 0)
-            .count()
-    }
-
     fn active_subcore_task_indices(core_mask: u32) -> impl Iterator<Item = usize> {
         let active_core_count = Self::active_core_count(core_mask);
         RKNPU_CORE_MASKS
@@ -356,39 +522,46 @@ impl Card1File {
             })
     }
 
-    fn load_tasks(&self, args: &RknpuSubmit, core_mask: u32) -> VfsResult<(usize, Vec<RknpuTask>)> {
-        let (first, end) = Self::submit_task_span(args, core_mask)?;
-        let task_size = mem::size_of::<RknpuTask>();
-        let byte_offset = first.checked_mul(task_size).ok_or(VfsError::BadAddress)?;
-        let byte_len = (end - first)
-            .checked_mul(task_size)
-            .ok_or(VfsError::BadAddress)?;
-        let task_addr = (args.task_obj_addr as usize)
-            .checked_add(byte_offset)
-            .ok_or(VfsError::BadAddress)?;
-        if task_addr == 0 {
-            return Err(VfsError::BadAddress);
-        }
+    fn active_core_count(core_mask: u32) -> usize {
+        RKNPU_CORE_MASKS
+            .into_iter()
+            .filter(|core_bit| core_mask & core_bit != 0)
+            .count()
+    }
 
-        if !self.find_cpu_range(args.task_obj_addr, byte_offset as u64, byte_len as u64) {
-            return Err(VfsError::BadAddress);
-        }
-        // SAFETY: task_addr is within a GEM owned by this open description;
-        // the ioctl operation mutex prevents its destruction for this call.
-        // Snapshot bytewise without creating a reference to userspace-shared
-        // storage. Descriptor fields are decoded and validated from the copy.
-        let bytes: Vec<u8> = (0..byte_len)
-            .map(|offset| unsafe { core::ptr::read_volatile((task_addr as *const u8).add(offset)) })
-            .collect();
-        let mut tasks = Vec::with_capacity(end - first);
+    fn resolve_object(&self, token: ObjectToken) -> Option<(Arc<DmaBufBacking>, usize)> {
+        self.handles
+            .lock()
+            .entries
+            .values()
+            .filter(|entry| entry.published)
+            .find_map(|entry| {
+                token
+                    .offset_in(entry.token, entry.backing.size())
+                    .map(|relative| (entry.backing.clone(), relative))
+            })
+    }
+
+    fn load_tasks(buffer: &DmaBufBacking, range: ByteRange) -> VfsResult<Vec<RknpuTask>> {
+        let task_size = mem::size_of::<RknpuTask>();
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(range.len())
+            .map_err(|_| VfsError::NoMemory)?;
+        bytes.resize(range.len(), 0);
+        buffer.cpu_bytes()?.read_into(range.offset(), &mut bytes)?;
+
+        let mut tasks = Vec::new();
+        tasks
+            .try_reserve_exact(bytes.len() / task_size)
+            .map_err(|_| VfsError::NoMemory)?;
         for bytes in bytes.chunks_exact(task_size) {
-            // `RknpuTask` is `repr(C, packed)` and contains integer fields only.
-            // The source is an initialized kernel-owned byte vector, so an
-            // unaligned read is the exact operation needed to decode the ABI.
+            // SAFETY: RknpuTask is packed, contains only integers and the
+            // kernel-owned source contains a complete initialized descriptor.
             let task = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<RknpuTask>()) };
             tasks.push(task);
         }
-        Ok((first, tasks))
+        Ok(tasks)
     }
 
     fn validate_submit_dma(
@@ -397,18 +570,20 @@ impl Card1File {
         tasks: &[RknpuTask],
         task_bytes: u64,
     ) -> VfsResult<()> {
-        // The per-open operation mutex pins this handle set throughout submit.
-        // Resolve its immutable DMA extents once; every command still receives
-        // the same checked containment test against buffers owned by this file.
-        let handles: Vec<u32> = self.handles.lock().values().copied().collect();
-        let buffers: Vec<_> = handles
-            .into_iter()
-            .filter_map(|handle| rknpu::buffer_info(handle).ok())
-            .collect();
+        let handles = self.handles.lock();
         let contains = |address, length| {
-            buffers
-                .iter()
-                .any(|info| range_contains(info.dma_addr, info.size, address, length))
+            handles
+                .entries
+                .values()
+                .filter(|entry| entry.published)
+                .any(|entry| {
+                    range_contains(
+                        entry.registration.dma_addr().as_u64(),
+                        entry.registration.len(),
+                        address,
+                        length,
+                    )
+                })
         };
         if args.task_base_addr != 0
             && !task_base_addr_is_valid(
@@ -416,93 +591,279 @@ impl Card1File {
                 contains(args.task_base_addr, task_bytes),
             )
         {
-            return Err(VfsError::InvalidData);
+            return Err(VfsError::BadAddress);
         }
         for task in tasks {
             let command_bytes = (task.regcfg_amount as u64)
                 .checked_mul(mem::size_of::<u64>() as u64)
                 .ok_or(VfsError::InvalidData)?;
-            if command_bytes == 0
-                || task.regcmd_addr > u32::MAX as u64
-                || !contains(task.regcmd_addr, command_bytes)
-            {
+            if command_bytes == 0 {
                 return Err(VfsError::InvalidData);
             }
+            if task.regcmd_addr > u32::MAX as u64 || !contains(task.regcmd_addr, command_bytes) {
+                return Err(VfsError::BadAddress);
+            }
         }
         Ok(())
     }
 
-    fn handle_submit(&self, current: &UserTaskRef, args: &mut RknpuSubmit) -> VfsResult<()> {
-        // Raw vendor command streams carry arbitrary DMA addresses. Match the
-        // existing RGA raw-address boundary: authorize the current caller on
-        // every ioctl, including descriptors inherited before dropping caps.
-        if !current.as_thread().cred().has_cap_sys_rawio() {
-            return Err(VfsError::OperationNotPermitted);
+    fn log_first_completed_command(&self, tasks: &[RknpuTask]) {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if LOGGED.load(Ordering::Relaxed) || tasks.is_empty() {
+            return;
         }
-        let core_mask = rknpu::normalize_core_mask(args.core_mask).map_err(map_rknpu_err)?;
-        let (first, mut tasks) = self.load_tasks(args, core_mask)?;
-        let task_bytes = (tasks.len() as u64)
-            .checked_mul(mem::size_of::<RknpuTask>() as u64)
-            .ok_or(VfsError::BadAddress)?;
-        self.validate_submit_dma(args, &tasks, task_bytes)?;
-
-        let mut driver_args = *args;
-        driver_args.core_mask = core_mask;
-        let active_core_count = Self::active_core_count(core_mask);
-        let active_subcore_indices = Self::active_subcore_task_indices(core_mask);
-        let active_subcore_indices = active_subcore_indices.collect::<Vec<_>>();
-        let only_active_subcore_idx = active_subcore_indices
-            .first()
-            .copied()
-            .ok_or(VfsError::InvalidData)?;
-        if active_core_count == 1
-            && driver_args.task_number != 0
-            && driver_args.subcore_task[only_active_subcore_idx].task_number == 0
+        let command = tasks[0].regcmd_addr;
+        let entry = self
+            .handles
+            .lock()
+            .entries
+            .values()
+            .filter(|entry| entry.published)
+            .find(|entry| {
+                range_contains(
+                    entry.registration.dma_addr().as_u64(),
+                    entry.registration.len(),
+                    command,
+                    1,
+                )
+            })
+            .cloned();
+        if let Some(entry) = entry
+            && let Some(differs) = entry
+                .backing
+                .dma_differs_from_phys(entry.registration.dma_addr(), command)
+            && !LOGGED.swap(true, Ordering::Relaxed)
         {
-            driver_args.task_start = driver_args
-                .task_start
-                .checked_sub(first as u32)
-                .ok_or(VfsError::InvalidData)?;
+            info!("rknpu: completed command dma_ne_pa={differs}");
         }
-        for subcore_idx in active_subcore_indices {
-            let subcore = &mut driver_args.subcore_task[subcore_idx];
-            if subcore.task_number != 0 {
-                subcore.task_start = subcore
-                    .task_start
-                    .checked_sub(first as u32)
-                    .ok_or(VfsError::InvalidData)?;
-            }
-        }
-        // SAFETY: CAP_SYS_RAWIO above authorizes physical-memory access. The
-        // per-open operation mutex pins all owned GEM handles across validation,
-        // submission and synchronous completion/recovery; tasks is a snapshot.
-        unsafe { rknpu::submit_rawio(&mut driver_args, &mut tasks) }.map_err(map_rknpu_err)?;
-        args.task_counter = driver_args.task_counter;
-        args.hw_elapse_time = driver_args.hw_elapse_time;
+    }
 
-        let task_addr = (args.task_obj_addr as usize)
-            .checked_add(
-                first
-                    .checked_mul(mem::size_of::<RknpuTask>())
-                    .ok_or(VfsError::BadAddress)?,
-            )
-            .ok_or(VfsError::BadAddress)?;
-        // Only interrupt feedback changes. Do not overwrite shared command
-        // descriptors with the earlier snapshot after hardware completion.
+    fn write_task_status(
+        buffer: &DmaBufBacking,
+        range: ByteRange,
+        tasks: &[RknpuTask],
+    ) -> VfsResult {
+        // Do not overwrite shared descriptors with the snapshot. Hold the CPU
+        // gate for all feedback fields to exclude concurrent gated DMA.
+        let mut bytes = buffer.cpu_bytes()?;
         for (index, task) in tasks.iter().enumerate() {
-            let offset =
-                index * mem::size_of::<RknpuTask>() + core::mem::offset_of!(RknpuTask, int_status);
-            for (byte, value) in task.int_status.to_ne_bytes().into_iter().enumerate() {
-                // SAFETY: load_tasks validated this complete owned GEM span,
-                // and the same operation mutex is still held. Volatile byte
-                // stores do not require aligned/shared Rust references.
-                unsafe {
-                    core::ptr::write_volatile((task_addr as *mut u8).add(offset + byte), value)
-                };
-            }
+            let offset = range.offset()
+                + index * mem::size_of::<RknpuTask>()
+                + mem::offset_of!(RknpuTask, int_status);
+            bytes.write(offset, &task.int_status.to_ne_bytes())?;
         }
         Ok(())
     }
+
+    /// Rockchip's MEM_CREATE also resolves a handle obtained through PRIME.
+    /// Lookup keeps both the exporting owner's quota and the existing mapping.
+    fn create_or_query_gem(
+        &self,
+        request: &mut RknpuMemCreate,
+    ) -> VfsResult<Option<PendingGem<'_>>> {
+        let (entry, pending) = if request.handle == 0 {
+            const CACHEABLE: u32 = 1 << 1;
+            const WRITE_COMBINE: u32 = 1 << 2;
+            let memory_type = match request.flags & (CACHEABLE | WRITE_COMBINE) {
+                CACHEABLE => CpuMemoryType::WriteBack,
+                0 | WRITE_COMBINE => CpuMemoryType::NonCacheable,
+                _ => return Err(VfsError::InvalidInput),
+            };
+            let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
+            let dma = rknpu::dma().map_err(map_rknpu_error)?;
+            let backing = DmaBufBacking::for_npu(&self.owner, &dma, size, memory_type)?;
+            let (entry, rollback) = self.install_gem(backing, &mut request.handle)?;
+            (entry, Some(rollback))
+        } else {
+            (self.gem(request.handle)?, None)
+        };
+        request.size = entry.backing.size() as u64;
+        // These buffers are backed by system RAM, without on-chip SRAM.
+        request.sram_size = 0;
+        request.obj_addr = entry.token.to_abi();
+        request.dma_addr = entry.registration.dma_addr().as_u64();
+        Ok(pending)
+    }
+
+    fn install_gem(
+        &self,
+        backing: Arc<DmaBufBacking>,
+        handle: &mut u32,
+    ) -> VfsResult<(GemEntry, PendingGem<'_>)> {
+        let (token, registration) = backing.register_npu()?;
+        let entry = GemEntry {
+            registration,
+            backing,
+            token,
+            published: false,
+        };
+        let mut handles = self.handles.lock();
+        *handle = u32::try_from(handles.next).map_err(|_| VfsError::NoMemory)?;
+        handles.next += 1;
+        handles.entries.insert(*handle, entry.clone());
+        Ok((
+            entry,
+            PendingGem {
+                file: self,
+                handle: *handle,
+                committed: false,
+            },
+        ))
+    }
+
+    fn gem(&self, handle: u32) -> VfsResult<GemEntry> {
+        self.handles
+            .lock()
+            .entries
+            .get(&handle)
+            .filter(|entry| entry.published)
+            .cloned()
+            .ok_or(VfsError::InvalidInput)
+    }
+
+    fn remove_handle(&self, handle: u32) -> VfsResult<GemEntry> {
+        let mut handles = self.handles.lock();
+        if !handles
+            .entries
+            .get(&handle)
+            .is_some_and(|entry| entry.published)
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        // Return the detached entry so it is dropped outside both locks.
+        handles
+            .entries
+            .remove(&handle)
+            .ok_or(VfsError::InvalidInput)
+    }
+
+    fn sync_gem(&self, request: &RknpuMemSync) -> VfsResult {
+        let (to_device, from_device) = decode_mem_sync_flags(request.flags)?;
+        let token = ObjectToken::from_abi(request.obj_addr).ok_or(VfsError::InvalidInput)?;
+        let (buffer, relative) = self.resolve_object(token).ok_or(VfsError::InvalidInput)?;
+        if buffer.is_quarantined() {
+            return Err(VfsError::Io);
+        }
+        let range = object_range(buffer.size(), relative, request.offset, request.size)
+            .ok_or(VfsError::InvalidInput)?;
+        if to_device {
+            buffer.sync_range(CpuSync::PublishCpuWrites, range)?;
+        }
+        if from_device {
+            buffer.sync_range(CpuSync::AcquireDeviceWrites, range)?;
+        }
+        Ok(())
+    }
+
+    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<PreparedFileDescriptor> {
+        if data.len() < mem::size_of::<DrmPrimeHande>() {
+            return Err(VfsError::InvalidInput);
+        }
+        let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
+        let backing = self
+            .gem(data.handle)
+            .map_err(|_| VfsError::NotFound)?
+            .backing;
+        // Match `MEM_CREATE` read-write exposure: userspace mappers (including
+        // librockchip_mpp) gate PROT_WRITE on `F_GETFL & O_RDWR`. Each export
+        // creates a fresh open file description with its own CPU access session
+        // sharing the same backing and reservation object.
+        let exported: Arc<dyn FileLike> = Arc::try_new(DmaBufFile::from_backing(
+            backing,
+            linux_raw_sys::general::O_RDWR,
+        ))
+        .map_err(|_| VfsError::NoMemory)?;
+        let fd = prepare_file_like(|| Ok(exported), prime_fd_cloexec(data.flags))
+            .map_err(|_| VfsError::NoMemory)?;
+        data.fd = fd.fd();
+        Ok(fd)
+    }
+
+    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<Option<PendingGem<'_>>> {
+        if data.len() < mem::size_of::<DrmPrimeHande>() {
+            return Err(VfsError::InvalidInput);
+        }
+        let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
+        let file = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
+        // Retain only the shared backing so closing the importing fd still drops
+        // its DmaBufFile and finalizes any active CPU access session.
+        let backing = file.backing();
+        drop(file);
+        if backing.is_quarantined() {
+            return Err(VfsError::Io);
+        }
+        // Match Linux `drm_gem_prime_fd_to_handle`: re-importing the same
+        // dma-buf on one open file returns its existing local handle without
+        // arming a rollback guard that could destroy it on copy-out failure.
+        if let Some(existing) = self.find_local_handle_for_owner(backing.owner_key())? {
+            req.handle = existing;
+            return Ok(None);
+        }
+        let (_, rollback) = self.install_gem(backing, &mut req.handle)?;
+        Ok(Some(rollback))
+    }
+
+    fn find_local_handle_for_owner(&self, owner_key: usize) -> VfsResult<Option<u32>> {
+        let handles = self.handles.lock();
+        match handles
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.backing.owner_key() == owner_key)
+        {
+            Some((&handle, entry)) if entry.published => Ok(Some(handle)),
+            // A concurrent copy-out either publishes this entry or removes it.
+            // Do not return the pending number or install a duplicate.
+            Some(_) => Err(VfsError::ResourceBusy),
+            None => Ok(None),
+        }
+    }
+}
+
+fn finish_submit(result: VfsResult<SubmitFeedback>, copy: VfsResult) -> VfsResult {
+    match (result?, copy) {
+        (SubmitFeedback::Written, Ok(())) => Ok(()),
+        // Hardware already ran. Neither a busy backing nor a bad copy-out
+        // pointer is a reason to invite replay of the same raw command.
+        _ => Err(VfsError::Io),
+    }
+}
+
+fn decode_rknpu_action(raw: u32) -> VfsResult<RknpuAction> {
+    let action = match raw {
+        0 => RknpuAction::GetHwVersion,
+        1 => RknpuAction::GetDrvVersion,
+        2 => RknpuAction::GetFreq,
+        3 => RknpuAction::SetFreq,
+        4 => RknpuAction::GetVolt,
+        5 => RknpuAction::SetVolt,
+        6 => RknpuAction::ActReset,
+        7 => RknpuAction::GetBwPriority,
+        8 => RknpuAction::SetBwPriority,
+        9 => RknpuAction::GetBwExpect,
+        10 => RknpuAction::SetBwExpect,
+        11 => RknpuAction::GetBwTw,
+        12 => RknpuAction::SetBwTw,
+        13 => RknpuAction::ActClrTotalRwAmount,
+        14 => RknpuAction::GetDtWrAmount,
+        15 => RknpuAction::GetDtRdAmount,
+        16 => RknpuAction::GetWtRdAmount,
+        17 => RknpuAction::GetTotalRwAmount,
+        18 => RknpuAction::GetIommuEn,
+        19 => RknpuAction::SetProcNice,
+        20 => RknpuAction::PowerOn,
+        21 => RknpuAction::PowerOff,
+        22 => RknpuAction::GetTotalSramSize,
+        23 => RknpuAction::GetFreeSramSize,
+        24 => RknpuAction::GetIommuDomainId,
+        25 => RknpuAction::SetIommuDomainId,
+        _ => return Err(VfsError::InvalidInput),
+    };
+    Ok(action)
+}
+
+fn task_base_addr_is_valid(address: u64, dma_range_valid: bool) -> bool {
+    address == 0 || (address <= u32::MAX as u64 && dma_range_valid)
 }
 
 /// Return whether `[address, address + length)` is fully contained in a GEM
@@ -518,388 +879,33 @@ fn range_contains(base: u64, size: usize, address: u64, length: u64) -> bool {
     address >= base && end <= buffer_end
 }
 
-fn task_base_addr_is_valid(address: u64, dma_range_valid: bool) -> bool {
-    address == 0 || (address <= u32::MAX as u64 && dma_range_valid)
-}
-
-impl FileLike for Card1File {
-    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
-        self.base.statfs_identity()
-    }
-
-    fn validate_write_access(&self) -> StarryResult {
-        self.base.validate_write_access()
-    }
-
-    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        self.base.read(dst)
-    }
-
-    fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        self.base.write(src)
-    }
-
-    fn stat(&self) -> StarryResult<Kstat> {
-        self.base.stat()
-    }
-
-    fn path(&self) -> Cow<'_, str> {
-        self.base.path()
-    }
-
-    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
-        if arg == 0 {
-            return Err(StarryError::BadAddress);
-        }
-        let _operation = self.operation.lock();
-        retry_deferred_gem_destroys();
-        let nr = ioctl_nr(cmd);
-        debug!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
-        if is_driver_ioctl(nr) {
-            let op = RknpuCmd::try_from(nr).map_err(|_| StarryError::NotATty)?;
-            return Ok(self.rknpu_driver_ioctl(current, op, arg)?);
-        }
-
-        if nr > MAX_IOCTL_NR {
-            return Err(StarryError::NotATty);
-        }
-        let mut stack_data = AlignedIoctlData([0u8; STACK_DATA_SIZE]);
-        let in_size = io_size(cmd) as usize;
-        if in_size > stack_data.0.len() {
-            return Err(StarryError::InvalidInput);
-        }
-        copy_from_user(current, &mut stack_data.0[..in_size], arg)?;
-        let mut prime_rollback = None;
-        match nr {
-            DRM_IOCTL_VERSION_NR => VERSION
-                .query(current, &mut stack_data.0)
-                .map_err(StarryError::from)?,
-            // This platform device has no bus ID. Only unique_len is output.
-            DRM_IOCTL_GET_UNIQUE_NR => stack_data.0[..size_of::<usize>()].fill(0),
-            DRM_IOCTL_GEM_FLINK_NR => {
-                drm_gem_flink_ioctl(&mut stack_data.0)?;
-            }
-            DRM_IOCTL_PRIME_HANDLE_TO_FD_NR => {
-                prime_rollback = Some(self.drm_prime_handle_to_fd_ioctl(&mut stack_data.0)?);
-            }
-            DRM_IOCTL_PRIME_FD_TO_HANDLE_NR => {
-                prime_rollback = Some(self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0)?);
-            }
-            _ => return Err(VfsError::NotATty.into()),
-        }
-        // PRIME handlers publish an fd or local GEM handle before this common
-        // copy-back. The guard remains armed until the user-visible result has
-        // been copied successfully, so a bad output pointer cannot commit a
-        // resource that userspace never received.
-        copy_to_user(current, arg, &stack_data.0[..in_size])?;
-        if let Some(rollback) = prime_rollback {
-            rollback.commit();
-        }
-        Ok(0)
-    }
-
-    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
-        let _operation = self.operation.lock();
-        retry_deferred_gem_destroys();
-        let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        Ok(Some(self.exported_gem_buffer(handle)?.gem_mapping()))
-    }
-
-    fn open_flags(&self) -> u32 {
-        self.base.open_flags()
-    }
-
-    fn nonblocking(&self) -> bool {
-        self.base.nonblocking()
-    }
-
-    fn set_nonblocking(&self, nonblocking: bool) -> StarryResult {
-        self.base.set_nonblocking(nonblocking)
-    }
-}
-
-impl Pollable for Card1File {
-    /// The engine is driven synchronously inside `ioctl`, so the fd is always ready.
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-    }
-}
-
-impl Card1File {
-    fn rknpu_driver_ioctl(
-        &self,
-        current: &UserTaskRef,
-        op: RknpuCmd,
-        arg: usize,
-    ) -> VfsResult<usize> {
-        debug!("rknpu_driver_ioctl: op = {:?}", op);
-        match op {
-            RknpuCmd::Submit => {
-                let mut submit_args = RknpuSubmit::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut submit_args), arg)?;
-                let submit_result = self.handle_submit(current, &mut submit_args);
-                copy_to_user(current, arg, bytemuck::bytes_of(&submit_args))?;
-                submit_result?;
-            }
-            RknpuCmd::MemCreate => self.create_or_query_gem(current, arg)?,
-            RknpuCmd::MemMap => {
-                let mut mem_map = RknpuMemMap::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
-                self.global_handle(mem_map.handle)?;
-                mem_map.offset = (mem_map.handle as u64) << PAGE_SHIFT;
-                copy_to_user(current, arg, bytemuck::bytes_of(&mem_map))?;
-            }
-            RknpuCmd::MemDestroy => {
-                let mut mem_destroy = RknpuMemDestroy::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_destroy), arg)?;
-                let global_handle = self.global_handle(mem_destroy.handle)?;
-                rknpu::mem_destroy(global_handle).map_err(map_rknpu_err)?;
-                self.remove_handle(mem_destroy.handle)?;
-            }
-            RknpuCmd::MemSync => {
-                let mut mem_sync = RknpuMemSync::default();
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_sync), arg)?;
-                if !self.find_cpu_range(mem_sync.obj_addr, mem_sync.offset, mem_sync.size) {
-                    return Err(VfsError::InvalidData);
-                }
-                rknpu::mem_sync(&mut mem_sync).map_err(map_rknpu_err)?;
-                copy_to_user(current, arg, bytemuck::bytes_of(&mem_sync))?;
-            }
-            RknpuCmd::Action => {
-                let mut action = RknpuUserAction { flags: 0, value: 0 };
-                copy_from_user(current, bytemuck::bytes_of_mut(&mut action), arg)?;
-                let action_kind = decode_rknpu_action(action.flags)?;
-                action.value = rknpu::action(action_kind).map_err(map_rknpu_err)?;
-                copy_to_user(current, arg, bytemuck::bytes_of(&action))?;
-            }
-        }
-        Ok(0)
-    }
-
-    /// Rockchip's MEM_CREATE also resolves a handle obtained through PRIME.
-    /// Lookup keeps both the exporting owner's quota and the existing mapping.
-    fn create_or_query_gem(&self, current: &UserTaskRef, arg: usize) -> VfsResult<()> {
-        let mut request = RknpuMemCreate::default();
-        copy_from_user(current, bytemuck::bytes_of_mut(&mut request), arg)?;
-        let (info, pending) = if request.handle == 0 {
-            const CACHEABLE: u32 = 1 << 1;
-            const WRITE_COMBINE: u32 = 1 << 2;
-            let memory_type = match request.flags & (CACHEABLE | WRITE_COMBINE) {
-                CACHEABLE => CpuMemoryType::WriteBack,
-                0 | WRITE_COMBINE => CpuMemoryType::NonCacheable,
-                _ => return Err(VfsError::InvalidInput),
-            };
-            let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
-            let quota = rknpu::reserve_gem(&self.owner, size).map_err(map_rknpu_err)?;
-            let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type)?)
-                .map_err(|_| VfsError::NoMemory)?;
-            let info = buffer.info();
-            let rollback = self.install_gem(buffer, &mut request.handle)?;
-            (info, Some(rollback))
-        } else {
-            let handle = self.global_handle(request.handle)?;
-            (rknpu::buffer_info(handle).map_err(map_rknpu_err)?, None)
-        };
-        request.size = info.size as u64;
-        // These buffers are backed by system RAM, without on-chip SRAM.
-        request.sram_size = 0;
-        request.obj_addr = info.obj_addr as u64;
-        request.dma_addr = info.dma_addr;
-        copy_to_user(current, arg, bytemuck::bytes_of(&request))?;
-        if let Some(pending) = pending {
-            pending.commit();
-        }
-        Ok(())
-    }
-
-    fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
-        let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let exported: Arc<dyn FileLike> = self
-            .exported_gem_buffer(data.handle)
-            .map_err(|_| VfsError::NotFound)?;
-        data.fd = add_file_like(exported.clone(), prime_fd_cloexec(data.flags))
-            .map_err(|_| VfsError::NoMemory)?;
-        Ok(GemRollback::new_fd(data.fd, exported))
-    }
-
-    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
-        let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        self.install_gem(buf, &mut req.handle)
-    }
-
-    fn install_gem(&self, buffer: Arc<DmaBufFile>, handle: &mut u32) -> VfsResult<GemRollback<'_>> {
-        let global_handle = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
-        *handle = match self.add_handle(global_handle) {
-            Ok(local) => local,
-            Err(error) => {
-                destroy_gem_or_defer(global_handle);
-                return Err(error);
-            }
-        };
-        Ok(GemRollback::new_handle(self, *handle, global_handle))
-    }
-}
-
-enum GemRollbackAction<'a> {
-    CloseFd {
-        fd: i32,
-        file: Arc<dyn FileLike>,
-    },
-    DestroyGem {
-        file: &'a Card1File,
-        local_handle: u32,
-        global_handle: u32,
-    },
-}
-
-struct GemRollback<'a> {
-    action: GemRollbackAction<'a>,
+struct PendingGem<'a> {
+    file: &'a Card1File,
+    handle: u32,
     committed: bool,
 }
 
-impl<'a> GemRollback<'a> {
-    fn new_fd(fd: i32, file: Arc<dyn FileLike>) -> Self {
-        Self {
-            action: GemRollbackAction::CloseFd { fd, file },
-            committed: false,
-        }
-    }
-
-    fn new_handle(file: &'a Card1File, local_handle: u32, global_handle: u32) -> Self {
-        Self {
-            action: GemRollbackAction::DestroyGem {
-                file,
-                local_handle,
-                global_handle,
-            },
-            committed: false,
-        }
-    }
-
+impl PendingGem<'_> {
     fn commit(mut self) {
+        let _operation = self.file.operation.lock();
+        let mut handles = self.file.handles.lock();
+        let entry = handles
+            .entries
+            .get_mut(&self.handle)
+            .expect("pending GEM lost before copy-out");
+        entry.published = true;
         self.committed = true;
     }
 }
 
-impl Drop for GemRollback<'_> {
+impl Drop for PendingGem<'_> {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        match &self.action {
-            GemRollbackAction::CloseFd { fd, file } => close_exported_fd(*fd, file),
-            GemRollbackAction::DestroyGem {
-                file,
-                local_handle,
-                global_handle,
-            } => match file.remove_handle(*local_handle) {
-                Ok(removed) if removed == *global_handle => destroy_gem_or_defer(*global_handle),
-                Ok(removed) => {
-                    warn!(
-                        "rknpu: GEM rollback handle mismatch: local={local_handle}, \
-                         expected={global_handle}, actual={removed}"
-                    );
-                    destroy_gem_or_defer(removed);
-                    destroy_gem_or_defer(*global_handle);
-                }
-                Err(error) => {
-                    // Keep the global allocation recoverable even if local
-                    // bookkeeping has already been changed unexpectedly.
-                    warn!(
-                        "rknpu: GEM rollback could not remove local handle {local_handle}: \
-                         {error:?}"
-                    );
-                    defer_gem_destroy(*global_handle);
-                }
-            },
-        }
-    }
-}
-
-fn close_exported_fd(fd: i32, expected: &Arc<dyn FileLike>) {
-    let removed = {
-        let table = current_fd_table();
-        let mut table = table.write();
-        let matches = table
-            .get(fd as usize)
-            .is_some_and(|descriptor| Arc::ptr_eq(&descriptor.inner, expected));
-        matches.then(|| table.remove(fd as usize))
-    };
-    // The detached slot carries its `/proc` identity token out of the table
-    // lock, so both halves are released here.
-    if let Some(descriptor) = removed.and_then(|slot| slot.into_descriptor()) {
-        release_locks_on_close(descriptor);
-    } else {
-        // Another thread may have closed or reused the freshly exported fd;
-        // its normal close path then owns the descriptor cleanup.
-        warn!("rknpu: PRIME fd rollback skipped fd {fd} after descriptor changed");
-    }
-}
-
-impl Drop for Card1File {
-    fn drop(&mut self) {
-        let handles = core::mem::take(&mut *self.handles.lock());
-        for global_handle in handles.into_values() {
-            destroy_gem_or_defer(global_handle);
-        }
-    }
-}
-
-fn enqueue_deferred_gem_destroy(pending: &mut Vec<u32>, handle: u32) {
-    if !pending.contains(&handle) {
-        pending.push(handle);
-    }
-}
-
-fn defer_gem_destroy(handle: u32) {
-    enqueue_deferred_gem_destroy(&mut DEFERRED_GEM_DESTROYS.lock(), handle);
-}
-
-fn destroy_gem_or_defer(handle: u32) {
-    match rknpu::mem_destroy(handle) {
-        Ok(()) => {}
-        Err(error @ (rknpu::Error::Busy | rknpu::Error::Quarantined)) => {
-            warn!(
-                "rknpu: GEM destroy for handle {} deferred after {:?}",
-                handle, error
-            );
-            defer_gem_destroy(handle);
-        }
-        Err(error) => {
-            warn!(
-                "rknpu: GEM destroy for handle {} could not be completed: {:?}",
-                handle, error
-            );
-        }
-    }
-}
-
-fn retry_deferred_gem_destroys() {
-    let pending = core::mem::take(&mut *DEFERRED_GEM_DESTROYS.lock());
-    for handle in pending {
-        match rknpu::mem_destroy(handle) {
-            Ok(()) => {}
-            Err(error @ (rknpu::Error::Busy | rknpu::Error::Quarantined)) => {
-                warn!(
-                    "rknpu: deferred GEM destroy for handle {} still unavailable: {:?}",
-                    handle, error
-                );
-                defer_gem_destroy(handle);
-            }
-            Err(error) => {
-                warn!(
-                    "rknpu: deferred GEM destroy for handle {} was discarded: {:?}",
-                    handle, error
-                );
-            }
+        if !self.committed {
+            let removed = {
+                let _operation = self.file.operation.lock();
+                self.file.handles.lock().entries.remove(&self.handle)
+            };
+            debug_assert!(removed.is_some_and(|entry| !entry.published));
         }
     }
 }
@@ -914,18 +920,6 @@ fn map_handle_from_offset(offset: u64) -> Option<u32> {
     }
     let handle = u32::try_from(offset >> PAGE_SHIFT).ok()?;
     (handle != 0).then_some(handle)
-}
-
-fn map_rknpu_err(err: rknpu::Error) -> VfsError {
-    match err {
-        rknpu::Error::NotFound => VfsError::NotFound,
-        rknpu::Error::Busy => VfsError::AlreadyExists,
-        rknpu::Error::TimedOut => VfsError::TimedOut,
-        rknpu::Error::Quarantined => VfsError::Io,
-        rknpu::Error::NoMemory => VfsError::NoMemory,
-        rknpu::Error::InvalidData => VfsError::InvalidData,
-        rknpu::Error::NotSupported => VfsError::OperationNotSupported,
-    }
 }
 
 /// Copies data from user space to a kernel-owned byte slice.
@@ -958,6 +952,9 @@ struct DrmGemFlink {
 
 /// Handles DRM GEM flink ioctl command
 fn drm_gem_flink_ioctl(data: &mut [u8]) -> VfsResult<usize> {
+    if data.len() < mem::size_of::<DrmGemFlink>() {
+        return Err(VfsError::InvalidInput);
+    }
     let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmGemFlink) };
     info!("drm_gem_flink_ioctl called: {:#?}", data);
     Err(VfsError::NotFound)
@@ -975,10 +972,53 @@ struct DrmPrimeHande {
     fd: i32,
 }
 
+/// Resolves a request `(offset, len)` relative to an object token offset.
+///
+/// A zero length selects all remaining bytes from the resolved start to `size`.
+/// Returns `None` on overflow or when the resulting interval exceeds `size`.
+fn decode_mem_sync_flags(flags: u32) -> VfsResult<(bool, bool)> {
+    const TO_DEVICE: u32 = 1 << 0;
+    const FROM_DEVICE: u32 = 1 << 1;
+
+    if flags == 0 || flags & !(TO_DEVICE | FROM_DEVICE) != 0 {
+        return Err(VfsError::InvalidInput);
+    }
+    Ok((flags & TO_DEVICE != 0, flags & FROM_DEVICE != 0))
+}
+
+fn object_range(size: usize, relative: usize, offset: u64, len: u64) -> Option<ByteRange> {
+    let offset = usize::try_from(offset).ok()?;
+    let start = relative.checked_add(offset)?;
+    let remaining = size.checked_sub(start)?;
+    let len = if len == 0 {
+        remaining
+    } else {
+        usize::try_from(len).ok()?
+    };
+    ByteRange::new(start, len, size).ok()
+}
+
 #[cfg(all(test, not(axtest)))]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn completed_submission_with_missing_feedback_is_not_retryable() {
+        assert!(finish_submit(Ok(SubmitFeedback::Written), Ok(())).is_ok());
+        assert!(matches!(
+            finish_submit(Ok(SubmitFeedback::Unavailable), Ok(())),
+            Err(VfsError::Io)
+        ));
+        assert!(matches!(
+            finish_submit(Ok(SubmitFeedback::Written), Err(VfsError::BadAddress)),
+            Err(VfsError::Io)
+        ));
+        assert!(matches!(
+            finish_submit(Err(VfsError::ResourceBusy), Ok(())),
+            Err(VfsError::ResourceBusy)
+        ));
+    }
 
     #[test]
     fn prime_export_honors_cloexec_flag() {
@@ -1050,12 +1090,42 @@ mod tests {
     }
 
     #[test]
-    fn deferred_destroy_queue_keeps_each_handle_once() {
-        let mut pending = Vec::new();
-        enqueue_deferred_gem_destroy(&mut pending, 7);
-        enqueue_deferred_gem_destroy(&mut pending, 7);
-        enqueue_deferred_gem_destroy(&mut pending, 9);
+    fn object_range_resolves_interior_tokens_and_checks_the_requested_tail() {
+        let base = 0x10000;
+        let size = 0x1000;
+        let base_token = ObjectToken::from_abi(base).unwrap();
+        let inside = ObjectToken::from_abi(base + 0x40)
+            .unwrap()
+            .offset_in(base_token, size)
+            .unwrap();
+        let tail = object_range(size, inside, 0x80, 0).unwrap();
+        assert_eq!(tail.offset(), 0xc0);
+        assert_eq!(tail.len(), size - 0xc0);
+        assert!(object_range(size, inside, 0x80, (size - 0xc0 + 1) as u64).is_none());
+        assert!(object_range(size, inside, u64::MAX, 0).is_none());
+        assert!(
+            ObjectToken::from_abi(base + size as u64)
+                .unwrap()
+                .offset_in(base_token, size)
+                .is_none()
+        );
+        assert!(
+            ObjectToken::from_abi(base - 1)
+                .unwrap()
+                .offset_in(base_token, size)
+                .is_none()
+        );
+        assert!(ObjectToken::from_abi(0).is_none());
+        assert!(ObjectToken::from_abi(u64::MAX).is_none());
+    }
 
-        assert_eq!(pending.as_slice(), &[7, 9]);
+    #[test]
+    fn mem_sync_flags_reject_empty_and_unknown_bits() {
+        assert_eq!(decode_mem_sync_flags(0), Err(VfsError::InvalidInput));
+        assert_eq!(decode_mem_sync_flags(1), Ok((true, false)));
+        assert_eq!(decode_mem_sync_flags(2), Ok((false, true)));
+        assert_eq!(decode_mem_sync_flags(3), Ok((true, true)));
+        assert_eq!(decode_mem_sync_flags(4), Err(VfsError::InvalidInput));
+        assert_eq!(decode_mem_sync_flags(1 | 8), Err(VfsError::InvalidInput));
     }
 }

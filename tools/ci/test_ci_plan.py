@@ -71,6 +71,32 @@ def selected_test_cases(command: str) -> set[str]:
     return cases
 
 
+IVSHMEM_BENCHMARK_COMMAND = "cargo xtask benchmark --os axvisor --test ivshmem"
+IVSHMEM_SHELL_BOUNDARIES = (
+    ("prepare start", "prepare_check() {\\n", b"prepare_check() {\n"),
+    ("middle newline", "device=\\n    for", b"device=\n    for"),
+    ("prepare end", "}\\nprepare_check", b"}\nprepare_check"),
+    ("wrapper if", "\\nif [ ! -x", b"\nif [ ! -x"),
+)
+
+
+def ivshmem_shell_byte_violations(source: str) -> list[str]:
+    """Check only detach bytes and selected newline boundaries in shell_cmd."""
+    document = tomllib.loads(source)
+    commands = [
+        step["shell_cmd"].encode("utf-8")
+        for step in document["shell_check_steps"]
+        if "shell_cmd" in step
+    ]
+    violations = []
+    if [command for command in commands if b"\x18" in command] != [b"\x18h"] * 3:
+        violations.append("detach bytes")
+    for label, _, decoded_boundary in IVSHMEM_SHELL_BOUNDARIES:
+        if not any(decoded_boundary in command for command in commands):
+            violations.append(label)
+    return violations
+
+
 class CiPlanTests(unittest.TestCase):
     def test_manual_starry_app_selection_preserves_execution_and_rejects_missing_coverage(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -206,6 +232,22 @@ command = "cargo xtask clippy --all"
     def test_benchmarks_plan_owns_every_benchmark_matrix(self):
         checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
         expected_ids = {check["id"] for check in checks}
+        ivshmem_check = next(
+            check
+            for check in checks
+            if check["id"] == "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
+        )
+        self.assertEqual(
+            ivshmem_check["suite"],
+            [{
+                "kind": "axvisor-board",
+                "board": "orangepi-5-plus",
+                "cases": [
+                    "board-orangepi-5-plus/ivshmem-benchmark",
+                    "board-orangepi-5-plus/ivshmem-latency",
+                ],
+            }],
+        )
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
@@ -217,6 +259,19 @@ command = "cargo xtask clippy --all"
             ci_plan.replace(context, event_name="workflow_dispatch")
         )
         self.assertEqual(manual, plan)
+        for event_name, benchmark_plan in (
+            ("schedule", plan),
+            ("workflow_dispatch", manual),
+        ):
+            with self.subTest(event=event_name):
+                ivshmem_rows = [
+                    row
+                    for row in benchmark_plan["axvisor_performance_matrix"]["include"]
+                    if row["id"]
+                    == "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
+                ]
+                self.assertEqual(len(ivshmem_rows), 1)
+                self.assertEqual(ivshmem_rows[0]["command"], IVSHMEM_BENCHMARK_COMMAND)
 
         self.assertEqual(
             set(plan),
@@ -248,7 +303,7 @@ command = "cargo xtask clippy --all"
             },
             {
                 f"arceos-performance-component-{mode}-orangepi-5-plus": (
-                    f"apps/arceos/component-bench/run.sh board {mode} --raw",
+                    f"cargo xtask benchmark --os arceos --test component-{mode}",
                     "orangepi-5-plus",
                 )
                 for mode in ("load", "call")
@@ -264,6 +319,19 @@ command = "cargo xtask clippy --all"
         rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
+        for row in rows:
+            commands = row["command"].splitlines()
+            systems = (
+                ["linux", "starry"]
+                if row["group"] == ci_plan.STARRY_APPS_BENCHMARK_GROUP
+                else [row["group"].lower()]
+            )
+            test = commands[0].split()[-1]
+            self.assertEqual(
+                commands,
+                [f"cargo xtask benchmark --os {os_name} --test {test}" for os_name in systems],
+                row["id"],
+            )
         self.assertTrue(all(row["performance_report"] for row in rows))
         for row in arceos_rows:
             self.assertEqual(row["group"], "ArceOS")
@@ -294,6 +362,7 @@ command = "cargo xtask clippy --all"
         self.assertTrue(
             all("board" in row["runs_on"] for row in starry_board_rows)
         )
+        self.assertTrue(all("Linux" in row["name"] for row in starry_rows))
         for row in rows:
             self.assertFalse(row["download_xtask_bin_artifact"], row["id"])
             self.assertFalse(row["upload_xtask_bin_artifact"], row["id"])
@@ -321,6 +390,78 @@ command = "cargo xtask clippy --all"
                 ci_plan.replace(context, event_name="pull_request")
             )
 
+    def test_benchmark_commands_require_canonical_invocations_for_each_group(self) -> None:
+        for command in (
+            "bash tests/benchmarks/arceos/runtime-memory/benchmark.sh",
+            "cargo xtask benchmark --os axvisor --test runtime-memory",
+            "echo start\ncargo xtask benchmark --os arceos --test runtime-memory",
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "single canonical `cargo xtask benchmark",
+            ):
+                ci_plan._validate_benchmark_command(
+                    {"group": "ArceOS", "command": command},
+                    "benchmarks.toml:1",
+                )
+
+        linux = "cargo xtask benchmark --os linux --test uvc"
+        starry = "cargo xtask benchmark --os starry --test uvc"
+        for command in (
+            starry,
+            linux,
+            f"{starry}\n{linux}",
+            f"{linux}\n{starry}-rknn",
+            f"{linux}\n{starry} || true",
+        ):
+            with self.subTest(command=command), self.assertRaises(ci_plan.PlanError):
+                ci_plan._validate_benchmark_command(
+                    {"group": ci_plan.STARRY_APPS_BENCHMARK_GROUP, "command": command},
+                    "benchmarks.toml:1",
+                )
+
+    def test_selected_ivshmem_configs_decode_shell_bytes(self):
+        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
+        check = next(
+            check
+            for check in checks
+            if check["id"] == "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem"
+        )
+        registered_cases = check["suite"][0]["cases"]
+        cases = {
+            case.case: case
+            for case in _discover_runtime_cases(
+                ci_plan.WORKSPACE_ROOT / "tests/benchmarks/axvisor",
+                "axvisor",
+            )
+            if case.case in registered_cases
+        }
+        self.assertEqual(set(cases), set(registered_cases))
+
+        for case_name, case in cases.items():
+            with self.subTest(case=case_name):
+                source = case.runtime_config.read_text(encoding="utf-8")
+                self.assertEqual(ivshmem_shell_byte_violations(source), [])
+
+                detach_source = source.replace("\\u0018h", "\\\\u0018h", 1)
+                self.assertNotEqual(detach_source, source)
+                self.assertEqual(
+                    ivshmem_shell_byte_violations(detach_source),
+                    ["detach bytes"],
+                )
+
+                for label, toml_boundary, _ in IVSHMEM_SHELL_BOUNDARIES:
+                    broken_newline = source.replace(
+                        toml_boundary,
+                        toml_boundary.replace("\\", "\\\\"),
+                        1,
+                    )
+                    self.assertNotEqual(broken_newline, source)
+                    self.assertEqual(
+                        ivshmem_shell_byte_violations(broken_newline),
+                        [label],
+                    )
+
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
@@ -342,7 +483,7 @@ command = "cargo xtask clippy --all"
                     selections = ci_plan.resolve_suite_selections(
                         ci_plan.WORKSPACE_ROOT,
                         checks,
-                        [f"apps/arceos/{case}"],
+                        [f"tests/benchmarks/arceos/{case}"],
                     )
                     self.assertIn(
                         check["id"],
@@ -362,7 +503,7 @@ command = "cargo xtask clippy --all"
             ("call-build.toml", ("call",)),
             ("src/call.rs", ("call",)),
         ):
-            path = "apps/arceos/component-bench" + (
+            path = "tests/benchmarks/arceos/component-bench" + (
                 f"/{filename}" if filename else ""
             )
             with self.subTest(path=path):
@@ -380,7 +521,7 @@ command = "cargo xtask clippy --all"
                 )
 
     def test_component_benchmark_path_reaches_main_plan_impact(self) -> None:
-        path = "apps/arceos/component-bench/src/dynamic.rs"
+        path = "tests/benchmarks/arceos/component-bench/src/dynamic.rs"
         impact = analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT,
             [Path(path)],
@@ -437,6 +578,17 @@ command = "cargo xtask clippy --all"
         self.assertTrue(plan["static_required"])
         static_rows = self.assert_unique_ids(plan["static_matrix"]["include"])
         test_rows = self.assert_unique_ids(main_test_rows(plan))
+        self.assertNotIn(
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem",
+            test_rows,
+        )
+        self.assertFalse(
+            any(
+                row["command"] == IVSHMEM_BENCHMARK_COMMAND
+                or selected_test_cases(row["command"]) & {"ivshmem-benchmark", "ivshmem-latency"}
+                for row in test_rows.values()
+            )
+        )
         self.assertNotIn("test_matrix", plan)
         self.assertTrue(static_rows.keys().isdisjoint(test_rows))
         for prefix, group in zip(MAIN_TEST_PREFIXES, MAIN_TEST_GROUPS, strict=True):
@@ -971,9 +1123,20 @@ upload_xtask_bin_artifact = true
     def test_benchmark_changes_run_host_checks_without_measurements_on_pr(self) -> None:
         for path, suite_only in (
             ("tests/benchmarks/arceos/runtime-memory/benchmark.sh", True),
+            ("tests/benchmarks/arceos/scheduler-latency-bench/src/lib.rs", True),
             ("tests/benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
-            ("apps/arceos/component-bench/module/src/rr.rs", True),
-            ("apps/arceos/task-switch/src/convert.rs", False),
+            ("tests/benchmarks/arceos/component-bench/module/src/rr.rs", True),
+            ("tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest/src/convert.rs", True),
+            (
+                "tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/"
+                "board-orangepi-5-plus.toml",
+                True,
+            ),
+            (
+                "tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/"
+                "board-orangepi-5-plus.toml",
+                True,
+            ),
             ("tools/axbuild/src/execution/board.rs", False),
         ):
             with self.subTest(path=path):
@@ -983,6 +1146,10 @@ upload_xtask_bin_artifact = true
                 self.assertTrue(plan["static_required"])
                 rows = self.assert_unique_ids(main_test_rows(plan))
                 self.assertFalse(any(row["performance_report"] for row in rows.values()))
+                self.assertNotIn(
+                    "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem",
+                    rows,
+                )
                 if suite_only:
                     self.assertEqual(set(rows), {"benchmark-host-checks"})
                 host = rows["benchmark-host-checks"]

@@ -50,7 +50,6 @@ pub(super) struct Submission {
 
 pub(super) struct Hctx {
     id: usize,
-    cpu: usize,
     dma: DeviceDma,
     state: Arc<HctxState>,
     thread: RawSpinLock<Option<Box<dyn BlockThread>>>,
@@ -195,7 +194,6 @@ impl Hctx {
         });
         let hctx = Arc::new(Self {
             id: info.id,
-            cpu,
             dma,
             state: Arc::clone(&state),
             thread: RawSpinLock::new_initialized(None),
@@ -260,10 +258,6 @@ impl Hctx {
 
     pub(super) const fn id(&self) -> usize {
         self.id
-    }
-
-    pub(super) const fn cpu(&self) -> usize {
-        self.cpu
     }
 
     /// DMA capability of the queue this context owns.
