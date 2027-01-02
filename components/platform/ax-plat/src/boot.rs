@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::{fmt, marker::PhantomData, num::NonZeroUsize};
 
 #[cfg(feature = "fdt")]
-pub use fdt_parser::Fdt;
+pub use fdt_parser::{FdtError, base::Fdt};
 pub use rdif_image_core::Scanout;
 use trait_ffi::def_extern_trait;
 
@@ -101,7 +101,8 @@ pub trait BootIf {
         None
     }
 
-    /// Returns the platform's validated flattened device tree, if present.
+    /// Returns a borrowed, allocation-free view of the platform's validated
+    /// flattened device tree, if present.
     #[cfg(feature = "fdt")]
     fn get_fdt() -> Option<&'static Fdt<'static>> {
         None

@@ -191,8 +191,8 @@ fn rows(db: &Connection, query: &str, args: impl rusqlite::Params) -> Result<Vec
     let mut values = Vec::new();
     while let Some(row) = cursor.next()? {
         let mut value = json!({});
-        for (i, key) in row.as_ref().column_names().iter().enumerate() {
-            value[*key] = match row.get_ref(i)? {
+        for (i, key) in row.as_ref().column_names().enumerate() {
+            value[key] = match row.get_ref(i)? {
                 ValueRef::Text(v) => json!(std::str::from_utf8(v)?),
                 ValueRef::Real(v) => json!(v),
                 ValueRef::Integer(v) => json!(v),

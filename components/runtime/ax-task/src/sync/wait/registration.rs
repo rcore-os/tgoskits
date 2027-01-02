@@ -188,7 +188,7 @@ impl WaitRegistration {
     }
 }
 
-intrusive_adapter!(Retired = Arc<WaitRegistration>: WaitRegistration {reclaim: LinkedListAtomicLink});
+intrusive_adapter!(Retired = Arc<WaitRegistration>: WaitRegistration { reclaim => LinkedListAtomicLink });
 /// Detached producer references, drained by this scheduler's task worker.
 pub(crate) struct RetiredWaiters(RawSpinLock<Option<LinkedList<Retired>>>);
 

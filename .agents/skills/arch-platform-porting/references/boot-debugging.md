@@ -1096,6 +1096,10 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `someboot::handoff::load_options` 编码受交接协议约束的命令行。`efi-boot::publish`
   持有配置表、LoadOptions 和 LoadFile2 的 EFI 发布操作，宿主测试覆盖其中的设备路径和
   LoadFile2 回调。someboot 的 `handoff/firmware` 编排实际调用、发布和撤销事务。
+  排查 initrd 发布失败时，核对 `boot/efi-boot/src/publish/payload.rs` 是否在同一
+  句柄上成组安装和撤销 Device Path 与 LoadFile2。撤销失败时固件仍可能引用提供者，
+  不能释放其内存。`ResetSystem` 可能返回；若交接失败后复位未生效，应停在复位
+  路径，不得继续交接或调用可能已经退出的启动服务。
 - LoongArch 的 EFI 地址别名、重置和继承入口由 `arch/loongarch64/efi` 管理。
   `arch/loongarch64/efi/handoff.rs` 持有原生 EFI 及继承交接上下文，按
   `efi-handoff` 启用。通用配置表、initramfs 和退出启动服务继续由

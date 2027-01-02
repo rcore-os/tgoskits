@@ -45,7 +45,7 @@ struct IngressCandidate {
     receiver: Option<Weak<UdpReceiver>>,
 }
 
-/// A single protocol call can select at most one UDP socket in smoltcp 0.13.1.
+/// A single protocol call can select at most one UDP socket in smoltcp 0.14.
 /// This slot is scoped to that call, never a retained packet-id lookup table.
 pub(crate) struct UdpIngress {
     candidate: RawSpinLock<IngressCandidate>,

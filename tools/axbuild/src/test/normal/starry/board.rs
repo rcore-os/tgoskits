@@ -325,7 +325,13 @@ impl Starry {
                     && !raw_dtb.starts_with("${")
                     && !Path::new(&raw_dtb).is_absolute()
                 {
-                    config.dtb_file = Some(case_dir.join(raw_dtb).to_string_lossy().into_owned());
+                    // Shared board DTBs live under the workspace's platforms tree.
+                    let base = if Path::new(&raw_dtb).starts_with("platforms") {
+                        self.app.workspace_root()
+                    } else {
+                        case_dir
+                    };
+                    config.dtb_file = Some(base.join(raw_dtb).to_string_lossy().into_owned());
                 }
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),

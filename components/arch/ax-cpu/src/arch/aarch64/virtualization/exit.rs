@@ -72,7 +72,7 @@ impl Exit {
     pub unsafe fn resolve_guest_address(
         &self,
     ) -> Result<crate::virtualization::GuestPhysAddr, GuestAddressError> {
-        use aarch64_cpu::registers::{PAR_EL1, Readable, Writeable};
+        use aarch64_cpu::registers::{PAR_EL1, Read, Write};
         if self.kind != ExitKind::Synchronous || (self.syndrome >> 26) & 63 != 0x24 {
             return Err(GuestAddressError::NotDataAbort);
         }

@@ -17,7 +17,7 @@ use linux_raw_sys::{
 };
 use ringbuf::{
     HeapRb,
-    traits::{Consumer, Observer, Producer},
+    traits::{Observer, Raw},
 };
 
 use super::{File, FileLike, InodeKey, Kstat, StatfsIdentity};
@@ -273,17 +273,6 @@ impl PipeReadiness {
 }
 
 impl PipeState {
-    fn try_empty() -> Result<Self, alloc::collections::TryReserveError> {
-        Ok(Self {
-            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE)?,
-            buffers: VecDeque::new(),
-            readers: 0,
-            writers: 0,
-            reader_generation: 0,
-            writer_generation: 0,
-        })
-    }
-
     fn add_endpoint(&mut self, access: PipeAccess) {
         if access.reads() {
             self.readers += 1;
@@ -567,7 +556,7 @@ impl Pipe {
             if new_size / PIPE_BUF < state.buffers.len() {
                 return Err(StarryError::ResourceBusy);
             }
-            let old_buffer = mem::replace(
+            let mut old_buffer = mem::replace(
                 &mut state.buffer,
                 HeapRb::try_new(new_size).map_err(|_| StarryError::NoMemory)?,
             );
@@ -783,6 +772,19 @@ impl Pipe {
     #[cfg(all(test, axtest))]
     fn write_without_sigpipe_for_test(&self, src: &mut IoSrc) -> StarryResult<usize> {
         self.write_with_broken_pipe_handler(src, || {})
+    }
+}
+
+impl PipeState {
+    fn try_empty() -> Result<Self, ringbuf::CreateError> {
+        Ok(Self {
+            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE)?,
+            buffers: VecDeque::new(),
+            readers: 0,
+            writers: 0,
+            reader_generation: 0,
+            writer_generation: 0,
+        })
     }
 }
 
@@ -1344,7 +1346,7 @@ pub(super) mod tests {
     use linux_raw_sys::general::{
         O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
     };
-    use ringbuf::traits::Consumer;
+    use ringbuf::traits::Raw;
 
     use super::{FileLike, IoEvents, PIPE_BUF, Pipe, PipeState, StarryError};
     use crate::{

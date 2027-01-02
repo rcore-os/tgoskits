@@ -4,7 +4,7 @@
 //! counts. The tick/frequency unit conversions live in [`crate::convert`] so
 //! they can be exercised without reading hardware registers.
 
-use aarch64_cpu::registers::{CNTFRQ_EL0, CNTVCT_EL0, Readable};
+use aarch64_cpu::registers::{CNTFRQ_EL0, CNTVCT_EL0, Read};
 
 use crate::convert;
 

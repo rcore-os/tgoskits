@@ -32,8 +32,6 @@ use uefi_raw::{
 
 use super::{boot_server::UefiBackend, execution::BootExecution};
 
-const TCP4_BINDING_GUID: uefi::Guid = uefi::guid!("00720665-67eb-4a99-baf7-d3c33a1c7cc9");
-const TCP4_GUID: uefi::Guid = uefi::guid!("65530bc7-a359-410f-b010-5aadc7ec2b62");
 const IO_WAIT_POLLS: usize = 3000;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,40 +46,12 @@ pub(super) enum Progress<'a> {
 const TCP4_CONNECTION_FIN: Status = Status(Status::ERROR_BIT | 0x68);
 
 #[derive(Debug)]
-#[unsafe_protocol(TCP4_BINDING_GUID)]
+#[unsafe_protocol(Tcp4Protocol::SERVICE_BINDING_GUID)]
 pub(super) struct TcpBinding(ServiceBindingProtocol);
 
 #[derive(Debug)]
-#[unsafe_protocol(TCP4_GUID)]
+#[unsafe_protocol(Tcp4Protocol::GUID)]
 struct Tcp(Tcp4Protocol);
-
-fn open_protocol<P: uefi::proto::ProtocolPointer>(
-    handle: Handle,
-) -> uefi::Result<ScopedProtocol<P>> {
-    // SAFETY: Every guard is closed before the TCP child is destroyed.
-    unsafe {
-        boot::open_protocol::<P>(
-            OpenProtocolParams {
-                handle,
-                agent: boot::image_handle(),
-                controller: None,
-            },
-            OpenProtocolAttributes::GetProtocol,
-        )
-    }
-}
-
-fn completion_event() -> uefi::Result<Event> {
-    // SAFETY: The event has no callback and is closed after its token completes.
-    unsafe { boot::create_event(EventType::empty(), Tpl::APPLICATION, None, None) }
-}
-
-fn status_token(event: &Event) -> Tcp4CompletionToken {
-    Tcp4CompletionToken {
-        event: event.as_ptr(),
-        status: Status::NOT_READY,
-    }
-}
 
 pub struct Listener {
     binding: ScopedProtocol<TcpBinding>,
@@ -243,7 +213,7 @@ impl Drop for Listener {
                     == Status::NOT_READY
             {
                 crate::logln!("loader_tcp_listen_reset_incomplete");
-                uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::DEVICE_ERROR, None);
+                super::reset_firmware(Status::DEVICE_ERROR);
             }
             drop(tcp);
         }
@@ -258,7 +228,7 @@ impl Drop for Listener {
         };
         if destroy != Status::SUCCESS {
             crate::logln!("loader_tcp_listen_destroy_failed: {destroy:?}");
-            uefi::runtime::reset(uefi::runtime::ResetType::COLD, destroy, None);
+            super::reset_firmware(destroy);
         }
     }
 }
@@ -505,7 +475,7 @@ impl<'a> Connection<'a> {
             // SAFETY: The token remains live until this function returns.
             if unsafe { completion_status(status) } == Status::NOT_READY {
                 crate::logln!("loader_tcp_io_reset_incomplete");
-                uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::DEVICE_ERROR, None);
+                super::reset_firmware(Status::DEVICE_ERROR);
             }
         }
         Err(Status::TIMEOUT.into())
@@ -519,14 +489,14 @@ impl<'a> Connection<'a> {
         let event = completion_event()?;
         let mut packet = RxPacket {
             header: Tcp4ReceiveData {
-                urgent: false.into(),
+                urgent_flag: false.into(),
                 data_length: buf.len() as u32,
                 fragment_count: 1,
                 fragment_table: [],
             },
             fragment: Tcp4FragmentData {
                 fragment_length: buf.len() as u32,
-                fragment_buf: buf.as_mut_ptr(),
+                fragment_buffer: buf.as_mut_ptr().cast(),
             },
         };
         let mut token = Tcp4IoToken {
@@ -562,7 +532,7 @@ impl<'a> Connection<'a> {
             // SAFETY: UEFI TCP Transmit reads the buffer until token completion.
             fragment: Tcp4FragmentData {
                 fragment_length: buf.len() as u32,
-                fragment_buf: buf.as_ptr() as *mut u8,
+                fragment_buffer: buf.as_ptr().cast_mut().cast(),
             },
         };
         let mut token = Tcp4IoToken {
@@ -626,11 +596,7 @@ impl<'a> Connection<'a> {
                 // SAFETY: Configure(NULL) completed Close tokens before this read.
                 if unsafe { completion_status(status) } == Status::NOT_READY {
                     crate::logln!("loader_tcp_close_reset_incomplete");
-                    uefi::runtime::reset(
-                        uefi::runtime::ResetType::COLD,
-                        Status::DEVICE_ERROR,
-                        None,
-                    );
+                    super::reset_firmware(Status::DEVICE_ERROR);
                 }
                 // SAFETY: The token is still live and this is its final status read.
                 let final_status = unsafe { completion_status(status) };
@@ -656,8 +622,36 @@ impl Drop for Connection<'_> {
             unsafe { (self.binding.0.destroy_child)(&mut self.binding.0, self.child.as_ptr()) };
         if destroy != Status::SUCCESS {
             crate::logln!("loader_tcp_connection_destroy_failed: {destroy:?}");
-            uefi::runtime::reset(uefi::runtime::ResetType::COLD, destroy, None);
+            super::reset_firmware(destroy);
         }
+    }
+}
+
+fn open_protocol<P: uefi::proto::ProtocolPointer>(
+    handle: Handle,
+) -> uefi::Result<ScopedProtocol<P>> {
+    // SAFETY: Every guard is closed before the TCP child is destroyed.
+    unsafe {
+        boot::open_protocol::<P>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+}
+
+fn completion_event() -> uefi::Result<Event> {
+    // SAFETY: The event has no callback and is closed after its token completes.
+    unsafe { boot::create_event(EventType::empty(), Tpl::APPLICATION, None, None) }
+}
+
+fn status_token(event: &Event) -> Tcp4CompletionToken {
+    Tcp4CompletionToken {
+        event: event.as_ptr(),
+        status: Status::NOT_READY,
     }
 }
 
@@ -689,7 +683,7 @@ fn abort_tcp(tcp: &mut Tcp, context: &'static str) {
     let reset = unsafe { (tcp.0.configure)(&mut tcp.0, ptr::null()) };
     if reset != Status::SUCCESS {
         crate::logln!("{context}_reset_failed: {reset:?}");
-        uefi::runtime::reset(uefi::runtime::ResetType::COLD, reset, None);
+        super::reset_firmware(reset);
     }
 }
 
