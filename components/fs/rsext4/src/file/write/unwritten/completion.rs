@@ -118,7 +118,10 @@ fn finish_prepared_unwritten<B: BlockIo>(
         inode_num,
         inode,
         Ext4InodeMetadataUpdate::write_access(),
-    )
+    )?;
+    // A leaf committed without the inode would hold a written extent past the
+    // end of the file.
+    fs.inodetable_cache.flush(device, inode_num)
 }
 
 fn restore_prepared_extent_state<B: BlockIo>(

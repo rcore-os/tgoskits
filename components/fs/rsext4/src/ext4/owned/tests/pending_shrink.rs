@@ -35,6 +35,11 @@ const SMALL_JOURNAL_BLOCKS: u32 = 30;
 /// extent write that allocates.
 const LATER_JOURNAL_BLOCKS: u32 = 256;
 
+/// Makes the next device write that covers `sector` fail.
+pub(super) fn fail_sector(sector: u64) {
+    FAILED_SECTOR.with(|failed| failed.set(Some(sector)));
+}
+
 /// Fails the next device write that covers `sector`, once.
 pub(super) fn observe_write(sector: SectorId, count: u32) -> Ext4Result<()> {
     FAILED_SECTOR.with(|failed| {
@@ -192,7 +197,7 @@ fn failed_tail_zeroing() -> (TestMount, InodeNumber, AbsoluteBN, Vec<u8>) {
     )
     .unwrap()
     .unwrap();
-    FAILED_SECTOR.with(|failed| failed.set(Some(retained.raw() * (BLOCK / 512))));
+    fail_sector(retained.raw() * (BLOCK / 512));
     assert_eq!(
         mount
             .truncate_inode(number, KEPT as u64)
@@ -524,7 +529,7 @@ fn assert_power_loss_keeps(mount: &mut TestMount, number: InodeNumber, original:
 
 /// Mounts a copy of what has reached the device, as after a power loss: the
 /// journal replays what was committed, and nothing else survives.
-fn power_loss(mount: &mut TestMount) -> TestMount {
+pub(super) fn power_loss(mount: &mut TestMount) -> TestMount {
     let blocks = DEVICE_BYTES as u64 / BLOCK;
     let mut bytes = alloc::vec![0; (blocks * BLOCK) as usize];
     mount

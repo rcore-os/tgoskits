@@ -58,14 +58,20 @@ impl PreparedUnwrittenWrite {
                     )?;
                 } else {
                     for offset in 0..run_blocks {
+                        let block = physical.checked_add(offset)?;
                         write_inode_block_data(
                             device,
                             fs,
-                            physical.checked_add(offset)?,
+                            block,
                             u64::from(lbn + offset),
                             write,
                             true,
                         )?;
+                        // The conversion joins the running transaction, and
+                        // any commit may make it durable without writing the
+                        // data cache back. On the device now, the data is
+                        // covered by the flush before that commit's record.
+                        fs.datablock_cache.flush(device, block)?;
                     }
                 }
                 lbn += run_blocks;

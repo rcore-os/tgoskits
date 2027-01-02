@@ -9,6 +9,7 @@ mod collect_verification;
 mod convert;
 #[cfg(verus_only)]
 mod coverage;
+mod credits;
 mod insert;
 #[cfg(verus_only)]
 mod merge_verification;
@@ -28,6 +29,7 @@ mod verification_witnesses;
 
 #[cfg(verus_only)]
 pub(crate) use convert::SplitMode;
+pub(crate) use credits::extent_split_transaction_credits;
 pub use node::ExtentNode;
 pub use parse::{ExtentBlockMapping, ExtentRun};
 pub use root::ExtentTree;
