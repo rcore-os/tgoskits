@@ -46,6 +46,8 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
 | `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序和第三方锁适配检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask app qemu`、`app board`、`app check` | 按 OS 和目标发现、准备、运行应用 | [应用与测试](./test_infra) |
+| `cargo xtask ci check` | 校验产品目录、自动路由与运行环境 | 本节 |
 | `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
 | **性能基准** | | |
 | `cargo xtask benchmark` | 统一选择并执行 ArceOS、AxVisor、StarryOS 与 Linux 性能基准 | [基准验证](../ci/testing/benchmarks) |
@@ -69,7 +71,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 
 ### 3.1 标准测试
 
-对 `tools/ci/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
+按包内 `[[package.metadata.axbuild.std_test_profiles]]` 声明执行宿主测试。无参数时运行全部已准入的包和组合；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
 
 ```bash
 cargo xtask test

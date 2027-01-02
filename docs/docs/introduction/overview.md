@@ -74,7 +74,7 @@ TGOSKits 的边界不是单一操作系统发行版，而是系统软件组件�
 
 | 命令入口               | 功能                                              | 典型用法                                  |
 | ---------------------- | ------------------------------------------------- | ----------------------------------------- |
-| `cargo xtask test`   | 主机端标准库单元测试（`std_crates.csv` 白名单） | `cargo xtask test`                      |
+| `cargo xtask test`   | 主机端标准库单元测试（Cargo 包内显式准入） | `cargo xtask test`                      |
 | `cargo xtask clippy` | Clippy 静态检查（支持全量、指定包和增量模式）     | `cargo xtask clippy --since origin/dev` |
 | `cargo arceos`       | ArceOS 配置、构建与运行                           | `cargo arceos defconfig qemu-riscv64`   |
 | `cargo starry`       | Starry 配置、构建、运行与测试                   | `cargo starry defconfig qemu-aarch64`   |

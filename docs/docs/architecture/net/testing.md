@@ -144,7 +144,7 @@ queue runtime 与统计还有专门覆盖：protocol generation 测试验证同�
 直接填充 TX DMA buffer，以及提交选项跨 FIFO 重试的保留。检查 frame 内容时也核对
 buffer 地址，避免一次额外复制仍通过相同内容断言。`rd-net` 测试检查 replacement
 分配和 `SubmitError` 返回原 token；RTL8125 测试检查 checksum descriptor 编码及约束。
-`rdif-eth` 的能力组合测试与这两 crate 的完整 host tests 已加入 `tools/ci/std_crates.csv`。
+`rdif-eth` 的能力组合测试与这两 crate 的完整 host tests 已通过包内 `std_test_profiles` 准入。
 
 `rx_allocation_failure_recovers_without_disabling_tx` 让该设备的 DMA allocator 暂时失败，
 检查丢包重投、RX/TX 恢复、drop 计数、replacement 数量上限及上限后的 token 复用。
