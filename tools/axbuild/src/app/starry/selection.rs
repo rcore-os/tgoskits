@@ -9,7 +9,7 @@ use anyhow::{Context, ensure};
 use super::{
     ArgsAppBoard, ArgsAppQemu, StarryAppKind,
     discovery::{
-        bind_legacy_override, case_directory, catalog, parse_qemu_run, resolve_case_relative_path,
+        bind_legacy_override, case_directory, discover, parse_qemu_run, resolve_case_relative_path,
         validate_case_name,
     },
     preparation::HOST_PREBUILD,
@@ -17,7 +17,7 @@ use super::{
 use crate::{app::catalog::AppEntry, context::DEFAULT_STARRY_ARCH};
 
 pub(crate) fn print_apps(workspace: &Path, kind: Option<StarryAppKind>) -> anyhow::Result<()> {
-    let entries = catalog(workspace)?;
+    let entries = discover(workspace, true)?;
     let ignored_benchmarks = read_legacy_benchmark_ignore(workspace)?;
     let mut apps = BTreeMap::<_, (bool, bool, bool)>::new();
     for entry in &entries {
@@ -49,7 +49,12 @@ pub(super) fn select_qemu(workspace: &Path, args: &ArgsAppQemu) -> anyhow::Resul
         args.all ^ args.test_case.is_some(),
         "`starry app qemu` requires exactly one of --all or -t/--test-case"
     );
-    let entries = catalog(workspace)?;
+    let entries = discover(
+        workspace,
+        args.test_case
+            .as_deref()
+            .is_some_and(|id| id.starts_with("benchmark/")),
+    )?;
     let arch = args.arch.as_deref().unwrap_or(DEFAULT_STARRY_ARCH);
     if args.all {
         ensure!(
@@ -125,7 +130,7 @@ pub(super) fn select_qemu(workspace: &Path, args: &ArgsAppQemu) -> anyhow::Resul
 
 pub(super) fn select_board(workspace: &Path, args: &ArgsAppBoard) -> anyhow::Result<AppEntry> {
     let id = validate_case_name(&args.test_case)?;
-    let mut entries = catalog(workspace)?
+    let mut entries = discover(workspace, id.starts_with("benchmark/"))?
         .into_iter()
         .filter(|entry| entry.env == "board")
         .collect::<Vec<_>>();

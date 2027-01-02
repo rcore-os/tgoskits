@@ -48,17 +48,24 @@ struct Tree<'a> {
 }
 
 pub(crate) fn catalog(root: &Path) -> anyhow::Result<Vec<AppEntry>> {
+    discover(root, false)
+}
+
+pub(super) fn discover(root: &Path, include_benchmarks: bool) -> anyhow::Result<Vec<AppEntry>> {
     let workspace = root
         .canonicalize()
         .with_context(|| format!("cannot resolve Starry workspace {}", root.display()))?;
     ensure!(
         workspace.join("apps/starry").is_dir()
-            || workspace.join("tests/benchmarks/starry").is_dir(),
+            || (include_benchmarks && workspace.join("tests/benchmarks/starry").is_dir()),
         "missing Starry apps directory `{}`",
         workspace.join("apps/starry").display()
     );
     let mut entries = Vec::new();
     for (relative, benchmark) in [("apps/starry", false), ("tests/benchmarks/starry", true)] {
+        if benchmark && !include_benchmarks {
+            continue;
+        }
         let root = workspace.join(relative);
         if !root.exists() && !root.is_symlink() {
             continue;
