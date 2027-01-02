@@ -188,6 +188,39 @@ pub(crate) fn plan_legacy_inode_range_removal<B: BlockIo>(
     // must abort before any pointer or bitmap is changed.
     let ownership = collect_legacy_inode_ownership(filesystem, device, inode_number, inode)?;
     let allocated_blocks = allocated_blocks(&ownership)?;
+    let mut plan = plan_range(filesystem, device, inode_number, inode, removal)?;
+    plan.remaining_allocated_blocks = allocated_blocks
+        .checked_sub(blocks_to_free(&plan)?)
+        .ok_or_else(|| Ext4Error::corrupted().with_operation("indirect:truncate_accounting"))?;
+    Ok(plan)
+}
+
+/// Whether the inode maps a block, or keeps an empty pointer block, at or
+/// beyond `first_logical`. Reads only the pointer blocks whose range reaches
+/// past it.
+pub(crate) fn legacy_inode_maps_past<B: BlockIo>(
+    filesystem: &Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    inode_number: InodeNumber,
+    inode: &Ext4Inode,
+    first_logical: u64,
+) -> Ext4Result<bool> {
+    if inode.uses_extents() {
+        return Err(Ext4Error::unsupported().with_operation("indirect:truncate_format"));
+    }
+    let removal = LogicalRemovalRange::new(first_logical, u64::MAX)?;
+    let plan = plan_range(filesystem, device, inode_number, inode, removal)?;
+    Ok(plan.has_removals())
+}
+
+/// Plans a removal without the ownership pass and its block count.
+fn plan_range<B: BlockIo>(
+    filesystem: &Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    inode_number: InodeNumber,
+    inode: &Ext4Inode,
+    removal: LogicalRemovalRange,
+) -> Ext4Result<LegacyTruncatePlan> {
     let mut plan = LegacyTruncatePlan {
         updated_inode_pointers: inode.i_block,
         pointer_edits: Vec::new(),
@@ -199,9 +232,6 @@ pub(crate) fn plan_legacy_inode_range_removal<B: BlockIo>(
     plan_direct_blocks(inode, removal, &mut plan);
     LegacyTruncatePlanner::new(filesystem, device, inode_number, removal, &mut plan)?
         .plan_indirect_roots()?;
-    plan.remaining_allocated_blocks = allocated_blocks
-        .checked_sub(blocks_to_free(&plan)?)
-        .ok_or_else(|| Ext4Error::corrupted().with_operation("indirect:truncate_accounting"))?;
     Ok(plan)
 }
 

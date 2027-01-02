@@ -518,3 +518,7 @@ required-features = ["host-image-tests"]
 [[test]]
 name = "filesystem_growth"
 required-features = ["host-image-tests"]
+
+[[test]]
+name = "truncate_same_size"
+required-features = ["host-image-tests"]
