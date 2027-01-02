@@ -11,6 +11,11 @@ pub trait CpuTopologyIf {
     /// AArch64 MPIDRs, or x86 APIC IDs.
     fn resolve_cpu_index(hardware_id: usize) -> Option<usize>;
 
+    /// Maps a dense logical CPU index to its firmware or hardware CPU ID.
+    ///
+    /// Returns `None` before topology publication or for an invalid index.
+    fn hardware_cpu_id(cpu_index: usize) -> Option<usize>;
+
     /// Returns the boot-time compute capacity of a logical CPU in `0..=1024`.
     ///
     /// The strongest CPU has capacity 1024 when complete firmware data

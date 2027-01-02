@@ -85,6 +85,10 @@ impl CpuTopologyIf for VirtBoard {
         (hardware_id == 0).then_some(0)
     }
 
+    fn hardware_cpu_id(cpu_index: usize) -> Option<usize> {
+        (cpu_index == 0).then_some(0)
+    }
+
     fn cpu_capacity(cpu_index: usize) -> Option<u16> {
         (cpu_index == 0).then_some(1024)
     }
