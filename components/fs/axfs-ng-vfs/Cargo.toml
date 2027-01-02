@@ -30,3 +30,8 @@ ax-sync = { workspace = true, default-features = false, features = ["context", "
 name = "std"
 path = "tests/std.rs"
 required-features = ["host-test"]
+
+[[test]]
+name = "erased_mutex_seq"
+path = "tests/erased_mutex_seq.rs"
+required-features = ["host-test"]

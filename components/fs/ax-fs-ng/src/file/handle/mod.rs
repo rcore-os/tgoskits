@@ -400,6 +400,11 @@ impl Seek for &File {
             let new_pos = match pos {
                 SeekFrom::Start(pos) => pos,
                 SeekFrom::End(off) => {
+                    // Sequential files (seq_file) reject SEEK_END with EINVAL;
+                    // a failed lseek must not alter the current offset.
+                    if self.io_flags().contains(NodeFlags::NO_SEEK_END) {
+                        return Err(ax_io::Error::InvalidInput);
+                    }
                     let size = self.inner.len().map_err(vfs_error_to_io_error)?;
                     size.checked_add_signed(off)
                         .ok_or(ax_io::Error::InvalidInput)?
@@ -1197,6 +1202,210 @@ mod tests {
             ));
             // A leaked writer lease would keep this inode out of new executors.
             assert!(crate::file::ExecutableFile::acquire(location).is_ok());
+        }
+
+        struct SeqFixture {
+            location: Location,
+            version: Arc<core::sync::atomic::AtomicUsize>,
+        }
+
+        impl SeqFixture {
+            fn new(name: &str, prefix: &'static str) -> Self {
+                let version = Arc::new(core::sync::atomic::AtomicUsize::new(1));
+                let version_clone = version.clone();
+                let filesystem =
+                    SimpleFs::new_with(crate::filesystem_domain(), name.into(), 0, move |fs| {
+                        let mut entries = DirSchema::new();
+                        let v = version_clone.clone();
+                        entries.add(
+                            "seq",
+                            SpecialFsFile::new_regular_with_perm(
+                                fs.clone(),
+                                axfs_ng_vfs::tree::SeqObject::new(move || {
+                                    let n = v.load(core::sync::atomic::Ordering::Relaxed);
+                                    Ok(format!("{prefix}{n}\n"))
+                                }),
+                                NodePermission::from_bits_truncate(0o444),
+                            ),
+                        );
+                        SimpleDir::new_maker(fs, Arc::new(entries))
+                    });
+                let location =
+                    Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                        .lookup_no_follow("seq")
+                        .unwrap();
+                Self { location, version }
+            }
+
+            fn set_version(&self, value: usize) {
+                self.version
+                    .store(value, core::sync::atomic::Ordering::Relaxed);
+            }
+
+            fn open_read(&self) -> File {
+                OpenOptions::new()
+                    .read(true)
+                    .open_loc(self.location.clone())
+                    .unwrap()
+                    .into_file()
+                    .unwrap()
+            }
+        }
+
+        #[test]
+        fn seq_object_seek_end_rejected_and_side_effect_free() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fixture = SeqFixture::new("seq-seek-test", "content-v");
+            let file = fixture.open_read();
+            assert!(file.io_flags().contains(NodeFlags::NO_SEEK_END));
+            assert!(!file.io_flags().contains(NodeFlags::STREAM));
+
+            // Read a few bytes to advance position.
+            let mut buf = [0u8; 4];
+            assert_eq!(file.read(&mut buf[..]).unwrap(), 4);
+            assert_eq!(file.position(), Some(4));
+
+            // SEEK_END must fail with InvalidInput without altering position.
+            let mut f = &file;
+            let result = f.seek(ax_io::SeekFrom::End(0));
+            assert!(
+                matches!(result, Err(ax_io::Error::InvalidInput)),
+                "expected InvalidInput, got {:?}",
+                result
+            );
+            assert_eq!(file.position(), Some(4));
+
+            let result = (&file).seek(ax_io::SeekFrom::End(-1));
+            assert!(matches!(result, Err(ax_io::Error::InvalidInput)));
+            assert_eq!(file.position(), Some(4));
+
+            // Read after the failed SEEK_END continues from the cached content.
+            let mut rest = [0u8; 32];
+            let n = file.read(&mut rest[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&rest[..n]).unwrap(), "ent-v1\n");
+        }
+
+        #[test]
+        fn seq_object_chunked_read_and_rewind_refreshes_content() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fixture = SeqFixture::new("seq-chunked-test", "line-v");
+            let file = fixture.open_read();
+
+            // Chunked read: 3 bytes at a time until EOF.
+            let mut collected = Vec::new();
+            let mut chunk = [0u8; 3];
+            loop {
+                let n = file.read(&mut chunk[..]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(core::str::from_utf8(&collected).unwrap(), "line-v1\n");
+
+            // Update the content source and rewind via Start(0).
+            fixture.set_version(2);
+            assert_eq!((&file).seek(ax_io::SeekFrom::Start(0)).unwrap(), 0);
+
+            let mut buf = [0u8; 64];
+            let n = file.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+
+            // SeekFrom::Current negative back to 0 also refreshes content.
+            fixture.set_version(3);
+            let mut tmp = [0u8; 4];
+            let _ = file.read(&mut tmp[..]).unwrap();
+            let cur_pos = file.position().unwrap();
+            assert_eq!(
+                (&file)
+                    .seek(ax_io::SeekFrom::Current(-(cur_pos as i64)))
+                    .unwrap(),
+                0
+            );
+            let n = file.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v3\n");
+        }
+
+        #[test]
+        fn seq_object_independent_opens_have_isolated_caches() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fixture = SeqFixture::new("seq-open-isolation-test", "line-v");
+
+            // Open file1 and read only the first 5 bytes of "line-v1\n",
+            // leaving the read mid-buffer at offset 5.
+            let file1 = fixture.open_read();
+            let mut buf = [0u8; 64];
+            let n = file1.read(&mut buf[..5]).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-");
+            assert_eq!(file1.position(), Some(5));
+
+            // Change the counter so a fresh open sees "line-v2\n".
+            fixture.set_version(2);
+
+            // file2 is an independent open with its own empty cache.
+            let file2 = Arc::new(fixture.open_read());
+            let n = (&*file2).read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+
+            // file1's cached buffer is independent: continuing from offset 5
+            // must yield the remaining bytes of the original "line-v1\n",
+            // proving file2's offset-0 read did not clobber file1's cache.
+            let n = file1.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "v1\n");
+
+            // Rewind file1 to 0; it should refresh and get "line-v2\n".
+            let _ = (&file1).seek(ax_io::SeekFrom::Start(0)).unwrap();
+            let n = file1.read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+
+            // Duplicate (Arc clone) of file2 shares position and cache.
+            let file2_dup = Arc::clone(&file2);
+            let _ = (&*file2_dup).seek(ax_io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(file2.position(), Some(0));
+            let n = (&*file2_dup).read(&mut buf[..]).unwrap();
+            assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), "line-v2\n");
+            assert_eq!(file2.position(), Some(8));
+        }
+
+        #[test]
+        fn normal_regular_file_supports_seek_end() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = Arc::new(PerOpenState::new());
+            {
+                let mut contents = state.contents.lock().unwrap();
+                contents.extend_from_slice(b"hello world");
+            }
+            let location = PerOpenTestFile::new(state).into_location();
+            let file = OpenOptions::new()
+                .read(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+            assert!(!file.io_flags().contains(NodeFlags::NO_SEEK_END));
+
+            // SEEK_END(0) must succeed for a normal regular file.
+            let pos = (&file).seek(ax_io::SeekFrom::End(0)).unwrap();
+            assert_eq!(pos, 11);
+
+            // SEEK_END(-5) must also succeed.
+            let pos = (&file).seek(ax_io::SeekFrom::End(-5)).unwrap();
+            assert_eq!(pos, 6);
+
+            // Read from position 6 should give "world".
+            let mut buf = [0u8; 5];
+            let n = file.read(&mut buf[..]).unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(&buf, b"world");
         }
     }
 

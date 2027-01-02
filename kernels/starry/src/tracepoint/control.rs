@@ -1,4 +1,4 @@
-use ax_tracepoint::{TraceFilterFile, TracePoint, TracePointEnableFile};
+use ax_tracepoint::{TraceFilterFile, TracePoint, TracePointEnableFile, TracePointIdFile};
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use crate::{
@@ -53,6 +53,38 @@ impl DirectRwFsFileOps for EventEnableObj {
 
         self.ext_tp.update(|ext_tp| self.file.write(ext_tp, value));
         Ok(buf.len())
+    }
+}
+
+/// File representing the `id` attribute of a tracepoint event.
+///
+/// Linux exposes `events/<sys>/<event>/id` via `ftrace_event_id_fops`
+/// (`.llseek = default_llseek` on an `i_size == 0` tracefs inode) rather than
+/// `seq_file`, so `lseek(..., SEEK_END)` succeeds against `st_size == 0`.
+pub struct EventIdObj {
+    file: TracePointIdFile<KernelTraceAux>,
+}
+
+impl EventIdObj {
+    /// Create a new `EventIdObj` instance.
+    pub fn new(tp: &'static TracePoint<KernelTraceAux>) -> Self {
+        Self {
+            file: TracePointIdFile::new(tp),
+        }
+    }
+}
+
+impl DirectRwFsFileOps for EventIdObj {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let id_value = self.file.read();
+        let bytes = id_value.as_bytes();
+        let offset = offset as usize;
+        if offset >= bytes.len() {
+            return Ok(0);
+        }
+        let len = buf.len().min(bytes.len() - offset);
+        buf[..len].copy_from_slice(&bytes[offset..offset + len]);
+        Ok(len)
     }
 }
 

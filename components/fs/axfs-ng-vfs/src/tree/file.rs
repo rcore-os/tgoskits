@@ -438,6 +438,16 @@ pub struct SeqObject {
 }
 
 impl DirectRwFsFileOps for SeqObject {
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE | NodeFlags::NO_SEEK_END
+    }
+
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(access
+            .contains(OpenAccess::READ)
+            .then(|| Self::from_ops(self.ops.clone())))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let mut cache = self.content_cache.lock();
         if cache.is_none() || offset == 0 {
@@ -462,9 +472,15 @@ impl SeqObject {
     /// need a separate trait for `SeqObject` in the future when we want to support
     /// more features like iterating content.
     pub fn new(ops: impl SimpleFileOps) -> Self {
+        Self::from_ops(Arc::new(ops))
+    }
+
+    /// Single construction point so every published `SeqObject` (inode-owned or
+    /// per-open) initializes its dynamic mutex before publication.
+    fn from_ops(ops: Arc<dyn SimpleFileOps>) -> Self {
         Self {
+            ops,
             content_cache: Mutex::new_initialized(None),
-            ops: Arc::new(ops),
         }
     }
 }
