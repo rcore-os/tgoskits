@@ -20,6 +20,10 @@ mod semaphore;
 pub(crate) mod wait;
 pub use semaphore::{Semaphore, SemaphoreError};
 pub use wait::WaitOrder;
+#[cfg(feature = "fault-injection")]
+pub(crate) use wait_queue::consume_wake_delivery_fault;
+#[cfg(feature = "fault-injection")]
+pub use wait_queue::fail_next_wake_deliveries;
 
 #[cfg(feature = "fault-injection")]
 pub use crate::thread::current::park::fail_next_park_timer_registration;

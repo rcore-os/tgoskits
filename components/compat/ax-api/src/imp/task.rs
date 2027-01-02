@@ -192,7 +192,21 @@ cfg_task! {
     ///
     /// Returns the number of waiters successfully woken.
     pub fn ax_wait_queue_wake(wq: &AxWaitQueueHandle, count: u32) -> usize {
-        ax_runtime::task::sync::wake_from(count, || wq.0.notify_one_outcome(), ax_yield_now)
+        if count == u32::MAX {
+            // Wake-all adopts the broadcast boundary: the selection scope is
+            // fixed at call start, so a woken task that re-enters the queue
+            // can neither be counted twice nor prolong the call (the
+            // pop(None) livelock surface). A requeued-unavailable waiter
+            // stays queued for a later wake or its own deadline.
+            let boundary = wq.0.broadcast_frontier();
+            ax_runtime::task::sync::wake_from(
+                count,
+                || wq.0.notify_one_bounded(Some(boundary)),
+                ax_yield_now,
+            )
+        } else {
+            ax_runtime::task::sync::wake_from(count, || wq.0.notify_one_outcome(), ax_yield_now)
+        }
     }
 
     fn task_result<T>(

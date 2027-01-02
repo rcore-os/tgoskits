@@ -11,6 +11,10 @@ impl TaskSystem {
         previous: Option<CpuId>,
         intent: WakeIntent,
     ) -> Option<CpuId> {
+        #[cfg(feature = "fault-injection")]
+        if crate::sync::consume_wake_delivery_fault() {
+            return None;
+        }
         match wake_target_selection(&sched.affinity.affinity) {
             WakeTargetSelection::Pinned(target) => {
                 return self

@@ -143,70 +143,46 @@ impl IrqWaitNode {
             || (state >> REGISTRATION_PHASE_BITS) == 0
     }
 
-    /// Recovers from a corrupted state word instead of trapping.
-    ///
-    /// The claim is force-released to `Detached(generation)`: the token then
-    /// sees its generation detached and aborts its park, and the next
-    /// registration consumes the cell's coalesced pending notification, so no
-    /// wake is lost.
-    fn stomp_defend(&self, site: &str, observed: u64, generation: u64) {
-        log::warn!(
-            "irq-wait: corrupted registration state site={} observed={:#x} node={:#x} gen={}",
-            site,
-            observed,
-            self as *const Self as usize,
-            generation
-        );
-        self.state.store(
-            registration_state(generation.max(1), RegistrationPhase::Detached),
-            Ordering::Release,
-        );
-    }
-
     fn cancel(&self, generation: u64) {
-        // A failed release claim is recovered from defensively rather than
-        // asserted on: the state word can be corrupted by an unrelated writer.
-        if let Err(observed) = self.state.compare_exchange(
+        // A CAS mismatch only proves the expected word is gone: a newer
+        // generation owns the registration, a notifier holds the claim, or
+        // the word carries a value no legal write path produces. This token
+        // must not rewrite any of those, so the mismatch is observed and the
+        // word is left alone.
+        let _ = self.state.compare_exchange(
             registration_state(generation, RegistrationPhase::Attached),
             registration_state(generation, RegistrationPhase::Detached),
             Ordering::Release,
             Ordering::Acquire,
-        ) {
-            self.stomp_defend("cancel", observed, generation);
-        }
+        );
     }
 
-    /// Claims the notification generation, or refuses a stomp-residual state.
+    /// Claims the notification generation, or observes it unclaimable.
     ///
-    /// Returns `None` when the state word carries a value no legitimate write
-    /// path can produce (generation 0, phase bits `3`, or a claim this module
-    /// never took). The caller must then route the notification to the cell's
-    /// pending sentinel instead of touching the wake payload: a stomp-residual
-    /// may cover the wake handle too (the {1,N} residual pair spans both
-    /// fields of the node chunk).
+    /// Returns `None` without writing when the observed word cannot be
+    /// claimed: it carries a value no legitimate write path can produce
+    /// (generation 0, phase bits `3`), the claim is already held (phase
+    /// `Notifying`), or the word changed under the CAS. The caller routes the
+    /// notification to the cell's pending sentinel instead of touching the
+    /// wake payload: a residual may cover the wake handle too.
     fn begin_notification(&self) -> Option<u64> {
         let state = self.state.load(Ordering::Acquire);
         let generation = registration_generation(state);
         if Self::state_is_stomp_residual(state) {
-            self.stomp_defend("begin", state, generation);
             return None;
         }
         if registration_phase(state) != RegistrationPhase::Attached {
-            self.stomp_defend("begin-phase", state, generation);
             return None;
         }
-        match self.state.compare_exchange(
-            state,
-            registration_state(generation, RegistrationPhase::Notifying),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => Some(generation),
-            Err(observed) => {
-                self.stomp_defend("begin-cas", observed, generation);
-                None
-            }
-        }
+        self.state
+            .compare_exchange(
+                state,
+                registration_state(generation, RegistrationPhase::Notifying),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| generation)
     }
 
     /// Releases the notification claim as the notifier's final node access.
@@ -217,21 +193,17 @@ impl IrqWaitNode {
     /// same contract: a waiter that observes `Detached` for its generation
     /// may reuse the registration and its wake payload because no notifier
     /// touches them afterwards.
-    /// Releases the notification claim, defending a stomped state word.
     ///
-    /// The in-flight CAS failure is a corruption signature -- generation 0 is
-    /// impossible after `reserve()` -- so the release claim is force-released
-    /// (defensive-to-pending) and the token aborts its park instead of
-    /// asserting.
+    /// A CAS mismatch only proves the expected word is gone; the release is
+    /// left to whichever generation or phase now owns the word, because an
+    /// old claim must not rewrite a newer registration.
     fn finish_notification(&self, generation: u64) {
-        if let Err(observed) = self.state.compare_exchange(
+        let _ = self.state.compare_exchange(
             registration_state(generation, RegistrationPhase::Notifying),
             registration_state(generation, RegistrationPhase::Detached),
             Ordering::Release,
             Ordering::Acquire,
-        ) {
-            self.stomp_defend("finish", observed, generation);
-        }
+        );
     }
 
     fn is_attached(&self, generation: u64) -> bool {
