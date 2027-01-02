@@ -28,19 +28,20 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{
     FilesystemId, InodeId, InodeIdentityToken, InodeLifecycleObserver, Location, LocationBinding,
-    NodeType, RemovedEntry, WeakObserverRegistry,
+    NodeType, RemovedEntry, RenamedEntry, WeakObserverRegistry,
 };
 use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,
-        IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
-        IN_ONLYDIR, IN_Q_OVERFLOW, IN_UNMOUNT,
+        IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
+        IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE,
+        IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_ONESHOT, IN_ONLYDIR, IN_Q_OVERFLOW,
+        IN_UNMOUNT,
     },
     ioctl::FIONREAD,
 };
@@ -149,6 +150,17 @@ struct Watch {
     excl_unlink: bool,
 }
 
+/// Distinguishes Linux `fsnotify_file()` (path-based file I/O events that
+/// apply `IN_EXCL_UNLINK` filtering on unlinked dentries) from
+/// `fsnotify_dentry()` / `fsnotify_change()` (dentry metadata and truncate
+/// events whose `fsnotify_data_path()` is `NULL`, so `IN_EXCL_UNLINK` does not
+/// filter them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotEventSource {
+    FileIo,
+    DentryChange,
+}
+
 /// Consistent event snapshot derived from a single `Location::position()` read.
 struct LocationSnapshot {
     inode: InodeKey,
@@ -177,6 +189,7 @@ enum WatchDispatch {
     Event {
         wd: i32,
         mask: u32,
+        cookie: u32,
         name: Option<Arc<str>>,
         retire_oneshot: bool,
     },
@@ -197,10 +210,25 @@ struct CommitOutcome<const N: usize> {
 struct QueuedEvent {
     wd: i32,
     mask: u32,
+    cookie: u32,
     name: Option<Arc<str>>,
 }
 
+fn normalized_event_name(name: Option<&str>) -> Option<&str> {
+    name.filter(|s| !s.is_empty())
+}
+
 impl QueuedEvent {
+    fn can_merge_with(&self, wd: i32, mask: u32, name: Option<&str>) -> bool {
+        // Match Linux event_compare() / inotify_merge(): only compare the
+        // unread tail by wd, full mask, and filename content, excluding
+        // IN_IGNORED and ignoring cookie.
+        self.mask & IN_IGNORED == 0
+            && self.wd == wd
+            && self.mask == mask
+            && normalized_event_name(self.name.as_deref()) == normalized_event_name(name)
+    }
+
     fn name_len(&self) -> usize {
         event_name_len(self.name.as_deref())
     }
@@ -215,7 +243,7 @@ impl QueuedEvent {
         debug_assert_eq!(out.len(), total_len);
         out[0..4].copy_from_slice(&self.wd.to_ne_bytes());
         out[4..8].copy_from_slice(&self.mask.to_ne_bytes());
-        out[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.cookie.to_ne_bytes());
         out[12..16].copy_from_slice(&(name_len as u32).to_ne_bytes());
         if let Some(name) = self.name.as_deref().filter(|s| !s.is_empty()) {
             let bytes = name.as_bytes();
@@ -281,6 +309,17 @@ impl InodeLifecycleObserver for InotifyLifecycleObserver {
 
 static INOTIFY_INSTANCES: LazyLock<WeakObserverRegistry<Inotify>> =
     LazyLock::new(WeakObserverRegistry::new);
+
+static NEXT_RENAME_COOKIE: AtomicU32 = AtomicU32::new(1);
+
+fn next_rename_cookie() -> u32 {
+    loop {
+        let cookie = NEXT_RENAME_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if cookie != 0 {
+            return cookie;
+        }
+    }
+}
 
 static LIFECYCLE_OBSERVER: LazyLock<Arc<InotifyLifecycleObserver>> = LazyLock::new(|| {
     let observer = Arc::new(InotifyLifecycleObserver);
@@ -498,13 +537,25 @@ impl Inotify {
                 WatchDispatch::Event {
                     wd,
                     mask,
+                    cookie,
                     name,
                     retire_oneshot,
                 } => {
-                    evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, name);
+                    if !state.watches.contains_key(&wd) {
+                        // Release skipped event's Arc<str> outside the IRQ-save spinlock.
+                        evicted[idx][0] = Some(QueuedEvent {
+                            wd,
+                            mask,
+                            cookie,
+                            name,
+                        });
+                        continue;
+                    }
+                    evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, cookie, name);
                     woke = true;
                     if retire_oneshot && let Some(watch) = state.remove_watch(wd) {
-                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        evicted[idx][1] =
+                            Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
                         retired[idx] = Some(watch);
                     }
                 }
@@ -518,9 +569,10 @@ impl Inotify {
                         if emit_delete_self {
                             // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
                             evicted[idx][0] =
-                                Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
+                                Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, 0, None);
                         }
-                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        evicted[idx][1] =
+                            Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
                         retired[idx] = Some(watch);
                         woke = true;
                     }
@@ -538,10 +590,11 @@ impl Inotify {
         state: &InotifyState,
         inode: InodeKey,
         event_mask: u32,
+        cookie: u32,
         name: Option<&Arc<str>>,
         disconnected: bool,
     ) -> Option<WatchDispatch> {
-        if event_mask == 0 {
+        if event_mask & IN_ALL_EVENTS == 0 {
             return None;
         }
         let (wd, watch) = state.watch_by_inode(inode)?;
@@ -554,13 +607,21 @@ impl Inotify {
         Some(WatchDispatch::Event {
             wd,
             mask: event_mask,
+            cookie,
             name: name.cloned(),
             retire_oneshot: watch.oneshot,
         })
     }
 
-    fn notify_snapshot(&self, snapshot: &LocationSnapshot, exact_mask: u32, parent_mask: u32) {
-        let disconnected = snapshot.binding == LocationBinding::Disconnected;
+    fn notify_snapshot(
+        &self,
+        snapshot: &LocationSnapshot,
+        exact_mask: u32,
+        parent_mask: u32,
+        source: SnapshotEventSource,
+    ) {
+        let filter_unlinked = source == SnapshotEventSource::FileIo
+            && snapshot.binding == LocationBinding::Disconnected;
         // Root / Anonymous entries have no parent watch target; Indeterminate
         // bindings must neither pretend to be linked nor fabricate a parent event.
         let allow_parent = matches!(
@@ -579,8 +640,9 @@ impl Inotify {
                                 state,
                                 *parent_inode,
                                 parent_mask,
+                                0,
                                 Some(name),
-                                disconnected,
+                                filter_unlinked,
                             )
                         })
                         .flatten()
@@ -588,9 +650,21 @@ impl Inotify {
             } else {
                 None
             };
-            let self_dispatch =
-                Self::match_watch_event(state, snapshot.inode, exact_mask, None, disconnected);
+            let self_dispatch = Self::match_watch_event(
+                state,
+                snapshot.inode,
+                exact_mask,
+                0,
+                None,
+                filter_unlinked,
+            );
             [parent_dispatch, self_dispatch]
+        });
+    }
+
+    fn notify_exact_event(&self, inode: InodeKey, mask: u32) {
+        self.dispatch_and_wake(|state| {
+            [Self::match_watch_event(state, inode, mask, 0, None, false)]
         });
     }
 
@@ -600,9 +674,119 @@ impl Inotify {
                 state,
                 parent,
                 mask,
+                0,
                 Some(name),
                 false,
             )]
+        });
+    }
+
+    fn notify_rename_entry(&self, renamed: &RenamedEntry, cookie1: u32, cookie2: u32) {
+        let fs_id = renamed.filesystem;
+        let old_parent = InodeKey::new(fs_id, renamed.old_parent.get());
+        let new_parent = InodeKey::new(fs_id, renamed.new_parent.get());
+        let source = InodeKey::new(fs_id, renamed.source_inode.get());
+        let source_dir_mask = if renamed.source_type == NodeType::Directory {
+            IN_ISDIR
+        } else {
+            0
+        };
+
+        self.dispatch_and_wake(|state| {
+            if renamed.exchange {
+                let Some(target) = &renamed.target else {
+                    return [None, None, None, None, None, None];
+                };
+                let target_inode = InodeKey::new(target.filesystem, target.inode.get());
+                let target_dir_mask = if target.node_type == NodeType::Directory {
+                    IN_ISDIR
+                } else {
+                    0
+                };
+                // Match Linux fs/namei.c RENAME_EXCHANGE ordering: emit each
+                // direction's IN_MOVED_FROM -> IN_MOVED_TO -> IN_MOVE_SELF
+                // (without IN_ISDIR on IN_MOVE_SELF).
+                [
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    Self::match_watch_event(state, source, IN_MOVE_SELF, 0, None, false),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_FROM | target_dir_mask,
+                        cookie2,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_TO | target_dir_mask,
+                        cookie2,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(state, target_inode, IN_MOVE_SELF, 0, None, false),
+                ]
+            } else {
+                let target_attrib = renamed.target.as_ref().and_then(|target| {
+                    let target_inode = InodeKey::new(target.filesystem, target.inode.get());
+                    let target_dir_mask = if target.node_type == NodeType::Directory {
+                        IN_ISDIR
+                    } else {
+                        0
+                    };
+                    // Linux fsnotify_move() invokes fsnotify_link_count(target) for
+                    // overwritten files and directories; terminal IN_DELETE_SELF /
+                    // IN_IGNORED retirement is driven by InodeLifecycleObserver when
+                    // the final reference drops.
+                    Self::match_watch_event(
+                        state,
+                        target_inode,
+                        IN_ATTRIB | target_dir_mask,
+                        0,
+                        None,
+                        false,
+                    )
+                });
+                [
+                    Self::match_watch_event(
+                        state,
+                        old_parent,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.old_name),
+                        false,
+                    ),
+                    Self::match_watch_event(
+                        state,
+                        new_parent,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(&renamed.new_name),
+                        false,
+                    ),
+                    target_attrib,
+                    // Linux fsnotify_move emits IN_MOVE_SELF without IN_ISDIR.
+                    Self::match_watch_event(state, source, IN_MOVE_SELF, 0, None, false),
+                    None,
+                    None,
+                ]
+            }
         });
     }
 
@@ -621,15 +805,31 @@ impl Inotify {
         queue: &mut VecDeque<QueuedEvent>,
         wd: i32,
         mask: u32,
+        cookie: u32,
         name: Option<Arc<str>>,
     ) -> Option<QueuedEvent> {
+        let incoming = QueuedEvent {
+            wd,
+            mask,
+            cookie,
+            name,
+        };
+        // Match Linux inotify_merge() / event_compare(): coalesce consecutive
+        // identical events into the unread queue tail before capacity eviction,
+        // returning the discarded incoming record so the caller drops any
+        // Arc<str> outside the IRQ-save spinlock via `evicted`.
+        if queue.back().is_some_and(|tail| {
+            tail.can_merge_with(incoming.wd, incoming.mask, incoming.name.as_deref())
+        }) {
+            return Some(incoming);
+        }
         let evicted = if queue.len() >= MAX_QUEUED_EVENTS {
             queue.pop_front()
         } else {
             None
         };
         debug_assert!(queue.len() < queue.capacity());
-        queue.push_back(QueuedEvent { wd, mask, name });
+        queue.push_back(incoming);
         evicted
     }
 
@@ -783,23 +983,59 @@ fn live_inotify_instances() -> Vec<Arc<Inotify>> {
     INOTIFY_INSTANCES.snapshot()
 }
 
-fn notify_location(loc: &Location, event: u32) {
+fn notify_location_mask(
+    loc: &Location,
+    base_mask: u32,
+    include_is_dir: bool,
+    source: SnapshotEventSource,
+) {
     let instances = live_inotify_instances();
     if instances.is_empty() {
         return;
     }
+    let mask = base_mask
+        | if include_is_dir && loc.is_dir() {
+            IN_ISDIR
+        } else {
+            0
+        };
     let snapshot = LocationSnapshot::from_location(loc);
     for inotify in instances {
-        inotify.notify_snapshot(&snapshot, event, event);
+        inotify.notify_snapshot(&snapshot, mask, mask, source);
     }
 }
 
+/// Dispatches an `IN_MODIFY` notification for file I/O writes (`fsnotify_file`).
 pub fn notify_modify_location(loc: &Location) {
-    notify_location(loc, IN_MODIFY);
+    notify_location_mask(loc, IN_MODIFY, false, SnapshotEventSource::FileIo);
 }
 
+/// Dispatches an `IN_MODIFY` notification for `truncate` / `ftruncate`
+/// (`do_truncate` -> `notify_change` -> `fsnotify_change` -> `fsnotify_dentry`).
+pub fn notify_truncate_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, false, SnapshotEventSource::DentryChange);
+}
+
+/// Dispatches an `IN_MODIFY` notification preserving `IN_ISDIR` for directory
+/// mtime updates (`fsnotify_change`).
+pub fn notify_modify_kind_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, true, SnapshotEventSource::DentryChange);
+}
+
+/// Dispatches an `IN_ATTRIB` notification for metadata changes (`chmod`,
+/// `chown`, or `utimensat` via `fsnotify_change`).
+pub fn notify_attrib_location(loc: &Location) {
+    notify_location_mask(loc, IN_ATTRIB, true, SnapshotEventSource::DentryChange);
+}
+
+/// Dispatches an `IN_ACCESS` notification for atime-only updates (`fsnotify_change`).
+pub fn notify_access_location(loc: &Location) {
+    notify_location_mask(loc, IN_ACCESS, true, SnapshotEventSource::DentryChange);
+}
+
+/// Dispatches an `IN_CLOSE_WRITE` notification for writable handle close (`fsnotify_file`).
 pub fn notify_close_write_location(loc: &Location) {
-    notify_location(loc, IN_CLOSE_WRITE);
+    notify_location_mask(loc, IN_CLOSE_WRITE, false, SnapshotEventSource::FileIo);
 }
 
 /// Dispatches an `IN_CREATE` notification to watches on `loc`'s parent directory.
@@ -811,7 +1047,23 @@ pub fn notify_create_location(loc: &Location, is_dir: bool) {
     let snapshot = LocationSnapshot::from_location(loc);
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     for inotify in instances {
-        inotify.notify_snapshot(&snapshot, 0, mask);
+        inotify.notify_snapshot(&snapshot, 0, mask, SnapshotEventSource::DentryChange);
+    }
+}
+
+/// Dispatches `IN_ATTRIB` to watches on an unlinked non-directory inode before
+/// its final reference is released (matching Linux `fsnotify_link_count`).
+pub fn notify_unlink_attrib(removed: &RemovedEntry) {
+    if removed.node_type == NodeType::Directory {
+        return;
+    }
+    let instances = live_inotify_instances();
+    if instances.is_empty() {
+        return;
+    }
+    let inode = InodeKey::new(removed.filesystem, removed.inode.get());
+    for inotify in instances {
+        inotify.notify_exact_event(inode, IN_ATTRIB);
     }
 }
 
@@ -837,6 +1089,30 @@ pub fn notify_parent_delete(removed: &RemovedEntry) {
         };
     for inotify in instances {
         inotify.notify_parent_event(parent, mask, &removed.name);
+    }
+}
+
+/// Dispatches `IN_MOVED_FROM`, `IN_MOVED_TO`, `IN_MOVE_SELF`, and replacement
+/// `IN_ATTRIB` notifications for a completed rename or exchange.
+///
+/// Terminal `IN_DELETE_SELF` / `IN_IGNORED` retirement for an overwritten
+/// target is driven by `InodeLifecycleObserver` when its last reference drops.
+pub fn notify_rename(renamed: &RenamedEntry) {
+    if renamed.no_op {
+        return;
+    }
+    let instances = live_inotify_instances();
+    if instances.is_empty() {
+        return;
+    }
+    let cookie1 = next_rename_cookie();
+    let cookie2 = if renamed.exchange {
+        next_rename_cookie()
+    } else {
+        0
+    };
+    for inotify in instances {
+        inotify.notify_rename_entry(renamed, cookie1, cookie2);
     }
 }
 
@@ -1014,7 +1290,7 @@ mod tests {
             parent: None,
             binding: LocationBinding::Linked,
         };
-        inotify.notify_snapshot(&snap_b, IN_MODIFY, IN_MODIFY);
+        inotify.notify_snapshot(&snap_b, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
         assert_eq!(
             decode_events(&inotify),
             vec![(wd_b_once, IN_MODIFY, None), (wd_b_once, IN_IGNORED, None)]
@@ -1082,8 +1358,13 @@ mod tests {
                 parent: Some((parent, Arc::from("target.txt"))),
                 binding: LocationBinding::Linked,
             };
-            inotify.notify_snapshot(&linked, IN_MODIFY, IN_MODIFY);
-            inotify.notify_snapshot(&linked, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+            inotify.notify_snapshot(&linked, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+            inotify.notify_snapshot(
+                &linked,
+                IN_CLOSE_WRITE,
+                IN_CLOSE_WRITE,
+                SnapshotEventSource::FileIo,
+            );
 
             assert_eq!(
                 decode_events(&inotify),
@@ -1110,7 +1391,7 @@ mod tests {
                     parent: Some((parent, Arc::from("ignored.txt"))),
                     binding: unbound,
                 };
-                inotify.notify_snapshot(&snap, IN_MODIFY, IN_MODIFY);
+                inotify.notify_snapshot(&snap, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
                 assert_eq!(decode_events(&inotify), vec![(wd_child, IN_MODIFY, None)]);
             }
         }
@@ -1135,7 +1416,7 @@ mod tests {
             parent: Some((parent, Arc::from("uncertain.txt"))),
             binding: LocationBinding::Indeterminate,
         };
-        inotify.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
+        inotify.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
 
         let events = decode_events(&inotify);
         assert_eq!(events, vec![(wd_child, IN_MODIFY, None)]);
@@ -1153,13 +1434,13 @@ mod tests {
         let inotify_excl = Inotify::new().unwrap();
         let inotify_incl = Inotify::new().unwrap();
         let excl_opts = ValidatedWatchMask::parse_bits(
-            IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
+            IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
         )
         .unwrap()
         .into_request()
         .unwrap()
         .options;
-        let incl_opts = ValidatedWatchMask::parse_bits(IN_MODIFY | IN_CLOSE_WRITE)
+        let incl_opts = ValidatedWatchMask::parse_bits(IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE)
             .unwrap()
             .into_request()
             .unwrap()
@@ -1174,13 +1455,56 @@ mod tests {
             parent: Some((parent, Arc::from("unlinked.txt"))),
             binding: LocationBinding::Disconnected,
         };
-        inotify_excl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
-        inotify_excl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        // File I/O events (write, close-write) honor IN_EXCL_UNLINK when disconnected.
+        inotify_excl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_CLOSE_WRITE,
+            IN_CLOSE_WRITE,
+            SnapshotEventSource::FileIo,
+        );
         assert!(decode_events(&inotify_excl).is_empty());
         assert_ne!(wd_parent_excl, wd_child_excl);
 
-        inotify_incl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
-        inotify_incl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        // Dentry metadata / truncate changes (fsnotify_change -> fsnotify_dentry)
+        // are not filtered by IN_EXCL_UNLINK even on disconnected entries.
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_ATTRIB,
+            IN_ATTRIB,
+            SnapshotEventSource::DentryChange,
+        );
+        inotify_excl.notify_snapshot(
+            &snapshot,
+            IN_MODIFY,
+            IN_MODIFY,
+            SnapshotEventSource::DentryChange,
+        );
+        assert_eq!(
+            decode_events(&inotify_excl),
+            vec![
+                (
+                    wd_parent_excl,
+                    IN_ATTRIB,
+                    Some(alloc::string::String::from("unlinked.txt"))
+                ),
+                (wd_child_excl, IN_ATTRIB, None),
+                (
+                    wd_parent_excl,
+                    IN_MODIFY,
+                    Some(alloc::string::String::from("unlinked.txt"))
+                ),
+                (wd_child_excl, IN_MODIFY, None),
+            ]
+        );
+
+        inotify_incl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify_incl.notify_snapshot(
+            &snapshot,
+            IN_CLOSE_WRITE,
+            IN_CLOSE_WRITE,
+            SnapshotEventSource::FileIo,
+        );
         assert_eq!(
             decode_events(&inotify_incl),
             vec![
@@ -1293,9 +1617,9 @@ mod tests {
             parent: Some((parent, Arc::from("event.txt"))),
             binding: LocationBinding::Linked,
         };
-        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
-        inotify.notify_snapshot(&snapshot, 0, IN_CLOSE_WRITE);
-        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY, SnapshotEventSource::FileIo);
+        inotify.notify_snapshot(&snapshot, 0, IN_CLOSE_WRITE, SnapshotEventSource::FileIo);
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY, SnapshotEventSource::FileIo);
 
         // Event size is 16 + aligned(len("event.txt") + 1) = 32 bytes.
         // Buffer smaller than one full record returns EINVAL without popping it.
@@ -1548,7 +1872,7 @@ mod tests {
                     binding: LocationBinding::Linked,
                 };
                 t1_barrier.wait();
-                t1_inotify.notify_snapshot(&snap, IN_MODIFY, 0);
+                t1_inotify.notify_snapshot(&snap, IN_MODIFY, 0, SnapshotEventSource::FileIo);
             });
 
             let t2_inotify = inotify.clone();
@@ -1616,7 +1940,7 @@ mod tests {
         };
 
         // Warm up queue capacity outside the allocation audit.
-        inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+        inotify.notify_snapshot(&snap, 0, IN_MODIFY, SnapshotEventSource::FileIo);
         assert_eq!(
             decode_events(&inotify),
             vec![(
@@ -1627,7 +1951,7 @@ mod tests {
         );
 
         let allocs = crate::host_alloc::audit_allocations(|| {
-            inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+            inotify.notify_snapshot(&snap, 0, IN_MODIFY, SnapshotEventSource::FileIo);
         });
         assert_eq!(
             allocs, 0,
@@ -1641,5 +1965,395 @@ mod tests {
                 Some(alloc::string::String::from("steady.txt"))
             )]
         );
+    }
+
+    fn decode_events_with_cookies(
+        inotify: &Inotify,
+    ) -> Vec<(i32, u32, u32, Option<alloc::string::String>)> {
+        let mut state = inotify.state.lock_irqsave();
+        state
+            .queue
+            .drain(..)
+            .map(|event| {
+                let record_len = event.record_len();
+                let mut raw = vec![0xaa_u8; record_len];
+                event.write_encoded(&mut raw);
+                let wd = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
+                let mask = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                let cookie = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+                let len = u32::from_ne_bytes(raw[12..16].try_into().unwrap()) as usize;
+                assert_eq!(INOTIFY_EVENT_SIZE + len, record_len);
+                let name = if len == 0 {
+                    None
+                } else {
+                    let bytes = &raw[16..16 + len];
+                    let nul = bytes.iter().position(|&b| b == 0).unwrap();
+                    assert!(bytes[nul..].iter().all(|&b| b == 0));
+                    Some(alloc::string::String::from_utf8(bytes[..nul].to_vec()).unwrap())
+                };
+                (wd, mask, cookie, name)
+            })
+            .collect()
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn rename_overwrite_emits_attrib_without_premature_retirement_and_honors_oneshot() {
+        use axfs_ng_vfs::ReplacedEntry;
+
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir_inode = InodeId::new(100);
+        let src_inode = InodeId::new(101);
+        let dst_inode = InodeId::new(102);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_dir = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dir_inode.get()),
+                None,
+                parse_opts(IN_MOVED_FROM | IN_MOVED_TO | IN_ONESHOT),
+            )
+            .unwrap();
+        let wd_dst = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dst_inode.get()),
+                None,
+                parse_opts(IN_ATTRIB | IN_DELETE_SELF),
+            )
+            .unwrap();
+        let wd_src = inotify
+            .add_watch(
+                InodeKey::new(fs_id, src_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+
+        let renamed = RenamedEntry {
+            filesystem: fs_id,
+            old_parent: dir_inode,
+            old_name: Arc::from("src.txt"),
+            new_parent: dir_inode,
+            new_name: Arc::from("dst.txt"),
+            source_inode: src_inode,
+            source_type: NodeType::RegularFile,
+            target: Some(ReplacedEntry {
+                filesystem: fs_id,
+                inode: dst_inode,
+                node_type: NodeType::RegularFile,
+            }),
+            no_op: false,
+            exchange: false,
+        };
+        inotify.notify_rename_entry(&renamed, 77, 0);
+
+        // Same-dir rename with IN_ONESHOT fires IN_MOVED_FROM + IN_IGNORED once
+        // without emitting IN_MOVED_TO to the already-retired watch. The replaced
+        // target receives IN_ATTRIB and stays watched until lifecycle retirement.
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    77,
+                    Some(alloc::string::String::from("src.txt"))
+                ),
+                (wd_dir, IN_IGNORED, 0, None),
+                (wd_dst, IN_ATTRIB, 0, None),
+                (wd_src, IN_MOVE_SELF, 0, None),
+            ]
+        );
+        assert_index_bijection(&inotify);
+        assert!(inotify.state.lock_irqsave().watches.contains_key(&wd_dst));
+
+        inotify.retire_inode_watches(InodeKey::new(fs_id, dst_inode.get()));
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (wd_dst, IN_DELETE_SELF, 0, None),
+                (wd_dst, IN_IGNORED, 0, None),
+            ]
+        );
+        assert_index_bijection(&inotify);
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn steady_state_rename_notification_performs_zero_heap_allocations() {
+        use axfs_ng_vfs::ReplacedEntry;
+
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir_inode = InodeId::new(110);
+        let src_inode = InodeId::new(111);
+        let dst_inode = InodeId::new(112);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_dir = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dir_inode.get()),
+                None,
+                parse_opts(IN_MOVED_FROM | IN_MOVED_TO),
+            )
+            .unwrap();
+        let wd_src = inotify
+            .add_watch(
+                InodeKey::new(fs_id, src_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+        let wd_dst = inotify
+            .add_watch(
+                InodeKey::new(fs_id, dst_inode.get()),
+                None,
+                parse_opts(IN_MOVE_SELF),
+            )
+            .unwrap();
+
+        let exchange = RenamedEntry {
+            filesystem: fs_id,
+            old_parent: dir_inode,
+            old_name: Arc::from("a.txt"),
+            new_parent: dir_inode,
+            new_name: Arc::from("b.txt"),
+            source_inode: src_inode,
+            source_type: NodeType::RegularFile,
+            target: Some(ReplacedEntry {
+                filesystem: fs_id,
+                inode: dst_inode,
+                node_type: NodeType::RegularFile,
+            }),
+            no_op: false,
+            exchange: true,
+        };
+
+        // Warm up queue capacity outside the allocation audit.
+        inotify.notify_rename_entry(&exchange, 11, 22);
+        assert_eq!(decode_events_with_cookies(&inotify).len(), 6);
+
+        let allocs = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_rename_entry(&exchange, 33, 44);
+        });
+        assert_eq!(
+            allocs, 0,
+            "steady-state notify_rename_entry must not allocate under IRQ-save lock"
+        );
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    33,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (
+                    wd_dir,
+                    IN_MOVED_TO,
+                    33,
+                    Some(alloc::string::String::from("b.txt"))
+                ),
+                (wd_src, IN_MOVE_SELF, 0, None),
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    44,
+                    Some(alloc::string::String::from("b.txt"))
+                ),
+                (
+                    wd_dir,
+                    IN_MOVED_TO,
+                    44,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (wd_dst, IN_MOVE_SELF, 0, None),
+            ]
+        );
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn tail_coalescing_matches_linux_and_preserves_oneshot_and_ignored() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir = InodeKey::new(fs_id, 120);
+        let file = InodeKey::new(fs_id, 121);
+
+        let inotify = Inotify::new().unwrap();
+        let wd_file = inotify
+            .add_watch(file, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+        let wd_dir = inotify
+            .add_watch(dir, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+
+        // Consecutive identical unnamed events coalesce into one record; draining
+        // allows the next identical event to be queued again.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(decode_events(&inotify), vec![(wd_file, IN_ATTRIB, None)]);
+
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(decode_events(&inotify), vec![(wd_file, IN_ATTRIB, None)]);
+
+        // Intervening different mask prevents coalescing (only unread tail is compared).
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_MODIFY);
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_file, IN_ATTRIB, None),
+                (wd_file, IN_MODIFY, None),
+                (wd_file, IN_ATTRIB, None),
+            ]
+        );
+
+        // Full mask (including IN_ISDIR) must match.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify.notify_exact_event(file, IN_ATTRIB | IN_ISDIR);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_file, IN_ATTRIB, None),
+                (wd_file, IN_ATTRIB | IN_ISDIR, None),
+            ]
+        );
+
+        // Named events coalesce only when consecutive names match; non-tail duplicates stay.
+        let name_a: Arc<str> = Arc::from("a.txt");
+        let name_b: Arc<str> = Arc::from("b.txt");
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_b);
+        inotify.notify_parent_event(dir, IN_ATTRIB, &name_a);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("a.txt"))),
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("b.txt"))),
+                (wd_dir, IN_ATTRIB, Some(alloc::string::String::from("a.txt"))),
+            ]
+        );
+
+        // Cookie is ignored during tail comparison, while IN_IGNORED never coalesces.
+        {
+            let mut state = inotify.state.lock_irqsave();
+            state.queue.reserve(4);
+            assert!(
+                Inotify::push_event(
+                    &mut state.queue,
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    11,
+                    Some(name_a.clone())
+                )
+                .is_none()
+            );
+            let merged = Inotify::push_event(
+                &mut state.queue,
+                wd_dir,
+                IN_MOVED_FROM,
+                22,
+                Some(name_a.clone()),
+            );
+            assert!(merged.is_some());
+            assert!(Inotify::push_event(&mut state.queue, wd_dir, IN_IGNORED, 0, None).is_none());
+            assert!(Inotify::push_event(&mut state.queue, wd_dir, IN_IGNORED, 0, None).is_none());
+        }
+        assert_eq!(
+            decode_events_with_cookies(&inotify),
+            vec![
+                (
+                    wd_dir,
+                    IN_MOVED_FROM,
+                    11,
+                    Some(alloc::string::String::from("a.txt"))
+                ),
+                (wd_dir, IN_IGNORED, 0, None),
+                (wd_dir, IN_IGNORED, 0, None),
+            ]
+        );
+
+        // A coalesced event on an IN_ONESHOT watch still retires the watch and queues IN_IGNORED.
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        inotify
+            .add_watch(file, None, parse_opts(IN_ATTRIB | IN_ONESHOT))
+            .unwrap();
+        inotify.notify_exact_event(file, IN_ATTRIB);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![(wd_file, IN_ATTRIB, None), (wd_file, IN_IGNORED, None)]
+        );
+        assert!(!inotify.state.lock_irqsave().watches.contains_key(&wd_file));
+        assert_index_bijection(&inotify);
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn full_queue_duplicate_coalesces_without_evicting_head_or_allocating() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let dir = InodeKey::new(fs_id, 130);
+
+        let inotify = Inotify::new().unwrap();
+        let wd = inotify
+            .add_watch(dir, None, parse_opts(IN_ATTRIB | IN_MODIFY))
+            .unwrap();
+
+        let head_name: Arc<str> = Arc::from("head-sentinel");
+        let mid_a: Arc<str> = Arc::from("mid-a");
+        let mid_b: Arc<str> = Arc::from("mid-b");
+        let tail_name: Arc<str> = Arc::from("tail-dup");
+        let overflow_name: Arc<str> = Arc::from("after-full");
+
+        inotify.notify_parent_event(dir, IN_ATTRIB, &head_name);
+        for i in 1..(MAX_QUEUED_EVENTS - 1) {
+            let name = if i % 2 == 0 { &mid_a } else { &mid_b };
+            inotify.notify_parent_event(dir, IN_MODIFY, name);
+        }
+        inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+
+        assert_eq!(inotify.state.lock_irqsave().queue.len(), MAX_QUEUED_EVENTS);
+
+        // Duplicate matching the unread tail must coalesce before eviction and
+        // perform zero heap allocations under the IRQ-save spinlock.
+        let allocs = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+            inotify.notify_parent_event(dir, IN_ATTRIB, &tail_name);
+        });
+        assert_eq!(
+            allocs, 0,
+            "coalescing duplicate on a full queue must not allocate"
+        );
+        {
+            let state = inotify.state.lock_irqsave();
+            assert_eq!(state.queue.len(), MAX_QUEUED_EVENTS);
+            let front = state.queue.front().unwrap();
+            assert_eq!(front.wd, wd);
+            assert_eq!(front.mask, IN_ATTRIB);
+            assert_eq!(front.name.as_deref(), Some("head-sentinel"));
+            let back = state.queue.back().unwrap();
+            assert_eq!(back.wd, wd);
+            assert_eq!(back.mask, IN_ATTRIB);
+            assert_eq!(back.name.as_deref(), Some("tail-dup"));
+        }
+
+        // A distinct event on a full queue still evicts the head and appends at the tail.
+        let allocs_evict = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_parent_event(dir, IN_ATTRIB, &overflow_name);
+        });
+        assert_eq!(allocs_evict, 0);
+        {
+            let state = inotify.state.lock_irqsave();
+            assert_eq!(state.queue.len(), MAX_QUEUED_EVENTS);
+            let front = state.queue.front().unwrap();
+            assert_eq!(front.name.as_deref(), Some("mid-b"));
+            let back = state.queue.back().unwrap();
+            assert_eq!(back.name.as_deref(), Some("after-full"));
+        }
     }
 }

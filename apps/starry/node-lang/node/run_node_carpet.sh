@@ -39,15 +39,35 @@ export NODE_CARPET_WATCHDOG_MS
 NODE_CARPET_NET_TIMEOUT_MS="${NODE_CARPET_NET_TIMEOUT_MS:-30000}"
 export NODE_CARPET_NET_TIMEOUT_MS
 
+# Multi-process / watch-reload / cluster checks spawn multiple V8 instances
+# inside a TCG-emulated Starry guest. Measured on non-KVM QEMU 11.1.1 x86_64:
+#   - child_process/multi-fork-concurrent: ~50 s
+#   - cli/--watch-reload: ~51 s
+#   - cluster/fork-http: >60 s (timed out under the earlier 30 s * 2 = 60 s cap)
+# Give the on-target suite a 120 s base budget (240 s for 2x multi-process
+# checks, matching the 300 s NODE_CARPET_WATCHDOG_MS margin above while staying
+# well below the 6000 s outer TOML timeout). Native host runs keep 25 s.
+NODE_PROCESS_WATCH_TIMEOUT_MS="${NODE_PROCESS_WATCH_TIMEOUT_MS:-120000}"
+export NODE_PROCESS_WATCH_TIMEOUT_MS
+
 echo "NODELANG node $("$NODE" -p 'process.versions.node' 2>/dev/null) v8 $("$NODE" -p 'process.versions.v8' 2>/dev/null)"
 
 "$NODE" /usr/bin/node-carpet.js
 js_rc=$?
 
-if [ "$js_rc" -eq 0 ]; then
+if [ "$js_rc" -ne 0 ]; then
+  echo "NODELANG: node-carpet.js failed (rc=$js_rc)"
+  echo "TEST FAILED"
+  exit 1
+fi
+
+"$NODE" /usr/bin/node-process-watch.js
+pw_rc=$?
+
+if [ "$pw_rc" -eq 0 ]; then
   echo "TEST PASSED"
   exit 0
 fi
-echo "NODELANG: node-carpet.js failed (rc=$js_rc)"
+echo "NODELANG: node-process-watch.js failed (rc=$pw_rc)"
 echo "TEST FAILED"
 exit 1

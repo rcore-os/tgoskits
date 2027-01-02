@@ -9,7 +9,7 @@ use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
     InodeLifecycleObserver, LocationBinding, Mountpoint, NodePermission, PinnedLocation,
-    RemoveEffect, VfsDomain, VfsError,
+    RemoveEffect, RenameOptions, SlotAfter, VfsDomain, VfsError,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -220,4 +220,91 @@ fn ramfs_inode_retirement_waits_for_final_link_and_open_reference() {
     // Releasing the final reference retires the inode exactly once.
     drop(file);
     assert_eq!(observer.take(), vec![(fs_id, inode)]);
+}
+
+#[test]
+fn remove_and_rename_reports_defer_retirement_until_released_outside_lock() {
+    let domain = VfsDomain::new();
+    let (fs, _) = MemoryFs::create(
+        &domain,
+        MemoryKind::Tmpfs {
+            bytes: None,
+            inodes: None,
+        },
+        resident_file,
+    );
+    let fs_id = fs.id();
+    let observer = RecordingLifecycleObserver::new();
+    let weak = Arc::downgrade(&observer) as Weak<dyn InodeLifecycleObserver>;
+    domain.register_inode_lifecycle_observer(weak);
+
+    let root = Mountpoint::new_root(&fs).root_location();
+
+    // 1. RemoveReport retains the unlinked entry until released outside NamespaceWrite.
+    let closed_inode = {
+        let f = root
+            .create("closed.txt", CreateSpec::Regular, ATTR)
+            .unwrap();
+        InodeId::new(f.inode())
+    };
+    let mut txn = domain.write_namespace();
+    let mut rm_report = root
+        .unlink_checked_in(&mut txn, "closed.txt", false, false, &AllowAllPolicy)
+        .unwrap();
+    drop(txn);
+    assert!(observer.take().is_empty());
+    rm_report.release_removed_entry();
+    assert_eq!(observer.take(), vec![(fs_id, closed_inode)]);
+
+    // 2. RenameReport retains a closed overwritten destination until released outside NamespaceWrite.
+    let src_inode = {
+        let f = root.create("src.txt", CreateSpec::Regular, ATTR).unwrap();
+        InodeId::new(f.inode())
+    };
+    let dst_inode = {
+        let f = root.create("dst.txt", CreateSpec::Regular, ATTR).unwrap();
+        InodeId::new(f.inode())
+    };
+    let mut txn = domain.write_namespace();
+    let mut rename_report = root
+        .rename_checked_report_in(
+            &mut txn,
+            "src.txt",
+            (&root, "dst.txt"),
+            RenameOptions::REPLACE,
+            &AllowAllPolicy,
+        )
+        .unwrap();
+    drop(txn);
+    assert!(matches!(
+        rename_report.outcome.effect.target,
+        SlotAfter::Source
+    ));
+    let renamed = rename_report.renamed.as_ref().expect("renamed snapshot");
+    assert_eq!(renamed.source_inode, src_inode);
+    assert_eq!(renamed.target.as_ref().map(|t| t.inode), Some(dst_inode));
+    assert!(observer.take().is_empty());
+    rename_report.release_replaced_entry();
+    assert_eq!(observer.take(), vec![(fs_id, dst_inode)]);
+
+    // 3. Overwriting an open file defers retirement until both report and open handle drop.
+    let open_dst = root
+        .create("open_dst.txt", CreateSpec::Regular, ATTR)
+        .unwrap();
+    let open_dst_inode = InodeId::new(open_dst.inode());
+    let mut txn = domain.write_namespace();
+    let mut open_report = root
+        .rename_checked_report_in(
+            &mut txn,
+            "dst.txt",
+            (&root, "open_dst.txt"),
+            RenameOptions::REPLACE,
+            &AllowAllPolicy,
+        )
+        .unwrap();
+    drop(txn);
+    open_report.release_replaced_entry();
+    assert!(observer.take().is_empty());
+    drop(open_dst);
+    assert_eq!(observer.take(), vec![(fs_id, open_dst_inode)]);
 }

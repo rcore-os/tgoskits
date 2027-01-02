@@ -8,8 +8,8 @@ use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_time::wall_time;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, FileTime, Location,
-    Metadata, MetadataUpdate, NodePermission, NodeType, PinnedLocation, RemoveEffect,
-    RenameOptions, TimeUpdate, VfsError, path::Path,
+    Metadata, MetadataUpdate, NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameEffect,
+    RenameOptions, SlotAfter, TimeUpdate, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -623,15 +623,24 @@ pub fn sys_unlinkat(
         dirfd
     };
     let is_dir = flags & AT_REMOVEDIR as i32 != 0;
-    let report =
-        fs_snapshot(resolve_dirfd)?.remove_path_with_effect(Path::new(&path), is_dir, cred.as_ref())?;
+    let mut report = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+        Path::new(&path),
+        is_dir,
+        cred.as_ref(),
+    )?;
     if matches!(
         report.outcome.effect,
         RemoveEffect::Removed | RemoveEffect::Revealed(_)
-    ) && let Some(removed) = report.removed.as_ref()
+    ) && let Some(removed) = report.removed.take()
     {
-        crate::file::inotify::notify_parent_delete(removed);
+        // Linux vfs_unlink(): fsnotify_link_count(target) emits IN_ATTRIB before
+        // d_delete_notify() releases the final dentry reference (IN_DELETE_SELF ->
+        // IN_IGNORED), which precedes parent IN_DELETE.
+        crate::file::inotify::notify_unlink_attrib(&removed);
+        report.release_removed_entry();
+        crate::file::inotify::notify_parent_delete(&removed);
     }
+    report.release_removed_entry();
     report.outcome.status?;
     Ok(0)
 }
@@ -806,7 +815,7 @@ pub fn sys_fchownat(
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
 
-    loc.with_metadata_transaction(|tx| {
+    let notify_attrib = loc.with_metadata_transaction(|tx| {
         let meta = tx.metadata()?;
 
         // Permission checks following Linux semantics:
@@ -850,6 +859,7 @@ pub fn sys_fchownat(
             }
         }
 
+        let notify_attrib = uid != -1 || gid != -1 || mode.bits() != meta.mode.bits();
         let uid = if uid == -1 { meta.uid } else { uid as _ };
         let gid = if gid == -1 { meta.gid } else { gid as _ };
         tx.update(MetadataUpdate {
@@ -858,8 +868,12 @@ pub fn sys_fchownat(
             ctime: Some(current_file_time()),
             ..Default::default()
         })?;
-        Ok(0)
-    })
+        Ok(notify_attrib)
+    })?;
+    if notify_attrib {
+        crate::file::inotify::notify_attrib_location(&loc);
+    }
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -915,8 +929,19 @@ fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResu
             ctime: Some(current_file_time()),
             ..Default::default()
         })?;
-        Ok(0)
-    })
+        Ok(())
+    })?;
+    crate::file::inotify::notify_attrib_location(&loc);
+    Ok(0)
+}
+
+fn notify_times_changed(loc: &Location, has_atime: bool, has_mtime: bool) {
+    match (has_atime, has_mtime) {
+        (true, true) => crate::file::inotify::notify_attrib_location(loc),
+        (true, false) => crate::file::inotify::notify_access_location(loc),
+        (false, true) => crate::file::inotify::notify_modify_kind_location(loc),
+        (false, false) => {}
+    }
 }
 
 fn check_utime_permissions(
@@ -955,7 +980,9 @@ fn update_location_times(
         mtime,
         |meta| check_utime_permissions(cred, meta, write_permission_suffices),
         current_file_time,
-    )
+    )?;
+    notify_times_changed(loc, !atime.is_omit(), !mtime.is_omit());
+    Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1184,14 +1211,33 @@ pub fn sys_renameat2(
     } else {
         fs_snapshot(new_dirfd)?
     };
-    source
-        .rename_paths_with_effect(
-            Path::new(&old_path),
-            (&destination, Path::new(&new_path)),
-            options,
-            cred.as_ref(),
-        )?
-        .status?;
+    let exchange = flags & RENAME_EXCHANGE != 0;
+    let mut report = source.rename_paths_with_report(
+        Path::new(&old_path),
+        (&destination, Path::new(&new_path)),
+        options,
+        cred.as_ref(),
+    )?;
+    let moved = if exchange {
+        matches!(
+            report.outcome.effect,
+            RenameEffect {
+                source: SlotAfter::Target,
+                target: SlotAfter::Source,
+            }
+        )
+    } else {
+        matches!(report.outcome.effect.target, SlotAfter::Source)
+            && !matches!(
+                report.outcome.effect.source,
+                SlotAfter::Source | SlotAfter::Indeterminate
+            )
+    };
+    if moved && let Some(renamed) = report.renamed.as_ref() {
+        crate::file::inotify::notify_rename(renamed);
+    }
+    report.release_replaced_entry();
+    report.outcome.status?;
     Ok(0)
 }
 

@@ -53,8 +53,9 @@ apps/starry/node-lang/
   build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/
-    run_node_carpet.sh         # on-target gate: runs node-carpet.js, prints TEST PASSED iff it printed NODE_CARPET_OK
-    node-carpet.js             # language + stdlib carpet (the on-target gate; 367 checks on node v24.22.3 — a few are version-gated for newer majors; prints NODE_CARPET_OK)
+    run_node_carpet.sh         # on-target gate: runs node-carpet.js and node-process-watch.js, prints TEST PASSED iff both succeed
+    node-carpet.js             # language + stdlib carpet (367 checks on node v24.22.3 — a few are version-gated for newer majors; prints NODE_CARPET_OK)
+    node-process-watch.js      # child_process (spawn/exec/fork/IPC/concurrent/SIGTERM), worker_threads, cluster, fs.watch/inotify & --watch/--watch-path/--test/--run suite (16 checks; prints NODE_PROCESS_WATCH_OK)
     node-cli-carpet.sh         # 184-check `node` CLI option-surface carpet — host-validated auxiliary, staged for inspection (NOT part of the on-target gate)
 ```
 
@@ -77,7 +78,8 @@ three test surfaces in this app have distinct scopes:
   than gating it inside QEMU (its `--watch` check only runs a bounded single-shot
   script printing `WATCHRUN` and exiting).
 - **Default on-target suite (`run_node_carpet.sh` via `qemu-<arch>.toml`)**: runs
-  the default language and stdlib gate (`node-carpet.js`, 367 checks) across the
+  the default language and stdlib gate (`node-carpet.js`, 367 checks) plus the
+  process-model and watch gate (`node-process-watch.js`, 16 checks) across the
   four architectures and does not invoke `node-watch-service-restart.sh` or
   `qemu-x86_64-watch-service.toml`.
 - **Opt-in x86_64 persistent-service `--watch` restart test
@@ -113,7 +115,8 @@ cargo xtask starry app qemu -t node-lang --arch x86_64
 ```
 
 Success criterion: `run_node_carpet.sh` prints `TEST PASSED` on its final line iff
-`node-carpet.js` printed `NODE_CARPET_OK` with zero failures
+`node-carpet.js` printed `NODE_CARPET_OK` and `node-process-watch.js` printed
+`NODE_PROCESS_WATCH_OK` with zero failures
 (`success_regex = (?m)^TEST PASSED\s*$`); any failure prints `TEST FAILED` (a
 `fail_regex`, so the run fails fast).
 

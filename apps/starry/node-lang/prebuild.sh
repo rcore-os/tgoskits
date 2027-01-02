@@ -27,10 +27,11 @@ stage_shared_node_helper() {
 }
 
 stage_carpet_suite() {
-    # stage the carpet suite + the on-target runner under /usr/bin
-    install -Dm0644 "$app_dir/node/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
-    install -Dm0644 "$app_dir/node/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
-    install -Dm0755 "$app_dir/node/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
+    # stage the carpet suite + process/watch suite + the on-target runner under /usr/bin
+    install -Dm0644 "$app_dir/node/node-carpet.js"        "$overlay_dir/usr/bin/node-carpet.js"
+    install -Dm0644 "$app_dir/node/node-process-watch.js" "$overlay_dir/usr/bin/node-process-watch.js"
+    install -Dm0644 "$app_dir/node/node-cli-carpet.sh"    "$overlay_dir/usr/bin/node-cli-carpet.sh"
+    install -Dm0755 "$app_dir/node/run_node_carpet.sh"    "$overlay_dir/usr/bin/run_node_carpet.sh"
 }
 
 # Stage the opt-in persistent-service restart scenario (see

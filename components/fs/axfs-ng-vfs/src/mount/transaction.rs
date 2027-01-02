@@ -4,10 +4,25 @@ use alloc::sync::Arc;
 
 use super::{DOT, DOTDOT, Location};
 use crate::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, FilesystemId, InodeId,
-    InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission, NodeType,
-    RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult, namespace::BindingCheck,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DirEntry, FilesystemId,
+    InodeId, InstallEffect, NamespaceAccess, NamespaceOutcome, NamespaceWrite, NodePermission,
+    NodeType, RemoveEffect, RenameEffect, RenameOptions, VfsError, VfsResult,
+    namespace::BindingCheck,
 };
+
+fn entry_name_or(entry: &DirEntry, fallback: &str) -> Arc<str> {
+    match entry.position() {
+        DentryPosition::Linked { name, .. }
+        | DentryPosition::Disconnected { name, .. }
+        | DentryPosition::Indeterminate { name, .. }
+        | DentryPosition::Anonymous { name }
+            if !name.is_empty() =>
+        {
+            name
+        }
+        _ => Arc::from(fallback),
+    }
+}
 
 /// Generic snapshot of a directory entry selected for removal before mutation.
 #[derive(Clone, Debug)]
@@ -35,6 +50,75 @@ pub struct RemoveReport {
     pub outcome: NamespaceOutcome<RemoveEffect>,
     /// Snapshot of the entry selected before mutation, if authorization reached it.
     pub removed: Option<RemovedEntry>,
+    /// Temporary reference keeping the unlinked entry alive until the caller
+    /// releases it outside namespace locks (allowing pre-retirement events such
+    /// as `IN_ATTRIB` to precede final-drop `IN_DELETE_SELF` / `IN_IGNORED`).
+    removed_entry: Option<DirEntry>,
+}
+
+impl RemoveReport {
+    /// Releases the temporary reference to the removed entry outside VFS locks.
+    pub fn release_removed_entry(&mut self) {
+        let _ = self.removed_entry.take();
+    }
+}
+
+/// Snapshot of an existing destination entry replaced or exchanged by rename.
+#[derive(Clone, Debug)]
+pub struct ReplacedEntry {
+    /// Filesystem owning the destination entry.
+    pub filesystem: FilesystemId,
+    /// Inode identity of the destination entry.
+    pub inode: InodeId,
+    /// Node type of the destination entry.
+    pub node_type: NodeType,
+}
+
+/// Generic snapshot of directory entries selected for rename before mutation.
+#[derive(Clone, Debug)]
+pub struct RenamedEntry {
+    /// Filesystem owning both parent directories and moved entries.
+    pub filesystem: FilesystemId,
+    /// Inode identity of the source parent directory.
+    pub old_parent: InodeId,
+    /// Final component name in the source parent directory.
+    pub old_name: Arc<str>,
+    /// Inode identity of the destination parent directory.
+    pub new_parent: InodeId,
+    /// Final component name in the destination parent directory.
+    pub new_name: Arc<str>,
+    /// Inode identity of the source entry.
+    pub source_inode: InodeId,
+    /// Node type of the source entry.
+    pub source_type: NodeType,
+    /// Destination entry replaced or exchanged, if any.
+    pub target: Option<ReplacedEntry>,
+    /// Whether POSIX treats the rename as a no-op (same slot or same inode).
+    pub no_op: bool,
+    /// Whether `RENAME_EXCHANGE` was requested.
+    pub exchange: bool,
+}
+
+/// Unified result of a path rename transaction, combining the native effect
+/// with the pre-rename entry snapshot when authorization reached both slots.
+#[derive(Debug)]
+#[must_use]
+pub struct RenameReport {
+    /// Published native rename effect and completion status.
+    pub outcome: NamespaceOutcome<RenameEffect>,
+    /// Snapshot of the entries selected before mutation, if authorization reached them.
+    pub renamed: Option<RenamedEntry>,
+    /// Temporary reference keeping a replaced destination entry alive until the
+    /// caller releases it outside namespace locks (allowing `IN_ATTRIB` to
+    /// precede final-drop `IN_DELETE_SELF` / `IN_IGNORED`).
+    replaced_entry: Option<DirEntry>,
+}
+
+impl RenameReport {
+    /// Releases the temporary reference to the replaced destination entry outside VFS locks.
+    pub fn release_replaced_entry(&mut self) {
+        let _ = self.replaced_entry.take();
+    }
 }
 
 impl Location {
@@ -259,13 +343,16 @@ impl Location {
         name: &str,
         is_dir: bool,
     ) -> NamespaceOutcome<RemoveEffect> {
-        self.unlink_checked_in(txn, name, is_dir, false, &AllowAllPolicy)
+        self.unlink_checked_impl(txn, name, is_dir, false, &AllowAllPolicy, false)
             .map(|report| report.outcome)
             .unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
     }
 
     /// Removes the slot selected by this writer after checking permission on
     /// the actual parent and entry.
+    ///
+    /// Callers must drop `txn` before dropping the returned [`RemoveReport`] so
+    /// any retained entry reference is released outside namespace locks.
     pub fn unlink_checked_in(
         &self,
         txn: &mut NamespaceWrite<'_>,
@@ -274,9 +361,22 @@ impl Location {
         trailing_slash: bool,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<RemoveReport> {
+        self.unlink_checked_impl(txn, name, is_dir, trailing_slash, policy, true)
+    }
+
+    fn unlink_checked_impl(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        name: &str,
+        is_dir: bool,
+        trailing_slash: bool,
+        policy: &dyn AccessPolicy,
+        retain_removed_entry: bool,
+    ) -> VfsResult<RemoveReport> {
         self.validate_namespace_origin_in(txn.access())?;
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
         let mut removed = None;
+        let mut removed_entry = None;
         let outcome =
             self.entry
                 .as_dir()?
@@ -286,17 +386,7 @@ impl Location {
                     policy.check_sticky_delete(self, &selected)?;
                     let reservation = self.mountpoint.reserve_namespace_write()?;
                     let fs_id = self.mountpoint.filesystem_id();
-                    let entry_name = match entry.position() {
-                        crate::DentryPosition::Linked { name, .. }
-                        | crate::DentryPosition::Disconnected { name, .. }
-                        | crate::DentryPosition::Indeterminate { name, .. }
-                        | crate::DentryPosition::Anonymous { name }
-                            if !name.is_empty() =>
-                        {
-                            name
-                        }
-                        _ => Arc::from(name),
-                    };
+                    let entry_name = entry_name_or(entry, name);
                     removed = Some(RemovedEntry {
                         filesystem: fs_id,
                         inode: InodeId::new(entry.inode()),
@@ -305,9 +395,16 @@ impl Location {
                         parent_inode: InodeId::new(self.entry.inode()),
                         name: entry_name,
                     });
+                    if retain_removed_entry {
+                        removed_entry = Some(entry.clone());
+                    }
                     Ok(reservation)
                 });
-        Ok(RemoveReport { outcome, removed })
+        Ok(RemoveReport {
+            outcome,
+            removed,
+            removed_entry,
+        })
     }
 
     /// Renames using one held writer. An outer error is a rejection before
@@ -336,6 +433,35 @@ impl Location {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_checked_impl(txn, source, destination, options, policy, false)
+            .map(|report| report.outcome)
+    }
+
+    /// Authorizes rename on the exact slots selected by the current writer and
+    /// returns the native outcome together with the pre-rename entry snapshot.
+    ///
+    /// Callers must drop `txn` before dropping the returned [`RenameReport`] so
+    /// any retained replaced entry is released outside namespace locks.
+    pub fn rename_checked_report_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<RenameReport> {
+        self.rename_checked_impl(txn, source, destination, options, policy, true)
+    }
+
+    fn rename_checked_impl(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+        retain_replaced_entry: bool,
+    ) -> VfsResult<RenameReport> {
         let (target_dir, target) = destination;
         txn.access().check_domain(self.mountpoint.domain())?;
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
@@ -347,7 +473,9 @@ impl Location {
         }
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
         policy.check_access(target_dir, NodePermission::OTHER_EXEC)?;
-        self.entry.as_dir()?.rename_authorized_in(
+        let mut renamed = None;
+        let mut replaced_entry = None;
+        let result = self.entry.as_dir()?.rename_authorized_in(
             txn,
             source,
             (target_dir.entry.as_dir()?, target),
@@ -364,8 +492,44 @@ impl Location {
                     }
                 }
                 policy.check_rename(self, &from_loc, target_dir, to_loc.as_ref(), options)?;
-                self.mountpoint.reserve_namespace_write()
+                let reservation = self.mountpoint.reserve_namespace_write()?;
+                let fs_id = self.mountpoint.filesystem_id();
+                let exchange = options.exchange();
+                renamed = Some(RenamedEntry {
+                    filesystem: fs_id,
+                    old_parent: InodeId::new(self.entry.inode()),
+                    old_name: entry_name_or(from, source),
+                    new_parent: InodeId::new(target_dir.entry.inode()),
+                    new_name: Arc::from(target),
+                    source_inode: InodeId::new(from.inode()),
+                    source_type: from.node_type(),
+                    target: to.map(|entry| ReplacedEntry {
+                        filesystem: fs_id,
+                        inode: InodeId::new(entry.inode()),
+                        node_type: entry.node_type(),
+                    }),
+                    no_op,
+                    exchange,
+                });
+                if retain_replaced_entry && !no_op && !exchange {
+                    replaced_entry = to.cloned();
+                }
+                Ok(reservation)
             },
-        )
+        );
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(entry) = replaced_entry {
+                    txn.access().defer_drop(entry);
+                }
+                return Err(err);
+            }
+        };
+        Ok(RenameReport {
+            outcome,
+            renamed,
+            replaced_entry,
+        })
     }
 }
