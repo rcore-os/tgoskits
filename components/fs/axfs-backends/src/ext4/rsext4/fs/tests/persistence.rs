@@ -56,7 +56,7 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
 }
 
 #[test]
-fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
+fn read_close_keeps_explicit_times_without_forcing_a_filesystem_commit() {
     ax_block::os::task::install_test_runtime_ops();
     let sentinel = FileTime::new(1_700_000_100, 111_000_000).unwrap();
 
@@ -86,8 +86,14 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     filesystem.sync_to_disk().unwrap();
     let before = flushes.load(Ordering::Relaxed);
 
-    // Pure read followed by close updates only atime, leaving mtime and ctime
-    // unchanged without forcing an immediate disk flush, and persists on sync.
+    // Converged contract (P1-A review): a pure read followed by close writes
+    // no user I/O timestamps at all -- the single user I/O timestamp commit is
+    // owned by #3630 (not merged), so this PR side leaves the explicitly set
+    // atime, mtime and ctime untouched and forces no filesystem commit. This
+    // also locks the review's utimensat case: times set explicitly before
+    // close survive a read + close unmodified.
+    // Red-if: re-adding the pure-read close-time atime backfill (Drop) or any
+    // read-side accounting arm turns this red.
     let file = OpenOptions::new()
         .read(true)
         .direct(true)
@@ -97,25 +103,20 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap();
     let mut bytes = [0; 5];
     assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
-    let lo_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
     drop(file);
-    let hi_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
 
     assert_eq!(&bytes, b"hello");
     let after_read = entry.metadata().unwrap();
-    assert!(after_read.atime >= lo_read && after_read.atime <= hi_read);
-    assert_ne!(after_read.atime, sentinel);
+    assert_eq!(after_read.atime, sentinel);
     assert_eq!(after_read.mtime, sentinel);
     assert_eq!(after_read.ctime, sentinel);
     assert_eq!(flushes.load(Ordering::Relaxed), before);
-    entry.sync(false).unwrap();
-    assert!(flushes.load(Ordering::Relaxed) > before);
     let snapshot_after_read = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
     let (_rec_read, rec_root_read) =
         mount_background(snapshot_after_read, Arc::new(AtomicUsize::new(0)));
     let persisted_read = rec_root_read.lookup_no_follow("input").unwrap();
     let persisted_read_meta = persisted_read.metadata().unwrap();
-    assert_eq!(persisted_read_meta.atime, after_read.atime);
+    assert_eq!(persisted_read_meta.atime, sentinel);
     assert_eq!(persisted_read_meta.mtime, sentinel);
     assert_eq!(persisted_read_meta.ctime, sentinel);
 

@@ -31,34 +31,25 @@ impl CacheIo {
         while reader.current < reader.end {
             total += reader.read_page(dst.reborrow())?;
         }
-        if total > 0 {
-            // A buffered read can be served entirely from cached pages and
-            // never reach the on-disk reader, so record the access here.
-            // Bookkeeping is best-effort and must not fail a completed read
-            // (a read-only mount declines the update by design).
-            let _ = self.file.record_read_access(crate::os::wall_time());
-        }
+        // No read-access record here (P1-A review convergence): the single
+        // user I/O timestamp commit is owned by #3630. Raw storage reads
+        // (including cache fills) stay timestamp-neutral.
         Ok(total)
     }
 
     /// Reads data from the file at `offset` into `dst`.
+    ///
+    /// No read-access record happens here (P1-A review convergence): the
+    /// single user I/O timestamp commit is owned by #3630.
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        let total = self.read_at_storage(dst, offset)?;
-        if total > 0 {
-            // A buffered read can be served entirely from cached pages and
-            // never reach the on-disk reader, so record the access here.
-            // Bookkeeping is best-effort and must not fail a completed read
-            // (a read-only mount declines the update by design).
-            let _ = self.file.record_read_access(crate::os::wall_time());
-        }
-        Ok(total)
+        self.read_at_storage(dst, offset)
     }
 
     /// Reads data without recording read access.
     ///
     /// `FileStorage` implementations delegate raw storage I/O through this
-    /// cache. Pure storage I/O must not touch timestamps, so the access record
-    /// belongs to the user-facing `read_at` entry only.
+    /// cache. Pure storage I/O must not touch timestamps (kept guarantee);
+    /// the single user I/O timestamp commit is owned by #3630.
     pub(crate) fn read_at_storage(
         &self,
         mut dst: impl Write + IoBufMut,

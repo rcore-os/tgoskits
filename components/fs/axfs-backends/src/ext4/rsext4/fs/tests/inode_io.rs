@@ -231,9 +231,16 @@ fn image_backing_reads_through_data_handle_preserve_timestamps() {
         assert_eq!(after_storage.mtime, before.mtime);
         assert_eq!(after_storage.ctime, before.ctime);
 
-        // A user read still records exactly the read access.
+        // Converged contract (P1-A review): a user read through the handle
+        // records no access either -- the single user I/O timestamp commit is
+        // owned by #3630 (not merged), so this PR side keeps reads
+        // timestamp-neutral at every layer.
+        // Red-if: re-adding any user-read accounting arm (handle read_for_io
+        // mark, backend `read_at`, cache read entries) bumps the atime here.
         assert_eq!(cached.read_at(&mut bytes[..], 0), Ok(5));
         let after_user = location.entry().as_file().unwrap().metadata().unwrap();
-        assert_ne!(after_user.atime, before.atime);
+        assert_eq!(after_user.atime, before.atime);
+        assert_eq!(after_user.mtime, before.mtime);
+        assert_eq!(after_user.ctime, before.ctime);
     });
 }

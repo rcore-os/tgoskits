@@ -391,9 +391,11 @@ where
     /// Reads up to `output.len()` bytes from inode `number` at byte `offset`.
     ///
     /// Returns the number of bytes copied, which may be zero at end of file.
-    /// A read never changes the access timestamp here: recording user read
-    /// access is the duty of the user-facing VFS read paths, so storage-class
-    /// consumers (image/loop backing, cache fills) stay timestamp-neutral.
+    /// A read never changes the access timestamp here: storage-class
+    /// consumers (image/loop backing, cache fills) stay timestamp-neutral,
+    /// and the single user I/O timestamp commit is owned by follow-up #3630
+    /// (this PR's interim user-read accounting was removed by the P1-A
+    /// review convergence).
     pub fn read_inode(
         &mut self,
         number: InodeNumber,

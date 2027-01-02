@@ -4,24 +4,35 @@ use super::*;
 use crate::file::FileBackend;
 
 #[test]
-fn non_empty_cached_reads_record_read_access_on_the_node() {
+fn non_empty_cached_reads_record_no_read_access_on_the_node() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
         let mut warm = [0; 8];
 
-        // A cache miss still hands data to the caller and records the read.
+        // Regression R4: a cache read records nothing on the node -- the
+        // single user I/O timestamp commit is owned by #3630 (P1-A
+        // convergence removed this layer's independent policy). A cache miss
+        // still hands data to the caller.
+        // Red-if: re-adding the cache-layer record arm (read_at or
+        // read_buf_at) turns this red.
         assert_eq!(cached.read_at(&mut warm[..], 0), Ok(8));
-        assert_eq!(backing.state.lock().unwrap().read_access_calls, 1);
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 0);
 
-        // A warm cache hit never reaches the on-disk reader, but the
-        // buffered read still records the access.
+        // A warm cache hit never reaches the on-disk reader and records
+        // nothing either.
         assert_eq!(cached.read_at(&mut warm[..], 0), Ok(8));
-        assert_eq!(backing.state.lock().unwrap().read_access_calls, 2);
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 0);
+
+        // The resident-buffer entry records nothing as well.
+        let mut bytes = [MaybeUninit::uninit(); 8];
+        let mut dst = BorrowedBuf::from(&mut bytes[..]);
+        assert_eq!(cached.read_buf_at(dst.unfilled(), 0), Ok(8));
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 0);
 
         // An empty read (EOF) records nothing.
         assert_eq!(cached.read_at(&mut warm[..], PAGE_SIZE as u64), Ok(0));
-        assert_eq!(backing.state.lock().unwrap().read_access_calls, 2);
+        assert_eq!(backing.state.lock().unwrap().read_access_calls, 0);
     });
 }
 
