@@ -162,9 +162,11 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),
-        tty_output_lock: Mutex::new(()),
+        tty_output_lock: SleepMutex::new_initialized(()),
+        tty_output_contended: AtomicBool::new(false),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
+        faulted: AtomicBool::new(false),
         startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
         irq_disable_busy: AtomicBool::new(false),
@@ -358,4 +360,354 @@ fn restart_replaces_the_recorded_startup_baudrate() {
         worker.start_port(PortStart::Configure(&config)).unwrap();
         assert_eq!(runtime.startup_baudrate().map(NonZeroU32::get), baudrate);
     }
+}
+
+struct FlagWaker(AtomicBool);
+
+impl alloc::task::Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn task_output_tx_window_full_queue_irq_drain_and_wakes() {
+    use axpoll::{IoEvents, Role};
+
+    let (runtime, mut worker, wire) = fixture();
+    let output = runtime.task_output();
+    let tx_source = output.poll_source();
+
+    // Fill all 16 frames of TxIngress through try_with_tx_window.
+    let mut submitted_bytes = 0usize;
+    while output.write_room() > 0 {
+        let written = output
+            .try_with_tx_window(|win| {
+                let n = win.room().min(ingress::TX_FRAME_BYTES);
+                let chunk = alloc::vec![b'S'; n];
+                win.append_exact(&chunk);
+                n
+            })
+            .unwrap();
+        assert!(written > 0);
+        submitted_bytes += written;
+    }
+    assert_eq!(output.write_room(), 0);
+
+    // Full queue exposes room == 0 (caller maps to WouldBlock) while an empty
+    // probe still succeeds without waiting.
+    assert_eq!(output.try_with_tx_window(|win| win.room()), Ok(0));
+
+    // Register a TX observer before the worker pops one frame on TX_SPACE IRQ.
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Arc::new(core::task::Waker::from(flag.clone()));
+    let _sub = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    wire.room.store(64, Ordering::Relaxed);
+    worker.service_tx();
+    assert!(
+        flag.0.load(Ordering::Acquire),
+        "popping a TX frame must wake tx_source"
+    );
+    assert!(output.write_room() >= ingress::TX_FRAME_BYTES);
+
+    // Atomic CRLF submission succeeds without splitting across partial frames.
+    let crlf_written = output
+        .try_with_tx_window(|win| {
+            assert!(win.room() >= 2);
+            win.append_exact(b"\r\n");
+            2
+        })
+        .unwrap();
+    assert_eq!(crlf_written, 2);
+
+    // Drain everything through the worker and verify exact wire bytes.
+    wire.room.store(submitted_bytes + 64, Ordering::Relaxed);
+    while wire.bytes.lock().unwrap().len() < submitted_bytes + 2 {
+        worker.service_tx();
+    }
+    let bytes = wire.bytes.lock().unwrap();
+    assert_eq!(bytes.len(), submitted_bytes + 2);
+    assert!(bytes[..submitted_bytes].iter().all(|&b| b == b'S'));
+    assert_eq!(&bytes[submitted_bytes..], b"\r\n");
+}
+
+#[test]
+fn task_output_shared_console_wait_idle_and_reconfigure_serialize_and_wake() {
+    use axpoll::{IoEvents, Role};
+
+    let (runtime, mut worker, wire) = fixture();
+    let output = runtime.task_output();
+    let tx_source = output.poll_source();
+
+    // Shared console write_fmt and TTY try_with_tx_window share tty_output_lock
+    // and preserve strict FIFO order on the wire.
+    output.write_fmt(format_args!("console\n")).unwrap();
+    output
+        .try_with_tx_window(|win| win.append_exact(b"tty-tail"))
+        .unwrap();
+
+    // Holding tty_output_lock (as shared console or reconfigure does) makes
+    // write_room() == 0, exposes room == 0 to try_with_tx_window, and arms a
+    // wake on lock release.
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Arc::new(core::task::Waker::from(flag.clone()));
+    let _sub = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
+
+    let held = output.lock_tty_output();
+    assert_eq!(output.write_room(), 0);
+    assert_eq!(output.try_with_tx_window(|win| win.room()), Ok(0));
+    assert!(!flag.0.load(Ordering::Acquire));
+    drop(held);
+    assert!(
+        flag.0.load(Ordering::Acquire),
+        "releasing tty_output_lock must wake contended TX waiters"
+    );
+
+    // Exercise wait_idle (drain barrier) + SetConfig + reconfigure publish order
+    // deterministically with the real worker without parking in ax-task.
+    wire.room.store(1024, Ordering::Relaxed);
+    {
+        let _output_guard = output.lock_tty_output();
+        let _barrier = SerialOutputBarrier::new(runtime.shared.clone());
+        runtime
+            .shared
+            .control
+            .submit_drain(|| {
+                worker.process_control_commands();
+                worker.service_tx();
+                worker.progress_tx_drain();
+            })
+            .unwrap();
+        runtime
+            .shared
+            .control
+            .submit(
+                ControlOp::SetConfig(Config::new().baudrate(230_400)),
+                || {
+                    worker.process_control_commands();
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(*wire.bytes.lock().unwrap(), b"console\r\ntty-tail");
+
+    // Verify `SerialTaskOutput::reconfigure` publishes under `tty_output_lock`
+    // and wakes TX observers upon releasing the lock.
+    let flag2 = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker2 = Arc::new(core::task::Waker::from(flag2.clone()));
+    let _sub2 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker2)
+        .unwrap();
+
+    let published = AtomicBool::new(false);
+    output
+        .reconfigure(None, false, || {
+            assert_eq!(output.write_room(), 0);
+            published.store(true, Ordering::Release);
+        })
+        .unwrap();
+    assert!(published.load(Ordering::Acquire));
+    assert!(flag2.0.load(Ordering::Acquire));
+    assert!(output.write_room() > 0);
+}
+
+#[test]
+fn task_output_fault_broadcasts_all_waiters_and_rejects_empty_probe() {
+    use axpoll::{IoEvents, Role};
+
+    let (runtime, mut worker, _wire) = fixture();
+    let output = runtime.task_output();
+    let tx_source = output.poll_source();
+
+    let w1 = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let w2 = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker1 = Arc::new(core::task::Waker::from(w1.clone()));
+    let waker2 = Arc::new(core::task::Waker::from(w2.clone()));
+    let _sub1 = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
+            Role::Shared,
+            waker1,
+        )
+        .unwrap();
+    let _sub2 = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
+            Role::Shared,
+            waker2,
+        )
+        .unwrap();
+
+    assert!(!output.is_faulted());
+    assert!(output.write_room() > 0);
+
+    worker.stop_faulted_port();
+
+    assert!(output.is_faulted());
+    assert_eq!(output.write_room(), 0);
+    assert!(w1.0.load(Ordering::Acquire));
+    assert!(w2.0.load(Ordering::Acquire));
+    assert_eq!(
+        output.try_with_tx_window(|_| ()),
+        Err(RuntimeError::ConsoleFailedClosed)
+    );
+}
+
+#[test]
+fn task_output_tx_window_unstarted_and_racing_ingress_exhaustion() {
+    let (handle, mut worker, wire) = fixture();
+    let output = handle.task_output();
+    let shared = &handle.shared;
+
+    // Unstarted port rejects window access with SerialNotStarted.
+    shared.set_started(false);
+    assert_eq!(output.write_room(), 0);
+    assert_eq!(
+        output.try_with_tx_window(|w| w.room()),
+        Err(RuntimeError::SerialNotStarted)
+    );
+
+    // Started port exposes a bounded window and commits appended bytes atomically
+    // onto the real worker/wire path.
+    shared.set_started(true);
+    assert!(output.write_room() >= SERIAL_TX_WINDOW_BYTES);
+    let committed = output
+        .try_with_tx_window(|win| {
+            assert_eq!(win.room(), SERIAL_TX_WINDOW_BYTES);
+            win.append_exact(b"uart-window");
+            assert_eq!(win.room(), SERIAL_TX_WINDOW_BYTES - 11);
+            11usize
+        })
+        .unwrap();
+    assert_eq!(committed, 11);
+    assert!(shared.bridge.worker_signal.is_pending());
+    wire.room.store(64, Ordering::Relaxed);
+    worker.service_tx();
+    assert_eq!(*wire.bytes.lock().unwrap(), b"uart-window");
+    wire.bytes.lock().unwrap().clear();
+
+    // If concurrent submissions exhaust the ingress ring while the window is
+    // open, committing the buffered window returns WouldBlock with no partial
+    // frames published onto the wire.
+    let mut filler_bytes = 0usize;
+    let err = output
+        .try_with_tx_window(|win| {
+            win.append_exact(b"racing");
+            while shared.ingress.try_write(b"x", || {}) > 0 {
+                filler_bytes += 1;
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err, RuntimeError::WouldBlock);
+    assert!(filler_bytes > 0);
+    wire.room.store(filler_bytes + 64, Ordering::Relaxed);
+    while wire.bytes.lock().unwrap().len() < filler_bytes {
+        worker.service_tx();
+    }
+    worker.service_tx();
+    let drained = wire.bytes.lock().unwrap();
+    assert_eq!(drained.len(), filler_bytes);
+    assert!(drained.iter().all(|&b| b == b'x'));
+}
+
+#[test]
+fn task_output_try_lock_contention_arms_wakeup_on_release() {
+    use axpoll::{IoEvents, Role};
+
+    let (handle, _worker, _wire) = fixture();
+    let output = handle.task_output();
+    let source = output.poll_source();
+
+    // Contending against `try_lock_tty_output` (where `always_wake = false`)
+    // sets `tty_output_contended`, reports zero room, and wakes OUT on drop.
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    assert_eq!(output.write_room(), 0);
+    let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Arc::new(core::task::Waker::from(obs.clone()));
+    let _sub = source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
+
+    let room_while_contended = output.try_with_tx_window(|win| win.room()).unwrap();
+    assert_eq!(room_while_contended, 0);
+    assert_eq!(output.try_write(b"x"), Err(RuntimeError::WouldBlock));
+    assert!(
+        !obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        obs.0.load(Ordering::Acquire),
+        "releasing contended tty_output_lock must wake OUT observers"
+    );
+    assert!(output.write_room() > 0);
+}
+
+#[test]
+fn task_output_write_room_only_poll_arms_wakeup_on_release() {
+    use axpoll::{IoEvents, Query, Readiness, Role, Subscriptions};
+
+    let (handle, _worker, _wire) = fixture();
+    let output = handle.task_output();
+    let source = output.poll_source();
+
+    assert!(output.write_room() > 0);
+
+    // Path 1: direct `write_room()` query after subscribing to `tx_source`.
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Arc::new(core::task::Waker::from(obs.clone()));
+    let _sub = source
+        .subscribe(IoEvents::OUT, Role::Shared, waker)
+        .unwrap();
+
+    assert_eq!(output.write_room(), 0);
+    assert!(
+        !obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        obs.0.load(Ordering::Acquire),
+        "releasing tty_output_lock must wake pure POLLOUT observers"
+    );
+    assert!(output.write_room() > 0);
+
+    // Path 2: register and query strictly through `Readiness::poll_ready`
+    // without calling `write_room` or `try_write` while the lock is held.
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    let poll_obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let poll_waker = Arc::new(core::task::Waker::from(poll_obs.clone()));
+    let mut subs = Subscriptions::default();
+    let mut query = Query::observe(IoEvents::OUT, Role::Shared, false, poll_waker, &mut subs);
+    let events = output.poll_ready(&mut query);
+    assert!(query.finish().is_ok());
+    assert!(
+        !events.contains(IoEvents::OUT),
+        "poll_ready must not report OUT while tty_output_lock is held"
+    );
+    assert!(
+        !poll_obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        poll_obs.0.load(Ordering::Acquire),
+        "releasing tty_output_lock must wake pure poll_ready observers"
+    );
+    let mut probe = Query::probe(IoEvents::OUT);
+    assert!(output.poll_ready(&mut probe).contains(IoEvents::OUT));
 }

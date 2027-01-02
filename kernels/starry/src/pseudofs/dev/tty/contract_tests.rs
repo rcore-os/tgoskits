@@ -1,0 +1,455 @@
+//! Shared TTY output-path contract suite driving the real `PtyWriter` and
+//! `UsbSerialWriter` commit adapters through the shared `TtyWrite`/`TxWindow`
+//! contract. UART window/contention tests live directly in `ax-runtime`.
+//!
+//! Endpoint-level `Tty::write_lock` serialization across concurrent multi-chunk
+//! writers, non-blocking contention (`EAGAIN` without consuming `src`), signal
+//! cancellation, and unlock-then-wake are verified end-to-end in the real
+//! StarryOS kernel by `bugfix-pty-write-backpressure` (`case9`, `case12`,
+//! `case13`, and `case17`).
+
+#[cfg(feature = "usb")]
+use alloc::boxed::Box;
+use alloc::{sync::Arc, vec::Vec};
+use std::sync::Mutex as StdMutex;
+
+#[cfg(feature = "usb")]
+use axfs_ng_vfs::VfsError;
+use axpoll::{IoEvents, Role, Source};
+
+#[cfg(feature = "usb")]
+use super::usb_serial::{
+    self, UsbSerialBackendState, UsbSerialPortProvider, UsbSerialSessionOps, UsbSerialWriter,
+    UsbWorkerSpawner,
+};
+use super::{
+    pty::{self, PtyReader, PtyWriter},
+    terminal::{
+        ldisc::{TtyRead, TtyWrite, TxWriteSession, write_tty_output},
+        termios::Termios2,
+    },
+};
+use crate::{StarryError, StarryResult, task::future::FlagWaker};
+
+fn onlcr_termios() -> Termios2 {
+    Termios2::default().with_onlcr(true)
+}
+
+fn raw_termios() -> Termios2 {
+    Termios2::default().with_onlcr(false)
+}
+
+/// Uniform test harness driving one of the three real `TtyWrite` adapters.
+trait ContractHarness {
+    fn name(&self) -> &'static str;
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize>;
+    fn echo_write(&self, buf: &[u8]) -> usize;
+    fn poll_write(&self) -> bool;
+    fn tx_faulted(&self) -> bool;
+    fn peer_closed(&self) -> bool;
+    fn tx_poll_source(&self) -> Arc<Source>;
+    /// Fills the backend TX buffer completely until `room == 0`.
+    fn fill_to_full(&self);
+    /// Releases exactly `n` bytes from the hardware/peer consumer side and
+    /// returns the bytes removed.
+    fn release_bytes(&self, n: usize) -> Vec<u8>;
+    /// Drains every remaining queued byte on the consumer side.
+    fn drain_remaining(&self) -> Vec<u8>;
+    /// Injects a terminal close/fault at the hardware/peer boundary.
+    fn inject_fault(&self);
+    /// PTY slave keeps Linux `POLLOUT | POLLHUP` compatibility on master close;
+    /// hardware serial and USB serial clear `POLLOUT` and report `ERR | HUP`.
+    fn expects_pollout_after_fault(&self) -> bool;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real PtyWriter harness
+// ---------------------------------------------------------------------------
+
+struct PtyContractHarness {
+    master_reader: StdMutex<PtyReader>,
+    master_writer: PtyWriter,
+    slave_writer: PtyWriter,
+}
+
+impl PtyContractHarness {
+    fn new() -> Self {
+        let (master_cfg, slave_cfg, link) = pty::build_pty_pair_configs_for_test();
+        master_cfg.writer.opened().unwrap();
+        link.set_slave_locked_for_test(false);
+        slave_cfg.writer.opened().unwrap();
+        Self {
+            master_reader: StdMutex::new(master_cfg.reader),
+            master_writer: master_cfg.writer,
+            slave_writer: slave_cfg.writer,
+        }
+    }
+}
+
+impl ContractHarness for PtyContractHarness {
+    fn name(&self) -> &'static str {
+        "pty"
+    }
+
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+        write_tty_output(&self.slave_writer, term, buf)
+    }
+
+    fn echo_write(&self, buf: &[u8]) -> usize {
+        self.slave_writer
+            .try_write_echo(TxWriteSession::ANY, buf)
+            .unwrap_or(0)
+    }
+
+    fn poll_write(&self) -> bool {
+        self.slave_writer.poll_write()
+    }
+
+    fn tx_faulted(&self) -> bool {
+        self.slave_writer.tx_faulted()
+    }
+
+    fn peer_closed(&self) -> bool {
+        self.slave_writer.peer_closed()
+    }
+
+    fn tx_poll_source(&self) -> Arc<Source> {
+        self.slave_writer.tx_poll_source().unwrap()
+    }
+
+    fn fill_to_full(&self) {
+        let filler = [b'F'; 256];
+        while self
+            .slave_writer
+            .try_write_echo(TxWriteSession::ANY, &filler)
+            .unwrap_or(0)
+            > 0
+        {}
+    }
+
+    fn release_bytes(&self, n: usize) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; n];
+        let mut got = 0;
+        let mut reader = self.master_reader.lock().unwrap();
+        while got < n {
+            let r = reader.read(&mut out[got..n]);
+            if r == 0 {
+                break;
+            }
+            got += r;
+        }
+        out.truncate(got);
+        out
+    }
+
+    fn drain_remaining(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut tmp = [0u8; 512];
+        let mut reader = self.master_reader.lock().unwrap();
+        loop {
+            let r = reader.read(&mut tmp);
+            if r == 0 {
+                break;
+            }
+            all.extend_from_slice(&tmp[..r]);
+        }
+        all
+    }
+
+    fn inject_fault(&self) {
+        self.master_writer.closing();
+    }
+
+    fn expects_pollout_after_fault(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real UsbSerialWriter harness (manual-drain fake hardware boundary)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "usb")]
+struct ManualUsbSession;
+
+#[cfg(feature = "usb")]
+impl UsbSerialSessionOps for ManualUsbSession {
+    fn bulk_in(&self, _buf: &mut [u8]) -> StarryResult<usize> {
+        Err(StarryError::Io)
+    }
+    fn bulk_out(&self, buf: &[u8]) -> StarryResult<usize> {
+        Ok(buf.len())
+    }
+    fn set_baud(&self, _baudrate: u32) -> StarryResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "usb")]
+struct ManualUsbProvider;
+
+#[cfg(feature = "usb")]
+impl UsbSerialPortProvider for ManualUsbProvider {
+    fn attach(&self, _index: usize, _baudrate: u32) -> StarryResult<Arc<dyn UsbSerialSessionOps>> {
+        Ok(Arc::new(ManualUsbSession))
+    }
+}
+
+/// Does not spawn a background TX thread so the contract test controls exact
+/// byte-by-byte room transitions (0 -> 1 -> 2) deterministically.
+#[cfg(feature = "usb")]
+struct ManualNoopSpawner;
+
+#[cfg(feature = "usb")]
+impl UsbWorkerSpawner for ManualNoopSpawner {
+    fn spawn_rx(&self, _task: Box<dyn FnOnce() + Send + 'static>) -> bool {
+        false
+    }
+    fn spawn_tx(&self, _task: Box<dyn FnOnce() + Send + 'static>) {}
+}
+
+#[cfg(feature = "usb")]
+struct UsbContractHarness {
+    writer: UsbSerialWriter,
+    backend: Arc<UsbSerialBackendState>,
+}
+
+#[cfg(feature = "usb")]
+impl UsbContractHarness {
+    fn new() -> Self {
+        let (writer, backend) = usb_serial::new_test_usb_serial_writer(
+            64,
+            Arc::new(ManualUsbProvider),
+            Arc::new(ManualNoopSpawner),
+        );
+        writer.open().unwrap();
+        Self { writer, backend }
+    }
+}
+
+#[cfg(feature = "usb")]
+impl ContractHarness for UsbContractHarness {
+    fn name(&self) -> &'static str {
+        "usb-serial"
+    }
+
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+        write_tty_output(&self.writer, term, buf)
+    }
+
+    fn echo_write(&self, buf: &[u8]) -> usize {
+        let session = self.writer.capture_write_session();
+        self.writer.try_write_echo(session, buf).unwrap_or(0)
+    }
+
+    fn poll_write(&self) -> bool {
+        self.writer.poll_write()
+    }
+
+    fn tx_faulted(&self) -> bool {
+        self.writer.tx_faulted()
+    }
+
+    fn peer_closed(&self) -> bool {
+        self.writer.peer_closed()
+    }
+
+    fn tx_poll_source(&self) -> Arc<Source> {
+        self.writer.tx_poll_source().unwrap()
+    }
+
+    fn fill_to_full(&self) {
+        let filler = [b'F'; 16];
+        let session = self.writer.capture_write_session();
+        while self
+            .writer
+            .try_write_echo(session, &filler)
+            .unwrap_or(0)
+            > 0
+        {}
+    }
+
+    fn release_bytes(&self, n: usize) -> Vec<u8> {
+        self.backend.pop_bytes_and_wake_for_test(n)
+    }
+
+    fn drain_remaining(&self) -> Vec<u8> {
+        self.backend.pop_bytes_and_wake_for_test(usize::MAX)
+    }
+
+    fn inject_fault(&self) {
+        self.backend.trigger_rx_disconnect_for_test(VfsError::Io);
+    }
+
+    fn expects_pollout_after_fault(&self) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared contract assertions executed across ALL THREE backends
+// ---------------------------------------------------------------------------
+
+fn assert_shared_contract_on(h: &dyn ContractHarness) {
+    let name = h.name();
+    let onlcr = onlcr_termios();
+    let raw = raw_termios();
+    let tx_source = h.tx_poll_source();
+
+    // 1. Full queue: POLLOUT is false, non-empty write -> WouldBlock, empty write -> Ok(0).
+    h.fill_to_full();
+    assert!(!h.poll_write(), "{name}: full queue must clear POLLOUT");
+    assert!(
+        matches!(h.write_user(Some(&onlcr), b"a"), Err(StarryError::WouldBlock)),
+        "{name}: full queue must return WouldBlock"
+    );
+    assert_eq!(
+        h.write_user(Some(&onlcr), b"").unwrap(),
+        0,
+        "{name}: empty write must succeed even when full"
+    );
+
+    // 2. Release 1 byte (0 -> 1): wakes TX observer, POLLOUT becomes true,
+    //    ordinary char succeeds while OPOST|ONLCR '\n' still returns WouldBlock
+    //    without emitting partial '\r'.
+    let w_one = FlagWaker::new();
+    let waker1 = Arc::new(core::task::Waker::from(w_one.clone()));
+    let _sub1 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker1)
+        .unwrap();
+
+    assert_eq!(h.release_bytes(1).len(), 1);
+    assert!(
+        w_one.is_set(),
+        "{name}: 0 -> 1 space release must wake TX observer"
+    );
+    assert!(h.poll_write(), "{name}: room == 1 must report POLLOUT");
+    assert!(
+        matches!(h.write_user(Some(&onlcr), b"\n"), Err(StarryError::WouldBlock)),
+        "{name}: OPOST|ONLCR '\\n' needs 2 bytes when room == 1"
+    );
+    assert_eq!(
+        h.write_user(Some(&onlcr), b"A\n").unwrap(),
+        1,
+        "{name}: ordinary byte before '\\n' must commit when room == 1"
+    );
+    assert!(!h.poll_write(), "{name}: queue full again after 'A'");
+
+    // 3. Release 1 byte (0 -> 1), then release 1 MORE byte (1 -> 2):
+    //    Verify the 1 -> 2 transition ALSO wakes TX observers (crucial for
+    //    blocked ONLCR newline writers!), and '\n' commits 1 input byte -> "\r\n".
+    assert_eq!(h.release_bytes(1).len(), 1);
+    let w_two = FlagWaker::new();
+    let waker2 = Arc::new(core::task::Waker::from(w_two.clone()));
+    let _sub2 = tx_source
+        .subscribe(IoEvents::OUT, Role::Shared, waker2)
+        .unwrap();
+
+    assert_eq!(h.release_bytes(1).len(), 1);
+    assert!(
+        w_two.is_set(),
+        "{name}: 1 -> 2 space release must wake TX observer for ONLCR newline writers"
+    );
+    assert_eq!(
+        h.write_user(Some(&onlcr), b"\n\n\n").unwrap(),
+        1,
+        "{name}: room == 2 must accept exactly one ONLCR newline"
+    );
+
+    // 4. Consecutive newlines & raw mode & echo contention (no double translation).
+    let _ = h.drain_remaining();
+    assert_eq!(h.write_user(Some(&onlcr), b"\n\n\n").unwrap(), 3);
+    assert_eq!(h.write_user(Some(&raw), b"\n").unwrap(), 1);
+    assert_eq!(h.echo_write(b"\r\nECHO"), 6);
+    assert_eq!(h.write_user(None, b"raw\n").unwrap(), 4);
+    assert_eq!(
+        h.drain_remaining(),
+        b"\r\n\r\n\r\n\n\r\nECHOraw\n",
+        "{name}: output bytes must match exact ONLCR/raw/echo sequence"
+    );
+
+    // 5. Window/chunk boundary check with consecutive newlines and ordinary runs.
+    let mut pattern = Vec::new();
+    for i in 0..40 {
+        pattern.push(b'a' + (i % 26) as u8);
+        if i % 3 == 0 {
+            pattern.push(b'\n');
+        }
+    }
+    let mut consumed_total = 0usize;
+    let mut actual_out = Vec::new();
+    while consumed_total < pattern.len() {
+        match h.write_user(Some(&onlcr), &pattern[consumed_total..]) {
+            Ok(n) => {
+                assert!(n > 0 && n <= pattern.len() - consumed_total);
+                consumed_total += n;
+            }
+            Err(StarryError::WouldBlock) => {
+                actual_out.extend_from_slice(&h.drain_remaining());
+            }
+            Err(other) => panic!("{name}: unexpected error during chunk boundary check: {other:?}"),
+        }
+    }
+    actual_out.extend_from_slice(&h.drain_remaining());
+    let mut expected_out = Vec::new();
+    for &b in &pattern {
+        if b == b'\n' {
+            expected_out.extend_from_slice(b"\r\n");
+        } else {
+            expected_out.push(b);
+        }
+    }
+    assert_eq!(consumed_total, pattern.len(), "{name}: exact input count");
+    assert_eq!(actual_out, expected_out, "{name}: exact translated output");
+
+    // 6. Fault / peer close broadcasts to ALL registered observers, updates
+    //    readiness flags, and rejects both empty and non-empty writes with EIO.
+    let obs_a = FlagWaker::new();
+    let obs_b = FlagWaker::new();
+    let wa = Arc::new(core::task::Waker::from(obs_a.clone()));
+    let wb = Arc::new(core::task::Waker::from(obs_b.clone()));
+    let _sa = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
+            Role::Shared,
+            wa,
+        )
+        .unwrap();
+    let _sb = tx_source
+        .subscribe(
+            IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
+            Role::Shared,
+            wb,
+        )
+        .unwrap();
+
+    h.inject_fault();
+    assert!(
+        obs_a.is_set() && obs_b.is_set(),
+        "{name}: permanent fault/close must broadcast to all observers"
+    );
+    assert_eq!(
+        h.poll_write(),
+        h.expects_pollout_after_fault(),
+        "{name}: POLLOUT after fault must match backend contract"
+    );
+    assert!(
+        h.tx_faulted() || h.peer_closed(),
+        "{name}: terminal HUP/ERR readiness must be set after fault"
+    );
+    assert!(
+        matches!(h.write_user(Some(&onlcr), b""), Err(StarryError::Io)),
+        "{name}: empty write after fault must fail with EIO"
+    );
+    assert!(
+        matches!(h.write_user(Some(&onlcr), b"x"), Err(StarryError::Io)),
+        "{name}: non-empty write after fault must fail with EIO"
+    );
+}
+
+#[test]
+fn shared_tty_write_contract_holds_for_pty_and_usb() {
+    assert_shared_contract_on(&PtyContractHarness::new());
+    #[cfg(feature = "usb")]
+    assert_shared_contract_on(&UsbContractHarness::new());
+}

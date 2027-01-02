@@ -8,14 +8,14 @@ use linux_raw_sys::general::{
 };
 use ringbuf::{
     Cons, HeapRb, Prod,
-    traits::{Consumer, Producer},
+    traits::{Consumer, Observer, Producer},
 };
 
 use super::{
     PtsInstance, Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow, TxWriteSession},
         packet::PacketModeControl,
         termios::Termios2,
     },
@@ -227,11 +227,28 @@ struct PtyEndpoint {
     link: Arc<PtyLink>,
     side: PtySide,
     peer_readable: Arc<Source>,
+    self_writable: Arc<Source>,
+    peer_writable: Arc<Source>,
+    peer_closed: Arc<AtomicBool>,
 }
 
 impl PtyEndpoint {
     fn master(&self) -> bool {
         self.side == PtySide::Master
+    }
+
+    /// Matches Linux UNIX98 PTY write semantics (`drivers/tty/pty.c:415-416`
+    /// `pty_common_install`, `pty.c:54-78` `pty_close`, and
+    /// `drivers/tty/n_tty.c:2360` `n_tty_write`):
+    /// - Closing the last master fd drops `master->count` to 0 and runs
+    ///   `tty_vhangup(slave)`, so slave writes fail permanently with `EIO`.
+    /// - Closing the last slave fd drops `slave->count` from 2 to 1 (the
+    ///   master retains the initial link count) and does NOT `vhangup` the
+    ///   master: master reports `POLLHUP` via `TTY_OTHER_CLOSED` while
+    ///   continuing to buffer writes up to capacity so a later slave reopen
+    ///   (`PtyLink::opening`) can drain them without spurious `EIO`.
+    fn slave_peer_gone(&self) -> bool {
+        !self.master() && self.peer_closed.load(Ordering::Acquire)
     }
 
     fn notify_packet(&self, flags: u32) {
@@ -273,12 +290,18 @@ impl Drop for PtyReader {
 
 impl TtyRead for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> usize {
-        read_pty_buffer(&mut self.consumer.lock(), buf)
+        let n = read_pty_buffer(&mut self.consumer.lock(), buf);
+        if n > 0 {
+            // Buffer space is released before waking any blocked peer writer.
+            self.endpoint.peer_writable.notify(IoEvents::OUT);
+        }
+        n
     }
 
     fn discard_input(&mut self) -> crate::StarryResult<()> {
         self.consumer.lock().clear();
         self.endpoint.notify_packet(TIOCPKT_FLUSHREAD);
+        self.endpoint.peer_writable.notify(IoEvents::OUT);
         Ok(())
     }
 
@@ -304,6 +327,36 @@ impl PtyWriter {
     }
 }
 
+struct PtyTxWindow<'a> {
+    producer: &'a mut Prod<Buffer>,
+    room: usize,
+    written: usize,
+}
+
+impl TxWindow for PtyTxWindow<'_> {
+    fn room(&self) -> usize {
+        self.room
+    }
+
+    fn append_exact(&mut self, bytes: &[u8]) {
+        assert!(
+            bytes.len() <= self.room,
+            "PtyTxWindow::append_exact exceeded reserved room"
+        );
+        if bytes.is_empty() {
+            return;
+        }
+        let pushed = write_pty_buffer(self.producer, bytes);
+        assert_eq!(
+            pushed,
+            bytes.len(),
+            "PTY producer failed to accept reserved bytes"
+        );
+        self.room -= pushed;
+        self.written += pushed;
+    }
+}
+
 impl TtyWrite for PtyWriter {
     fn opened(&self) -> crate::StarryResult<()> {
         self.endpoint.link.opening(self.endpoint.master())
@@ -311,31 +364,78 @@ impl TtyWrite for PtyWriter {
 
     fn closing(&self) {
         // Use the same count that publishes the peer's closed flag.
+        // Match Linux `pty_close()` (`drivers/tty/pty.c:66-67`): wake both
+        // `read_wait` and `write_wait` on the peer in BOTH directions.
+        // - Master final close is permanent (`EIO` for slave writers; wake with
+        //   `OUT|HUP` so all blocked slave writers exit with `EIO`).
+        // - Slave final close publishes `TTY_OTHER_CLOSED` (`POLLHUP`) on the
+        //   master while keeping master writable for a future slave reopen
+        //   (`slave->count` stays 1 in Linux UNIX98 PTYs); waking `peer_writable`
+        //   with `HUP` notifies TX-only poll/epoll observers immediately.
         if self.endpoint.link.closing(self.endpoint.master()) {
-            self.endpoint.peer_readable.notify_all(IoEvents::HUP);
+            self.endpoint
+                .peer_readable
+                .notify_all(IoEvents::IN | IoEvents::HUP);
+            let tx_events = if self.endpoint.master() {
+                IoEvents::OUT | IoEvents::HUP
+            } else {
+                IoEvents::HUP
+            };
+            self.endpoint.peer_writable.notify_all(tx_events);
         }
     }
 
-    fn write(&self, buf: &[u8]) {
-        let read = write_pty_buffer(&mut self.producer.lock(), buf);
-        if read != 0 {
+    fn with_tx<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> crate::StarryResult<R> {
+        if self.endpoint.slave_peer_gone() {
+            return Err(crate::StarryError::Io);
+        }
+        let (result, written) = {
+            let mut producer = self.producer.lock();
+            let room = producer.vacant_len().min(PTY_BUF_SIZE);
+            let mut window = PtyTxWindow {
+                producer: &mut producer,
+                room,
+                written: 0,
+            };
+            let result = f(&mut window);
+            (result, window.written)
+        };
+        if written > 0 {
+            // PTY bytes are committed before waking the peer reader.
             self.endpoint.peer_readable.notify(IoEvents::IN);
         }
-        if read < buf.len() {
-            warn!("Discarding {} bytes written to pty", buf.len() - read);
-        }
+        Ok(result)
     }
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        let read = write_pty_buffer(&mut self.producer.lock(), buf);
-        // Only the slave processes echo, under the input reader lock.
-        if read != 0 {
-            self.endpoint
-                .link
-                .echo_pending
-                .store(true, Ordering::Release);
+    fn poll_write(&self) -> bool {
+        if self.endpoint.slave_peer_gone() {
+            return true;
         }
-        read
+        self.producer.lock().vacant_len() > 0
+    }
+
+    fn tx_poll_source(&self) -> Option<Arc<Source>> {
+        Some(Arc::clone(&self.endpoint.self_writable))
+    }
+
+    fn peer_closed(&self) -> bool {
+        self.endpoint.peer_closed.load(Ordering::Acquire)
+    }
+
+    fn notify_output_threshold_relaxed(&self) {
+        // Disabling OPOST/ONLCR lowers the atomic newline requirement from
+        // 2 bytes to 1 byte; notify any slave writer waiting for `\r\n`
+        // room regardless of which end ran tcsetattr.
+        let slave_tx = if self.endpoint.master() {
+            &self.endpoint.peer_writable
+        } else {
+            &self.endpoint.self_writable
+        };
+        slave_tx.notify(IoEvents::OUT);
     }
 
     fn publish_pending(&self) {
@@ -354,6 +454,8 @@ impl TtyWrite for PtyWriter {
             self.consumer.lock().clear();
         }
         self.endpoint.notify_packet(TIOCPKT_FLUSHWRITE);
+        // `Tty::ioctl` runs `discard_output` without holding `ldisc` and wakes
+        // `tx_poll_source` once this lock scope has been released.
         Ok(())
     }
 
@@ -362,6 +464,7 @@ impl TtyWrite for PtyWriter {
             .master()
             .then_some(self.endpoint.link.as_ref())
     }
+
     fn set_pty_lock(&self, locked: bool) -> crate::StarryResult<()> {
         if !self.endpoint.master() {
             return Err(crate::StarryError::NotATty);
@@ -508,11 +611,17 @@ fn write_pty_buffer(producer: &mut Prod<Buffer>, buf: &[u8]) -> usize {
     producer.push_slice(buf)
 }
 
-pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>) {
+fn build_pty_pair_configs() -> (
+    TtyConfig<PtyReader, PtyWriter>,
+    TtyConfig<PtyReader, PtyWriter>,
+    Arc<PtyLink>,
+) {
     let master_to_slave = Arc::new(HeapRb::new(PTY_BUF_SIZE));
     let slave_to_master = Arc::new(HeapRb::new(PTY_BUF_SIZE));
     let poll_rx_slave = Arc::new(Source::new());
     let poll_rx_master = Arc::new(Source::new());
+    let poll_tx_slave = Arc::new(Source::new());
+    let poll_tx_master = Arc::new(Source::new());
     // Each end's hangup flag is set by `PtyLink` when that end's last
     // descriptor closes; the peer reader observes it as POLLHUP / EOF.
     let master_closed = Arc::new(AtomicBool::new(false));
@@ -520,7 +629,6 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
     let master_to_slave_consumer = Arc::new(RawSpinLock::new(Cons::new(master_to_slave.clone())));
     let slave_to_master_consumer = Arc::new(RawSpinLock::new(Cons::new(slave_to_master.clone())));
 
-    let terminal = Arc::new(Terminal::default());
     let link = Arc::new(PtyLink::new(
         master_closed.clone(),
         slave_closed.clone(),
@@ -530,48 +638,72 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
         link: link.clone(),
         side: PtySide::Master,
         peer_readable: poll_rx_slave.clone(),
+        self_writable: poll_tx_master.clone(),
+        peer_writable: poll_tx_slave.clone(),
+        peer_closed: slave_closed.clone(),
     };
     let slave_endpoint = PtyEndpoint {
         link: link.clone(),
         side: PtySide::Slave,
         peer_readable: poll_rx_master.clone(),
+        self_writable: poll_tx_slave.clone(),
+        peer_writable: poll_tx_master,
+        peer_closed: master_closed.clone(),
     };
 
-    let master = Tty::new(
-        terminal.clone(),
-        super::TtyOrigin::Pty,
-        TtyConfig {
-            reader: PtyReader::new(
-                slave_to_master_consumer.clone(),
-                slave_closed,
-                master_endpoint.clone(),
-            ),
-            writer: PtyWriter::new(
-                master_to_slave.clone(),
-                master_to_slave_consumer.clone(),
-                master_endpoint,
-            ),
-            process_mode: ProcessMode::Passive(poll_rx_master.clone()),
-        },
-    );
+    let master_cfg = TtyConfig {
+        reader: PtyReader::new(
+            slave_to_master_consumer.clone(),
+            slave_closed,
+            master_endpoint.clone(),
+        ),
+        writer: PtyWriter::new(
+            master_to_slave.clone(),
+            master_to_slave_consumer.clone(),
+            master_endpoint,
+        ),
+        process_mode: ProcessMode::Passive(poll_rx_master),
+    };
 
-    let slave = Tty::new(
-        terminal,
-        super::TtyOrigin::Pty,
-        TtyConfig {
-            reader: PtyReader::new(
-                master_to_slave_consumer,
-                master_closed,
-                slave_endpoint.clone(),
-            ),
-            writer: PtyWriter::new(slave_to_master, slave_to_master_consumer, slave_endpoint),
-            process_mode: ProcessMode::InterruptDriven {
-                input: poll_rx_slave,
-                output: None,
-            },
+    let slave_cfg = TtyConfig {
+        reader: PtyReader::new(
+            master_to_slave_consumer,
+            master_closed,
+            slave_endpoint.clone(),
+        ),
+        writer: PtyWriter::new(slave_to_master, slave_to_master_consumer, slave_endpoint),
+        process_mode: ProcessMode::InterruptDriven {
+            input: poll_rx_slave,
+            // Share the slave TX Source with the line-discipline worker so
+            // queued echo bytes resume draining as soon as master reads space.
+            output: Some(poll_tx_slave),
         },
-    );
+    };
 
+    (master_cfg, slave_cfg, link)
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(super) fn build_pty_pair_configs_for_test() -> (
+    TtyConfig<PtyReader, PtyWriter>,
+    TtyConfig<PtyReader, PtyWriter>,
+    Arc<PtyLink>,
+) {
+    build_pty_pair_configs()
+}
+
+#[cfg(all(test, not(axtest)))]
+impl PtyLink {
+    pub(super) fn set_slave_locked_for_test(&self, locked: bool) {
+        self.set_slave_locked(locked);
+    }
+}
+
+pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>) {
+    let (master_cfg, slave_cfg, link) = build_pty_pair_configs();
+    let terminal = Arc::new(Terminal::default());
+    let master = Tty::new(terminal.clone(), super::TtyOrigin::Pty, master_cfg);
+    let slave = Tty::new(terminal, super::TtyOrigin::Pty, slave_cfg);
     (master, slave, link)
 }
 
@@ -596,11 +728,82 @@ mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{PtyLink, PtyLinkState, SlotAction};
+    use super::{PtyLink, PtyLinkState, SlotAction, TxWriteSession};
+
+    use crate::task::future::FlagWaker;
 
     #[test]
     fn pty_preserves_mouse_escape_reports() {
         assert!(super::pty_preserves_mouse_escape_reports_for_test());
+    }
+
+    #[test]
+    fn slave_interrupt_mode_shares_tx_poll_source_and_wakes_on_master_drain() {
+        use axpoll::{IoEvents, Role};
+        use crate::pseudofs::dev::tty::{ProcessMode, TtyRead, TtyWrite};
+
+        let (mut master_cfg, slave_cfg, _link) = super::build_pty_pair_configs();
+        let slave_tx = slave_cfg
+            .writer
+            .tx_poll_source()
+            .expect("slave PTY must expose a TX Source");
+        let output_source = match &slave_cfg.process_mode {
+            ProcessMode::InterruptDriven { output, .. } => output
+                .as_ref()
+                .expect("slave PTY line discipline must wire the TX output Source"),
+            ProcessMode::Passive(_) => panic!("slave PTY must be InterruptDriven"),
+        };
+        assert!(
+            Arc::ptr_eq(&slave_tx, output_source),
+            "slave line discipline must share the exact same TX Source as PtyWriter"
+        );
+
+        // Fill slave->master completely so subsequent echo writes experience backpressure.
+        let filler = alloc::vec![b'F'; super::PTY_BUF_SIZE];
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, &filler)
+                .unwrap(),
+            super::PTY_BUF_SIZE
+        );
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, b"ECHO")
+                .unwrap(),
+            0
+        );
+
+        // Register both an exclusive consumer (like the ldisc worker) and a shared
+        // observer (like poll/epoll or a blocked user writer) on the shared TX source.
+        let worker_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let worker_waker = Arc::new(core::task::Waker::from(worker_flag.clone()));
+        let _worker_sub = output_source
+            .subscribe(IoEvents::OUT, Role::Consumer, worker_waker)
+            .unwrap();
+
+        let user_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let user_waker = Arc::new(core::task::Waker::from(user_flag.clone()));
+        let _user_sub = slave_tx
+            .subscribe(IoEvents::OUT, Role::Shared, user_waker)
+            .unwrap();
+
+        assert!(!worker_flag.0.load(Ordering::Acquire));
+        assert!(!user_flag.0.load(Ordering::Acquire));
+
+        // Master draining output must wake both the ldisc echo worker and user observers.
+        let mut sink = [0u8; 64];
+        assert_eq!(master_cfg.reader.read(&mut sink), sink.len());
+        assert!(worker_flag.0.load(Ordering::Acquire));
+        assert!(user_flag.0.load(Ordering::Acquire));
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, b"ECHO")
+                .unwrap(),
+            4
+        );
     }
 
     /// The orders that matter are the ones an open and the master's close can
@@ -729,6 +932,70 @@ mod tests {
         state.open(false).unwrap();
         assert_eq!(state.close(false), SlotAction::Keep);
         assert_eq!(state.close(true), SlotAction::Release);
+    }
+
+    #[test]
+    fn slave_final_close_wakes_master_tx_observers_and_preserves_reopen() {
+        use core::task::Waker;
+
+        use axpoll::{IoEvents, Role};
+
+        use super::{
+            PTY_BUF_SIZE, build_pty_pair_configs,
+            super::terminal::ldisc::{TtyRead, TtyWrite, write_tty_output},
+        };
+
+        let (master_cfg, mut slave_cfg, link) = build_pty_pair_configs();
+        master_cfg.writer.opened().unwrap();
+        link.set_slave_locked(false);
+        slave_cfg.writer.opened().unwrap();
+
+        let master_tx = master_cfg.writer.tx_poll_source().unwrap();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Arc::new(Waker::from(flag.clone()));
+        let _sub = master_tx
+            .subscribe(IoEvents::OUT | IoEvents::HUP, Role::Shared, waker.clone())
+            .unwrap();
+
+        // Final slave close wakes master TX observers with HUP (matching Linux
+        // `pty_close()` line 67) while preserving master buffering until reopen.
+        slave_cfg.writer.closing();
+        assert!(flag.0.load(Ordering::Acquire));
+        assert!(master_cfg.writer.peer_closed());
+        assert!(master_cfg.writer.poll_write());
+        assert_eq!(
+            write_tty_output(&master_cfg.writer, None, b"HI").unwrap(),
+            2
+        );
+
+        // Reopening the slave clears `peer_closed` and delivers buffered input.
+        slave_cfg.writer.opened().unwrap();
+        assert!(!master_cfg.writer.peer_closed());
+        let mut buf = [0u8; 8];
+        assert_eq!(slave_cfg.reader.read(&mut buf), 2);
+        assert_eq!(&buf[..2], b"HI");
+
+        // Even when master->slave buffer is completely full, slave close wakes
+        // master TX observers with HUP and returns WouldBlock (not EIO).
+        let filler = alloc::vec![b'x'; PTY_BUF_SIZE];
+        assert_eq!(
+            write_tty_output(&master_cfg.writer, None, &filler).unwrap(),
+            PTY_BUF_SIZE
+        );
+        assert!(!master_cfg.writer.poll_write());
+        flag.0.store(false, Ordering::Release);
+        let _sub2 = master_tx
+            .subscribe(IoEvents::OUT | IoEvents::HUP, Role::Shared, waker)
+            .unwrap();
+
+        slave_cfg.writer.closing();
+        assert!(flag.0.load(Ordering::Acquire));
+        assert!(master_cfg.writer.peer_closed());
+        assert!(!master_cfg.writer.poll_write());
+        assert!(matches!(
+            write_tty_output(&master_cfg.writer, None, b"y"),
+            Err(crate::StarryError::WouldBlock)
+        ));
     }
 
     #[test]

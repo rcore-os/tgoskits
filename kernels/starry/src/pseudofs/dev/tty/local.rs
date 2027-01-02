@@ -6,7 +6,10 @@ use ax_lazyinit::OnceLock;
 use ax_runtime::local_terminal::{Key, Seat};
 use axpoll::Source;
 
-use super::*;
+use super::{
+    *,
+    terminal::ldisc::{TxWindow, TxWriteSession},
+};
 use crate::{
     sync::Mutex as TaskMutex,
     task::{ProcessData, UserTaskRef, future::block_on_user},
@@ -225,6 +228,52 @@ pub(crate) fn input(key: Key) {
     port.ready.notify(IoEvents::IN);
 }
 
+const LOCAL_TX_BATCH_SIZE: usize = 512;
+
+struct LocalTxWindow {
+    index: usize,
+    buf: [u8; LOCAL_TX_BATCH_SIZE],
+    len: usize,
+}
+
+impl LocalTxWindow {
+    fn flush(&mut self) {
+        if self.len > 0 {
+            if let Some(c) = CONSOLES.get() {
+                c.seat.write(self.index, &self.buf[..self.len]);
+            }
+            self.len = 0;
+        }
+    }
+}
+
+impl TxWindow for LocalTxWindow {
+    fn room(&self) -> usize {
+        usize::MAX
+    }
+
+    fn append_exact(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() <= self.buf.len() - self.len {
+            let end = self.len + bytes.len();
+            self.buf[self.len..end].copy_from_slice(bytes);
+            self.len = end;
+            return;
+        }
+        self.flush();
+        if bytes.len() >= self.buf.len() {
+            if let Some(c) = CONSOLES.get() {
+                c.seat.write(self.index, bytes);
+            }
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len();
+        }
+    }
+}
+
 impl TtyWrite for Writer {
     fn opened(&self) -> StarryResult<()> {
         // VT ioctls only sample occupancy; the count publishes no other state.
@@ -235,11 +284,22 @@ impl TtyWrite for Writer {
     fn closing(&self) {
         self.0.opens.fetch_sub(1, Ordering::Relaxed);
     }
-
-    fn write(&self, buf: &[u8]) {
-        if let Some(c) = CONSOLES.get() {
-            c.seat.write(self.0.index, buf)
-        }
+    fn with_tx<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R>
+    where
+        Self: Sized,
+    {
+        let mut window = LocalTxWindow {
+            index: self.0.index,
+            buf: [0; LOCAL_TX_BATCH_SIZE],
+            len: 0,
+        };
+        let result = f(&mut window);
+        window.flush();
+        Ok(result)
     }
     fn discard_output(&self) -> StarryResult<()> {
         Ok(())

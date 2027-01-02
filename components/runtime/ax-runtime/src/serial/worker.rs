@@ -298,6 +298,9 @@ impl SerialWorker {
             startup_baudrate.map_or(0, NonZeroU32::get),
             core::sync::atomic::Ordering::Release,
         );
+        self.shared
+            .faulted
+            .store(false, core::sync::atomic::Ordering::Release);
         self.shared.ingress.start_accepting();
         self.shared.set_started(true);
         self.shared.publish_tx_space();
@@ -336,7 +339,7 @@ impl SerialWorker {
         self.pending_rx = None;
         let terminal = IoEvents::ERR | IoEvents::HUP;
         self.shared.rx_source.notify_all(terminal);
-        self.shared.tx_source.notify_all(terminal);
+        self.shared.tx_source.notify_all(IoEvents::OUT | terminal);
         disabled
     }
 
@@ -361,8 +364,19 @@ impl SerialWorker {
     }
 
     fn stop_faulted_port(&mut self) {
-        // Fault notification must proceed even if IRQ disable is pending.
+        self.shared
+            .faulted
+            .store(true, core::sync::atomic::Ordering::Release);
+        // Fault notification must proceed even if IRQ disable is pending or
+        // the port was already stopped before faulting.
         let _ = self.shutdown_port();
+        self.shared
+            .rx_source
+            .notify_all(IoEvents::ERR | IoEvents::HUP);
+        self.shared
+            .tx_source
+            .notify_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+        self.shared.tx_progress.notify_all();
     }
 
     fn discard_tx(&mut self) -> RuntimeResult {

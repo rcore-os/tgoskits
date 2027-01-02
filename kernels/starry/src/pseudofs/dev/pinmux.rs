@@ -81,3 +81,13 @@ impl DeviceDriver for PinmuxDev {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
 }
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use crate::device::DeviceDriver;
+
+    #[test]
+    fn pinmux_does_not_opt_into_tty_stream_writer() {
+        assert!(super::PinmuxDev.stream_writer().is_none());
+    }
+}

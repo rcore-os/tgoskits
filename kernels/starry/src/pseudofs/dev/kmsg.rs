@@ -99,4 +99,9 @@ mod tests {
         let device: &dyn DeviceDriver = &Kmsg;
         assert!(device.readiness().is_empty());
     }
+
+    #[test]
+    fn kmsg_does_not_opt_into_tty_stream_writer() {
+        assert!(super::Kmsg.stream_writer().is_none());
+    }
 }

@@ -7,6 +7,8 @@ mod serial;
 mod terminal;
 #[cfg(feature = "usb")]
 mod usb_serial;
+#[cfg(all(test, not(axtest)))]
+mod contract_tests;
 
 use alloc::{
     format,
@@ -16,7 +18,7 @@ use alloc::{
 use core::{
     any::Any,
     ops::Deref,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
@@ -25,7 +27,10 @@ use axpoll::{IoEvents, Readiness, Source};
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{
+        LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWriteSession,
+        output_newline_bytes, write_tty_output_in_session,
+    },
     termios::{Termios, Termios2},
 };
 #[cfg(feature = "usb")]
@@ -37,10 +42,10 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::DeviceDriver,
+    device::{DeviceDriver, StreamWrite},
     mm::{VmMutPtr, VmPtr},
     signal::{SignalInfo, Signo},
-    sync::{Mutex, RawSpinLock},
+    sync::{Mutex, MutexGuard, RawSpinLock},
     task::{
         PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
         send_signal_to_process_group_ref,
@@ -106,6 +111,8 @@ pub struct Tty<R, W> {
     ldisc: Mutex<LineDiscipline<R, W>>,
     input_source: Arc<Source>,
     writer: W,
+    write_lock: Mutex<()>,
+    active_write_session: AtomicU64,
     is_ptm: bool,
     origin: TtyOrigin,
     binding: RawSpinLock<Option<Weak<dyn Any + Send + Sync>>>,
@@ -122,6 +129,8 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             input_source: ldisc.rx_poll_source(),
             ldisc: Mutex::new(ldisc),
             writer,
+            write_lock: Mutex::new(()),
+            active_write_session: AtomicU64::new(TxWriteSession::ANY.to_raw()),
             is_ptm,
             origin,
             binding: RawSpinLock::new(None),
@@ -308,13 +317,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm {
-            self.writer.write(buf);
-        } else {
-            let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), buf);
-        }
-        Ok(buf.len())
+        let term = (!self.is_ptm).then(|| self.terminal.load_termios());
+        let session = TxWriteSession::from_raw(self.active_write_session.load(Ordering::Acquire));
+        write_tty_output_in_session(&self.writer, session, term.as_deref(), buf)
+            .map_err(VfsError::from)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -426,16 +432,32 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     self.writer.drain()?;
                     return Err(StarryError::Unsupported);
                 }
-                TCFLSH => match arg {
-                    TCIFLUSH => self.ldisc.lock().drain_input()?,
-                    TCOFLUSH => self.ldisc.lock().discard_output(&self.writer)?,
-                    TCIOFLUSH => {
-                        let mut ldisc = self.ldisc.lock();
-                        ldisc.discard_output(&self.writer)?;
-                        ldisc.drain_input()?;
+                TCFLSH => {
+                    let wake_tx = match arg {
+                        TCIFLUSH => {
+                            self.ldisc.lock().drain_input()?;
+                            false
+                        }
+                        TCOFLUSH => {
+                            // Synchronize pending echo before dropping `ldisc`
+                            // so `writer.discard_output()` runs without holding
+                            // `ldisc` across backend flush or TX wakes.
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
+                            true
+                        }
+                        TCIOFLUSH => {
+                            self.ldisc.lock().discard_pending_echo();
+                            self.writer.discard_output()?;
+                            self.ldisc.lock().drain_input()?;
+                            true
+                        }
+                        _ => return Err(StarryError::InvalidInput),
+                    };
+                    if wake_tx && let Some(source) = self.writer.tx_poll_source() {
+                        source.notify(IoEvents::OUT);
                     }
-                    _ => return Err(StarryError::InvalidInput),
-                },
+                }
                 TIOCPKT => {
                     let packet = self.writer.packet_mode().ok_or(StarryError::NotATty)?;
                     let enabled = (arg as *const i32).vm_read(current)?;
@@ -541,6 +563,122 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
     }
+
+    fn stream_writer(&self) -> Option<&dyn StreamWrite> {
+        Some(self)
+    }
+}
+
+/// Scoped guard for `Tty::write_lock` that guarantees unlock-then-notify on
+/// every exit path (success, short write, error, or signal interruption).
+struct TtyWriteGuard<'a, R: TtyRead, W: TtyWrite> {
+    tty: &'a Tty<R, W>,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl<R: TtyRead, W: TtyWrite> Drop for TtyWriteGuard<'_, R, W> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.tty.notify_write_unlocked();
+    }
+}
+
+/// Scoped guard that clears `Tty::active_write_session` on every exit path.
+struct TtyWriteSessionGuard<'a, R: TtyRead, W: TtyWrite> {
+    tty: &'a Tty<R, W>,
+}
+
+impl<R: TtyRead, W: TtyWrite> Drop for TtyWriteSessionGuard<'_, R, W> {
+    fn drop(&mut self) {
+        self.tty
+            .active_write_session
+            .store(TxWriteSession::ANY.to_raw(), Ordering::Release);
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
+    #[cfg(all(test, not(axtest), feature = "usb"))]
+    pub(super) fn run_write_session_for_test(
+        &self,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        // Host unit tests run without the bare-metal `ax-task` scheduler
+        // runtime that `crate::sync::Mutex` validates; exercise the exact
+        // session-pinning lifecycle without acquiring the sleeping mutex.
+        self.run_write_session(|| Ok(()), run)
+    }
+
+    #[cfg(all(test, not(axtest), feature = "usb"))]
+    pub(super) fn run_write_session_with_lock_for_test<G>(
+        &self,
+        acquire_lock: impl FnOnce() -> StarryResult<G>,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        self.run_write_session(acquire_lock, run)
+    }
+
+    #[cfg(all(test, not(axtest), feature = "usb"))]
+    pub(super) fn active_write_session_for_test(&self) -> TxWriteSession {
+        TxWriteSession::from_raw(self.active_write_session.load(Ordering::Acquire))
+    }
+
+    fn run_write_session<G>(
+        &self,
+        acquire_lock: impl FnOnce() -> StarryResult<G>,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        // Capture the backend write session BEFORE sleeping on `write_lock`:
+        // `capture_write_session()` drops its backend queue lock immediately,
+        // and only after acquiring `write_lock` do we publish that pre-lock
+        // snapshot. If G1 disconnects and another open installs G2 while this
+        // caller was waiting for `write_lock`, the first commit under G2 sees
+        // the stale G1 snapshot and fails with `EIO` instead of leaking G1's
+        // payload into G2.
+        let session = self.writer.capture_write_session();
+        let _guard = acquire_lock()?;
+        self.with_pinned_write_session(session, run)
+    }
+
+    fn with_pinned_write_session(
+        &self,
+        session: TxWriteSession,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        self.active_write_session
+            .store(session.to_raw(), Ordering::Release);
+        let _session = TtyWriteSessionGuard { tty: self };
+        run()
+    }
+
+    fn notify_write_unlocked(&self) {
+        if self.writer.poll_write()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            // `write_lock` has already been released; wake `poll`/`epoll`
+            // observers that saw `!OUT` while another write held the lock.
+            source.notify(IoEvents::OUT);
+        }
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> StreamWrite for Tty<R, W> {
+    fn with_write(
+        &self,
+        task: &crate::task::UserTaskRef,
+        nonblocking: bool,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        self.run_write_session(
+            || {
+                let guard = crate::sync::lock_mutex_for_user(&self.write_lock, task, nonblocking)?;
+                Ok(TtyWriteGuard {
+                    tty: self,
+                    guard: Some(guard),
+                })
+            },
+            run,
+        )
+    }
 }
 
 fn apply_termios_update<W: TtyWrite>(
@@ -552,20 +690,41 @@ fn apply_termios_update<W: TtyWrite>(
     let old = terminal.load_termios();
     writer.update_termios(old.as_ref(), termios.as_ref(), drain, &mut || {
         *terminal.termios.lock_irqsave() = termios.clone();
-    })
+    })?;
+    if output_newline_bytes(termios.as_ref()) < output_newline_bytes(old.as_ref()) {
+        writer.notify_output_threshold_relaxed();
+    }
+    Ok(())
 }
 
 impl<R: TtyRead, W: TtyWrite> Readiness for Tty<R, W> {
     fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
-        let _ = self.writer.open();
-        q.watch(&self.input_source, IoEvents::IN | IoEvents::PRI | IoEvents::HUP);
+        q.watch(
+            &self.input_source,
+            IoEvents::IN | IoEvents::PRI | IoEvents::HUP | IoEvents::ERR,
+        );
+        if let Some(tx_source) = self.writer.tx_poll_source() {
+            // Register TX waiters non-exclusively (matching Linux `n_tty_write`'s
+            // shared `write_wait` queue) so a wake is never lost if one woken
+            // waiter needs 2 bytes under `OPOST|ONLCR` or is cancelled by signal.
+            q.watch_shared(&tx_source, IoEvents::OUT);
+        }
         let foreground = self.is_ptm
             || self
                 .terminal
                 .job_control
                 .poll_ready(q)
                 .contains(IoEvents::IN);
-        let mut events = IoEvents::OUT | self.ldisc.lock().input_events(foreground);
+        let mut events = self.ldisc.lock().input_events(foreground);
+        // Match Linux `n_tty_poll()` (`tty_write_room() > 0 && !tty_is_writelocked()`):
+        // suppress `OUT` while a staged write holds `write_lock` so an event loop
+        // polling `POLLOUT` does not busy-spin on `EAGAIN` (for example when a
+        // blocked `OPOST|ONLCR` newline write waits with 1 byte free). Releasing
+        // `write_lock` wakes TX observers via `TtyWriteGuard::drop()`.
+        events.set(
+            IoEvents::OUT,
+            self.writer.poll_write() && !self.write_lock.is_locked(),
+        );
         if self
             .writer
             .packet_mode()
@@ -573,8 +732,15 @@ impl<R: TtyRead, W: TtyWrite> Readiness for Tty<R, W> {
         {
             events |= IoEvents::IN | IoEvents::PRI;
         }
+        if self.writer.peer_closed() {
+            events.insert(IoEvents::HUP);
+        }
+        if self.writer.tx_faulted() {
+            events.insert(IoEvents::ERR | IoEvents::HUP);
+        }
         events
     }
+
 }
 
 pub struct CurrentTty;
@@ -635,7 +801,21 @@ mod tests {
     }
 
     impl TtyWrite for TermiosOrderWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn with_tx<R>(
+            &self,
+            _session: super::terminal::ldisc::TxWriteSession,
+            f: impl FnOnce(&mut dyn super::terminal::ldisc::TxWindow) -> R,
+        ) -> StarryResult<R> {
+            struct SinkWindow;
+            impl super::terminal::ldisc::TxWindow for SinkWindow {
+                fn room(&self) -> usize {
+                    usize::MAX
+                }
+                fn append_exact(&mut self, _bytes: &[u8]) {}
+            }
+            let mut win = SinkWindow;
+            Ok(f(&mut win))
+        }
 
         fn drain(&self) -> StarryResult<()> {
             self.events
