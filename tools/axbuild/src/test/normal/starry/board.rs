@@ -79,7 +79,15 @@ pub(crate) fn collect_board_test_groups(
             env: "board".into(),
             name: info.board_name.clone(),
         };
-        let policy = policies.resolve(workspace_root, &suite_target, &mut case, false)?;
+        // Older wrappers live directly below the Starry suite. Keep their public
+        // IDs and policy inputs without inheriting a sibling board's permissions.
+        let board_root = suite_target.dir(workspace_root);
+        let base = if info.board_test_config_path.starts_with(&board_root) {
+            board_root.as_path()
+        } else {
+            test_suite_dir
+        };
+        let policy = policies.resolve_from(base, &suite_target, &mut case, false)?;
         groups.push(StarryBoardTestGroup {
             shared_boot: policy.shared_boot,
             name,

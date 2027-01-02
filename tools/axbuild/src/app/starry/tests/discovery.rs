@@ -164,7 +164,12 @@ fn preparation_input_cannot_escape_workspace() {
     let root = sandbox.path().join("workspace");
     fs::write(sandbox.path().join("outside"), "not a workspace input").unwrap();
     write_case_file(&root, "demo", "qemu-x86_64.toml", "args = []\n");
-    write_case_file(&root, "demo", "app.toml", "inputs = ['../../../outside']\n");
+    write_case_file(
+        &root,
+        "demo",
+        "app.toml",
+        "inputs = ['../../../../outside']\n",
+    );
     let error = catalog(&root)
         .err()
         .expect("out-of-workspace inputs must be rejected");

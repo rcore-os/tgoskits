@@ -129,7 +129,17 @@ impl Policies {
         case: &mut Case,
         companion: bool,
     ) -> Result<Policy> {
-        let base = target.dir(root);
+        self.resolve_from(&target.dir(root), target, case, companion)
+    }
+
+    /// Resolve only within the discovery root that owns this configuration.
+    pub(crate) fn resolve_from(
+        &mut self,
+        base: &Path,
+        target: &Target,
+        case: &mut Case,
+        companion: bool,
+    ) -> Result<Policy> {
         let source = case
             .run
             .as_ref()
@@ -141,7 +151,7 @@ impl Policies {
             Path::new("")
         } else {
             parent
-                .strip_prefix(&base)
+                .strip_prefix(base)
                 .with_context(|| format!("{}: outside {}", source.display(), base.display()))?
         };
         let mut policy = Policy {
@@ -158,7 +168,7 @@ impl Policies {
             shared_boot: false,
             declared_tier: false,
         };
-        let mut dir = base.clone();
+        let mut dir = base.to_path_buf();
         let mut inputs = Vec::new();
         self.apply(&dir, target, &case.id, &mut inputs, &mut policy)?;
         for component in relative.components() {
