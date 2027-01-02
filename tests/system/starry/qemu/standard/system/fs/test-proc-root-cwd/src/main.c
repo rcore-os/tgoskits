@@ -961,7 +961,15 @@ static int check_magic_pipe(void)
     snprintf(path, sizeof(path), "/proc/self/fd/%d", event);
     MAGIC_CHECK(lstat(path, &after) == 0 && S_ISLNK(after.st_mode));
     MAGIC_CHECK((after.st_mode & 0777) == 0700 && after.st_size == 64);
-    close(event);
+    snprintf(nested, sizeof(nested), "%s/child", path);
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, nested, O_RDONLY, 0) == -1 && errno == ENOTDIR);
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0) == -1 && errno == ENXIO);
+    pathfd = (int)syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
+    MAGIC_CHECK(pathfd >= 0);
+    MAGIC_CHECK(close(event) == 0);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", pathfd);
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0) == -1 && errno == ENXIO);
+    MAGIC_CHECK(close(pathfd) == 0);
 #endif
     return 0;
 }
