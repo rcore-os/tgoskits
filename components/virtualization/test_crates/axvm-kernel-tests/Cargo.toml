@@ -14,6 +14,9 @@ targets = ["loongarch64-unknown-linux-musl"]
 runtime = "axvisor"
 target_triples = ["loongarch64-unknown-none-softfloat"]
 
+# Use the package-local build-<target>.toml and qemu-<arch>.toml.
+[package.metadata.axtest.suite]
+
 [[test]]
 name = "loongarch_iocsr"
 harness = false

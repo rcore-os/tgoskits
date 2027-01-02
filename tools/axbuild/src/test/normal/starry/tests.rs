@@ -220,6 +220,7 @@ fn grouped_host_http_test_case(
 
 fn prepared_qemu_case(name: &str, build_config_path: PathBuf) -> PreparedStarryQemuCase {
     PreparedStarryQemuCase {
+        boot: super::types::QemuBoot::Legacy,
         case: crate::execution::case::TestQemuCase {
             name: name.to_string(),
             display_name: name.to_string(),

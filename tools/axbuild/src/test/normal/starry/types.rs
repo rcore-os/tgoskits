@@ -45,6 +45,27 @@ pub(crate) struct StarryQemuCaseRequirements {
     pub(crate) smp: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QemuBoot {
+    Legacy,
+    Primary,
+    FatRoot { physical_readonly: bool },
+}
+
+impl QemuBoot {
+    pub(super) fn suffix(self) -> Option<&'static str> {
+        match self {
+            Self::FatRoot {
+                physical_readonly: false,
+            } => Some("fat-root"),
+            Self::FatRoot {
+                physical_readonly: true,
+            } => Some("fat-root-physical-readonly"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StarryQemuCase {
     pub(crate) case: TestQemuCase,
@@ -52,7 +73,20 @@ pub(crate) struct StarryQemuCase {
     pub(crate) build_config_path: PathBuf,
     pub(crate) build_input: crate::build::ConfigInput<crate::starry::config::StarryConfig>,
     pub(crate) standalone: bool,
+    pub(super) public_id: String,
+    pub(super) profile: Option<String>,
+    pub(super) base_qemu_config_path: PathBuf,
+    pub(super) boot: QemuBoot,
     pub(crate) external_kernel: Option<String>,
+}
+
+impl StarryQemuCase {
+    pub(super) fn report_name(&self) -> std::borrow::Cow<'_, str> {
+        match self.boot.suffix() {
+            Some(suffix) => format!("{}-{suffix}", self.case.name).into(),
+            None => self.case.name.as_str().into(),
+        }
+    }
 }
 
 impl qemu_test::BuildConfigRef for StarryQemuCase {
@@ -67,6 +101,7 @@ impl qemu_test::BuildConfigRef for StarryQemuCase {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedStarryQemuCase {
+    pub(super) boot: QemuBoot,
     pub(crate) case: TestQemuCase,
     pub(crate) qemu: QemuConfig,
     pub(crate) build_group: String,

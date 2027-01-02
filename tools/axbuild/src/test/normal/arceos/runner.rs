@@ -13,10 +13,13 @@ use super::{
     rust_suite::test_rust_qemu,
     types::{ArceosQemuBuildGroup, GenericQemuRunOptions, PreparedArceosQemuCase, QemuTestFlow},
 };
-use crate::{arceos::ArceOS, execution::qemu as qemu_test};
+use crate::{arceos::ArceOS, context::RequestEnvironment, execution::qemu as qemu_test};
 
 pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow::Result<()> {
     reject_removed_rust_package_filter(&args)?;
+    let environment = (!args.list && !args.plan)
+        .then(RequestEnvironment::capture)
+        .transpose()?;
     // Resolve the group first so the removed directory-style axtest entry
     // gives its migration hint even though legacy callers omit a target.
     let groups = selected_qemu_test_groups(arceos.app.workspace_root(), &args)?;
@@ -78,13 +81,24 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
         );
     }
 
+    let environment = environment
+        .as_ref()
+        .expect("execution captures its environment");
     let _affinity_guard = qemu_test::HostCpuAffinityGuard::apply(&args.host_cpu_affinity)?;
     for flow in groups {
         match flow {
             QemuTestFlow::Rust => {
-                test_rust_qemu(arceos, &arch, &target, selected_case, allow_rust_case_miss).await?
+                test_rust_qemu(
+                    arceos,
+                    &arch,
+                    &target,
+                    selected_case,
+                    allow_rust_case_miss,
+                    environment,
+                )
+                .await?
             }
-            QemuTestFlow::C => test_c_qemu(arceos, &target, selected_case).await?,
+            QemuTestFlow::C => test_c_qemu(arceos, &target, selected_case, environment).await?,
             QemuTestFlow::Generic { name, dir } => {
                 test_generic_qemu(
                     arceos,
@@ -93,6 +107,7 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
                     &name,
                     &dir,
                     GenericQemuRunOptions {
+                        environment,
                         selected_case,
                         allow_empty: args.test_group.is_none(),
                     },

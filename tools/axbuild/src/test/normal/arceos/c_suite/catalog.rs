@@ -9,14 +9,14 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Catalog {
+pub(in crate::test::normal::arceos) struct Catalog {
     schema_version: u32,
     pub run_order: Vec<String>,
     pub batches: BTreeMap<String, Batch>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Batch {
+pub(in crate::test::normal::arceos) struct Batch {
     pub name: String,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -26,14 +26,14 @@ pub(super) struct Batch {
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Test {
+pub(in crate::test::normal::arceos) struct Test {
     pub id: String,
     pub name: String,
     pub entry: String,
     #[serde(default)]
     pub features: Vec<String>,
 }
-pub(super) struct Selection<'a> {
+pub(in crate::test::normal::arceos) struct Selection<'a> {
     pub id: &'a str,
     pub batch: &'a Batch,
     pub tests: Vec<&'a Test>,

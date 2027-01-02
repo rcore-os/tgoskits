@@ -1,8 +1,14 @@
-use std::{ffi::OsString, path::Path, process::Command};
+use std::{collections::BTreeSet, ffi::OsString, path::Path, process::Command};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
+use cargo_metadata::{Metadata, Package};
 use clap::Args;
+use serde::Deserialize;
 
+use super::suite::{
+    Case, Entry, Target,
+    companion::{validate_features, validate_label},
+};
 use crate::{
     context::cross_compile_spec_for_arch_checked,
     support::{process::find_host_binary_candidates, rustup},
@@ -80,6 +86,10 @@ impl CrossTestPlan {
 }
 
 pub(crate) fn run(args: CrossTestArgs) -> anyhow::Result<()> {
+    run_in(&std::env::current_dir()?, args)
+}
+
+pub(crate) fn run_in(root: &Path, args: CrossTestArgs) -> anyhow::Result<()> {
     let spec = cross_compile_spec_for_arch_checked(&args.arch)?;
     let qemu_runner = find_host_binary_candidates(spec.qemu_user_binaries)?;
     let linker = find_host_binary_candidates(&["rust-lld"])?;
@@ -88,7 +98,7 @@ pub(crate) fn run(args: CrossTestArgs) -> anyhow::Result<()> {
     let plan = CrossTestPlan::new(&args, spec.rust_musl_target, &linker, &qemu_runner);
 
     let mut command = Command::new("cargo");
-    command.args(&plan.cargo_args).envs(
+    command.current_dir(root).args(&plan.cargo_args).envs(
         plan.envs
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_os_str())),
@@ -114,6 +124,132 @@ fn verify_cross_test_output(arch: &str, success: bool, stdout: &[u8]) -> anyhow:
         bail!("cross-test matched no tests for `{arch}`");
     }
     Ok(())
+}
+
+/// One package-owned cross-test invocation on an OS/architecture pair.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossRegistration {
+    os: String,
+    arches: Vec<String>,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    no_default_features: bool,
+    #[serde(default)]
+    lib: bool,
+    name_filter: Option<String>,
+}
+
+pub(super) fn discover(
+    target: &Target,
+    metadata: &Metadata,
+) -> anyhow::Result<Vec<Entry<CrossTestArgs>>> {
+    let mut entries = Vec::new();
+    for package in metadata.workspace_packages() {
+        let Some(value) = package.metadata.get("cross-test") else {
+            continue;
+        };
+        discover_package(target, metadata, package, value, &mut entries)
+            .with_context(|| format!("invalid cross-test suite in {}", package.manifest_path))?;
+    }
+    Ok(entries)
+}
+
+fn discover_package(
+    target: &Target,
+    metadata: &Metadata,
+    package: &Package,
+    value: &serde_json::Value,
+    entries: &mut Vec<Entry<CrossTestArgs>>,
+) -> anyhow::Result<()> {
+    let registrations: Vec<CrossRegistration> = serde_json::from_value(value.clone())?;
+    ensure!(
+        !registrations.is_empty(),
+        "cross-test suite must declare at least one invocation"
+    );
+    let mut unique = BTreeSet::new();
+    for registration in registrations {
+        let leaf = registration.validate(metadata, package)?;
+        let id = format!("cross-test/{}/{leaf}", package.name);
+        for arch in &registration.arches {
+            ensure!(
+                unique.insert((registration.os.clone(), arch.clone(), id.clone())),
+                "duplicate `{id}` for {}/{}",
+                registration.os,
+                arch
+            );
+        }
+        if registration.os != target.os || !registration.arches.contains(&target.name) {
+            continue;
+        }
+        entries.push(Entry {
+            case: Case {
+                batch: id.clone(),
+                id,
+                variant: "default".to_owned(),
+                build: Some(package.manifest_path.as_std_path().to_path_buf()),
+                ..Case::default()
+            },
+            payload: CrossTestArgs {
+                arch: target.name.clone(),
+                packages: vec![package.name.to_string()],
+                features: registration.features,
+                no_default_features: registration.no_default_features,
+                lib: registration.lib,
+                name_filter: registration.name_filter,
+            },
+        });
+    }
+    Ok(())
+}
+
+impl CrossRegistration {
+    fn validate(&self, metadata: &Metadata, package: &Package) -> anyhow::Result<&str> {
+        ensure!(
+            matches!(self.os.as_str(), "arceos" | "starry" | "axvisor"),
+            "unsupported suite OS `{}`",
+            self.os
+        );
+        ensure!(
+            !self.arches.is_empty(),
+            "cross-test must declare at least one architecture"
+        );
+        for arch in &self.arches {
+            cross_compile_spec_for_arch_checked(arch)?;
+        }
+        if self.lib {
+            ensure!(
+                package.targets.iter().any(|target| target.is_lib()),
+                "--lib matches no library target"
+            );
+        } else {
+            ensure!(
+                package.targets.iter().any(|target| target.test),
+                "cross-test package has no testable targets"
+            );
+        }
+        let mut unique = BTreeSet::new();
+        for feature in &self.features {
+            ensure!(
+                unique.insert(feature),
+                "duplicate cross-test feature `{feature}`"
+            );
+        }
+        validate_features(metadata, package, self.features.iter().map(String::as_str))?;
+        let leaf = self
+            .name_filter
+            .as_deref()
+            .unwrap_or(if self.lib { "lib" } else { "all" });
+        validate_label(leaf)?;
+        if self.name_filter.is_some() {
+            ensure!(
+                !matches!(leaf, "lib" | "all"),
+                "reserved cross-test filter `{leaf}`"
+            );
+        }
+        Ok(leaf)
+    }
 }
 
 #[cfg(test)]

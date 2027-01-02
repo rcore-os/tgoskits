@@ -35,6 +35,30 @@ fn setup(root: &Path) -> Value {
 }
 
 #[test]
+fn test_query_does_not_open_a_managed_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tools/hardware-kit")).unwrap();
+    for query in [
+        &["test", "check"][..],
+        &[
+            "test", "qemu", "--os", "starry", "--arch", "riscv64", "--plan", "--json",
+        ],
+        &["starry", "test", "qemu", "--list"],
+    ] {
+        let result = cli(root, &["execute", "--"]).args(query).output().unwrap();
+        assert!(!result.status.success(), "{query:?}");
+        assert!(result.stdout.is_empty(), "{query:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("测试查询不会生成运行记录"),
+            "{query:?}: {:?}",
+            result.stderr
+        );
+        assert!(!root.join(".tgos").exists(), "{query:?}");
+    }
+}
+
+#[test]
 fn concurrent_progress_revision_rollback_and_history() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

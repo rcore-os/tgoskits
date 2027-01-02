@@ -17,16 +17,7 @@ pub(crate) async fn test_generic_qemu(
     options: GenericQemuRunOptions<'_>,
 ) -> anyhow::Result<()> {
     if let Some(manifest) = super::declared::manifest_path(dir)? {
-        return super::declared::run(
-            arceos,
-            &manifest,
-            group,
-            arch,
-            target,
-            options.selected_case,
-            options.allow_empty,
-        )
-        .await;
+        return super::declared::run(arceos, &manifest, group, arch, target, options).await;
     }
     let cases = if options.allow_empty && options.selected_case.is_none() {
         discover_qemu_cases_in_dir_allow_empty(dir, arch, target, options.selected_case, group)?
@@ -44,7 +35,7 @@ pub(crate) async fn test_generic_qemu(
         "running {group_label} qemu tests for arch: {arch} (target: {target}, cases: {})",
         cases.len()
     );
-    let prepared = prepare_qemu_cases(arceos, target, cases, None).await?;
+    let prepared = prepare_qemu_cases(arceos, target, cases, None, options.environment).await?;
 
     run_prepared_qemu_groups(arceos, group, &group_label, &prepared).await
 }

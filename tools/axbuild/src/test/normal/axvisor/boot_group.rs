@@ -277,8 +277,9 @@ mod tests {
     #[test]
     fn complete_members_share_one_boot_preserve_dependencies_and_reject_conflicts() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("fixture");
-        fs::create_dir(&directory).unwrap();
+        let suite = root.path().join("tests/system/axvisor");
+        let directory = suite.join("qemu/aarch64/fixture");
+        fs::create_dir_all(&directory).unwrap();
         fs::write(
             directory.join("build-aarch64-unknown-none-softfloat.toml"),
             "target='aarch64-unknown-none-softfloat'\n",
@@ -292,7 +293,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            directory.join("prepare.toml"),
+            directory.join("prerequisite.toml"),
             "timeout=10\n[[shell_check_steps]]\nshell_cmd='prepare'\n",
         )
         .unwrap();
@@ -311,7 +312,7 @@ shell_cmd='{name}'
 success_regex=['PASS']
 [axbuild]
 id='qemu/aarch64/fixture/{name}'
-requires=['../prepare.toml']
+requires=['../prerequisite.toml']
 "#
                 ),
             )
@@ -341,7 +342,7 @@ requires=['../prepare.toml']
         assert_eq!(standalone.runtime["timeout"].as_integer(), Some(40));
         assert!(load(&manifest, Some(&["missing".into()])).is_err());
         let discovered = super::super::discovery::discover_qemu_cases(
-            super::super::discovery::CaseSource::External(root.path()),
+            super::super::discovery::CaseSource::External(&suite),
             root.path(),
             ".",
             "aarch64",
@@ -351,6 +352,7 @@ requires=['../prepare.toml']
         .unwrap();
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].case.qemu_config_path, manifest);
+        super::super::catalog::verify_catalog_boot_group(root.path(), &manifest);
         let originals = ["first", "second"].map(|name| {
             let path = directory.join(name).join("qemu-aarch64.toml");
             let contents = fs::read_to_string(&path).unwrap();
@@ -359,7 +361,7 @@ requires=['../prepare.toml']
         });
         assert!(
             super::super::discovery::discover_qemu_cases(
-                super::super::discovery::CaseSource::External(root.path()),
+                super::super::discovery::CaseSource::External(&suite),
                 root.path(),
                 ".",
                 "aarch64",
@@ -382,7 +384,7 @@ requires=['../prepare.toml']
         .unwrap();
         assert!(
             super::super::discovery::discover_qemu_cases(
-                super::super::discovery::CaseSource::External(root.path()),
+                super::super::discovery::CaseSource::External(&suite),
                 root.path(),
                 ".",
                 "aarch64",

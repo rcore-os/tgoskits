@@ -103,7 +103,9 @@ struct ManifestDocument {
 struct CheckDocument {
     id: String,
     name: String,
-    command: String,
+    command: Option<String>,
+    #[serde(default)]
+    suite: Vec<crate::test::suite::CiSuite>,
     #[serde(default)]
     group: Option<String>,
     #[serde(default)]
@@ -288,7 +290,11 @@ fn load_manifest(path: &Path) -> anyhow::Result<Manifest> {
             path.display(),
             raw.id
         );
-        let command = raw.command.trim().to_owned();
+        let command = match raw.command {
+            Some(command) => command.trim().to_owned(),
+            None => crate::test::suite::CiSuite::local_command(&raw.suite)
+                .with_context(|| format!("{} check `{}`", path.display(), raw.id))?,
+        };
         ensure!(
             !command.is_empty(),
             "{} check `{}` must declare a non-empty command",
@@ -543,7 +549,10 @@ echo second
 id = "board-check"
 name = "Board check"
 runner = "board"
-command = "echo board"
+[[check.suite]]
+kind = "arceos-board"
+board = "example"
+resource = "lab"
 "#,
         )
         .unwrap();
@@ -602,6 +611,10 @@ command = "echo {id}"
         assert_eq!(arceos.group, "ArceOS");
         assert_eq!(arceos.checks[0].command, "echo first\necho second");
         assert_eq!(arceos.checks[1].runner, "board");
+        assert_eq!(
+            arceos.checks[1].command,
+            "cargo xtask test board --os arceos --board example --resource lab --tier main"
+        );
         assert!(profiles.get("board").unwrap().requires_board());
         assert!(!profiles.get("qcs").unwrap().requires_board());
     }

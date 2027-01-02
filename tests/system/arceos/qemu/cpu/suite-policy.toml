@@ -1,0 +1,10 @@
+[target.x86_64]
+resource = "cpu"
+requires = ["vmx"]
+
+[target.aarch64]
+resource = "cpu"
+
+[target.loongarch64]
+resource = "cpu"
+requires = ["lvz"]

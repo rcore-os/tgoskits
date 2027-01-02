@@ -219,7 +219,13 @@ pub fn run() -> Result<()> {
 fn hardware(action: Hardware) -> Result<Value> {
     use Hardware::*;
     match action {
-        Execute { plan, node, args } => agent::call(agent::Request::Execute { plan, node, args }),
+        Execute { plan, node, args } => {
+            anyhow::ensure!(
+                !is_test_query(&args),
+                "测试查询不会生成运行记录，请直接运行 cargo xtask（不经 hardware execute）"
+            );
+            agent::call(agent::Request::Execute { plan, node, args })
+        }
         Input { run, text } => agent::call(agent::Request::Input { run, text }),
         Release { run } => agent::call(agent::Request::Release { run }),
         Video { run, source } => video::publish(&Workspace::open()?, run, source),
@@ -262,6 +268,29 @@ fn hardware(action: Hardware) -> Result<Value> {
             Ok(json!({"path": output}))
         }
     }
+}
+
+fn is_test_query(args: &[String]) -> bool {
+    let tail = match args {
+        [command, tail @ ..] if command == "test" => {
+            if tail.first().is_some_and(|action| action == "check") {
+                return true;
+            }
+            tail
+        }
+        [os, command, tail @ ..]
+            if matches!(os.as_str(), "arceos" | "axvisor" | "axloader" | "starry")
+                && command == "test" =>
+        {
+            tail
+        }
+        _ => return false,
+    };
+    tail.first().is_some_and(|action| action == "help")
+        || tail
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| matches!(arg.as_str(), "--list" | "-l" | "--plan" | "--help" | "-h"))
 }
 
 fn apply_plan(file: PathBuf, create: bool) -> Result<Value> {

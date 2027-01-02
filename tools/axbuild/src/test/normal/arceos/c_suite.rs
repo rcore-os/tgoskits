@@ -1,5 +1,5 @@
 mod bindings;
-mod catalog;
+pub(super) mod catalog;
 mod listing;
 
 use std::{
@@ -16,12 +16,12 @@ use ostool::run::qemu::QemuConfig;
 
 use super::{
     ARCEOS_C_TEST_BUILD_GROUP,
-    assets::{arceos_c_test_dir, build_config_path, qemu_config_path},
+    assets::{arceos_c_test_dir, build_config_path, prepare_test_request, qemu_config_path},
     types::CTestArtifactPaths,
 };
 use crate::{
     arceos::{ArceOS, build, cbuild, rootfs},
-    context::{BuildCliArgs, SnapshotPersistence},
+    context::{BuildCliArgs, RequestEnvironment},
     execution::{host_http::HostHttpServerGuard, qemu as qemu_test},
 };
 
@@ -35,59 +35,11 @@ pub(crate) fn c_qemu_batch_listing(
         .map(|selection| format!("{} ({} tests; 1 boot)", selection.id, selection.tests.len()))
         .collect())
 }
-pub(crate) fn arceos_c_test_suit_build_config_path(
-    root: &Path,
-    target: &str,
-) -> anyhow::Result<PathBuf> {
-    build_config_path(root, target, "ArceOS C test suite")
-}
-pub(crate) fn arceos_c_test_suit_qemu_config_path(
-    root: &Path,
-    arch: &str,
-) -> anyhow::Result<PathBuf> {
-    qemu_config_path(root, arch, "ArceOS C test suite")
-}
-fn load_c_test_build_config(path: &Path) -> anyhow::Result<build::ArceosConfig> {
-    let config = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
-        &crate::context::workspace_root_path()?,
-        Some(path),
-        None,
-    )?
-    .config;
-    if config.app_c.is_none() {
-        bail!("ArceOS C build config must set app-c source directory");
-    }
-    Ok(config)
-}
-fn load_c_test_qemu_config(path: &Path) -> anyhow::Result<QemuConfig> {
-    toml::from_str(&fs::read_to_string(path)?).context("parse C QEMU configuration")
-}
-fn c_test_artifact_index(arch: &str) -> usize {
-    match arch {
-        "x86_64" => 0,
-        "aarch64" => 1,
-        "riscv64" => 2,
-        "loongarch64" => 3,
-        _ => unreachable!("validated C architecture"),
-    }
-}
-fn c_test_artifact_paths(target: &Path, id: &str, arch: &str) -> CTestArtifactPaths {
-    CTestArtifactPaths {
-        target_dir: target
-            .join("axbuild/arceos-c")
-            .join(ARCEOS_C_TEST_BUILD_GROUP)
-            .join("cargo"),
-        out_dir: target
-            .join("axbuild/arceos-c")
-            .join(id)
-            .join(format!("out-{}", c_test_artifact_index(arch))),
-    }
-}
-
 pub(crate) async fn test_c_qemu(
     arceos: &mut ArceOS,
     target: &str,
     selected: Option<&str>,
+    environment: &RequestEnvironment,
 ) -> anyhow::Result<()> {
     let arch = crate::context::arch_for_target_checked(target)?;
     let root = arceos_c_test_dir(arceos);
@@ -103,7 +55,17 @@ pub(crate) async fn test_c_qemu(
     for selection in selections {
         let name = format!("c/{}", selection.id);
         let case_started = Instant::now();
-        match build_and_run(arceos, target, arch, &root, &catalog, &selection).await {
+        match build_and_run(
+            arceos,
+            target,
+            arch,
+            &root,
+            &catalog,
+            &selection,
+            environment,
+        )
+        .await
+        {
             Ok(()) => {
                 println!("ok: {name}");
                 summary.pass_with_detail(name, format!("{:.2?}", case_started.elapsed()));
@@ -121,18 +83,20 @@ pub(crate) async fn test_c_qemu(
     )
 }
 
-async fn build_and_run(
+pub(super) async fn build_and_run(
     arceos: &mut ArceOS,
     target: &str,
     arch: &str,
     root: &Path,
     catalog: &Catalog,
     selection: &Selection<'_>,
+    environment: &RequestEnvironment,
 ) -> anyhow::Result<()> {
     let build_path = arceos_c_test_suit_build_config_path(root, target)?;
     let qemu_path = arceos_c_test_suit_qemu_config_path(root, arch)?;
     let mut qemu = load_c_test_qemu_config(&qemu_path)?;
-    let request = arceos.prepare_request(
+    let request = prepare_test_request(
+        arceos,
         BuildCliArgs {
             preset: None,
             config: Some(build_path.clone()),
@@ -143,8 +107,7 @@ async fn build_and_run(
             debug: false,
         },
         None,
-        None,
-        SnapshotPersistence::Discard,
+        environment,
     )?;
     // Request resolution makes file-relative paths absolute and applies
     // environment overrides; execution must use that resolved configuration.
@@ -205,6 +168,56 @@ async fn build_and_run(
         .prepare_elf_artifact(output.elf_path, qemu.to_bin)
         .await?;
     arceos.app.run_prepared_qemu(qemu).await
+}
+
+pub(crate) fn arceos_c_test_suit_build_config_path(
+    root: &Path,
+    target: &str,
+) -> anyhow::Result<PathBuf> {
+    build_config_path(root, target, "ArceOS C test suite")
+}
+pub(crate) fn arceos_c_test_suit_qemu_config_path(
+    root: &Path,
+    arch: &str,
+) -> anyhow::Result<PathBuf> {
+    qemu_config_path(root, arch, "ArceOS C test suite")
+}
+fn load_c_test_build_config(path: &Path) -> anyhow::Result<build::ArceosConfig> {
+    let config = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
+        &crate::context::workspace_root_path()?,
+        Some(path),
+        None,
+    )?
+    .config;
+    if config.app_c.is_none() {
+        bail!("ArceOS C build config must set app-c source directory");
+    }
+    Ok(config)
+}
+fn load_c_test_qemu_config(path: &Path) -> anyhow::Result<QemuConfig> {
+    toml::from_str(&fs::read_to_string(path)?).context("parse C QEMU configuration")
+}
+fn c_test_artifact_paths(target: &Path, id: &str, arch: &str) -> CTestArtifactPaths {
+    CTestArtifactPaths {
+        target_dir: target
+            .join("axbuild/arceos-c")
+            .join(ARCEOS_C_TEST_BUILD_GROUP)
+            .join("cargo"),
+        out_dir: target
+            .join("axbuild/arceos-c")
+            .join(id)
+            .join(format!("out-{}", c_test_artifact_index(arch))),
+    }
+}
+
+fn c_test_artifact_index(arch: &str) -> usize {
+    match arch {
+        "x86_64" => 0,
+        "aarch64" => 1,
+        "riscv64" => 2,
+        "loongarch64" => 3,
+        _ => unreachable!("validated C architecture"),
+    }
 }
 
 #[cfg(test)]
