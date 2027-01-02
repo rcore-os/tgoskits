@@ -21,6 +21,8 @@ cargo xtask test board --os starry --board aka-00-sg2002
 
 `--case` 可重复或用逗号分隔，按 ID、目录前缀或 `ID@变体` 过滤；拼错其中一项也会失败。`--tier` 默认为 `main`，`nightly` 和 `manual` 需要显式选择。无自动判定的手工配置只能列出，不能当作通过。应用、性能、NixOS 和专项入口不属于普通整套。
 
+Starry 的 `[axbuild] standalone = true` 不进入自动层级。例如 `cargo xtask test qemu --os starry --arch x86_64 --tier manual --case qemu/x86_64/kvm-vmx` 需要支持嵌套虚拟化的 Intel 主机，和普通 `kvm` 内核测试不同。
+
 一台机器不能同时具备 Intel VMX 和 AMD SVM。`cargo xtask test qemu --os axvisor --arch x86_64 --plan` 可查看两组；实际执行时分别在对应机器传 `--resource vmx`、`--resource svm`。单组通过不能代表整套通过。真板必须指定板型，不能由架构推测。
 
 ### 新用例如何加入 CI

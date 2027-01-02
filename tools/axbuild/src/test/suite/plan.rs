@@ -233,7 +233,13 @@ impl Record {
         }
         let policy = policies.resolve(root, target, &mut case, companion)?;
         ensure!(
-            !case.manual_only || policy.tier == "manual",
+            !case.explicit_only || policy.tier == "manual",
+            "{:?}: standalone case cannot run in tier {}",
+            case.run,
+            policy.tier
+        );
+        ensure!(
+            !case.missing_verdict || policy.tier == "manual",
             "{:?}: missing automated verdict for tier {}",
             case.run,
             policy.tier
@@ -424,6 +430,22 @@ mod tests {
         fs::write(&path, declaration.replace("'lab'", "'other'"))?;
         let missing = Owners::load(&root)?;
         assert!(Plan::new(&root, &target, &missing, &jobs).is_err());
+        let Jobs::Starry(entries) = &mut jobs[0] else {
+            panic!("expected Starry jobs")
+        };
+        entries
+            .iter_mut()
+            .find(|e| e.case.id == "first")
+            .unwrap()
+            .case
+            .explicit_only = true;
+        let mut scoped = Plan::new(&root, &target, &owners, &jobs)?;
+        args.cases.clear();
+        scoped.select(&root, &args)?;
+        assert_eq!(scoped.decisions().filter(|&run| run).count(), 1);
+        args.tier = "manual".into();
+        scoped.select(&root, &args)?;
+        assert_eq!(scoped.decisions().filter(|&run| run).count(), 1);
         let Jobs::Starry(entries) = jobs.remove(0) else {
             panic!("expected Starry jobs")
         };

@@ -44,7 +44,7 @@ from ci_suite import (
     resolve_suite_selections,
     validate_suite_catalog,
 )
-from ci_suite_paths import system_suite_os
+from ci_suite_paths import SYSTEM_SUITE_ROOTS, system_suite_os
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_REPOSITORY = "rcore-os/tgoskits"
@@ -1042,12 +1042,21 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     ):
         return True
 
-    system_oses = {
-        suite["kind"].split("-", maxsplit=1)[0]
+    routes = [
+        suite["kind"].split("-", maxsplit=1)
         for suite in check.get("suite", ())
         if is_system_suite(check, suite)
-    }
-    if system_oses:
+    ]
+    if routes:
+        # A verified, modification-only diff in one environment cannot
+        # require a different runner. Shared roots and renames stay broad.
+        since = impact.system_since
+        if since is not None:
+            root = SYSTEM_SUITE_ROOTS[since.os_name]
+            for env in ("qemu", "board"):
+                if all(Path(p).is_relative_to(root / env) for p in impact.changed_paths):
+                    return any(os == since.os_name and kind == env for os, kind in routes)
+        system_oses = {os for os, _ in routes}
         # Some checks run a second OS or consume it as a guest. An edit to
         # either system tree must not bypass the combined check.
         system_oses.update(target.partition(":")[0] for target in impact_targets)
