@@ -795,6 +795,61 @@ static void test_write_metadata(const char *name, const char *dir)
 			CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "failed copy_file_range changed atime");
 			CHECK_CLEANUP(close(ro_fd) == 0, "close readonly copy target");
 		}
+		/* Same-inode short copy clamped at EOF must not be misclassified as overlapping. */
+		int same_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_RDWR, 0);
+		CHECK(same_fd >= 0, "open second same-inode copy fd");
+		if (same_fd >= 0) {
+			CHECK_RET(ftruncate(dst_fd, 0), 0, "truncate same-inode copy file");
+			CHECK_RET(pwrite(dst_fd, "abcd", 4, 0), 4, "seed same-inode copy file");
+			off_t s_in = 3, s_out = 4;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  1, "same-inode short copy at eof");
+			CHECK(s_in == 4 && s_out == 5, "same-inode short copy offsets");
+			char content[6] = { 0 };
+			CHECK_RET(pread(dst_fd, content, sizeof(content), 0), 5, "read same-inode copy result");
+			CHECK(memcmp(content, "abcdd", 5) == 0, "same-inode short copy bytes");
+
+			/* Source already at EOF with equal offsets returns 0 without advancing atime. */
+			CHECK_RET(utimensat(AT_FDCWD, dst_path, fixed, 0), 0, "reset before same-inode eof copy");
+			s_in = 5;
+			s_out = 5;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  0, "same-inode eof equal-offset copy");
+			CHECK(s_in == 5 && s_out == 5, "same-inode eof copy offsets");
+			CHECK(timespec_eq(fd_status(dst_fd).st_atim, fixed[0]),
+			      "same-inode eof copy changed atime");
+
+			/* Actual overlap on the clamped range still returns EINVAL. */
+			s_in = 1;
+			s_out = 2;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 2UL, 0U),
+				  EINVAL, "same-inode overlapping copy");
+
+			/* Raw unsigned wrap, negative offset, past-EOF INT64_MAX source, and INT64_MAX target. */
+			s_in = -1;
+			s_out = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EOVERFLOW, "wrapping offset copy_file_range");
+			s_in = -2;
+			s_out = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EINVAL, "negative offset copy_file_range");
+			s_in = INT64_MAX;
+			s_out = 0;
+			CHECK_RET(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  0, "past-eof INT64_MAX source copy_file_range");
+			CHECK(timespec_eq(fd_status(dst_fd).st_atim, fixed[0]),
+			      "past-eof INT64_MAX source copy_file_range changed atime");
+			s_in = 0;
+			s_out = INT64_MAX;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EFBIG, "INT64_MAX target copy_file_range");
+			s_in = -2;
+			s_out = INT64_MAX;
+			CHECK_ERR(syscall(SYS_copy_file_range, dst_fd, &s_in, same_fd, &s_out, 1UL, 0U),
+				  EFBIG, "negative-in INT64_MAX-target copy_file_range");
+			CHECK_CLEANUP(close(same_fd) == 0, "close second same-inode copy fd");
+		}
 		int cd = close(dst_fd), ud = unlink(dst_path);
 		CHECK_CLEANUP(cd == 0 && ud == 0, "cleanup copy target");
 	}

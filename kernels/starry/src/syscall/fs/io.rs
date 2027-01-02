@@ -1069,26 +1069,34 @@ pub fn sys_copy_file_range(
         off_out.vm_read(current)?
     };
 
-    if len > 0 && meta_in.device == meta_out.device && meta_in.inode == meta_out.inode {
-        let copy_last = (len as u64)
-            .checked_sub(1)
-            .ok_or(StarryError::InvalidInput)?;
-
-        let in_end = pos_in
-            .checked_add(copy_last)
-            .ok_or(StarryError::InvalidInput)?;
-
-        let out_end = pos_out
-            .checked_add(copy_last)
-            .ok_or(StarryError::InvalidInput)?;
-
-        if in_end >= pos_out && pos_in <= out_end {
-            return Err(StarryError::InvalidInput);
-        }
+    // Match Linux v6.12 generic_copy_file_checks + rw_verify_area:
+    // check raw unsigned offset wrap first, enforce target max_offset before
+    // negative-offset rejection, clamp to source EOF and target max_offset,
+    // then check same-inode overlap.
+    let raw_len = len as u64;
+    if pos_in.checked_add(raw_len).is_none() || pos_out.checked_add(raw_len).is_none() {
+        return Err(StarryError::from(Errno::EOVERFLOW));
+    }
+    let max_offset = i64::MAX as u64;
+    if pos_out == max_offset {
+        return Err(StarryError::from(Errno::EFBIG));
+    }
+    if (pos_in as i64) < 0 || (pos_out as i64) < 0 {
+        return Err(StarryError::InvalidInput);
     }
 
     let size_in = file_in.inner().backend()?.len()?;
-    let len = len.min(size_in.saturating_sub(pos_in).min(usize::MAX as u64) as usize);
+    let len = len
+        .min(size_in.saturating_sub(pos_in).min(usize::MAX as u64) as usize)
+        .min((max_offset - pos_out).min(usize::MAX as u64) as usize);
+
+    if len > 0 && meta_in.device == meta_out.device && meta_in.inode == meta_out.inode {
+        let in_end = pos_in + len as u64;
+        let out_end = pos_out + len as u64;
+        if in_end > pos_out && pos_in < out_end {
+            return Err(StarryError::InvalidInput);
+        }
+    }
 
     let src: SendFileSource = if !off_in.is_null() {
         SendFileSource::Offset {

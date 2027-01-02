@@ -532,10 +532,7 @@ fn touch_atime(location: &Location) -> VfsResult<()> {
                 return Ok(());
             }
         }
-        tx.update(MetadataUpdate {
-            atime: Some(now),
-            ..Default::default()
-        })
+        tx.touch_atime(now)
     })
 }
 

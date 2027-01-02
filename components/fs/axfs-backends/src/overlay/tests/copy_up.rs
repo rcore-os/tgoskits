@@ -1672,3 +1672,176 @@ fn overlay_storage_preserves_the_outer_writers_setid_policy() {
         }
     }
 }
+
+#[test]
+fn lower_read_does_not_copy_up_for_implicit_atime() {
+    use axfs_ng_vfs::{AtimePolicy, DetachedMount, FileTime, MountOptions};
+
+    let _pages = lock_test_page_provider();
+    let fs = seeded_overlay(
+        &[("lower", b"lower-data")],
+        &[("upper", b"upper-data")],
+        false,
+    )
+    .unwrap();
+    let mount = DetachedMount::new(
+        &fs,
+        "overlay",
+        MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        },
+    );
+    let root = mount.root_location();
+
+    let has_upper = |loc: &Location| {
+        loc.entry()
+            .downcast::<OverlayFile>()
+            .unwrap()
+            .owner
+            .upper()
+            .is_some()
+    };
+
+    // Implicit read on a lower-only file under strictatime must not trigger copy-up.
+    let lower = root.lookup_no_follow("lower").unwrap();
+    let lower_backing = backing_entry(lower.entry()).unwrap();
+    assert!(!has_upper(&lower));
+    let file = open_read(lower.clone()).unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(file.read_for_io(&mut byte[..], 0), Ok(1));
+    assert_eq!(&byte, b"l");
+    assert!(!has_upper(&lower));
+    assert!(backing_entry(lower.entry()).unwrap().ptr_eq(&lower_backing));
+    drop(file);
+    assert!(!has_upper(&lower));
+    assert!(backing_entry(lower.entry()).unwrap().ptr_eq(&lower_backing));
+
+    // Explicit atime update (utimensat path) still copies up the lower file.
+    let explicit = FileTime::new(123, 0).unwrap();
+    lower
+        .update_metadata(MetadataUpdate {
+            atime: Some(explicit),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(has_upper(&lower));
+    let copied = backing_entry(lower.entry()).unwrap();
+    assert!(!copied.ptr_eq(&lower_backing));
+    assert_eq!(copied.metadata().unwrap().atime, explicit);
+
+    // Implicit read on an already-upper file publishes atime immediately.
+    let upper = root.lookup_no_follow("upper").unwrap();
+    assert!(has_upper(&upper));
+    let upper_backing = backing_entry(upper.entry()).unwrap();
+    let old = FileTime::new(-1, 0).unwrap();
+    upper
+        .update_metadata(MetadataUpdate {
+            atime: Some(old),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(upper.metadata().unwrap().atime, old);
+    let file = open_read(upper.clone()).unwrap();
+    assert_eq!(file.read_for_io(&mut byte[..], 0), Ok(1));
+    assert_eq!(&byte, b"u");
+    assert!(upper.metadata().unwrap().atime > old);
+    assert!(upper_backing.metadata().unwrap().atime > old);
+}
+
+#[test]
+fn nested_overlay_read_does_not_copy_up_inner_lower_for_implicit_atime() {
+    use axfs_ng_vfs::{AtimePolicy, DetachedMount, MountOptions};
+
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+
+    let inner_lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let inner_lower_sub = inner_lower
+        .create("sub", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let inner_file = open_write(
+        inner_lower_sub
+            .create("lower", CreateSpec::Regular, ATTR)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inner_file.write_at(&b"nested-data"[..], 0).unwrap(), 11);
+    drop(inner_file);
+    inner_lower.mountpoint().set_readonly(true).unwrap();
+
+    let inner_upper = root
+        .create("inner_upper", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let inner_work = root
+        .create("inner_work", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let inner_fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![inner_lower],
+            upper_dir: Some(inner_upper),
+            work_dir: Some(inner_work),
+        },
+    )
+    .unwrap();
+    let inner_mount = DetachedMount::new(
+        &inner_fs,
+        "inner-overlay",
+        MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        },
+    );
+    let inner_root = inner_mount.root_location();
+    let outer_upper = inner_root.lookup_no_follow("sub").unwrap();
+    let outer_work = inner_root
+        .create("outer_work", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let outer_lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    outer_lower.mountpoint().set_readonly(true).unwrap();
+
+    let outer_fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![outer_lower],
+            upper_dir: Some(outer_upper.clone()),
+            work_dir: Some(outer_work),
+        },
+    )
+    .unwrap();
+    let outer_mount = DetachedMount::new(
+        &outer_fs,
+        "outer-overlay",
+        MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        },
+    );
+
+    let has_upper = |loc: &Location| {
+        loc.entry()
+            .downcast::<OverlayFile>()
+            .unwrap()
+            .owner
+            .upper()
+            .is_some()
+    };
+
+    let inner_target = outer_upper.lookup_no_follow("lower").unwrap();
+    let outer_target = outer_mount
+        .root_location()
+        .lookup_no_follow("lower")
+        .unwrap();
+    assert!(has_upper(&outer_target));
+    assert!(!has_upper(&inner_target));
+
+    let file = open_read(outer_target).unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(file.read_for_io(&mut byte[..], 0), Ok(1));
+    assert_eq!(&byte, b"n");
+    drop(file);
+
+    assert!(!has_upper(&inner_target));
+}

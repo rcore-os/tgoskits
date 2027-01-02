@@ -1142,6 +1142,11 @@ impl MetadataTransaction<'_> {
     pub fn update(&mut self, update: MetadataUpdate) -> VfsResult<()> {
         self.location.entry.apply_metadata_raw(update)
     }
+
+    /// Records an implicit read-driven access-time update on the locked inode.
+    pub fn touch_atime(&mut self, atime: crate::FileTime) -> VfsResult<()> {
+        self.location.entry.touch_atime_raw(atime)
+    }
 }
 
 impl InodeLock {

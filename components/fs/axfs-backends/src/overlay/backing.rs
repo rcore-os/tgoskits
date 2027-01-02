@@ -13,7 +13,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OverlayFs,
-    copy_up::{apply_upper_metadata_raw, open_read, open_write},
+    copy_up::{apply_upper_metadata_raw, open_read, open_write, touch_upper_atime_raw},
     owner::InodeOwner,
 };
 
@@ -133,6 +133,13 @@ impl NodeOps for OverlayFile {
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         apply_upper_metadata_raw(&self.ensure_upper()?, update)
+    }
+
+    fn touch_atime(&self, atime: axfs_ng_vfs::FileTime) -> VfsResult<()> {
+        let Some(upper) = self.owner.upper() else {
+            return Ok(());
+        };
+        touch_upper_atime_raw(&upper, atime)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {

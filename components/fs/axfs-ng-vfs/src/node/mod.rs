@@ -88,6 +88,17 @@ pub trait NodeOps: Send + Sync + 'static {
     /// on mode, owner, or explicit timestamp updates).
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
+    /// Records an implicit access-time update triggered by reading the node.
+    ///
+    /// Unlike [`Self::update_metadata`], layered backends such as overlayfs may
+    /// skip implicit access-time writes when persisting them would force a copy-up.
+    fn touch_atime(&self, atime: crate::FileTime) -> VfsResult<()> {
+        self.update_metadata(MetadataUpdate {
+            atime: Some(atime),
+            ..Default::default()
+        })
+    }
+
     /// Gets the filesystem
     fn filesystem(&self) -> &dyn FilesystemOps;
 
@@ -600,6 +611,11 @@ impl DirEntry {
     /// backend already holds its metadata transaction.
     pub fn apply_metadata_raw(&self, update: MetadataUpdate) -> VfsResult<()> {
         self.0.node.update_metadata(update)
+    }
+
+    /// Records an implicit access-time update while the caller holds [`InodeLock`].
+    pub fn touch_atime_raw(&self, atime: crate::FileTime) -> VfsResult<()> {
+        self.0.node.touch_atime(atime)
     }
 
     /// Creates a regular-file dentry for `node` with the supplied reference.
