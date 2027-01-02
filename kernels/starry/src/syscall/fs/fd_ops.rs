@@ -757,10 +757,9 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         new_fd as usize,
         flags.contains(Dup3Flags::O_CLOEXEC),
     )?;
-    // `release_locks_on_close()` walks all fd tables via
-    // `fd_tables_contain_file()` (acquiring `FD_TABLE`), so it must run AFTER
-    // the write lock is released — otherwise every dup2()/dup3() that replaces
-    // an open fd self-deadlocks (shell pipeline redirection, etc.).
+    // `release_locks_on_close()` and the destructor that runs when the last
+    // reference goes take the lock tables, so keep them outside the fd table
+    // write guard to preserve one lock order.
     // The displaced slot also carries its `/proc` installation identity out of
     // the table lock, so both are released here.
     if let Some(displaced) = displaced.into_descriptor() {

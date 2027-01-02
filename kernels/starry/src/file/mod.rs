@@ -38,7 +38,6 @@ use core::{
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
-use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FileTime, FilesystemId, Location};
 use axpoll::Readiness;
 use downcast_rs::{DowncastSync, impl_downcast};
@@ -79,7 +78,7 @@ use crate::{
     StarryError, StarryResult,
     mm::SharedMapping,
     sync::RawSpinRwLock,
-    task::{PidIdentityId, Thread, current_user_task, tasks, try_thread_arc},
+    task::{PidIdentityId, Thread, current_user_task, try_thread_arc},
 };
 
 /// Mount-independent identity for inode-scoped state.
@@ -1138,21 +1137,6 @@ pub fn close_file_like(fd: c_int) -> StarryResult {
     Ok(())
 }
 
-fn fd_tables_contain_file(file: &Arc<dyn FileLike>) -> bool {
-    tasks().into_iter().any(|task| {
-        if task.state() == ThreadState::Exited {
-            return false;
-        }
-        let Some(table) = task.as_thread().fd_table() else {
-            return false;
-        };
-        let table = table.read();
-        table
-            .ids()
-            .any(|id| table.get(id).is_some_and(|fd| Arc::ptr_eq(&fd.inner, file)))
-    })
-}
-
 fn notify_close_write(fd: &FileDescriptor) {
     let access = fd.inner.open_flags() & O_ACCMODE;
     if access != O_WRONLY && access != O_RDWR {
@@ -1169,15 +1153,23 @@ fn notify_close_write(fd: &FileDescriptor) {
     }
 }
 
+/// Releases the `flock(2)` entry owned by `desc`, if it has an inode key.
+/// Called from `Drop` on every `FileLike` type that implements `inode_key()`.
+pub(super) fn release_ofd_flock_on_drop<T: FileLike>(desc: &T) {
+    if let Some(key) = desc.inode_key() {
+        crate::syscall::release_ofd_flock(key, desc as *const T as usize);
+    }
+}
+
 /// Close-time advisory-lock cleanup (the kernel side of POSIX
-/// "close-eats-locks", plus OFD release-on-last-close):
+/// "close-eats-locks", plus description release on last reference):
 ///
 ///   1. Drop every POSIX record lock the calling pid owns on the inode
 ///      (Linux `locks_remove_posix()` driven by `filp_close()`).
-///   2. Drop the `FileDescriptor` so the `Arc<dyn FileLike>` ref
-///      count goes down — if this was the last reference, any OFD locks
-///      held against the now-dead OFD are released (their entries are
-///      pruned the next time something walks the table).
+///   2. Drop the `FileDescriptor` so the `Arc<dyn FileLike>` ref count
+///      goes down — if this was the last reference, `Drop` releases any
+///      `flock(2)` entry immediately via `release_ofd_flock()` (and wakes
+///      its waiters); `fcntl` OFD entries are pruned lazily via `Weak`.
 ///   3. Wake `F_SETLKW`/`F_OFD_SETLKW` waiters parked on this inode so
 ///      they can re-check whether the freed range now lets them through.
 ///
@@ -1194,15 +1186,14 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     fd.inner.on_close(owner);
     notify_close_write(&fd);
     if let Some(k) = key {
+        // Only the POSIX record locks this pid owns go now: an flock belongs to
+        // the open file description, which outlives this descriptor whenever
+        // anything else still refers to it and releases on Drop.
         crate::syscall::release_inode_posix_locks(owner, k);
-        crate::syscall::release_flock_lock_on_close(k, &fd.inner, || {
-            fd_tables_contain_file(&fd.inner)
-        });
     }
     drop(fd);
     if let Some(k) = key {
         crate::syscall::wake_lock_waiters(k);
-        crate::syscall::wake_flock_waiters(k);
     }
 }
 
@@ -2374,13 +2365,22 @@ mod flock_close_tests {
     use super::{Directory, FileLike};
 
     #[test]
-    fn unlocked_close_does_not_inspect_other_descriptor_tables() {
+    fn dropping_unlocked_description_leaves_other_flock_intact() {
         let filesystem = axfs_backends::memory::ramfs();
         let location = axfs_ng_vfs::Mountpoint::new_root(&filesystem).root_location();
-        let file: Arc<dyn FileLike> = Arc::new(Directory::new(location, 0).unwrap());
-        let key = file.inode_key().unwrap();
-        crate::syscall::release_flock_lock_on_close(key, &file, || {
-            panic!("an unlocked close must not inspect unrelated descriptor tables")
-        });
+        let holder: Arc<dyn FileLike> = Arc::new(Directory::new(location.clone(), 0).unwrap());
+        let bystander: Arc<dyn FileLike> = Arc::new(Directory::new(location, 0).unwrap());
+        let key = holder.inode_key().unwrap();
+        crate::syscall::flock_test_insert_exclusive(key, &holder);
+        drop(bystander);
+        assert!(
+            crate::syscall::flock_test_is_locked(key),
+            "dropping an unlocked description must not release another description's flock"
+        );
+        drop(holder);
+        assert!(
+            !crate::syscall::flock_test_is_locked(key),
+            "dropping the last reference to the holding description must release its flock"
+        );
     }
 }

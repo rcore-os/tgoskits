@@ -237,3 +237,9 @@ impl Readiness for MountTableFile {
         ready | changed
     }
 }
+
+impl Drop for MountTableFile {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

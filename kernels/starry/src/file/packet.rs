@@ -354,3 +354,9 @@ impl Readiness for PacketSocket {
         events
     }
 }
+
+impl Drop for PacketSocket {
+    fn drop(&mut self) {
+        super::release_ofd_flock_on_drop(self);
+    }
+}

@@ -27,10 +27,7 @@ pub use self::{
     inotify::*,
     io::*,
     io_uring::*,
-    lock::{
-        release_flock_lock_on_close, release_inode_posix_locks, release_pid_flock_locks,
-        release_pid_locks, wake_flock_waiters, wake_lock_waiters,
-    },
+    lock::{release_inode_posix_locks, release_ofd_flock, release_pid_locks, wake_lock_waiters},
     memfd::*,
     mount::*,
     pidfd::*,
@@ -150,6 +147,9 @@ impl AccessPolicy for Cred {
     }
 }
 
+#[cfg(all(test, not(axtest)))]
+pub(crate) use lock::{flock_test_insert_exclusive, flock_test_is_locked};
+
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
@@ -183,3 +183,4 @@ mod tests {
         assert!(Cred::root().can_write_regular(111, 222, NodePermission::empty()));
     }
 }
+
