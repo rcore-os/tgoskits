@@ -631,7 +631,7 @@ static void release_guest(struct guest g, size_t size)
 }
 
 /* Enter through LSTAR, then use SWAPGS and CR2 across userspace MMIO. */
-static void check_long_syscall(struct guest g, uint64_t entry)
+static void check_long_syscall(struct guest g, uint64_t entry, int starry)
 {
     const uint8_t handler[] = {
         0x44, 0x89, 0x87, 0, 0x20, 0, 0,       /* mov %r8d, 0x2000(%rdi): ROM */
@@ -711,24 +711,47 @@ static void check_long_syscall(struct guest g, uint64_t entry)
         {0x6320, READ32, 0x10000},      /* unmask the timer */
         {0x6320, WRITE32, 0},
     };
-    for (size_t i = 0; i < sizeof(accesses) / sizeof(accesses[0]); ++i) {
+    const size_t count = sizeof(accesses) / sizeof(accesses[0]);
+    const uint64_t logic_flags = 0x8c5; /* OF, SF, ZF, PF, CF */
+    const uint64_t zf = UINT64_C(1) << 6;
+    struct kvm_regs before = {0};
+    for (size_t i = 0; i < count; ++i) {
         run_vcpu(g.cpu);
         CHECK(g.run->exit_reason == KVM_EXIT_MMIO && g.run->mmio.len == 4);
         CHECK(g.run->mmio.phys_addr == accesses[i].addr);
         CHECK(g.run->mmio.is_write == (accesses[i].direction == WRITE32));
+        /* The final AND reads the masked timer and writes back zero. */
+        if (starry && i + 2 == count) {
+            CHECK(ioctl(g.cpu, KVM_GET_REGS, &before) == 0);
+            CHECK(!(before.rflags & zf));
+        }
         if (g.run->mmio.is_write)
             CHECK(!memcmp(g.run->mmio.data, &accesses[i].value, sizeof(uint32_t)));
         else
             memcpy(g.run->mmio.data, &accesses[i].value, sizeof(uint32_t));
     }
     CHECK(g.run->cr8 == 3);
+    if (starry) {
+        /* Linux may already write back registers on the MMIO write exit. */
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == before.rip);
+        CHECK((r.rflags & logic_flags) == (before.rflags & logic_flags));
+
+        /* Complete the write without executing the following MOV from CR8. */
+        g.run->immediate_exit = 1;
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0);
+        CHECK(r.rip == before.rip + 10); /* andl imm32, disp32(%rdi) */
+        CHECK(r.rflags & zf);
+        g.run->immediate_exit = 0;
+    }
     run_vcpu(g.cpu);
     CHECK(g.run->exit_reason == KVM_EXIT_SET_TPR && g.run->cr8 == 1);
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler) - 1);
     run_vcpu(g.cpu);
     CHECK(g.run->exit_reason == KVM_EXIT_HLT);
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &r) == 0 && r.rip == entry + 0x100 + sizeof(handler));
-    CHECK((r.r11 & 1) && !r.r14 && (r.rflags & 0x8c5) == 0x44 && r.rcx == entry + 0x82);
+    CHECK((r.r11 & 1) && !r.r14 && (r.rflags & logic_flags) == 0x44 && r.rcx == entry + 0x82);
     CHECK(r.rax == 0xc0170011 && r.rdx == 0x11);
     CHECK(r.rbx == 1 && r.r8 == 1 && r.r9 == version && r.r10 == 3 && g.run->cr8 == 1);
     CHECK(r.r12 == marker && r.r13 == 0x12345678 && r.r15 == reply);
@@ -866,7 +889,7 @@ static void check_long_mode(int kvm, size_t size, int bootstrap, int starry)
            bootstrap ? "guest" : "SET_SREGS", (unsigned long long)r.rip,
            (unsigned long long)s.efer, (unsigned long long)r.r8);
     if (bootstrap)
-        check_long_syscall(g, entry);
+        check_long_syscall(g, entry, starry);
     else
         check_long_fault(g, entry);
     release_guest(g, size);
