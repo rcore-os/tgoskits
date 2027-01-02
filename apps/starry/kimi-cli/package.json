@@ -1,0 +1,7 @@
+{
+  "name": "kimi-cli-rootfs",
+  "private": true,
+  "dependencies": {
+    "@moonshot-ai/kimi-code": "2.11.1"
+  }
+}
