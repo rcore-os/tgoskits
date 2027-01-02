@@ -9,6 +9,10 @@ keywords = ["arceos", "io", "no-std"]
 categories = ["no-std"]
 license = "Apache-2.0"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "alloc"
+features = ["alloc"]
+
 [features]
 alloc = []
 default = []

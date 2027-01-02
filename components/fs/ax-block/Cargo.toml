@@ -6,6 +6,14 @@ license.workspace = true
 repository = "https://github.com/rcore-os/tgoskits"
 description = "Portable physical block runtime, coherent cache and volume layout"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+write-zeroes+reclaim"
+features = ["host-test", "write-zeroes", "reclaim"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 host-image-tests = ["host-test"]
 cache = ["dep:bitflags", "dep:hashbrown"]

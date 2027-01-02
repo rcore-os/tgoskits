@@ -9,6 +9,10 @@ keywords = ["acpi", "aml", "firmware", "no_std"]
 categories = ["no-std", "embedded", "hardware-support"]
 build = "build.rs"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [build-dependencies]
 cc.workspace = true
 

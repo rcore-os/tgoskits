@@ -16,7 +16,7 @@
 
 - 把库软件包纳入审计候选集合。
 - 把示例或只有二进制目标的软件包纳入候选集合。
-- 普通包使用完整 `cargo test -p <package>`，不使用 `--no-run`；带 `host-test`、固定 feature profile 或测试发现断言的软件包使用 `cargo xtask test` 的对应 profile。
+- 普通包使用完整 `cargo test -p <package>`，不使用 `--no-run`。声明了 `std_test_profiles`、仍使用旧的 `std_test_features` 或定义了 `host-test` 的候选包，从脚本的默认功能探测中排除。修正旧声明后，通过 `cargo xtask test` 在准入验证中执行包内声明的全部组合；默认功能下通过不能证明其他组合通过。
 
 ## 默认排除
 

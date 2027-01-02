@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "OS-independent IRQ-safe SMP task scheduling core"
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test"]
+
 [features]
 default = []
 qperf-metrics = []

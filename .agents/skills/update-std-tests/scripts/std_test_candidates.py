@@ -186,6 +186,12 @@ def build_audit(repo_root: Path) -> dict:
             )
             continue
 
+        if package["requires_std_profiles"]:
+            excluded_candidates.append(
+                Candidate(name, target_kind, manifest_path, "requires std profile validation")
+            )
+            continue
+
         success, failure = cargo_test_package(repo_root, name)
         if success:
             passing_candidates.append(
@@ -287,6 +293,7 @@ def workspace_package_info(metadata: dict, repo_root: Path) -> list[dict]:
                 "name": package["name"],
                 "manifest_path": manifest_path,
                 "target_kind": classify_target_kind(package),
+                "requires_std_profiles": requires_std_profiles(package),
             }
         )
     return package_info
@@ -318,6 +325,15 @@ def classify_target_kind(package: dict) -> str:
     if not target_kinds:
         return "unknown"
     return "+".join(sorted(target_kinds))
+
+
+def requires_std_profiles(package: dict) -> bool:
+    metadata = package.get("metadata") or {}
+    axbuild = metadata.get("axbuild")
+    return "host-test" in package["features"] or (
+        isinstance(axbuild, dict)
+        and ("std_test_profiles" in axbuild or "std_test_features" in axbuild)
+    )
 
 
 def cargo_test_package(repo_root: Path, package: str) -> tuple[bool, str]:

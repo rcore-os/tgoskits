@@ -21,6 +21,18 @@ targets = [
     "loongarch64-unknown-none-softfloat",
 ]
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "default"
+
+# Exercise the file handles, quotas and task snapshots of optional device consumers.
+[[package.metadata.axbuild.std_test_profiles]]
+name = "rknpu+jpeg+rga"
+features = ["rknpu", "jpeg", "rga"]
+
+[[package.metadata.axbuild.std_test_profiles]]
+name = "kvm"
+features = ["kvm"]
+
 [features]
 boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]

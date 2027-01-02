@@ -7,6 +7,10 @@ authors = ["Mivik <mivikq@gmail.com>"]
 description = "Unified network stack for TGOSKits (ArceOS, Starry, Axvisor)"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test+vsock"
+features = ["host-test", "vsock"]
+
 [features]
 # Run-bound RX delivery observation for the ArceOS network test.
 irq-test = []

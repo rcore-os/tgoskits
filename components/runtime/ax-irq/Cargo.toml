@@ -7,6 +7,10 @@ authors = ["Keyang Hu <keyang.hu@qq.com>"]
 description = "Interrupt dispatch, registration, and inter-processor calls for TGOSKits"
 license.workspace = true
 
+[[package.metadata.axbuild.std_test_profiles]]
+name = "host-test"
+features = ["host-test", "ipi"]
+
 [features]
 default = []
 smp = ["ax-percpu/smp", "ax-plat/smp"]
