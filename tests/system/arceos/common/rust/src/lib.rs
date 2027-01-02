@@ -129,6 +129,7 @@ pub mod nvme_direct_dma;
         feature = "task-scheduler-tick-pause",
         feature = "task-sleep",
         feature = "task-stack-guard-page",
+        feature = "task-stream-buffer",
         feature = "task-tls",
         feature = "task-wait-queue",
         feature = "task-wait-queue-remote-wake",

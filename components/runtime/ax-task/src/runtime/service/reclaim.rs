@@ -10,7 +10,7 @@ use crate::{
         switch::dispatch::yield_current_cpu,
         task_runtime,
     },
-    sync::irq::IrqWaitToken,
+    sync::irq::{IrqWaitToken, cell::RetryPass},
     thread::{TaskError, ThreadBuilder, current::current_thread_handle},
 };
 
@@ -99,7 +99,8 @@ fn task_work_service_loop() -> Result<(), TaskError> {
         if let Some(claim) = doorbell.claim_pending() {
             debug_assert_ne!(claim.epoch(), 0);
         }
-        if system.retired_waiters.drain(BATCH_LIMIT) {
+        let retries = system.irq_wake_retries.drain(system, BATCH_LIMIT);
+        if system.retired_waiters.drain(BATCH_LIMIT) || matches!(retries, RetryPass::More) {
             doorbell.reassert_pending();
         }
         let batch = service_task_work_pass(system, &doorbell, BATCH_LIMIT)?;
@@ -108,6 +109,15 @@ fn task_work_service_loop() -> Result<(), TaskError> {
             TaskWorkServiceAction::Yield => {
                 yield_current_cpu()?;
                 continue;
+            }
+            TaskWorkServiceAction::Wait if matches!(retries, RetryPass::Unavailable) => {
+                // Only an actual failed delivery needs a retry timer. A new
+                // publication can still interrupt the backoff immediately.
+                match waiter.wait_timeout(doorbell.event(), core::time::Duration::from_millis(1)) {
+                    Ok(_) => {}
+                    Err(TaskError::TimerCapacity) => yield_current_cpu()?,
+                    Err(error) => return Err(error),
+                }
             }
             TaskWorkServiceAction::Wait => {
                 waiter.wait(doorbell.event())?;
@@ -167,8 +177,8 @@ pub(crate) fn service_task_work_pass(
 /// executor clears it as its final access, and `irq_work_sync()` on the hard
 /// path busy-waits for that clear. The IRQ cell follows the same rule: the
 /// notifier's `Notifying` claim covers every access to the registration and
-/// its wake payload and publishes `Detached` last, so this quiesce step only
-/// waits for that publication before storage may be reused.
+/// its wake payload and publishes `Notified` last. This quiesce step observes
+/// that publication before releasing the pin and allowing storage reuse.
 ///
 /// Callers must invoke this in task context before reusing or releasing
 /// storage reachable through the matching [`IrqWaitRegistration`]. Hard-IRQ

@@ -133,6 +133,12 @@ impl ThreadHandle {
         self.core.id
     }
 
+    /// Monotonic count of prepared parks, including re-parks after a wake.
+    #[cfg(feature = "fault-injection")]
+    pub fn park_count_for_test(&self) -> u64 {
+        self.core.park_sequence.load(Ordering::Acquire)
+    }
+
     /// Returns the thread's base scheduling policy.
     pub fn base_policy(&self) -> SchedulePolicy {
         self.core.base_policy.load()
@@ -278,6 +284,28 @@ impl ThreadWakeHandle {
             core: ManuallyDrop::new(core),
             reap_signal,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: ThreadId) -> Self {
+        let sched =
+            Arc::new(ThreadSchedCell::for_test(id).expect("test thread sched cell must construct"));
+        let policy = SchedulePolicy::fair(Nice::ZERO, FairMode::Normal);
+        let core = Arc::new(
+            ThreadCore::new(ThreadCoreInit {
+                id,
+                policy,
+                sched,
+                extension: None,
+                execution: None,
+                scheduler_tick_cpu_time: None,
+                scheduler_tick_work: None,
+                membarrier_identity: AddressSpaceMembarrierId::NONE,
+                task_work: None,
+            })
+            .expect("test wake thread core must construct"),
+        );
+        Self::from_core(core)
     }
 
     /// Directly wakes the thread without allocating, sleeping, or invoking callbacks.

@@ -239,6 +239,7 @@ pub fn notify_cpu_armed(cpu_id: usize) -> Result<(), IrqError> {
 }
 
 mod worker;
+pub(crate) use worker::FixedIrqWaiter;
 pub use worker::FixedIrqWorkerSignal;
 
 #[cfg(target_arch = "aarch64")]

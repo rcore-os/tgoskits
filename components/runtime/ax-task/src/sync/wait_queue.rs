@@ -219,17 +219,29 @@ impl WaitQueue {
     where
         F: Fn() -> bool,
     {
+        self.try_wait_until_deadline(deadline, condition)
+            .unwrap_or_else(|error| {
+                panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
+            })
+    }
+
+    /// Fallible form of [`Self::wait_until_deadline`]. Returns `true` only
+    /// if the condition is still false at the absolute monotonic deadline.
+    ///
+    /// The condition runs outside the queue lock. Publish state before
+    /// notifying the queue. A failed park or timer setup withdraws the
+    /// registration and returns the scheduler error, not a timeout.
+    pub fn try_wait_until_deadline(
+        &self,
+        deadline: MonotonicDeadline,
+        condition: impl Fn() -> bool,
+    ) -> Result<bool, TaskError> {
         loop {
             if task_runtime::monotonic_now().reached(deadline) {
-                return !condition();
+                return Ok(!condition());
             }
-            let condition_met = self
-                .wait_once_if(Some(deadline), &condition)
-                .unwrap_or_else(|error| {
-                    panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
-                });
-            if condition_met {
-                return false;
+            if self.wait_once_if(Some(deadline), &condition)? {
+                return Ok(false);
             }
         }
     }

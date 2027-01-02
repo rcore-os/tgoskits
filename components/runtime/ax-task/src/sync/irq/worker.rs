@@ -41,10 +41,19 @@ impl IrqWorkerWaiter {
 
     /// Returns true if the relative timeout elapsed with the cell still attached.
     pub fn wait_timeout(&self, event: &IrqWaitCell, timeout: Duration) -> Result<bool, TaskError> {
-        self.wait_until(
-            event,
-            Some(task_runtime::monotonic_now().deadline_after(timeout)),
-        )
+        self.wait_until_deadline(event, task_runtime::monotonic_now().deadline_after(timeout))
+    }
+
+    /// Waits on the same monotonic deadline across unrelated scheduler wakes.
+    ///
+    /// Returns `true` if the deadline elapsed while still attached. Both
+    /// success and park failures quiesce the registration before returning.
+    pub fn wait_until_deadline(
+        &self,
+        event: &IrqWaitCell,
+        deadline: MonotonicDeadline,
+    ) -> Result<bool, TaskError> {
+        self.wait_until(event, Some(deadline))
     }
 
     fn wait_until(

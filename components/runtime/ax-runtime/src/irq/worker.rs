@@ -14,7 +14,7 @@ use ax_task::{
 /// [`Self::wait`].
 pub struct FixedIrqWorkerSignal {
     doorbell: IrqWaitCell,
-    waiter: OnceLock<FixedIrqWorkerWaiter>,
+    waiter: FixedIrqWaiter,
 }
 
 impl FixedIrqWorkerSignal {
@@ -25,47 +25,31 @@ impl FixedIrqWorkerSignal {
     pub const fn new() -> Self {
         Self {
             doorbell: IrqWaitCell::new(),
-            waiter: OnceLock::new(),
+            waiter: FixedIrqWaiter::new(),
         }
     }
 
     /// Publishes work from task or hard IRQ context without entering
     /// task-owned wait queues.
     pub fn notify(&self) {
-        let _result = self.doorbell.notify();
+        self.doorbell.notify();
     }
 
     /// Consumes one coalesced notification on the signal's fixed worker.
     pub fn wait(&self) -> Result<(), TaskError> {
-        self.current_waiter()?.irq.wait(&self.doorbell)
+        self.waiter.current()?.wait(&self.doorbell)
     }
 
     /// Rechecks worker-owned state after a local timer expiry even when a
     /// producer cannot use the cross-CPU interrupt transport.
     #[cfg(feature = "drivers")]
     pub(crate) fn wait_timeout(&self, timeout: Duration) -> Result<bool, TaskError> {
-        self.current_waiter()?
-            .irq
-            .wait_timeout(&self.doorbell, timeout)
-    }
-
-    fn current_waiter(&self) -> Result<&FixedIrqWorkerWaiter, TaskError> {
-        let current = current_thread_handle()?;
-        let waiter = self.waiter.call_once(|| FixedIrqWorkerWaiter {
-            owner: current.id(),
-            #[cfg(all(feature = "drivers", feature = "fault-injection"))]
-            thread: current.clone(),
-            irq: IrqWorkerWaiter::new(current.wake_handle()),
-        });
-        if waiter.owner != current.id() {
-            return Err(TaskError::InvalidConfiguration);
-        }
-        Ok(waiter)
+        self.waiter.current()?.wait_timeout(&self.doorbell, timeout)
     }
 
     #[cfg(all(feature = "drivers", feature = "fault-injection"))]
     pub(crate) fn is_blocked_for_test(&self) -> bool {
-        self.waiter.get().is_some_and(|waiter| {
+        self.waiter.0.get().is_some_and(|waiter| {
             waiter.thread.state() == ax_task::thread::ThreadState::Blocked
                 && self.doorbell.has_waiter_for_test()
         })
@@ -83,7 +67,31 @@ impl Default for FixedIrqWorkerSignal {
     }
 }
 
-struct FixedIrqWorkerWaiter {
+/// The receiving side owns the task lease, independently of the lifetime
+/// of the IRQ source that publishes to the cell.
+pub(crate) struct FixedIrqWaiter(OnceLock<BoundWorker>);
+
+impl FixedIrqWaiter {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn current(&self) -> Result<&IrqWorkerWaiter, TaskError> {
+        let current = current_thread_handle()?;
+        let waiter = self.0.call_once(|| BoundWorker {
+            owner: current.id(),
+            #[cfg(all(feature = "drivers", feature = "fault-injection"))]
+            thread: current.clone(),
+            irq: IrqWorkerWaiter::new(current.wake_handle()),
+        });
+        if waiter.owner != current.id() {
+            return Err(TaskError::InvalidConfiguration);
+        }
+        Ok(&waiter.irq)
+    }
+}
+
+struct BoundWorker {
     owner: ThreadId,
     #[cfg(all(feature = "drivers", feature = "fault-injection"))]
     thread: ax_task::thread::ThreadHandle,

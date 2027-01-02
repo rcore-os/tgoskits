@@ -1,4 +1,5 @@
 mod generation;
+mod irq;
 use core::sync::atomic::AtomicUsize;
 use std::{
     println,
@@ -143,6 +144,7 @@ pub fn run() -> crate::TestResult {
     PRE_PARK_PEER_RAN.store(false, Ordering::Release);
 
     pin_current_to_cpu(waker_cpu);
+    irq::run(cpu_num);
     let controller = ax_std::os::arceos::thread::builder("remote-wake-controller".into())
         // The controller is a bounded probe for a switch-out callback that
         // deliberately occupies another CPU. Keep it schedulable even when

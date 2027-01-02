@@ -123,6 +123,7 @@ pub struct TaskSystem {
     pub(super) deferred_deadline_callbacks: SchedulerInbox,
     pub(super) deferred_scheduler_ticks: SchedulerInbox,
     pub(crate) retired_waiters: crate::sync::wait::RetiredWaiters,
+    pub(crate) irq_wake_retries: crate::sync::irq::cell::IrqWakeRetries,
     pub(super) task_work: Arc<TaskWorkDoorbell>,
 }
 
