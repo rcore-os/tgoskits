@@ -204,6 +204,13 @@ impl RegularFileOps for OverlayFile {
         open_read(self.current())?.read_at(buf, offset)
     }
 
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.current()
+            .entry()
+            .as_file()?
+            .read_at_no_account(buf, offset)
+    }
+
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         open_write(self.ensure_upper()?)?.write_at(buf, offset)
     }
