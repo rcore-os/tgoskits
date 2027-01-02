@@ -110,6 +110,31 @@ impl Cred {
 }
 
 impl AccessPolicy for Cred {
+    fn check_open(
+        &self,
+        node: &Location,
+        access: axfs_ng_vfs::OpenAccess,
+        truncate: bool,
+    ) -> VfsResult<()> {
+        crate::landlock::check_open(node, access, truncate)
+    }
+
+    fn check_link(&self, source: &Location, destination_dir: &Location) -> VfsResult<()> {
+        let source_parent = source.parent();
+        crate::landlock::check_reparent(source_parent.as_ref(), destination_dir)
+    }
+
+    fn check_rename(
+        &self,
+        source_dir: &Location,
+        _source: &Location,
+        target_dir: &Location,
+        _target: Option<&Location>,
+        _options: axfs_ng_vfs::RenameOptions,
+    ) -> VfsResult<()> {
+        crate::landlock::check_reparent(Some(source_dir), target_dir)
+    }
+
     fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
         if self.bypasses_mode(location.is_dir(), required) {
             return Ok(());
