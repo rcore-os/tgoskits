@@ -130,6 +130,8 @@ config = "counters.toml"
         panic!("expected manual case and both grouped profiles");
     };
     assert_eq!(manual.case.id, "manual");
+    assert!(manual.case.explicit_only);
+    assert!(!default.case.explicit_only);
     assert_eq!(default.case.id, "qemu/system");
     assert_eq!(counters.case.id, default.case.id);
     assert_ne!(counters.case.batch, default.case.batch);

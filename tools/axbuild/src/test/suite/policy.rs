@@ -54,7 +54,7 @@ impl Policies {
         let base = target.dir(root);
         let mut dir = base.clone();
         let mut policy = Policy {
-            tier: "main".into(),
+            tier: if case.explicit_only { "manual" } else { "main" }.into(),
             resource: "default".into(),
             requires: BTreeSet::new(),
         };

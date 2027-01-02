@@ -163,6 +163,7 @@ fn qemu_entry(
     Entry {
         case: Case {
             batch: format!("{id}#{variant}"),
+            explicit_only: case.standalone,
             id,
             variant,
             build: Some(case.build_config_path.clone()),

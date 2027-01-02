@@ -89,7 +89,11 @@ pub(crate) struct Case {
     pub(crate) run: Option<PathBuf>,
     pub(crate) inputs: Vec<PathBuf>,
     pub(crate) members: Vec<String>,
-    pub(crate) manual_only: bool,
+    /// Excluded from automatic tiers even though it has an automated verdict.
+    #[serde(skip)]
+    pub(crate) explicit_only: bool,
+    #[serde(skip)]
+    pub(crate) missing_verdict: bool,
     pub(crate) skip: Option<String>,
 }
 

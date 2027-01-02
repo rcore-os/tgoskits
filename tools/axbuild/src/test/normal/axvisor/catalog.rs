@@ -197,7 +197,7 @@ fn entry_for_runtime(
             .any(|check| !check.prerequisite && has_verdict(&check.document))
     };
     if !has_automated_verdict {
-        case.manual_only = true;
+        case.missing_verdict = true;
         case.skip = Some("runtime has no automated success check".into());
     }
     if plan.checks.is_empty() {

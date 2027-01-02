@@ -986,16 +986,27 @@ upload_xtask_bin_artifact = true
                 ).stdout.strip()
 
             git("init", "-q")
-            starry = root / "tests/system/starry/qemu/check.toml"
+            starry = root / "tests/system/starry/common/check.toml"
             axvisor = root / "tests/system/axvisor/qemu/check.toml"
             readme = root / "README.md"
-            for path in (starry, axvisor, readme):
+            qemu = root / "tests/system/axvisor/qemu/fixture/qemu-aarch64.toml"
+            for path in (starry, axvisor, readme, qemu):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("base\n")
             git("add", ".")
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
             git("branch", "candidate-base", base)
+
+            # A proven QEMU-only edit cannot require a physical board,
+            # including checks which only consume this OS as a guest.
+            qemu.write_text("modified runtime\n")
+            git("commit", "-qam", "only QEMU")
+            impact = ci_impact.analyze_pull_request(root, "candidate-base")
+            rows = main_test_rows(ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact)))
+            commands = [row["command"] for row in rows]
+            self.assertTrue(any("test qemu --os axvisor" in cmd for cmd in commands))
+            self.assertFalse(any("test board" in cmd for cmd in commands))
 
             for scenario, expected_os in (
                 ("modified", "starry"),
