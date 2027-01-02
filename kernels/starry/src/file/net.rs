@@ -7,6 +7,7 @@ use alloc::{
 use core::{
     ffi::c_int,
     mem::offset_of,
+    net::SocketAddr,
     ops::Deref,
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
@@ -28,7 +29,7 @@ use linux_raw_sys::{
         SIOCGIFNETMASK, SIOCGIFSLAVE, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
         SIOCSIFNAME, SIOCSIFNETMASK,
     },
-    net::{AF_INET, ifreq, net_device_flags::IFF_UP},
+    net::{AF_INET, AF_INET6, ifreq, net_device_flags::IFF_UP},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
@@ -37,6 +38,7 @@ use crate::{
     file::{IoDst, IoSrc, get_file_like},
     mm::{VmMutPtr, vm_read_slice, vm_write_slice},
     namespace::NetNamespaceView,
+    sync::Mutex,
     task::{
         UserTaskRef, current_pid_view, current_user_task,
         future::{UserWaitOutcome, block_on_user_timeout},
@@ -64,6 +66,18 @@ const RTF_GATEWAY: u16 = 0x0002;
 const RTF_HOST: u16 = 0x0004;
 const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
 
+struct SocketIpState {
+    v6only: bool,
+    bound: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V6OnlyOperation {
+    Bind,
+    Connect,
+    Send,
+}
+
 pub struct Socket {
     epoll_links: crate::file::EpollLinks,
     network: NetNamespaceView,
@@ -72,6 +86,7 @@ pub struct Socket {
     ip_domain: u32,
     async_mode: AtomicBool,
     owner: AtomicI32,
+    ip_state: Mutex<SocketIpState>,
 }
 
 impl Socket {
@@ -88,6 +103,10 @@ impl Socket {
             ip_domain,
             async_mode: AtomicBool::new(false),
             owner: AtomicI32::new(0),
+            ip_state: Mutex::new(SocketIpState {
+                v6only: false,
+                bound: false,
+            }),
         }
     }
 
@@ -159,13 +178,35 @@ impl Socket {
     }
 
     /// Starts and, when required, waits for one connection attempt.
+    ///
+    /// The address policy check, the first bind state transition and
+    /// `start_connect` share one short critical section.  Once the transport
+    /// has started, the option is frozen before this thread waits; another
+    /// thread sharing the fd can no longer change the address-family policy.
     pub(crate) fn connect_user(
         &self,
         current: &UserTaskRef,
         remote_addr: SocketAddrEx,
+        check_addr: &SocketAddrEx,
     ) -> StarryResult<()> {
         let policy = self.inner.send_wait_policy(false)?;
-        match self.inner.start_connect(remote_addr)? {
+        let status = self.with_ip_state(|state| {
+            check_v6only_policy(
+                self.ip_domain,
+                state.v6only,
+                check_addr,
+                V6OnlyOperation::Connect,
+            )?;
+            let status = self.inner.start_connect(remote_addr)?;
+            if matches!(
+                status,
+                ConnectStatus::Connected | ConnectStatus::InProgress
+            ) {
+                state.bound = true;
+            }
+            Ok(status)
+        })?;
+        match status {
             ConnectStatus::Connected => Ok(()),
             ConnectStatus::InProgress if policy.nonblocking => Err(StarryError::InProgress),
             ConnectStatus::InProgress => wait_socket_io(
@@ -193,11 +234,13 @@ impl Socket {
             StarryError::WouldBlock,
             || self.inner.try_accept(),
         )?;
-        Ok(Self::in_network(
-            inner,
-            self.ip_domain,
-            self.network.clone(),
-        ))
+        let accepted = Self::in_network(inner, self.ip_domain, self.network.clone());
+        accepted.with_ip_state(|state| {
+            state.v6only = self.v6only();
+            state.bound = true;
+            Ok(())
+        })?;
+        Ok(accepted)
     }
 
     pub fn ip_domain(&self) -> u32 {
@@ -213,6 +256,80 @@ impl Socket {
 
     pub(crate) fn is_unix(&self) -> bool {
         matches!(&self.inner, SocketInner::Unix(_))
+    }
+
+    fn with_ip_state<R>(
+        &self,
+        f: impl FnOnce(&mut SocketIpState) -> StarryResult<R>,
+    ) -> StarryResult<R> {
+        let mut state = self.ip_state.lock();
+        f(&mut state)
+    }
+
+    pub(crate) fn v6only(&self) -> bool {
+        self.ip_state.lock().v6only
+    }
+
+    pub(crate) fn set_v6only(&self, enabled: bool) -> StarryResult<()> {
+        self.with_ip_state(|state| {
+            // A failed TCP connect releases the ephemeral port it allocated;
+            // once the transport no longer owns a port, Linux allows the
+            // option to be changed again. A surviving explicit bind keeps
+            // `state.bound` true and continues to reject the update.
+            if state.bound && matches!(self.inner, SocketInner::Tcp(_)) {
+                let port = match self.inner.local_addr()? {
+                    SocketAddrEx::Ip(address) => address.port(),
+                    _ => 0,
+                };
+                if port == 0 {
+                    state.bound = false;
+                }
+            }
+            if state.bound {
+                return Err(StarryError::InvalidInput);
+            }
+            state.v6only = enabled;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn bind_user(
+        &self,
+        addr: SocketAddrEx,
+        check_addr: &SocketAddrEx,
+    ) -> StarryResult<()> {
+        self.with_ip_state(|state| {
+            check_v6only_policy(
+                self.ip_domain,
+                state.v6only,
+                check_addr,
+                V6OnlyOperation::Bind,
+            )?;
+            self.inner.bind(addr)?;
+            state.bound = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn listen_user(&self, backlog: usize) -> StarryResult<()> {
+        self.with_ip_state(|state| {
+            self.inner.listen(backlog)?;
+            state.bound = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn prepare_send_addr(&self, check_addr: &SocketAddrEx) -> StarryResult<()> {
+        self.with_ip_state(|state| {
+            check_v6only_policy(
+                self.ip_domain,
+                state.v6only,
+                check_addr,
+                V6OnlyOperation::Send,
+            )?;
+            state.bound = true;
+            Ok(())
+        })
     }
 
     /// Captures the current process generation for Unix socket ownership.
@@ -256,6 +373,32 @@ impl Socket {
             .sender_credentials
             .get_or_insert_with(|| SendCredentials::Implicit(Self::current_unix_credentials()));
         options
+    }
+}
+
+fn check_v6only_policy(
+    ip_domain: u32,
+    v6only: bool,
+    address: &SocketAddrEx,
+    operation: V6OnlyOperation,
+) -> StarryResult<()> {
+    if ip_domain != AF_INET6 || !v6only {
+        return Ok(());
+    }
+    match address {
+        SocketAddrEx::Ip(SocketAddr::V4(_)) => Err(StarryError::from(if operation == V6OnlyOperation::Send {
+            Errno::ENETUNREACH
+        } else {
+            Errno::EAFNOSUPPORT
+        })),
+        SocketAddrEx::Ip(SocketAddr::V6(v6)) if v6.ip().to_ipv4_mapped().is_some() => {
+            Err(StarryError::from(if operation == V6OnlyOperation::Bind {
+                Errno::EINVAL
+            } else {
+                Errno::ENETUNREACH
+            }))
+        }
+        _ => Ok(()),
     }
 }
 

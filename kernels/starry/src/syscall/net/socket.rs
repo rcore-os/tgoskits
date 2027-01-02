@@ -170,12 +170,13 @@ pub fn sys_bind(
 
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
+    let check_addr = addr.clone();
     if socket.ip_domain() == AF_INET6 {
         addr = normalize_socket_addr_ex_for_ip_stack(addr, true)?;
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    socket.bind(addr)?;
+    socket.bind_user(addr, &check_addr)?;
 
     Ok(0)
 }
@@ -188,14 +189,17 @@ pub fn sys_connect(
 ) -> crate::StarryResult<isize> {
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
+    let check_addr = addr.clone();
     if socket.ip_domain() == AF_INET6 {
         addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
     }
     debug!("sys_connect <= fd: {fd}, addr: {addr:?}");
 
-    socket.connect_user(current, addr)?;
-
-    Ok(0)
+    match socket.connect_user(current, addr, &check_addr) {
+        Ok(()) => Ok(0),
+        Err(StarryError::InProgress) => Err(StarryError::InProgress),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> StarryResult<isize> {
@@ -206,7 +210,7 @@ pub fn sys_listen(fd: i32, backlog: i32) -> StarryResult<isize> {
     // oversized values. Use an above-limit sentinel so every negative backlog
     // takes the same clamp path as a positive oversized request.
     let backlog = usize::try_from(backlog).unwrap_or(usize::MAX);
-    socket.listen(backlog)?;
+    socket.listen_user(backlog)?;
 
     Ok(0)
 }

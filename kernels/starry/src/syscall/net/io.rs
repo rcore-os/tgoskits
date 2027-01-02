@@ -164,9 +164,11 @@ fn send_impl(
         } else {
             let mut addr =
                 SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
+            let check_addr = addr.clone();
             if socket.ip_domain() == linux_raw_sys::net::AF_INET6 {
                 addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
             }
+            socket.prepare_send_addr(&check_addr)?;
             Some(addr)
         };
 
