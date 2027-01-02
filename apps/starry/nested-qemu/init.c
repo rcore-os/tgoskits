@@ -33,6 +33,11 @@ static int check_boot(int argc, char **argv)
         close(fd) || memcmp(data, argv[1], 32))
         return 2;
 
+#ifdef NESTED_COMPARE
+    int channel[2];
+    if (pipe(channel))
+        return 6;
+#endif
     pid_t pid = fork();
     if (pid < 0)
         return 3;
@@ -40,15 +45,28 @@ static int check_boot(int argc, char **argv)
         int out = open("/tmp/inner-result", O_CREAT | O_EXCL | O_WRONLY, 0600);
         if (out < 0 || write(out, argv[1], 32) != 32 || close(out))
             _exit(1);
+#ifdef NESTED_COMPARE
+        if (close(channel[0]) || rename("/tmp/inner-result", "/tmp/renamed") ||
+            write(channel[1], argv[1], 32) != 32 || close(channel[1]))
+            _exit(2);
+#endif
         _exit(42);
     }
     int status;
     if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 42)
         return 4;
-    fd = open("/tmp/inner-result", O_RDONLY);
+#ifdef NESTED_COMPARE
+    if (close(channel[1]) || read(channel[0], data, sizeof(data)) != 32 ||
+        close(channel[0]) || memcmp(data, argv[1], 32))
+        return 7;
+    const char *result = "/tmp/renamed";
+#else
+    const char *result = "/tmp/inner-result";
+#endif
+    fd = open(result, O_RDONLY);
     if (fd < 0 || read(fd, data, sizeof(data)) != 32 ||
-        close(fd) || memcmp(data, argv[1], 32) || unlink("/tmp/inner-result"))
+        close(fd) || memcmp(data, argv[1], 32) || unlink(result))
         return 5;
     return 0;
 }
@@ -63,8 +81,8 @@ int main(int argc, char **argv)
     else
         printf("NESTED_INIT_OK arch=%s pid=1 child=42 boot=%s\n", INNER_MACHINE, argv[1]);
     fflush(stdout);
-#ifdef __aarch64__
-    /* Wait for PL011 output before poweroff can discard pending bytes. */
+#if defined(__aarch64__) || defined(NESTED_COMPARE)
+    /* Wait for serial output before poweroff can discard pending bytes. */
     if (tcdrain(STDOUT_FILENO) < 0)
         perror("NESTED_INIT_FAILED serial drain");
 #endif
