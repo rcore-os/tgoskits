@@ -110,7 +110,7 @@ pub(super) fn validate_entries<'a>(
         );
         validate_component(&entry.target)?;
         if let Some(variant) = &entry.variant {
-            validate_component(variant)?;
+            validate_id(variant)?;
         }
         ensure!(
             seen.insert((&entry.env, &entry.target, &entry.id, &entry.variant)),

@@ -380,7 +380,7 @@ impl Request {
             validate_id(app)?;
         }
         if let Some(variant) = &selection.variant {
-            validate_component(variant)?;
+            validate_id(variant)?;
         }
         for capability in &selection.cap {
             catalog::validate_capability(capability)?;
@@ -550,6 +550,16 @@ mod tests {
     #[test]
     fn query_only_requests_can_omit_app_but_board_runs_cannot() {
         assert!(qemu(&[]).validate().is_err());
+        assert!(
+            qemu(&["--app", "web", "--variant", "phase/phase20"])
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            qemu(&["--app", "web", "--variant", "phase/../debug"])
+                .validate()
+                .is_err()
+        );
         assert!(
             qemu(&["--list", "--cap", "board:OrangePi-5-Plus"])
                 .validate()

@@ -22,7 +22,7 @@ use crate::{
 };
 
 pub(in crate::app) enum Runtime {
-    Qemu(AxvisorQemuCase),
+    Qemu(Box<AxvisorQemuCase>),
     Board(BoardTestGroup),
 }
 
@@ -75,7 +75,7 @@ pub(in crate::app) fn catalog(
                     directory: &scope,
                     external,
                 },
-                Runtime::Qemu(case),
+                Runtime::Qemu(Box::new(case)),
                 arch,
                 variant,
             )?);
@@ -120,7 +120,7 @@ pub(in crate::app) async fn execute(
                 let AppRuntime::Axvisor(Runtime::Qemu(case)) = candidate.runtime else {
                     anyhow::bail!("invalid AxVisor QEMU application selection");
                 };
-                Ok(case)
+                Ok(*case)
             })
             .collect::<anyhow::Result<_>>()?;
         let (arch, target) = resolve_axvisor_arch_and_target(Some(request.target.clone()), None)?;

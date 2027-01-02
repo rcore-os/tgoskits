@@ -206,15 +206,17 @@ fn resolve_app(
         "Cargo app `{id}` cannot use an app-c build wrapper"
     );
     build_config.package = Some(package.into());
-    build_config.validate()?;
-    let build_target = build_config.common.target.as_deref();
     let runtime = read_toml::<toml::Table>(&run)?;
     let blockers = config.blocked.into_iter().collect::<Vec<_>>();
     let mut inputs = vec![manifest.to_path_buf()];
     let mut prepare = Vec::new();
     match env.as_str() {
         "qemu" => {
-            resolve_arceos_arch_and_target(Some(target.clone()), build_target.map(str::to_owned))?;
+            let (_, resolved) = resolve_arceos_arch_and_target(
+                Some(target.clone()),
+                build_config.common.target.clone(),
+            )?;
+            build_config.common.target = Some(resolved);
             let firmware = plan_qemu(root, &run, &runtime, &mut inputs, &mut prepare)?;
             prepare.push(host_step(
                 "arceos-build",
@@ -232,7 +234,7 @@ fn resolve_app(
                 "application ELF",
             ));
             ensure!(
-                build_target.is_some(),
+                build_config.common.target.is_some(),
                 "board build has no target: {}",
                 build.display()
             );
@@ -246,6 +248,9 @@ fn resolve_app(
         }
         _ => anyhow::bail!("invalid ArceOS app environment `{env}` in {id}"),
     }
+    build_config
+        .validate()
+        .with_context(|| format!("invalid ArceOS build {}", build.display()))?;
     let automatic =
         env == "qemu" && variant.is_none() && blockers.is_empty() && has_verdict(&runtime);
     let mut entry = AppEntry {
