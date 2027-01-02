@@ -569,10 +569,35 @@ ensure_rootfs_capacity() {
     resize2fs "$rootfs_img"
 }
 
+install_online_session() {
+    [[ -n "${CLAUDE_ONLINE_BASE:-}" ]] || return 0
+    local model="${CLAUDE_ONLINE_MODEL:?}"
+    [[ "$model" =~ ^[A-Za-z0-9._:/-]+$ ]] || { echo "error: unsupported CLAUDE_ONLINE_MODEL" >&2; exit 1; }
+    [[ "$CLAUDE_ONLINE_BASE" =~ ^http://10\.0\.2\.2:[0-9]+/[0-9a-f]+$ ]] || {
+        echo "error: CLAUDE_ONLINE_BASE must be the host relay URL" >&2
+        exit 1
+    }
+    local lib="$overlay_dir/usr/libexec/claude-code"
+    install -Dm0755 "$app_dir/online.sh" "$lib/online.sh"
+    {
+        printf 'base=%s\n' "$CLAUDE_ONLINE_BASE"
+        printf 'model=%s\n' "$model"
+    } > "$lib/session"
+    # A QEMU success matcher is not used for online runs. Start once from the
+    # console login shell of this temporary overlay, then power the guest off.
+    install -Dm0644 /dev/stdin "$overlay_dir/etc/profile.d/claude-online.sh" <<'PROFILE'
+if [ -t 0 ] && [ -f /usr/libexec/claude-code/session ]; then
+    sh /usr/libexec/claude-code/online.sh || echo CLAUDE_ONLINE_FAILED
+    /sbin/poweroff -f
+fi
+PROFILE
+}
+
 ensure_host_tools
 prepare_claude_binary
 prepare_guest_tools
 build_runner
 write_smoke_script
+install_online_session
 ensure_rootfs_capacity
 echo "prebuild: claude-code L1+L4 overlay ready in $overlay_dir"
