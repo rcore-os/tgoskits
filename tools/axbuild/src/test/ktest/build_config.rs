@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// One parsed OS input and one environment snapshot for an execution unit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct KtestBuildConfig {
     config: OsConfig,
     source: ConfigSource,
@@ -31,7 +31,7 @@ pub(super) struct KtestBuildSelection<'a> {
     pub default_qemu_target: Option<&'a str>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum OsConfig {
     Arceos(arceos::config::ArceosConfig),
     Starry(starry::config::StarryConfig),
@@ -86,12 +86,59 @@ impl KtestBuildConfig {
         })
     }
 
-    fn common(&self) -> &CommonConfig {
-        match &self.config {
-            OsConfig::Arceos(config) => &config.common,
-            OsConfig::Starry(config) => &config.common,
-            OsConfig::Axvisor(config) => &config.common,
+    pub(super) fn validate_suite_source(
+        &self,
+        root: &Path,
+        unit: &super::KtestExecutionUnit,
+    ) -> anyhow::Result<()> {
+        self.check_target(&unit.arch, &unit.target)?;
+        if let Some(path) = self.config_path() {
+            anyhow::ensure!(
+                path.canonicalize()?.starts_with(root),
+                "build configuration escapes the workspace: {}",
+                path.display()
+            );
         }
+        if let Some(target) = self.target() {
+            anyhow::ensure!(
+                target == unit.target,
+                "build configuration target `{target}` does not match `{}`",
+                unit.target
+            );
+        }
+        if let OsConfig::Arceos(config) = &self.config
+            && let Some(package) = &config.package
+            && matches!(self.source, ConfigSource::File { .. })
+        {
+            anyhow::ensure!(
+                package == &unit.package,
+                "build configuration package `{package}` does not match `{}`",
+                unit.package
+            );
+        }
+        match &self.config {
+            OsConfig::Arceos(config) => {
+                let mut config = config.clone();
+                config.common.target = Some(unit.target.clone());
+                config.package = Some(unit.package.clone());
+                config.validate()?;
+            }
+            OsConfig::Starry(config) => {
+                let mut config = config.clone();
+                config.common.target = Some(unit.target.clone());
+                config.validate()?;
+            }
+            OsConfig::Axvisor(config) => {
+                let mut config = config.clone();
+                config.common.target = Some(unit.target.clone());
+                config.validate()?;
+            }
+        }
+        crate::build::validate_features(self.common())
+    }
+
+    pub(super) fn suite_features(&self) -> &[String] {
+        &self.common().features
     }
 
     pub(super) fn target(&self) -> Option<&str> {
@@ -100,6 +147,14 @@ impl KtestBuildConfig {
 
     pub(super) fn config_path(&self) -> Option<&Path> {
         self.source.path()
+    }
+
+    fn common(&self) -> &CommonConfig {
+        match &self.config {
+            OsConfig::Arceos(config) => &config.common,
+            OsConfig::Starry(config) => &config.common,
+            OsConfig::Axvisor(config) => &config.common,
+        }
     }
 
     fn check_target(&self, arch: &str, target: &str) -> anyhow::Result<()> {

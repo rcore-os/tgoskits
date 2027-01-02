@@ -6,7 +6,7 @@ use super::{
     catalog::{Catalog, Mode},
     completion_regex, resolve_cases, runtime_configuration,
 };
-use crate::{arceos::ArceOS, execution::qemu::ListedQemuCase};
+use crate::{arceos::ArceOS, context::RequestEnvironment, execution::qemu::ListedQemuCase};
 
 pub(crate) fn listed_cases(
     manifest: &Path,
@@ -96,10 +96,11 @@ fn plan_value(
     target: &str,
     requested: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    let environment = RequestEnvironment::capture()?;
     let catalog = Catalog::load(manifest)?;
     let selections = catalog.select(arch, requested)?;
     let root = manifest.parent().context("execution suite directory")?;
-    let resolved = resolve_cases(arceos, root, target, &selections)?;
+    let resolved = resolve_cases(arceos, root, target, &selections, &environment)?;
     let mut rows = Vec::new();
     for (case, selection) in resolved.iter().zip(&selections) {
         let runtime = runtime_configuration(root, selection)?;

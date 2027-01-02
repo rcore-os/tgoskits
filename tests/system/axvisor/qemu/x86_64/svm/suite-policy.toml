@@ -1,0 +1,3 @@
+[defaults]
+resource = "svm"
+requires = ["svm"]

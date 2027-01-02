@@ -4,6 +4,7 @@ mod board;
 mod board_assets;
 mod board_batch;
 mod board_params;
+pub(crate) mod catalog;
 mod external;
 mod host_http;
 mod layout;

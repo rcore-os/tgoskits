@@ -35,6 +35,10 @@ required-features = ["axtest"]
 runtime = "axvisor"
 target_triples = ["aarch64-unknown-none-softfloat"]
 
+[package.metadata.axtest.suite.aarch64]
+build = "kernels/axvisor/tests/build-memory-root-aarch64.toml"
+run = "kernels/axvisor/tests/qemu-memory-root-aarch64.toml"
+
 [package.metadata.docs.rs]
 targets = ["aarch64-unknown-linux-musl"]
 

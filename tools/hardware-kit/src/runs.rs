@@ -225,7 +225,8 @@ pub(crate) fn start(
                 None
             }
         }
-        _ if args.get(1).is_some_and(|action| action == "qemu") => consoles,
+        // System tests use the same automated input policy in both CLI forms.
+        [group, action, ..] if group != "test" && action == "qemu" => consoles,
         _ => None,
     };
     let mut command = xtask(ws)?;

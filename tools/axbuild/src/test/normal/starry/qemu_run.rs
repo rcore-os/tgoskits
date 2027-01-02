@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -57,32 +57,24 @@ impl Starry {
             println!("{}", qemu_test::render_case_tree("qemu", case_names));
             return Ok(());
         }
+        self.run_qemu_cases(arch, target, environment, cases, false)
+            .await
+    }
+
+    pub(super) async fn run_qemu_cases(
+        &mut self,
+        arch: String,
+        target: String,
+        environment: RequestEnvironment,
+        mut cases: Vec<StarryQemuCase>,
+        keep_going: bool,
+    ) -> anyhow::Result<()> {
         let package = crate::context::STARRY_PACKAGE;
 
         println!(
             "running starry qemu tests for package {} on arch: {} (target: {})",
             package, arch, target
         );
-
-        let base_input = match cases.first() {
-            Some(case) => case.build_input.clone(),
-            None => crate::build::load_config_input(self.app.workspace_root(), None, None)?,
-        };
-        let request = self.prepare_request_from_input(
-            Self::test_build_args(&target, None),
-            base_input,
-            environment,
-            None,
-            None,
-            SnapshotPersistence::Discard,
-        )?;
-        let request = Self::qemu_test_request(request);
-        let default_rootfs_path = crate::image::storage::default_rootfs_path(
-            self.app.workspace_root(),
-            self.app.target_dir(),
-            &request.arch,
-        )?;
-        self.app.set_debug_mode(request.debug)?;
 
         let total = cases.len();
         let suite_started = Instant::now();
@@ -92,6 +84,12 @@ impl Starry {
             self.app.workspace_root(),
             self.app.target_dir(),
         )?;
+        let default_rootfs_path = crate::image::storage::default_rootfs_path(
+            self.app.workspace_root(),
+            self.app.target_dir(),
+            &arch,
+        )?;
+        self.app.set_debug_mode(false)?;
 
         let timing_stage = timing::TimingStage::new(
             "starry-qemu",
@@ -101,18 +99,76 @@ impl Starry {
                 ("target", target.clone()),
             ],
         );
-        let build_groups = qemu_test::prepare_case_build_groups(&cases, |build_config_path| {
-            let input = cases
-                .iter()
-                .find(|case| case.build_config_path.as_path() == build_config_path)
-                .map(|case| &case.build_input)
-                .expect("build group originated from a discovered Starry case");
-            Self::qemu_group_build_context(&request, input, self.app.workspace_context())
+        let mut contexts = BTreeMap::new();
+        let mut invalid = BTreeMap::new();
+        let base_request = if keep_going {
+            None
+        } else {
+            let base_input = match cases.first() {
+                Some(case) => case.build_input.clone(),
+                None => crate::build::load_config_input(self.app.workspace_root(), None, None)?,
+            };
+            Some(Self::qemu_test_request(self.prepare_request_from_input(
+                Self::test_build_args(&target, None),
+                base_input,
+                environment.clone(),
+                None,
+                None,
+                SnapshotPersistence::Discard,
+            )?))
+        };
+        for case in &cases {
+            let path = case.build_config_path.clone();
+            if contexts.contains_key(&path) || invalid.contains_key(&path) {
+                continue;
+            }
+            let input = &case.build_input;
+            let prepared = (|| {
+                let request = match &base_request {
+                    Some(request) => request.clone(),
+                    None => Self::qemu_test_request(self.prepare_request_from_input(
+                        Self::test_build_args(&target, None),
+                        input.clone(),
+                        environment.clone(),
+                        None,
+                        None,
+                        SnapshotPersistence::Discard,
+                    )?),
+                };
+                Self::qemu_group_build_context(&request, input, self.app.workspace_context())
+            })();
+            match prepared {
+                Ok(context) => {
+                    contexts.insert(path, context);
+                }
+                Err(error) if keep_going => {
+                    invalid.insert(path, error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        cases.retain(|case| {
+            let Some(error) = invalid.get(&case.build_config_path) else {
+                return true;
+            };
+            report_qemu_case(
+                &mut reports,
+                &case.report_name(),
+                total,
+                Instant::now(),
+                Err(anyhow::anyhow!("{error:#}")),
+            );
+            false
+        });
+        let build_groups = qemu_test::prepare_case_build_groups(&cases, |path| {
+            contexts
+                .remove(path)
+                .context("missing prepared Starry QEMU build context")
         });
         timing_stage.finish();
         let build_groups = build_groups?;
 
-        let mut completed = 0;
+        let mut completed = reports.len();
         for build_group in &build_groups {
             let timing_stage = timing::TimingStage::new(
                 "starry-qemu",
@@ -125,89 +181,102 @@ impl Starry {
                 .build_artifact(&build_group.request, build_group.cargo.clone())
                 .await;
             timing_stage.finish();
-            let build_output = build_result.with_context(|| {
+            let build_output = match build_result.with_context(|| {
                 format!(
                     "failed to build Starry qemu test artifact for build group `{}` ({})",
                     build_group.group.build_group,
                     build_group.group.build_config_path.display()
                 )
-            })?;
+            }) {
+                Ok(output) => output,
+                Err(error) if keep_going => {
+                    for case in &build_group.group.cases {
+                        completed += 1;
+                        report_qemu_case(
+                            &mut reports,
+                            &case.report_name(),
+                            total,
+                            Instant::now(),
+                            Err(anyhow::anyhow!("{error:#}")),
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let built_elf = build_output.elf_path().to_path_buf();
 
             let rootfs_scope = TestRootfsScope::new(&image_config, self.app.target_dir())?;
             let group_default_rootfs = rootfs_scope.image_path(&default_rootfs_path)?;
-
-            let timing_stage = timing::TimingStage::new(
-                "starry-qemu",
-                [
-                    ("build_group", build_group.group.build_group.to_string()),
-                    ("phase", "prepare-qemu-cases".to_string()),
-                ],
-            );
-            let cases = self
-                .prepare_qemu_cases(
-                    &build_group.request,
-                    &build_group.cargo,
-                    &group_default_rootfs,
-                    &rootfs_scope,
-                    &build_group.group.cases,
+            let mut prepared = if keep_going {
+                None
+            } else {
+                Some(
+                    self.prepare_qemu_cases(
+                        &build_group.request,
+                        &build_group.cargo,
+                        &group_default_rootfs,
+                        &rootfs_scope,
+                        &build_group.group.cases,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to load Starry qemu test cases for build group `{}` ({})",
+                            build_group.group.build_group,
+                            build_group.group.build_config_path.display()
+                        )
+                    })?
+                    .into_iter(),
                 )
-                .await;
-            timing_stage.finish();
-            let cases = cases.with_context(|| {
-                format!(
-                    "failed to load Starry qemu test cases for build group `{}` ({})",
-                    build_group.group.build_group,
-                    build_group.group.build_config_path.display()
-                )
-            })?;
+            };
 
-            for case in &cases {
+            for discovered in &build_group.group.cases {
                 completed += 1;
-                let case_name = &case.case.name;
-                crate::progress::report(case_name, "running", total);
+                let case_name = discovered.report_name();
+                crate::progress::report(&case_name, "running", total);
                 println!("[{completed}/{total}] starry qemu {case_name}");
 
                 let case_started = Instant::now();
-                let case_request = Self::request_for_qemu_case_build_config(
-                    &build_group.request,
-                    &case.build_input,
-                )?;
-                match self
-                    .run_qemu_case(
+                let result = async {
+                    let case = if let Some(prepared) = &mut prepared {
+                        prepared.next()
+                    } else {
+                        self.prepare_qemu_cases(
+                            &build_group.request,
+                            &build_group.cargo,
+                            &group_default_rootfs,
+                            &rootfs_scope,
+                            &[*discovered],
+                        )
+                        .await?
+                        .pop()
+                    }
+                    .context("missing prepared Starry QEMU case")?;
+                    let case_request = Self::request_for_qemu_case_build_config(
+                        &build_group.request,
+                        &case.build_input,
+                    )?;
+                    self.run_qemu_case(
                         &case_request,
                         &build_group.cargo,
                         &built_elf,
-                        case,
+                        &case,
                         &asset_config,
                         &rootfs_scope.config().extract_dir,
                     )
                     .await
-                    .with_context(|| format!("starry qemu test failed for case `{case_name}`"))
-                {
-                    Ok(()) => {
-                        crate::progress::report(case_name, "passed", total);
-                        println!("ok: {case_name}");
-                        reports.push(StarryQemuCaseReport {
-                            name: case_name.clone(),
-                            outcome: StarryQemuCaseOutcome::Passed,
-                            duration: case_started.elapsed(),
-                        });
-                    }
-                    Err(err) => {
-                        crate::progress::report(case_name, "failed", total);
-                        eprintln!("failed: {case_name}: {err:#}");
-                        reports.push(StarryQemuCaseReport {
-                            name: case_name.clone(),
-                            outcome: StarryQemuCaseOutcome::Failed,
-                            duration: case_started.elapsed(),
-                        });
-                        finalize_qemu_case_run(&StarryQemuRunReport {
-                            cases: reports,
-                            total_duration: suite_started.elapsed(),
-                        })?;
-                        bail!("starry qemu test aborted: case `{case_name}` failed");
-                    }
+                }
+                .await
+                .with_context(|| format!("starry qemu test failed for case `{case_name}`"));
+                let failed = result.is_err();
+                report_qemu_case(&mut reports, &case_name, total, case_started, result);
+                if failed && !keep_going {
+                    finalize_qemu_case_run(&StarryQemuRunReport {
+                        cases: reports,
+                        total_duration: suite_started.elapsed(),
+                    })?;
+                    bail!("starry qemu test aborted: case `{case_name}` failed");
                 }
             }
             rootfs_scope.close()?;
@@ -295,6 +364,7 @@ impl Starry {
                 requirements,
                 diskless_host_initramfs,
                 external_kernel: starry_case.external_kernel.clone(),
+                boot: starry_case.boot,
             });
         }
 
@@ -637,39 +707,80 @@ impl Starry {
         let host_http_result = start_qemu_case_host_http_server(case);
         timing_stage.finish();
         let _host_http_server = host_http_result?;
-        let mount_fixture = super::mount::FatRootFixture::prepare(
-            &case.qemu_config_path,
-            &prepared_assets.rootfs_path,
-        )?;
+        use super::types::QemuBoot;
+
+        let mount_fixture = if prepared_case.boot == QemuBoot::Primary {
+            None
+        } else {
+            super::mount::FatRootFixture::prepare(
+                &case.qemu_config_path,
+                &prepared_assets.rootfs_path,
+            )?
+        };
         if mount_fixture.is_some() && request.arch != "aarch64" {
             bail!("FAT root mount fixture currently requires aarch64 VirtIO MMIO enumeration");
         }
         let mount_qemu = qemu.clone();
-        case::run_qemu_with_prepared_case_assets(
-            &mut self.app,
-            cargo,
-            qemu,
-            case,
-            prepared_assets,
-            case::RunPreparedQemuCaseOptions {
-                prepare_elapsed,
-                qemu_timing_fields: Some(vec![("case", case.display_name.clone())]),
-            },
-        )
-        .await?;
-        if let Some(fixture) = mount_fixture {
-            for readonly in [false, true] {
-                println!("  checking initially readonly FAT root (physical_readonly={readonly})");
-                self.app
-                    .run_qemu_with_axtest_coverage(
-                        cargo,
-                        fixture.qemu(&mount_qemu, readonly),
-                        Some(&case.qemu_config_path),
-                    )
-                    .await?;
-            }
+        if !matches!(prepared_case.boot, QemuBoot::FatRoot { .. }) {
+            case::run_qemu_with_prepared_case_assets(
+                &mut self.app,
+                cargo,
+                qemu,
+                case,
+                prepared_assets,
+                case::RunPreparedQemuCaseOptions {
+                    prepare_elapsed,
+                    qemu_timing_fields: Some(vec![("case", case.display_name.clone())]),
+                },
+            )
+            .await?;
+        }
+
+        let readonly_modes: &[bool] = match &prepared_case.boot {
+            QemuBoot::Legacy if mount_fixture.is_some() => &[false, true],
+            QemuBoot::FatRoot { physical_readonly } => std::slice::from_ref(physical_readonly),
+            _ => &[],
+        };
+        for &readonly in readonly_modes {
+            let fixture = mount_fixture
+                .as_ref()
+                .context("missing FAT root mount fixture")?;
+            println!("  checking initially readonly FAT root (physical_readonly={readonly})");
+            self.app
+                .run_qemu_with_axtest_coverage(
+                    cargo,
+                    fixture.qemu(&mount_qemu, readonly),
+                    Some(&case.qemu_config_path),
+                )
+                .await?;
         }
 
         Ok(())
     }
+}
+
+fn report_qemu_case(
+    reports: &mut Vec<StarryQemuCaseReport>,
+    name: &str,
+    total: usize,
+    started: Instant,
+    result: anyhow::Result<()>,
+) {
+    let outcome = match result {
+        Ok(()) => {
+            crate::progress::report(name, "passed", total);
+            println!("ok: {name}");
+            StarryQemuCaseOutcome::Passed
+        }
+        Err(error) => {
+            crate::progress::report(name, "failed", total);
+            eprintln!("failed: {name}: {error:#}");
+            StarryQemuCaseOutcome::Failed
+        }
+    };
+    reports.push(StarryQemuCaseReport {
+        name: name.to_owned(),
+        outcome,
+        duration: started.elapsed(),
+    });
 }

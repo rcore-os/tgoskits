@@ -344,29 +344,7 @@ pub(crate) fn discover_board_test_groups(
     selected_cases: &[String],
     boards: &[String],
 ) -> anyhow::Result<Vec<BoardTestGroup>> {
-    let GroupDirs {
-        dirs,
-        legacy_board_group,
-    } = group_dirs(source, workspace_root, group, RuntimeKind::Board)?;
-    let mut groups = Vec::new();
-    for root in &dirs {
-        let mut found =
-            collect_board_test_groups(source, workspace_root, root, legacy_board_group)?;
-        if source.is_app() {
-            for case in &mut found {
-                case.name = relative_app_name(
-                    root,
-                    case.board_test_config_path
-                        .parent()
-                        .context("board app has no directory")?,
-                )?;
-            }
-        }
-        groups.extend(found);
-    }
-    if legacy_board_group.is_some() && groups.is_empty() {
-        return unsupported_group(source, workspace_root, group, RuntimeKind::Board);
-    }
+    let (groups, dirs) = discover_board_groups(source, workspace_root, group, None)?;
     let searched = dirs
         .iter()
         .map(|dir| dir.display().to_string())
@@ -403,6 +381,52 @@ pub(crate) fn discover_board_test_groups(
             case
         })
         .collect())
+}
+
+pub(super) fn discover_catalog_board_groups(
+    workspace_root: &Path,
+    board: &str,
+) -> anyhow::Result<Vec<BoardTestGroup>> {
+    let source = CaseSource::Tests;
+    if discover_test_group_names(source, workspace_root, RuntimeKind::Board)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = source
+        .suite_root(workspace_root)
+        .join(source.default_group());
+    collect_board_test_groups(source, workspace_root, &root, None, Some(board))
+}
+
+fn discover_board_groups(
+    source: CaseSource<'_>,
+    workspace_root: &Path,
+    group: &str,
+    board: Option<&str>,
+) -> anyhow::Result<(Vec<BoardTestGroup>, Vec<PathBuf>)> {
+    let GroupDirs {
+        dirs,
+        legacy_board_group,
+    } = group_dirs(source, workspace_root, group, RuntimeKind::Board)?;
+    let mut groups = Vec::new();
+    for root in &dirs {
+        let mut found =
+            collect_board_test_groups(source, workspace_root, root, legacy_board_group, board)?;
+        if source.is_app() {
+            for case in &mut found {
+                case.name = relative_app_name(
+                    root,
+                    case.board_test_config_path
+                        .parent()
+                        .context("board app has no directory")?,
+                )?;
+            }
+        }
+        groups.extend(found);
+    }
+    if legacy_board_group.is_some() && groups.is_empty() {
+        return unsupported_group(source, workspace_root, group, RuntimeKind::Board);
+    }
+    Ok((groups, dirs))
 }
 
 struct GroupDirs {
@@ -492,6 +516,7 @@ fn collect_board_test_groups(
     workspace_root: &Path,
     test_suite_dir: &Path,
     legacy_board_group: Option<&str>,
+    board: Option<&str>,
 ) -> anyhow::Result<Vec<BoardTestGroup>> {
     let mut groups = Vec::new();
     let suite_root = source.suite_root(workspace_root);
@@ -504,6 +529,9 @@ fn collect_board_test_groups(
         .map(|_| test_suite_dir.canonicalize())
         .transpose()?;
     for config in board_test::discover_board_runtime_configs(test_suite_dir)? {
+        if board.is_some_and(|board| board != config.board_name) {
+            continue;
+        }
         let path = &config.config_path;
         if let Some(root) = &legacy_root {
             ensure!(

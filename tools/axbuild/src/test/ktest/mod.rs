@@ -13,8 +13,10 @@ fn ktest_package(name: &str) -> Result<String, String> {
 
 mod build_config;
 mod qemu;
+pub(crate) use qemu::QemuUnit;
 use qemu::*;
 mod board;
+pub(crate) mod suite;
 use board::*;
 mod discovery;
 use discovery::*;

@@ -239,6 +239,35 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Select a declaration's members in guest execution order.
+    pub(in crate::test::normal::arceos) fn select_members(
+        &self,
+        id: &str,
+        members: &[String],
+    ) -> anyhow::Result<Selection<'_>> {
+        let (id, batch) = self.batches.get_key_value(id).context("unknown batch")?;
+        let mut requested: BTreeSet<_> = members.iter().map(String::as_str).collect();
+        let tests: Vec<_> = batch
+            .tests
+            .iter()
+            .filter(|test| requested.remove(test.id.as_str()))
+            .collect();
+        ensure!(
+            requested.is_empty(),
+            "unknown members for batch {id}: {requested:?}"
+        );
+        ensure!(!tests.is_empty(), "empty member selection for batch {id}");
+        // The legacy CLI's selection mode does not constrain resolved suite entries.
+        let all = tests.len() == batch.tests.len();
+        Ok(Selection {
+            id,
+            batch,
+            tests,
+            execution: &self.execution,
+            all,
+        })
+    }
+
     pub fn select(
         &self,
         arch: &str,
@@ -382,10 +411,62 @@ pcm_waveform=true
         assert!(all[0].verifies_pcm());
         assert_ne!(single[0].completion(), all[0].completion());
         assert_ne!(single[0].build_env(), all[0].build_env());
+
+        let selected = catalog
+            .select_members("transfer", &["receive".into()])
+            .unwrap();
+        assert_eq!(selected.build_env(), single[0].build_env());
+        assert_eq!(selected.completion(), single[0].completion());
+        assert!(!selected.verifies_pcm());
+        let selected = catalog
+            .select_members("transfer", &["close".into(), "receive".into()])
+            .unwrap();
+        assert_eq!(selected.build_env(), all[0].build_env());
+        assert_eq!(selected.completion(), all[0].completion());
+        assert!(selected.verifies_pcm());
+        assert!(
+            catalog
+                .select_members("transfer", &["receive".into(), "missing".into()])
+                .is_err()
+        );
         assert!(catalog.select("riscv64", Some("missing")).is_err());
         assert!(catalog.select("riscv64", Some("receive,")).is_err());
         assert!(catalog.select("aarch64", None).is_err());
     }
+    #[test]
+    fn legacy_single_selector_still_accepts_exact_subsets_from_suite_entries() {
+        let source = SOURCE.replace(
+            "[execution]",
+            "[execution]\nselection_mode = \"single\"\nall_members_value = \"\"",
+        ) + r#"
+[[batches.transfer.tests]]
+id="send"
+name="send a message"
+entry="custom::send"
+features=["transport/send"]
+"#;
+        let catalog = Catalog::parse(&source).unwrap();
+        let whole = catalog.select("riscv64", None).unwrap();
+        assert_eq!(whole[0].build_env()["DEMO_MEMBERS"], "");
+        let legacy = catalog.select("riscv64", Some("old-receive")).unwrap();
+        assert_eq!(legacy[0].build_env()["DEMO_MEMBERS"], "receive");
+        assert!(catalog.select("riscv64", Some("send,receive")).is_err());
+
+        let subset = catalog
+            .select_members(
+                "transfer",
+                &["send".into(), "receive".into(), "send".into()],
+            )
+            .unwrap();
+        assert_eq!(subset.members(), ["receive", "send"]);
+        assert_eq!(subset.build_env()["DEMO_MEMBERS"], "receive,send");
+        assert_eq!(
+            subset.completion(),
+            "DEMO_OK batch=transfer selection=receive,send"
+        );
+        assert!(!subset.verifies_pcm());
+    }
+
     #[test]
     fn malformed_declarations_fail_before_execution() {
         for text in [

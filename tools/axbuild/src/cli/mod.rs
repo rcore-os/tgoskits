@@ -56,8 +56,8 @@ enum Commands {
     },
     /// Generate a target-side AXBT map from a final ELF
     Axbt(axbt::AxbtArgs),
-    /// Run std tests for the configured workspace package whitelist
-    Test(test::std::StdTestArgs),
+    /// Run host tests by default, or discover and run a system suite
+    Test(test::suite::Args),
     /// Run statically linked workspace crate tests through qemu-user
     CrossTest(test::cross::CrossTestArgs),
     /// Run kernel axtest targets through QEMU or a remote board
@@ -125,10 +125,26 @@ where
 }
 
 async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
+    match &cli.command {
+        Commands::Arceos {
+            command: arceos::Command::Test(_),
+        } => legacy_suite("arceos"),
+        Commands::Starry {
+            command: starry::Command::Test(args),
+        } if !matches!(args.command, test::normal::starry::TestCommand::Nixos(_)) => {
+            legacy_suite("starry");
+        }
+        Commands::Axvisor {
+            command: axvisor::Command::Test(args),
+        } if !matches!(args.command, axvisor::TestCommand::Uboot(_)) => {
+            legacy_suite("axvisor");
+        }
+        _ => {}
+    }
     match cli.command {
         Commands::AgentReviewBench { command } => agent_review_bench::execute(command).await,
         Commands::Axbt(args) => axbt::run(args),
-        Commands::Test(args) => test::std::run_std_test_command(&args),
+        Commands::Test(args) => test::suite::run(args).await,
         Commands::CrossTest(args) => test::cross::run(args),
         Commands::Ktest(args) => ktest::run(args).await,
         Commands::Clippy(args) => clippy::run_workspace_clippy_command(&args),
@@ -142,6 +158,13 @@ async fn run_root_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Arceos { command } => ArceOS::new()?.execute(command).await,
         Commands::Starry { command } => Starry::new()?.execute(command).await,
     }
+}
+
+fn legacy_suite(os: &str) {
+    eprintln!(
+        "Deprecated `{os} test` compatibility mode; for the full suite use `test qemu --os {os} \
+         --arch <arch>` or `test board --os {os} --board <board>` (add --list for case IDs)"
+    );
 }
 
 #[cfg(test)]

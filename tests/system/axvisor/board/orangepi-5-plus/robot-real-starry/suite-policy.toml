@@ -1,0 +1,3 @@
+[defaults]
+resource = "robot-real"
+requires = ["robot-uart6"]

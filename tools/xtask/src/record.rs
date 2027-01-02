@@ -14,19 +14,30 @@ use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
-fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
+pub fn read_only(args: &[String]) -> bool {
+    matches!(args, [test, action, ..] if test == "test" && matches!(action.as_str(), "check" | "help"))
+        || matches!(args, [os, test, action, ..] if is_system(os) && test == "test" && action == "help")
+        || args.first().is_some_and(|arg| arg == "help")
+        || args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| matches!(arg.as_str(), "--list" | "-l" | "--help" | "-h" | "--plan"))
+}
+
+pub fn axbuild_uses_qemu(args: &[String]) -> bool {
+    match args {
+        [command, kind, ..] if matches!(command.as_str(), "test" | "ktest") => kind == "qemu",
+        [os, command, rest @ ..] if is_system(os) => {
+            command == "qemu"
+                || matches!(command.as_str(), "test" | "app")
+                    && rest.first().is_some_and(|kind| kind == "qemu")
+        }
+        _ => false,
+    }
 }
 
 pub fn selected(args: &[String]) -> bool {
-    if env::var_os("TG_EXECUTION_DIR").is_some()
-        || args
-            .iter()
-            .any(|s| matches!(s.as_str(), "--list" | "-l" | "--help" | "-h" | "--plan"))
-    {
+    if env::var_os("TG_EXECUTION_DIR").is_some() {
         return false;
     }
     if args.get(1).is_some_and(|s| s == "app")
@@ -37,7 +48,7 @@ pub fn selected(args: &[String]) -> bool {
         return false;
     }
     match args.first().map(String::as_str) {
-        Some("arceos" | "axvisor" | "axloader" | "starry" | "experiment" | "hardware") => {
+        Some(command) if is_system(command) || matches!(command, "experiment" | "hardware") => {
             args.get(1).is_some_and(|s| {
                 matches!(
                     s.as_str(),
@@ -51,26 +62,12 @@ pub fn selected(args: &[String]) -> bool {
     }
 }
 
-async fn forward(
-    mut input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
-    log: Arc<Mutex<fs::File>>,
-) {
-    let mut bytes = [0; 8192];
-    while let Ok(n) = input.read(&mut bytes).await {
-        if n == 0 {
-            break;
-        }
-        if let Ok(mut file) = log.lock() {
-            let _ = file.write_all(&bytes[..n]);
-        }
-        let _ = output.write_all(&bytes[..n]).await;
-        let _ = output.flush().await;
-    }
+fn is_system(arg: &str) -> bool {
+    matches!(arg, "arceos" | "axvisor" | "axloader" | "starry")
 }
 
 /// Return an error only before launching a child, so recording failures never repeat a command.
-pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
+pub async fn execute(root: &Path, args: &[String], axbuild_qemu: bool) -> Result<i32> {
     let id = env::var("TG_RUN_ID")
         .ok()
         .and_then(|v| Uuid::parse_str(&v).ok())
@@ -90,9 +87,7 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let normal_qemu =
-        args.first().map(String::as_str) != Some("benchmark") && args.iter().any(|s| s == "qemu");
-    if (normal_qemu || crate::benchmark::command_requests_private_qemu_service(args))
+    if (axbuild_qemu || crate::benchmark::command_requests_private_qemu_service(args))
         && !args.iter().any(|s| s == "--studio-request")
         && env::var_os("OSTOOL_SERVICE_DIR").is_none()
     {
@@ -191,4 +186,73 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
     meta["canceled"] = json!(canceled);
     let _ = publish(&meta);
     Ok(code)
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+async fn forward(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    log: Arc<Mutex<fs::File>>,
+) {
+    let mut bytes = [0; 8192];
+    while let Ok(n) = input.read(&mut bytes).await {
+        if n == 0 {
+            break;
+        }
+        if let Ok(mut file) = log.lock() {
+            let _ = file.write_all(&bytes[..n]);
+        }
+        let _ = output.write_all(&bytes[..n]).await;
+        let _ = output.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{axbuild_uses_qemu, read_only};
+
+    #[test]
+    fn test_routing_distinguishes_commands_from_selectors() {
+        for (line, query, qemu) in [
+            ("test", false, false),
+            ("test --since qemu", false, false),
+            ("test check", true, false),
+            (
+                "test qemu --os starry --arch riscv64 --case qemu/a,qemu/b --case qemu/c",
+                false,
+                true,
+            ),
+            (
+                "test qemu --os starry --arch riscv64 --plan --json",
+                true,
+                true,
+            ),
+            (
+                "test board --os arceos --board lab --resource qemu",
+                false,
+                false,
+            ),
+            ("test board --os arceos --board lab --list", true, false),
+            ("starry test qemu --arch riscv64", false, true),
+            ("starry test qemu -l", true, true),
+            (
+                "hardware execute -- test qemu --os starry --arch riscv64",
+                false,
+                false,
+            ),
+        ] {
+            let args = line
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(read_only(&args), query, "{line}");
+            assert_eq!(axbuild_uses_qemu(&args), qemu, "{line}");
+        }
+    }
 }

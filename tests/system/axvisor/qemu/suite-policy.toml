@@ -1,0 +1,3 @@
+[target.loongarch64]
+resource = "lvz"
+requires = ["lvz"]

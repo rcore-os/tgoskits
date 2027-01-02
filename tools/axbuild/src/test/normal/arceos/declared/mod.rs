@@ -14,9 +14,9 @@ pub(crate) use listing::{listed_cases, print_plan, render_listing};
 use super::{
     qemu::{prepare_resolved_qemu_cases, resolve_qemu_case},
     runner::run_prepared_qemu_groups,
-    types::{ArceosQemuCase, ResolvedArceosQemuCase},
+    types::{ArceosQemuCase, GenericQemuRunOptions, ResolvedArceosQemuCase},
 };
-use crate::{arceos::ArceOS, execution::case::TestQemuCase};
+use crate::{arceos::ArceOS, context::RequestEnvironment, execution::case::TestQemuCase};
 
 /// Use Cargo's existing metadata namespace to opt a group into ordered batches.
 pub(crate) fn manifest_path(root: &Path) -> anyhow::Result<Option<PathBuf>> {
@@ -51,11 +51,88 @@ pub(crate) fn manifest_path(root: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(Some(declaration))
 }
 
+pub(crate) async fn run(
+    arceos: &mut ArceOS,
+    manifest: &Path,
+    group: &str,
+    arch: &str,
+    target: &str,
+    options: GenericQemuRunOptions<'_>,
+) -> anyhow::Result<()> {
+    let catalog = Catalog::load(manifest)?;
+    let selections = match catalog.select(arch, options.selected_case) {
+        Ok(selections) => selections,
+        Err(_)
+            if options.allow_empty
+                && options.selected_case.is_none()
+                && !catalog.batches.values().any(|b| b.arch == arch) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let root = manifest.parent().context("execution suite directory")?;
+    run_selections(
+        arceos,
+        root,
+        group,
+        arch,
+        target,
+        &selections,
+        options.environment,
+    )
+    .await
+}
+
+pub(super) async fn run_selections(
+    arceos: &mut ArceOS,
+    root: &Path,
+    group: &str,
+    arch: &str,
+    target: &str,
+    selections: &[Selection<'_>],
+    environment: &RequestEnvironment,
+) -> anyhow::Result<()> {
+    for selection in selections {
+        runtime_configuration(root, selection)?;
+    }
+    let resolved = resolve_cases(arceos, root, target, selections, environment)?;
+    let mut prepared = prepare_resolved_qemu_cases(arceos, resolved, None).await?;
+    for (case, selection) in prepared.iter_mut().zip(selections) {
+        case.verify_pcm_output = selection.verifies_pcm();
+        if selection.batch.mode == Mode::Normal {
+            crate::support::qemu_success::replace_configured_success_regex(
+                &mut case.qemu,
+                vec![completion_regex(selection)],
+            );
+        }
+    }
+    println!(
+        "running arceos {group}: arch={arch} boots={} tests={}",
+        prepared.len(),
+        selections.iter().map(|s| s.tests.len()).sum::<usize>()
+    );
+    run_prepared_qemu_groups(arceos, group, &format!("arceos {group}"), &prepared).await
+}
+
+fn runtime_configuration(root: &Path, selection: &Selection<'_>) -> anyhow::Result<toml::Value> {
+    let runtime: toml::Value = toml::from_str(&fs::read_to_string(
+        root.join(&selection.batch.qemu_config),
+    )?)
+    .context("declared runtime configuration")?;
+    ensure!(
+        !selection.verifies_pcm() || runtime.get("host_pcm_waveform").is_some(),
+        "selected member requires host PCM verification"
+    );
+    Ok(runtime)
+}
+
 fn resolve_cases(
     arceos: &ArceOS,
     root: &Path,
     target: &str,
     selections: &[Selection<'_>],
+    environment: &RequestEnvironment,
 ) -> anyhow::Result<Vec<ResolvedArceosQemuCase>> {
     selections
         .iter()
@@ -80,7 +157,8 @@ fn resolve_cases(
                 feature: Some(selection.id.to_owned()),
                 features: selection.features(),
             };
-            let resolved = resolve_qemu_case(arceos, target, case, selection.build_env())?;
+            let resolved =
+                resolve_qemu_case(arceos, target, case, selection.build_env(), environment)?;
             ensure!(
                 resolved.request.arch == batch.arch
                     && resolved.request.config.freestanding == (batch.image == Image::Freestanding),
@@ -91,62 +169,6 @@ fn resolve_cases(
         .collect()
 }
 
-fn runtime_configuration(root: &Path, selection: &Selection<'_>) -> anyhow::Result<toml::Value> {
-    let runtime: toml::Value = toml::from_str(&fs::read_to_string(
-        root.join(&selection.batch.qemu_config),
-    )?)
-    .context("declared runtime configuration")?;
-    ensure!(
-        !selection.verifies_pcm() || runtime.get("host_pcm_waveform").is_some(),
-        "selected member requires host PCM verification"
-    );
-    Ok(runtime)
-}
-
 fn completion_regex(selection: &Selection<'_>) -> String {
     format!(r"(?m)^{}\s*$", regex::escape(&selection.completion()))
-}
-
-pub(crate) async fn run(
-    arceos: &mut ArceOS,
-    manifest: &Path,
-    group: &str,
-    arch: &str,
-    target: &str,
-    selected: Option<&str>,
-    allow_missing: bool,
-) -> anyhow::Result<()> {
-    let catalog = Catalog::load(manifest)?;
-    let selections = match catalog.select(arch, selected) {
-        Ok(selections) => selections,
-        Err(_)
-            if allow_missing
-                && selected.is_none()
-                && !catalog.batches.values().any(|b| b.arch == arch) =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    let root = manifest.parent().context("execution suite directory")?;
-    for selection in &selections {
-        runtime_configuration(root, selection)?;
-    }
-    let resolved = resolve_cases(arceos, root, target, &selections)?;
-    let mut prepared = prepare_resolved_qemu_cases(arceos, resolved, None).await?;
-    for (case, selection) in prepared.iter_mut().zip(&selections) {
-        case.verify_pcm_output = selection.verifies_pcm();
-        if selection.batch.mode == Mode::Normal {
-            crate::support::qemu_success::replace_configured_success_regex(
-                &mut case.qemu,
-                vec![completion_regex(selection)],
-            );
-        }
-    }
-    println!(
-        "running arceos {group}: arch={arch} boots={} tests={}",
-        prepared.len(),
-        selections.iter().map(|s| s.tests.len()).sum::<usize>()
-    );
-    run_prepared_qemu_groups(arceos, group, &format!("arceos {group}"), &prepared).await
 }
