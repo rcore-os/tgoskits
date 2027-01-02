@@ -16,7 +16,7 @@ use crate::{
     thread::WaitWakeDelivery,
 };
 
-intrusive_adapter!(Retry = Arc<IrqWaitNode>: IrqWaitNode {retry_link: LinkedListAtomicLink});
+intrusive_adapter!(Retry = Arc<IrqWaitNode>: IrqWaitNode { retry_link => LinkedListAtomicLink });
 
 /// Intrusive queue state guarded by the retry lock.
 struct RetryQueue {
