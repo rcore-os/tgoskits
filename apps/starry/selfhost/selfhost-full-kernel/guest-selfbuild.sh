@@ -21,8 +21,9 @@ write_state() {
     state="$1"
     phase="$2"
     state_tmp="${STATE_FILE}.tmp"
+    state_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 
-    printf '%s %s %s\n' "$state" "$RUN_ID" "$phase" >"$state_tmp"
+    printf '%s %s %s %s\n' "$state" "$RUN_ID" "$phase" "$state_boot_id" >"$state_tmp"
     mv "$state_tmp" "$STATE_FILE"
     sync
 }
