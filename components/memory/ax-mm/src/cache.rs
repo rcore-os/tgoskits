@@ -262,7 +262,9 @@ pub fn flush_tlb_range_all_cpus(start: VirtAddr, size: usize) -> Result<(), TlbS
         .checked_shl(current_cpu as u32)
         .ok_or(TlbShootdownError::Platform)?;
     let cpu_mask = KERNEL_TLB_READY_CPUS.load(Ordering::Acquire) | current_bit;
-    flush_tlb_range_on_cpus_with(&KernelTlbShootdown, cpu_mask, start, size)
+    // Callers of the all-CPU entry point carry no range classification, so it
+    // conservatively keeps the instruction-fetch serialization.
+    flush_tlb_range_on_cpus_with(&KernelTlbShootdown, cpu_mask, start, size, true)
 }
 
 /// Flushes a TLB range on the CPUs selected by `cpu_mask`.
@@ -274,10 +276,11 @@ pub fn flush_tlb_range_on_cpus(
     cpu_mask: usize,
     start: VirtAddr,
     size: usize,
+    exec_related: bool,
 ) -> Result<(), TlbShootdownError> {
     #[cfg(feature = "ipi")]
     let _guard = ax_sync::PreemptGuard::new();
-    flush_tlb_range_on_cpus_with(&KernelTlbShootdown, cpu_mask, start, size)
+    flush_tlb_range_on_cpus_with(&KernelTlbShootdown, cpu_mask, start, size, exec_related)
 }
 
 /// Flushes every address translation on the CPUs selected by `cpu_mask`.
@@ -288,7 +291,9 @@ pub fn flush_tlb_range_on_cpus(
 /// the same synchronous shootdown protocol, so timeout/offline/unsupported
 /// errors remain observable.
 pub fn flush_tlb_all_on_cpus(cpu_mask: usize) -> Result<(), TlbShootdownError> {
-    flush_tlb_range_on_cpus(cpu_mask, VirtAddr::from(0), usize::MAX)
+    // A full flush has no finite range to classify, so it conservatively
+    // keeps the instruction-fetch serialization.
+    flush_tlb_range_on_cpus(cpu_mask, VirtAddr::from(0), usize::MAX, true)
 }
 
 trait TlbShootdown {
@@ -301,8 +306,9 @@ trait TlbShootdown {
         cpu_id: usize,
         start: VirtAddr,
         size: usize,
+        exec_related: bool,
     ) -> Result<(), TlbShootdownError>;
-    fn flush_local(&self, start: VirtAddr, size: usize);
+    fn flush_local(&self, start: VirtAddr, size: usize, exec_related: bool);
 }
 
 struct KernelTlbShootdown;
@@ -329,12 +335,14 @@ impl TlbShootdown for KernelTlbShootdown {
         cpu_id: usize,
         start: VirtAddr,
         size: usize,
+        exec_related: bool,
     ) -> Result<(), TlbShootdownError> {
         #[cfg(feature = "ipi")]
         {
             let arg = FlushRangeArg {
                 start: start.as_usize(),
                 size,
+                exec_related,
             };
             let arg_ptr = &arg as *const FlushRangeArg as *mut ();
             unsafe {
@@ -349,13 +357,23 @@ impl TlbShootdown for KernelTlbShootdown {
         }
         #[cfg(not(feature = "ipi"))]
         {
-            let _ = (cpu_id, start, size);
+            let _ = (cpu_id, start, size, exec_related);
             Err(TlbShootdownError::Unsupported)
         }
     }
 
-    fn flush_local(&self, start: VirtAddr, size: usize) {
+    fn flush_local(&self, start: VirtAddr, size: usize, exec_related: bool) {
         crate::KernelMmu::flush_tlb_range(start, size);
+        // invlpg invalidates the translation but not instructions already
+        // fetched into the pipeline or the uop cache. Serialize instruction
+        // fetch so cross-modifying code cannot resume from stale decoded
+        // bytes after the permission change (x86_64: compiler_fence + cpuid).
+        // A data-only range never carried executable bytes, so it skips this
+        // serialization; the translation invalidation above stays
+        // unconditional.
+        if exec_related {
+            flush_icache_all();
+        }
     }
 }
 
@@ -364,6 +382,7 @@ fn flush_tlb_range_on_cpus_with(
     cpu_mask: usize,
     start: VirtAddr,
     size: usize,
+    exec_related: bool,
 ) -> Result<(), TlbShootdownError> {
     // Publish the initiating CPU's PTE writes before any local invalidation or
     // remote IPI. In particular, an AArch64 DSB executed by the remote CPU
@@ -380,14 +399,14 @@ fn flush_tlb_range_on_cpus_with(
         }
     }
     if current_cpu < usize::BITS as usize && cpu_mask & (1usize << current_cpu) != 0 {
-        runtime.flush_local(start, size);
+        runtime.flush_local(start, size, exec_related);
     }
     for cpu_id in 0..runtime.cpu_count() {
         let selected = cpu_id < usize::BITS as usize && cpu_mask & (1usize << cpu_id) != 0;
         if !selected || cpu_id == current_cpu {
             continue;
         }
-        if let Err(error) = runtime.flush_remote(cpu_id, start, size)
+        if let Err(error) = runtime.flush_remote(cpu_id, start, size, exec_related)
             && first_error.is_none()
         {
             first_error = Some(error);
@@ -400,12 +419,21 @@ fn flush_tlb_range_on_cpus_with(
 struct FlushRangeArg {
     start: usize,
     size: usize,
+    exec_related: bool,
 }
 
 #[cfg(feature = "ipi")]
 unsafe fn flush_tlb_range_thunk(arg: *mut ()) {
     let arg = unsafe { &*(arg as *const FlushRangeArg) };
     crate::KernelMmu::flush_tlb_range(VirtAddr::from(arg.start), arg.size);
+    // Same cross-modifying-code serialization as `flush_local`: after the
+    // remote CPU invalidates its translation it must serialize instruction
+    // fetch before resuming, or it may execute stale decoded bytes of a
+    // code page this shootdown just superseded (x86_64: compiler_fence +
+    // cpuid). Data-only ranges skip it.
+    if arg.exec_related {
+        flush_icache_all();
+    }
 }
 
 /// Flushes the entire instruction cache on all available CPUs.
@@ -479,6 +507,7 @@ mod tests {
             cpu_id: usize,
             _start: VirtAddr,
             _size: usize,
+            _exec_related: bool,
         ) -> Result<(), TlbShootdownError> {
             assert!(
                 self.writes_synchronized.get(),
@@ -489,7 +518,7 @@ mod tests {
             self.remote_error.map_or(Ok(()), Err)
         }
 
-        fn flush_local(&self, _start: VirtAddr, _size: usize) {
+        fn flush_local(&self, _start: VirtAddr, _size: usize, _exec_related: bool) {
             assert!(
                 self.writes_synchronized.get(),
                 "PTE writes must be published before a local invalidation"
@@ -508,8 +537,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, usize::MAX, VirtAddr::from(0x4000), 0x2000);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            usize::MAX,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Err(TlbShootdownError::Timeout));
         assert_eq!(runtime.remote_mask.get(), (1usize << 1) | (1usize << 2));
@@ -530,8 +564,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, usize::MAX, VirtAddr::from(0x4000), 0x2000);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            usize::MAX,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Err(TlbShootdownError::CpuOffline));
         assert_eq!(runtime.remote_mask.get(), 0);
@@ -549,8 +588,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, 1usize << 2, VirtAddr::from(0x4000), 0x2000);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            1usize << 2,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Ok(()));
         assert_eq!(runtime.remote_mask.get(), 1usize << 2);

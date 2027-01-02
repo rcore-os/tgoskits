@@ -130,7 +130,6 @@ impl NodeOps for OverlayFile {
         metadata.nlink = self.owner.logical_nlink(metadata.nlink, has_upper);
         Ok(metadata)
     }
-
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         apply_upper_metadata_raw(&self.ensure_upper()?, update)
     }
@@ -203,6 +202,13 @@ impl SymlinkOps for OverlayFile {
 impl RegularFileOps for OverlayFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         open_read(self.current())?.read_at(buf, offset)
+    }
+
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.current()
+            .entry()
+            .as_file()?
+            .read_at_no_account(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {

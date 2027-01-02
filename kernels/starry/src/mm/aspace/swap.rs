@@ -368,14 +368,20 @@ impl AddrSpace {
             || slot.page.state() != PageState::Present
             || slot.page.mapping_refs() != 1
             || !slot.page.frame().is_exclusive_base_allocation()
-            || Arc::strong_count(&slot.page) != 1
         {
             return Ok(false);
         }
         let Some(entry) = self.vma_root.lookup_entry(key.va) else {
             return Err(StarryError::BadState);
         };
-        Ok(!entry.snapshot().lock_mode.is_locked() && entry.operation().is_private_anonymous())
+        if entry.snapshot().lock_mode.is_locked() || !entry.operation().is_private_anonymous() {
+            return Ok(false);
+        }
+        // Swap-out candidacy is an operation safe point: destroy the previous
+        // cycle's deferred retirement first, so a buried displaced owner is
+        // not mistaken for a live external holder of this page.
+        entry.operation().drain_deferred_retirement();
+        Ok(Arc::strong_count(&slot.page) == 1)
     }
 
     fn swap_candidate(&self, key: MappingSlotKey) -> StarryResult<Option<Arc<super::PageObject>>> {

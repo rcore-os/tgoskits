@@ -320,6 +320,42 @@ impl Ext4Error {
         Self::new(Ext4ErrorKind::Overflow)
     }
 
+    /// Caps a diagnostic byte count at `u32::MAX`. Disk-format records and
+    /// parsed objects never approach 4 GiB, so saturation is unreachable in
+    /// practice; the narrow fields keep `ErrorContext` (and `Ext4Error`) under
+    /// Clippy's `result_large_err` bound.
+    const fn saturate_u32(value: usize) -> u32 {
+        if value > u32::MAX as usize {
+            u32::MAX
+        } else {
+            value as u32
+        }
+    }
+
+    /// A fixed-offset disk-format write hit a buffer shorter than the field.
+    /// The counts saturate at `u32::MAX`: disk-format records never approach
+    /// 4 GiB, and the narrow fields keep `ErrorContext` small.
+    pub const fn bad_slice(site: &'static str, need: usize, got: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadSlice {
+            site,
+            need: Self::saturate_u32(need),
+            got: Self::saturate_u32(got),
+        })
+    }
+
+    /// Corrupted out-of-bounds range: `site` named the field, `start..end`
+    /// exceeded the `len`-byte object being parsed. The bounds saturate at
+    /// `u32::MAX`: parsed disk objects never approach 4 GiB, and the narrow
+    /// fields keep `ErrorContext` small.
+    pub const fn bad_range(site: &'static str, start: usize, end: usize, len: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadRange {
+            site,
+            start: Self::saturate_u32(start),
+            end: Self::saturate_u32(end),
+            len: Self::saturate_u32(len),
+        })
+    }
+
     /// Creates a file-too-large error.
     #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn file_too_large() -> Self {
@@ -390,6 +426,46 @@ mod tests {
     fn allocation_failure_has_a_distinct_domain_error() {
         let error = Ext4Error::no_memory();
         assert_eq!(error.kind(), Ext4ErrorKind::NoMemory);
+    }
+
+    #[test]
+    fn bad_slice_carries_site_need_got() {
+        let error = Ext4Error::bad_slice("inode.i_mode", 2, 1);
+        assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
+        assert_eq!(
+            error.context(),
+            Some(ErrorContext::BadSlice {
+                site: "inode.i_mode",
+                need: 2,
+                got: 1,
+            })
+        );
+        let text = error.to_string();
+        assert!(text.contains("BadSlice"), "{text}");
+        let ctx = error.context().expect("context present");
+        assert_eq!(ctx.to_string(), "bad_slice site=inode.i_mode need=2 got=1");
+    }
+
+    #[test]
+    fn bad_range_carries_site_and_bounds() {
+        let error = Ext4Error::bad_range("inode.to_disk_bytes", 130, 132, 128);
+        assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
+        assert_eq!(
+            error.context(),
+            Some(ErrorContext::BadRange {
+                site: "inode.to_disk_bytes",
+                start: 130,
+                end: 132,
+                len: 128,
+            })
+        );
+        let text = error.to_string();
+        assert!(text.contains("BadRange"), "{text}");
+        let ctx = error.context().expect("context present");
+        assert_eq!(
+            ctx.to_string(),
+            "bad_range site=inode.to_disk_bytes range=130..132 len=128"
+        );
     }
 }
 

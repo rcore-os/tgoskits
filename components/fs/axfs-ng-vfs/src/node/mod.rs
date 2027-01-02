@@ -87,7 +87,6 @@ pub trait NodeOps: Send + Sync + 'static {
     /// responsible for logical metadata policy (for example, stamping `ctime`
     /// on mode, owner, or explicit timestamp updates).
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
-
     /// Gets the filesystem
     fn filesystem(&self) -> &dyn FilesystemOps;
 

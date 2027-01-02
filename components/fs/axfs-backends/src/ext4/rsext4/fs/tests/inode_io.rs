@@ -163,3 +163,95 @@ fn require_observed_boundary() {
         probe.observations = 0;
     });
 }
+
+#[test]
+fn image_backing_reads_through_data_handle_preserve_timestamps() {
+    use ax_fs_ng::file::{FileDataHandle, OpenOptions};
+    use axfs_ng_vfs::{FileTime, MetadataUpdate};
+
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
+        let (_filesystem, root, _) = super::sync_policy::background_mount();
+        let location = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        // Raw storage write: populates no page cache. The seeded old access
+        // time sits in its own second, so a stale-writing implementation
+        // cannot hide behind the same-second read-access dedup.
+        location
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"disk!".as_slice(), 0)
+            .unwrap();
+        location
+            .update_metadata(MetadataUpdate {
+                atime: Some(FileTime::new(1_700_000_100, 111_000_000).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let before = location.entry().as_file().unwrap().metadata().unwrap();
+
+        // Direct backing reads reach read_inode on every call: real storage
+        // reads, never page-cache hits.
+        let direct = OpenOptions::new()
+            .read(true)
+            .direct(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let direct_data = FileDataHandle::from_prepared_backing(&direct).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        drop(direct_data);
+
+        // Cached backing reads with a cold cache: the first read is a real
+        // page miss that fills from read_inode.
+        let cached = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let cached_data = FileDataHandle::from_prepared_backing(&cached).unwrap();
+        assert_eq!(cached_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"disk!");
+        assert_eq!(cached_data.read_at(&mut bytes, 0), Ok(5));
+        drop(cached_data);
+
+        // Storage-class reads (image/loop backing, cache fills) never change
+        // timestamps, no matter how many real page misses they cause.
+        let after_storage = location.entry().as_file().unwrap().metadata().unwrap();
+        assert_eq!(after_storage.atime, before.atime);
+        assert_eq!(after_storage.mtime, before.mtime);
+        assert_eq!(after_storage.ctime, before.ctime);
+
+        // Positive control: a user read commits the access time exactly once
+        // at close (File::drop) and never touches mtime/ctime on a read-only
+        // handle. Red-if: removing the close-time read backfill keeps atime
+        // at `before` here (this cache is warm, so no storage touch can mask
+        // the missing backfill).
+        {
+            let user = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+            let mut user_bytes = [0; 5];
+            assert_eq!(user.read(&mut user_bytes[..]).unwrap(), 5);
+            drop(user);
+        }
+        let after_user = location.entry().as_file().unwrap().metadata().unwrap();
+        assert_ne!(after_user.atime, before.atime);
+        assert_eq!(after_user.mtime, before.mtime);
+        assert_eq!(after_user.ctime, before.ctime);
+    });
+}

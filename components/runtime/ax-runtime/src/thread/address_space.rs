@@ -642,6 +642,7 @@ pub(super) fn validate_current_user_address_space(
     if selected.is_none() {
         return Err(RuntimeStatus::InvalidHandle);
     }
+    let selected_raw = selected.into_raw();
     let active_raw = ACTIVE_ADDRESS_SPACE.read_current(pin);
     if active_raw == 0 {
         return Err(RuntimeStatus::InvalidHandle);
@@ -649,13 +650,14 @@ pub(super) fn validate_current_user_address_space(
     // SAFETY: a non-zero CPU-local publication originates from a live active
     // lease and remains pinned by the IRQ-off caller.
     let active = runtime_address_space(unsafe { AddressSpaceHandle::from_raw(active_raw) })?;
-    let selected = runtime_address_space(selected)?;
+    let selected = runtime_address_space(unsafe { AddressSpaceHandle::from_raw(selected_raw) })?;
     let cpu_bit = AddressSpaceCpuState::cpu_bit(pin.area().cpu_index().as_usize());
-    if !same_logical_address_space(active, selected)
-        || active.active_leases.load(Ordering::Acquire) == 0
-        || active.cpu_state.active_mask() & cpu_bit == 0
-        || current_hardware_root() != active.root()
-    {
+    let same = same_logical_address_space(active, selected);
+    let leases = active.active_leases.load(Ordering::Acquire);
+    let mask = active.cpu_state.active_mask();
+    let root_now = current_hardware_root();
+    let root_active = active.root();
+    if !same || leases == 0 || mask & cpu_bit == 0 || root_now != root_active {
         return Err(RuntimeStatus::InvalidHandle);
     }
     Ok(())

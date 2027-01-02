@@ -358,6 +358,26 @@ impl SignalInfo {
         result
     }
 
+    /// Like [`Self::new_kernel`], but additionally publishes `fault_addr`
+    /// as `si_addr`. Synchronous CPU exceptions know the faulting PC (or
+    /// the faulting access address); Linux mirrors it into `si_addr` — e.g.
+    /// `SIGILL` handlers read `si_addr` to identify the trapping
+    /// instruction — while `si_code` stays on the `SI_KERNEL` chain for
+    /// kernel-detected traps.
+    pub fn new_kernel_at(signo: Signo, fault_addr: usize) -> Self {
+        let mut result = Self::new_kernel(signo);
+        // The siginfo union is zeroed in `new_kernel`; `_sigfault._addr` is
+        // `si_addr` in the Linux siginfo_t layout, mirroring `new_fault`.
+        result
+            .0
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            ._sifields
+            ._sigfault
+            ._addr = fault_addr as *mut core::ffi::c_void;
+        result
+    }
+
     /// Constructs the Linux `SIGSYS` / `SYS_SECCOMP` notification record.
     pub fn new_seccomp(syscall: SeccompSignal) -> Self {
         let mut result = Self::zeroed();

@@ -50,7 +50,7 @@ crate::arch::paging::stage_one_invalidation::impl_trait! {
             synchronize_page_table_writes();
         }
 
-        fn publish_new_mapping(_addr: VirtAddr) {
+        fn publish_new_mapping(_addr: VirtAddr, _config: crate::arch::paging::MappingFlags) {
             synchronize_page_table_writes();
         }
     }

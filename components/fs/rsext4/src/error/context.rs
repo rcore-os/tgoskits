@@ -56,6 +56,20 @@ pub enum ErrorContext {
     },
     /// A completed transaction boundary requires lock-external progress.
     JournalProgress,
+    /// A fixed-offset disk-format write hit an output buffer shorter than the
+    /// field requires. `site` names the field or serialization region.
+    BadSlice {
+        site: &'static str,
+        need: u32,
+        got: u32,
+    },
+    /// A computed byte range fell outside the available buffer.
+    BadRange {
+        site: &'static str,
+        start: u32,
+        end: u32,
+        len: u32,
+    },
 }
 
 /// Identifies which ext4 superblock feature word contains unsupported bits.
@@ -88,6 +102,15 @@ impl fmt::Display for ErrorContext {
             ErrorContext::Feature { set, bits } => write!(f, "set={set:?}, bits={bits:#x}"),
             ErrorContext::Capability { name } => write!(f, "capability={name}"),
             ErrorContext::JournalProgress => write!(f, "journal requires lock-external progress"),
+            ErrorContext::BadSlice { site, need, got } => {
+                write!(f, "bad_slice site={site} need={need} got={got}")
+            }
+            ErrorContext::BadRange {
+                site,
+                start,
+                end,
+                len,
+            } => write!(f, "bad_range site={site} range={start}..{end} len={len}"),
         }
     }
 }

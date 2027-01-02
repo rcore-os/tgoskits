@@ -136,11 +136,17 @@ impl TaskSystem {
             let mut batch = DeferredTaskWorkBatch::default();
             let mut classes_without_progress = 0;
             let mut scheduler_tick_retry_deferred = false;
+            // Per-class visit burst so a storm backlog drains
+            // at min(remaining, PER_CLASS_BURST) items per visit instead of
+            // exactly one. Inner dispatchers stay FIFO, so the per-thread
+            // Deadline/exit/reap ordering predicates are preserved.
+            const PER_CLASS_BURST: usize = 8;
             while batch.processed() < limit
                 && classes_without_progress < DeferredTaskWorkClass::COUNT
             {
                 let class = next_class;
                 next_class = class.next();
+                let class_budget = (limit - batch.processed()).min(PER_CLASS_BURST);
                 let processed = match class {
                     DeferredTaskWorkClass::Cancellation => {
                         let events = self.process_thread_cancellation()?;
@@ -148,14 +154,15 @@ impl TaskSystem {
                         events
                     }
                     DeferredTaskWorkClass::Deadline => {
-                        let (events, callbacks) = self.dispatch_deadline_overruns_inner(1)?;
+                        let (events, callbacks) =
+                            self.dispatch_deadline_overruns_inner(class_budget)?;
                         batch.deadline_events += events;
                         batch.deadline_callbacks += callbacks;
                         events
                     }
                     DeferredTaskWorkClass::SchedulerTick if scheduler_tick_retry_deferred => 0,
                     DeferredTaskWorkClass::SchedulerTick => {
-                        let dispatch = self.dispatch_scheduler_tick_work_inner(1)?;
+                        let dispatch = self.dispatch_scheduler_tick_work_inner(class_budget)?;
                         batch.scheduler_tick_events += dispatch.events;
                         batch.scheduler_tick_callbacks += dispatch.callbacks;
                         scheduler_tick_retry_deferred |= dispatch.retry_deferred;

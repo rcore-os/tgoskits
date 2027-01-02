@@ -8,7 +8,7 @@ use core::{
 
 use super::{RawSpinLock, WaitOrder, wait::WaitSet};
 use crate::{
-    runtime::task_runtime,
+    runtime::{lock::PreemptScope, task_runtime},
     thread::{
         TaskError, ThreadId, ThreadWakeHandle, WaitWakeClaim, WaitWakeClaimState, WaitWakeDelivery,
         WakeIntent,
@@ -60,6 +60,45 @@ pub enum WaitQueueRegistration<G> {
     Armed(G),
     /// A notification crossed the predicate-to-registration window.
     Retry(G),
+}
+
+/// Outcome of one single-waiter notification attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotifyOneOutcome {
+    /// One waiter was selected and its wake was delivered.
+    Delivered,
+    /// No waiter was queued, or every queue entry was stale.
+    Empty,
+    /// The selected waiter could not be placed on any target CPU and was
+    /// requeued. Previously folded into `false`, which a one-shot producer
+    /// reads as "queue empty", stranding the waiter until its deadline.
+    RequeuedUnavailable,
+}
+
+/// Result of one internal wake sweep pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WakeSweep {
+    /// Waiters whose wake was delivered.
+    delivered: usize,
+    /// At least one unplaceable waiter was re-published for a later wake.
+    requeued: bool,
+}
+
+/// Selection scope of one internal wake sweep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SweepScope {
+    /// The whole queue, including entries re-published during the sweep.
+    Whole,
+    /// Registrations published before the sweep's selection section starts.
+    ///
+    /// The snapshot frontier is read under the publication lock, so a waiter
+    /// published before this call cannot be excluded by a boundary read that
+    /// raced its enqueue the way a caller-side snapshot could.
+    FromStart,
+    /// Entries up to one caller-captured frontier. The consumer publishes its
+    /// state before capture, so a waiter enqueued after capture observes that
+    /// state on its own recheck and needs no delivery from this sweep.
+    Through(u64),
 }
 
 impl WaitQueueWakeToken {
@@ -244,6 +283,40 @@ impl WaitQueue {
         self.notify_one_with_intent(WakeIntent::Normal)
     }
 
+    /// Like [`Self::notify_one`], but surfaces an unavailable requeue to the
+    /// producer so a one-shot notification can retry or arm a fallback
+    /// instead of silently stranding the requeued waiter.
+    pub fn notify_one_outcome(&self) -> NotifyOneOutcome {
+        self.notify_one_bounded(None)
+    }
+
+    /// One one-shot sweep over an optional selection boundary.
+    ///
+    /// The boundary fixes the selection scope at the caller's call start:
+    /// entries re-published after it (a requeued waiter, a task that
+    /// re-entered the queue) carry a later sequence and stay out of this
+    /// call, so a wake-all consumer can neither count one waiter twice nor
+    /// fail to terminate under continuous re-entry.
+    pub fn notify_one_bounded(&self, boundary: Option<u64>) -> NotifyOneOutcome {
+        assert_task_context_notification();
+        if !self.may_have_active_wait_attempts() {
+            return NotifyOneOutcome::Empty;
+        }
+        let _preempt = PreemptScope::enter();
+        let sweep = self.wake_sweep(
+            WakeIntent::Normal,
+            boundary.map_or(SweepScope::Whole, SweepScope::Through),
+            1,
+        );
+        if sweep.delivered > 0 {
+            NotifyOneOutcome::Delivered
+        } else if sweep.requeued {
+            NotifyOneOutcome::RequeuedUnavailable
+        } else {
+            NotifyOneOutcome::Empty
+        }
+    }
+
     /// Selects one waiter with Linux `WF_SYNC` scheduling intent.
     ///
     /// The selected waiter becomes runnable immediately. The hint only tells
@@ -258,7 +331,7 @@ impl WaitQueue {
         if !self.may_have_active_wait_attempts() {
             return false;
         }
-        self.notify(intent, false)
+        self.wake_sweep(intent, SweepScope::Whole, 1).delivered == 1
     }
 
     /// Notifies the registrations present at the start of this broadcast.
@@ -266,37 +339,61 @@ impl WaitQueue {
     pub fn notify_all(&self) {
         assert_task_context_notification();
         if self.may_have_active_wait_attempts() {
-            self.notify(WakeIntent::Normal, true);
+            // The broadcast scope is fixed once, snapshotted under the
+            // publication lock when the sweep starts: retries never expand it
+            // and a task that re-enters the queue cannot prolong the call.
+            self.wake_sweep(WakeIntent::Normal, SweepScope::FromStart, usize::MAX);
         }
     }
 
-    fn notify(&self, intent: WakeIntent, broadcast: bool) -> bool {
-        let (boundary, mut selected) = {
+    /// Returns the selection boundary for a wake-all that starts now.
+    ///
+    /// Wake-all consumers pass it to [`Self::notify_one_bounded`] so one call
+    /// can neither count a re-entered waiter twice nor fail to terminate
+    /// under continuous re-entry.
+    pub fn broadcast_frontier(&self) -> u64 {
+        self.waiters.frontier()
+    }
+
+    /// The one internal wake sweep: selection, delivery and re-publication
+    /// shared by every notification adapter.
+    ///
+    /// Stops after `limit` delivered wakes or when the selection is exhausted
+    /// inside `scope` (`Whole` scans the whole queue). Unavailable
+    /// deliveries are re-published after the sweep, keeping the same entry
+    /// from being selected forever while it is retried.
+    fn wake_sweep(&self, intent: WakeIntent, scope: SweepScope, limit: usize) -> WakeSweep {
+        let (mut selected, boundary) = {
             let _guard = self.publication.lock_irqsave();
             self.notification_generation.fetch_add(1, Ordering::Release);
-            let boundary = broadcast.then(|| self.waiters.frontier());
-            (boundary, self.waiters.pop(boundary))
+            let boundary = match scope {
+                SweepScope::Whole => None,
+                SweepScope::FromStart => Some(self.waiters.frontier()),
+                SweepScope::Through(through) => Some(through),
+            };
+            (self.waiters.pop(boundary), boundary)
         };
-        // Keep unavailable entries out of the index until the sweep ends.
-        // Otherwise the same highest-priority entry could be selected forever.
-        // Only failed task-context deliveries allocate, outside all guards.
+        // Keep unavailable entries out of the index until the sweep ends:
+        // otherwise the same entry could be selected forever. Only failed
+        // task-context deliveries allocate, outside all guards.
         let mut retry = Vec::new();
-        let mut delivered = false;
+        let mut delivered = 0;
         while let Some(node) = selected {
             if node.claim.select() {
                 match node.wake.deliver_wait_claim_from_task(&node.claim, intent) {
-                    WaitWakeDelivery::Delivered if !broadcast => {
-                        delivered = true;
-                        break;
+                    WaitWakeDelivery::Delivered => {
+                        delivered += 1;
+                        if delivered >= limit {
+                            break;
+                        }
                     }
                     WaitWakeDelivery::Unavailable => retry.push(node),
-                    WaitWakeDelivery::Delivered
-                    | WaitWakeDelivery::Cancelled
-                    | WaitWakeDelivery::Exited => {}
+                    WaitWakeDelivery::Cancelled | WaitWakeDelivery::Exited => {}
                 }
             }
             selected = self.waiters.pop(boundary);
         }
+        let mut requeued = false;
         for node in retry {
             // A retired task may no longer have a schedulable wait key.
             if node
@@ -304,9 +401,14 @@ impl WaitQueue {
                 .is_err()
             {
                 node.claim.deactivate();
+            } else {
+                requeued = true;
             }
         }
-        delivered
+        WakeSweep {
+            delivered,
+            requeued,
+        }
     }
 
     fn wait_once(&self, deadline: Option<MonotonicDeadline>) -> Result<WaitOutcome, TaskError> {
@@ -380,6 +482,76 @@ impl WaitQueue {
         fence(Ordering::SeqCst);
         self.active_wait_attempts.load(Ordering::SeqCst) != 0
     }
+}
+
+/// Maximum requeue-retry attempts per one-shot wake consumer call. A waiter
+/// that stays unplaceable beyond the bound remains queued and is delivered by
+/// a later wake or its own deadline; the bound keeps every one-shot producer
+/// call terminating while no scheduler-ready CPU is reachable.
+pub const MAX_REQUEUED_WAKE_RETRIES: u32 = 8;
+
+#[cfg(feature = "fault-injection")]
+static FAIL_NEXT_WAKE_DELIVERIES: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "fault-injection")]
+/// Injects the next wake-delivery failures for a real-runtime test.
+pub fn fail_next_wake_deliveries(count: u32) {
+    FAIL_NEXT_WAKE_DELIVERIES.store(count, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "fault-injection")]
+pub(crate) fn consume_wake_delivery_fault() -> bool {
+    FAIL_NEXT_WAKE_DELIVERIES
+        .try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |remaining| remaining.checked_sub(1),
+        )
+        .is_ok()
+}
+
+/// Shared delivery loop for one-shot wait-queue wakes: wakes up to `count`
+/// waiters (or all when `count` is `u32::MAX`) through one-shot `wake_one`
+/// notifications, retrying a requeued waiter with the pipe wake pattern
+/// (retry once immediately, then `yield_now` between retries) for at most
+/// [`MAX_REQUEUED_WAKE_RETRIES`] attempts per call.
+pub fn wake_from(
+    count: u32,
+    mut wake_one: impl FnMut() -> NotifyOneOutcome,
+    mut yield_now: impl FnMut(),
+) -> usize {
+    let limit = if count == u32::MAX {
+        usize::MAX
+    } else {
+        count as usize
+    };
+    let mut woken = 0;
+    // A requeued waiter is still queued: retry the one-shot wake before
+    // yielding (the pipe wake pattern) instead of reading the outcome as
+    // an empty queue and stranding the waiter until its deadline.
+    let mut retried = false;
+    let mut retries_left = MAX_REQUEUED_WAKE_RETRIES;
+    while woken < limit {
+        match wake_one() {
+            NotifyOneOutcome::Delivered => {
+                woken += 1;
+                retried = false;
+            }
+            NotifyOneOutcome::Empty => break,
+            NotifyOneOutcome::RequeuedUnavailable => {
+                if retries_left == 0 {
+                    break;
+                }
+                retries_left -= 1;
+                if retried {
+                    yield_now();
+                }
+                retried = true;
+            }
+        }
+    }
+    woken
 }
 
 /// Blocks until `condition` is true while publishing one exact wake token.

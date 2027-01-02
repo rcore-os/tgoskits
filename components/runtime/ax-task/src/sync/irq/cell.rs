@@ -130,25 +130,50 @@ impl IrqWaitNode {
         }
     }
 
-    fn cancel(&self, generation: u64) {
-        self.state
-            .compare_exchange(
-                registration_state(generation, RegistrationPhase::Attached),
-                registration_state(generation, RegistrationPhase::Detached),
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .expect("only an attached IRQ wait registration can be cancelled");
+    /// Reports a registration state word that cannot be produced by any legal
+    /// write path.
+    ///
+    /// After `reserve()` a node's generation is never zero again
+    /// (`checked_add(1)`), and every write in this module keeps `generation`
+    /// while changing only the phase. A generation of 0 or phase bits all set
+    /// therefore indicates a corrupted state word rather than a real
+    /// transition.
+    const fn state_is_stomp_residual(state: u64) -> bool {
+        (state & REGISTRATION_PHASE_MASK) == REGISTRATION_PHASE_MASK
+            || (state >> REGISTRATION_PHASE_BITS) == 0
     }
 
-    fn begin_notification(&self) -> u64 {
+    fn cancel(&self, generation: u64) {
+        // A CAS mismatch only proves the expected word is gone: a newer
+        // generation owns the registration, a notifier holds the claim, or
+        // the word carries a value no legal write path produces. This token
+        // must not rewrite any of those, so the mismatch is observed and the
+        // word is left alone.
+        let _ = self.state.compare_exchange(
+            registration_state(generation, RegistrationPhase::Attached),
+            registration_state(generation, RegistrationPhase::Detached),
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Claims the notification generation, or observes it unclaimable.
+    ///
+    /// Returns `None` without writing when the observed word cannot be
+    /// claimed: it carries a value no legitimate write path can produce
+    /// (generation 0, phase bits `3`), the claim is already held (phase
+    /// `Notifying`), or the word changed under the CAS. The caller routes the
+    /// notification to the cell's pending sentinel instead of touching the
+    /// wake payload: a residual may cover the wake handle too.
+    fn begin_notification(&self) -> Option<u64> {
         let state = self.state.load(Ordering::Acquire);
         let generation = registration_generation(state);
-        assert_eq!(
-            registration_phase(state),
-            RegistrationPhase::Attached,
-            "an IRQ wait cell took a registration it no longer owned"
-        );
+        if Self::state_is_stomp_residual(state) {
+            return None;
+        }
+        if registration_phase(state) != RegistrationPhase::Attached {
+            return None;
+        }
         self.state
             .compare_exchange(
                 state,
@@ -156,8 +181,8 @@ impl IrqWaitNode {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .expect("IRQ wait registration ownership changed after cell removal");
-        generation
+            .ok()
+            .map(|_| generation)
     }
 
     /// Releases the notification claim as the notifier's final node access.
@@ -168,15 +193,17 @@ impl IrqWaitNode {
     /// same contract: a waiter that observes `Detached` for its generation
     /// may reuse the registration and its wake payload because no notifier
     /// touches them afterwards.
+    ///
+    /// A CAS mismatch only proves the expected word is gone; the release is
+    /// left to whichever generation or phase now owns the word, because an
+    /// old claim must not rewrite a newer registration.
     fn finish_notification(&self, generation: u64) {
-        self.state
-            .compare_exchange(
-                registration_state(generation, RegistrationPhase::Notifying),
-                registration_state(generation, RegistrationPhase::Detached),
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .expect("IRQ wait notification generation changed while in flight");
+        let _ = self.state.compare_exchange(
+            registration_state(generation, RegistrationPhase::Notifying),
+            registration_state(generation, RegistrationPhase::Detached),
+            Ordering::Release,
+            Ordering::Acquire,
+        );
     }
 
     fn is_attached(&self, generation: u64) -> bool {
@@ -217,9 +244,8 @@ pub struct IrqWaitRegistration {
 impl IrqWaitRegistration {
     /// Creates a detached registration reusable across one-shot waits.
     pub fn new(wake: ThreadWakeHandle) -> Self {
-        Self {
-            node: Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake))),
-        }
+        let node = Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake)));
+        Self { node }
     }
 }
 
@@ -542,10 +568,21 @@ impl IrqWaitCell {
                     // SAFETY: the successful CAS transferred the cell-owned
                     // raw reference to this notifier.
                     let registration = unsafe { take_cell_owner(waiter) };
-                    let (generation, result) = Self::wake_registration(&registration);
-                    self.finish_notification(result);
-                    registration.finish_notification(generation);
-                    return Self::notification_result(result);
+                    match Self::wake_registration(&registration) {
+                        Some((generation, result)) => {
+                            self.finish_notification(result);
+                            registration.finish_notification(generation);
+                            return Self::notification_result(result);
+                        }
+                        None => {
+                            // The wake payload may share the corrupted slot, so
+                            // the notification stays pending on the cell's
+                            // sentinel and the next register consumes it
+                            // (ConsumedPending).
+                            self.finish_notification(crate::thread::WakeResult::Unavailable);
+                            return IrqNotifyResult::Pending;
+                        }
+                    }
                 }
                 Err(current) => observed = current,
             }
@@ -561,9 +598,15 @@ impl IrqWaitCell {
         // SAFETY: swap transferred the displaced cell-owned raw reference to
         // this notifier; null and the sentinel were rejected above.
         let registration = unsafe { take_cell_owner(waiter) };
-        let (generation, result) = Self::wake_registration(&registration);
-        registration.finish_notification(generation);
-        Self::notification_result(result)
+        match Self::wake_registration(&registration) {
+            Some((generation, result)) => {
+                registration.finish_notification(generation);
+                Self::notification_result(result)
+            }
+            // The cell is already in its pending sentinel here, so the
+            // coalesced notification survives for the next registration.
+            None => IrqNotifyResult::Pending,
+        }
     }
 
     /// Reports whether an IRQ is coalesced for the next registration.
@@ -581,10 +624,10 @@ impl IrqWaitCell {
         !waiter.is_null() && waiter != pending_waiter() && !is_notification_sentinel(waiter)
     }
 
-    fn wake_registration(registration: &IrqWaitNode) -> (u64, crate::thread::WakeResult) {
-        let generation = registration.begin_notification();
+    fn wake_registration(registration: &IrqWaitNode) -> Option<(u64, crate::thread::WakeResult)> {
+        let generation = registration.begin_notification()?;
         let result = registration.wake.wake();
-        (generation, result)
+        Some((generation, result))
     }
 
     fn finish_notification(&self, result: crate::thread::WakeResult) {

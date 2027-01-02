@@ -379,12 +379,35 @@ where
     /// Reads up to `output.len()` bytes from inode `number` at byte `offset`.
     ///
     /// Returns the number of bytes copied, which may be zero at end of file.
-    /// A non-empty read on a writable mount may update the access timestamp.
+    /// A non-empty read on a writable mount may update the access
+    /// timestamp. Pure storage consumers use [`Self::read_inode_no_account`]
+    /// instead and stay timestamp-neutral.
     pub fn read_inode(
         &mut self,
         number: InodeNumber,
         offset: u64,
         output: &mut [u8],
+    ) -> Ext4Result<usize> {
+        self.read_inode_with_account(number, offset, output, true)
+    }
+
+    /// Pure storage read for image/loop backing and cache fills: never
+    /// touches the access timestamp.
+    pub fn read_inode_no_account(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Ext4Result<usize> {
+        self.read_inode_with_account(number, offset, output, false)
+    }
+
+    fn read_inode_with_account(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+        account: bool,
     ) -> Ext4Result<usize> {
         self.ensure_mounted("inode:read")?;
         self.writes.ensure_inode_idle(number)?;
@@ -395,7 +418,7 @@ where
             offset,
             output,
         )?;
-        if copied != 0 && !self.options.readonly {
+        if account && copied != 0 && !self.options.readonly {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, number)?;
         }

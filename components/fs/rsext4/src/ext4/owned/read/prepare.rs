@@ -84,6 +84,7 @@ where
         &mut self,
         completed: &'a CompletedInodeRead,
         output_capacity: usize,
+        account: bool,
     ) -> Ext4Result<Option<ValidatedInodeRead<'a>>> {
         if !self.read_snapshot_is_current(&completed.snapshot)? {
             return Ok(None);
@@ -92,7 +93,7 @@ where
         if output_capacity < bytes.len() {
             return Err(Ext4Error::buffer_too_small(output_capacity, bytes.len()));
         }
-        if bytes.len() != 0 && !self.options.readonly {
+        if account && bytes.len() != 0 && !self.options.readonly {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, bytes.inode())?;
         }

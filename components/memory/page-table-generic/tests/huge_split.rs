@@ -167,7 +167,7 @@ impl TableMeta for RecordingMeta {
         OPS.lock().unwrap().push(Op::Flush);
     }
 
-    fn publish_new_mapping(_vaddr: VirtAddr) {
+    fn publish_new_mapping(_vaddr: VirtAddr, _config: PteConfigOf<Self>) {
         OPS.lock().unwrap().push(Op::Publish);
     }
 }

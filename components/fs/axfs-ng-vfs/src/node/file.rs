@@ -123,6 +123,11 @@ pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
+    /// Pure storage read: must not update the access timestamp.
+    fn read_at_no_account(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.read_at(buf, offset)
+    }
+
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
 

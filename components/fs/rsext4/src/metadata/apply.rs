@@ -1,6 +1,8 @@
 //! Filesystem-side metadata application helpers.
 
-use super::{Ext4DtimeUpdate, Ext4InodeMetadataUpdate, Ext4MetadataReason};
+use super::{
+    Ext4DtimeUpdate, Ext4InodeMetadataUpdate, Ext4MetadataReason, time::resolve_time_spec,
+};
 use crate::{
     blockdev::{BlockIo, Jbd2Dev},
     bmalloc::InodeNumber,
@@ -118,8 +120,30 @@ impl Ext4FileSystem {
         device: &mut Jbd2Dev<B>,
         inode_num: InodeNumber,
     ) -> Ext4Result<()> {
+        self.touch_inode_atime_with(device, inode_num)
+    }
+
+    /// Records a read access at the current wall time unless the inode opts
+    /// out with `EXT4_NOATIME_FL`. Read access never changes `ctime`. Caller
+    /// timestamps are not accepted here: explicit times reach the inode only
+    /// through `apply_inode_metadata` updates.
+    pub(crate) fn touch_inode_atime_with<B: BlockIo>(
+        &mut self,
+        device: &mut Jbd2Dev<B>,
+        inode_num: InodeNumber,
+    ) -> Ext4Result<()> {
         let inode = self.get_inode_by_num(device, inode_num)?;
         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
+            return Ok(());
+        }
+        // Same-second dedup: a read-access touch never rewrites an access
+        // time that already sits in the requested second. This is the only
+        // frequency control applied here; Linux's relatime/atime_needs_update
+        // policy is a documented known difference.
+        let mut now_cache = None;
+        if let Some(resolved) = resolve_time_spec(device, Ext4TimeSpec::Now, &mut now_cache)?
+            && inode.atime_ts(self.inode_disk_size()).sec == resolved.sec
+        {
             return Ok(());
         }
 

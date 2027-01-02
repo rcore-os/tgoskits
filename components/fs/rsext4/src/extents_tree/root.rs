@@ -425,12 +425,12 @@ impl<'a> ExtentTree<'a> {
                 // Inline leaf root: header plus extents packed into 60 bytes.
                 let mut buf = [0u8; 60];
 
-                header.to_disk_bytes(&mut buf[0..hdr_size]);
+                header.to_disk_bytes_checked(&mut buf[0..hdr_size])?;
 
                 let et_size = Ext4Extent::disk_size();
                 for (i, e) in entries.iter().enumerate() {
                     let off = hdr_size + i * et_size;
-                    e.to_disk_bytes(&mut buf[off..off + et_size]);
+                    e.to_disk_bytes_checked(&mut buf[off..off + et_size])?;
                 }
 
                 // Copy the serialized bytes back as 15 little-endian words.
@@ -445,12 +445,12 @@ impl<'a> ExtentTree<'a> {
                 // Inline index root: header plus child indexes packed into `i_block`.
                 let mut buf = [0u8; 60];
 
-                header.to_disk_bytes(&mut buf[0..hdr_size]);
+                header.to_disk_bytes_checked(&mut buf[0..hdr_size])?;
 
                 let idx_size = Ext4ExtentIdx::disk_size();
                 for (i, idx) in entries.iter().enumerate() {
                     let off = hdr_size + i * idx_size;
-                    idx.to_disk_bytes(&mut buf[off..off + idx_size]);
+                    idx.to_disk_bytes_checked(&mut buf[off..off + idx_size])?;
                 }
 
                 for (i, block) in self.inode.i_block.iter_mut().enumerate() {
@@ -507,13 +507,13 @@ impl<'a> ExtentTree<'a> {
                     let et_size = Ext4Extent::disk_size();
                     let mut disk_header = *header;
                     disk_header.eh_max = block_eh_max;
-                    disk_header.to_disk_bytes(&mut buf[0..hdr_size]);
+                    disk_header.to_disk_bytes_checked(&mut buf[0..hdr_size])?;
                     for (i, e) in entries.iter().enumerate() {
                         let off = hdr_size + i * et_size;
                         if off + et_size > buf.len() {
                             break;
                         }
-                        e.to_disk_bytes(&mut buf[off..off + et_size]);
+                        e.to_disk_bytes_checked(&mut buf[off..off + et_size])?;
                     }
                 }
                 ExtentNode::Index { header, entries } => {
@@ -521,13 +521,13 @@ impl<'a> ExtentTree<'a> {
                     let mut disk_header = *header;
                     disk_header.eh_max = block_eh_max;
 
-                    disk_header.to_disk_bytes(&mut buf[0..hdr_size]);
+                    disk_header.to_disk_bytes_checked(&mut buf[0..hdr_size])?;
                     for (i, idx) in entries.iter().enumerate() {
                         let off = hdr_size + i * idx_size;
                         if off + idx_size > buf.len() {
                             break;
                         }
-                        idx.to_disk_bytes(&mut buf[off..off + idx_size]);
+                        idx.to_disk_bytes_checked(&mut buf[off..off + idx_size])?;
                     }
                 }
             }

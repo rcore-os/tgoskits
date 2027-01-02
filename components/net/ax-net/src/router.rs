@@ -484,6 +484,24 @@ impl RouteTable {
         })
     }
 
+    /// Selects a loopback ("local table") route for `dst`, mirroring Linux's
+    /// local routes (`ip route show table local`): a destination covered by a
+    /// loopback rule - 127.0.0.0/8 or an /32 rule for one of the host's own
+    /// addresses - is delivered locally regardless of the packet source.  `lo_dev`
+    /// is the device index of the loopback interface.
+    pub fn select_local_route(&self, dst: &IpAddress, lo_dev: usize) -> Option<RouteDecision> {
+        self.rules
+            .iter()
+            .find(|rule| rule.dev == lo_dev && rule.filter.contains_addr(dst))
+            .map(|rule| RouteDecision {
+                dev: rule.dev,
+                interface_id: rule.interface_id,
+                source: rule.src,
+                next_hop: rule.via.unwrap_or(*dst),
+                metric: rule.metric,
+            })
+    }
+
     /// Returns public snapshots of IPv4 default routes.
     pub fn default_routes(&self) -> Vec<RouteInfo> {
         self.rules
@@ -706,6 +724,29 @@ impl Router {
 
         let mut rules = Vec::new();
         if let Some(address) = address {
+            // Linux installs a host-local route `local <addr>/32 dev lo` for
+            // every interface address, so traffic addressed to the host's own
+            // address is delivered through loopback instead of being pushed
+            // back out the interface and lost. Without it, connecting to
+            // `10.0.2.15:port` (the guest's own eth0 address, which is what
+            // QEMU user-mode host forwarding targets) never reaches a local
+            // listener. `sort_rules` orders by descending prefix length, so
+            // this /32 wins over the interface's on-link /prefix route below.
+            //
+            // The rule keeps the configured interface id (not LOOPBACK) so
+            // `replace_ipv4_rules_for_interface` retires it on the next
+            // reconfiguration; only `dev` names the loopback endpoint, which
+            // is what `dispatch_unicast_packet` checks to deliver locally.
+            if let Some((lo_dev, _)) = self.loopback_endpoint() {
+                rules.push(Rule::new(
+                    Ipv4Cidr::new(address.address(), 32).into(),
+                    None,
+                    lo_dev,
+                    interface_id,
+                    address.address().into(),
+                    metric,
+                ));
+            }
             rules.push(Rule::new(
                 address.into(),
                 None,
@@ -726,6 +767,14 @@ impl Router {
             }
         }
         rules
+    }
+
+    /// Returns the device index and interface id of the loopback endpoint.
+    fn loopback_endpoint(&self) -> Option<(usize, InterfaceId)> {
+        self.devices.iter().enumerate().find_map(|(index, device)| {
+            let device = device.as_ref()?;
+            (device.interface_id == InterfaceId::LOOPBACK).then_some((index, device.interface_id))
+        })
     }
 
     /// Moves device-produced packets into the smoltcp RX buffer.
@@ -1059,7 +1108,20 @@ fn dispatch_unicast_packet(
                     })
                 })
         } else {
-            routes.select_route_for_source(&dst_addr, &src_addr)
+            // Linux consults the local table before the main table (see
+            // `ip route show table local`): anything covered by a loopback
+            // rule - 127.0.0.0/8 or an /32 route for one of the host's own
+            // addresses - is delivered through the loopback RX path no matter
+            // which local address the source picked. Rule::dev is a devices
+            // slot index (holes left by remove_device included), so resolve
+            // the loopback device to its real slot before matching.
+            let lo_dev = devices.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|device| device.interface_id == InterfaceId::LOOPBACK)
+            });
+            lo_dev
+                .and_then(|lo_dev| routes.select_local_route(&dst_addr, lo_dev))
+                .or_else(|| routes.select_route_for_source(&dst_addr, &src_addr))
         };
         let Some(route) = selected else {
             debug!(
@@ -1689,6 +1751,128 @@ mod tests {
     }
 
     #[test]
+    fn local_destination_delivers_via_loopback_regardless_of_source() {
+        use smoltcp::phy::RxToken as _;
+
+        let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+        let lo = router.add_device(InterfaceId::LOOPBACK, Box::new(EmptyDevice));
+        let eth = router.add_device(IF0, Box::new(EmptyDevice));
+        router.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::LOCALHOST, 8),
+            None,
+            lo,
+            InterfaceId::LOOPBACK,
+            IpAddress::Ipv4(Ipv4Address::LOCALHOST),
+            0,
+        ));
+        let guest_ip = Ipv4Address::new(10, 0, 2, 15);
+        // Mirrors the rules built by `RouteTable::ipv4_rules` for an interface
+        // with address 10.0.2.15/24 and gateway 10.0.2.2: /32 local on the
+        // loopback device, on-link and default on the NIC.
+        router.add_rule(Rule::new(
+            ipv4_cidr(guest_ip, 32),
+            None,
+            lo,
+            IF0,
+            IpAddress::Ipv4(guest_ip),
+            100,
+        ));
+        router.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::new(10, 0, 2, 0), 24),
+            None,
+            eth,
+            IF0,
+            IpAddress::Ipv4(guest_ip),
+            100,
+        ));
+        router.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::UNSPECIFIED, 0),
+            Some(IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 2))),
+            eth,
+            IF0,
+            IpAddress::Ipv4(guest_ip),
+            100,
+        ));
+        let now = Instant::from_millis(0);
+        let mut sockets = SocketSet::new(vec![]);
+
+        // Bound to 127.0.0.1, destined to the guest's own 10.0.2.15: must be
+        // delivered locally even though no rule has source 127.0.0.1 for that
+        // prefix (Linux `table local` semantics).
+        // Bound to 10.0.2.15, destined to 127.0.0.1: must not follow the
+        // default route out of the physical NIC either.
+        for (src, dst) in [
+            ([127, 0, 0, 1], [10, 0, 2, 15]),
+            ([10, 0, 2, 15], [127, 0, 0, 1]),
+        ] {
+            let mut packet = vec![0; 20];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+            packet[12..16].copy_from_slice(&src);
+            packet[16..20].copy_from_slice(&dst);
+            router.transmit(now).unwrap().consume(20, |slot| {
+                slot.copy_from_slice(&packet);
+            });
+            assert!(router.dispatch(now, &mut sockets));
+            let (rx, _tx) = router.receive(now).unwrap();
+            rx.consume(|received| assert_eq!(received, packet));
+        }
+        assert_eq!(
+            router.devices[eth].as_ref().unwrap().stats().tx_packets,
+            0,
+            "local delivery must never transmit on the physical NIC"
+        );
+        assert!(router.receive(now).is_none());
+    }
+
+    #[test]
+    fn remote_destination_still_uses_the_main_table() {
+        let mut router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+        let lo = router.add_device(InterfaceId::LOOPBACK, Box::new(EmptyDevice));
+        let eth = router.add_device(IF0, Box::new(RetryDevice));
+        router.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::LOCALHOST, 8),
+            None,
+            lo,
+            InterfaceId::LOOPBACK,
+            IpAddress::Ipv4(Ipv4Address::LOCALHOST),
+            0,
+        ));
+        let guest_ip = Ipv4Address::new(10, 0, 2, 15);
+        router.add_rule(Rule::new(
+            ipv4_cidr(guest_ip, 32),
+            None,
+            lo,
+            IF0,
+            IpAddress::Ipv4(guest_ip),
+            100,
+        ));
+        router.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::UNSPECIFIED, 0),
+            Some(IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 2))),
+            eth,
+            IF0,
+            IpAddress::Ipv4(guest_ip),
+            100,
+        ));
+        let now = Instant::from_millis(0);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut packet = vec![0; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet[12..16].copy_from_slice(&[10, 0, 2, 15]);
+        packet[16..20].copy_from_slice(&[198, 51, 100, 1]);
+        router.transmit(now).unwrap().consume(20, |slot| {
+            slot.copy_from_slice(&packet);
+        });
+        // The RetryDevice keeps the packet queued for the NIC: the local-first
+        // lookup must not hijack remote destinations into the loopback RX path.
+        assert!(!router.dispatch(now, &mut sockets));
+        assert_eq!(router.tx_buffer.len(), 1);
+        assert!(router.receive(now).is_none());
+    }
+
+    #[test]
     fn transmit_token_survives_backpressure_and_payload_wrap() {
         check_tx_token_after_payload_wrap(false);
     }
@@ -2164,6 +2348,92 @@ mod tests {
     /// loopback-only fallback (when the source address also has no covering
     /// route) is not exercised here — it requires a loopback device — but
     /// was removed together with the source-route path.
+    #[test]
+    fn remove_device_leaves_hole_and_dispatch_delivers_local_to_loopback() {
+        use smoltcp::{iface::SocketSet, storage::PacketMetadata};
+
+        // Mirrors the shape `Router::remove_device` leaves behind: slot 0 is a
+        // `None` hole while the loopback device keeps its real (uncompacted)
+        // slot index 1, which is what `Rule::dev` stores.
+        let mut devices = vec![
+            None,
+            Some(DeviceHandle::new(
+                InterfaceId::LOOPBACK,
+                Box::new(EmptyDevice),
+            )),
+        ];
+
+        let local_addr = IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 15));
+        let mut route_table = RouteTable::new();
+        // Local /32 self route for the loopback address (dev = real slot 1).
+        route_table.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::new(10, 0, 2, 15), 32),
+            None,
+            1,
+            InterfaceId::LOOPBACK,
+            local_addr,
+            10,
+        ));
+        // Default route still pointing at the removed NIC's hole (dev = 0).
+        route_table.add_rule(Rule::new(
+            ipv4_cidr(Ipv4Address::new(0, 0, 0, 0), 0),
+            Some(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1))),
+            0,
+            IF0,
+            SRC0,
+            100,
+        ));
+        let shared_table: SharedRouteTable = Arc::new(RawSpinRwLock::new(route_table));
+
+        let mut rx_buffer: RouterPacketBuffer = PacketBuffer::new(
+            vec![PacketMetadata::EMPTY; 1],
+            vec![0u8; super::STANDARD_MTU],
+        );
+        let mut sockets = SocketSet::new(vec![]);
+        let packet = [0u8; 64];
+
+        // A packet aimed at the loopback /32 must be delivered locally even
+        // though a `None` hole sits before the loopback slot. With the old
+        // `flatten().position()` scan the hole shifted the loopback index to
+        // 0, the default rule was mistaken for a local route, and the packet
+        // was dropped on the hole instead of being looped back.
+        let outcome = dispatch_unicast_packet(
+            &mut rx_buffer,
+            &mut devices,
+            &shared_table,
+            &mut sockets,
+            UnicastPacket {
+                src_addr: local_addr,
+                dst_addr: local_addr,
+                bytes: &packet,
+                output_interface: None,
+            },
+        );
+        assert_eq!(outcome, DispatchOutcome::Consumed(true));
+        let (_meta, received) = rx_buffer
+            .dequeue()
+            .expect("local packet must reach the loopback RX buffer");
+        assert_eq!(received.len(), packet.len());
+
+        // Remote traffic must not be hijacked into the loopback path: the
+        // default rule's `dev` (0) names a removed hole, so the packet is
+        // dropped there and the loopback RX buffer stays empty.
+        let outcome = dispatch_unicast_packet(
+            &mut rx_buffer,
+            &mut devices,
+            &shared_table,
+            &mut sockets,
+            UnicastPacket {
+                src_addr: SRC0,
+                dst_addr: IpAddress::Ipv4(Ipv4Address::new(203, 0, 113, 10)),
+                bytes: &packet,
+                output_interface: None,
+            },
+        );
+        assert_eq!(outcome, DispatchOutcome::Consumed(false));
+        assert!(rx_buffer.dequeue().is_err());
+    }
+
     #[test]
     fn no_route_does_not_count_interface_tx_dropped() {
         use smoltcp::{iface::SocketSet, storage::PacketMetadata};

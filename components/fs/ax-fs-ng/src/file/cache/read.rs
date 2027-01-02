@@ -31,11 +31,29 @@ impl CacheIo {
         while reader.current < reader.end {
             total += reader.read_page(dst.reborrow())?;
         }
+        // No read-access record here: cache reads are timestamp-neutral and
+        // user-read access accounting commits once at close (File::drop).
+        // Raw storage reads (including cache fills) never write timestamps.
         Ok(total)
     }
 
     /// Reads data from the file at `offset` into `dst`.
-    pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+    ///
+    /// No read-access record happens here: user-read access accounting
+    /// commits once at close (see `File::drop`).
+    pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        self.read_at_storage(dst, offset)
+    }
+
+    /// Reads data without recording read access.
+    ///
+    /// `FileStorage` implementations delegate raw storage I/O through this
+    /// cache. Pure storage I/O must not touch timestamps (kept guarantee).
+    pub(crate) fn read_at_storage(
+        &self,
+        mut dst: impl Write + IoBufMut,
+        offset: u64,
+    ) -> VfsResult<usize> {
         let Some(mut reader) = CachedRead::new(self, offset, dst.remaining_mut())? else {
             return Ok(0);
         };

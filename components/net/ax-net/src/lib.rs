@@ -725,6 +725,13 @@ pub(crate) fn defer_poll_wake(poll: Arc<Source>, ready: IoEvents) {
     enqueue_poll_wake(DeferredPollEntry::Ready(poll, ready));
 }
 
+/// Queues a readiness wake for later delivery. `Source` dispatch runs the
+/// registered wakers, and those may re-enter service/socket/device code.
+/// Producers run in hard-IRQ context (device RX/TX) and in task context while
+/// the socket-set lock is still held (smoltcp waker handoff, ingress drain),
+/// so readiness fan-out must never run here: only queue the wake, and let
+/// `drain_deferred_poll_wakes` deliver it from the protocol executor outer
+/// loop with all network locks dropped.
 fn enqueue_poll_wake(entry: DeferredPollEntry) {
     let schedule = {
         let mut wakes = DEFERRED_POLL_WAKES.lock();

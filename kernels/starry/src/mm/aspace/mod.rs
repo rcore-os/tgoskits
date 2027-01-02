@@ -1858,8 +1858,13 @@ impl AddrSpace {
                     .map_err(Self::map_tlb_shootdown_error)?;
             } else if live_targets != 0 {
                 for range in &request.ranges {
-                    ax_mm::cache::flush_tlb_range_on_cpus(live_targets, range.start, range.size)
-                        .map_err(Self::map_tlb_shootdown_error)?;
+                    ax_mm::cache::flush_tlb_range_on_cpus(
+                        live_targets,
+                        range.start,
+                        range.size,
+                        range.exec_related,
+                    )
+                    .map_err(Self::map_tlb_shootdown_error)?;
                 }
             }
         }
@@ -2139,6 +2144,16 @@ impl AddrSpace {
     ) -> StarryResult {
         for range in ranges {
             crate::mm::flush_tlb_range_sync(range.start, range.size())?;
+        }
+        // Restoring the preimage completes one mutation cycle, so confirmation
+        // is its safe-point drain: destroy the deferred COW index retirement
+        // before releasing the retired batches, or a buried displaced owner
+        // still holds the restored page alive.
+        for range in ranges {
+            self.vma_root.for_each_overlapping_entry(*range, |entry| {
+                entry.operation().drain_deferred_retirement();
+                true
+            });
         }
         self.release_retired_mapping_owners(epoch);
         Ok(())
@@ -3131,9 +3146,10 @@ impl AddrSpace {
         match replacement {
             None => {
                 let updated = 'update: {
-                    let Some(current) = self.mapping_slots.get(&key).cloned() else {
+                    let Some(held) = self.mapping_slots.get(&key) else {
                         break 'update Err(StarryError::BadState);
                     };
+                    let current = held.clone();
                     if previous
                         .as_ref()
                         .is_none_or(|prev| !Arc::ptr_eq(prev, &current))
@@ -6320,6 +6336,23 @@ impl AddrSpace {
             protected: u32::try_from(protected_leaves).unwrap_or(u32::MAX),
             ..PteDelta::default()
         });
+        // `protect_range` only flushes the calling CPU's TLB. A JIT that
+        // switches a code page between writable and executable on one CPU
+        // while another CPU executes it would keep the stale translation and
+        // fault on the old permission. Publish the whole protected range to
+        // every CPU that may have it loaded.
+        //
+        // Only an old-or-new executable protection change needs
+        // the cross-modifying-code serialization on every CPU. Data-only
+        // changes still invalidate translations everywhere but skip that
+        // serialization.
+        let exec_related = flags.contains(MappingFlags::EXECUTE)
+            || protection_preimage
+                .iter()
+                .any(|leaf| leaf.flags.contains(MappingFlags::EXECUTE));
+        if let Some(tlb_range) = TlbRange::new(start, size) {
+            mutation.add_tlb_range(tlb_range.with_exec_related(exec_related));
+        }
         let split_slots = splits
             .iter()
             .map(|split| split.child_slots.len().saturating_sub(1))
@@ -7046,8 +7079,13 @@ impl AddrSpace {
         };
         let live_targets = self.tlb_targets.load(core::sync::atomic::Ordering::Acquire);
         if live_targets != 0
-            && ax_mm::cache::flush_tlb_range_on_cpus(live_targets, range.start, range.size())
-                .is_err()
+            && ax_mm::cache::flush_tlb_range_on_cpus(
+                live_targets,
+                range.start,
+                range.size(),
+                true,
+            )
+            .is_err()
         {
             return false;
         }

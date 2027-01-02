@@ -20,6 +20,7 @@ smp = []
 ax-sched.workspace = true
 intrusive-collections = { version = "0.10", default-features = false, features = ["alloc"] }
 axpanic = { workspace = true, optional = true }
+log.workspace = true
 thiserror.workspace = true
 trait-ffi.workspace = true
 

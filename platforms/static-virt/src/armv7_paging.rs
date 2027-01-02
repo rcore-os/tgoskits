@@ -165,7 +165,7 @@ arceos::platform::arch::paging::stage_one_invalidation::impl_trait! {
             flush_tlb();
         }
 
-        fn publish_new_mapping(_addr: VirtAddr) {
+        fn publish_new_mapping(_addr: VirtAddr, _config: arceos::platform::arch::paging::MappingFlags) {
             flush_tlb();
         }
     }

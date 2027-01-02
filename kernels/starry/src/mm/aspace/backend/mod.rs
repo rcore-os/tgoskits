@@ -1229,6 +1229,14 @@ impl MappingOperation {
         }
     }
 
+    /// Swap-out safe point: destroy the previous operation cycle's deferred
+    /// retirement so candidacy's sole-ownership check sees an honest count.
+    pub(crate) fn drain_deferred_retirement(&self) {
+        if let MappingOperationKind::Cow(cow) = &self.kind {
+            cow.drain_deferred_retirement();
+        }
+    }
+
     pub(crate) fn is_private_anonymous(&self) -> bool {
         self.supports_mremap_dontunmap()
     }

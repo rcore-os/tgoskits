@@ -383,7 +383,8 @@ pub(crate) struct ProcessNamespaceUpdate<'a> {
 
 impl ProcessNamespaceUpdate<'_> {
     pub(crate) fn snapshot(&self) -> Arc<NsProxy> {
-        self.publication.lock_irqsave().clone()
+        let guard = self.publication.lock_irqsave();
+        guard.clone()
     }
 
     pub(crate) fn publish(self, replacement: NsProxy) {

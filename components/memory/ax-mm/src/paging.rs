@@ -114,8 +114,8 @@ impl TableMeta for ArchPagingMeta {
         invalidation::complete_replaced_leaf(vaddr);
     }
 
-    fn publish_new_mapping(vaddr: VirtAddr) {
-        invalidation::publish_new_mapping(vaddr);
+    fn publish_new_mapping(vaddr: VirtAddr, config: page_table_generic::PteConfigOf<Self>) {
+        invalidation::publish_new_mapping(vaddr, config);
     }
 }
 

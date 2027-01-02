@@ -239,7 +239,7 @@ impl FileDataHandle {
     pub fn read_at(&self, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.require_access(FileFlags::READ)?;
         self.check_active()?;
-        self.backend.read_at(dst, offset)
+        self.backend.read_at_storage(dst, offset)
     }
 
     /// Writes with the source open's permissions and original writeback policy.

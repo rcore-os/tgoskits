@@ -159,7 +159,16 @@ impl DiskFormat for Ext4GroupDesc {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            return;
+        }
         self.write_validated_disk_bytes(bytes);
+    }
+
+    fn min_disk_bytes() -> usize {
+        // Legacy 32-byte group descriptors are written without the 64-bit extension.
+        Self::GOOD_OLD_DESC_SIZE
     }
 
     fn disk_size() -> usize {

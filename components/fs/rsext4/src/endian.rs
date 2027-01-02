@@ -11,6 +11,8 @@ use vstd::prelude::*;
 #[cfg(feature = "verus")]
 pub(crate) mod verification;
 
+use crate::error::{Ext4Error, Ext4Result};
+
 /// Reads a `u16` from little-endian bytes.
 #[inline]
 #[cfg_attr(
@@ -93,5 +95,27 @@ pub trait DiskFormat: Sized {
     /// Returns the serialized on-disk size in bytes.
     fn disk_size() -> usize {
         size_of::<Self>()
+    }
+
+    /// Minimum destination length that [`to_disk_bytes`](Self::to_disk_bytes) writes
+    /// without panicking. Defaults to [`disk_size`](Self::disk_size); override where
+    /// a writer legitimately emits a shorter record.
+    fn min_disk_bytes() -> usize {
+        Self::disk_size()
+    }
+
+    /// Serializes into `bytes`, returning a typed error instead of panicking when
+    /// `bytes` is shorter than [`min_disk_bytes`](Self::min_disk_bytes).
+    fn to_disk_bytes_checked(&self, bytes: &mut [u8]) -> Ext4Result<()> {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            return Err(Ext4Error::bad_slice(
+                core::any::type_name::<Self>(),
+                need,
+                bytes.len(),
+            ));
+        }
+        self.to_disk_bytes(bytes);
+        Ok(())
     }
 }

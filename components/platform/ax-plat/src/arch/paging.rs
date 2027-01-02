@@ -65,7 +65,7 @@ pub trait StageOneInvalidation {
     /// Completes publication of an individually replaced leaf.
     fn complete_replaced_leaf(addr: VirtAddr);
     /// Publishes a new mapping before it can be used by a local page walk.
-    fn publish_new_mapping(addr: VirtAddr);
+    fn publish_new_mapping(addr: VirtAddr, config: MappingFlags);
 }
 
 /// Controls subsequent execution through the processor's active kernel table.

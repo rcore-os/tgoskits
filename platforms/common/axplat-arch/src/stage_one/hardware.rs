@@ -1,7 +1,7 @@
 //! Hardware translation operations for the active stage-one tables.
 
 use ax_cpu::{PhysAddr, VirtAddr};
-use ax_plat::arch::paging::PagingResult;
+use ax_plat::arch::paging::{MappingFlags, PagingResult};
 #[cfg(target_arch = "aarch64")]
 use page_table_generic::PagingError;
 use page_table_generic::TableMeta;
@@ -59,8 +59,8 @@ ax_plat::arch::paging::stage_one_invalidation::impl_trait! {
             NativeMeta::complete_replaced_leaf(addr);
         }
 
-        fn publish_new_mapping(addr: VirtAddr) {
-            NativeMeta::publish_new_mapping(addr);
+        fn publish_new_mapping(addr: VirtAddr, config: MappingFlags) {
+            NativeMeta::publish_new_mapping(addr, config);
         }
     }
 }

@@ -64,7 +64,6 @@ impl NodeOps for Inode {
             .map_err(into_vfs_err)?;
         self.finish_metadata_change()
     }
-
     fn len(&self) -> VfsResult<u64> {
         self.lifetime
             .metadata()

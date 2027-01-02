@@ -331,6 +331,24 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
         Self::flush_batch(vaddrs);
     }
 
+    /// Completes invalidation after changes confined to leaf descriptors that
+    /// never placed bytes into the instruction stream.
+    ///
+    /// Data mappings never contribute instructions, so this path skips any
+    /// cross-modifying-code serialization; the invalidation scope itself is
+    /// unchanged from [`Self::flush_leaf_batch`].
+    fn flush_leaf_batch_data(vaddrs: &[VirtAddr]) {
+        Self::flush_leaf_batch(vaddrs);
+    }
+
+    /// Serializes instruction fetch after modified bytes may have entered the
+    /// instruction stream.
+    ///
+    /// Called once per operation, after the data-side invalidation, when the
+    /// old or the new permissions are executable. Architectures with a
+    /// coherent instruction cache need no work; the default is a no-op.
+    fn serialize_instruction_fetch() {}
+
     /// Completes invalidation after clearing an old descriptor, before its
     /// replacement is installed or a withdrawal is reported as complete.
     ///
@@ -401,9 +419,13 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     /// this hook then publishes the new descriptor. Architectures that can
     /// retain an invalid translation must also invalidate it after the write.
     /// This does not confirm remote revocation or permit owner reclamation;
-    /// those still require the caller's shootdown. The default retains the
-    /// metadata's batch invalidation scope.
-    fn publish_new_mapping(vaddr: VirtAddr) {
+    /// those still require the caller's shootdown. `config` describes the
+    /// published bytes so an implementation can skip instruction-fetch
+    /// serialization for mappings that can never enter the instruction
+    /// stream: cross-modifying code only matters for executable bytes. The
+    /// default retains the metadata's batch invalidation scope.
+    fn publish_new_mapping(vaddr: VirtAddr, config: PteConfigOf<Self>) {
+        let _ = config;
         Self::flush_batch(core::slice::from_ref(&vaddr));
     }
 }
@@ -437,6 +459,16 @@ pub trait PageTableEntry: Debug + Sync + Send + Clone + Copy + Sized + 'static {
 
     /// Decodes the owner-defined leaf configuration.
     fn config(&self, is_dir: bool) -> Self::PteConfig;
+
+    /// Whether `config` can place bytes into the instruction stream.
+    ///
+    /// A permission change only needs cross-modifying-code serialization when
+    /// the old or the new configuration is executable. The default is
+    /// conservative `true`; formats that carry an execute permission override
+    /// it.
+    fn config_is_executable(_config: &Self::PteConfig) -> bool {
+        true
+    }
 
     /// Returns whether this entry participates in address translation.
     ///

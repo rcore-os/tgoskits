@@ -74,6 +74,7 @@ impl SecondaryPage {
         let page = TlbRange {
             start: self.user,
             size: PAGE_SIZE_4K,
+            exec_related: true,
         };
         change.space_id == self.slot.mm_id
             && change.epoch >= self.epoch

@@ -1383,6 +1383,7 @@ version = "0.9.0"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1613,6 +1614,7 @@ dependencies = [
  "ax-sched",
  "axpanic",
  "intrusive-collections",
+ "log",
  "loom",
  "sbi-rt",
  "thiserror 2.0.30",

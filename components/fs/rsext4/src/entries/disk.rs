@@ -15,6 +15,10 @@ impl DiskFormat for Ext4DirEntry2 {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            return;
+        }
         write_u32_le(self.inode, &mut bytes[0..4]);
         write_u16_le(self.rec_len, &mut bytes[4..6]);
         bytes[6] = self.name_len;
@@ -38,6 +42,10 @@ impl DiskFormat for Ext4DirEntryTail {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            return;
+        }
         write_u32_le(self.det_reserved_zero1, &mut bytes[0..4]);
         write_u16_le(self.det_rec_len, &mut bytes[4..6]);
         bytes[6] = self.det_reserved_zero2;

@@ -3,8 +3,9 @@
 use core::ops::{Index, IndexMut};
 
 use linux_raw_sys::general::{
-    RLIM_NLIMITS, RLIMIT_DATA, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NOFILE, RLIMIT_RTTIME,
-    RLIMIT_STACK,
+    RLIM_NLIMITS, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS,
+    RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTTIME,
+    RLIMIT_SIGPENDING, RLIMIT_STACK,
 };
 
 /// Default soft `RLIMIT_NOFILE` for a new process (Linux `INR_OPEN_CUR`).
@@ -21,6 +22,15 @@ pub const MQ_BYTES_MAX: u64 = 819200;
 
 /// Linux `MLOCK_LIMIT` from `include/uapi/linux/resource.h`.
 pub const MLOCK_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Default (and hard) `RLIMIT_NPROC`/`RLIMIT_SIGPENDING`.
+///
+/// Linux seeds both in `fork_init()` (`kernel/fork.c`) as `max_threads/2`
+/// after `INIT_RLIMITS` (`include/asm-generic/resource.h`) starts them at
+/// `{0, 0}`. StarryOS has no fixed thread cap, so use a finite positive
+/// constant: a `{0, 0}` default is read by userspace as "no processes
+/// allowed".
+pub const AX_NPROC_LIMIT: u64 = 8192;
 
 /// The limit for a specific resource
 #[derive(Clone, Copy, Default)]
@@ -71,6 +81,21 @@ impl Default for Rlimits {
         result[RLIMIT_MSGQUEUE] = Rlimit::new(MQ_BYTES_MAX, MQ_BYTES_MAX);
         // Linux default: no per-thread realtime CPU watchdog is armed.
         result[RLIMIT_RTTIME] = Rlimit::new(u64::MAX, u64::MAX);
+        // Linux `INIT_RLIMITS` (`include/asm-generic/resource.h`): CPU, FSIZE,
+        // RSS, AS and LOCKS unlimited; CORE is soft 0 / hard unlimited.
+        result[RLIMIT_CPU] = Rlimit::new(u64::MAX, u64::MAX);
+        result[RLIMIT_FSIZE] = Rlimit::new(u64::MAX, u64::MAX);
+        result[RLIMIT_CORE] = Rlimit::new(0, u64::MAX);
+        result[RLIMIT_RSS] = Rlimit::new(u64::MAX, u64::MAX);
+        result[RLIMIT_AS] = Rlimit::new(u64::MAX, u64::MAX);
+        result[RLIMIT_LOCKS] = Rlimit::new(u64::MAX, u64::MAX);
+        // Linux `fork_init()` (`kernel/fork.c`) finishes the job INIT_RLIMITS
+        // starts: RLIMIT_NPROC and RLIMIT_SIGPENDING are seeded from `{0, 0}`
+        // to `max_threads/2` there. Leaving them at zero reports "no processes
+        // allowed" to userspace. RLIMIT_NICE and
+        // RLIMIT_RTPRIO stay `{0, 0}`: that is what Linux has, not a gap.
+        result[RLIMIT_NPROC] = Rlimit::new(AX_NPROC_LIMIT, AX_NPROC_LIMIT);
+        result[RLIMIT_SIGPENDING] = Rlimit::new(AX_NPROC_LIMIT, AX_NPROC_LIMIT);
         result
     }
 }
@@ -97,6 +122,10 @@ fn resource_limit_defaults_hold_for_test() -> bool {
 
     limits[RLIMIT_STACK].current == crate::config::USER_STACK_SIZE as u64
         && limits[RLIMIT_STACK].max == crate::config::USER_STACK_SIZE as u64
+        && limits[RLIMIT_NPROC].current == AX_NPROC_LIMIT
+        && limits[RLIMIT_NPROC].max == AX_NPROC_LIMIT
+        && limits[RLIMIT_CORE].current == 0
+        && limits[RLIMIT_CORE].max == u64::MAX
         && limits[RLIMIT_DATA].current == u64::MAX
         && limits[RLIMIT_DATA].max == u64::MAX
         && limits[RLIMIT_MEMLOCK].current == MLOCK_LIMIT
