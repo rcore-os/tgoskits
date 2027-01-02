@@ -438,12 +438,7 @@ impl ControlQueue {
             tracked_slot,
         };
 
-        match self.add_pending(&entry) {
-            Ok(token) => {
-                self.ctrl_pending += 1;
-                self.pending[token as usize] = Some(entry);
-                Ok(Some(token))
-            }
+        let added = match self.add_pending(&entry) {
             Err(err) if is_queue_full(&err) => {
                 // Never busy-spin on host drain: reclaim finished entries and
                 // try once more, then either park the owned command in the
@@ -452,37 +447,31 @@ impl ControlQueue {
                     self.vbuf_free.push(entry.slot);
                     return Err(error);
                 }
-                match self.add_pending(&entry) {
-                    Ok(token) => {
-                        self.ctrl_pending += 1;
-                        self.pending[token as usize] = Some(entry);
-                        Ok(Some(token))
-                    }
-                    Err(err)
-                        if is_queue_full(&err)
-                            && self.pending_commands.len() < PENDING_FIFO_CAP =>
-                    {
-                        // Park only after delivering everything queued so
-                        // far (Linux's queue-full `virtio_gpu_notify`).
-                        self.notify();
-                        self.pending_commands.push_back(entry);
-                        Ok(None)
-                    }
-                    Err(err) if is_queue_full(&err) => {
-                        // FIFO at cap too: the submit cannot be parked and
-                        // must not spin — report exhaustion, slot returned.
-                        self.vbuf_free.push(entry.slot);
-                        Err(Error::QueueBusy)
-                    }
-                    Err(err) => {
-                        self.vbuf_free.push(entry.slot);
-                        Err(err)
-                    }
-                }
+                self.add_pending(&entry)
+            }
+            result => result,
+        };
+        match added {
+            Ok(token) => {
+                self.ctrl_pending += 1;
+                self.pending[token as usize] = Some(entry);
+                Ok(Some(token))
+            }
+            Err(err) if is_queue_full(&err) && self.pending_commands.len() < PENDING_FIFO_CAP => {
+                // Deliver all earlier work before parking (Linux's
+                // queue-full `virtio_gpu_notify`).
+                self.notify();
+                self.pending_commands.push_back(entry);
+                Ok(None)
             }
             Err(err) => {
                 self.vbuf_free.push(entry.slot);
-                Err(err)
+                // If the FIFO is also full, the caller must retry later.
+                Err(if is_queue_full(&err) {
+                    Error::QueueBusy
+                } else {
+                    err
+                })
             }
         }
     }

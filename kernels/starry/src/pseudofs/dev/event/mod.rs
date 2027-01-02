@@ -46,56 +46,11 @@ struct Inner {
     grabbed: Weak<EventClient>,
 }
 
-impl Inner {
-    /// Device -> client is the only nested lock order. User copies and wakes
-    /// happen after these locks have been released.
-    fn drain_into_clients(
-        &mut self,
-        #[cfg(feature = "local-terminal")] keys: &mut Vec<ax_runtime::local_terminal::Key>,
-    ) -> Vec<Arc<EventClient>> {
-        let mut clients = None;
-        for _ in 0..READ_AHEAD_CAP {
-            match self.device.read_event() {
-                Ok(event) => {
-                    let recipients = clients.get_or_insert_with(|| {
-                        self.clients.retain(|client| client.strong_count() != 0);
-                        if let Some(grabbed) = self.grabbed.upgrade() {
-                            alloc::vec![grabbed]
-                        } else {
-                            self.clients
-                                .iter()
-                                .filter_map(Weak::upgrade)
-                                .collect::<Vec<_>>()
-                        }
-                    });
-                    if event.event_type == EventType::Key as u16
-                        && (event.code as usize) < KEY_CNT
-                        && matches!(event.value, 0 | 1)
-                    {
-                        self.key_state.set(event.code as usize, event.value != 0);
-                    }
-                    #[cfg(feature = "local-terminal")]
-                    if event.event_type == EventType::Key as u16 {
-                        if self.grabbed.strong_count() != 0 {
-                            self.keyboard = Default::default();
-                        } else if let Some(key) = self.keyboard.event(event.code, event.value) {
-                            keys.push(key);
-                        }
-                    }
-                    let time = EventTimes::capture();
-                    for client in recipients {
-                        client.enqueue(time, event);
-                    }
-                }
-                Err(InputError::Again) => break,
-                Err(err) => {
-                    warn!("Failed to read event: {err:?}");
-                    break;
-                }
-            }
-        }
-        clients.unwrap_or_default()
-    }
+/// One recipient snapshot and any terminal input to deliver outside the device lock.
+struct EventBatch {
+    clients: Vec<Arc<EventClient>>,
+    #[cfg(feature = "local-terminal")]
+    keys: Vec<ax_runtime::local_terminal::Key>,
 }
 
 /// Linux uapi `struct input_absinfo` — six `i32`s returned by
@@ -224,21 +179,64 @@ impl EventDevice {
     }
 
     fn drain_irq_events(&self) {
-        #[cfg(feature = "local-terminal")]
-        let mut keys = Vec::with_capacity(READ_AHEAD_CAP);
-        let clients = self.inner.lock_irqsave().drain_into_clients(
+        let mut batch = EventBatch {
+            clients: Vec::new(),
             #[cfg(feature = "local-terminal")]
-            &mut keys,
-        );
+            keys: Vec::with_capacity(READ_AHEAD_CAP),
+        };
+        self.inner.lock_irqsave().drain_into(&mut batch);
         #[cfg(feature = "local-terminal")]
-        for key in keys {
+        for key in batch.keys {
             super::tty::local::input(key);
         }
-        for client in clients {
+        for client in batch.clients {
             client.wake_readers();
         }
     }
+}
 
+impl Inner {
+    /// Device -> client is the only nested lock order. Snapshot clients only
+    /// when the first event arrives, even if there are no readers.
+    fn drain_into(&mut self, batch: &mut EventBatch) {
+        for index in 0..READ_AHEAD_CAP {
+            let event = match self.device.read_event() {
+                Ok(event) => event,
+                Err(InputError::Again) => break,
+                Err(err) => {
+                    warn!("Failed to read event: {err:?}");
+                    break;
+                }
+            };
+            if index == 0 {
+                batch.clients = self.recipients();
+            }
+            if event.event_type == EventType::Key as u16 {
+                if (event.code as usize) < KEY_CNT && matches!(event.value, 0 | 1) {
+                    self.key_state.set(event.code as usize, event.value != 0);
+                }
+                #[cfg(feature = "local-terminal")]
+                if self.grabbed.strong_count() != 0 {
+                    self.keyboard = Default::default();
+                } else if let Some(key) = self.keyboard.event(event.code, event.value) {
+                    batch.keys.push(key);
+                }
+            }
+            let time = EventTimes::capture();
+            for client in &batch.clients {
+                client.enqueue(time, event);
+            }
+        }
+    }
+
+    fn recipients(&mut self) -> Vec<Arc<EventClient>> {
+        self.clients.retain(|client| client.strong_count() != 0);
+        if let Some(grabbed) = self.grabbed.upgrade() {
+            alloc::vec![grabbed]
+        } else {
+            self.clients.iter().filter_map(Weak::upgrade).collect()
+        }
+    }
 }
 
 struct EventIrqWaiter {

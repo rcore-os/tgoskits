@@ -32,7 +32,7 @@ use crate::{
         VirtIoGpuDevice,
     },
     test_dma::{observed_test_dma, test_dma},
-    wire::{Command, RespDisplayInfo},
+    wire::{Command, GPU_FLAG_FENCE, GPU_FLAG_INFO_RING_IDX, RespDisplayInfo},
 };
 
 const WIDTH: u32 = 64;
@@ -110,6 +110,7 @@ struct Host {
     dma_releases: usize,
     premature_dma_releases: usize,
     commands: Vec<u32>,
+    submit_headers: Vec<(u32, u8)>,
     created_formats: Vec<u32>,
     width: Option<u32>,
     events_read: u32,
@@ -129,53 +130,6 @@ struct Host {
 }
 
 impl Host {
-    fn response(&self, request: &[u8], command: u32, len: usize) -> Vec<u8> {
-        let mut reply = vec![0; len];
-        set_word(&mut reply, 0, command);
-        set_word(&mut reply, 4, word(request, 4) & 1);
-        if word(request, 4) & 1 != 0 {
-            // QEMU echoes the fence ID and context on fenced responses.
-            reply[8..20].copy_from_slice(&request[8..20]);
-        }
-        reply
-    }
-
-    fn reply(&mut self, request: &[u8]) -> Vec<u8> {
-        let command = word(request, 0);
-        self.commands.push(command);
-        if command == Command::TRANSFER_TO_HOST_3D.0 {
-            assert_ne!(
-                word(request, 4) & 1,
-                0,
-                "guest upload requires a wire fence"
-            );
-        }
-        if command == Command::CTX_DETACH_RESOURCE.0
-            && core::mem::take(&mut self.reject_next_detach)
-        {
-            return self.response(request, 0x1203 /* ERR_INVALID_RESOURCE_ID */, 24);
-        }
-        if command == Command::RESOURCE_CREATE_2D.0 {
-            self.created_formats.push(word(request, 28));
-        }
-        if command == Command::GET_DISPLAY_INFO.0 {
-            let mut reply = self.response(
-                request,
-                Command::OK_DISPLAY_INFO.0,
-                size_of::<RespDisplayInfo>(),
-            );
-            set_word(&mut reply, 24 + 8, self.width.unwrap_or(WIDTH));
-            set_word(&mut reply, 24 + 12, HEIGHT);
-            set_word(&mut reply, 24 + 16, 1);
-            if self.strip_sync_fence {
-                self.strip_sync_fence = false;
-                set_word(&mut reply, 4, 0);
-            }
-            return reply;
-        }
-        self.response(request, 0x1100 /* OK_NODATA */, 24)
-    }
-
     fn process_queue(&mut self) {
         if self.stall {
             return;
@@ -245,6 +199,56 @@ impl Host {
                 }
             }
         }
+    }
+
+    fn reply(&mut self, request: &[u8]) -> Vec<u8> {
+        let command = word(request, 0);
+        self.commands.push(command);
+        if command == Command::SUBMIT_3D.0 {
+            self.submit_headers.push((word(request, 4), request[20]));
+        }
+        if command == Command::TRANSFER_TO_HOST_3D.0 {
+            assert_ne!(
+                word(request, 4) & 1,
+                0,
+                "guest upload requires a wire fence"
+            );
+        }
+        if command == Command::CTX_DETACH_RESOURCE.0
+            && core::mem::take(&mut self.reject_next_detach)
+        {
+            return self.response(request, 0x1203 /* ERR_INVALID_RESOURCE_ID */, 24);
+        }
+        if command == Command::RESOURCE_CREATE_2D.0 {
+            self.created_formats.push(word(request, 28));
+        }
+        if command == Command::GET_DISPLAY_INFO.0 {
+            let mut reply = self.response(
+                request,
+                Command::OK_DISPLAY_INFO.0,
+                size_of::<RespDisplayInfo>(),
+            );
+            set_word(&mut reply, 24 + 8, self.width.unwrap_or(WIDTH));
+            set_word(&mut reply, 24 + 12, HEIGHT);
+            set_word(&mut reply, 24 + 16, 1);
+            if self.strip_sync_fence {
+                self.strip_sync_fence = false;
+                set_word(&mut reply, 4, 0);
+            }
+            return reply;
+        }
+        self.response(request, 0x1100 /* OK_NODATA */, 24)
+    }
+
+    fn response(&self, request: &[u8], command: u32, len: usize) -> Vec<u8> {
+        let mut reply = vec![0; len];
+        set_word(&mut reply, 0, command);
+        set_word(&mut reply, 4, word(request, 4) & 1);
+        if word(request, 4) & 1 != 0 {
+            // QEMU echoes the fence ID and context on fenced responses.
+            reply[8..20].copy_from_slice(&request[8..20]);
+        }
+        reply
     }
 
     /// # Safety
@@ -512,8 +516,8 @@ fn output_probe_failure_returns_and_requires_reset_proof_to_release_dma() {
     // The first output read issues the stripped-fence `GET_DISPLAY_INFO`.
     let result = VirtIoGpuDevice::new(raw, VirtIoGpuDevice::virtual_identity());
     assert!(
-        result.is_err(),
-        "an unattributable reply must fail construction"
+        matches!(result, Err(crate::Error::DeviceLost)),
+        "an unattributable reply must fail construction as device loss"
     );
     let host = host.lock().unwrap();
     assert_eq!(host.status, 0);
@@ -1468,17 +1472,26 @@ fn completion_status_delivers_and_pumps_before_reporting() {
     );
     assert!(device.fence_completed(fence.get()).unwrap());
 
-    // A second submit waits on its own fence, which forces delivery.
-    let second = device.submit_ring(context, &[0u8; 8], 2).unwrap();
-    device
-        .wait_fence(match second {
-            Completion::Pending(fence) => fence.get(),
-            Completion::Complete => panic!("submit must return a pending fence"),
-        })
-        .unwrap();
+    // Ring zero is an explicit timeline, not the ordinary stream. Waiting
+    // on each ring submit's own fence forces delivery.
+    for ring in [0, 2] {
+        let completion = device.submit_ring(context, &[0u8; 8], ring).unwrap();
+        let Completion::Pending(fence) = completion else {
+            panic!("ring submit must return a pending fence, got {completion:?}");
+        };
+        device.wait_fence(fence.get()).unwrap();
+        assert_eq!(
+            device.completion_status(completion).unwrap(),
+            render::CompletionStatus::Complete
+        );
+    }
     assert_eq!(
-        device.completion_status(second).unwrap(),
-        render::CompletionStatus::Complete
+        host.lock().unwrap().submit_headers.as_slice(),
+        &[
+            (GPU_FLAG_FENCE, 0),
+            (GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX, 0),
+            (GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX, 2),
+        ]
     );
 }
 

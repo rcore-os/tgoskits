@@ -135,43 +135,6 @@ pub(crate) struct CtrlHeader {
 }
 
 impl CtrlHeader {
-    /// A header for a command that targets no rendering context.
-    pub(crate) const fn with_type(hdr_type: Command) -> Self {
-        Self {
-            hdr_type,
-            flags: 0,
-            fence_id: 0,
-            ctx_id: 0,
-            ring_idx: 0,
-            _padding: [0; 3],
-        }
-    }
-
-    /// A header for a command that targets a rendering context.
-    pub(crate) const fn with_type_and_ctx(hdr_type: Command, ctx_id: u32) -> Self {
-        Self {
-            hdr_type,
-            flags: 0,
-            fence_id: 0,
-            ctx_id,
-            ring_idx: 0,
-            _padding: [0; 3],
-        }
-    }
-
-    /// A command header that asks the device to signal `fence_id` once the
-    /// host finished the command (VIRTIO_GPU_FLAG_FENCE).
-    pub(crate) const fn with_fence(hdr_type: Command, ctx_id: u32, fence_id: u64) -> Self {
-        Self {
-            hdr_type,
-            flags: GPU_FLAG_FENCE,
-            fence_id,
-            ctx_id,
-            ring_idx: 0,
-            _padding: [0; 3],
-        }
-    }
-
     /// A fenced `SUBMIT_3D` header naming the ring the fence belongs to.
     ///
     /// Ring-based contexts (venus) submit through a ring buffer rather than a
@@ -185,11 +148,35 @@ impl CtrlHeader {
         ring_idx: u8,
     ) -> Self {
         Self {
-            hdr_type,
             flags: GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX,
-            fence_id,
-            ctx_id,
             ring_idx,
+            ..Self::with_fence(hdr_type, ctx_id, fence_id)
+        }
+    }
+
+    /// A command header that asks the device to signal `fence_id` once the
+    /// host finished the command (VIRTIO_GPU_FLAG_FENCE).
+    pub(crate) const fn with_fence(hdr_type: Command, ctx_id: u32, fence_id: u64) -> Self {
+        Self {
+            flags: GPU_FLAG_FENCE,
+            fence_id,
+            ..Self::with_type_and_ctx(hdr_type, ctx_id)
+        }
+    }
+
+    /// A header for a command that targets no rendering context.
+    pub(crate) const fn with_type(hdr_type: Command) -> Self {
+        Self::with_type_and_ctx(hdr_type, 0)
+    }
+
+    /// A header for a command that targets a rendering context.
+    pub(crate) const fn with_type_and_ctx(hdr_type: Command, ctx_id: u32) -> Self {
+        Self {
+            hdr_type,
+            flags: 0,
+            fence_id: 0,
+            ctx_id,
+            ring_idx: 0,
             _padding: [0; 3],
         }
     }

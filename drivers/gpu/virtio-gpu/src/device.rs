@@ -311,16 +311,6 @@ impl VirtIoGpu {
         self.cursor.as_mut().ok_or(Error::Unsupported)?.reclaim()
     }
 
-    #[cfg(feature = "render")]
-    pub(crate) fn is_reset(&self) -> bool {
-        self.reset_done
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn stop_requested(&self) -> bool {
-        self.reset_requested
-    }
-
     /// Reads the current connection and preferred rectangle for an output.
     pub fn output_info(&mut self, index: u32) -> Result<OutputInfo, Error> {
         if index >= self.num_scanouts {
@@ -509,53 +499,6 @@ impl VirtIoGpu {
                 nr_entries,
             }
         })
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn enqueue_display_detach(
-        &mut self,
-        resource_id: u32,
-    ) -> Result<crate::ControlToken, Error> {
-        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Detach)
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
-        let token = self.enqueue_display_unref(resource_id)?;
-        self.wait_display_resource(token)
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn enqueue_display_unref(
-        &mut self,
-        resource_id: u32,
-    ) -> Result<crate::ControlToken, Error> {
-        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Unref)
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn enqueue_teardown(
-        &mut self,
-        resource_id: u32,
-        step: crate::render::TeardownStep,
-    ) -> Result<crate::ControlToken, Error> {
-        use crate::render::TeardownStep;
-
-        let command = match step {
-            TeardownStep::Unmap => Command::RESOURCE_UNMAP_BLOB,
-            TeardownStep::Detach => Command::RESOURCE_DETACH_BACKING,
-            TeardownStep::Unref => Command::RESOURCE_UNREF,
-        };
-        self.enqueue_display_fenced(command, None, |header| crate::wire::ResourceRelease {
-            header,
-            resource_id,
-            _padding: 0,
-        })
-    }
-
-    #[cfg(feature = "render")]
-    pub(crate) fn teardown_ready(&self) -> bool {
-        !self.reset_requested && self.transport_ready()
     }
 
     // --- 3D (virgl) commands ---
@@ -759,24 +702,6 @@ impl VirtIoGpu {
         Ok(completion)
     }
 
-    fn transfer_3d(&mut self, command: Command, params: Transfer3d) -> Result<u64, Error> {
-        self.require_virgl()?;
-        let wire = self.wire_fence()?;
-        self.enqueue_render(
-            &CmdTransferHost3D {
-                header: CtrlHeader::with_fence(command, params.ctx_id, wire),
-                box_: params.box_,
-                offset: params.offset,
-                resource_id: params.resource_id,
-                level: params.level,
-                stride: params.stride,
-                layer_stride: params.layer_stride,
-            },
-            None,
-            wire,
-        )
-    }
-
     /// Submits a virgl command stream to a rendering context and returns the
     /// driver-local completion ticket.
     ///
@@ -793,18 +718,7 @@ impl VirtIoGpu {
     /// [`VirtIoGpu::ctrl_notify`] before reading back anything the batch
     /// renders. Mirrors Linux `virtio_gpu_cmd_submit` (enqueue-and-return).
     pub fn submit_3d(&mut self, ctx_id: u32, cmds: &[u8]) -> Result<u64, Error> {
-        self.require_virgl()?;
-        if !cmds.len().is_multiple_of(size_of::<u32>()) {
-            return Err(Error::InvalidParam);
-        }
-        let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let wire = self.wire_fence()?;
-        let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, wire),
-            size,
-            _padding: 0,
-        };
-        self.enqueue_render(&req, Some(cmds), wire)
+        self.enqueue_submit_3d(ctx_id, cmds, None)
     }
 
     /// Ring-aware variant of [`VirtIoGpu::submit_3d`] for contexts that
@@ -815,18 +729,7 @@ impl VirtIoGpu {
     /// (`virtio_gpu_fence_emit`). Semantics otherwise match
     /// [`VirtIoGpu::submit_3d`].
     pub fn submit_3d_ring(&mut self, ctx_id: u32, cmds: &[u8], ring_idx: u8) -> Result<u64, Error> {
-        self.require_virgl()?;
-        if !cmds.len().is_multiple_of(size_of::<u32>()) {
-            return Err(Error::InvalidParam);
-        }
-        let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let wire = self.wire_fence()?;
-        let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, wire, ring_idx),
-            size,
-            _padding: 0,
-        };
-        self.enqueue_render(&req, Some(cmds), wire)
+        self.enqueue_submit_3d(ctx_id, cmds, Some(ring_idx))
     }
 
     /// Maps a host-3D blob resource into the shared-memory window at
@@ -1055,6 +958,73 @@ impl VirtIoGpu {
         self.ctrl.fence_completed(fence_id)
     }
 
+    /// Take the terminal result once, or return `Ok(None)` if still pending.
+    /// Failure does not establish that the device stopped accessing memory.
+    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
+        self.ctrl.take_control_result(token)
+    }
+}
+
+#[cfg(feature = "render")]
+impl VirtIoGpu {
+    pub(crate) fn enqueue_display_detach(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Detach)
+    }
+
+    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
+        let token = self.enqueue_display_unref(resource_id)?;
+        self.wait_display_resource(token)
+    }
+
+    pub(crate) fn enqueue_display_unref(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_teardown(resource_id, crate::render::TeardownStep::Unref)
+    }
+
+    pub(crate) fn enqueue_teardown(
+        &mut self,
+        resource_id: u32,
+        step: crate::render::TeardownStep,
+    ) -> Result<crate::ControlToken, Error> {
+        use crate::render::TeardownStep;
+
+        let command = match step {
+            TeardownStep::Unmap => Command::RESOURCE_UNMAP_BLOB,
+            TeardownStep::Detach => Command::RESOURCE_DETACH_BACKING,
+            TeardownStep::Unref => Command::RESOURCE_UNREF,
+        };
+        self.enqueue_display_fenced(command, None, |header| crate::wire::ResourceRelease {
+            header,
+            resource_id,
+            _padding: 0,
+        })
+    }
+
+    pub(crate) fn teardown_ready(&self) -> bool {
+        !self.reset_requested && self.transport_ready()
+    }
+
+    pub(crate) fn is_reset(&self) -> bool {
+        self.reset_done
+    }
+
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.reset_requested
+    }
+
+    /// Like `try_stop`, but reads status at most once so a task can retry
+    /// without waiting under the owner lock.
+    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(Device::reset_complete)
+    }
+}
+
+impl VirtIoGpu {
     fn check_cursor_transport(&self) -> Result<(), Error> {
         if self.reset_requested {
             return Err(Error::DeviceLost);
@@ -1099,10 +1069,45 @@ impl VirtIoGpu {
         }
     }
 
-    /// Take the terminal result once, or return `Ok(None)` if still pending.
-    /// Failure does not establish that the device stopped accessing memory.
-    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
-        self.ctrl.take_control_result(token)
+    fn transfer_3d(&mut self, command: Command, params: Transfer3d) -> Result<u64, Error> {
+        self.require_virgl()?;
+        let wire = self.wire_fence()?;
+        self.enqueue_render(
+            &CmdTransferHost3D {
+                header: CtrlHeader::with_fence(command, params.ctx_id, wire),
+                box_: params.box_,
+                offset: params.offset,
+                resource_id: params.resource_id,
+                level: params.level,
+                stride: params.stride,
+                layer_stride: params.layer_stride,
+            },
+            None,
+            wire,
+        )
+    }
+
+    fn enqueue_submit_3d(
+        &mut self,
+        ctx_id: u32,
+        cmds: &[u8],
+        ring: Option<u8>,
+    ) -> Result<u64, Error> {
+        self.require_virgl()?;
+        if !cmds.len().is_multiple_of(size_of::<u32>()) {
+            return Err(Error::InvalidParam);
+        }
+        let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
+        let wire = self.wire_fence()?;
+        let req = CmdSubmit3D {
+            header: match ring {
+                Some(index) => CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, wire, index),
+                None => CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, wire),
+            },
+            size,
+            _padding: 0,
+        };
+        self.enqueue_render(&req, Some(cmds), wire)
     }
 
     /// Rejects 3D commands when virgl was not negotiated.
@@ -1166,19 +1171,18 @@ impl VirtIoGpu {
         Rsp: FromBytes,
     {
         let (req_len, fence_id) = self.prepare_request(&req)?;
-        let used_len = match self.ctrl.request_sync(req_len) {
-            Ok(len) => len as usize,
-            Err(_) => {
-                // A query borrows only the queue buffers. Block reuse now,
-                // and let the owner retain them until reset is confirmed.
-                let _ = self.try_stop();
-                return Err(Error::DeviceLost);
-            }
-        };
-        // The queue accepted the request. If it failed to return a used
-        // entry, the error path above stops this owner instead of reusing it.
+        let used_len = self
+            .ctrl
+            .request_sync(req_len)
+            .map_err(|_| self.stop_after_sync_failure())? as usize;
         self.next_wire_fence = fence_id + 1;
-        let response = self.finish_request(used_len, fence_id)?;
+        let header = self
+            .check_fence_response(used_len, fence_id)
+            .map_err(|_| self.stop_after_sync_failure())?;
+        if let Some(error) = header.rejection() {
+            return Err(error);
+        }
+        let response = self.parse_response(used_len)?;
         Ok((response, used_len))
     }
 
@@ -1202,26 +1206,6 @@ impl VirtIoGpu {
         Ok((req_len, fence_id))
     }
 
-    fn finish_request<Rsp: FromBytes>(
-        &mut self,
-        used_len: usize,
-        fence_id: u64,
-    ) -> Result<Rsp, Error> {
-        let header = match self.check_fence_response(used_len, fence_id) {
-            Ok(header) => header,
-            Err(_) => {
-                // A used descriptor alone does not prove that a control
-                // command has stopped accessing its backing.
-                let _ = self.try_stop();
-                return Err(Error::DeviceLost);
-            }
-        };
-        if let Some(error) = header.rejection() {
-            return Err(error);
-        }
-        self.parse_response(used_len)
-    }
-
     /// The classic virgl callback only reports a uint32_t. Keep even IDs
     /// sent to the 64-bit context callback in this common per-device sequence.
     /// The u64 counter can represent exhaustion without wrapping to zero.
@@ -1232,14 +1216,7 @@ impl VirtIoGpu {
     }
 
     fn check_fence_response(&self, used_len: usize, fence_id: u64) -> Result<CtrlHeader, Error> {
-        if used_len > self.ctrl.sync_response().len() {
-            return Err(Error::ResponseTooLarge);
-        }
-        if used_len < size_of::<CtrlHeader>() {
-            return Err(Error::InvalidResponse);
-        }
-        let (header, _) = CtrlHeader::read_from_prefix(&self.ctrl.sync_response()[..used_len])
-            .map_err(|_| Error::InvalidResponse)?;
+        let header: CtrlHeader = self.parse_response(used_len)?;
         header.check_fence(fence_id)?;
         Ok(header)
     }
@@ -1263,6 +1240,13 @@ impl VirtIoGpu {
         Ok(response)
     }
 
+    fn stop_after_sync_failure(&mut self) -> Error {
+        // Without an attributable completion, block queue reuse and attempt a
+        // bounded reset. An unconfirmed reset leaves the DMA owners isolated.
+        let _ = self.try_stop();
+        Error::DeviceLost
+    }
+
     /// Requests whole-device reset and checks for status zero with a bounded
     /// number of reads. Both queues stop accepting work immediately, but a
     /// returned error is not hardware stop proof.
@@ -1276,13 +1260,6 @@ impl VirtIoGpu {
     /// retain address ranges that an unsafe command borrowed from the caller.
     pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
         self.stop_with(|device| device.reset().is_ok())
-    }
-
-    /// Like `try_stop`, but reads status at most once so a task can retry
-    /// without waiting under the owner lock.
-    #[cfg(feature = "render")]
-    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
-        self.stop_with(Device::reset_complete)
     }
 
     fn stop_with(

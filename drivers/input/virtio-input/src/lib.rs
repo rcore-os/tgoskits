@@ -136,6 +136,9 @@ impl Input {
     }
 
     fn prepare_queues(&mut self, dma: &DeviceDma) -> Result<()> {
+        if self.backing.is_some() {
+            return Err(Error::BadQueue);
+        }
         let buffers = dma
             .coherent_array_zero::<[u8; EVENT_SIZE]>(QUEUE_SIZE)
             .map_err(|_| Error::DmaError)?;
@@ -152,14 +155,13 @@ impl Input {
         // SAFETY: both queues use this device's DMA capability. Install both
         // owners before any fallible operation can exit. Only stop may release
         // the backing after the rings are programmed.
-        self.backing = Some(Backing {
+        let backing = self.backing.insert(Backing {
             events: unsafe { Ring::program(&mut self.device, events) },
             _status: unsafe { Ring::program(&mut self.device, status) },
             buffers,
             descriptors,
             slots: [None; QUEUE_SIZE],
         });
-        let backing = self.backing.as_mut().ok_or(Error::BadQueue)?;
         backing.events.set_driver_notify(false);
         for index in 0..QUEUE_SIZE {
             backing.post(index)?;
